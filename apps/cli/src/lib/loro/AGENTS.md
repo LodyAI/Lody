@@ -2,6 +2,8 @@
 
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
 
+Apply the [local handoff rules](../../../../cli-rs/A2-INTEROP-INVENTORY.md#local-handoff) before opening legacy stores.
+
 ## Mirrors over synced docs tolerate unknown root keys
 
 Synced Mirrors use `ignoreUnknownProperties: true`; unknown roots must not block writes.

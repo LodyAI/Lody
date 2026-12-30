@@ -2306,3 +2306,221 @@ fn node_automation_ts_keys_slot_supersession_and_no_reuse_roundtrip() {
         "legacy completed/dropped rows must never enter actionable_receipts"
     );
 }
+
+#[test]
+fn legacy_operations_reopen_distinguishes_accepted_from_completed_and_conflicts_on_fingerprint() {
+    use lody_ports::{
+        AcceptOperationOutcome, AcceptOperationRequest, OperationItemRecord, OperationItemStatus,
+        OperationKind, OperationState,
+    };
+
+    let dir = TempDir::new().expect("tempdir");
+    let mid = "mach_a2_legacy_ops";
+    let ws = WorkspaceId("ws_a2_legacy_ops".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-00000000a201".to_string());
+    let other_sid = SessionId("00000000-0000-4000-8000-00000000a202".to_string());
+    let uid = UserId("u_a2_owner".to_string());
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), mid);
+
+    let item_json = |status: OperationItemStatus, target: &str, assistant: Option<&str>| {
+        serde_json::to_string(&vec![OperationItemRecord {
+            index: 0,
+            key: "session".to_string(),
+            status,
+            target_session_id: Some(target.to_string()),
+            user_turn_id: Some(format!("turn_{target}")),
+            assistant_turn_id: assistant.map(ToOwned::to_owned),
+            output_text: assistant.map(|_| "completed reply".to_string()),
+            error: None,
+            standalone: false,
+            input_durable: status != OperationItemStatus::Accepted,
+        }])
+        .expect("serialize item")
+    };
+    let completed_json = json!({
+        "type": "result",
+        "value": {
+            "items": [{
+                "status": "succeeded",
+                "target": { "sessionId": "child_done", "userTurnId": "turn_child_done" },
+                "assistantTurnId": "asst_done",
+                "output": { "text": "completed reply" }
+            }]
+        }
+    })
+    .to_string();
+
+    {
+        let ops_db = layout.operations_db();
+        std::fs::create_dir_all(ops_db.parent().expect("ops parent")).expect("mkdir ops");
+        let conn = Connection::open(&ops_db).expect("create legacy operations.sqlite3");
+        conn.execute_batch(NODE_OPERATIONS_DDL)
+            .expect("exec legacy operations DDL");
+        conn.execute(
+            "INSERT INTO orchestration_meta(key, value)
+             VALUES ('schema_version', '2'), ('inbox_sequence', '1')",
+            [],
+        )
+        .expect("seed meta");
+        for (op_id, fp, state, items_json, completion, finished_at) in [
+            (
+                "op_a2_accepted",
+                "fp_accepted",
+                "active",
+                item_json(OperationItemStatus::Accepted, "child_acc", None),
+                None,
+                None,
+            ),
+            (
+                "op_a2_completed",
+                "fp_completed",
+                "finished",
+                item_json(
+                    OperationItemStatus::Succeeded,
+                    "child_done",
+                    Some("asst_done"),
+                ),
+                Some(completed_json.as_str()),
+                Some("2026-10-01T00:01:00.000Z"),
+            ),
+            (
+                "op_a2_missing_terminal",
+                "fp_missing",
+                "finished",
+                item_json(OperationItemStatus::Accepted, "child_miss", None),
+                None,
+                None,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO operations(
+                   workspace_id, owner_machine_id, requester_session_id, requester_user_id,
+                   operation_id, kind, fingerprint, canonical_command_json, frozen_config_json,
+                   initiator_chain_depth, created_at, deadline_at, state, items_json,
+                   completion_json, finished_at
+                 ) VALUES (
+                   ?1, ?2, ?3, ?4, ?5, 'session_create', ?6, '{}', '{}',
+                   0, '2026-10-01T00:00:00.000Z', '2026-10-02T00:00:00.000Z', ?7, ?8, ?9, ?10
+                 )",
+                params![
+                    &ws.0,
+                    mid,
+                    &sid.0,
+                    &uid.0,
+                    op_id,
+                    fp,
+                    state,
+                    items_json,
+                    completion,
+                    finished_at,
+                ],
+            )
+            .expect("insert legacy operation");
+        }
+        conn.execute(
+            "INSERT INTO inbox_results(
+               sequence, workspace_id, session_id, user_id, operation_id, operation_kind,
+               source_turn_id, created_at, completed_at, chain_depth, completion_json,
+               automatic_eligible, claim, consumed, consumed_at
+             ) VALUES (
+               1, ?1, ?2, ?3, 'op_a2_completed', 'session_create',
+               NULL, '2026-10-01T00:00:00.000Z', '2026-10-01T00:01:00.000Z', 0,
+               ?4, 1, NULL, 0, NULL
+             )",
+            params![&ws.0, &sid.0, &uid.0, &completed_json],
+        )
+        .expect("seed unconsumed receipt");
+    }
+
+    let make_req = |op_id: &str, fp: &str| AcceptOperationRequest {
+        workspace_id: ws.clone(),
+        owner_machine_id: mid.to_string(),
+        requester_session_id: sid.clone(),
+        requester_user_id: uid.clone(),
+        operation_id: op_id.to_string(),
+        kind: OperationKind::SessionCreate,
+        fingerprint: fp.to_string(),
+        canonical_command_json: "{}".to_string(),
+        frozen_config_json: "{}".to_string(),
+        initiator_chain_depth: 0,
+        created_at_ms: 1_000,
+        deadline_at_ms: 61_000,
+        initial_items: Vec::new(),
+    };
+
+    let store = SqliteStore::open(layout.clone()).expect("open legacy operations.sqlite3");
+    assert!(
+        store
+            .get_operation_for_requester(&other_sid.0, "op_a2_accepted")
+            .expect("cross-session lookup")
+            .is_none()
+    );
+
+    // Unreturned active rows and finished rows missing terminal receipts must never auto-resend.
+    let active_ids: BTreeSet<String> = store
+        .list_active_operations()
+        .expect("list active operations")
+        .into_iter()
+        .map(|op| op.operation_id)
+        .collect();
+    assert_eq!(active_ids, BTreeSet::from(["op_a2_accepted".to_string()]));
+    let pending_ids: BTreeSet<String> = store
+        .pending_operation_receipts(&ws, mid)
+        .expect("pending receipts")
+        .into_iter()
+        .map(|op| op.operation_id)
+        .collect();
+    assert_eq!(pending_ids, BTreeSet::from(["op_a2_completed".to_string()]));
+
+    for (op_id, fp, expected_state, expected_completion) in [
+        (
+            "op_a2_accepted",
+            "fp_accepted",
+            OperationState::Active,
+            None,
+        ),
+        (
+            "op_a2_completed",
+            "fp_completed",
+            OperationState::Finished,
+            Some(completed_json.as_str()),
+        ),
+        (
+            "op_a2_missing_terminal",
+            "fp_missing",
+            OperationState::Finished,
+            None,
+        ),
+    ] {
+        match store
+            .accept_or_match_operation(&make_req(op_id, fp))
+            .expect("matching retry")
+        {
+            AcceptOperationOutcome::MatchedExisting(rec) => {
+                assert_eq!(rec.state, expected_state);
+                assert_eq!(rec.completion_json.as_deref(), expected_completion);
+            }
+            other => panic!("expected MatchedExisting for {op_id}, got {other:?}"),
+        }
+        assert!(matches!(
+            store
+                .accept_or_match_operation(&make_req(op_id, &format!("{fp}_tampered")))
+                .expect("conflicting retry"),
+            AcceptOperationOutcome::ReusedConflict
+        ));
+    }
+
+    drop(store);
+    let reopened = SqliteStore::open(layout).expect("reopen operations.sqlite3");
+    let (all_ops, _) = reopened
+        .list_operations_for_requester(&sid.0, None, 10, None)
+        .expect("list all ops after reopen");
+    assert_eq!(all_ops.len(), 3);
+    let missing = reopened
+        .get_operation_for_requester(&sid.0, "op_a2_missing_terminal")
+        .expect("get missing terminal")
+        .expect("missing terminal preserved");
+    assert_eq!(missing.state, OperationState::Finished);
+    assert!(missing.completion_json.is_none());
+    assert_eq!(missing.items[0].status, OperationItemStatus::Accepted);
+}

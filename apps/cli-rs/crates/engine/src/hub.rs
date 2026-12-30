@@ -287,6 +287,8 @@ pub struct LoroEngineHub {
     pub(crate) host_node_version: RwLock<Option<String>>,
     /// Workspaces/machines registered via `register_local_machine`, for capability republication.
     pub(crate) registered_machines: RwLock<BTreeSet<(WorkspaceId, String)>>,
+    /// Kept last so `RepoEngine` drops and releases `loro/files.lock` before releasing this lock.
+    local_writer_lock: Mutex<Option<crate::local_writer_lock::LocalWriterLock>>,
 }
 
 fn archive_machine_restore(root: &Path, ws: &WorkspaceId, bytes: &[u8]) -> std::io::Result<()> {
@@ -420,6 +422,8 @@ impl LoroEngineHub {
         machine_id: MachineId,
         external_at_rest: Option<Arc<dyn AtRestKeyProvider>>,
     ) -> PortResult<Arc<Self>> {
+        let local_writer_lock =
+            crate::local_writer_lock::LocalWriterLock::acquire_exclusive(data_dir)?;
         let root = data_dir.join("loro");
         let keyring = Arc::new(LodyKeyringProtector::new());
         let workspace_e2ee_lifecycle = Arc::new(RwLock::new(BTreeMap::new()));
@@ -487,6 +491,7 @@ impl LoroEngineHub {
             clock: RwLock::new(None),
             host_node_version: RwLock::new(None),
             registered_machines: RwLock::new(BTreeSet::new()),
+            local_writer_lock: Mutex::new(Some(local_writer_lock)),
         });
         hub.import_node_workspaces(data_dir);
         Ok(hub)
@@ -539,6 +544,7 @@ impl LoroEngineHub {
             clock: RwLock::new(None),
             host_node_version: RwLock::new(None),
             registered_machines: RwLock::new(BTreeSet::new()),
+            local_writer_lock: Mutex::new(None),
         })
     }
 
@@ -741,14 +747,22 @@ impl LoroEngineHub {
         &self.engine
     }
 
-    /// Flushes and closes namespace SQLite handles and releases `files.lock` for clean shutdown.
+    /// Terminal shutdown. Reopen a fresh hub to reacquire both locks before writing again.
+    /// Background owners can retain an Arc after storage has already been drained.
     pub async fn suspend_storage(&self) -> PortResult<()> {
-        drop(
-            self.engine
-                .suspend(SuspendOptions::default())
-                .await
-                .map_err(map_v2_err)?,
-        );
+        let report = self
+            .engine
+            .suspend(SuspendOptions::default())
+            .await
+            .map_err(map_v2_err)?;
+        let mut writer = self.local_writer_lock.lock();
+        if !report.all_storage_released || (writer.is_some() && !report.directory_lock_released) {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "repo engine has not released all storage during shutdown",
+            ));
+        }
+        drop(writer.take());
         Ok(())
     }
 

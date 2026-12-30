@@ -2,6 +2,7 @@ mod support;
 
 use crate::support::DisabledInbox;
 use crate::support::UnresolvedArtifacts;
+use lody_app::history_query::CliHistoryWindow;
 use lody_app::{
     AppQuery, AppResponse, ApplicationService, MAX_MCP_SESSION_HISTORY_CHARS,
     MAX_MCP_SESSION_HISTORY_TOKENS, McpSessionHistoryQuery, McpSessionReadOutcome,
@@ -166,6 +167,113 @@ async fn status_many_reports_machine_presence_and_respects_archive() {
         items[4]["value"]["actions"]["reason"]["code"],
         "SESSION_ARCHIVED"
     );
+}
+
+#[tokio::test]
+async fn cli_history_counts_visible_rows_and_resumes_before_the_raw_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, hub, workspace, caller) = fixture(dir.path());
+    let id = "cli-transcript";
+    seed_session(&hub, &workspace, id, "here", false);
+    let mut rows: Vec<_> = (0..54)
+        .map(|index| {
+            let item = if matches!(index, 0 | 3) {
+                json!({"type": "thought", "text": "internal"})
+            } else {
+                json!({"type": "text", "text": format!("line {index}")})
+            };
+            json!({
+                "id": format!("turn-{index}"), "role":"assistant",
+                "timestamp":"2025-10-09T08:53:20.000Z",
+                "items":[item]
+            })
+        })
+        .collect();
+    // A large answer in the middle may be omitted by MCP, never by CLI --all.
+    let full_text = "字".repeat(50_000);
+    rows[29]["items"][0]["text"] = json!(full_text);
+    hub.roost_replace_raw_entries(&workspace, id, &rows)
+        .unwrap();
+    let read = |window| {
+        let runtime = &runtime;
+        let caller = &caller;
+        let workspace_id = workspace.clone();
+        async move {
+            payload(
+                runtime
+                    .query_async(
+                        caller,
+                        AppQuery::CliSessionHistory {
+                            workspace_id,
+                            session_id: SessionId(id.into()),
+                            window,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            )
+        }
+    };
+
+    let tail = read(CliHistoryWindow::from_options(false, None, None).unwrap()).await;
+    assert_eq!(tail["total"], 52);
+    assert_eq!(tail["items"].as_array().unwrap().len(), 50);
+    assert_eq!(tail["items"][0]["index"], 4);
+    assert_eq!(tail["items"][49]["id"], "turn-53");
+    assert_eq!(tail["hasMore"], true);
+    let cursor = tail["nextCursor"].as_str().unwrap().to_string();
+    let oldest = read(CliHistoryWindow::from_options(false, Some(2), Some(cursor)).unwrap()).await;
+    assert_eq!(oldest["total"], 52);
+    assert_eq!(oldest["items"][0]["index"], 1);
+    assert_eq!(oldest["items"][1]["index"], 2);
+    assert_eq!(oldest["hasMore"], false);
+    assert!(oldest.get("nextCursor").is_none());
+
+    let all = read(CliHistoryWindow::All).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 52);
+    assert_eq!(all["hasMore"], false);
+    assert_eq!(all["items"][27]["text"], full_text);
+    let last = read(CliHistoryWindow::from_options(false, Some(1), None).unwrap()).await;
+    assert_eq!(last["items"].as_array().unwrap().len(), 1);
+    assert_eq!(last["items"][0]["id"], "turn-53");
+    assert_eq!(last["hasMore"], true);
+
+    let mcp = payload(
+        runtime
+            .query_async(
+                &caller,
+                AppQuery::McpGetSessionHistory {
+                    workspace_id: workspace.clone(),
+                    params: McpSessionHistoryQuery {
+                        session_id: Some(id.into()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(mcp["items"].as_array().unwrap().len(), 10);
+    assert!(mcp.get("total").is_none());
+    assert!(mcp.get("nextCursor").is_some());
+    let agent = VerifiedPrincipal::AgentSession {
+        workspace_id: workspace.clone(),
+        session_id: SessionId(id.into()),
+        machine_id: MachineId("here".into()),
+        account_id: Some(UserId("owner".into())),
+    };
+    let denied = runtime
+        .query_async(
+            &agent,
+            AppQuery::CliSessionHistory {
+                workspace_id: workspace,
+                session_id: SessionId(id.into()),
+                window: CliHistoryWindow::All,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.kind, lody_ports::PortErrorKind::Forbidden);
 }
 
 #[tokio::test]

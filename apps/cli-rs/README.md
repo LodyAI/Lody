@@ -12,14 +12,14 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/app` (`lody-app`) — Single application command/query interface and caller authorization (`enforce_command_policy` / `enforce_query_policy`) shared across CLI, MCP, local IPC, and remote RPC.
 - `crates/runtime` (`lody-runtime`) — Actor supervision, per-workspace event-driven Schedule & Automation deadline supervisors, automatic delivery of unconsumed delegated results to idle plaintext Loro sessions (including recovery on mount), host-owned managed background runs (`orphan_started_runs` interrupted recovery without duplicate spawn), resource leases, invoking-session owner verification, worktree `base_branch` preservation, per-turn workspace MCP selection alongside the built-in Lody mount, `portable-pty` session terminal manager, GitHub PR/actions HTTP poller client, and execution of `lody-kernel` actions against `lody-ports`.
 - `crates/entry` (`lody-entry`) — Pure protocol projections over `lody-app`: CLI commands (including `lody machine restore-id`), stateless `lody mcp-stdio` bridge over `/mcp-control`, local IPC (`probe`, `control` with `/project-control`, `worktree/*`, `/mcp-control`, and `/automation-control` routes, and `terminal.sock` NDJSON PTY server), in-process Streamable HTTP MCP server (`/mcp` projecting `VerifiedPrincipal::AgentSession` for `lody_schedule`, `lody_automation`, and `lody_catalog`), and remote RPC.
-- `crates/sqlite` (`lody-sqlite`) — Cross-process `FileStorageLease` (`fd-lock` + yield handoff), 5-tier `LocalMachineIdentityStore` (`credentials.json` v3, `machine-id`, host-fingerprint anchor, deterministic HMAC-SHA256, and offline `restore-id` backups), and single-owner Node-schema-compatible SQLite stores (`operations.sqlite3`, `schedules.sqlite` execution ledger `schedule_cursors` + `schedule_runs`, `pr-poller-state.sqlite3` with corrupt-DB self-healing, `automations/<sha256([machineId, workspaceId])>.sqlite` v4).
+- `crates/sqlite` (`lody-sqlite`) — Cross-process `FileStorageLease` (`fd-lock` + yield handoff), 5-tier `LocalMachineIdentityStore` (`credentials.json` v3, `machine-id`, host-fingerprint anchor, deterministic HMAC-SHA256, and offline `restore-id` backups), and single-owner Node-schema-compatible SQLite stores (`operations.sqlite3`, `schedules.sqlite` execution ledger `schedule_cursors` + `schedule_runs`, `pr-poller-state.sqlite3` with corrupt-DB self-healing, `automations/<sha256([machineId, workspaceId])>.sqlite` v5).
 - `crates/sandbox` (`lody-sandbox`) — Isolated QuickJS (`rquickjs`) CodeMode condition evaluator (`16 MiB` memory limit, `512 KiB` stack limit, interrupt deadline, `<= 32` host calls, `128 KiB` tool I/O bound, frozen `ctx.read` / unauthenticated `GET`/`HEAD` `ctx.fetch` / workdir-contained no-shell `ctx.exec`).
 - `crates/lody-agent` (`lody-agent`) — Machine-level agent runtime and Sorbet control surface (`AgentRuntimePort`, `AgentSessionHandle`, `SorbetControlPort`, `NodeSorbetControl`, `SorbetControlCommand`, `StoreMirrorSink`), `ACP over stdio` client (including `_lody/session/activity_update` v1, acknowledged `steering` capability negotiation & 3-state `Applied | NotApplied | Unknown` handshake, HTTP, stdio, and negotiated SSE `mcpServers` mounting, and isolated `_lody/session/archive` negotiation), process-group containment, and proxy-aware SHA-256 verified managed runtime artifact installer (`reqwest` + offline bundle).
 - `crates/worktree` (`lody-worktree`) — Git worktrees with preserved `base_branch`, lightweight git summary, paginated branch queries & guarded branch checkout, root-contained project/worktree file listing & reads (including binary image base64 previews), picker directory browsing & atomic folder creation, `SKILL.md` frontmatter & SHA-256 fingerprint scanning, host-side file path search ranking, `LTD1` v2 FastCDC + `gzip`/`zstd` content-addressed `TurnDiffStore` (`WorktreeBranch` with `git_diff_base_ref_candidates` vs `UncommittedOnly` scopes), and `.gitignore`-aware parallel file tree scanning (`ignore`).
 - `crates/engine` (`lody-engine`) — Official Rust `loro-repo-engine` / `flock-rs` / `loro` adapter implementations (`LoroEngineHub`, `RepoEngineClient`, `ExecutionIntentAuthority`, `FlockProjectStore`, `EngineScheduleRepo`, `RoostHistoryStore`, `data_plane`, `session_loro`, `session_read`, `agent_store`, and `workspace_bundle`).
 - `crates/backend` (`lody-backend`) — Connected and self-hosted implementations (`BackendProfile` auto-discovery, OIDC/CA, negotiated upload, artifact registry, SCM/tunnel, E2EE ledger/custody, Iroh).
 - `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
-- `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
+- `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff in both directions.
 
 ## Lody Next
 
@@ -28,6 +28,7 @@ The A1 experiment runs a conversation through the shared Rust SDK and service co
 - [`lody-client-sdk`](crates/lody-client-sdk/src/lib.rs) owns per-window call IDs, displayed pages, UTF-8 patch application, acknowledgements, refresh and clearing. Install one connection per authenticated window generation. Retire the old channel before processing a new generation. A failed observation drops its projection. Draft retention depends on display rights, including revocation, independently of that read failure.
 - [`lody-app-service`](crates/lody-app-service/src/lib.rs) owns authorization checks, local subscriptions, flow control and [input recovery decisions](crates/lody-app-service/src/delivery.rs). Hosts supply verified authority and a bounded local history lease. A busy refresh waits for a host timer. An unconfirmed refresh waits for renewed evidence on the same scope. Forward `RefreshError::Invalidated` immediately to every holder of the scope, using reserved control capacity even when the data queue is full.
 - Only the test harness links both crates. It supplies synthetic users, grants, receipt evidence and a local page. Real persistence, deduplication, scheduled retries, remote sync, cloud custody and the Desktop transport are later integration work. The browser comparison grants no access to keys or live workspaces.
+- The [A2 inventory](A2-INTEROP-INVENTORY.md) covers local data ownership, handoff and retry rules. Both local CLIs can read a running Rust daemon with `session history <id> --workspace local --limit 50 --json`. While `hasMore` is true, pass the returned `nextCursor` as `--cursor` to request older entries. The final page can be shorter than `total`. Keep the cursor scoped to its session. Use `--all` separately for bounded full reads.
 
 From the repository root with workspace dependencies installed, the following commands cover the portable path. Install the matching `wasm-bindgen` CLI from the version in the service manifest and a Playwright Chromium build, or set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to a local Chromium executable.
 
@@ -394,3 +395,18 @@ LODY_CONFORMANCE_BASELINE_BIN="node apps/cli/dist/index.js" \
 LODY_CONFORMANCE_CANDIDATE_BIN="apps/cli-rs/target/debug/lody" \
   cargo test --manifest-path apps/cli-rs/Cargo.toml -p lody-conformance
 ```
+
+### Local history handoff
+
+From the repository root, use absolute paths for both targets. The harness runs in temporary projects. This scenario starts Rust, checks both CLI pagers, opens the same data in Node, continues the conversation in Rust and checks all three turns in Node.
+
+```sh
+VITE_LODY_PLATFORM=local LODY_E2E=1 pnpm --dir apps/cli run dev:build
+cargo build --locked --manifest-path apps/cli-rs/Cargo.toml -p lody
+LODY_CONFORMANCE_BASELINE_BIN="node $PWD/apps/cli/dist-dev/index.js" \
+LODY_CONFORMANCE_CANDIDATE_BIN="$PWD/apps/cli-rs/target/debug/lody" \
+  cargo test --locked --manifest-path apps/cli-rs/Cargo.toml -p lody-conformance \
+  --test conformance rust_first_shared_data_dir_handoff -- --ignored --exact
+```
+
+The [Node-first journey](parity-e2e/local-workspace-legacy.e2e.mts) covers Loro and Roost histories, attachments, replaced history, restart after an interrupted reply, and continuation across both engines. Set `LODY_PARITY_LEGACY_NODE_ENTRY` to the absolute path of an earlier build’s `apps/cli/dist-dev/index.js` to create the store with that version and reopen it for another turn after handoff. The current Node daemon must import the Rust changes once before rolling back.

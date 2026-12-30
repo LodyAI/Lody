@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::error_map;
 use crate::ipc::{ServerState, check_token, write_private_file_atomic};
 use crate::startup_workspaces::local_identity_user_id;
-use crate::workspace_move::{self, MoveView};
+use crate::workspace_move::{self, MoveFileStatus, MoveView};
 
 #[derive(Deserialize)]
 #[serde(
@@ -158,9 +158,94 @@ fn is_default_local_catalog_row(row: &Value) -> bool {
     let Some(id) = row.get("workspaceId").and_then(Value::as_str) else {
         return false;
     };
-    is_local_workspace_id(id)
-        && row.get("state").and_then(Value::as_str).unwrap_or("active") == "active"
-        && row.get("slug").and_then(Value::as_str) != Some(id)
+    let active = match row.get("state") {
+        None => true,
+        Some(Value::String(state)) => state == "active",
+        Some(_) => false,
+    };
+    is_local_workspace_id(id) && active && row.get("slug").and_then(Value::as_str) != Some(id)
+}
+
+/// Resolve the data-directory workspace only. A cloud slug, a folder or an
+/// ambiguous default must never expand the scope of a local session lookup.
+pub(crate) fn default_session_scope(
+    data_dir: &Path,
+    machine_id: &str,
+) -> Option<(WorkspaceId, UserId)> {
+    if machine_id.trim().is_empty() {
+        return None;
+    }
+    let catalog = read_catalog(&data_dir.join("workspace-catalog.json"))?;
+    match catalog.pointer("/machine/machineId") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(mid)) if mid.trim() == machine_id => {}
+        Some(_) => return None,
+    }
+    let rows = catalog["workspaces"].as_array()?;
+    let candidates: Vec<(&str, &Value)> = rows
+        .iter()
+        .filter_map(|row| {
+            let id = row.get("workspaceId").and_then(Value::as_str)?;
+            if row.get("slug").and_then(Value::as_str) != Some("local")
+                || !is_local_workspace_id(id)
+                || row.get("state").and_then(Value::as_str) != Some("active")
+                || row.get("role").and_then(Value::as_str) != Some("owner")
+                || !row["remoteMissingAt"].is_null()
+                || row
+                    .pointer("/machine/machineId")
+                    .is_some_and(|mid| mid != machine_id)
+                || !row["memberAccessSnapshots"].is_null()
+                || !lody_ports::is_cached_plaintext_catalog_workspace(row)
+                || lody_ports::classify_catalog_top_level_e2ee(&catalog, id)
+                    == lody_ports::CatalogE2eeEvidence::WorkspaceSpecific
+            {
+                return None;
+            }
+            Some((id, row))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let identity = read_catalog(&data_dir.join("local-identity.json"))?;
+    let owner = lody_ports::local_identity_user_id(&identity)?;
+    let mut selected: Option<&str> = None;
+    for (id, row) in candidates {
+        match workspace_move::status(data_dir, id) {
+            MoveFileStatus::Moved => continue,
+            MoveFileStatus::Invalid => return None,
+            MoveFileStatus::None | MoveFileStatus::Copying => {}
+        }
+        let evidence =
+            crate::startup_workspaces::classify_disk_e2ee_catalog_or_binding(data_dir, id);
+        if !lody_ports::allows_cached_plaintext_catalog_workspace(&catalog, row, id, evidence) {
+            continue;
+        }
+        // Node records an owner access check even for a purely local session.
+        // Use it only as a consistency check. Scheduling has a separate authorization policy.
+        let access = &row["accessSnapshot"];
+        if !access.is_null()
+            && (access["ownerUserId"].as_str() != Some(owner)
+                || access["verifiedAt"].as_str().is_none_or(str::is_empty))
+        {
+            return None;
+        }
+        if selected.is_some() {
+            return None;
+        }
+        selected = Some(id);
+    }
+    let selected_id = selected?;
+    if rows
+        .iter()
+        .filter(|row| row.get("workspaceId").and_then(Value::as_str) == Some(selected_id))
+        .count()
+        != 1
+    {
+        return None;
+    }
+    let id = WorkspaceId(selected_id.to_owned());
+    Some((id, UserId(owner.to_owned())))
 }
 
 /// Ensures an unauthenticated daemon always exposes a default data-dir local workspace in
@@ -233,7 +318,7 @@ pub(crate) fn ensure_local_catalog(
             && row
                 .get("workspaceId")
                 .and_then(Value::as_str)
-                .is_some_and(|id| !workspace_move::view(data_dir, id).is_some_and(|v| v.is_moved()))
+                .is_some_and(|id| !workspace_move::is_moved(data_dir, id))
     });
     if has_active_default {
         return;
@@ -489,6 +574,108 @@ mod tests {
             serde_json::to_vec(&json!({ "workspaces": rows })).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn local_session_alias_uses_only_one_active_owned_data_dir_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let catalog = tmp.path().join("workspace-catalog.json");
+        fs::write(
+            tmp.path().join("local-identity.json"),
+            br#"{"userId":"local:owner"}"#,
+        )
+        .unwrap();
+        let resolve = || default_session_scope(tmp.path(), "m");
+        let row = |id: &str, slug: &str| json!({"workspaceId":id,"slug":slug,"state":"active","role":"owner"});
+        let mut rows = vec![row("cloud", "local"), row("lw_folder", "lw_folder")];
+        write_catalog(&catalog, json!(rows));
+        assert_eq!(resolve(), None);
+
+        rows.push(row("lw_old", "local"));
+        rows.push(row("lw_current", "local"));
+        write_catalog(&catalog, json!(rows));
+        assert_eq!(resolve(), None);
+        write_move(tmp.path(), "lw_old", "moved");
+        assert_eq!(
+            resolve(),
+            Some((
+                WorkspaceId("lw_current".into()),
+                UserId("local:owner".into())
+            ))
+        );
+
+        let mut cached = row("lw_current", "local");
+        cached["accessSnapshot"] = json!({
+            "ownerUserId":"local:owner", "verifiedAt":"2026-01-01T00:00:00.000Z"
+        });
+        write_catalog(&catalog, json!([cached]));
+        assert_eq!(
+            resolve(),
+            Some((
+                WorkspaceId("lw_current".into()),
+                UserId("local:owner".into())
+            ))
+        );
+
+        for (key, value) in [
+            (
+                "accessSnapshot",
+                json!({"ownerUserId":"local:other","verifiedAt":"2026-01-01T00:00:00.000Z"}),
+            ),
+            ("accessSnapshot", json!({"ownerUserId":"local:owner"})),
+            ("memberAccessSnapshots", json!([])),
+            ("machine", json!({"machineId":"different"})),
+            ("state", json!("disabled")),
+            ("state", json!(123)),
+            ("role", json!("member")),
+            ("remoteMissingAt", json!(1)),
+            ("contentMode", json!("e2ee")),
+        ] {
+            let mut candidate = row("lw_current", "local");
+            candidate[key] = value;
+            write_catalog(&catalog, json!([candidate]));
+            assert_eq!(resolve(), None, "{key}");
+        }
+
+        write_catalog(
+            &catalog,
+            json!([row("lw_current", "local"), row("lw_current", "lw_current")]),
+        );
+        assert_eq!(resolve(), None);
+
+        fs::write(
+            &catalog,
+            serde_json::to_vec(&json!({
+                "machine": { "machineId": "other" },
+                "workspaces": [row("lw_current", "local")]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resolve(), None);
+
+        write_catalog(&catalog, json!([row("lw_current", "local")]));
+        let move_file = tmp.path().join("workspace-moves/lw_current.json");
+        fs::write(&move_file, b"{").unwrap();
+        assert_eq!(resolve(), None);
+        fs::remove_file(&move_file).unwrap();
+
+        fs::write(
+            tmp.path().join("workspace-catalog.json.e2ee-invalid"),
+            b"{}",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(),
+            Some((
+                WorkspaceId("lw_current".into()),
+                UserId("local:owner".into())
+            ))
+        );
+        let binding_dir = tmp.path().join("e2ee/acc/lw_current");
+        fs::create_dir_all(&binding_dir).unwrap();
+        fs::write(binding_dir.join("binding.json"), b"{}").unwrap();
+        assert_eq!(resolve(), None);
     }
 
     #[test]

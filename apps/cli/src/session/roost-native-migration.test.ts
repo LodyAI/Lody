@@ -30,13 +30,17 @@ import {
 } from '@lody/shared/node/native-encrypted-workspace';
 import { getDefaultLogger } from '@/utils/logger';
 import { encodeRoostContentText } from './roost-history-port';
-import { ROOST_HISTORY_GENERATION_NEXT_KEY } from './roost-history-generation';
+import {
+  ROOST_HISTORY_GENERATION_NEXT_KEY,
+  RoostHistoryGeneration,
+} from './roost-history-generation';
 import {
   assertLegacyRoostMigrationReady,
   discoverLegacyRoostStreamIds,
   exportLegacyTurnUpdatesAdaptive,
   exportNativeRoostStreamsToLegacy,
   importLegacyRoostStreams,
+  mergeRustRoostIntoLegacy,
 } from './roost-native-migration';
 import { RepoRoostNativeClient } from './roost-native-repo-adapter';
 import { nativeRoostOwnerFromLegacySeed } from '@lody/shared/node/native-roost-client';
@@ -857,6 +861,501 @@ describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real 
     expect(readU.kind).toBe('found');
     if (readU.kind === 'found') {
       expect(readU.turn.contentJson).toContain('CHILD_AFTER_BIG_PARENT_U');
+    }
+  }, 60_000);
+
+  it('imports Rust turns into the active local generation once, without reviving retired history', async () => {
+    const host = await openRealNativeHost('rust-local');
+    const dir = await mkdtemp(join(tmpdir(), 'lody-rust-handoff-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const workspaceId = 'lw_test' as WorkspaceId;
+    const roostDbPath = join(dir, 'history.sqlite3');
+    const owner = await loadRoostOwnerLegacy(roostDbPath);
+    const open = () =>
+      new RoostNativeClient({
+        dbPath: roostDbPath,
+        owner: owner.ownerId,
+        allowedOwners: 'any',
+        maxQueuedRequests: 32,
+        maxQueuedBytes: 40 * 1024 * 1024,
+      });
+    const sessionId = 'synthetic' as SessionId;
+    const streamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+    const before = open();
+    let active: string;
+    try {
+      await before.ready;
+      const generation = new RoostHistoryGeneration(before, owner.ownerId, sessionId, workspaceId);
+      await generation.replace([], 'replace-for-handoff');
+      active = generation.observationStream;
+      expect(active).not.toBe(streamId);
+    } finally {
+      await before.close();
+    }
+    const rust = new RepoRoostNativeClient(
+      host.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(new Uint8Array(32).fill(0x73))
+    );
+    cleanups.push(() => rust.closeAsync());
+    const source = rust.stream(streamId);
+    const result = await source.create([], encodeRoostContentText('written on Rust'));
+    const id = result.updates[0]!.turnId;
+    await source.seal(id, 1n);
+    const merge = (id: string) =>
+      mergeRustRoostIntoLegacy({
+        client: host.client,
+        workspaceId,
+        streamIds: [id],
+        roostDbPath,
+      });
+    await expect(merge('lw_elsewhere:sh:synthetic')).rejects.toThrow('Invalid local session');
+    await merge(streamId);
+    await merge(streamId);
+    const after = open();
+    try {
+      await after.ready;
+      const generation = new RoostHistoryGeneration(after, owner.ownerId, sessionId, workspaceId);
+      await generation.resolve();
+      expect(generation.observationStream).toBe(active);
+      const read = await generation.host.readTurn(id);
+      expect(read.kind).toBe('found');
+      if (read.kind === 'found') {
+        expect(read.turn.contentJson).toContain('written on Rust');
+        expect(read.turn.sealed).not.toBeNull();
+      }
+      expect((await after.stream(streamId).readTurnHeader(id)).kind).toBe('notFound');
+    } finally {
+      await after.close();
+    }
+  });
+
+  it('deduplicates repeated streamIds, follows multi-hop generations without reviving retired history, and handles adaptive frame-budget batching', async () => {
+    const host = await openRealNativeHost('rust-local-gen-batch');
+    const dir = await mkdtemp(join(tmpdir(), 'lody-rust-handoff-batch-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const workspaceId = 'lw_test_merge' as WorkspaceId;
+    const roostDbPath = join(dir, 'history.sqlite3');
+    const owner = await loadRoostOwnerLegacy(roostDbPath);
+    const open = () =>
+      new RoostNativeClient({
+        dbPath: roostDbPath,
+        owner: owner.ownerId,
+        allowedOwners: 'any',
+        maxQueuedRequests: 32,
+        maxQueuedBytes: 40 * 1024 * 1024,
+      });
+
+    const sessionA = 'gen-chain' as SessionId;
+    const sessionB = 'second' as SessionId;
+    const streamA = getLoroSessionHistoryStreamId(workspaceId, sessionA);
+    const streamB = getLoroSessionHistoryStreamId(workspaceId, sessionB);
+
+    const before = open();
+    let retiredRootTurnId: Uint8Array;
+    let retiredRootBatch: Uint8Array;
+    let retiredEditableId: Uint8Array;
+    let retiredEditableBatch: Uint8Array;
+    let retiredGen1TurnId: Uint8Array;
+    let gen1: string;
+    let gen2: string;
+    try {
+      await before.ready;
+      const rootCreated = await before
+        .stream(streamA)
+        .create([], encodeRoostContentText('retired-root-turn'));
+      const rootId = rootCreated.updates[0]?.turnId;
+      if (!rootId) throw new Error('expected retired root turn id');
+      retiredRootTurnId = rootId;
+      await before.stream(streamA).seal(retiredRootTurnId, 1n);
+      retiredRootBatch = await before.stream(streamA).exportUpdates(retiredRootTurnId, 0n, 16n);
+
+      const editableCreated = await before
+        .stream(streamA)
+        .create([], encodeRoostContentText('retired-editable-turn'));
+      const editId = editableCreated.updates[0]?.turnId;
+      if (!editId) throw new Error('expected retired editable turn id');
+      retiredEditableId = editId;
+      retiredEditableBatch = await before.stream(streamA).exportUpdates(retiredEditableId, 0n, 16n);
+
+      const generation = new RoostHistoryGeneration(before, owner.ownerId, sessionA, workspaceId);
+      await generation.replace([], 'replace-hop-1');
+      gen1 = generation.observationStream;
+
+      const gen1Created = await before
+        .stream(gen1)
+        .create([], encodeRoostContentText('retired-gen1-turn'));
+      const g1Id = gen1Created.updates[0]?.turnId;
+      if (!g1Id) throw new Error('expected retired gen1 turn id');
+      retiredGen1TurnId = g1Id;
+      await before.stream(gen1).seal(retiredGen1TurnId, 1n);
+
+      await generation.replace([], 'replace-hop-2');
+      gen2 = generation.observationStream;
+      expect(gen2).not.toBe(streamA);
+      expect(gen2).not.toBe(gen1);
+    } finally {
+      await before.close();
+    }
+
+    const rust = new RepoRoostNativeClient(
+      host.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(new Uint8Array(32).fill(0x76))
+    );
+    cleanups.push(() => rust.closeAsync());
+
+    // Simulate Rust having read the retired root turn before Node rotated generations.
+    await host.client.createRoom(workspaceId, { kind: 'roost_stream', id: streamA }, 'plaintext');
+    await host.client.importRoomState(
+      workspaceId,
+      { kind: 'roost_stream', id: streamA },
+      { updates: [retiredRootBatch], enqueueOutbox: false }
+    );
+
+    const sourceA = rust.stream(streamA);
+    const createdA = await sourceA.create([], JSON.stringify({ text: 'chunk-0' }));
+    const turnAId = createdA.updates[0]?.turnId;
+    if (!turnAId) throw new Error('expected turnA id');
+    for (let i = 1; i <= 5; i += 1) {
+      await sourceA.edit(turnAId, BigInt(i), [
+        { kind: 'appendText', path: [{ key: 'text' }], text: `-${i}` },
+      ]);
+    }
+    await sourceA.seal(turnAId, 6n);
+
+    const sourceB = rust.stream(streamB);
+    const createdB = await sourceB.create([], encodeRoostContentText('stream-b-turn'));
+    const turnBId = createdB.updates[0]?.turnId;
+    if (!turnBId) throw new Error('expected turnB id');
+    await sourceB.seal(turnBId, 1n);
+
+    const headersReadCounts = new Map<string, number>();
+    const exportLimitsA: number[] = [];
+    const origRoostRead = host.client.roostRead.bind(host.client);
+    const observedClient = new Proxy(host.client, {
+      get(target, prop, receiver) {
+        if (prop === 'roostRead') {
+          return async (
+            ns: string,
+            room: { kind: string; id: string },
+            query: { kind: string; limit?: number }
+          ) => {
+            if (query.kind === 'headers') {
+              headersReadCounts.set(room.id, (headersReadCounts.get(room.id) ?? 0) + 1);
+            }
+            if (
+              query.kind === 'export_updates' &&
+              room.id === streamA &&
+              typeof query.limit === 'number'
+            ) {
+              exportLimitsA.push(query.limit);
+              if (query.limit > 2) {
+                const { RepoRpcError } = await import('@loro-dev/loro-repo-client');
+                throw new RepoRpcError(
+                  'invalid_patch',
+                  'Roost result exceeds frame budget; select a smaller batch'
+                );
+              }
+            }
+            return origRoostRead(ns, room as never, query as never);
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    }) as NativeRoostRepoClient;
+
+    const firstHistory: string[] = [];
+    const firstImported = await mergeRustRoostIntoLegacy({
+      client: observedClient,
+      workspaceId,
+      roostDbPath,
+      streamIds: [streamA, streamA, streamB, streamA],
+      onHistory: (id) => firstHistory.push(id),
+    });
+    expect(firstImported).toBe(2);
+    expect(firstHistory).toEqual([streamA, streamB]);
+    // Multi-generation streamA does a verify pass then a streaming import pass; single-gen streamB reads once.
+    expect(headersReadCounts.get(streamA)).toBe(2);
+    expect(headersReadCounts.get(streamB)).toBe(1);
+    expect(exportLimitsA.some((l) => l > 2)).toBe(true);
+    expect(exportLimitsA.some((l) => l <= 2)).toBe(true);
+
+    // Re-running on already merged streams stays idempotent.
+    expect(
+      await mergeRustRoostIntoLegacy({
+        client: host.client,
+        workspaceId,
+        roostDbPath,
+        streamIds: [streamA, streamB],
+      })
+    ).toBe(2);
+
+    // Diverging a retired turn on Rust must reject the stream without advancing gen2 or losing source.
+    await host.client.importRoomState(
+      workspaceId,
+      { kind: 'roost_stream', id: streamA },
+      { updates: [retiredEditableBatch], enqueueOutbox: false }
+    );
+    const rustNodeOwner = new RepoRoostNativeClient(host.client, workspaceId, owner);
+    cleanups.push(() => rustNodeOwner.closeAsync());
+    await rustNodeOwner.stream(streamA).seal(retiredEditableId, 1n);
+    const blockedCreated = await sourceA.create([], encodeRoostContentText('blocked-after-div'));
+    const blockedNewTurnId = blockedCreated.updates[0]?.turnId;
+    if (!blockedNewTurnId) throw new Error('expected blocked new turn id');
+    const divHistory: string[] = [];
+    await expect(
+      mergeRustRoostIntoLegacy({
+        client: host.client,
+        workspaceId,
+        roostDbPath,
+        streamIds: [streamA],
+        onHistory: (id) => divHistory.push(id),
+      })
+    ).rejects.toThrow('diverges from retired generation');
+    expect(divHistory).toEqual([]);
+    expect((await sourceA.readTurnHeader(blockedNewTurnId)).kind).toBe('found');
+
+    const after = open();
+    try {
+      await after.ready;
+      const generation = new RoostHistoryGeneration(after, owner.ownerId, sessionA, workspaceId);
+      await generation.resolve();
+      expect(generation.observationStream).toBe(gen2);
+
+      const readA = await after.stream(gen2).readTurn(turnAId);
+      expect(readA.kind).toBe('found');
+      if (readA.kind === 'found') {
+        expect(readA.turn.nextSeq).toBe(7n);
+        expect(readA.turn.sealed).not.toBeNull();
+        expect(readA.turn.contentJson).toContain('chunk-0-1-2-3-4-5');
+      }
+      expect((await after.stream(gen2).readTurnHeader(retiredRootTurnId)).kind).toBe('notFound');
+      expect((await after.stream(gen2).readTurnHeader(retiredEditableId)).kind).toBe('notFound');
+      expect((await after.stream(gen2).readTurnHeader(blockedNewTurnId)).kind).toBe('notFound');
+      expect((await after.stream(gen2).readTurnHeader(retiredGen1TurnId)).kind).toBe('notFound');
+      expect((await after.stream(streamA).readTurnHeader(turnAId)).kind).toBe('notFound');
+      expect((await after.stream(gen1).readTurnHeader(turnAId)).kind).toBe('notFound');
+
+      const readB = await after.stream(streamB).readTurn(turnBId);
+      expect(readB.kind).toBe('found');
+      if (readB.kind === 'found') {
+        expect(readB.turn.sealed).not.toBeNull();
+        expect(readB.turn.contentJson).toContain('stream-b-turn');
+      }
+    } finally {
+      await after.close();
+    }
+  }, 60_000);
+
+  it('isolates per-stream failures when onStreamError is provided, throws otherwise, and skips empty input', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lody-rust-handoff-err-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const workspaceId = 'lw_test_iso' as WorkspaceId;
+    const emptyDbPath = join(dir, 'empty.sqlite3');
+
+    expect(
+      await mergeRustRoostIntoLegacy({
+        client: {} as NativeRoostRepoClient,
+        workspaceId,
+        roostDbPath: emptyDbPath,
+        streamIds: [],
+      })
+    ).toBe(0);
+    await expect(readFile(emptyDbPath)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const fatalErrors: Array<{ streamId: string; error: unknown }> = [];
+    await expect(
+      mergeRustRoostIntoLegacy({
+        client: {} as NativeRoostRepoClient,
+        workspaceId,
+        roostDbPath: emptyDbPath,
+        streamIds: [getLoroSessionHistoryStreamId(workspaceId, 'any' as SessionId)],
+        onStreamError: (streamId, error) => fatalErrors.push({ streamId, error }),
+      })
+    ).rejects.toThrow('Missing native Roost support');
+    expect(fatalErrors).toEqual([]);
+
+    await expect(
+      mergeRustRoostIntoLegacy({
+        client: {} as NativeRoostRepoClient,
+        workspaceId: 'ws-cloud',
+        roostDbPath: emptyDbPath,
+        streamIds: [],
+        onStreamError: (streamId, error) => fatalErrors.push({ streamId, error }),
+      })
+    ).rejects.toThrow('Expected a local workspace');
+
+    const host = await openRealNativeHost('rust-local-isolation');
+    const roostDbPath = join(dir, 'history.sqlite3');
+    const owner = await loadRoostOwnerLegacy(roostDbPath);
+    const open = () =>
+      new RoostNativeClient({
+        dbPath: roostDbPath,
+        owner: owner.ownerId,
+        allowedOwners: 'any',
+        maxQueuedRequests: 32,
+        maxQueuedBytes: 40 * 1024 * 1024,
+      });
+
+    const streamGoodBefore = getLoroSessionHistoryStreamId(workspaceId, 'good-before' as SessionId);
+    const streamGoodAfter = getLoroSessionHistoryStreamId(workspaceId, 'good-after' as SessionId);
+    const streamBrokenGen = getLoroSessionHistoryStreamId(workspaceId, 'broken-gen' as SessionId);
+    const streamMissingRoom = getLoroSessionHistoryStreamId(
+      workspaceId,
+      'missing-room' as SessionId
+    );
+    const streamRejectedFrame = getLoroSessionHistoryStreamId(
+      workspaceId,
+      'rejected-frame' as SessionId
+    );
+    const invalidWrongWs = 'lw_other:sh:bad';
+    const invalidGenId = `${streamGoodBefore}:generation:retired`;
+
+    // Point broken-gen's root generation pointer to a missing turn so resolve() fails closed.
+    const before = open();
+    try {
+      await before.ready;
+      await before
+        .stream(streamBrokenGen)
+        .compareAndWriteIndex(
+          [{ ...ROOST_HISTORY_GENERATION_NEXT_KEY, value: null }],
+          [{ ...ROOST_HISTORY_GENERATION_NEXT_KEY, value: new Uint8Array(16).fill(0xee) }]
+        );
+    } finally {
+      await before.close();
+    }
+
+    const rust = new RepoRoostNativeClient(
+      host.client,
+      workspaceId,
+      nativeRoostOwnerFromLegacySeed(new Uint8Array(32).fill(0x77))
+    );
+    cleanups.push(() => rust.closeAsync());
+
+    const writeSealed = async (streamId: string, text: string): Promise<Uint8Array> => {
+      const s = rust.stream(streamId);
+      const created = await s.create([], encodeRoostContentText(text));
+      const tid = created.updates[0]?.turnId;
+      if (!tid) throw new Error(`expected turn id for ${streamId}`);
+      await s.seal(tid, 1n);
+      return tid;
+    };
+
+    const goodBeforeTurnId = await writeSealed(streamGoodBefore, 'good-before');
+    const goodAfterTurnId = await writeSealed(streamGoodAfter, 'good-after');
+    const brokenGenTurnId = await writeSealed(streamBrokenGen, 'should-not-revive-root');
+    await writeSealed(streamRejectedFrame, 'will-be-corrupted');
+
+    const origRoostRead = host.client.roostRead.bind(host.client);
+    const faultClient = new Proxy(host.client, {
+      get(target, prop, receiver) {
+        if (prop === 'roostRead') {
+          return async (
+            ns: string,
+            room: { kind: string; id: string },
+            query: { kind: string }
+          ) => {
+            if (room.id === streamRejectedFrame && query.kind === 'export_updates') {
+              return {
+                txId: 0,
+                roomTxId: 0,
+                value: { data: { batch_b64: Buffer.from('not-a-roost-frame').toString('base64') } },
+              };
+            }
+            return origRoostRead(ns, room as never, query as never);
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    }) as NativeRoostRepoClient;
+
+    // Without onStreamError, each failure mode throws immediately.
+    await expect(
+      mergeRustRoostIntoLegacy({
+        client: faultClient,
+        workspaceId,
+        roostDbPath,
+        streamIds: [invalidGenId],
+      })
+    ).rejects.toThrow('Invalid local session history stream');
+    await expect(
+      mergeRustRoostIntoLegacy({
+        client: faultClient,
+        workspaceId,
+        roostDbPath,
+        streamIds: [streamBrokenGen],
+      })
+    ).rejects.toThrow('Roost history activation is unavailable');
+    await expect(
+      mergeRustRoostIntoLegacy({
+        client: faultClient,
+        workspaceId,
+        roostDbPath,
+        streamIds: [streamMissingRoom],
+      })
+    ).rejects.toThrow();
+    await expect(
+      mergeRustRoostIntoLegacy({
+        client: faultClient,
+        workspaceId,
+        roostDbPath,
+        streamIds: [streamRejectedFrame],
+      })
+    ).rejects.toThrow();
+
+    // With onStreamError, bad streams are reported once each without blocking healthy streams.
+    const errors: Array<{ streamId: string; error: unknown }> = [];
+    const imported = await mergeRustRoostIntoLegacy({
+      client: faultClient,
+      workspaceId,
+      roostDbPath,
+      streamIds: [
+        streamGoodBefore,
+        invalidWrongWs,
+        invalidGenId,
+        streamBrokenGen,
+        streamMissingRoom,
+        streamMissingRoom,
+        streamRejectedFrame,
+        streamGoodAfter,
+      ],
+      onStreamError: (streamId, error) => errors.push({ streamId, error }),
+    });
+    expect(imported).toBe(2);
+    expect(errors.map((entry) => entry.streamId)).toEqual([
+      invalidWrongWs,
+      invalidGenId,
+      streamBrokenGen,
+      streamMissingRoom,
+      streamRejectedFrame,
+    ]);
+
+    const after = open();
+    try {
+      await after.ready;
+      const beforeTurn = await after.stream(streamGoodBefore).readTurn(goodBeforeTurnId);
+      expect(beforeTurn.kind).toBe('found');
+      if (beforeTurn.kind === 'found') {
+        expect(beforeTurn.turn.contentJson).toContain('good-before');
+        expect(beforeTurn.turn.sealed).not.toBeNull();
+      }
+      const afterTurn = await after.stream(streamGoodAfter).readTurn(goodAfterTurnId);
+      expect(afterTurn.kind).toBe('found');
+      if (afterTurn.kind === 'found') {
+        expect(afterTurn.turn.contentJson).toContain('good-after');
+        expect(afterTurn.turn.sealed).not.toBeNull();
+      }
+      // Broken generation must never fall back to writing into the retired root stream.
+      expect((await after.stream(streamBrokenGen).readTurnHeader(brokenGenTurnId)).kind).toBe(
+        'notFound'
+      );
+      expect(await after.stream(streamMissingRoom).turnHeadersAfter(null, 10n)).toEqual([]);
+      expect(await after.stream(streamRejectedFrame).turnHeadersAfter(null, 10n)).toEqual([]);
+    } finally {
+      await after.close();
     }
   }, 60_000);
 

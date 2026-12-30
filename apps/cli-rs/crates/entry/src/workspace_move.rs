@@ -28,6 +28,14 @@ enum MoveState {
     Moved,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveFileStatus {
+    None,
+    Copying,
+    Moved,
+    Invalid,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MoveFile {
@@ -106,7 +114,7 @@ pub(crate) fn start(
     source: WorkspaceId,
     target: &WorkspaceId,
 ) -> PortResult<()> {
-    if !is_local_workspace_id(&source.0) || is_local_workspace_id(&target.0) {
+    if !is_valid_local_source_id(&source.0) || is_local_workspace_id(&target.0) {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
             "a local workspace can only move to a cloud workspace",
@@ -156,6 +164,28 @@ pub(crate) fn view(data_dir: &Path, source: &str) -> Option<MoveView> {
     Some(MoveView { file, uploaded })
 }
 
+/// Reading a session only needs the move decision, never the file upload inventory.
+pub(crate) fn status(data_dir: &Path, source: &str) -> MoveFileStatus {
+    if !is_valid_local_source_id(source) {
+        return MoveFileStatus::Invalid;
+    }
+    match fs::read(move_path(data_dir, source)) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => MoveFileStatus::None,
+        Err(_) => MoveFileStatus::Invalid,
+        Ok(raw) => match serde_json::from_slice::<MoveFile>(&raw) {
+            Ok(file) => match file.state {
+                MoveState::Copying => MoveFileStatus::Copying,
+                MoveState::Moved => MoveFileStatus::Moved,
+            },
+            Err(_) => MoveFileStatus::Invalid,
+        },
+    }
+}
+
+pub(crate) fn is_moved(data_dir: &Path, source: &str) -> bool {
+    status(data_dir, source) == MoveFileStatus::Moved
+}
+
 /// The workspace a new install starts with. Its id is the same every time, until that
 /// workspace has moved to the cloud: then the next one takes its place.
 pub(crate) fn default_workspace_id(data_dir: &Path, machine_id: &str) -> String {
@@ -163,7 +193,7 @@ pub(crate) fn default_workspace_id(data_dir: &Path, machine_id: &str) -> String 
     let mut generation = 1;
     loop {
         let id = format!("lw_{}", derive_local_hex_id(&domain, machine_id));
-        if read(data_dir, &id).is_none_or(|file| file.state != MoveState::Moved) {
+        if !is_moved(data_dir, &id) {
             return id;
         }
         generation += 1;
@@ -273,6 +303,14 @@ async fn step(
     Ok(true)
 }
 
+fn is_valid_local_source_id(source: &str) -> bool {
+    is_local_workspace_id(source)
+        && source.len() <= 128
+        && source
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn move_path(data_dir: &Path, source: &str) -> PathBuf {
     data_dir
         .join("workspace-moves")
@@ -285,6 +323,9 @@ fn goes_to(st: &ServerState, source: &WorkspaceId, target: &WorkspaceId) -> bool
 }
 
 fn read(data_dir: &Path, source: &str) -> Option<MoveFile> {
+    if !is_valid_local_source_id(source) {
+        return None;
+    }
     serde_json::from_slice(&fs::read(move_path(data_dir, source)).ok()?).ok()
 }
 

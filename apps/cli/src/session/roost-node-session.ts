@@ -78,6 +78,7 @@ import {
   collectPendingPermissionRequestIds,
   normalizeRoostSessionEntry,
   parseRoostPermissionResponse,
+  pickDirectoryScalars,
   projectRoostEntry,
   type RoostPermissionResponseRecord,
 } from '@lody/shared/session-data';
@@ -137,6 +138,7 @@ import {
 } from './roost-dispatch-index';
 import {
   dispatchEntry,
+  selectDispatchHistory,
   type SessionDispatchEntry,
   type SessionDispatchSelection,
   type SessionDispatchSelector,
@@ -169,6 +171,15 @@ import {
   writeGoalProjection,
   type RoostGoalProjection,
 } from './roost-goal-projection';
+import {
+  isLegacyRustProjectionEligible,
+  hasLegacyRustAssistant,
+  isLegacyRustTurnRecord,
+  legacyAssistantCursor,
+  parseLegacyAssistantCursor,
+  projectLegacyRustTurnEntries,
+  resolveLegacyRustTurnRecord,
+} from './roost-legacy-rust-projection';
 
 type RoostNativeOptions = {
   readonly dbPath?: string;
@@ -398,6 +409,7 @@ const createNodeServicesForLease = async (
   let latestModelTurnId: string | undefined;
   let syncModelSummary: (() => Promise<void>) | undefined;
   let fullEntriesCache: SessionEntry[] | undefined;
+  let hasLegacyRustRecords = false;
   let readGeneration = 0;
   let writeSerial: Promise<void> = Promise.resolve();
   let operationCursor: bigint | undefined;
@@ -461,6 +473,18 @@ const createNodeServicesForLease = async (
   const isEncryptedExecutionSession = Boolean(
     sessionDoc.encryptedRepositoryDirectory && !remotePeerWrite
   );
+  const allowLegacyRustRecords = isLegacyRustProjectionEligible({
+    workspaceId: sessionDoc.workspaceId,
+    encryptedRepositoryDirectory: sessionDoc.encryptedRepositoryDirectory,
+    remotePeerWrite,
+  });
+
+  type ProjectedReadRow = {
+    readonly entry: SessionEntry;
+    readonly item: VisibleMessageEntry;
+    readonly cursor: string;
+    readonly synthetic: boolean;
+  };
 
   const decodedContent = (message: HistoryProjectedMessage): unknown => {
     const cached = decodedContents.get(message);
@@ -478,8 +502,12 @@ const createNodeServicesForLease = async (
     return content;
   };
 
+  const isLegacyRustPrimary = (primary: HistoryProjectedMessage): boolean =>
+    allowLegacyRustRecords && isLegacyRustTurnRecord(decodedContent(primary), primary.businessId);
+
   const isValidPrimary = (primary: HistoryProjectedMessage): boolean => {
     const content = decodedContent(primary);
+    if (allowLegacyRustRecords && isLegacyRustTurnRecord(content, primary.businessId)) return true;
     if (!isValidRoostPrimaryContent(content, primary.businessId)) return false;
     if (isEncryptedExecutionSession && !isOwnedByLocal(primary)) {
       return primary.sealed && record(content) && content.role === 'user';
@@ -523,8 +551,12 @@ const createNodeServicesForLease = async (
 
   const choosePreferredPrimaryMessage = (
     candidates: readonly HistoryProjectedMessage[]
-  ): HistoryProjectedMessage | undefined =>
-    selectAuthoritativeRoostPrimary(candidates, {
+  ): HistoryProjectedMessage | undefined => {
+    if (allowLegacyRustRecords) {
+      const valid = candidates.filter(isValidPrimary);
+      return valid.at(-1);
+    }
+    return selectAuthoritativeRoostPrimary(candidates, {
       encrypted: Boolean(sessionDoc.encryptedRepositoryDirectory),
       getContent: decodedContent,
       getBusinessId: (candidate) => candidate.businessId,
@@ -542,6 +574,7 @@ const createNodeServicesForLease = async (
           }
         : {}),
     });
+  };
 
   const hasCommittedLocalExecutionState = (
     primary: HistoryProjectedMessage,
@@ -750,6 +783,268 @@ const createNodeServicesForLease = async (
     return result;
   };
 
+  const legacyTurn = (item: VisibleMessageEntry) =>
+    resolveLegacyRustTurnRecord(
+      decodedContent(item.primary),
+      bytesHex(item.primary.turnId),
+      item.primary.businessId,
+      effectiveStatesForEntry(item).map((state) => decodedContent(state))
+    );
+
+  const expandPageEntries = async (
+    source: NodeLodyHistory,
+    visible: readonly VisibleMessageEntry[],
+    cache = true,
+    cacheCursor?: bigint
+  ): Promise<ProjectedReadRow[]> => {
+    // A winning primary or a real assistant may live on another physical page.
+    const validVisible = await filterLatestVisibleEntries(source, visible);
+    const candidateAssistantIds = validVisible
+      .filter((item) => isLegacyRustPrimary(item.primary))
+      .map((item) => `assistant:${item.primary.businessId}`);
+    const existingIds = new Set(validVisible.map((item) => item.primary.businessId));
+    if (candidateAssistantIds.length > 0) {
+      const found = await source.readVisiblePrimaryTurnIdsByBusinessIds(candidateAssistantIds);
+      const valid = await selectPreferredPrimaryTurnIds(source, found);
+      for (const id of valid.keys()) existingIds.add(id);
+    }
+    const rows: ProjectedReadRow[] = [];
+    for (const item of validVisible) {
+      if (isLegacyRustPrimary(item.primary)) {
+        const turnIdHex = bytesHex(item.primary.turnId);
+        const resolved = legacyTurn(item);
+        if (!resolved) continue;
+        const projected = projectLegacyRustTurnEntries(resolved, item.primary.businessId);
+        for (const [index, entry] of projected.entries()) {
+          if (index > 0 && existingIds.has(entry.id)) continue;
+          rows.push({
+            entry: clone(entry),
+            item,
+            cursor: index === 0 ? turnIdHex : legacyAssistantCursor(turnIdHex),
+            synthetic: index > 0,
+          });
+        }
+        continue;
+      }
+      const [projected] = await projectVisibleEntries(source, [item], true, cache, cacheCursor);
+      if (projected) {
+        rows.push({
+          entry: projected,
+          item,
+          cursor: bytesHex(item.primary.turnId),
+          synthetic: false,
+        });
+      }
+    }
+    return rows;
+  };
+
+  const readLegacyTurnById = async (
+    source: NodeLodyHistory,
+    turnId: string,
+    cacheCursor?: bigint
+  ): Promise<ProjectedReadRow | undefined> => {
+    const direct = await selectPreferredPrimaryTurnIds(
+      source,
+      await source.readVisiblePrimaryTurnIdsByBusinessIds([turnId])
+    );
+    const directTurn = direct.get(turnId);
+    if (directTurn) {
+      const rows = await expandPageEntries(
+        source,
+        await hydrateVisibleByTurnIds(source, [directTurn]),
+        true,
+        cacheCursor
+      );
+      return rows.find((row) => row.entry.id === turnId);
+    }
+    if (allowLegacyRustRecords && turnId.startsWith('assistant:')) {
+      const baseId = turnId.slice('assistant:'.length);
+      if (!baseId) return undefined;
+      const base = await selectPreferredPrimaryTurnIds(
+        source,
+        await source.readVisiblePrimaryTurnIdsByBusinessIds([baseId])
+      );
+      const baseTurn = base.get(baseId);
+      if (!baseTurn) return undefined;
+      const rows = await expandPageEntries(
+        source,
+        await hydrateVisibleByTurnIds(source, [baseTurn]),
+        true,
+        cacheCursor
+      );
+      return rows.find((row) => row.entry.id === turnId);
+    }
+    return undefined;
+  };
+
+  const resolveLegacyCursor = async (
+    source: NodeLodyHistory,
+    cursor: string
+  ): Promise<{ turnId: Uint8Array; part: 'user' | 'assistant' }> => {
+    const assistantHex = parseLegacyAssistantCursor(cursor);
+    if (assistantHex) {
+      return { turnId: Uint8Array.from(Buffer.from(assistantHex, 'hex')), part: 'assistant' };
+    }
+    if (HEX_32.test(cursor)) {
+      return { turnId: Uint8Array.from(Buffer.from(cursor, 'hex')), part: 'user' };
+    }
+    if (cursor.startsWith('id:')) {
+      const row = await readLegacyTurnById(source, cursor.slice(3));
+      if (row) {
+        return {
+          turnId: row.item.primary.turnId,
+          part: row.synthetic ? 'assistant' : 'user',
+        };
+      }
+    }
+    throw new Error('Roost history page cursor is stale or unknown');
+  };
+
+  const readLegacyDirectoryPage = async (
+    source: NodeLodyHistory,
+    input:
+      | { latest: true; limit: number }
+      | { oldest: true; limit: number }
+      | { before: string; limit: number }
+      | { after: string; limit: number },
+    mode: 'backward' | 'forward',
+    hasPreviousCursor = false,
+    cacheCursor?: bigint
+  ): Promise<SessionHistoryDirectoryPage> => {
+    const limit = Math.max(0, Math.min(input.limit, SESSION_HISTORY_READ_MAX_PAGE));
+    if (limit === 0) {
+      return {
+        rows: [],
+        hasMoreOlder: false,
+        cursor: null,
+        ...(mode === 'forward' ? { hasMoreNewer: false, forwardCursor: null } : {}),
+      };
+    }
+    let anchorRows: ProjectedReadRow[] = [];
+    let boundary: Parameters<NodeLodyHistory['readVisiblePrimaryPage']>[0];
+    if ('latest' in input) boundary = { latest: true, limit };
+    else if ('oldest' in input) boundary = { oldest: true, limit };
+    else if ('before' in input) {
+      const anchor = await resolveLegacyCursor(source, input.before);
+      if (anchor.part === 'assistant') {
+        const rows = await expandPageEntries(
+          source,
+          await hydrateVisibleByTurnIds(source, [anchor.turnId]),
+          true,
+          cacheCursor
+        );
+        if (rows[0] && isLegacyRustPrimary(rows[0].item.primary)) anchorRows = [rows[0]];
+      }
+      boundary = { before: anchor.turnId, limit };
+    } else {
+      const anchor = await resolveLegacyCursor(source, input.after);
+      if (anchor.part === 'user') {
+        const rows = await expandPageEntries(
+          source,
+          await hydrateVisibleByTurnIds(source, [anchor.turnId]),
+          true,
+          cacheCursor
+        );
+        if (rows[1]?.synthetic) anchorRows = [rows[1]];
+      }
+      boundary = { after: anchor.turnId, limit };
+    }
+
+    const chunks: ProjectedReadRow[][] = [];
+    let collected = anchorRows.length;
+    // Read one extra logical row so hidden or superseded primaries cannot
+    // manufacture a continuation to an empty page.
+    while (collected <= limit) {
+      if (closing || disposed) throw new Error('Roost session backend is disposed');
+      const raw = await source.readVisiblePrimaryPage(boundary);
+      const expanded = await expandPageEntries(source, raw.entries, true, cacheCursor);
+      if (expanded.length) {
+        chunks.push(expanded);
+        collected += expanded.length;
+      }
+      const nextBoundary = mode === 'backward' ? raw.oldestTurnId : raw.newestTurnId;
+      if (!raw.hasMore || !nextBoundary) break;
+      const remaining = Math.max(1, Math.min(limit, limit + 1 - collected));
+      boundary =
+        mode === 'backward'
+          ? { before: nextBoundary, limit: remaining }
+          : { after: nextBoundary, limit: remaining };
+    }
+
+    const merged: ProjectedReadRow[] = [];
+    if (mode === 'backward') {
+      for (let i = chunks.length - 1; i >= 0; i -= 1) merged.push(...chunks[i]!);
+      merged.push(...anchorRows);
+    } else {
+      merged.push(...anchorRows);
+      for (const chunk of chunks) merged.push(...chunk);
+    }
+    const trimmed = merged.length > limit;
+    const slice = trimmed
+      ? mode === 'backward'
+        ? merged.slice(merged.length - limit)
+        : merged.slice(0, limit)
+      : merged;
+    const hasMoreOlder = mode === 'backward' ? trimmed : hasPreviousCursor;
+    const hasMoreNewer = mode === 'forward' && trimmed;
+    const olderCursor = hasMoreOlder && slice.length > 0 ? slice[0]!.cursor : null;
+    const forwardCursor = hasMoreNewer && slice.length > 0 ? slice.at(-1)!.cursor : null;
+    return {
+      rows: slice.map((row) => createRoostDirectoryRow(undefined, row.entry, row.cursor)),
+      hasMoreOlder: olderCursor !== null,
+      cursor: olderCursor,
+      ...(mode === 'forward' ? { hasMoreNewer: forwardCursor !== null, forwardCursor } : {}),
+    };
+  };
+
+  const readLegacySlice = async (
+    source: NodeLodyHistory,
+    from: number,
+    to: number,
+    cacheCursor?: bigint
+  ): Promise<ProjectedReadRow[]> => {
+    const out: ProjectedReadRow[] = [];
+    if (to <= from) return out;
+    let offset = 0;
+    let page = await source.readVisiblePrimaryPage({ oldest: true, limit: branchPageSize });
+    while (offset < to) {
+      if (closing || disposed) throw new Error('Roost session backend is disposed');
+      const expanded = await expandPageEntries(source, page.entries, true, cacheCursor);
+      for (const row of expanded) {
+        if (offset >= from && offset < to) out.push(row);
+        offset += 1;
+        if (offset >= to) return out;
+      }
+      if (!page.hasMore || !page.newestTurnId) break;
+      page = await source.readVisiblePrimaryPage({
+        after: page.newestTurnId,
+        limit: branchPageSize,
+      });
+    }
+    return out;
+  };
+
+  const findLegacyFromLatest = async <T>(
+    source: NodeLodyHistory,
+    match: (entry: SessionEntry) => T | undefined
+  ): Promise<T | undefined> => {
+    let page = await source.readVisiblePrimaryPage({ latest: true, limit: branchPageSize });
+    for (;;) {
+      if (closing || disposed) throw new Error('Roost session backend is disposed');
+      const expanded = await expandPageEntries(source, page.entries, false);
+      for (let i = expanded.length - 1; i >= 0; i -= 1) {
+        const hit = match(expanded[i]!.entry);
+        if (hit !== undefined) return hit;
+      }
+      if (!page.hasMore || !page.oldestTurnId) return undefined;
+      page = await source.readVisiblePrimaryPage({
+        before: page.oldestTurnId,
+        limit: branchPageSize,
+      });
+    }
+  };
+
   const pageEntries = new Map<string, { position: number; turn: SessionEntry }>();
   const pageIdsByPosition = new Map<number, string>();
   const pageBodyLimit = 500;
@@ -887,13 +1182,21 @@ const createNodeServicesForLease = async (
     }
   };
 
-  const rebuildLogicalProjection = (page: VisiblePrimaryPage, projected: SessionEntry[]): void => {
+  const rebuildLogicalProjection = (
+    page: VisiblePrimaryPage,
+    projected: SessionEntry[],
+    cursors?: readonly string[]
+  ): void => {
     entries = projected;
     directory = entries.map((entry, idx) =>
       createRoostDirectoryRow(
         undefined,
         entry,
-        page.entries[idx] ? bytesHex(page.entries[idx]!.primary.turnId) : undefined
+        cursors
+          ? cursors[idx]
+          : page.entries[idx]
+            ? bytesHex(page.entries[idx]!.primary.turnId)
+            : undefined
       )
     );
     positionById.clear();
@@ -1274,35 +1577,45 @@ const createNodeServicesForLease = async (
     return `${count}:${lastHex}`;
   };
 
-  const countLogicalVisiblePrimaries = async (
-    source: NodeLodyHistory
-  ): Promise<{ rawCount: number; logicalCount: number }> => {
-    const rawPagesNewestFirst: VisibleMessageEntry[][] = [];
-    let rawCount = 0;
+  const countLogicalVisiblePrimaries = async (source: NodeLodyHistory) => {
+    // Only the most recent valid plaintext primary for a business ID wins.
+    // Keep IDs, never full bodies or projected transcripts, across page reads.
+    const seen = new Set<string>();
+    const synthetic = new Set<string>();
+    let hasLegacyRust = false;
     let page = await source.readVisiblePrimaryPage({ latest: true, limit: branchPageSize });
     for (;;) {
       if (closing || disposed) throw new Error('Roost session backend is disposed');
       if (!page.entries.length) break;
-      rawPagesNewestFirst.push([...page.entries]);
-      rawCount += page.entries.length;
+      for (let i = page.entries.length - 1; i >= 0; i -= 1) {
+        const item = page.entries[i]!;
+        const id = item.primary.businessId;
+        if (seen.has(id) || !isValidPrimary(item.primary)) continue;
+        seen.add(id);
+        if (!allowLegacyRustRecords) continue;
+        synthetic.delete(id);
+        if (!isLegacyRustPrimary(item.primary)) continue;
+        hasLegacyRust = true;
+        const assistantId = `assistant:${id}`;
+        if (seen.has(assistantId)) continue;
+        const turn = legacyTurn(item);
+        if (turn && hasLegacyRustAssistant(turn)) synthetic.add(assistantId);
+      }
       if (!page.hasMore || !page.oldestTurnId) break;
       page = await source.readVisiblePrimaryPage({
         before: page.oldestTurnId,
         limit: branchPageSize,
       });
     }
-    const rawVisible: VisibleMessageEntry[] = [];
-    for (let i = rawPagesNewestFirst.length - 1; i >= 0; i -= 1) {
-      rawVisible.push(...rawPagesNewestFirst[i]!);
-    }
-    return { rawCount, logicalCount: dedupeVisibleEntries(rawVisible).length };
+    return { logicalCount: seen.size, expandedCount: seen.size + synthetic.size, hasLegacyRust };
   };
 
   const installWindow = (
     page: VisiblePrimaryPage,
     count: number,
     projected: SessionEntry[],
-    decoded: readonly RoostHistorySegment[]
+    decoded: readonly RoostHistorySegment[],
+    cursors?: readonly string[]
   ): void => {
     visibleWindow = page;
     windowHistory = roostHistory;
@@ -1310,7 +1623,7 @@ const createNodeServicesForLease = async (
     loadedStartPosition = Math.max(0, count - projected.length);
     loadedSegments = decoded.map((row) => ({ ...row }));
     rebuildSegmentIndexes(page.entries.map((item) => item.primary));
-    rebuildLogicalProjection(page, projected);
+    rebuildLogicalProjection(page, projected, cursors);
     readGeneration += 1;
     pageEntries.clear();
     pageIdsByPosition.clear();
@@ -1363,6 +1676,9 @@ const createNodeServicesForLease = async (
     const checkedExternalDuplicates = logicalPageResult.checkedExternalDuplicates;
     const checkedAllWindowDuplicates = logicalPageResult.checkedAllDuplicates;
     const rawPagesCount = logicalPageResult.rawPagesCount;
+    let sawLegacyRust =
+      allowLegacyRustRecords &&
+      logicalPageResult.rawEntries.some((item) => isLegacyRustPrimary(item.primary));
     let nextPage: VisiblePrimaryPage = logicalPageResult.page;
     const rawTurnIds = new Set(
       logicalPageResult.rawEntries.map((item) => bytesHex(item.primary.turnId))
@@ -1378,6 +1694,7 @@ const createNodeServicesForLease = async (
     for (const hex of rawTurnIds) {
       if (!dedupedTurnIds.has(hex)) excludedTurnIds.add(hex);
     }
+    let exactExpandedCount: number | undefined;
     const prevWindow =
       previousRawWindowState?.host === historyHost ? previousRawWindowState : undefined;
     let nextCount: number;
@@ -1474,8 +1791,12 @@ const createNodeServicesForLease = async (
           }
         } else {
           const exact = await countLogicalVisiblePrimaries(roostHistory);
+          if (exact.hasLegacyRust) {
+            sawLegacyRust = true;
+            exactExpandedCount = exact.expandedCount;
+          }
           nextCount = Math.max(dedupedPageEntries.length, exact.logicalCount);
-          if (cursor === (await roostHistory.observedEventCursor())) {
+          if (!sawLegacyRust && cursor === (await roostHistory.observedEventCursor())) {
             knownExcludedPrimaryCount = {
               host: historyHost,
               excluded: Math.max(0, rawNextCount - nextCount),
@@ -1485,37 +1806,70 @@ const createNodeServicesForLease = async (
         }
       }
     }
-    if (nextPage.hasMore && nextPage.entries.length >= nextCount) {
-      nextPage = {
-        ...nextPage,
-        hasMore: false,
-        ...(nextPage.entries[0]?.primary.turnId
-          ? { oldestTurnId: nextPage.entries[0]!.primary.turnId }
-          : {}),
-      };
-    }
-    if (rawPagesCount === 1 && cursor === (await roostHistory.observedEventCursor())) {
-      previousRawWindowState = {
-        host: historyHost,
-        cursor,
-        rawCount: rawNextCount,
-        supersededSignature:
-          supersededSignatureForWindow ?? (await readSupersededSignature(roostHistory)),
-        rawTurnIds,
-        excludedTurnIds,
-      };
-    } else {
+    hasLegacyRustRecords = sawLegacyRust;
+    let nextRows: readonly RoostHistorySegment[];
+    let projected: SessionEntry[];
+    let windowCursors: string[] | undefined;
+    if (sawLegacyRust) {
+      dedupedCursorCount = undefined;
+      knownExcludedPrimaryCount = undefined;
       previousRawWindowState = undefined;
+      const expandedWindow = await expandPageEntries(
+        roostHistory,
+        logicalPageResult.page.entries,
+        true,
+        cursor
+      );
+      const windowRows = expandedWindow.slice(Math.max(0, expandedWindow.length - branchPageSize));
+      nextCount =
+        logicalPageResult.exhaustedStream && !logicalPageResult.page.hasMore
+          ? expandedWindow.length
+          : (exactExpandedCount ??
+            (await countLogicalVisiblePrimaries(roostHistory)).expandedCount);
+      const seenTurnHex = new Set<string>();
+      const windowVisibleEntries: VisibleMessageEntry[] = [];
+      for (const row of windowRows) {
+        const hex = bytesHex(row.item.primary.turnId);
+        if (seenTurnHex.has(hex)) continue;
+        seenTurnHex.add(hex);
+        windowVisibleEntries.push(row.item);
+      }
+      nextPage = {
+        entries: windowVisibleEntries,
+        hasMore: nextCount > windowRows.length,
+        oldestTurnId: windowVisibleEntries[0]?.primary.turnId ?? null,
+        newestTurnId: windowVisibleEntries.at(-1)?.primary.turnId ?? null,
+      };
+      nextRows = decodeMessages(windowVisibleEntries.map((item) => item.primary));
+      projected = windowRows.map((row) => row.entry);
+      windowCursors = windowRows.map((row) => row.cursor);
+    } else {
+      if (nextPage.hasMore && nextPage.entries.length >= nextCount) {
+        nextPage = {
+          ...nextPage,
+          hasMore: false,
+          ...(nextPage.entries[0]?.primary.turnId
+            ? { oldestTurnId: nextPage.entries[0]!.primary.turnId }
+            : {}),
+        };
+      }
+      if (rawPagesCount === 1 && cursor === (await roostHistory.observedEventCursor())) {
+        previousRawWindowState = {
+          host: historyHost,
+          cursor,
+          rawCount: rawNextCount,
+          supersededSignature:
+            supersededSignatureForWindow ?? (await readSupersededSignature(roostHistory)),
+          rawTurnIds,
+          excludedTurnIds,
+        };
+      } else {
+        previousRawWindowState = undefined;
+      }
+      const primaries = nextPage.entries.map((item) => item.primary);
+      nextRows = decodeMessages(primaries);
+      projected = await projectVisibleEntries(roostHistory, nextPage.entries, true, true, cursor);
     }
-    const primaries = nextPage.entries.map((item) => item.primary);
-    const nextRows = decodeMessages(primaries);
-    const projected = await projectVisibleEntries(
-      roostHistory,
-      nextPage.entries,
-      true,
-      true,
-      cursor
-    );
     let change =
       previous.length === 0 && nextRows.length === 0
         ? undefined
@@ -1528,7 +1882,7 @@ const createNodeServicesForLease = async (
       }
       if (changed.size) change = { kind: 'changed', businessIds: [...changed] };
     }
-    installWindow(nextPage, nextCount, projected, nextRows);
+    installWindow(nextPage, nextCount, projected, nextRows, windowCursors);
     knownCursor = cursor;
     if (operationCursor === undefined)
       await publication.publish(
@@ -1539,18 +1893,21 @@ const createNodeServicesForLease = async (
       );
     else if (!publication.current()) await publication.read();
     goalCoveredStart = totalHistoryCount;
-    goalProjection =
-      preservedGoal === undefined
+    goalProjection = sawLegacyRust
+      ? null
+      : preservedGoal === undefined
         ? await readGoalProjection(historyHost, cursor, totalHistoryCount).catch(() => undefined)
         : preservedGoal;
-    await rememberGoalPage(
-      roostHistory,
-      historyHost,
-      cursor,
-      projected,
-      loadedStartPosition,
-      nextPage.entries
-    );
+    if (!sawLegacyRust) {
+      await rememberGoalPage(
+        roostHistory,
+        historyHost,
+        cursor,
+        projected,
+        loadedStartPosition,
+        nextPage.entries
+      );
+    }
     if (change?.kind === 'structure') {
       const movedStart = previousStart !== loadedStartPosition;
       const from = movedStart
@@ -1740,8 +2097,16 @@ const createNodeServicesForLease = async (
       if (fullEntriesCache) return fullEntriesCache.map((entry) => clone(entry));
       const generation = readGeneration;
       const cursor = await roostHistory.observedEventCursor();
-      const visible = dedupeVisibleEntries(await roostHistory.readVisiblePrimaries());
-      const projected = await projectVisibleEntries(roostHistory, visible, true, true, cursor);
+      const visible = await roostHistory.readVisiblePrimaries();
+      const projected = hasLegacyRustRecords
+        ? (await expandPageEntries(roostHistory, visible, true, cursor)).map((row) => row.entry)
+        : await projectVisibleEntries(
+            roostHistory,
+            dedupeVisibleEntries(visible),
+            true,
+            true,
+            cursor
+          );
       if (generation === readGeneration) fullEntriesCache = projected.map((entry) => clone(entry));
       return projected.map((entry) => clone(entry));
     });
@@ -1908,11 +2273,35 @@ const createNodeServicesForLease = async (
   };
 
   const readLatestDirectoryPageOnOwner = (limit: number): Promise<SessionHistoryDirectoryPage> =>
-    readStable(async () =>
-      limit === branchPageSize && visibleWindow
+    readStable(async () => {
+      if (hasLegacyRustRecords) {
+        const source = roostHistory,
+          host = historyHost,
+          generation = readGeneration;
+        const cursor = await source.observedEventCursor();
+        const page = await readLegacyDirectoryPage(
+          source,
+          { latest: true, limit },
+          'backward',
+          false,
+          cursor
+        );
+        await historyGeneration.resolve();
+        if (
+          source !== historyGeneration.history ||
+          host !== historyGeneration.host ||
+          generation !== readGeneration ||
+          cursor !== (await source.observedEventCursor())
+        ) {
+          needsRefresh = true;
+          throw staleRead();
+        }
+        return page;
+      }
+      return limit === branchPageSize && visibleWindow
         ? directoryPageFromVisible(visibleWindow, entries, 'backward')
-        : readVisibleDirectoryPage({ latest: true, limit }, 'backward')
-    );
+        : readVisibleDirectoryPage({ latest: true, limit }, 'backward');
+    });
 
   const readLatestDirectoryPage = (limit: number): Promise<SessionHistoryDirectoryPage> =>
     onOwner(() => readLatestDirectoryPageOnOwner(limit));
@@ -1934,6 +2323,13 @@ const createNodeServicesForLease = async (
         return entries
           .slice(start - loadedStartPosition, end - loadedStartPosition)
           .map((entry) => clone(entry));
+      }
+      if (hasLegacyRustRecords) {
+        const result = (await readLegacySlice(source, start, end, cursor)).map((row) =>
+          clone(row.entry)
+        );
+        rememberPageEntries(start, result);
+        return result;
       }
       const index = dispatchIndex();
       const checkpoint = await index.checkpoint(cursor, totalHistoryCount);
@@ -2075,6 +2471,23 @@ const createNodeServicesForLease = async (
         else uncached.push(turnId);
       }
       if (!uncached.length) return result;
+      if (hasLegacyRustRecords) {
+        for (const businessId of uncached) {
+          const found = await readLegacyTurnById(source, businessId, cursor);
+          if (found) result.set(businessId, readyTurn(found.entry));
+        }
+        await historyGeneration.resolve();
+        if (
+          source !== historyGeneration.history ||
+          host !== historyGeneration.host ||
+          generation !== readGeneration ||
+          cursor !== (await source.observedEventCursor())
+        ) {
+          needsRefresh = true;
+          throw staleRead();
+        }
+        return result;
+      }
       const idsByBusiness = new Map<string, readonly Uint8Array[]>();
       for (let offset = 0; offset < uncached.length; offset += 256) {
         const chunk = uncached.slice(offset, offset + 256);
@@ -2144,56 +2557,158 @@ const createNodeServicesForLease = async (
     },
     readRange: async (from, to) => (await readBodyRange(from, to)).map(readyTurn),
     readDirectory: (from, to) =>
-      inspectHistory(async (index, checkpoint) => {
-        const start = Math.max(0, Math.min(from, checkpoint.header.count));
-        const end = Math.max(start, Math.min(to, checkpoint.header.count));
-        const result: SessionDirectoryRow[] = [];
-        for (let position = start; position < end; position += 500) {
-          for (const row of await index.range(
-            checkpoint,
-            position,
-            Math.min(end, position + 500)
-          )) {
-            const fields = index.inspection(row);
-            const primarySegment = row.segments.find((s) => isPrimarySegmentId(s.segmentId));
-            result.push({
-              metadataVersion: 1,
-              position: row.position,
-              ...(primarySegment ? { cursor: primarySegment.turnId } : {}),
-              state: 'ready',
-              turnId: row.entry.id,
-              scalars: fields.scalars,
-              ...(row.entry.role === 'user' ? { inputConfig: fields.inputConfig } : {}),
-              ...(fields.itemCount !== undefined ? { itemCount: fields.itemCount } : {}),
-              ...(fields.planCount !== undefined ? { planCount: fields.planCount } : {}),
-              ...(fields.userId !== undefined ? { userId: fields.userId } : {}),
-              ...(fields.scheduleRun !== undefined ? { scheduleRun: fields.scheduleRun } : {}),
-            });
+      onOwner(() =>
+        readStable(async () => {
+          if (hasLegacyRustRecords) {
+            const start = Math.max(0, Math.min(from, totalHistoryCount));
+            const end = Math.max(start, Math.min(to, totalHistoryCount));
+            return (await readLegacySlice(roostHistory, start, end)).map((row, offset) =>
+              createRoostDirectoryRow(start + offset, row.entry, row.cursor)
+            );
           }
-        }
-        return result;
-      }),
+          return inspectAtCursor(
+            await roostHistory.observedEventCursor(),
+            async (index, checkpoint) => {
+              const start = Math.max(0, Math.min(from, checkpoint.header.count));
+              const end = Math.max(start, Math.min(to, checkpoint.header.count));
+              const result: SessionDirectoryRow[] = [];
+              for (let position = start; position < end; position += 500) {
+                for (const row of await index.range(
+                  checkpoint,
+                  position,
+                  Math.min(end, position + 500)
+                )) {
+                  const fields = index.inspection(row);
+                  const primarySegment = row.segments.find((s) => isPrimarySegmentId(s.segmentId));
+                  result.push({
+                    metadataVersion: 1,
+                    position: row.position,
+                    ...(primarySegment ? { cursor: primarySegment.turnId } : {}),
+                    state: 'ready',
+                    turnId: row.entry.id,
+                    scalars: fields.scalars,
+                    ...(row.entry.role === 'user' ? { inputConfig: fields.inputConfig } : {}),
+                    ...(fields.itemCount !== undefined ? { itemCount: fields.itemCount } : {}),
+                    ...(fields.planCount !== undefined ? { planCount: fields.planCount } : {}),
+                    ...(fields.userId !== undefined ? { userId: fields.userId } : {}),
+                    ...(fields.scheduleRun !== undefined
+                      ? { scheduleRun: fields.scheduleRun }
+                      : {}),
+                  });
+                }
+              }
+              return result;
+            }
+          );
+        })
+      ),
     readLatestDirectoryPage,
     readOlderDirectoryPage: (cursor, limit) =>
       onOwner(() =>
         readStable(async () => {
+          if (hasLegacyRustRecords) {
+            const source = roostHistory,
+              host = historyHost,
+              generation = readGeneration;
+            const eventCursor = await source.observedEventCursor();
+            const page = await readLegacyDirectoryPage(
+              source,
+              { before: cursor, limit },
+              'backward',
+              false,
+              eventCursor
+            );
+            await historyGeneration.resolve();
+            if (
+              source !== historyGeneration.history ||
+              host !== historyGeneration.host ||
+              generation !== readGeneration ||
+              eventCursor !== (await source.observedEventCursor())
+            ) {
+              needsRefresh = true;
+              throw staleRead();
+            }
+            return page;
+          }
           const before = await decodePageCursor(roostHistory, cursor);
           return readVisibleDirectoryPage({ before, limit }, 'backward');
         })
       ),
     readOldestDirectoryPage: (limit) =>
       onOwner(() =>
-        readStable(() => readVisibleDirectoryPage({ oldest: true, limit }, 'forward', false))
+        readStable(async () => {
+          if (hasLegacyRustRecords) {
+            const source = roostHistory,
+              host = historyHost,
+              generation = readGeneration;
+            const eventCursor = await source.observedEventCursor();
+            const page = await readLegacyDirectoryPage(
+              source,
+              { oldest: true, limit },
+              'forward',
+              false,
+              eventCursor
+            );
+            await historyGeneration.resolve();
+            if (
+              source !== historyGeneration.history ||
+              host !== historyGeneration.host ||
+              generation !== readGeneration ||
+              eventCursor !== (await source.observedEventCursor())
+            ) {
+              needsRefresh = true;
+              throw staleRead();
+            }
+            return page;
+          }
+          return readVisibleDirectoryPage({ oldest: true, limit }, 'forward', false);
+        })
       ),
     readNewerDirectoryPage: (cursor, limit) =>
       onOwner(() =>
         readStable(async () => {
+          if (hasLegacyRustRecords) {
+            const source = roostHistory,
+              host = historyHost,
+              generation = readGeneration;
+            const eventCursor = await source.observedEventCursor();
+            const page = await readLegacyDirectoryPage(
+              source,
+              { after: cursor, limit },
+              'forward',
+              true,
+              eventCursor
+            );
+            await historyGeneration.resolve();
+            if (
+              source !== historyGeneration.history ||
+              host !== historyGeneration.host ||
+              generation !== readGeneration ||
+              eventCursor !== (await source.observedEventCursor())
+            ) {
+              needsRefresh = true;
+              throw staleRead();
+            }
+            return page;
+          }
           const after = await decodePageCursor(roostHistory, cursor);
           return readVisibleDirectoryPage({ after, limit }, 'forward', true);
         })
       ),
     compareTurnOrder: (leftTurnId, rightTurnId) =>
       readStable(async () => {
+        if (hasLegacyRustRecords) {
+          const [left, right] = await Promise.all([
+            readLegacyTurnById(roostHistory, leftTurnId),
+            readLegacyTurnById(roostHistory, rightTurnId),
+          ]);
+          if (!left || !right) return null;
+          const cmp = Buffer.compare(
+            Buffer.from(left.item.primary.turnId),
+            Buffer.from(right.item.primary.turnId)
+          );
+          return cmp !== 0 ? cmp : Number(left.synthetic) - Number(right.synthetic);
+        }
         const found = await roostHistory.readVisiblePrimaryTurnIdsByBusinessIds([
           leftTurnId,
           rightTurnId,
@@ -2206,40 +2721,73 @@ const createNodeServicesForLease = async (
       }),
     readAll: async () => (await readCompleteEntries()).map((entry) => clone(entry)),
     readTurnOutput: (userTurnId) =>
-      inspectHistory(async (index, checkpoint, source) => {
-        const user = await index.row(userTurnId, checkpoint);
-        if (!user || user.entry.role !== 'user') return [];
-        const rawOutputs = isEncryptedExecutionSession
-          ? await index.owners(checkpoint, 'output', userTurnId, user.position + 1)
-          : await index.owners(checkpoint, 'output', userTurnId, user.position + 1, 1);
-        const outputs = isEncryptedExecutionSession
-          ? (await filterLocalOwnedDispatchRows(source, rawOutputs)).slice(0, 1)
-          : rawOutputs;
-        const rawSystems =
-          user.entry.status === 'failed'
-            ? await index.owners(checkpoint, 'system', '', user.position + 1)
-            : [];
-        const systems = isEncryptedExecutionSession
-          ? await filterLocalOwnedDispatchRows(source, rawSystems)
-          : rawSystems;
-        const selected = [user, ...outputs, ...systems].sort(
-          (left, right) => left.position - right.position
-        );
-        const bodies = new Map(
-          (
-            await readIndexedEntries(
-              source,
-              selected.filter((row) => row !== user)
-            )
-          ).map((entry) => [entry.id, entry])
-        );
-        return selectTurnOutput(
-          selected.length,
-          userTurnId,
-          (position) => index.inspection(selected[position]!).scalars,
-          (position) => bodies.get(selected[position]!.entry.id)
-        );
-      }),
+      onOwner(() =>
+        readStable(async () => {
+          if (hasLegacyRustRecords) {
+            const user = await readLegacyTurnById(roostHistory, userTurnId);
+            if (!user || user.entry.role !== 'user') return [];
+            const candidates: SessionEntry[] = isLegacyRustPrimary(user.item.primary)
+              ? (await expandPageEntries(roostHistory, [user.item])).map((row) => row.entry)
+              : [
+                  user.entry,
+                  ...(
+                    await expandPageEntries(
+                      roostHistory,
+                      (
+                        await roostHistory.readVisiblePrimaryPage({
+                          after: user.item.primary.turnId,
+                          limit: 16,
+                        })
+                      ).entries
+                    )
+                  ).map((row) => row.entry),
+                ];
+            return selectTurnOutput(
+              candidates.length,
+              userTurnId,
+              (position) => pickDirectoryScalars(candidates[position]!),
+              (position) => candidates[position]
+            );
+          }
+          return inspectAtCursor(
+            await roostHistory.observedEventCursor(),
+            async (index, checkpoint, source) => {
+              const user = await index.row(userTurnId, checkpoint);
+              if (!user || user.entry.role !== 'user') return [];
+              const rawOutputs = isEncryptedExecutionSession
+                ? await index.owners(checkpoint, 'output', userTurnId, user.position + 1)
+                : await index.owners(checkpoint, 'output', userTurnId, user.position + 1, 1);
+              const outputs = isEncryptedExecutionSession
+                ? (await filterLocalOwnedDispatchRows(source, rawOutputs)).slice(0, 1)
+                : rawOutputs;
+              const rawSystems =
+                user.entry.status === 'failed'
+                  ? await index.owners(checkpoint, 'system', '', user.position + 1)
+                  : [];
+              const systems = isEncryptedExecutionSession
+                ? await filterLocalOwnedDispatchRows(source, rawSystems)
+                : rawSystems;
+              const selected = [user, ...outputs, ...systems].sort(
+                (left, right) => left.position - right.position
+              );
+              const bodies = new Map(
+                (
+                  await readIndexedEntries(
+                    source,
+                    selected.filter((row) => row !== user)
+                  )
+                ).map((entry) => [entry.id, entry])
+              );
+              return selectTurnOutput(
+                selected.length,
+                userTurnId,
+                (position) => index.inspection(selected[position]!).scalars,
+                (position) => bodies.get(selected[position]!.entry.id)
+              );
+            }
+          );
+        })
+      ),
     observe(listener): SessionObservation {
       if (disposed) {
         return {
@@ -2263,6 +2811,9 @@ const createNodeServicesForLease = async (
   };
 
   const rebuildDispatchIndex = async (index: RoostDispatchIndex, cursor: bigint) => {
+    if (hasLegacyRustRecords) {
+      throw new HistoryWriteError([{ path: ['history'], code: 'legacy_rust_readonly' }]);
+    }
     const count = totalHistoryCount;
     const source = roostHistory;
     const host = historyHost;
@@ -2513,8 +3064,14 @@ const createNodeServicesForLease = async (
     let page = await source.readVisiblePrimaryPage({ oldest: true, limit: branchPageSize });
     for (;;) {
       if (closing || disposed) throw new Error('Roost session backend is disposed');
-      const keepEntries = await filterLatestVisibleEntries(source, page.entries);
-      const projected = await projectVisibleEntries(source, keepEntries, false, false);
+      const projected = hasLegacyRustRecords
+        ? (await expandPageEntries(source, page.entries, false)).map((row) => row.entry)
+        : await projectVisibleEntries(
+            source,
+            await filterLatestVisibleEntries(source, page.entries),
+            false,
+            false
+          );
       for (const entry of projected) {
         if (closing || disposed) throw new Error('Roost session backend is disposed');
         if (entry.id === excludeTurnId) continue;
@@ -2562,20 +3119,44 @@ const createNodeServicesForLease = async (
         return result;
       })
     );
-  const readLatestGoal = () => readObservedHistory(readGoalDirect);
+  const readLatestGoal = () =>
+    readObservedHistory(async () =>
+      hasLegacyRustRecords
+        ? clone(
+            (await findLegacyFromLatest(
+              roostHistory,
+              (entry) => projectLatestGoal([entry])?.goal
+            )) ?? null
+          )
+        : readGoalDirect()
+    );
   const readLatestUserId = () =>
-    inspectHistory(async (index, checkpoint) => {
-      for (let end = checkpoint.header.count; end > 0; end -= 500) {
-        const rows = await index.range(checkpoint, Math.max(0, end - 500), end);
-        for (let position = rows.length - 1; position >= 0; position--) {
-          const row = rows[position]!;
-          if (row.entry.role !== 'user') continue;
-          const userId = index.inspection(row).userId;
-          if (userId?.trim()) return userId;
+    onOwner(() =>
+      readStable(async () => {
+        if (hasLegacyRustRecords) {
+          return findLegacyFromLatest(roostHistory, (entry) =>
+            entry.role === 'user' && typeof entry.userId === 'string' && entry.userId.trim()
+              ? entry.userId
+              : undefined
+          );
         }
-      }
-      return undefined;
-    });
+        return inspectAtCursor(
+          await roostHistory.observedEventCursor(),
+          async (index, checkpoint) => {
+            for (let end = checkpoint.header.count; end > 0; end -= 500) {
+              const rows = await index.range(checkpoint, Math.max(0, end - 500), end);
+              for (let position = rows.length - 1; position >= 0; position--) {
+                const row = rows[position]!;
+                if (row.entry.role !== 'user') continue;
+                const userId = index.inspection(row).userId;
+                if (userId?.trim()) return userId;
+              }
+            }
+            return undefined;
+          }
+        );
+      })
+    );
 
   const readDispatch = (
     includeTurnIds: readonly string[],
@@ -2587,6 +3168,23 @@ const createNodeServicesForLease = async (
       readStable(async () => {
         const cursor = await roostHistory.observedEventCursor();
         if (knownCursor !== cursor) await reloadBranch({ publish: true });
+        if (hasLegacyRustRecords) {
+          const rows = await readLegacySlice(roostHistory, 0, totalHistoryCount, cursor);
+          const result = selectDispatchHistory(
+            rows.map((row) => dispatchEntry(row.entry)),
+            requested
+          );
+          const turnId = select?.(result);
+          const body =
+            turnId === undefined ? undefined : rows.find((row) => row.entry.id === turnId)?.entry;
+          const turn =
+            turnId === undefined
+              ? undefined
+              : body
+                ? readyTurn(body)
+                : { state: 'missing' as const };
+          return { history: result, turnId, turn };
+        }
         const index = dispatchIndex();
         let checkpoint = await index.checkpoint(cursor, totalHistoryCount);
         if (!checkpoint) {
@@ -3278,6 +3876,9 @@ const createNodeServicesForLease = async (
     operationId: string,
     extra: readonly AgentReceiptSpec[]
   ): Promise<void> => {
+    if (hasLegacyRustRecords) {
+      throw new HistoryWriteError([{ path: ['history'], code: 'legacy_rust_readonly' }]);
+    }
     if (await historyGeneration.isSyncedToCloud()) {
       throw new HistoryWriteError([{ path: ['history'], code: 'unsealed_foreign_primary' }]);
     }
@@ -3340,6 +3941,9 @@ const createNodeServicesForLease = async (
       if (equal(old, entry)) continue;
       const visible = await lookupVisibleEntry(entry.id);
       if (!visible) throw new Error(`Roost turn ${entry.id} not found`);
+      if (isLegacyRustPrimary(visible.primary)) {
+        throw new HistoryWriteError([{ path: ['history'], code: 'legacy_rust_readonly' }]);
+      }
       resolvedEntries.set(entry.id, visible);
       const { primary } = visible;
       if (sessionDoc.encryptedRepositoryDirectory) {
@@ -4314,6 +4918,9 @@ const createNodeServicesForLease = async (
       }
     }
 
+    if (hasLegacyRustRecords) {
+      throw new HistoryWriteError([{ path: ['history'], code: 'legacy_rust_readonly' }]);
+    }
     if (hasUnsealedForeign && (await historyGeneration.isSyncedToCloud())) {
       throw new HistoryWriteError([{ path: ['history'], code: 'unsealed_foreign_primary' }]);
     }
@@ -4500,6 +5107,9 @@ const createNodeServicesForLease = async (
         return true;
       }
     }
+    if (hasLegacyRustRecords) {
+      throw new HistoryWriteError([{ path: ['history'], code: 'legacy_rust_readonly' }]);
+    }
     if (await historyGeneration.isSyncedToCloud()) {
       throw new HistoryWriteError([
         { path: ['history'], code: 'synced_generation_rotation_unsupported' },
@@ -4518,6 +5128,10 @@ const createNodeServicesForLease = async (
     const position = positionById.get(turnId);
     const cached = position === undefined ? pageEntries.get(turnId)?.turn : entries[position];
     if (cached) return { state: 'ready' as const, turn: cached };
+    if (hasLegacyRustRecords) {
+      const found = await readLegacyTurnById(roostHistory, turnId);
+      return found ? { state: 'ready' as const, turn: found.entry } : { state: 'missing' as const };
+    }
     const found = await roostHistory.readVisibleByBusinessId(turnId);
     const visible = choosePreferredVisibleEntry(found);
     if (!visible) return { state: 'missing' as const };
@@ -4922,6 +5536,11 @@ const createNodeServicesForLease = async (
                 code: 'stale_boundary',
               });
             for (const visible of allVisible) {
+              if (isLegacyRustPrimary(visible.primary)) {
+                throw Object.assign(new Error('Cannot modify legacy Rust history record'), {
+                  code: 'stale_boundary',
+                });
+              }
               if (
                 isEncryptedExecutionSession &&
                 !visible.primary.sealed &&
@@ -5088,6 +5707,9 @@ const createNodeServicesForLease = async (
             });
             return true;
           }
+          if (hasLegacyRustRecords) {
+            throw new HistoryWriteError([{ path: ['history'], code: 'legacy_rust_readonly' }]);
+          }
           if (await historyGeneration.isSyncedToCloud()) {
             throw new HistoryWriteError([
               { path: ['history'], code: 'synced_generation_rotation_unsupported' },
@@ -5157,6 +5779,10 @@ const createNodeServicesForLease = async (
     },
     markTurnSeen(turnId) {
       const promise = withWrites(`seen:${turnId}`, async () => {
+        if (hasLegacyRustRecords) {
+          const match = await readLegacyTurnById(roostHistory, turnId);
+          if (match && (match.synthetic || isLegacyRustPrimary(match.item.primary))) return;
+        }
         const read = await readPrivateTurn(turnId);
         const before = read.state === 'ready' ? (read.turn as SessionHistoryInput) : undefined;
         if (!before || markTurnSeenBlocked(before as never)) return;
@@ -5794,69 +6420,139 @@ const createNodeServicesForLease = async (
           needsRefresh = true;
           throw staleRead();
         }
-        const result =
-          query.kind === 'readLatestGoal'
-            ? await readGoalDirect()
-            : query.kind === 'readReplayPrompt'
-              ? await readReplayFromMembers(source, query.excludeTurnId)
-              : await inspectAtCursor(cursor, async (index, checkpoint, selectedSource) => {
-                  const rows = await inspectionRows(
-                    index,
-                    checkpoint,
-                    query.kind === 'readQuerySnapshot' ? query : undefined
-                  );
-                  if (query.kind === 'readMetadata')
-                    return rows.map((row) => {
-                      const fields = index.inspection(row);
+        const result = await (async () => {
+          if (!hasLegacyRustRecords) {
+            return query.kind === 'readLatestGoal'
+              ? await readGoalDirect()
+              : query.kind === 'readReplayPrompt'
+                ? await readReplayFromMembers(source, query.excludeTurnId)
+                : await inspectAtCursor(cursor, async (index, checkpoint, selectedSource) => {
+                    const rows = await inspectionRows(
+                      index,
+                      checkpoint,
+                      query.kind === 'readQuerySnapshot' ? query : undefined
+                    );
+                    if (query.kind === 'readMetadata')
+                      return rows.map((row) => {
+                        const fields = index.inspection(row);
+                        return {
+                          ...fields.scalars,
+                          inputConfig: fields.inputConfig,
+                          ...(fields.userId === undefined ? {} : { userId: fields.userId }),
+                          ...(fields.scheduleRun === undefined
+                            ? {}
+                            : { scheduleRun: fields.scheduleRun }),
+                        };
+                      });
+                    if (query.kind === 'readTranscript') {
+                      const projected = await historyQueryRows(rows, index, selectedSource, true);
+                      const selected = selectTranscriptHistoryPositions(projected, query);
                       return {
-                        ...fields.scalars,
-                        inputConfig: fields.inputConfig,
-                        ...(fields.userId === undefined ? {} : { userId: fields.userId }),
-                        ...(fields.scheduleRun === undefined
-                          ? {}
-                          : { scheduleRun: fields.scheduleRun }),
+                        ...selected,
+                        entries: await readIndexedEntries(
+                          selectedSource,
+                          selected.positions.map((position) => rows[position]!)
+                        ),
                       };
+                    }
+                    const projected = await historyQueryRows(
+                      rows,
+                      index,
+                      selectedSource,
+                      query.transcriptVisibility
+                    );
+                    const token = inspectionToken(projected);
+                    if (query.kind === 'readQuerySnapshot') return { rows: projected, token };
+                    if (query.token !== token)
+                      throw Object.assign(new Error('History selection changed'), {
+                        code: 'superseded',
+                      });
+                    const positions = [...new Set(query.positions)];
+                    const selected = positions.map((position) => {
+                      const row = rows[position];
+                      if (!Number.isSafeInteger(position) || !row)
+                        throw new Error('Invalid history selection');
+                      return row;
                     });
-                  if (query.kind === 'readTranscript') {
-                    const projected = await historyQueryRows(rows, index, selectedSource, true);
-                    const selected = selectTranscriptHistoryPositions(projected, query);
-                    return {
-                      ...selected,
-                      entries: await readIndexedEntries(
-                        selectedSource,
-                        selected.positions.map((position) => rows[position]!)
-                      ),
-                    };
-                  }
-                  const projected = await historyQueryRows(
-                    rows,
-                    index,
-                    selectedSource,
-                    query.transcriptVisibility
-                  );
-                  const token = inspectionToken(projected);
-                  if (query.kind === 'readQuerySnapshot') return { rows: projected, token };
-                  if (query.token !== token)
-                    throw Object.assign(new Error('History selection changed'), {
-                      code: 'superseded',
+                    const bodies = await readIndexedEntries(selectedSource, selected);
+                    const byPosition = new Map(
+                      positions.map((position, offset) => [position, bodies[offset]])
+                    );
+                    return query.positions.map((position) => {
+                      const entry = byPosition.get(position);
+                      if (!entry) throw new Error('Owner history selection is incomplete');
+                      return entry;
                     });
-                  const positions = [...new Set(query.positions)];
-                  const selected = positions.map((position) => {
-                    const row = rows[position];
-                    if (!Number.isSafeInteger(position) || !row)
-                      throw new Error('Invalid history selection');
-                    return row;
                   });
-                  const bodies = await readIndexedEntries(selectedSource, selected);
-                  const byPosition = new Map(
-                    positions.map((position, offset) => [position, bodies[offset]])
-                  );
-                  return query.positions.map((position) => {
-                    const entry = byPosition.get(position);
-                    if (!entry) throw new Error('Owner history selection is incomplete');
-                    return entry;
-                  });
-                });
+          }
+          if (query.kind === 'readLatestGoal') {
+            return clone(
+              (await findLegacyFromLatest(source, (entry) => projectLatestGoal([entry])?.goal)) ??
+                null
+            );
+          }
+          if (query.kind === 'readReplayPrompt') {
+            return readReplayFromMembers(source, query.excludeTurnId);
+          }
+          const from = Math.max(
+            0,
+            Math.min(query.kind === 'readQuerySnapshot' ? (query.from ?? 0) : 0, totalHistoryCount)
+          );
+          const to = Math.max(
+            from,
+            Math.min(
+              query.kind === 'readQuerySnapshot'
+                ? (query.to ?? totalHistoryCount)
+                : totalHistoryCount,
+              totalHistoryCount
+            )
+          );
+          const sliced = await readLegacySlice(source, from, to, cursor);
+          if (query.kind === 'readMetadata') {
+            return sliced.map((row) => {
+              const fields = inspectHistoryEntry(row.entry);
+              return {
+                ...fields.scalars,
+                inputConfig: fields.inputConfig,
+                ...(fields.userId === undefined ? {} : { userId: fields.userId }),
+                ...(fields.scheduleRun === undefined ? {} : { scheduleRun: fields.scheduleRun }),
+              };
+            });
+          }
+          if (query.kind === 'readTranscript') {
+            const projected = sliced.map(
+              (row) => inspectHistoryEntry(row.entry, true).query as HistoryQueryRow
+            );
+            const selected = selectTranscriptHistoryPositions(projected, query);
+            return {
+              ...selected,
+              entries: selected.positions.map((position) => clone(sliced[position]!.entry)),
+            };
+          }
+          const projected = sliced.map(
+            (row) =>
+              inspectHistoryEntry(row.entry, query.transcriptVisibility).query as HistoryQueryRow
+          );
+          const token = inspectionToken(projected);
+          if (query.kind === 'readQuerySnapshot') return { rows: projected, token };
+          if (query.token !== token)
+            throw Object.assign(new Error('History selection changed'), {
+              code: 'superseded',
+            });
+          const positions = [...new Set(query.positions)];
+          const byPosition = new Map<number, SessionEntry>();
+          for (const position of positions) {
+            const row = sliced[position];
+            if (!Number.isSafeInteger(position) || !row)
+              throw new Error('Invalid history selection');
+            byPosition.set(position, clone(row.entry));
+          }
+          return query.positions.map((position) => {
+            const entry = byPosition.get(position);
+            if (!entry) throw new Error('Owner history selection is incomplete');
+            return entry;
+          });
+        })();
         if (!history.getPublication) throw new Error('Native history publication is unavailable');
         const published = await history.getPublication();
         await historyGeneration.resolve();
@@ -5891,30 +6587,76 @@ const createNodeServicesForLease = async (
     foldHistory: (create, visit) =>
       readObservedHistory(() => foldMemberHistory(roostHistory, create, visit)),
     readHistoryQuery: (options) =>
-      inspectHistory(async (index, checkpoint, source) => {
-        const rows = await inspectionRows(index, checkpoint, options);
-        return historyQueryRows(rows, index, source, options?.transcriptVisibility);
-      }),
-    readHistorySelection: (select, options) =>
-      inspectHistory(async (index, checkpoint, source) => {
-        const rows: RoostDispatchRow[] = [];
-        for (let from = 0; from < checkpoint.header.count; from += 500)
-          rows.push(
-            ...(await index.range(checkpoint, from, Math.min(checkpoint.header.count, from + 500)))
+      onOwner(() =>
+        readStable(async () => {
+          if (hasLegacyRustRecords) {
+            const from = Math.max(0, Math.min(options?.from ?? 0, totalHistoryCount));
+            const end = Math.max(
+              from,
+              Math.min(options?.to ?? totalHistoryCount, totalHistoryCount)
+            );
+            return (await readLegacySlice(roostHistory, from, end)).map(
+              (row) =>
+                inspectHistoryEntry(row.entry, options?.transcriptVisibility)
+                  .query as HistoryQueryRow
+            );
+          }
+          return inspectAtCursor(
+            await roostHistory.observedEventCursor(),
+            async (index, checkpoint, source) => {
+              const rows = await inspectionRows(index, checkpoint, options);
+              return historyQueryRows(rows, index, source, options?.transcriptVisibility);
+            }
           );
-        const selected = select(
-          await historyQueryRows(rows, index, source, options?.transcriptVisibility)
-        );
-        return readIndexedEntries(
-          source,
-          selected.map((position) => {
-            const row = rows[position];
-            if (!Number.isSafeInteger(position) || !row)
-              throw new Error('Invalid history selection');
-            return row;
-          })
-        );
-      }),
+        })
+      ),
+    readHistorySelection: (select, options) =>
+      onOwner(() =>
+        readStable(async () => {
+          if (hasLegacyRustRecords) {
+            const sliced = await readLegacySlice(roostHistory, 0, totalHistoryCount);
+            const selected = select(
+              sliced.map(
+                (row) =>
+                  inspectHistoryEntry(row.entry, options?.transcriptVisibility)
+                    .query as HistoryQueryRow
+              )
+            );
+            return selected.map((position) => {
+              const row = sliced[position];
+              if (!Number.isSafeInteger(position) || !row)
+                throw new Error('Invalid history selection');
+              return clone(row.entry);
+            });
+          }
+          return inspectAtCursor(
+            await roostHistory.observedEventCursor(),
+            async (index, checkpoint, source) => {
+              const rows: RoostDispatchRow[] = [];
+              for (let from = 0; from < checkpoint.header.count; from += 500)
+                rows.push(
+                  ...(await index.range(
+                    checkpoint,
+                    from,
+                    Math.min(checkpoint.header.count, from + 500)
+                  ))
+                );
+              const selected = select(
+                await historyQueryRows(rows, index, source, options?.transcriptVisibility)
+              );
+              return readIndexedEntries(
+                source,
+                selected.map((position) => {
+                  const row = rows[position];
+                  if (!Number.isSafeInteger(position) || !row)
+                    throw new Error('Invalid history selection');
+                  return row;
+                })
+              );
+            }
+          );
+        })
+      ),
     readDispatchHistory: async (ids) => (await readDispatch(ids)).history,
     readDispatchSelection: readDispatch,
     agentWrites,

@@ -91,7 +91,11 @@ import {
   type NativeWorkspaceMeta,
 } from '@lody/shared/node/native-workspace-meta';
 import { getCliPlatformKind } from '@/lib/cli-platform';
-import { getCliNodeExecutable } from '@/lib/managed-daemon-release';
+import {
+  cliNodeExecutableRequiresElectronRunAsNode,
+  getCliNodeExecutable,
+} from '@/lib/managed-daemon-release';
+import { formatErrorMessage } from '@/utils/format-error';
 import {
   assertLegacyRoostMigrationReady,
   exportNativeRoostStreamsToLegacy,
@@ -105,9 +109,12 @@ import {
   recordNativeNamespace,
 } from '@lody/shared/node/native-diagnostics';
 import { nativeEngineSwitchFromEnv } from '@lody/shared/node/native-engine-switch';
+import { handoffRustLocalWorkspace } from './rust-local-handoff';
 
 const HOST_ENTRY = 'native-repo-host.js';
 const CLI_SOURCE = 'cli-sqlite';
+const RUST_LOCAL_HANDOFF_MAX_OUTPUT_BYTES = 16 * 1024;
+const rustLocalHandoffsInFlight = new Map<string, Promise<void>>();
 
 /** The emitted sibling entry; chunked modules resolve it from their parent. */
 function cliNativeRepoHostLauncher(): NativeRepoHostLauncher {
@@ -117,6 +124,74 @@ function cliNativeRepoHostLauncher(): NativeRepoHostLauncher {
     .find((candidate) => existsSync(candidate));
   if (!entry) throw new Error(`native_repo_host_missing: ${HOST_ENTRY} is not built`);
   return { command: getCliNodeExecutable(), args: [entry] };
+}
+
+export async function importRustLocalWorkspace(
+  owner: Parameters<typeof handoffRustLocalWorkspace>[0],
+  logger: Logger
+): Promise<void> {
+  const key = `${owner.workspaceId}\0${owner.userId}\0${owner.machineId}`;
+  const existing = rustLocalHandoffsInFlight.get(key);
+  if (existing) {
+    await existing;
+    return;
+  }
+  const task = (async () => {
+    try {
+      const imported = await handoffRustLocalWorkspace(owner, async (snapshot, context) => {
+        const launcher = cliNativeRepoHostLauncher();
+        const [{ runCommandTextLegacy }, { toShared }] = await Promise.all([
+          import('@lody/shared/node/process'),
+          import('@/platform/process-options'),
+        ]);
+        const env = cliNodeExecutableRequiresElectronRunAsNode()
+          ? { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+          : process.env;
+        await runCommandTextLegacy(
+          {
+            command: launcher.command,
+            args: [...launcher.args, '--rust-local-handoff'],
+            env,
+            input: JSON.stringify(snapshot),
+            timeout: Math.max(1, Math.floor(context.remainingMs)),
+            maxOutputBytes: RUST_LOCAL_HANDOFF_MAX_OUTPUT_BYTES,
+            check: 'exit-0',
+          },
+          toShared({ logger, signal: context.signal })
+        );
+      });
+      if (imported) logger.info(`[${owner.workspaceId}] Merged local Rust workspace changes`);
+    } catch (error) {
+      const { ProcessReleaseFailed, ProcessCleanupFailed, TerminationFailed } =
+        await import('@lody/shared/node/process');
+      const seen = new Set<unknown>();
+      for (
+        let current: unknown = error;
+        current && typeof current === 'object' && !seen.has(current);
+      ) {
+        seen.add(current);
+        if (
+          current instanceof ProcessReleaseFailed ||
+          current instanceof ProcessCleanupFailed ||
+          current instanceof TerminationFailed
+        ) {
+          throw error;
+        }
+        current = (current as { cause?: unknown }).cause;
+      }
+      logger.warn(
+        `[${owner.workspaceId}] Local Rust workspace handoff skipped; continuing daemon startup: ${formatErrorMessage(error)}`
+      );
+    }
+  })();
+  rustLocalHandoffsInFlight.set(key, task);
+  try {
+    await task;
+  } finally {
+    if (rustLocalHandoffsInFlight.get(key) === task) {
+      rustLocalHandoffsInFlight.delete(key);
+    }
+  }
 }
 
 /**

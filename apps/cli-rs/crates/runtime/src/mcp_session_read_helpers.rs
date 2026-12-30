@@ -119,17 +119,6 @@ pub(super) struct SessionListCursor {
     pub(super) id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct HistoryCursorV1 {
-    pub(super) v: u8,
-    pub(super) session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) before_index: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) from_index: Option<usize>,
-}
-
 pub(super) fn ok_json(payload: Value) -> AppResponse {
     AppResponse::McpSessionRead(McpSessionReadOutcome::Json { payload })
 }
@@ -1208,6 +1197,35 @@ pub(super) fn extract_transcript_text(
         return Some(prompt.to_string());
     }
     None
+}
+
+/// The existing reader already holds these raw rows. Avoid building copies of
+/// earlier message bodies just to count them. Complex rows use the same
+/// formatter as the page so hidden system and tool-only rows never count.
+pub(super) fn visible_transcript_count(rows: &[Value]) -> usize {
+    rows.iter()
+        .filter(|entry| {
+            if matches!(
+                entry.get("role").and_then(Value::as_str),
+                Some("user" | "assistant")
+            ) && entry
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("type").and_then(Value::as_str) == Some("text")
+                            && item
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(|text| !text.trim().is_empty())
+                    })
+                })
+            {
+                return true;
+            }
+            extract_transcript_text(entry, true).is_some()
+        })
+        .count()
 }
 
 pub(super) fn assistant_output_text(entry: &Value) -> Option<String> {

@@ -397,6 +397,230 @@ fn local_list_groups_same_named_projects_by_workspace_across_restart_and_deletio
 }
 
 #[test]
+fn local_session_reads_and_writes_bind_to_existing_owned_sessions_after_restart() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let machine = TestMachine {
+        binary: lody_binary(),
+        data: sandbox.path().join("d"),
+        home: sandbox.path().join("h"),
+    };
+    fs::create_dir(&machine.data).unwrap();
+    fs::create_dir(&machine.home).unwrap();
+    let daemon = machine.start_daemon();
+    let listing = daemon.control("/local-workspace-control", json!({"type":"list"}));
+    let default = listing["result"]["workspaces"][0]["workspaceId"]
+        .as_str()
+        .unwrap();
+    let folder = daemon.control(
+        "/local-workspace-control",
+        json!({"type":"create", "directory":sandbox.path().join("notes"), "name":"Notes"}),
+    );
+    let notes = folder["result"]["workspaceId"].as_str().unwrap();
+    for (ws, sid) in [
+        ("local", "legacy"),
+        (default, "default"),
+        (default, "foreign"),
+        (notes, "folder"),
+    ] {
+        let result = daemon.control(
+            "/session-control",
+            json!({
+                "type": "session/create", "workspaceId": ws, "sessionId": sid,
+                "userTurnId": format!("turn-{sid}"),
+                "userId": (sid == "foreign").then_some("local:other"),
+                "acpSessionConfig": { "cliType": "custom", "prompt": format!("message-{sid}") }
+            }),
+        );
+        assert_eq!(result["responses"][1]["success"], true, "{result}");
+    }
+    daemon.stop();
+
+    let daemon = machine.start_daemon();
+    let meta = daemon.meta.as_ref().unwrap();
+    let post = |payload: Value| {
+        send_unix_http(
+            Path::new(&meta.control_socket_path),
+            "POST",
+            "/session-control",
+            meta.token.as_deref(),
+            Some(&payload),
+        )
+        .unwrap()
+    };
+    for kind in ["session/status", "session/cli-history", "session/history"] {
+        let read =
+            |ws: &str, sid: &str| post(json!({"type":kind, "workspaceId":ws, "sessionId":sid}));
+        for (selector, sid, expected) in [
+            ("local", "legacy", "local"),
+            ("local", "default", default),
+            (notes, "folder", notes),
+        ] {
+            let (status, body) = read(selector, sid);
+            assert_eq!(status, 200, "{kind} {selector} {sid}: {body}");
+            let reply: Value = serde_json::from_str(&body).unwrap();
+            if kind == "session/history" {
+                let user = &reply["responses"][0]["items"][0];
+                assert_eq!(user["role"], "user", "{reply}");
+                assert_eq!(
+                    user["items"][0]["text"],
+                    format!("message-{sid}"),
+                    "{reply}"
+                );
+            } else {
+                assert_eq!(reply["responses"][0]["workspaceId"], expected, "{reply}");
+                if kind == "session/cli-history" {
+                    let user = &reply["responses"][0]["result"]["items"][0];
+                    assert_eq!(user["role"], "user", "{reply}");
+                    assert_eq!(user["text"], format!("message-{sid}"), "{reply}");
+                }
+            }
+        }
+        for (selector, sid) in [
+            ("local", "folder"),
+            ("local", "foreign"),
+            (notes, "default"),
+            (default, "legacy"),
+        ] {
+            let (status, body) = read(selector, sid);
+            if kind == "session/history" {
+                assert_eq!(status, 200, "{kind} {selector} {sid}: {body}");
+                let reply: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(reply["responses"][0]["items"], json!([]), "{reply}");
+            } else {
+                assert_eq!(status, 404, "{kind} {selector} {sid}: {body}");
+            }
+        }
+        for sid in ["default", "legacy"] {
+            let (status, body) = post(json!({
+                "type": kind, "workspaceId": "local", "sessionId": sid, "machineId": "wrong-owner"
+            }));
+            assert_eq!(status, 403, "{kind} {sid} machineId: {body}");
+        }
+    }
+
+    for kind in [
+        "session/chat",
+        "session/steer",
+        "session/cancel",
+        "session/archive",
+    ] {
+        let mut request = json!({
+            "type":kind, "workspaceId":"local", "sessionId":"default",
+            "userTurnId":"must-not-admit", "acpSessionConfig":{"prompt":"denied"}
+        });
+        for key in ["machineId", "userId"] {
+            let mut wrong_owner = request.clone();
+            wrong_owner[key] = json!("wrong-owner");
+            let (status, body) = post(wrong_owner);
+            assert_eq!(status, 403, "{kind} {key}: {body}");
+        }
+        let mut legacy_wrong_mid = request.clone();
+        legacy_wrong_mid["sessionId"] = json!("legacy");
+        legacy_wrong_mid["machineId"] = json!("wrong-owner");
+        let (status, body) = post(legacy_wrong_mid);
+        assert_eq!(status, 403, "{kind} legacy machineId: {body}");
+        for sid in ["foreign", "folder", "missing"] {
+            request["sessionId"] = json!(sid);
+            let (status, body) = post(request.clone());
+            if kind == "session/steer" {
+                assert_eq!(status, 200, "{kind} {sid}: {body}");
+                let reply: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(reply["responses"][0]["applied"], false, "{reply}");
+                assert_eq!(
+                    reply["responses"][0]["disposition"], "no-active-turn",
+                    "{reply}"
+                );
+            } else {
+                assert_eq!(status, 404, "{kind} {sid}: {body}");
+            }
+        }
+    }
+
+    let catalog_path = machine.data.join("workspace-catalog.json");
+    let original_catalog = fs::read(&catalog_path).unwrap();
+    let original_doc: Value = serde_json::from_slice(&original_catalog).unwrap();
+    let mut with_cloud = original_doc.clone();
+    with_cloud["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "workspaceId": "cloud-spoof", "slug": "local", "role": "owner",
+            "contentMode": "plaintext", "state": "active"
+        }));
+    fs::write(&catalog_path, serde_json::to_vec(&with_cloud).unwrap()).unwrap();
+    let (status, body) =
+        post(json!({"type":"session/status", "workspaceId":"local", "sessionId":"default"}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["responses"][0]["workspaceId"],
+        default
+    );
+
+    let mut ambiguous = original_doc;
+    ambiguous["workspaces"].as_array_mut().unwrap().push(json!({
+        "workspaceId": "lw_ambiguous", "slug": "local", "role": "owner",
+        "contentMode": "plaintext", "state": "active"
+    }));
+    fs::write(&catalog_path, serde_json::to_vec(&ambiguous).unwrap()).unwrap();
+    let (status, body) =
+        post(json!({"type":"session/status", "workspaceId":"local", "sessionId":"default"}));
+    assert_eq!(status, 404, "{body}");
+    let (status, body) =
+        post(json!({"type":"session/status", "workspaceId":default, "sessionId":"default"}));
+    assert_eq!(status, 200, "{body}");
+
+    fs::write(&catalog_path, &original_catalog).unwrap();
+    let moves_dir = machine.data.join("workspace-moves");
+    fs::create_dir_all(&moves_dir).unwrap();
+    let move_path = moves_dir.join(format!("{default}.json"));
+    for raw in [
+        br#"{"#.as_slice(),
+        br#"{"targetWorkspaceId":"cloud-1","state":"moved"}"#.as_slice(),
+    ] {
+        fs::write(&move_path, raw).unwrap();
+        let (status, body) =
+            post(json!({"type":"session/status", "workspaceId":"local", "sessionId":"default"}));
+        assert_eq!(status, 404, "{body}");
+    }
+    fs::remove_file(&move_path).unwrap();
+
+    for (sid, ws) in [("legacy", "local"), ("default", default)] {
+        let mut chat = json!({
+            "type":"session/chat", "workspaceId":"local", "sessionId":sid,
+            "userTurnId":format!("next-{sid}"),
+            "acpSessionConfig":{"prompt":format!("follow-up-{sid}")}
+        });
+        let result = daemon.control("/session-control", chat.clone());
+        assert_eq!(result["responses"][1]["success"], true, "{result}");
+        let history = daemon.control(
+            "/session-control",
+            json!({"type":"session/cli-history", "workspaceId":ws, "sessionId":sid}),
+        );
+        let prompts: Vec<_> = history["responses"][0]["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["role"] == "user")
+            .map(|item| item["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            prompts,
+            [format!("message-{sid}"), format!("follow-up-{sid}")]
+        );
+
+        daemon.control(
+            "/session-control",
+            json!({"type":"session/archive", "workspaceId":"local", "sessionId":sid}),
+        );
+        chat["workspaceId"] = json!(ws);
+        chat["userTurnId"] = json!(format!("after-archive-{sid}"));
+        let (status, body) = post(chat);
+        assert_eq!(status, 409, "{sid}: {body}");
+    }
+    daemon.stop();
+}
+
+#[test]
 fn cli_and_ipc_route_to_each_workspace_before_and_after_restart() {
     let sandbox = tempfile::tempdir().unwrap();
     let machine = TestMachine {

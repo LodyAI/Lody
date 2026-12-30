@@ -221,6 +221,178 @@ pub fn verify_handoff_project_visible(
     Ok(())
 }
 
+pub fn run_rust_first_shared_data_dir_handoff(
+    node_target: &TargetBinary,
+    rust_target: &TargetBinary,
+    scripted_acp_bin: &Path,
+) -> Result<SessionBusinessSummary, String> {
+    const PROJECT_NAME: &str = "synthetic-repo";
+    const SESSION_ID: &str = "00000000-0000-4000-8000-000000000102";
+    let turn_1 = ExpectedHandoffTurn {
+        user_marker: "[MARK:rnr-1]",
+        assistant_reply: "Reply from Rust turn 1",
+    };
+    let turn_2 = ExpectedHandoffTurn {
+        user_marker: "[MARK:rnr-2]",
+        assistant_reply: "Reply from Rust turn 2",
+    };
+    let turn_3 = ExpectedHandoffTurn {
+        user_marker: "[MARK:rnr-3]",
+        assistant_reply: "Reply from Rust turn 3",
+    };
+    let both = [turn_1.clone(), turn_2.clone()];
+    let all_three = [turn_1.clone(), turn_2, turn_3];
+
+    let mut sandbox = ConformanceSandbox::new(scripted_acp_bin.to_path_buf())
+        .map_err(|e| format!("sandbox init: {e}"))?;
+
+    // Stage 1: Rust registers the local project and writes two scripted turns.
+    let ipc_rust_1 = sandbox.start_daemon(rust_target)?;
+    let identity = discover_local_identity(&sandbox, &ipc_rust_1)?;
+    let project_id = register_project(
+        &sandbox,
+        &ipc_rust_1,
+        &identity.workspace_id,
+        &identity.machine_id,
+    )?;
+    let projects_rust_1 = list_projects_for_machine(&ipc_rust_1, &identity.machine_id)?;
+    verify_handoff_project_visible(
+        "stage1-rust-project",
+        &projects_rust_1,
+        &identity.workspace_id,
+        &project_id,
+        PROJECT_NAME,
+        &sandbox.project_dir,
+    )?;
+    create_custom_acp_session(
+        &ipc_rust_1,
+        &sandbox,
+        &identity,
+        SESSION_ID,
+        Some(&project_id),
+        false,
+        "turn-rnr-1",
+        "[SCRIPTED:REPLY:Reply from Rust turn 1] [MARK:rnr-1]",
+    )?;
+    let hist_t1 = wait_for_settled_turn_inner(&ipc_rust_1, &identity, SESSION_ID, 1, true)?;
+    let _ = assert_read_all_turns("stage1-rust-turn1", &hist_t1, SESSION_ID, &[turn_1])?;
+    send_custom_acp_chat(
+        &ipc_rust_1,
+        &sandbox,
+        &identity,
+        SESSION_ID,
+        "turn-rnr-2",
+        "[SCRIPTED:REPLY:Reply from Rust turn 2] [MARK:rnr-2]",
+    )?;
+    let hist_t2 = wait_for_settled_turn_inner(&ipc_rust_1, &identity, SESSION_ID, 2, true)?;
+    let _ = assert_read_all_turns("stage1-rust-turn2", &hist_t2, SESSION_ID, &both)?;
+    for (name, target) in [("Node", node_target), ("Rust", rust_target)] {
+        verify_cli_history_pages(&sandbox, target, SESSION_ID, &both)
+            .map_err(|e| format!("{name} CLI with Rust daemon: {e}"))?;
+    }
+    sandbox.stop_daemon()?;
+
+    // Stage 2: Node cold-starts and checks list_projects (no workspaceId) + direct readAll.
+    let ipc_node = sandbox.start_daemon(node_target)?;
+    let _ = verify_handoff_state_read_all(
+        "stage2-rust-to-node",
+        &sandbox,
+        &ipc_node,
+        &identity,
+        &project_id,
+        PROJECT_NAME,
+        SESSION_ID,
+        &both,
+    )?;
+    sandbox.stop_daemon()?;
+
+    // Stage 3: Rust cold-starts after Node, verifies prior state, and appends turn 3.
+    let ipc_rust_2 = sandbox.start_daemon(rust_target)?;
+    let _ = verify_handoff_state_read_all(
+        "stage3-node-to-rust-pre-chat",
+        &sandbox,
+        &ipc_rust_2,
+        &identity,
+        &project_id,
+        PROJECT_NAME,
+        SESSION_ID,
+        &both,
+    )?;
+    send_custom_acp_chat(
+        &ipc_rust_2,
+        &sandbox,
+        &identity,
+        SESSION_ID,
+        "turn-rnr-3",
+        "[SCRIPTED:REPLY:Reply from Rust turn 3] [MARK:rnr-3]",
+    )?;
+    let hist_t3 = wait_for_settled_turn_inner(&ipc_rust_2, &identity, SESSION_ID, 3, true)?;
+    let _ = assert_read_all_turns("stage3-rust-turn3", &hist_t3, SESSION_ID, &all_three)?;
+    sandbox.stop_daemon()?;
+
+    // Stage 4: Node reopens again and sees project + all three turns via direct readAll.
+    let ipc_node_2 = sandbox.start_daemon(node_target)?;
+    let summary = verify_handoff_state_read_all(
+        "stage4-rust-to-node",
+        &sandbox,
+        &ipc_node_2,
+        &identity,
+        &project_id,
+        PROJECT_NAME,
+        SESSION_ID,
+        &all_three,
+    )?;
+    sandbox.stop_daemon()?;
+    Ok(summary)
+}
+
+fn assert_read_all_turns(
+    stage: &str,
+    history: &Value,
+    session_id: &str,
+    expected_turns: &[ExpectedHandoffTurn<'_>],
+) -> Result<SessionBusinessSummary, String> {
+    verify_handoff_session_metadata(&format!("{stage}-session"), history, session_id)?;
+    let summary = normalize_history_payload(history, Some("idle".to_string()), false, Vec::new());
+    verify_handoff_turns_content(stage, &summary, expected_turns)?;
+    Ok(summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_handoff_state_read_all(
+    stage: &str,
+    sandbox: &ConformanceSandbox,
+    ipc: &LocalIpcClient,
+    expected_identity: &LocalIdentity,
+    project_id: &str,
+    project_name: &str,
+    session_id: &str,
+    expected_turns: &[ExpectedHandoffTurn<'_>],
+) -> Result<SessionBusinessSummary, String> {
+    let actual_identity = discover_local_identity(sandbox, ipc)?;
+    if actual_identity != *expected_identity {
+        return Err(format!(
+            "{stage}-identity: expected {expected_identity:?}, got {actual_identity:?}"
+        ));
+    }
+    let projects = list_projects_for_machine(ipc, &expected_identity.machine_id)?;
+    verify_handoff_project_visible(
+        &format!("{stage}-project"),
+        &projects,
+        &expected_identity.workspace_id,
+        project_id,
+        project_name,
+        &sandbox.project_dir,
+    )?;
+    let history = read_session_history_read_all_ipc(ipc, expected_identity, session_id)?;
+    assert_read_all_turns(
+        &format!("{stage}-history"),
+        &history,
+        session_id,
+        expected_turns,
+    )
+}
+
 pub fn run_shared_data_dir_handoff(
     node_target: &TargetBinary,
     rust_target: &TargetBinary,
@@ -717,6 +889,14 @@ fn register_project(
         .ok_or_else(|| format!("missing localProjectId in project add output: {parsed}"))
 }
 
+fn list_projects_for_machine(ipc: &LocalIpcClient, machine_id: &str) -> Result<Value, String> {
+    ipc.project_control(&json!({
+        "type": "local-project/list",
+        "machineId": machine_id,
+    }))
+    .map_err(|e| format!("project list IPC failed: {e}"))
+}
+
 fn list_projects(
     ipc: &LocalIpcClient,
     workspace_id: &str,
@@ -812,12 +992,12 @@ fn send_custom_acp_chat(
     Ok(())
 }
 
-fn read_session_history_ipc(
+fn read_session_history_read_all_ipc(
     ipc: &LocalIpcClient,
     identity: &LocalIdentity,
     session_id: &str,
 ) -> Result<Value, String> {
-    let read_all_res = ipc
+    let responses = ipc
         .session_control(&json!({
             "type": "session/history-read",
             "sessionId": session_id,
@@ -825,32 +1005,39 @@ fn read_session_history_ipc(
             "machineId": &identity.machine_id,
             "query": { "kind": "readAll" },
         }))
-        .map_err(|e| format!("session/history-read IPC failed: {e}"))
-        .and_then(|responses| {
-            let frame = responses
-                .iter()
-                .find(|r| {
-                    r.get("type").and_then(Value::as_str) == Some("session/history-read_response")
-                })
-                .or_else(|| responses.last())
-                .ok_or_else(|| "session/history-read returned no IPC frames".to_string())?;
-            if frame.get("success").and_then(Value::as_bool) != Some(true) {
-                return Err(format!("session/history-read failed: {frame}"));
-            }
-            frame
-                .get("result")
-                .and_then(Value::as_array)
-                .cloned()
-                .ok_or_else(|| format!("session/history-read result is not an array: {frame}"))
-        });
+        .map_err(|e| format!("session/history-read IPC failed: {e}"))?;
+    let frame = responses
+        .iter()
+        .find(|r| r.get("type").and_then(Value::as_str) == Some("session/history-read_response"))
+        .or_else(|| responses.last())
+        .ok_or_else(|| "session/history-read returned no IPC frames".to_string())?;
+    if frame.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("session/history-read failed: {frame}"));
+    }
+    let entries = frame
+        .get("result")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| format!("session/history-read result is not an array: {frame}"))?;
+    Ok(json!({
+        "sessionId": session_id,
+        "items": entries,
+    }))
+}
 
-    if let Ok(entries) = &read_all_res
-        && !entries.is_empty()
+fn read_session_history_ipc(
+    ipc: &LocalIpcClient,
+    identity: &LocalIdentity,
+    session_id: &str,
+) -> Result<Value, String> {
+    let read_all_res = read_session_history_read_all_ipc(ipc, identity, session_id);
+    if let Ok(payload) = &read_all_res
+        && payload
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
     {
-        return Ok(json!({
-            "sessionId": session_id,
-            "items": entries,
-        }));
+        return Ok(payload.clone());
     }
 
     if let Ok(responses) = ipc.session_control(&json!({
@@ -864,13 +1051,7 @@ fn read_session_history_ipc(
         return Ok(frame.clone());
     }
 
-    match read_all_res {
-        Ok(entries) => Ok(json!({
-            "sessionId": session_id,
-            "items": entries,
-        })),
-        Err(err) => Err(err),
-    }
+    read_all_res
 }
 
 fn verify_cli_history_authorized(stage: &str, cli_hist: &Value) -> Result<(), String> {
@@ -884,6 +1065,63 @@ fn verify_cli_history_authorized(stage: &str, cli_hist: &Value) -> Result<(), St
         .ok_or_else(|| format!("{stage}: missing items/entries array in {cli_hist}"))?;
     if entries.is_empty() {
         return Err(format!("{stage}: expected non-empty history in {cli_hist}"));
+    }
+    Ok(())
+}
+
+/// Exercise the actual JSON commands, including alias selection and the last page,
+/// where total still includes all newer entries but hasMore must be false.
+fn verify_cli_history_pages(
+    sandbox: &ConformanceSandbox,
+    target: &TargetBinary,
+    session_id: &str,
+    turns: &[ExpectedHandoffTurn<'_>],
+) -> Result<(), String> {
+    let mut cursor: Option<String> = None;
+    for (i, turn) in turns.iter().enumerate().rev() {
+        let mut args = vec![
+            "session",
+            "history",
+            session_id,
+            "--workspace",
+            "local",
+            "--limit",
+            "2",
+            "--json",
+        ];
+        if let Some(before) = cursor.as_deref() {
+            args.extend(["--cursor", before]);
+        }
+        let out = sandbox
+            .run_cli(target, &args)
+            .map_err(|e| format!("invoke: {e}"))?;
+        if out.status_code != 0 {
+            return Err(format!(
+                "history failed ({}): {} {}",
+                out.status_code, out.stdout, out.stderr
+            ));
+        }
+        let page = out.parse_json()?;
+        let rows = page.get("entries").unwrap_or(&page["items"]);
+        let next = page["nextCursor"].as_str().filter(|s| !s.trim().is_empty());
+        if page["ok"] != true
+            || page["sessionId"] != session_id
+            || page["total"] != turns.len() * 2
+            || page["hasMore"] != (i > 0)
+            || next.is_some() != (i > 0)
+            || rows.as_array().map(Vec::len) != Some(2)
+            || rows[0]["role"] != "user"
+            || !rows[0]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains(turn.user_marker))
+            || rows[1]["role"] != "assistant"
+            || !rows[1]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains(turn.assistant_reply))
+        {
+            return Err(format!("unexpected transcript page for turn {i}: {page}"));
+        }
+        cursor = next.map(str::to_owned);
     }
     Ok(())
 }
@@ -908,17 +1146,32 @@ fn read_session_history_cli(
     out.parse_json()
 }
 
-#[allow(clippy::disallowed_methods)]
 fn wait_for_settled_turn(
     ipc: &LocalIpcClient,
     identity: &LocalIdentity,
     session_id: &str,
     expected_completed_turns: usize,
 ) -> Result<Value, String> {
+    wait_for_settled_turn_inner(ipc, identity, session_id, expected_completed_turns, false)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn wait_for_settled_turn_inner(
+    ipc: &LocalIpcClient,
+    identity: &LocalIdentity,
+    session_id: &str,
+    expected_completed_turns: usize,
+    strict_read_all: bool,
+) -> Result<Value, String> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut last = json!({});
     while Instant::now() < deadline {
-        if let Ok(hist) = read_session_history_ipc(ipc, identity, session_id) {
+        let res = if strict_read_all {
+            read_session_history_read_all_ipc(ipc, identity, session_id)
+        } else {
+            read_session_history_ipc(ipc, identity, session_id)
+        };
+        if let Ok(hist) = res {
             let summary = normalize_history_payload(&hist, None, false, Vec::new());
             let completed_assistants = summary
                 .turns

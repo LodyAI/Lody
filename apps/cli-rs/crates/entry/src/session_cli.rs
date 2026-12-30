@@ -5,13 +5,17 @@ use crate::{
 };
 use axum::http::HeaderMap;
 use axum::response::Response;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::Args;
+use lody_app::history_query::{
+    CliHistoryWindow, HistoryCursorV1, check_cli_history_page, check_cli_history_size,
+};
 use lody_app::{
-    AppQuery, AppResponse, ApplicationService, ErrorCode, McpSessionArchiveScope,
-    McpSessionHistoryQuery, McpSessionListQuery, McpSessionReadOutcome, McpStructuredError,
+    AppQuery, AppResponse, ApplicationService, ErrorCode, HistoryBlock, HistoryTurnRecord,
+    McpSessionArchiveScope, McpSessionListQuery, McpSessionReadOutcome, McpStructuredError,
     PortError, PortErrorKind, PortResult, SessionId, UserId, VerifiedPrincipal, WorkspaceId,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -148,8 +152,15 @@ pub struct SessionStopArgs {
 pub struct SessionHistoryArgs {
     #[arg(long, value_name = "ID")]
     pub workspace: Option<String>,
-    #[arg(long, value_name = "COUNT")]
+    /// Latest visible entries (default: 50).
+    #[arg(long, value_name = "COUNT", conflicts_with = "all")]
     pub limit: Option<usize>,
+    /// Resume before the oldest entry in the previous JSON page.
+    #[arg(long, value_name = "CURSOR", conflicts_with = "all")]
+    pub cursor: Option<String>,
+    /// Include all visible transcript entries.
+    #[arg(long)]
+    pub all: bool,
     #[arg(long)]
     pub offline: bool,
     #[arg(value_name = "SESSION_ID")]
@@ -315,20 +326,27 @@ pub(crate) fn validate_stop_args(args: &SessionStopArgs) -> PortResult<()> {
     Ok(())
 }
 
-pub(crate) fn validate_history_args(args: &SessionHistoryArgs) -> PortResult<()> {
+pub(crate) fn validate_history_args(args: &SessionHistoryArgs) -> PortResult<CliHistoryWindow> {
     if args.session_id.trim().is_empty() {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
             "sessionId must not be empty",
         ));
     }
-    if args.limit == Some(0) {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "--limit must be a positive integer",
-        ));
+    CliHistoryWindow::from_options(args.all, args.limit, args.cursor.clone())
+}
+
+fn ipc_history_window(payload: &Value) -> PortResult<CliHistoryWindow> {
+    #[derive(Deserialize)]
+    struct Options {
+        #[serde(default)]
+        all: bool,
+        limit: Option<usize>,
+        cursor: Option<String>,
     }
-    Ok(())
+    let options = Options::deserialize(payload)
+        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "Invalid history window"))?;
+    CliHistoryWindow::from_options(options.all, options.limit, options.cursor)
 }
 
 fn post_session_control(meta: &DaemonRunMetadata, req: &Value) -> PortResult<Value> {
@@ -527,21 +545,17 @@ fn query_history_across_candidates(
     caller: &VerifiedPrincipal,
     requested_workspace: Option<&str>,
     session_id: &str,
-    limit: Option<usize>,
+    window: CliHistoryWindow,
 ) -> PortResult<(WorkspaceId, Value)> {
     let candidates = candidate_cli_workspaces(service, caller, requested_workspace)?;
     let mut last_err: Option<PortError> = None;
     for ws in candidates {
-        let params = McpSessionHistoryQuery {
-            session_id: Some(session_id.to_string()),
-            limit,
-            ..Default::default()
-        };
         let resp = service.query(
             caller,
-            AppQuery::McpGetSessionHistory {
+            AppQuery::CliSessionHistory {
                 workspace_id: ws.clone(),
-                params,
+                session_id: SessionId(session_id.to_string()),
+                window: window.clone(),
             },
         )?;
         match resp {
@@ -569,7 +583,7 @@ fn query_history_across_candidates(
         )
         && !turns.is_empty()
     {
-        let payload = crate::format_history_json(session_id, &turns);
+        let payload = legacy_cli_history(session_id, &turns, window)?;
         return Ok((WorkspaceId(String::new()), payload));
     }
 
@@ -579,6 +593,124 @@ fn query_history_across_candidates(
             format!("session '{session_id}' not found"),
         )
     }))
+}
+
+// Legacy records pair the user and assistant. Count raw positions as in
+// format_history_json, and copy only selected visible text into the response.
+fn legacy_cli_history(
+    session_id: &str,
+    turns: &[HistoryTurnRecord],
+    window: CliHistoryWindow,
+) -> PortResult<Value> {
+    #[derive(Serialize)]
+    struct Row<'a> {
+        index: usize,
+        id: String,
+        role: &'static str,
+        text: &'a str,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Page<'a> {
+        session_id: &'a str,
+        items: Vec<Row<'a>>,
+        total: usize,
+        has_more: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+    }
+
+    let (limit, before) = match window {
+        CliHistoryWindow::All => (usize::MAX, None),
+        CliHistoryWindow::Latest { limit, cursor } => {
+            let before = cursor
+                .map(|raw| {
+                    URL_SAFE_NO_PAD
+                        .decode(raw)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<HistoryCursorV1>(&bytes).ok())
+                        .and_then(|cur| cur.position(session_id, false))
+                        .ok_or_else(|| {
+                            PortError::new(PortErrorKind::InvalidInput, "Invalid history cursor")
+                        })
+                })
+                .transpose()?;
+            (limit.get(), before)
+        }
+    };
+    let mut has_more = false;
+    let mut visible = std::collections::VecDeque::new();
+    let mut total = 0usize;
+    let mut next_index = 0usize;
+    for turn in turns {
+        let answer = turn
+            .assistant_blocks
+            .iter()
+            .rev()
+            .find_map(|block| match block {
+                HistoryBlock::Text { text } if !text.trim().is_empty() => Some(text.trim()),
+                _ => None,
+            });
+        let has_answer_row = !turn.assistant_blocks.is_empty()
+            || matches!(turn.outcome, Some(lody_app::TurnTerminalOutcome::Finished));
+        for (assistant, text) in [(false, Some(turn.user_prompt.trim())), (true, answer)] {
+            if assistant && !has_answer_row {
+                continue;
+            }
+            let index = next_index;
+            next_index += 1;
+            let Some(text) = text.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            total += 1;
+            if before.is_some_and(|end| index >= end) {
+                continue;
+            }
+            if visible.len() == limit {
+                has_more = true;
+                visible.pop_front();
+            }
+            visible.push_back((index, assistant, turn, text));
+        }
+    }
+    let mut items = Vec::new();
+    let mut text_bytes = 0usize;
+    for (index, assistant, turn, text) in visible {
+        text_bytes = text_bytes.saturating_add(text.len());
+        check_cli_history_size(text_bytes)?;
+        let (role, id) = if assistant {
+            ("assistant", format!("assistant:{}", turn.turn_id.0))
+        } else {
+            ("user", turn.turn_id.0.clone())
+        };
+        items.push(Row {
+            index,
+            id,
+            role,
+            text,
+        });
+    }
+    let next_cursor = if let Some(oldest) = items.first().filter(|_| has_more) {
+        let cursor = HistoryCursorV1 {
+            v: 1,
+            session_id: session_id.to_owned(),
+            before_index: Some(oldest.index),
+            from_index: None,
+        };
+        Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).map_err(ipc_json_err)?))
+    } else {
+        None
+    };
+    let page = serde_json::to_value(Page {
+        session_id,
+        items,
+        total,
+        has_more,
+        next_cursor,
+    })
+    .map_err(ipc_json_err)?;
+    check_cli_history_page(&page)?;
+    Ok(page)
 }
 
 pub(crate) async fn try_handle_session_cli_control(
@@ -741,19 +873,10 @@ pub(crate) async fn handle_cli_history_control(
         );
     };
     let requested = non_empty_trimmed(payload.get("workspaceId").and_then(Value::as_str));
-    let limit = payload
-        .get("limit")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
-    if limit == Some(0) {
-        return session_control_port_err(
-            headers,
-            &PortError::new(
-                PortErrorKind::InvalidInput,
-                "--limit must be a positive integer",
-            ),
-        );
-    }
+    let window = match ipc_history_window(payload) {
+        Ok(window) => window,
+        Err(err) => return session_control_port_err(headers, &err),
+    };
     let caller = local_host_caller(st, requested.as_deref());
     let service = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
@@ -762,19 +885,19 @@ pub(crate) async fn handle_cli_history_control(
             &caller,
             requested.as_deref(),
             &session_id,
-            limit,
+            window,
         )
     })
     .await;
     match res {
-        Ok(Ok((ws, result))) => session_control_ok(
-            headers,
-            &[json!({
+        Ok(Ok((ws, result))) => {
+            let mut response = json!({
                 "type": "session/cli-history_response",
                 "workspaceId": ws.0,
-                "result": result,
-            })],
-        ),
+            });
+            response["result"] = result;
+            session_control_ok(headers, &[response])
+        }
         Ok(Err(e)) => session_control_port_err(headers, &e),
         Err(e) => session_control_port_err(
             headers,
@@ -966,16 +1089,46 @@ fn find_live_session_workspace(meta: &DaemonRunMetadata, session_id: &str) -> Op
 fn format_history_output(
     workspace_id: &str,
     session_id: &str,
-    payload: &Value,
+    payload: Value,
     json_mode: bool,
+    all: bool,
 ) -> PortResult<String> {
-    let mut obj = payload.as_object().cloned().unwrap_or_default();
+    let Value::Object(mut obj) = payload else {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "Invalid CLI history response",
+        ));
+    };
     let items = obj
         .get("items")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "Missing CLI history items"))?;
+    // Older hosts ignore --all and indicate additional history with a cursor alone.
+    let has_more = obj.get("hasMore").and_then(Value::as_bool) == Some(true)
+        || obj
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || ((all || !obj.contains_key("hasMore"))
+            && obj
+                .get("total")
+                .and_then(Value::as_u64)
+                .is_some_and(|count| count > items.len() as u64));
+    let has_partial_item = items.iter().any(|item| {
+        item.get("truncated").and_then(Value::as_bool) == Some(true)
+            || item
+                .get("omittedBytes")
+                .and_then(Value::as_u64)
+                .is_some_and(|bytes| bytes > 0)
+    });
+    if all && (has_more || has_partial_item) {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Daemon returned a partial transcript. Update it to use --all.",
+        ));
+    }
     if json_mode {
+        obj.insert("hasMore".to_string(), Value::Bool(has_more));
         obj.insert("ok".to_string(), Value::Bool(true));
         if !workspace_id.trim().is_empty() && workspace_id.trim() != "*" {
             obj.insert(
@@ -995,7 +1148,7 @@ fn format_history_output(
         return Ok("No history entries found.".to_string());
     }
     let mut lines = Vec::with_capacity(items.len());
-    for item in &items {
+    for item in items {
         let id = item.get("id").and_then(Value::as_str).unwrap_or("-");
         let role = item
             .get("role")
@@ -1453,7 +1606,7 @@ pub(crate) fn execute_live_history(
     meta: &DaemonRunMetadata,
     args: &SessionHistoryArgs,
 ) -> PortResult<String> {
-    validate_history_args(args)?;
+    let window = validate_history_args(args)?;
     let mut req = Map::new();
     req.insert(
         "type".to_string(),
@@ -1466,21 +1619,35 @@ pub(crate) fn execute_live_history(
     if let Some(ws) = non_empty_trimmed(args.workspace.as_deref()) {
         req.insert("workspaceId".to_string(), Value::String(ws));
     }
-    if let Some(limit) = args.limit {
-        req.insert("limit".to_string(), Value::Number((limit as u64).into()));
+    match window {
+        CliHistoryWindow::Latest { limit, cursor } => {
+            req.insert("limit".to_string(), Value::from(limit.get()));
+            if let Some(cursor) = cursor {
+                req.insert("cursor".to_string(), Value::String(cursor));
+            }
+        }
+        CliHistoryWindow::All => {
+            req.insert("all".to_string(), Value::Bool(true));
+        }
     }
-    let resp = post_session_control(meta, &Value::Object(req))?;
-    let ws = resp
-        .get("workspaceId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let result = resp.get("result").ok_or_else(|| {
+    let mut resp = post_session_control(meta, &Value::Object(req))?;
+    let result = resp.get_mut("result").map(Value::take).ok_or_else(|| {
         PortError::new(
             PortErrorKind::Internal,
             "missing result in session/cli-history response",
         )
     })?;
-    format_history_output(ws, &args.session_id, result, args.json)
+    let ws = resp
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if args.cursor.is_some() && !result.get("hasMore").is_some_and(Value::is_boolean) {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Daemon does not support history pagination",
+        ));
+    }
+    format_history_output(ws, &args.session_id, result, args.json, args.all)
 }
 
 pub(crate) fn execute_offline_history(
@@ -1488,15 +1655,15 @@ pub(crate) fn execute_offline_history(
     caller: &VerifiedPrincipal,
     args: &SessionHistoryArgs,
 ) -> PortResult<String> {
-    validate_history_args(args)?;
+    let window = validate_history_args(args)?;
     let (ws, payload) = query_history_across_candidates(
         service,
         caller,
         args.workspace.as_deref(),
         &args.session_id,
-        args.limit,
+        window,
     )?;
-    format_history_output(&ws.0, &args.session_id, &payload, args.json)
+    format_history_output(&ws.0, &args.session_id, payload, args.json, args.all)
 }
 
 pub(crate) fn execute_live_stop(
@@ -1634,6 +1801,8 @@ mod tests {
             "ws-cloud-1".into(),
             "--limit".into(),
             "5".into(),
+            "--cursor".into(),
+            "before-5".into(),
             "--offline".into(),
             "--json".into(),
         ])
@@ -1643,6 +1812,8 @@ mod tests {
             DispatchPlan::OneShot(OneShotAction::SessionHistory(SessionHistoryArgs {
                 workspace: Some("ws-cloud-1".into()),
                 limit: Some(5),
+                cursor: Some("before-5".into()),
+                all: false,
                 offline: true,
                 session_id: "sess-123".into(),
                 json: true,
@@ -1655,6 +1826,8 @@ mod tests {
         let empty = SessionHistoryArgs {
             workspace: None,
             limit: None,
+            cursor: None,
+            all: false,
             offline: false,
             session_id: "   ".into(),
             json: false,
@@ -1664,11 +1837,77 @@ mod tests {
         let zero_limit = SessionHistoryArgs {
             workspace: Some("ws-1".into()),
             limit: Some(0),
+            cursor: None,
+            all: false,
             offline: false,
             session_id: "sess-1".into(),
             json: true,
         };
         assert!(validate_history_args(&zero_limit).is_err());
+    }
+
+    #[test]
+    fn cli_history_window_distinguishes_all_from_the_default_and_preserves_legacy_turns() {
+        let plan = parse_cli_args(&[
+            "session".into(),
+            "history".into(),
+            "sess-1".into(),
+            "--all".into(),
+        ])
+        .expect("parse full history");
+        let DispatchPlan::OneShot(OneShotAction::SessionHistory(args)) = plan else {
+            panic!("expected session history");
+        };
+        let all = validate_history_args(&args).expect("full history");
+        assert_eq!(all, ipc_history_window(&json!({"all":true})).unwrap());
+        assert!(ipc_history_window(&json!({"all":true,"limit":2})).is_err());
+        assert!(ipc_history_window(&json!({"all":true,"cursor":"c"})).is_err());
+        assert!(ipc_history_window(&json!({"limit":0})).is_err());
+        assert!(ipc_history_window(&json!({"limit":-1})).is_err());
+        assert!(ipc_history_window(&json!({"limit":1.5})).is_err());
+        assert!(ipc_history_window(&json!({"cursor":" "})).is_err());
+
+        let mut turns: Vec<_> = (0..26)
+            .map(|i| HistoryTurnRecord {
+                turn_id: lody_app::TurnId(format!("t{i}")),
+                author_user_id: None,
+                user_prompt: format!("question {i}"),
+                assistant_blocks: vec![HistoryBlock::Text {
+                    text: format!("reply {i}"),
+                }],
+                outcome: Some(lody_app::TurnTerminalOutcome::Finished),
+            })
+            .collect();
+        let default =
+            legacy_cli_history("sess-1", &turns, ipc_history_window(&json!({})).unwrap()).unwrap();
+        assert_eq!(default["total"], 52);
+        assert_eq!(default["hasMore"], true);
+        assert_eq!(default["items"].as_array().unwrap().len(), 50);
+        assert_eq!(default["items"][0]["id"], "t1");
+        let previous =
+            ipc_history_window(&json!({"cursor":default["nextCursor"]})).expect("cursor");
+        assert!(legacy_cli_history("other", &turns, previous.clone()).is_err());
+        let first_page = legacy_cli_history("sess-1", &turns, previous).expect("oldest page");
+        assert_eq!(first_page["total"], 52);
+        assert_eq!(first_page["items"][1]["id"], "assistant:t0");
+        assert!(first_page.get("nextCursor").is_none());
+        let first_json: Value = serde_json::from_str(
+            &format_history_output("local", "sess-1", first_page, true, false).expect("JSON"),
+        )
+        .expect("valid JSON");
+        assert_eq!(first_json["hasMore"], false);
+        let full = legacy_cli_history("sess-1", &turns, all).unwrap();
+        assert_eq!(full["hasMore"], false);
+        assert_eq!(full["items"].as_array().unwrap().len(), 52);
+        assert_eq!(full["items"][51]["text"], "reply 25");
+
+        let first = turns.first_mut().unwrap();
+        first.assistant_blocks.clear();
+        first.outcome = None;
+        let missing = legacy_cli_history("sess-1", &turns, CliHistoryWindow::All).unwrap();
+        assert_eq!(missing["total"], 51);
+        assert_eq!(missing["items"][1]["index"], 1);
+        assert_eq!(missing["items"][1]["id"], "t1");
     }
 
     #[test]
@@ -1680,16 +1919,67 @@ mod tests {
             ],
             "hasMore": false
         });
-        let json_out = format_history_output("ws-cloud", "sess-1", &payload, true).expect("json");
+        let json_out = format_history_output("ws-cloud", "sess-1", payload.clone(), true, false)
+            .expect("json");
         let parsed: Value = serde_json::from_str(&json_out).expect("valid json");
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["workspaceId"], "ws-cloud");
         assert_eq!(parsed["sessionId"], "sess-1");
         assert_eq!(parsed["items"].as_array().map(Vec::len), Some(2));
 
-        let text_out = format_history_output("ws-cloud", "sess-1", &payload, false).expect("text");
+        let text_out =
+            format_history_output("ws-cloud", "sess-1", payload, false, true).expect("text");
         assert!(text_out.contains("[user] (t1) hello"));
         assert!(text_out.contains("[assistant] (t2) world"));
+
+        let old =
+            json!({"items":[{"id":"last","role":"assistant","text":"end"}],"nextCursor":"older"});
+        let plain = format_history_output("ws", "s", old.clone(), true, false).unwrap();
+        let page: Value = serde_json::from_str(&plain).unwrap();
+        assert_eq!(page["hasMore"], true);
+        assert_eq!(page["nextCursor"], "older");
+        assert!(page.get("total").is_none());
+        assert!(format_history_output("ws", "s", old, true, true).is_err());
+        assert!(
+            format_history_output(
+                "ws",
+                "s",
+                json!({"items":[{"truncated":true}]}),
+                false,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            format_history_output(
+                "ws",
+                "s",
+                json!({"items":[{"omittedBytes":12}]}),
+                false,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            format_history_output(
+                "ws",
+                "s",
+                json!({"items":[{"id":"a"}],"total":2}),
+                false,
+                true
+            )
+            .is_err()
+        );
+        let blank_cursor = format_history_output(
+            "ws",
+            "s",
+            json!({"items":[{"id":"a","role":"user","text":"only"}],"nextCursor":"   "}),
+            true,
+            false,
+        )
+        .unwrap();
+        let blank_page: Value = serde_json::from_str(&blank_cursor).unwrap();
+        assert_eq!(blank_page["hasMore"], false);
     }
 
     #[test]

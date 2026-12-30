@@ -2,7 +2,7 @@ mod support;
 
 use lody_conformance::{
     LocalIpcClient, TargetBinary, run_all_business_scenarios, run_differential_suite,
-    run_shared_data_dir_handoff,
+    run_rust_first_shared_data_dir_handoff, run_shared_data_dir_handoff,
 };
 use lody_scripted_acp::RecordedAcpEvent;
 use serde_json::{Value, json};
@@ -296,6 +296,20 @@ fn local_ipc_client_speaks_http_and_ndjson_over_unix_socket() {
 
     probe_thread.join().unwrap();
     control_thread.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires LODY_CONFORMANCE_BASELINE_BIN and LODY_CONFORMANCE_CANDIDATE_BIN"]
+fn rust_first_shared_data_dir_handoff() {
+    let bin = scripted_acp_binary();
+    let cfg = lody_env::ConformanceEnv::from_process();
+    let baseline = TargetBinary::parse_opt(cfg.baseline_bin.as_deref())
+        .expect("LODY_CONFORMANCE_BASELINE_BIN must be set for rust_first_shared_data_dir_handoff");
+    let candidate = TargetBinary::parse_opt(cfg.candidate_bin.as_deref()).expect(
+        "LODY_CONFORMANCE_CANDIDATE_BIN must be set for rust_first_shared_data_dir_handoff",
+    );
+    run_rust_first_shared_data_dir_handoff(&baseline, &candidate, &bin)
+        .expect("shared LODY_DATA_DIR Rust->Node->Rust->Node handoff failed");
 }
 
 #[test]

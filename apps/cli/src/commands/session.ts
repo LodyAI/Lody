@@ -458,6 +458,7 @@ type RenameOptions = CommonOptions & {
 
 type HistoryOptions = CommonOptions & {
   all?: boolean;
+  cursor?: string;
   limit?: number;
   reverse?: boolean;
 };
@@ -7565,6 +7566,7 @@ const sessionHistoryCommand = new Command('history')
     `Print the latest transcript turns, at most this many (default: ${DEFAULT_SESSION_HISTORY_LIMIT}); JSON reports hasMore, and total for a local Session`,
     parsePositiveIntOption
   )
+  .option('--cursor <cursor>', 'Continue a local Rust daemon transcript from an opaque nextCursor')
   .option('--all', 'Include all transcript turns; JSON also reports the total')
   .option('--reverse', 'Print newest transcript turns first')
   .option('--offline', 'Read the local cache without syncing first')
@@ -7575,8 +7577,12 @@ const sessionHistoryCommand = new Command('history')
   .action(async (sessionIdArg: string | undefined, options: HistoryOptions) => {
     await runSessionCommand(options, async () => {
       const outputMode = resolveStructuredOutputMode(options);
-      if (options.all && typeof options.limit === 'number') {
-        throw new Error('Pass either --limit or --all, not both.');
+      if (options.all && (typeof options.limit === 'number' || options.cursor !== undefined)) {
+        throw new Error('--all cannot be combined with --limit or --cursor.');
+      }
+      const cursor = options.cursor === undefined ? undefined : options.cursor.trim();
+      if (options.cursor !== undefined && !cursor) {
+        throw new Error('Empty history cursor.');
       }
 
       const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
@@ -7584,11 +7590,13 @@ const sessionHistoryCommand = new Command('history')
         linkWorkspaceId,
       });
       if (rustTarget) {
-        const { workspaceId, total, hasMore, entries } = await historyLocalSessionViaRustIpc(
-          rustTarget,
-          sessionId,
-          { all: options.all, limit: options.limit, reverse: options.reverse }
-        );
+        const { workspaceId, total, hasMore, nextCursor, entries } =
+          await historyLocalSessionViaRustIpc(rustTarget, sessionId, {
+            all: options.all,
+            cursor,
+            limit: options.limit,
+            reverse: options.reverse,
+          });
         if (outputMode === 'json') {
           printJson({
             ok: true,
@@ -7596,6 +7604,7 @@ const sessionHistoryCommand = new Command('history')
             sessionId,
             ...(total === undefined ? {} : { total }),
             hasMore,
+            ...(nextCursor === undefined ? {} : { nextCursor }),
             returned: entries.length,
             entries,
           });
@@ -7609,6 +7618,12 @@ const sessionHistoryCommand = new Command('history')
         }
         console.log(renderSessionTranscript(entries));
         return;
+      }
+
+      if (cursor !== undefined) {
+        throw new Error(
+          '--cursor is only supported when reading a local workspace owned by a running Rust daemon.'
+        );
       }
 
       const auth = getAuthContextOrThrow();

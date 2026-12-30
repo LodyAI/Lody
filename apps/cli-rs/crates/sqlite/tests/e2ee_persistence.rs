@@ -3,11 +3,12 @@
 use lody_ports::{PortErrorKind, WorkspaceId};
 use lody_sqlite::{
     DEFAULT_MEMBER_DERIVATION_CAP, E2eeWipeFenceStore, MemberDerivationQuotaReservation,
-    MemberDerivationScope, RealtimeJournalClaimOutcome, RealtimeJournalClaimRequest,
-    RealtimeJournalEntryState, RealtimeJournalKey, RemovedTombstone, SqliteDataLayout,
-    SqliteMemberDerivationQuotaStore, SqliteRealtimeJournalStore, sha256_hex,
+    MemberDerivationScope, REALTIME_JOURNAL_SCHEMA_VERSION, RealtimeJournalClaimOutcome,
+    RealtimeJournalClaimRequest, RealtimeJournalEntryState, RealtimeJournalKey, RemovedTombstone,
+    SqliteDataLayout, SqliteMemberDerivationQuotaStore, SqliteRealtimeJournalStore, sha256_hex,
 };
 use rusqlite::{Connection, params};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
@@ -231,6 +232,142 @@ fn realtime_journal_claim_complete_replay_crash_safety_and_conflict() {
 }
 
 #[test]
+fn realtime_journal_reopen_legacy_db_missing_terminal_fails_closed() {
+    let dir = TempDir::new().expect("tempdir");
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "mach-legacy-journal");
+    let db_path = layout.e2ee_realtime_journal_db();
+    let ws_id = "ws-legacy-journal";
+    let genesis_hex = hex::encode([0x42; 32]);
+    let target_machine = "mach-target-1";
+    let requester_device = hex::encode([0x11; 32]);
+    let digest_hex = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+
+    let received_req = sample_claim_request(ws_id, "req-legacy-received", vec![0x10, 0x11], 0);
+    let pending_req = sample_claim_request(ws_id, "req-legacy-pending", vec![0x20, 0x21], 0);
+    let missing_terminal_req =
+        sample_claim_request(ws_id, "req-legacy-missing-terminal", vec![0x40, 0x41], 0);
+
+    // Initialize the real v3 table, then drop its CHECK constraint via a temp table copy to
+    // synthesize a legacy v2 DB carrying a completed row whose terminal response bytes were lost.
+    {
+        drop(SqliteRealtimeJournalStore::open(&db_path).expect("init journal db"));
+        let conn = Connection::open(&db_path).expect("open legacy journal db");
+        conn.execute_batch(
+            "CREATE TABLE e2ee_realtime_journal_legacy AS SELECT * FROM e2ee_realtime_journal WHERE 0;
+             DROP TABLE e2ee_realtime_journal;
+             ALTER TABLE e2ee_realtime_journal_legacy RENAME TO e2ee_realtime_journal;
+             PRAGMA user_version = 2;",
+        )
+        .expect("prepare legacy table without v3 check");
+        for (req, state, claim_id) in [
+            (&received_req, "received", None),
+            (&pending_req, "pending", Some("claim-legacy-pending")),
+            (
+                &missing_terminal_req,
+                "completed",
+                Some("claim-legacy-missing"),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO e2ee_realtime_journal (
+                   workspace_id, genesis_hex, target_machine_id, request_id,
+                   state, requester_device_id, sealed_request_bytes, request_digest,
+                   claim_id, sealed_response_bytes, response_digest, created_at_ms, expires_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10, ?11)",
+                params![
+                    ws_id,
+                    &genesis_hex,
+                    target_machine,
+                    &req.key.request_id,
+                    state,
+                    &requester_device,
+                    &req.sealed_request_bytes,
+                    digest_hex(&req.sealed_request_bytes),
+                    claim_id,
+                    req.created_at_ms as i64,
+                    req.expires_at_ms as i64,
+                ],
+            )
+            .expect("insert legacy journal row");
+        }
+    }
+
+    let reopened = SqliteRealtimeJournalStore::open(&db_path).expect("reopen legacy journal");
+    let raw_check = Connection::open(&db_path).expect("check upgraded schema version");
+    let version: i64 = raw_check
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .expect("read user_version");
+    assert_eq!(version, REALTIME_JOURNAL_SCHEMA_VERSION);
+
+    // Accepted-only (received) row cannot jump directly to completed or accept tampered bytes.
+    let mut received_tampered = received_req.clone();
+    received_tampered.sealed_request_bytes = vec![0x99, 0x99];
+    assert_eq!(
+        reopened
+            .complete(&received_req.key, b"premature")
+            .expect_err("unclaimed received row cannot complete")
+            .kind,
+        PortErrorKind::Conflict
+    );
+    assert_eq!(
+        reopened
+            .claim_or_load(&received_tampered, 1_760_000_005_000)
+            .expect_err("received bytes conflict")
+            .kind,
+        PortErrorKind::Conflict
+    );
+    let received_after = reopened
+        .load(&received_req.key)
+        .expect("reload received")
+        .expect("received row preserved");
+    assert_eq!(received_after.state, RealtimeJournalEntryState::Received);
+    assert!(received_after.claim_id.is_none());
+
+    // Unreturned pending row conflicts on tampered bytes or metadata without re-claiming.
+    let mut pending_tampered_bytes = pending_req.clone();
+    pending_tampered_bytes.sealed_request_bytes = vec![0xAA, 0xBB];
+    assert_eq!(
+        reopened
+            .claim_or_load(&pending_tampered_bytes, 1_760_000_005_000)
+            .expect_err("pending bytes conflict")
+            .kind,
+        PortErrorKind::Conflict
+    );
+    let mut pending_tampered_expiry = pending_req.clone();
+    pending_tampered_expiry.expires_at_ms = 1_760_000_999_000;
+    assert_eq!(
+        reopened
+            .claim_or_load(&pending_tampered_expiry, 1_760_000_005_000)
+            .expect_err("pending expiry conflict")
+            .kind,
+        PortErrorKind::Conflict
+    );
+
+    // Legacy completed row with missing terminal response/digest fails closed on every path.
+    assert_eq!(
+        reopened
+            .load(&missing_terminal_req.key)
+            .expect_err("missing terminal load must fail closed")
+            .kind,
+        PortErrorKind::Conflict
+    );
+    assert_eq!(
+        reopened
+            .claim_or_load(&missing_terminal_req, 1_760_000_005_000)
+            .expect_err("missing terminal claim must fail closed")
+            .kind,
+        PortErrorKind::Conflict
+    );
+    assert_eq!(
+        reopened
+            .delete_pending(&missing_terminal_req.key)
+            .expect_err("missing terminal cannot be deleted as pending")
+            .kind,
+        PortErrorKind::Conflict
+    );
+}
+
+#[test]
 fn realtime_journal_expiry_prune_workspace_purge_and_zero_plaintext() {
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir.path().join("e2ee").join("journal.sqlite3");
@@ -442,13 +579,16 @@ fn member_derivation_quota_enforces_20_cap_reopen_persistence_concurrency_and_pu
     let race_scope = sample_quota_scope("ws-quota-1", "root-turn-race");
     let thread_count = 28usize;
     let barrier = Arc::new(Barrier::new(thread_count));
+    // Only reservations race. A failed open in a worker would strand its peers
+    // at the barrier forever, obscuring the actual database error.
+    let stores: Vec<_> = (0..thread_count)
+        .map(|_| SqliteMemberDerivationQuotaStore::open(&db_path).expect("open racing connection"))
+        .collect();
     let mut handles = Vec::with_capacity(thread_count);
-    for idx in 0..thread_count {
-        let db = db_path.clone();
+    for (idx, s) in stores.into_iter().enumerate() {
         let sc = race_scope.clone();
         let b = Arc::clone(&barrier);
         handles.push(thread::spawn(move || {
-            let s = SqliteMemberDerivationQuotaStore::open(&db).expect("thread open");
             b.wait();
             let res = MemberDerivationQuotaReservation::new(sc, format!("race-{idx}"), idx as u64);
             s.reserve_default(&res)

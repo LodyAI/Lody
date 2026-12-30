@@ -100,6 +100,7 @@ pub(crate) fn build_flock_import_request(
     namespace: &str,
     room: &RoomKey,
     parsed: ExportBundle,
+    enqueue_outbox: bool,
 ) -> PortResult<(ClientRequest, FlockVersionVector, usize)> {
     let mut delta_vv = FlockVersionVector::new();
     merge_export_bundle_versions(&mut delta_vv, &parsed)?;
@@ -118,7 +119,7 @@ pub(crate) fn build_flock_import_request(
         room: room.clone(),
         snapshot_b64: None,
         updates_b64: vec![STANDARD.encode(&compact_delta)],
-        enqueue_outbox: true,
+        enqueue_outbox,
         writer: None,
     };
     Ok((req, delta_vv, compact_len))

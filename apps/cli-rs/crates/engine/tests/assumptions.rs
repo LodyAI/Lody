@@ -1401,13 +1401,117 @@ fn open_dir_enforces_exclusive_directory_lock_until_dropped() {
         Ok(_) => panic!("concurrent second open_dir must fail while files.lock is held"),
         Err(err) => err,
     };
-    assert_eq!(err.kind, PortErrorKind::Internal);
+    assert_eq!(err.kind, PortErrorKind::Conflict);
 
     drop(first);
 
     let reopened =
         LoroEngineHub::open_dir(&data_dir, mid).expect("reopen succeeds after first hub drops");
     assert_eq!(reopened.data_dir(), Some(data_dir.join("loro").as_path()));
+}
+
+#[tokio::test]
+async fn open_dir_mutually_excludes_node_shared_local_writer_lock_without_wal_or_tables() {
+    use loro_repo_engine::{ClientRequest, EncryptionPolicy, RoomKey};
+    use rusqlite::{Connection, ErrorCode, OpenFlags};
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let other_data_dir = temp.path().join("other");
+    let lock_path = data_dir.join("locks").join("local-writer.sqlite3");
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+
+    // Direction 1: Node-style SHARED read transaction blocks Rust before opening `loro/`.
+    let node_conn = Connection::open_with_flags(
+        &lock_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+    )
+    .unwrap();
+    node_conn.busy_timeout(Duration::ZERO).unwrap();
+    node_conn.execute_batch("BEGIN").unwrap();
+    let _: i64 = node_conn
+        .query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0))
+        .unwrap();
+
+    let err = match LoroEngineHub::open_dir(&data_dir, MachineId("m_lw_blocked".to_string())) {
+        Ok(_) => panic!("Rust open_dir must fail while Node holds SHARED local-writer lock"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind, PortErrorKind::Conflict);
+    assert!(
+        !data_dir.join("loro").join("files.lock").exists(),
+        "Rust must reject before opening RepoEngine or importing legacy data"
+    );
+
+    // Another data directory stays unaffected.
+    let other_hub = LoroEngineHub::open_dir(&other_data_dir, MachineId("m_lw_other".to_string()))
+        .expect("separate data_dir must not be blocked");
+    drop(other_hub);
+
+    // Releasing the SHARED transaction lets Rust acquire BEGIN EXCLUSIVE and open cleanly.
+    node_conn.execute_batch("ROLLBACK").unwrap();
+    drop(node_conn);
+
+    // Direction 2: Rust holds BEGIN EXCLUSIVE until storage shutdown, blocking Node-style SHARED reads.
+    let hub = LoroEngineHub::open_dir(&data_dir, MachineId("m_lw_rust".to_string()))
+        .expect("Rust open_dir succeeds after Node releases SHARED lock");
+
+    let competing_conn = Connection::open_with_flags(
+        &lock_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+    )
+    .unwrap();
+    competing_conn.busy_timeout(Duration::ZERO).unwrap();
+    competing_conn.execute_batch("BEGIN").unwrap();
+    let busy_err = competing_conn
+        .query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect_err("Node-style SHARED read must fail while Rust holds BEGIN EXCLUSIVE");
+    assert!(matches!(
+        busy_err,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(inner.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    ));
+    drop(competing_conn);
+
+    // An app-server background owner may outlive shutdown. The old hub must stop accepting
+    // writes before Node or a fresh Rust server can take over the same directory.
+    hub.suspend_storage().await.expect("drain storage");
+    hub.suspend_storage().await.expect("idempotent shutdown");
+
+    // Lock file remains on disk, empty (0 tables), non-WAL, and immediately reusable.
+    assert!(lock_path.exists());
+    let check_conn =
+        Connection::open_with_flags(&lock_path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    check_conn.busy_timeout(Duration::ZERO).unwrap();
+    check_conn.execute_batch("BEGIN").unwrap();
+    let table_count: i64 = check_conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let journal_mode: String = check_conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    let late_write = hub.execute(ClientRequest::CreateRoom {
+        namespace: "local".to_string(),
+        room: RoomKey::meta(),
+        encryption: EncryptionPolicy::Plaintext,
+        root_containers: Default::default(),
+        doc_schema: None,
+    });
+    assert!(matches!(late_write, Err(err) if err.kind == PortErrorKind::Unavailable));
+    check_conn.execute_batch("ROLLBACK").unwrap();
+    let reopened = LoroEngineHub::open_dir(&data_dir, MachineId("m_lw_rust".to_string()))
+        .expect("new hub can open while the suspended hub is still referenced");
+    drop(hub);
+    drop(reopened);
+    assert_eq!(table_count, 0);
+    assert!(!journal_mode.eq_ignore_ascii_case("wal"));
 }
 
 #[test]

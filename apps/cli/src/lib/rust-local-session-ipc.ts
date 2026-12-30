@@ -5,6 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import type { MachineId, SessionId, SessionMeta } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { z } from 'zod';
 import { getCliPlatformKind } from '@/lib/cli-platform';
 import { detectRunningRustDaemon } from '@/lib/rust-daemon-detect';
 import { getSessionCommandEnvironment } from '@/lib/session-command-environment';
@@ -711,14 +712,37 @@ export async function statusLocalSessionViaRustIpc(
   };
 }
 
+const CliHistoryPage = z.object({
+  total: z.number().int().nonnegative().optional(),
+  hasMore: z.boolean().optional(),
+  nextCursor: z
+    .string()
+    .refine((value) => value.trim().length > 0)
+    .nullish(),
+  items: z.array(
+    z.object({
+      index: z.number().int().nonnegative().optional(),
+      id: z.string(),
+      role: z.enum(['user', 'assistant', 'system']),
+      timestamp: z.string().optional(),
+      createdAt: z.string().optional(),
+      text: z.string().optional(),
+      truncated: z.boolean().optional(),
+      omittedBytes: z.number().int().nonnegative().optional(),
+      items: z.array(z.object({ text: z.string().optional() })).optional(),
+    })
+  ),
+});
+
 export async function historyLocalSessionViaRustIpc(
   target: RustLocalControlTarget,
   sessionId: SessionId,
-  options: { limit?: number; all?: boolean; reverse?: boolean }
+  options: { limit?: number; all?: boolean; reverse?: boolean; cursor?: string }
 ): Promise<{
   workspaceId: string;
   total?: number;
   hasMore: boolean;
+  nextCursor?: string;
   entries: Array<{
     index: number;
     id: string;
@@ -727,57 +751,48 @@ export async function historyLocalSessionViaRustIpc(
     text: string;
   }>;
 }> {
-  const req: Record<string, unknown> = {
+  if (options.all && (options.limit !== undefined || options.cursor !== undefined)) {
+    throw new Error('--all cannot be combined with a limit or cursor.');
+  }
+  if (options.limit !== undefined && (!Number.isInteger(options.limit) || options.limit <= 0)) {
+    throw new Error('--limit must be a positive integer.');
+  }
+  const { cursor } = options;
+  if (cursor !== undefined && !cursor.trim()) {
+    throw new Error('Empty history cursor.');
+  }
+  const resp = await postRustSessionControl(target, {
     type: 'session/cli-history',
     workspaceId: target.workspaceId,
     sessionId,
-  };
-  if (!options.all && typeof options.limit === 'number') {
-    req.limit = options.limit;
+    // Older daemons fall back to MCP's ten entries when limit is absent.
+    ...(options.all
+      ? { all: true }
+      : { limit: options.limit ?? 50, ...(cursor ? { cursor } : {}) }),
+  });
+  const parsed = CliHistoryPage.safeParse(resp.result);
+  if (!parsed.success) throw new Error('Invalid transcript page from the Rust daemon.');
+  const { total, nextCursor, items, hasMore: more } = parsed.data;
+  // The original daemon returned only a backward cursor and ignored --all.
+  const hasMore =
+    more === true || !!nextCursor || (!cursor && total !== undefined && total > items.length);
+  if (cursor && more === undefined) {
+    throw new Error('Update the Rust daemon to continue a transcript from a cursor.');
   }
-  const resp = await postRustSessionControl(target, req);
-  const result = (resp.result ?? {}) as Record<string, unknown>;
-  const rawItems = Array.isArray(result.items) ? result.items : [];
-  let entries = rawItems
-    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-    .map((item, idx) => {
-      const rawRole = typeof item.role === 'string' ? item.role : 'assistant';
-      const role: 'user' | 'assistant' | 'system' =
-        rawRole === 'user' || rawRole === 'assistant' || rawRole === 'system'
-          ? rawRole
-          : 'assistant';
-      const text =
-        typeof item.text === 'string'
-          ? item.text
-          : Array.isArray(item.items)
-            ? item.items
-                .map((part) =>
-                  part &&
-                  typeof part === 'object' &&
-                  typeof (part as { text?: unknown }).text === 'string'
-                    ? (part as { text: string }).text
-                    : ''
-                )
-                .join('')
-            : '';
-      return {
-        index: idx,
-        id: String(item.id ?? `entry-${idx}`),
-        role,
-        timestamp:
-          typeof item.timestamp === 'string'
-            ? item.timestamp
-            : typeof item.createdAt === 'string'
-              ? item.createdAt
-              : '',
-        text,
-      };
-    });
-  if (options.reverse) {
-    entries = [...entries].reverse();
+  const hasPartialItem = items.some(
+    (entry) => entry.truncated || (entry.omittedBytes !== undefined && entry.omittedBytes > 0)
+  );
+  if (options.all && (hasMore || hasPartialItem)) {
+    throw new Error('The Rust daemon returned a partial transcript. Update it to use --all.');
   }
-  const total = typeof result.total === 'number' ? result.total : undefined;
-  const hasMore = result.hasMore === true;
+  const entries = items.map((item, idx) => ({
+    index: item.index ?? idx,
+    id: item.id,
+    role: item.role,
+    timestamp: item.timestamp ?? item.createdAt ?? '',
+    text: item.text ?? item.items?.map((part) => part.text ?? '').join('') ?? '',
+  }));
+  if (options.reverse) entries.reverse();
   return {
     workspaceId:
       typeof resp.workspaceId === 'string' && resp.workspaceId
@@ -785,6 +800,7 @@ export async function historyLocalSessionViaRustIpc(
         : target.workspaceId,
     ...(total === undefined ? {} : { total }),
     hasMore,
+    ...(nextCursor ? { nextCursor } : {}),
     entries,
   };
 }

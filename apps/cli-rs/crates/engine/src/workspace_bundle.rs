@@ -710,13 +710,24 @@ impl LoroEngineHub {
         room: &RoomKey,
         bundle: ExportBundle,
     ) -> PortResult<()> {
+        self.apply_flock_bundle(workspace_id, room, bundle, true)
+    }
+
+    // Reopening an existing local installation is not a new user write.
+    fn apply_flock_bundle(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        bundle: ExportBundle,
+        enqueue_outbox: bool,
+    ) -> PortResult<()> {
         if bundle.entries.is_empty() {
             return Ok(());
         }
         self.ensure_room(workspace_id, room, BTreeMap::new())?;
         let entry_count = bundle.entries.len();
         let (req, _delta_vv, compact_len) =
-            build_flock_import_request(&workspace_id.0, room, bundle)?;
+            build_flock_import_request(&workspace_id.0, room, bundle, enqueue_outbox)?;
         let should_compact = entry_count >= 32 || compact_len >= 128 * 1024;
         drop(self.execute(req)?);
         if should_compact {

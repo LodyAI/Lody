@@ -109,6 +109,7 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 - Workspace-reading turn results finish before release within one bounded budget; timeout or shutdown cancels remaining statistics and prevents late result writes. Presentation and turn-bound image uploads may follow release with bounded owned waits. Shutdown prioritizes active release receipts; its final second bypasses stuck finalizers with failed Inbox releases and clears live execution IDs. Never force this release during normal operation.
   Every release/shutdown wait comes from `turn-budgets.ts`; keep its tested ordering and Desktop's larger quit grace. A turn frees its slot only through `freeTurnSlot`.
 
+- Keep [standalone Rust turns](README.md#roost-history-paging) read-only. Never dispatch their synthetic entries.
 - [Roost](README.md#roost-history-paging): gate owner/backend. Writers forbid keyring/rotation/fallback,
   removed-history revival, uncertain steer replay/retry and log/receipt pruning. Atomic edits/digests/metadata;
   agent v2/renderer v3. Roost `NodeLodyHistory` owns multi-writer input, `adoptPermissionOutcome` and

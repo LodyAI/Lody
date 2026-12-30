@@ -1,3 +1,4 @@
+use crate::mcp_session_read::TranscriptQuery;
 use crate::*;
 
 impl DaemonRuntime {
@@ -86,11 +87,23 @@ impl DaemonRuntime {
                 self.mcp_get_session_statuses(caller, workspace_id, session_ids)
                     .await
             }
+            AppQuery::CliSessionHistory {
+                workspace_id,
+                session_id,
+                window,
+            } => {
+                self.read_session_history(
+                    caller,
+                    workspace_id,
+                    TranscriptQuery::Cli(session_id, window),
+                )
+                .await
+            }
             AppQuery::McpGetSessionHistory {
                 workspace_id,
                 params,
             } => {
-                self.mcp_get_session_history(caller, workspace_id, params)
+                self.read_session_history(caller, workspace_id, TranscriptQuery::Mcp(params))
                     .await
             }
             AppQuery::McpListSessionQueue {

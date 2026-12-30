@@ -226,6 +226,125 @@ describe('rust-local-session-ipc', () => {
     }
   });
 
+  it('keeps raw positions, counts and backward cursors when the daemon owns the transcript', async () => {
+    const controlSocketPath = path.join(makeTempDir(), 'history.sock');
+    const target = { controlSocketPath, workspaceId: 'lw_history' };
+    const rows = Array.from({ length: 52 }, (_, i) => ({
+      index: i + 3,
+      id: `row-${i}`,
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      text: `line ${i}`,
+    }));
+    const receivedBodies: Array<Record<string, unknown>> = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
+        receivedBodies.push(body);
+        if (body.sessionId === 'old-truncated') {
+          const result = { items: [{ ...rows[0], truncated: true }] };
+          res.end(
+            JSON.stringify({ ok: true, responses: [{ workspaceId: target.workspaceId, result }] })
+          );
+          return;
+        }
+        if (body.sessionId === 'old-omitted') {
+          const result = { items: [{ ...rows[0], omittedBytes: 64 }] };
+          res.end(
+            JSON.stringify({ ok: true, responses: [{ workspaceId: target.workspaceId, result }] })
+          );
+          return;
+        }
+        if (body.sessionId === 'old-total-only') {
+          const result = { total: rows.length, items: rows.slice(-10) };
+          res.end(
+            JSON.stringify({ ok: true, responses: [{ workspaceId: target.workspaceId, result }] })
+          );
+          return;
+        }
+        const legacy = body.sessionId === 'old';
+        const end = !legacy && body.cursor === 'before-2' ? 2 : rows.length;
+        const limit = !legacy && body.all ? rows.length : Number(body.limit ?? 10);
+        const start = Math.max(0, end - limit);
+        const result = {
+          items: rows.slice(start, end),
+          ...(!legacy ? { total: rows.length, hasMore: start > 0 } : {}),
+          ...(start > 0 ? { nextCursor: `before-${start}` } : {}),
+        };
+        res.end(
+          JSON.stringify({ ok: true, responses: [{ workspaceId: target.workspaceId, result }] })
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(controlSocketPath, resolve));
+    try {
+      const id = 'new' as SessionId;
+      await expect(
+        historyLocalSessionViaRustIpc(target, id, { all: true, limit: 1 })
+      ).rejects.toThrow('--all cannot be combined');
+      await expect(
+        historyLocalSessionViaRustIpc(target, id, { all: true, cursor: 'before-2' })
+      ).rejects.toThrow('--all cannot be combined');
+      for (const badLimit of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        await expect(
+          historyLocalSessionViaRustIpc(target, id, { limit: badLimit })
+        ).rejects.toThrow('positive integer');
+      }
+      for (const badCursor of ['', '   ']) {
+        await expect(
+          historyLocalSessionViaRustIpc(target, id, { cursor: badCursor })
+        ).rejects.toThrow('Empty history cursor');
+      }
+      expect(receivedBodies).toHaveLength(0);
+
+      const tail = await historyLocalSessionViaRustIpc(target, id, {});
+      expect(receivedBodies[0]).toMatchObject({ limit: 50 });
+      expect(receivedBodies[0]).not.toHaveProperty('cursor');
+      expect(tail.entries).toHaveLength(50);
+      expect(tail).toMatchObject({ total: 52, hasMore: true, nextCursor: 'before-2' });
+      const first = await historyLocalSessionViaRustIpc(target, id, {
+        limit: 2,
+        cursor: tail.nextCursor,
+      });
+      expect(receivedBodies[1]?.cursor).toBe('before-2');
+      expect(first).toMatchObject({ total: 52, hasMore: false });
+      expect([...first.entries, ...tail.entries].map((row) => row.index)).toEqual(
+        rows.map((row) => row.index)
+      );
+      const all = await historyLocalSessionViaRustIpc(target, id, { all: true, reverse: true });
+      expect(all).toMatchObject({ total: 52, hasMore: false });
+      expect(all.entries.map((row) => row.id)).toEqual(rows.map((row) => row.id).reverse());
+
+      const old = 'old' as SessionId;
+      const one = await historyLocalSessionViaRustIpc(target, old, { limit: 1 });
+      expect(one.hasMore).toBe(true);
+      expect(one.total).toBeUndefined();
+      expect(one.entries).toMatchObject([{ id: 'row-51', index: 54 }]);
+      await expect(historyLocalSessionViaRustIpc(target, old, { all: true })).rejects.toThrow(
+        'partial transcript'
+      );
+      await expect(
+        historyLocalSessionViaRustIpc(target, 'old-truncated' as SessionId, { all: true })
+      ).rejects.toThrow('partial transcript');
+      await expect(
+        historyLocalSessionViaRustIpc(target, 'old-omitted' as SessionId, { all: true })
+      ).rejects.toThrow('partial transcript');
+      await expect(
+        historyLocalSessionViaRustIpc(target, 'old-total-only' as SessionId, { all: true })
+      ).rejects.toThrow('partial transcript');
+      expect(
+        (await historyLocalSessionViaRustIpc(target, 'old-total-only' as SessionId, { limit: 10 }))
+          .hasMore
+      ).toBe(true);
+      await expect(
+        historyLocalSessionViaRustIpc(target, old, { cursor: 'before-2' })
+      ).rejects.toThrow('continue a transcript');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('refuses withWorkspaceManager on local workspace when a live Rust daemon owns the data dir', async () => {
     const dir = makeTempDir();
     const runDir = path.join(dir, 'run');

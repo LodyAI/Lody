@@ -1,3 +1,4 @@
+use crate::mcp_session_read_helpers::normalize_raw_history_entries;
 use lody_app::history_query::{
     SessionRevisionLog, checkpoint_for_revision, entry_business_id, evaluate_history_query,
 };
@@ -32,6 +33,7 @@ struct SessionRevisionState {
 
 pub(crate) struct RoostHistoryService {
     generation: String,
+    local_machine_id: Option<String>,
     data_plane: RwLock<Option<Arc<dyn DataPlaneSyncPort>>>,
     push_sink: RwLock<Option<Arc<dyn DataPlanePushSink>>>,
     dispatch_notifier: RwLock<Option<DispatchNotifier>>,
@@ -53,12 +55,20 @@ impl RoostHistoryService {
         };
         Self {
             generation: normalized,
+            local_machine_id: None,
             data_plane: RwLock::new(None),
             push_sink: RwLock::new(None),
             dispatch_notifier: RwLock::new(None),
             revisions: Mutex::new(BTreeMap::new()),
             subscriptions: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn with_local_machine_id(mut self, machine_id: impl Into<String>) -> Self {
+        let trimmed = machine_id.into();
+        let trimmed = trimmed.trim();
+        self.local_machine_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
     }
 
     pub(crate) fn attach_data_plane(&self, data_plane: Arc<dyn DataPlaneSyncPort>) {
@@ -217,6 +227,28 @@ impl RoostHistoryService {
         }
     }
 
+    fn can_read_legacy_local_roost(
+        &self,
+        dp: &Arc<dyn DataPlaneSyncPort>,
+        workspace_id: &WorkspaceId,
+        info: &lody_ports::LoroMetaSessionInfo,
+    ) -> bool {
+        let Some(local_mid) = self.local_machine_id.as_deref() else {
+            return false;
+        };
+        if !lody_ports::is_local_workspace_id(&workspace_id.0)
+            || info.is_deleted
+            || info.machine_id != local_mid
+            || !info
+                .owner_user_id
+                .as_deref()
+                .is_some_and(|owner| owner.starts_with("local:") && owner.len() > 6)
+        {
+            return false;
+        }
+        matches!(dp.roost_is_plaintext_sync_allowed(workspace_id), Ok(true))
+    }
+
     fn read_records(
         &self,
         dp: &Arc<dyn DataPlaneSyncPort>,
@@ -230,17 +262,30 @@ impl RoostHistoryService {
                 format!("session '{}' not found in workspace meta", session_id.0),
             ));
         };
-        if info.history_backend.as_deref() == Some("roost") {
-            dp.roost_read_raw_entry_records(workspace_id, &session_id.0)
-        } else {
-            Ok(dp
-                .read_loro_session_history_entries(workspace_id, &session_id.0)?
-                .into_iter()
-                .map(|entry| RoostRawEntryRecord {
-                    roost_turn_id: String::new(),
-                    entry,
-                })
-                .collect())
+        match info.history_backend.as_deref() {
+            Some("roost") => Ok(project_records(
+                dp.roost_read_raw_entry_records(workspace_id, &session_id.0)?,
+            )),
+            Some(_) => Ok(project_records(wrap_loro_entries(
+                dp.read_loro_session_history_entries(workspace_id, &session_id.0)?,
+            ))),
+            None => {
+                let loro_entries =
+                    dp.read_loro_session_history_entries(workspace_id, &session_id.0)?;
+                if loro_entries.is_empty()
+                    && self.can_read_legacy_local_roost(dp, workspace_id, &info)
+                {
+                    let roost_records =
+                        dp.roost_read_raw_entry_records(workspace_id, &session_id.0)?;
+                    if roost_records
+                        .iter()
+                        .any(|rec| is_legacy_compact_entry(&rec.entry))
+                    {
+                        return Ok(project_records(roost_records));
+                    }
+                }
+                Ok(project_records(wrap_loro_entries(loro_entries)))
+            }
         }
     }
 }
@@ -347,6 +392,54 @@ fn canonical_accepted_input(entry: &Value) -> Value {
         }
     }
     normalized
+}
+
+fn is_legacy_compact_entry(entry: &Value) -> bool {
+    entry.get("role").and_then(Value::as_str).is_none()
+        && entry
+            .get("lodyTurnId")
+            .or_else(|| entry.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        && (entry.get("userPrompt").is_some_and(Value::is_string)
+            || entry.get("assistantBlocks").is_some_and(Value::is_array))
+}
+
+fn wrap_loro_entries(entries: Vec<Value>) -> Vec<RoostRawEntryRecord> {
+    entries
+        .into_iter()
+        .map(|entry| RoostRawEntryRecord {
+            roost_turn_id: String::new(),
+            entry,
+        })
+        .collect()
+}
+
+fn project_records(records: Vec<RoostRawEntryRecord>) -> Vec<RoostRawEntryRecord> {
+    if !records
+        .iter()
+        .any(|rec| is_legacy_compact_entry(&rec.entry))
+    {
+        return records;
+    }
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        if is_legacy_compact_entry(&rec.entry) {
+            // Leave roost_turn_id empty so row_cursor derives distinct id:<turn_id> and
+            // id:assistant:<turn_id> cursors for the expanded user/assistant pair.
+            out.extend(
+                normalize_raw_history_entries(vec![rec.entry], "")
+                    .into_iter()
+                    .map(|entry| RoostRawEntryRecord {
+                        roost_turn_id: String::new(),
+                        entry,
+                    }),
+            );
+        } else {
+            out.push(rec);
+        }
+    }
+    out
 }
 
 fn entry_id_list(entries: &[&Value]) -> Vec<String> {
@@ -1217,6 +1310,10 @@ mod tests {
 
     struct StubRoostDataPlane {
         entries: Mutex<Vec<Value>>,
+        loro_entries: Mutex<Vec<Value>>,
+        history_backend: Mutex<Option<String>>,
+        machine_id: Mutex<String>,
+        plaintext_allowed: Mutex<bool>,
         meta_updates: Mutex<Vec<(String, BTreeMap<String, Value>)>>,
         fail_next_write: Mutex<bool>,
     }
@@ -1225,6 +1322,10 @@ mod tests {
         fn new() -> Self {
             Self {
                 entries: Mutex::new(Vec::new()),
+                loro_entries: Mutex::new(Vec::new()),
+                history_backend: Mutex::new(Some("roost".to_string())),
+                machine_id: Mutex::new("m1".to_string()),
+                plaintext_allowed: Mutex::new(true),
                 meta_updates: Mutex::new(Vec::new()),
                 fail_next_write: Mutex::new(false),
             }
@@ -1260,8 +1361,8 @@ mod tests {
         ) -> PortResult<Option<LoroMetaSessionInfo>> {
             Ok(Some(LoroMetaSessionInfo {
                 session_id: session_id.to_string(),
-                machine_id: "m1".to_string(),
-                owner_user_id: Some("u1".to_string()),
+                machine_id: self.machine_id.lock().clone(),
+                owner_user_id: Some("local:u1".to_string()),
                 agent_config_id: None,
                 cli_type: "custom".to_string(),
                 agent_type: "mock".to_string(),
@@ -1279,7 +1380,7 @@ mod tests {
                 gitlab_base_url: None,
                 gitlab_repo_path: None,
                 acp_session_id: None,
-                history_backend: Some("roost".to_string()),
+                history_backend: self.history_backend.lock().clone(),
                 message_queue_updated_at: None,
                 latest_user_msg_id: None,
                 last_handled_user_msg_id: None,
@@ -1308,6 +1409,18 @@ mod tests {
             _session_id: &str,
         ) -> PortResult<Vec<Value>> {
             Ok(self.entries.lock().clone())
+        }
+
+        fn read_loro_session_history_entries(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _session_id: &str,
+        ) -> PortResult<Vec<Value>> {
+            Ok(self.loro_entries.lock().clone())
+        }
+
+        fn roost_is_plaintext_sync_allowed(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
+            Ok(*self.plaintext_allowed.lock())
         }
 
         fn roost_read_raw_entry_records(
@@ -2262,5 +2375,281 @@ mod tests {
                 .expect("unregister sink_b")
         );
         assert_eq!(svc.active_subscription_count(), 0);
+    }
+
+    #[test]
+    fn legacy_compact_entries_stay_consistent_across_read_all_count_pages_and_subscription() {
+        let dp = Arc::new(StubRoostDataPlane::new());
+        let svc = RoostHistoryService::with_generation("gen-legacy");
+        svc.attach_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+
+        let ws = WorkspaceId("ws-legacy".to_string());
+        let sid = SessionId("sess-legacy".to_string());
+        let stored = vec![
+            json!({
+                "id": "turn-1",
+                "lodyTurnId": "turn-1",
+                "authorUserId": "user-1",
+                "userPrompt": "first prompt",
+                "assistantBlocks": [
+                    { "kind": "text", "text": "first reply" },
+                    {
+                        "kind": "tool_call",
+                        "tool_call_id": "tc-1",
+                        "title": "Read file",
+                        "status": "completed"
+                    }
+                ],
+                "outcome": "finished",
+            }),
+            json!({
+                "id": "turn-2",
+                "lodyTurnId": "turn-2",
+                "authorUserId": null,
+                "userPrompt": "second prompt",
+                "assistantBlocks": [
+                    { "kind": "text", "text": "second reply" }
+                ],
+                "outcome": "finished",
+            }),
+        ];
+        *dp.entries.lock() = stored.clone();
+
+        let all = svc
+            .read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+            .expect("readAll");
+        assert_eq!(all.history_count, 4);
+        assert_eq!(all.history_revision, 4);
+        let rows = all.result.as_array().expect("readAll array");
+        let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["turn-1", "assistant:turn-1", "turn-2", "assistant:turn-2"]
+        );
+        assert_eq!(rows[0]["userId"], json!("user-1"));
+        assert_eq!(rows[1]["userTurnId"], json!("turn-1"));
+        assert_eq!(rows[1]["items"][1]["toolCallId"], json!("tc-1"));
+        assert!(rows[2].get("userId").is_none());
+        assert!(rows.iter().all(|row| {
+            row.get("userPrompt").is_none() && row.get("assistantBlocks").is_none()
+        }));
+
+        // count, omitted readAll, turn lookup, and subscription publication agree on 4 rows / rev 4.
+        let count = svc
+            .read_history(&ws, &sid, &json!({ "kind": "count" }))
+            .expect("count");
+        assert_eq!(count.result, json!(4));
+        assert_eq!(count.history_count, 4);
+        assert_eq!(count.history_revision, 4);
+        let omitted = svc.read_history(&ws, &sid, &json!({})).expect("default");
+        assert_eq!(omitted.result, all.result);
+        assert_eq!(omitted.history_revision, 4);
+        let turn_asst = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readTurn", "turnId": "assistant:turn-1" }),
+            )
+            .expect("readTurn assistant");
+        assert_eq!(turn_asst.result["state"], json!("ready"));
+        assert_eq!(turn_asst.result["turn"], rows[1]);
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let frames_cb = Arc::clone(&frames);
+        svc.open_subscription(
+            &ws,
+            &sid,
+            "sub-legacy",
+            Arc::new(move |f| frames_cb.lock().push(f)),
+        )
+        .expect("open_subscription");
+        assert_eq!(frames.lock()[0]["publication"]["revision"], json!(4));
+
+        // Cursor pagination splits inside the same user/assistant turn without duplicating or skipping.
+        let tail = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({ "kind": "readLatestPage", "limit": 1, "cursorAddressed": true }),
+            )
+            .expect("tail");
+        assert_eq!(tail.result["rows"][0]["turnId"], json!("assistant:turn-2"));
+        assert_eq!(tail.result["cursor"], json!("id:assistant:turn-2"));
+        let mid = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({
+                    "kind": "readOlderPage",
+                    "cursor": tail.result["cursor"],
+                    "limit": 2,
+                    "cursorAddressed": true,
+                }),
+            )
+            .expect("mid");
+        let mid_ids: Vec<&str> = mid.result["rows"]
+            .as_array()
+            .expect("mid rows")
+            .iter()
+            .filter_map(|r| r["turnId"].as_str())
+            .collect();
+        assert_eq!(mid_ids, vec!["assistant:turn-1", "turn-2"]);
+        let head = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({
+                    "kind": "readOlderPage",
+                    "cursor": mid.result["cursor"],
+                    "limit": 2,
+                    "cursorAddressed": true,
+                }),
+            )
+            .expect("head");
+        assert_eq!(head.result["rows"][0]["turnId"], json!("turn-1"));
+        assert_eq!(head.result["hasMoreOlder"], json!(false));
+
+        let fwd_1 = svc
+            .read_history(&ws, &sid, &json!({ "kind": "readOldestPage", "limit": 1 }))
+            .expect("fwd_1");
+        assert_eq!(fwd_1.result["forwardCursor"], json!("id:turn-1"));
+        let fwd_2 = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({
+                    "kind": "readNewerPage",
+                    "cursor": fwd_1.result["forwardCursor"],
+                    "limit": 2,
+                }),
+            )
+            .expect("fwd_2");
+        let fwd_2_ids: Vec<&str> = fwd_2.result["rows"]
+            .as_array()
+            .expect("fwd_2 rows")
+            .iter()
+            .filter_map(|r| r["turnId"].as_str())
+            .collect();
+        assert_eq!(fwd_2_ids, vec!["assistant:turn-1", "turn-2"]);
+        assert_eq!(fwd_2.result["forwardCursor"], json!("id:turn-2"));
+        let fwd_3 = svc
+            .read_history(
+                &ws,
+                &sid,
+                &json!({
+                    "kind": "readNewerPage",
+                    "cursor": fwd_2.result["forwardCursor"],
+                    "limit": 2,
+                }),
+            )
+            .expect("fwd_3");
+        assert_eq!(fwd_3.result["rows"][0]["turnId"], json!("assistant:turn-2"));
+        assert_eq!(fwd_3.result["hasMoreNewer"], json!(false));
+
+        // Underlying raw storage remains untouched.
+        assert_eq!(*dp.entries.lock(), stored);
+    }
+
+    #[test]
+    fn mixed_entries_preserve_standard_and_unknown_rows_and_limit_missing_backend_fallback() {
+        let dp = Arc::new(StubRoostDataPlane::new());
+        let svc = RoostHistoryService::with_generation("gen-fallback").with_local_machine_id("m1");
+        svc.attach_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+
+        let ws = WorkspaceId("lw_mixed".to_string());
+        let sid = SessionId("sess-mixed".to_string());
+        let std_entry = json!({
+            "id": "std-1",
+            "role": "user",
+            "status": "handled",
+            "timestamp": "2026-12-13T00:00:00Z",
+            "userPrompt": "ignored because role is present",
+            "customExt": { "keep": true },
+            "items": [{ "type": "text", "text": "standard user" }],
+        });
+        let compact_entry = json!({
+            "id": "cmp-1",
+            "lodyTurnId": "cmp-1",
+            "userPrompt": "compact user",
+            "assistantBlocks": [{ "kind": "text", "text": "compact reply" }],
+            "outcome": "finished",
+        });
+        let unknown_entry = json!({ "id": "corrupt-1", "extra": true });
+        *dp.entries.lock() = vec![
+            std_entry.clone(),
+            compact_entry.clone(),
+            unknown_entry.clone(),
+        ];
+
+        let mixed = svc
+            .read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+            .expect("mixed readAll");
+        assert_eq!(mixed.history_count, 4);
+        let rows = mixed.result.as_array().expect("rows");
+        assert_eq!(rows[0], std_entry);
+        assert_eq!(rows[1]["id"], json!("cmp-1"));
+        assert_eq!(rows[2]["id"], json!("assistant:cmp-1"));
+        assert_eq!(rows[3], unknown_entry);
+
+        // Missing historyBackend falls back only for local plaintext empty-Loro legacy compact sessions.
+        *dp.history_backend.lock() = None;
+        *dp.entries.lock() = vec![compact_entry];
+        let fb = svc
+            .read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+            .expect("local plaintext fallback");
+        assert_eq!(fb.history_count, 2);
+        assert_eq!(
+            svc.read_history(
+                &WorkspaceId("cloud".into()),
+                &sid,
+                &json!({ "kind": "readAll" })
+            )
+            .expect("no local fallback in a cloud workspace")
+            .result,
+            json!([])
+        );
+
+        *dp.history_backend.lock() = Some("loro".to_string());
+        assert_eq!(
+            svc.read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+                .expect("explicit loro")
+                .result,
+            json!([])
+        );
+
+        *dp.history_backend.lock() = None;
+        *dp.machine_id.lock() = "other-machine".to_string();
+        assert_eq!(
+            svc.read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+                .expect("different owner")
+                .result,
+            json!([])
+        );
+
+        *dp.machine_id.lock() = "m1".to_string();
+        *dp.plaintext_allowed.lock() = false;
+        assert_eq!(
+            svc.read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+                .expect("encrypted workspace")
+                .result,
+            json!([])
+        );
+
+        *dp.plaintext_allowed.lock() = true;
+        *dp.loro_entries.lock() = vec![std_entry.clone()];
+        assert_eq!(
+            svc.read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+                .expect("non-empty loro wins")
+                .result,
+            json!([std_entry])
+        );
+
+        dp.loro_entries.lock().clear();
+        *dp.entries.lock() = vec![std_entry];
+        assert_eq!(
+            svc.read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+                .expect("non-compact roost ignored")
+                .result,
+            json!([])
+        );
     }
 }

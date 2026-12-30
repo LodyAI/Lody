@@ -1,4 +1,5 @@
 use lody_ports::{PortError, PortErrorKind, PortResult, RoostRawEntryRecord};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -6,6 +7,108 @@ pub const SESSION_HISTORY_READ_MAX_RANGE: usize = 500;
 pub const SESSION_HISTORY_READ_MAX_PAGE: usize = 500;
 const DEFAULT_PAGE_LIMIT: usize = 50;
 const MAX_REVISION_LOG_ENTRIES: usize = 64;
+
+/// The existing transcript cursor uses raw positions, even for filtered CLI pages.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryCursorV1 {
+    pub v: u8,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_index: Option<usize>,
+}
+
+impl HistoryCursorV1 {
+    pub fn position(&self, session: &str, forward: bool) -> Option<usize> {
+        if self.v != 1 || self.session_id != session {
+            return None;
+        }
+        match (forward, self.before_index, self.from_index) {
+            (true, None, position) | (false, position, None) => position,
+            _ => None,
+        }
+    }
+}
+
+/// A CLI page counts visible transcript rows but resumes at a raw history position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliHistoryWindow {
+    Latest {
+        limit: std::num::NonZeroUsize,
+        cursor: Option<String>,
+    },
+    All,
+}
+
+impl CliHistoryWindow {
+    /// Both local IPC and one-shot commands resolve omission to the same tail page.
+    pub fn from_options(
+        all: bool,
+        limit: Option<usize>,
+        cursor: Option<String>,
+    ) -> PortResult<Self> {
+        if all {
+            if limit.is_some() || cursor.is_some() {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "--all cannot be combined with a limit or cursor",
+                ));
+            }
+            return Ok(Self::All);
+        }
+        if cursor
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "Empty history cursor",
+            ));
+        }
+        let limit =
+            std::num::NonZeroUsize::new(limit.unwrap_or(DEFAULT_PAGE_LIMIT)).ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "--limit must be a positive integer",
+                )
+            })?;
+        Ok(Self::Latest { limit, cursor })
+    }
+}
+
+// Leave room for the response envelope in a 32 MiB local history frame.
+const CLI_HISTORY_PAYLOAD_BYTES: usize = 32 * 1024 * 1024 - 64 * 1024;
+
+/// Refuse an oversized transcript instead of passing off an excerpt as a whole turn.
+pub fn check_cli_history_size(bytes: usize) -> PortResult<()> {
+    if bytes > CLI_HISTORY_PAYLOAD_BYTES {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Transcript exceeds the local history frame budget. Request a smaller --limit.",
+        ));
+    }
+    Ok(())
+}
+
+/// Count escaped bytes and metadata without allocating a second serialized body.
+pub fn check_cli_history_page(page: &Value) -> PortResult<()> {
+    struct Size(usize);
+    impl std::io::Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Size(0);
+    serde_json::to_writer(&mut size, page)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    check_cli_history_size(size.0)
+}
 
 const VALID_ROLES: [&str; 3] = ["user", "assistant", "system"];
 const VALID_STATUSES: [&str; 9] = [

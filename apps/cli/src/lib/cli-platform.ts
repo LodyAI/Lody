@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { Effect } from 'effect';
+import { z } from 'zod';
 import {
   LOCAL_USER_ID_PREFIX,
   LOCAL_WORKSPACE_ID_PREFIX,
@@ -13,7 +14,11 @@ import { getServerNow } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { loadEnv } from '@/utils/const';
 import type { Logger } from '@/utils/logger';
-import type { LocalWorkspaceCatalogService } from '@/lib/local-workspace-catalog';
+import {
+  localCatalogWorkspaceToWorkspaceListItem,
+  type LocalCatalogWorkspace,
+  type LocalWorkspaceCatalogService,
+} from '@/lib/local-workspace-catalog';
 
 /**
  * CLI-side platform selection (specs/platform-providers.md). `local` is the
@@ -94,12 +99,61 @@ export async function loadOrCreateLocalIdentity(
 export const LOCAL_WORKSPACE_NAME = 'Lody';
 export const LOCAL_WORKSPACE_SLUG = 'local';
 
+const SAFE_LOCAL_WORKSPACE_ID = /^lw_[A-Za-z0-9_-]+$/;
+const folderRegistrySchema = z.object({
+  version: z.literal(1),
+  workspaces: z.array(z.object({ workspaceId: z.string() })),
+});
+const workspaceMoveSchema = z.object({ state: z.string() });
+
 export type LocalWorkspaceListItem = {
   id: string;
   name: string;
   slug: string | null;
   role: string;
 };
+
+async function readOptionalJson(filePath: string): Promise<unknown> {
+  try {
+    return JSON.parse(await fs.readFile(filePath, 'utf-8'));
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+function isEligibleLocalRow(
+  workspace: LocalCatalogWorkspace,
+  identity: LocalCliIdentity,
+  machineId: string
+): boolean {
+  return (
+    SAFE_LOCAL_WORKSPACE_ID.test(workspace.workspaceId) &&
+    workspace.state === 'active' &&
+    workspace.remoteMissingAt === undefined &&
+    workspace.role === 'owner' &&
+    (workspace.contentMode === undefined || workspace.contentMode === 'plaintext') &&
+    !workspace.genesisHash &&
+    (workspace.machine === undefined || workspace.machine.machineId === machineId) &&
+    (workspace.accessSnapshot === undefined ||
+      workspace.accessSnapshot.ownerUserId === identity.userId)
+  );
+}
+
+function pickSingle(
+  candidates: readonly LocalCatalogWorkspace[],
+  kind: string
+): LocalCatalogWorkspace | undefined {
+  const [first] = candidates;
+  if (!first) return undefined;
+  if (candidates.length > 1) {
+    const ids = candidates.map((workspace) => workspace.workspaceId).join(', ');
+    throw new Error(`[platform] Ambiguous ${kind} local workspaces (${ids})`);
+  }
+  return first;
+}
 
 /**
  * Idempotently provisions the single implicit local workspace (D-O14). The
@@ -113,24 +167,44 @@ export async function ensureImplicitLocalWorkspace(options: {
   machineId: string;
   machineName: string;
   logger: Logger;
+  dataDir?: string;
 }): Promise<LocalWorkspaceListItem> {
   const { catalog, identity, machineId, machineName, logger } = options;
+  const dataDir = options.dataDir ?? getLodyDataDir('local');
   const snapshot = await Effect.runPromise(catalog.read());
-  const existing =
-    snapshot.identity?.userId === identity.userId
-      ? snapshot.workspaces.find(
-          (workspace) =>
-            workspace.workspaceId.startsWith(LOCAL_WORKSPACE_ID_PREFIX) &&
-            workspace.state === 'active'
-        )
-      : undefined;
-  if (existing) {
-    return {
-      id: existing.workspaceId,
-      name: existing.name,
-      slug: existing.slug,
-      role: existing.role,
-    };
+  const sameIdentityAndMachine =
+    snapshot.identity?.userId === identity.userId &&
+    (snapshot.machine === null || snapshot.machine.machineId === machineId);
+
+  if (sameIdentityAndMachine) {
+    const eligible = snapshot.workspaces.filter((workspace) =>
+      isEligibleLocalRow(workspace, identity, machineId)
+    );
+    if (eligible.length > 0) {
+      const registryRaw = await readOptionalJson(path.join(dataDir, 'local-workspaces.json'));
+      const folderIds = new Set(
+        registryRaw === undefined
+          ? []
+          : folderRegistrySchema.parse(registryRaw).workspaces.map((entry) => entry.workspaceId)
+      );
+      const defaults: LocalCatalogWorkspace[] = [];
+      const legacy: LocalCatalogWorkspace[] = [];
+      for (const workspace of eligible) {
+        if (folderIds.has(workspace.workspaceId) || workspace.slug === workspace.workspaceId) {
+          continue;
+        }
+        const moveRaw = await readOptionalJson(
+          path.join(dataDir, 'workspace-moves', `${workspace.workspaceId}.json`)
+        );
+        if (moveRaw !== undefined && workspaceMoveSchema.parse(moveRaw).state === 'moved') {
+          continue;
+        }
+        if (workspace.slug === LOCAL_WORKSPACE_SLUG) defaults.push(workspace);
+        else if (workspace.slug === null) legacy.push(workspace);
+      }
+      const existing = pickSingle(defaults, 'default') ?? pickSingle(legacy, 'legacy');
+      if (existing) return localCatalogWorkspaceToWorkspaceListItem(existing);
+    }
   }
 
   const workspace: LocalWorkspaceListItem = {
@@ -139,11 +213,18 @@ export async function ensureImplicitLocalWorkspace(options: {
     slug: LOCAL_WORKSPACE_SLUG,
     role: 'owner',
   };
+  // Preserve every existing row when initializing a default for the same
+  // identity/machine (e.g. alongside folders or after a move). Never keep
+  // another identity's or machine's rows active under this local identity.
+  const heldWorkspaceIds = sameIdentityAndMachine
+    ? new Set(snapshot.workspaces.map((entry) => entry.workspaceId))
+    : undefined;
   await fileLocksLegacy.runPromise(
     catalog.cacheRemoteWorkspaces({
       identity: { userId: identity.userId },
       machine: { machineId, machineName },
       workspaces: [workspace],
+      ...(heldWorkspaceIds && heldWorkspaceIds.size > 0 ? { heldWorkspaceIds } : {}),
     })
   );
   logger.info(`[platform] Provisioned implicit local workspace ${workspace.id}`);

@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3';
 import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -24,6 +25,7 @@ import {
 import { Identity } from '@loro-dev/roost';
 import { RoostNativeClient } from '@loro-dev/roost-node';
 import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
+import { encodeRoostContentText } from '../src/session/roost-history-port';
 import { nativeRoostOwnerFromLegacySeed } from '@lody/shared/node/native-roost-client';
 import { RepoRoostNativeClient } from '../src/session/roost-native-repo-adapter';
 import { defaultRoostDatabasePath } from '../src/session/roost-node-session';
@@ -55,7 +57,7 @@ import {
   NATIVE_ENGINE_SOURCE_ENV,
   nativeEngineSwitchPath,
 } from '@lody/shared/node/native-engine-switch';
-import { META_ROOM, type RepoClient } from '@loro-dev/loro-repo-client';
+import { META_ROOM, metaOps, type RepoClient } from '@loro-dev/loro-repo-client';
 import { startDevServer } from '@loro-dev/sqlite-riverrun';
 import {
   commitDocUpdates,
@@ -63,7 +65,7 @@ import {
   createNativeRemoteHistoryPort,
 } from '@lody/shared/node/native-docs';
 import { createRemoteHistoryCommands } from '@lody/shared/session-data';
-import { connectEngine } from '@loro-dev/loro-repo-client/node';
+import { connectEngine, ensureEngineHost } from '@loro-dev/loro-repo-client/node';
 import { Flock } from '@loro-dev/flock-wasm';
 import { commitFlockPayloads } from '@lody/shared/node/native-flock-docs';
 import {
@@ -94,6 +96,8 @@ import {
   writeBackNativeWorkspaceMeta,
 } from '../src/lib/loro/native-workspace-meta';
 import { listAliveRoomIds } from '../src/lib/loro/repo-existence';
+import { handoffRustLocalWorkspace, rustNamespaceFile } from '../src/lib/loro/rust-local-handoff';
+import { mergeRustSnapshot } from '../src/lib/loro/rust-local-handoff-host';
 import { getLoroRepoSqliteDbPath } from '../src/lib/loro/sqlite-repo-store';
 import { makeLocalWorkspaceCatalog } from '../src/lib/local-workspace-catalog';
 import { daemonBundleWorkspace } from '../src/lib/workspace-bundle/daemon';
@@ -228,6 +232,483 @@ describe('native Workspace Meta in the CLI daemon', () => {
       path.dirname(getLoroRepoSqliteDbPath(workspaceId as WorkspaceId)),
       'native-meta-published'
     );
+
+  it('merges an unmarked Rust project, Session Meta and Loro history without replacing Node changes', async () => {
+    const addon = await import('@loro-dev/loro-repo-engine');
+    const { identity, workspace } = await setupWorkspace();
+    const workspaceId = workspace.id as WorkspaceId;
+    const owner = { workspaceId, machineId: 'local-machine', userId: identity.userId };
+    const dataDir = path.join(tempDir, '.lody-oss', 'loro');
+    const session = getSessionRoomId('handoff-session' as SessionId);
+    const projects = getMachineFlockDocId(workspaceId, owner.machineId as MachineId);
+    const project = { kind: 'flock' as const, id: projects };
+    const host = await ensureEngineHost({ addon, dataDir, takeover: false });
+    try {
+      const { client } = host;
+      await client.createRoom(workspaceId, META_ROOM, 'plaintext');
+      await client.flockBatch(
+        workspaceId,
+        META_ROOM,
+        metaOps.upsertDoc(session, { title: 'Rust' }, [])
+      );
+      // A project Flock need not have a registration in Meta.
+      await client.createRoom(workspaceId, project, 'plaintext');
+      await client.flockBatch(workspaceId, project, [
+        { op: 'put', key: ['localProject', 'rust'], value: { name: 'Rust project' } },
+      ]);
+      await createDocRoom(client, workspaceId, session);
+      const doc = new LoroDoc();
+      createHistoryWriter(doc).append({
+        id: 'first',
+        role: 'user',
+        timestamp: '2026-01-01T00:00:00Z',
+        items: [{ type: 'text', text: 'first message' }],
+        fileDiff: [],
+      } as SessionHistory);
+      await commitDocUpdates(client, workspaceId, session, [doc.export({ mode: 'update' })]);
+    } finally {
+      await host.close();
+    }
+    const source = rustNamespaceFile(dataDir, workspaceId);
+    const original = await fs.readFile(source);
+    const merge = (input: unknown) => mergeRustSnapshot(input, addon);
+    const target = getLoroRepoSqliteDbPath(workspaceId);
+    expect(await handoffRustLocalWorkspace({ ...owner, machineId: 'other' }, merge)).toBe(false);
+    const folders = path.join(path.dirname(dataDir), 'local-workspaces.json');
+    await fs.writeFile(folders, JSON.stringify({ version: 1, workspaces: [{ workspaceId }] }));
+    expect(await handoffRustLocalWorkspace(owner, merge)).toBe(false);
+    await fs.rm(folders);
+    await expect(fs.stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // Simulate a crash after durable room saves but before the progress receipt.
+    await expect(
+      handoffRustLocalWorkspace(owner, async (input) => {
+        await merge(input);
+        throw new Error('interrupted handoff');
+      })
+    ).rejects.toThrow('interrupted handoff');
+    const node = await open(workspace, identity.userId);
+    try {
+      await node.manager.repo.upsertDocMeta(session, { subtitle: 'Node' });
+      await node.manager.repo.persistMetaNow();
+      const { flock } = await node.manager.repo.openFlockDoc(projects);
+      flock.put(['localProject', 'node'], { name: 'Node project' });
+      await node.manager.repo.persistFlockDocNow(projects, flock);
+    } finally {
+      await node.close();
+    }
+    expect(await handoffRustLocalWorkspace(owner, merge)).toBe(true);
+    expect(await handoffRustLocalWorkspace(owner, merge)).toBe(false);
+    const reopened = await open(workspace, identity.userId);
+    try {
+      const { repo } = reopened.manager;
+      expect((await repo.getDocMeta(session))?.meta).toMatchObject({
+        title: 'Rust',
+        subtitle: 'Node',
+      });
+      const { flock } = await repo.openFlockDoc(projects);
+      expect(flock.get(['localProject', 'rust'])).toEqual({ name: 'Rust project' });
+      expect(flock.get(['localProject', 'node'])).toEqual({ name: 'Node project' });
+      const doc = await repo.openDetachedDoc(session);
+      expect(doc.getList('history').toJSON()).toMatchObject([{ id: 'first' }]);
+    } finally {
+      await reopened.close();
+    }
+    expect(await fs.readFile(source)).toEqual(original);
+    await expect(fs.stat(nativeRepoDataDir())).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.stat(markerPath(workspaceId))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('isolates a corrupt Rust doc without publishing it, blocking healthy sessions, or advancing the receipt', async () => {
+    const addon = await import('@loro-dev/loro-repo-engine');
+    const { identity, workspace } = await setupWorkspace();
+    const workspaceId = workspace.id as WorkspaceId;
+    const owner = { workspaceId, machineId: 'local-machine', userId: identity.userId };
+    const dataDir = path.join(tempDir, '.lody-oss', 'loro');
+    const healthySession = getSessionRoomId('healthy-session' as SessionId);
+    const corruptSession = getSessionRoomId('corrupt-session' as SessionId);
+    const projects = getMachineFlockDocId(workspaceId, owner.machineId as MachineId);
+    const host = await ensureEngineHost({ addon, dataDir, takeover: false });
+    try {
+      const { client } = host;
+      await client.createRoom(workspaceId, META_ROOM, 'plaintext');
+      await client.flockBatch(workspaceId, META_ROOM, [
+        ...metaOps.upsertDoc(healthySession, { title: 'Healthy' }, []),
+        ...metaOps.upsertDoc(corruptSession, { title: 'Corrupt' }, []),
+      ]);
+      await client.createRoom(workspaceId, { kind: 'flock', id: projects }, 'plaintext');
+      await client.flockBatch(workspaceId, { kind: 'flock', id: projects }, [
+        { op: 'put', key: ['localProject', 'rust'], value: { name: 'Rust project' } },
+      ]);
+      for (const [docId, text] of [
+        [healthySession, 'healthy message'],
+        [corruptSession, 'corrupt message'],
+      ] as const) {
+        await createDocRoom(client, workspaceId, docId);
+        const doc = new LoroDoc();
+        try {
+          createHistoryWriter(doc).append({
+            id: `${docId}-turn`,
+            role: 'user',
+            timestamp: '2026-01-01T00:00:00Z',
+            items: [{ type: 'text', text }],
+            fileDiff: [],
+          } as SessionHistory);
+          await commitDocUpdates(client, workspaceId, docId, [doc.export({ mode: 'update' })]);
+        } finally {
+          doc.free();
+        }
+      }
+    } finally {
+      await host.close();
+    }
+
+    // Corrupt only the bad session's stored payload in the Rust namespace SQLite file.
+    const source = rustNamespaceFile(dataDir, workspaceId);
+    const sourceDb = new Database(source);
+    try {
+      const junk = new Uint8Array([0xff, 0x00, 0xde, 0xad]);
+      const updatedSnapshots = sourceDb
+        .prepare('UPDATE v2_room_snapshots SET snapshot = ? WHERE room_kind = 1 AND room_id = ?')
+        .run(junk, corruptSession).changes;
+      const updatedOplog = sourceDb
+        .prepare('UPDATE v2_room_oplog SET payload = ? WHERE room_kind = 1 AND room_id = ?')
+        .run(junk, corruptSession).changes;
+      expect(updatedSnapshots + updatedOplog).toBeGreaterThan(0);
+    } finally {
+      sourceDb.close();
+    }
+    const original = await fs.readFile(source);
+    const receiptPath = path.join(
+      path.dirname(getLoroRepoSqliteDbPath(workspaceId)),
+      'rust-local-handoff.json'
+    );
+    const merge = (input: unknown) => mergeRustSnapshot(input, addon);
+
+    const countFlockUpdates = () => {
+      const db = new Database(getLoroRepoSqliteDbPath(workspaceId), { readonly: true });
+      try {
+        return (
+          db
+            .prepare('SELECT COUNT(*) AS n FROM flock_doc_updates WHERE flock_doc_id = ?')
+            .get(projects) as { n: number }
+        ).n;
+      } finally {
+        db.close();
+      }
+    };
+
+    await expect(handoffRustLocalWorkspace(owner, merge)).rejects.toThrow(/corrupt-session/);
+    await expect(fs.stat(receiptPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    const updatesAfterFirst = countFlockUpdates();
+
+    const reopened = await open(workspace, identity.userId);
+    try {
+      const { repo } = reopened.manager;
+      expect((await repo.getDocMeta(healthySession))?.meta).toMatchObject({ title: 'Healthy' });
+      expect(await repo.getDocMeta(corruptSession)).toBeUndefined();
+      const { flock } = await repo.openFlockDoc(projects);
+      expect(flock.get(['localProject', 'rust'])).toEqual({ name: 'Rust project' });
+      const doc = await repo.openDetachedDoc(healthySession);
+      try {
+        expect(doc.getList('history').toJSON()).toMatchObject([{ id: `${healthySession}-turn` }]);
+      } finally {
+        doc.free();
+      }
+    } finally {
+      await reopened.close();
+    }
+
+    // Because the receipt was not advanced, retrying still observes and reports the failure,
+    // without appending duplicate updates for an already merged healthy Flock doc.
+    await expect(handoffRustLocalWorkspace(owner, merge)).rejects.toThrow(/corrupt-session/);
+    await expect(fs.stat(receiptPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(countFlockUpdates()).toBe(updatesAfterFirst);
+    expect(await fs.readFile(source)).toEqual(original);
+
+    // Subsequent Rust writes and tombstones still merge cleanly, and a further retry stays flat.
+    const updateHost = await ensureEngineHost({ addon, dataDir, takeover: false });
+    try {
+      await updateHost.client.flockBatch(workspaceId, { kind: 'flock', id: projects }, [
+        { op: 'put', key: ['localProject', 'rust-2'], value: { name: 'Rust project 2' } },
+        { op: 'delete', key: ['localProject', 'rust'] },
+      ]);
+    } finally {
+      await updateHost.close();
+    }
+    await expect(handoffRustLocalWorkspace(owner, merge)).rejects.toThrow(/corrupt-session/);
+    const updatesAfterChange = countFlockUpdates();
+    await expect(handoffRustLocalWorkspace(owner, merge)).rejects.toThrow(/corrupt-session/);
+    expect(countFlockUpdates()).toBeLessThanOrEqual(updatesAfterChange);
+
+    const reopenedAfterUpdate = await open(workspace, identity.userId);
+    try {
+      const { flock } = await reopenedAfterUpdate.manager.repo.openFlockDoc(projects);
+      expect(flock.get(['localProject', 'rust'])).toBeUndefined();
+      expect(flock.get(['localProject', 'rust-2'])).toEqual({ name: 'Rust project 2' });
+    } finally {
+      await reopenedAfterUpdate.close();
+    }
+  });
+
+  it('isolates an invalid Rust Roost stream without publishing it or blocking healthy sessions', async () => {
+    const addon = await import('@loro-dev/loro-repo-engine');
+    const { identity, workspace } = await setupWorkspace();
+    const workspaceId = workspace.id as WorkspaceId;
+    const owner = { workspaceId, machineId: 'local-machine', userId: identity.userId };
+    const dataDir = path.join(tempDir, '.lody-oss', 'loro');
+    const goodId = 'roost-good' as SessionId;
+    const badId = 'roost-bad' as SessionId;
+    const goodRoom = getSessionRoomId(goodId);
+    const badRoom = getSessionRoomId(badId);
+    const goodStream = getLoroSessionHistoryStreamId(workspaceId, goodId);
+    const invalidStream = `${getLoroSessionHistoryStreamId(workspaceId, badId)}:generation:1`;
+    const projects = getMachineFlockDocId(workspaceId, owner.machineId as MachineId);
+    const seed = new Uint8Array(32).fill(0x73);
+    const host = await ensureEngineHost({ addon, dataDir, takeover: false });
+    try {
+      const { client } = host;
+      await client.createRoom(workspaceId, META_ROOM, 'plaintext');
+      await client.flockBatch(workspaceId, META_ROOM, [
+        ...metaOps.upsertDoc(goodRoom, { title: 'Roost Good', historyBackend: 'roost' }, []),
+        ...metaOps.upsertDoc(badRoom, { title: 'Roost Bad', historyBackend: 'roost' }, []),
+      ]);
+      await client.createRoom(workspaceId, { kind: 'flock', id: projects }, 'plaintext');
+      await client.flockBatch(workspaceId, { kind: 'flock', id: projects }, [
+        { op: 'put', key: ['localProject', 'rust'], value: { name: 'Rust project' } },
+      ]);
+      const rust = new RepoRoostNativeClient(
+        client,
+        workspaceId,
+        nativeRoostOwnerFromLegacySeed(seed)
+      );
+      try {
+        const good = rust.stream(goodStream);
+        const turn = await good.create([], encodeRoostContentText('healthy roost turn'));
+        await good.seal(turn.updates[0]!.turnId, 1n);
+        const bad = rust.stream(invalidStream);
+        const badTurn = await bad.create([], encodeRoostContentText('invalid roost turn'));
+        await bad.seal(badTurn.updates[0]!.turnId, 1n);
+      } finally {
+        await rust.closeAsync();
+      }
+    } finally {
+      await host.close();
+    }
+
+    const receiptPath = path.join(
+      path.dirname(getLoroRepoSqliteDbPath(workspaceId)),
+      'rust-local-handoff.json'
+    );
+    const merge = (input: unknown) => mergeRustSnapshot(input, addon);
+
+    await expect(handoffRustLocalWorkspace(owner, merge)).rejects.toThrow(/roost-bad/);
+    await expect(fs.stat(receiptPath)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const reopened = await open(workspace, identity.userId);
+    try {
+      const { repo } = reopened.manager;
+      expect((await repo.getDocMeta(goodRoom))?.meta).toMatchObject({
+        title: 'Roost Good',
+        historyBackend: 'roost',
+      });
+      expect(await repo.getDocMeta(badRoom)).toBeUndefined();
+    } finally {
+      await reopened.close();
+    }
+
+    const roostDbPath = defaultRoostDatabasePath();
+    const roostOwner = await loadRoostOwnerLegacy(roostDbPath);
+    const legacyRoost = new RoostNativeClient({
+      dbPath: roostDbPath,
+      owner: roostOwner.ownerId,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    try {
+      await legacyRoost.ready;
+      const page = await legacyRoost.stream(goodStream).turnHeadersAfter(null, 10n);
+      expect(page.some((item) => item.kind === 'found')).toBe(true);
+    } finally {
+      await legacyRoost.close();
+    }
+  });
+
+  it('preserves compacted Node edits, consumed queue inputs, and receipts during Rust replay', async () => {
+    const addon = await import('@loro-dev/loro-repo-engine');
+    const { identity, workspace } = await setupWorkspace();
+    const workspaceId = workspace.id as WorkspaceId;
+    const owner = { workspaceId, machineId: 'local-machine', userId: identity.userId };
+    const dataDir = path.join(tempDir, '.lody-oss', 'loro');
+    const session = getSessionRoomId('replay-session' as SessionId);
+    const projects = getMachineFlockDocId(workspaceId, owner.machineId as MachineId);
+    const projectRoom = { kind: 'flock' as const, id: projects };
+    const merge = (input: unknown) => mergeRustSnapshot(input, addon);
+
+    // Seed Rust with a session containing a history turn and a queued human input.
+    const host1 = await ensureEngineHost({ addon, dataDir, takeover: false });
+    try {
+      const { client } = host1;
+      await client.createRoom(workspaceId, META_ROOM, 'plaintext');
+      await client.flockBatch(
+        workspaceId,
+        META_ROOM,
+        metaOps.upsertDoc(session, { title: 'Rust' }, [])
+      );
+      await client.createRoom(workspaceId, projectRoom, 'plaintext');
+      await client.flockBatch(workspaceId, projectRoom, [
+        { op: 'put', key: ['localProject', 'rust'], value: { name: 'Rust project' } },
+      ]);
+      await createDocRoom(client, workspaceId, session);
+      const doc = new LoroDoc();
+      try {
+        createHistoryWriter(doc).append({
+          id: 'rust-turn-1',
+          role: 'user',
+          timestamp: '2026-01-01T00:00:00Z',
+          items: [{ type: 'text', text: 'first message' }],
+          fileDiff: [],
+        } as SessionHistory);
+        const mq = doc.getList('mq');
+        mq.insert(0, {
+          $cid: 'q-consumed',
+          userTurnId: 'rust-turn-1',
+          userId: identity.userId,
+          text: 'already consumed',
+        });
+        doc.commit();
+        await commitDocUpdates(client, workspaceId, session, [doc.export({ mode: 'update' })]);
+      } finally {
+        doc.free();
+      }
+    } finally {
+      await host1.close();
+    }
+
+    // Interrupted first handoff: writes durable Node state without advancing the receipt.
+    await expect(
+      handoffRustLocalWorkspace(owner, async (input) => {
+        await merge(input);
+        throw new Error('interrupted handoff');
+      })
+    ).rejects.toThrow('interrupted handoff');
+
+    // Node consumes the queued item, records a receipt, appends a reply, and updates Meta/Flock.
+    const node = await open(workspace, identity.userId);
+    try {
+      const { repo } = node.manager;
+      const { doc } = await repo.openPersistedDoc(session);
+      doc.getList('mq').delete(0, 1);
+      doc.getMap('humanInputReceipts').set('q-consumed', { userId: identity.userId });
+      createHistoryWriter(doc).append({
+        id: 'node-reply-1',
+        role: 'assistant',
+        userTurnId: 'rust-turn-1',
+        timestamp: '2026-01-01T00:00:01Z',
+        items: [{ type: 'text', text: 'handled' }],
+        fileDiff: [],
+      } as SessionHistory);
+      doc.commit();
+      await repo.persistDocNow(session, doc);
+      await repo.upsertDocMeta(session, { subtitle: 'Node' });
+      await repo.persistMetaNow();
+      const { flock } = await repo.openFlockDoc(projects);
+      flock.put(['localProject', 'node'], { name: 'Node project' });
+      await repo.persistFlockDocNow(projects, flock);
+    } finally {
+      await node.close();
+    }
+
+    // Compact Node's state into the snapshot tables so snapshot-overwrite bugs fail loudly.
+    const store = await createCliSqliteRepoStore(workspaceId);
+    try {
+      const doc = await store.storageAdapter.loadDoc(session);
+      if (!doc) throw new Error('Expected persisted session doc');
+      try {
+        await store.storageAdapter.save({
+          type: 'doc-snapshot',
+          docId: session,
+          snapshot: doc.export({ mode: 'snapshot' }),
+        });
+      } finally {
+        doc.free();
+      }
+      const meta = await store.storageAdapter.loadMeta();
+      if (!meta) throw new Error('Expected persisted Meta flock');
+      await store.storageAdapter.save({ type: 'meta-snapshot', snapshot: meta.exportFile() });
+      const flock = await store.storageAdapter.loadFlockDoc?.(projects);
+      if (!flock) throw new Error('Expected persisted project flock');
+      await store.storageAdapter.save({
+        type: 'flock-doc-snapshot',
+        flockDocId: projects,
+        snapshot: flock.exportFile(),
+      });
+    } finally {
+      store.sqliteStore.close();
+    }
+
+    // Advance Rust concurrently with a second turn so the merge must run against Node's snapshot.
+    const host2 = await ensureEngineHost({ addon, dataDir, takeover: false });
+    try {
+      const { client } = host2;
+      const exported = await client.exportLoroRaw(workspaceId, { kind: 'loro_doc', id: session });
+      const doc = new LoroDoc();
+      try {
+        doc.import(exported.bytes);
+        const before = doc.oplogVersion();
+        createHistoryWriter(doc).append({
+          id: 'rust-turn-2',
+          role: 'user',
+          timestamp: '2026-01-01T00:00:02Z',
+          items: [{ type: 'text', text: 'second message' }],
+          fileDiff: [],
+        } as SessionHistory);
+        doc.commit();
+        await commitDocUpdates(client, workspaceId, session, [
+          doc.export({ mode: 'update', from: before }),
+        ]);
+      } finally {
+        doc.free();
+      }
+    } finally {
+      await host2.close();
+    }
+
+    expect(await handoffRustLocalWorkspace(owner, merge)).toBe(true);
+    expect(await handoffRustLocalWorkspace(owner, merge)).toBe(false);
+
+    const reopened = await open(workspace, identity.userId);
+    try {
+      const { repo } = reopened.manager;
+      expect((await repo.getDocMeta(session))?.meta).toMatchObject({
+        title: 'Rust',
+        subtitle: 'Node',
+      });
+      const { flock } = await repo.openFlockDoc(projects);
+      expect(flock.get(['localProject', 'rust'])).toEqual({ name: 'Rust project' });
+      expect(flock.get(['localProject', 'node'])).toEqual({ name: 'Node project' });
+      const doc = await repo.openDetachedDoc(session);
+      try {
+        expect(doc.getList('mq').toJSON()).toEqual([]);
+        expect(doc.getMap('humanInputReceipts').get('q-consumed')).toEqual({
+          userId: identity.userId,
+        });
+        const historyIds = (doc.getList('history').toJSON() as Array<{ id: string }>).map(
+          (entry) => entry.id
+        );
+        expect(historyIds).toHaveLength(3);
+        expect(historyIds[0]).toBe('rust-turn-1');
+        expect(new Set(historyIds)).toEqual(
+          new Set(['rust-turn-1', 'node-reply-1', 'rust-turn-2'])
+        );
+      } finally {
+        doc.free();
+      }
+    } finally {
+      await reopened.close();
+    }
+  });
 
   it('serves a never-enabled installation in legacy mode without touching engine storage', async () => {
     const { identity, workspace } = await setupWorkspace();

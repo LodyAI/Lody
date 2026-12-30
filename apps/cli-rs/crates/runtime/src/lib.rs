@@ -394,7 +394,10 @@ impl DaemonRuntime {
             Arc::clone(&deps.clock),
             Arc::clone(&deps.ids),
         ));
-        let roost_history = Arc::new(roost_history::RoostHistoryService::new());
+        let roost_history = Arc::new(
+            roost_history::RoostHistoryService::new()
+                .with_local_machine_id(deps.machine_id.0.clone()),
+        );
         let attachments = Arc::new(attachments::LocalSessionAttachmentStore::new(
             deps.machine_id.0.clone(),
             std::env::temp_dir().join("lody-attachments"),
@@ -2918,6 +2921,7 @@ impl DaemonRuntime {
             | AppQuery::AutomationActivities { .. }
             | AppQuery::McpListSessions { .. }
             | AppQuery::McpGetSessionStatuses { .. }
+            | AppQuery::CliSessionHistory { .. }
             | AppQuery::McpGetSessionHistory { .. }
             | AppQuery::McpListSessionQueue { .. }
             | AppQuery::McpCatalog { .. }

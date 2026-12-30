@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Identity } from '@loro-dev/roost';
 import { fromApplicationJson } from '@loro-dev/roost/lody-history';
 import { createRoostHistoryReader } from '@lody/shared/session-data';
@@ -430,5 +430,740 @@ describe('local Roost owner adapter', () => {
       await client.close();
       await rm(directory, { recursive: true, force: true });
     }
+  }, 30000);
+});
+
+describe('legacy Rust turn record read-only projection', () => {
+  async function withLegacySessionFixture(options: {
+    readonly workspaceId: string;
+    readonly sessionId: string;
+    readonly seed: (args: {
+      readonly streamId: string;
+      readonly owner: Uint8Array;
+      readonly client: RoostNativeClient;
+    }) => Promise<void>;
+    readonly run: (args: {
+      readonly dbPath: string;
+      readonly streamId: string;
+      readonly owner: Uint8Array;
+      readonly services: Awaited<
+        ReturnType<
+          (typeof import('../src/session/roost-node-session'))['createRoostNodeSessionServices']
+        >
+      >;
+    }) => Promise<void>;
+  }) {
+    const [
+      { LoroRepo },
+      { getLoroSessionHistoryStreamId, getSessionRoomId, SessionStatusFactory },
+      { SessionDocument },
+      { createRoostNodeSessionServices },
+    ] = await Promise.all([
+      import('loro-repo'),
+      import('@lody/shared'),
+      import('../src/lib/loro/doc'),
+      import('../src/session/roost-node-session'),
+    ]);
+    const directory = await mkdtemp(join(tmpdir(), 'lody-roost-legacy-rust-'));
+    const dbPath = join(directory, 'history.sqlite3');
+    const workspaceId = options.workspaceId as import('@lody/shared').WorkspaceId;
+    const sessionId = options.sessionId as import('@lody/shared').SessionId;
+    const streamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+    const { ownerId: owner } = await loadRoostOwnerLegacy(dbPath);
+    const writer = new RoostNativeClient({
+      dbPath,
+      owner,
+      allowedOwners: 'any',
+      clockMs: 1_700_000_000_000n,
+      maxQueuedRequests: 16,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    try {
+      await writer.ready;
+      await options.seed({ streamId, owner, client: writer });
+    } finally {
+      await writer.close();
+    }
+
+    const repo = await LoroRepo.create({});
+    const roomId = getSessionRoomId(sessionId);
+    await repo.upsertDocMeta(roomId, {
+      id: sessionId,
+      historyBackend: 'roost',
+      userId: 'local:0123456789abcdef0123456789abcdef',
+      machineId: 'local-machine',
+      status: SessionStatusFactory.idle(),
+    });
+    const doc = new SessionDocument(
+      repo,
+      sessionId,
+      (room) => repo.unloadDoc(room),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      workspaceId
+    );
+    doc.handle = await repo.openPersistedDoc(roomId);
+    doc.composeSessionData(doc.handle.doc, undefined, { historyBackend: 'roost' });
+    const services = await createRoostNodeSessionServices(doc, { dbPath });
+    try {
+      await options.run({ dbPath, streamId, owner, services });
+    } finally {
+      await services.dispose?.();
+      await doc.destroy({ preserveStatus: true });
+      await repo.destroy();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+
+  it('projects a local legacy Rust turn into two processed messages across read and paging APIs without rewriting raw frames', async () => {
+    const [
+      { NodeLodyHistory },
+      {
+        MessageAuthorSchema,
+        HistoryWriteError,
+        isSessionHistoryPendingForDispatch,
+        isSessionHistoryStatusAwaitingStart,
+      },
+      { dispatchEntry, isDispatchCandidate },
+      { LEGACY_RUST_DEFAULT_TIMESTAMP },
+    ] = await Promise.all([
+      import('@loro-dev/roost/lody-history'),
+      import('@lody/shared'),
+      import('../src/session/session-dispatch-history'),
+      import('../src/session/roost-legacy-rust-projection'),
+    ]);
+
+    const turnId = 'rust-turn-1';
+    const rawPrimary = {
+      id: turnId,
+      lodyTurnId: turnId,
+      authorUserId: 'local:0123456789abcdef0123456789abcdef',
+      userPrompt: 'Hello from standalone Rust inbox',
+      assistantBlocks: [
+        { kind: 'text', text: 'Working on it' },
+        {
+          kind: 'tool_call',
+          tool_call_id: 'tc-1',
+          title: 'Exec command',
+          status: 'completed',
+          tool_kind: 'execute',
+          tool_name: 'exec_command',
+          raw_input: { command: 'echo hi' },
+          locations: [],
+        },
+        {
+          kind: 'permission_request',
+          request_id: 'req-1',
+          tool_call_id: 'tc-1',
+          resolved_option_id: 'allow_once',
+        },
+      ],
+      outcome: 'finished',
+    };
+    let turnHex = '';
+    let initialCursor = 0n;
+
+    await withLegacySessionFixture({
+      workspaceId: 'lw_0123456789abcdef0123456789abcdef',
+      sessionId: 'sess-legacy-rust-1',
+      seed: async ({ streamId, owner, client }) => {
+        const history = new NodeLodyHistory(client.stream(streamId), owner);
+        const accepted = await history.accept(
+          {
+            kind: 'message',
+            businessId: turnId,
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson(rawPrimary),
+          },
+          { seal: true }
+        );
+        turnHex = Buffer.from(accepted.turnId).toString('hex');
+        initialCursor = await history.observedEventCursor();
+      },
+      run: async ({ dbPath, streamId, owner, services }) => {
+        const history = services.sessionData.history;
+        const fullReadSpy = vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries');
+        try {
+          expect(await history.count()).toBe(2);
+
+          // Directory and backward/forward pagination at limit=1 must not full-load.
+          const dir = await history.readDirectory(0, 10);
+          expect(dir.map((row) => row.turnId)).toEqual([turnId, `assistant:${turnId}`]);
+
+          const back1 = await history.readLatestDirectoryPage!(1);
+          expect(back1.rows.map((row) => row.turnId)).toEqual([`assistant:${turnId}`]);
+          expect(back1.hasMoreOlder).toBe(true);
+          expect(back1.cursor).toBe(`legacy-assistant:${turnHex}`);
+          const back2 = await history.readOlderDirectoryPage!(back1.cursor!, 1);
+          expect(back2.rows.map((row) => row.turnId)).toEqual([turnId]);
+          expect(back2.hasMoreOlder).toBe(false);
+          expect(back2.cursor).toBeNull();
+
+          const fwd1 = await history.readOldestDirectoryPage!(1);
+          expect(fwd1.rows.map((row) => row.turnId)).toEqual([turnId]);
+          expect(fwd1.hasMoreOlder).toBe(false);
+          expect(fwd1.hasMoreNewer).toBe(true);
+          expect(fwd1.forwardCursor).toBe(turnHex);
+          const fwd2 = await history.readNewerDirectoryPage!(fwd1.forwardCursor!, 1);
+          expect(fwd2.rows.map((row) => row.turnId)).toEqual([`assistant:${turnId}`]);
+          expect(fwd2.hasMoreOlder).toBe(true);
+          expect(fwd2.hasMoreNewer).toBe(false);
+          expect(fwd2.forwardCursor).toBeNull();
+
+          // Point/order/latest-user reads must not full-load.
+          expect(await history.compareTurnOrder!(turnId, `assistant:${turnId}`)).toBe(-1);
+          expect(await history.compareTurnOrder!(`assistant:${turnId}`, turnId)).toBe(1);
+          expect(await services.readLatestUserId!()).toBe('local:0123456789abcdef0123456789abcdef');
+          expect(fullReadSpy).not.toHaveBeenCalled();
+
+          // readAll is allowed to perform a full read and returns exact projected shapes.
+          const all = await history.readAll();
+          expect(all).toHaveLength(2);
+          const [userEntry, assistantEntry] = all;
+          expect(userEntry).toEqual({
+            id: turnId,
+            role: 'user',
+            status: 'handled',
+            timestamp: LEGACY_RUST_DEFAULT_TIMESTAMP,
+            userId: 'local:0123456789abcdef0123456789abcdef',
+            author: {
+              v: 1,
+              kind: 'human',
+              userId: 'local:0123456789abcdef0123456789abcdef',
+            },
+            items: [{ type: 'text', text: 'Hello from standalone Rust inbox' }],
+            fileDiff: [],
+          });
+          expect(() => MessageAuthorSchema.parse(userEntry!.author)).not.toThrow();
+          expect(assistantEntry).toEqual({
+            id: `assistant:${turnId}`,
+            userTurnId: turnId,
+            role: 'assistant',
+            timestamp: LEGACY_RUST_DEFAULT_TIMESTAMP,
+            finished: true,
+            items: [
+              { type: 'text', text: 'Working on it' },
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-1',
+                title: 'Exec command',
+                status: 'completed',
+              },
+            ],
+            fileDiff: [],
+          });
+          expect(await history.readAt(0)).toEqual({ state: 'ready', turn: userEntry });
+          expect(await history.readAt(1)).toEqual({ state: 'ready', turn: assistantEntry });
+          expect(await history.readAt(2)).toEqual({ state: 'missing' });
+          expect(await history.readRange(0, 2)).toEqual([
+            { state: 'ready', turn: userEntry },
+            { state: 'ready', turn: assistantEntry },
+          ]);
+          expect(await history.readTurn(turnId)).toEqual({ state: 'ready', turn: userEntry });
+          expect(await history.readTurn(`assistant:${turnId}`)).toEqual({
+            state: 'ready',
+            turn: assistantEntry,
+          });
+          expect(await history.readTurns!([`assistant:${turnId}`, turnId, 'missing'])).toEqual([
+            { state: 'ready', turn: assistantEntry },
+            { state: 'ready', turn: userEntry },
+            { state: 'missing' },
+          ]);
+          expect(await history.readTurnOutput!(turnId)).toEqual([
+            expect.objectContaining({ id: turnId, role: 'user' }),
+            assistantEntry,
+          ]);
+          expect(isSessionHistoryPendingForDispatch(userEntry)).toBe(false);
+          expect(isSessionHistoryStatusAwaitingStart(userEntry!.status)).toBe(false);
+          expect(isDispatchCandidate(dispatchEntry(userEntry!))).toBe(false);
+          expect(await services.readDispatchHistory!([])).toEqual([]);
+
+          const queryRows = await services.readHistoryQuery!();
+          expect(queryRows.map((row) => row.id)).toEqual([turnId, `assistant:${turnId}`]);
+          expect(await services.readHistorySelection!(() => [1])).toEqual([assistantEntry]);
+          expect(
+            await services.foldHistory!(
+              () => [] as string[],
+              (ids, entry) => ids.push(entry.id)
+            )
+          ).toEqual([turnId, `assistant:${turnId}`]);
+
+          // Read-only protection: never rewrite the legacy record or synthetic row.
+          services.agentWrites.markTurnSeen(turnId);
+          services.agentWrites.markTurnSeen(`assistant:${turnId}`);
+          await services.flushLocalWrites?.();
+          await expect(
+            services.sessionData.commands.replaceTurn(turnId, {
+              ...userEntry!,
+              items: [{ type: 'text', text: 'mutated' }],
+            })
+          ).rejects.toBeInstanceOf(HistoryWriteError);
+        } finally {
+          fullReadSpy.mockRestore();
+        }
+
+        // Verify the raw Roost v1 frame and event cursor are completely untouched
+        const verifier = new RoostNativeClient({
+          dbPath,
+          owner,
+          allowedOwners: 'any',
+          clockMs: 1_700_000_000_000n,
+          maxQueuedRequests: 16,
+          maxQueuedBytes: 8 * 1024 * 1024,
+        });
+        try {
+          await verifier.ready;
+          const rawHistory = new NodeLodyHistory(verifier.stream(streamId), owner);
+          expect(await rawHistory.observedEventCursor()).toBe(initialCursor);
+          const stored = await rawHistory.readVisibleByBusinessId(turnId);
+          expect(stored).toHaveLength(1);
+          expect(stored[0]!.primary.sealed).toBe(true);
+          expect(stored[0]!.states).toHaveLength(0);
+          const rawRead = await verifier.stream(streamId).readTurn(stored[0]!.primary.turnId);
+          expect(rawRead.kind).toBe('found');
+          if (rawRead.kind !== 'found') throw new Error('Expected raw legacy Roost frame');
+          const parsed = JSON.parse(rawRead.turn.contentJson) as {
+            content?: Record<string, unknown>;
+          };
+          expect(parsed.content).toEqual(rawPrimary);
+          expect('role' in (parsed.content ?? {})).toBe(false);
+        } finally {
+          await verifier.close();
+        }
+      },
+    });
+  }, 30000);
+
+  it('maps unknown outcome to delivery_unknown and honors lody-message-state v1 updates', async () => {
+    const [
+      { NodeLodyHistory },
+      { isSessionHistoryPendingForDispatch, isSessionHistoryStatusAwaitingStart },
+      { createRoostMessageState },
+      { dispatchEntry, isDispatchCandidate },
+    ] = await Promise.all([
+      import('@loro-dev/roost/lody-history'),
+      import('@lody/shared'),
+      import('../src/session/roost-message-state'),
+      import('../src/session/session-dispatch-history'),
+    ]);
+
+    const unknownPrimary = {
+      id: 'rust-unknown',
+      lodyTurnId: 'rust-unknown',
+      authorUserId: null,
+      userPrompt: 'Unconfirmed input',
+      assistantBlocks: [],
+      outcome: null,
+    };
+    const stateBase = {
+      id: 'rust-updated',
+      lodyTurnId: 'rust-updated',
+      authorUserId: 'local:0123456789abcdef0123456789abcdef',
+      userPrompt: 'Will finish via state segment',
+      assistantBlocks: [],
+      outcome: null,
+    };
+    const stateTarget = {
+      ...stateBase,
+      assistantBlocks: [{ kind: 'text', text: 'Completed via state delta' }],
+      outcome: 'finished',
+    };
+    const canceledPrimary = {
+      id: 'rust-canceled',
+      lodyTurnId: 'rust-canceled',
+      authorUserId: null,
+      userPrompt: 'Canceled turn',
+      assistantBlocks: [],
+      outcome: 'canceled',
+    };
+    const failedPrimary = {
+      id: 'rust-failed',
+      lodyTurnId: 'rust-failed',
+      authorUserId: null,
+      userPrompt: 'Failed turn',
+      assistantBlocks: [],
+      outcome: 'failed',
+    };
+
+    await withLegacySessionFixture({
+      workspaceId: 'lw_abcdef0123456789abcdef0123456789',
+      sessionId: 'sess-legacy-rust-states',
+      seed: async ({ streamId, owner, client }) => {
+        const history = new NodeLodyHistory(client.stream(streamId), owner);
+        await history.accept(
+          {
+            kind: 'message',
+            businessId: unknownPrimary.id,
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson(unknownPrimary),
+          },
+          { seal: true }
+        );
+        const updated = await history.accept(
+          {
+            kind: 'message',
+            businessId: stateBase.id,
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson(stateBase),
+          },
+          { seal: true }
+        );
+        const updatedHeader = await client.stream(streamId).readTurnHeader(updated.turnId);
+        const stateParents =
+          updatedHeader.kind === 'found' && updatedHeader.turn.sealed
+            ? [{ id: updated.turnId, hash: updatedHeader.turn.sealed }]
+            : [];
+        const stateContent = createRoostMessageState(
+          stateBase,
+          Buffer.from(updated.turnId).toString('hex'),
+          stateTarget
+        );
+        await history.acceptState({
+          businessId: stateBase.id,
+          primaryTurnId: updated.turnId,
+          content: fromApplicationJson(stateContent),
+          parents: stateParents,
+          seal: true,
+        });
+        await history.accept(
+          {
+            kind: 'message',
+            businessId: canceledPrimary.id,
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson(canceledPrimary),
+          },
+          { seal: true }
+        );
+        await history.accept(
+          {
+            kind: 'message',
+            businessId: failedPrimary.id,
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson(failedPrimary),
+          },
+          { seal: true }
+        );
+      },
+      run: async ({ services }) => {
+        const all = await services.sessionData.history.readAll();
+        expect(all.map((entry) => [entry.id, entry.role, entry.status, entry.finished])).toEqual([
+          ['rust-unknown', 'user', 'delivery_unknown', undefined],
+          ['rust-updated', 'user', 'handled', undefined],
+          ['assistant:rust-updated', 'assistant', undefined, true],
+          ['rust-canceled', 'user', 'canceled', undefined],
+          ['rust-failed', 'user', 'failed', undefined],
+        ]);
+        expect(all[2]!.items).toEqual([{ type: 'text', text: 'Completed via state delta' }]);
+        for (const entry of all) {
+          expect(isSessionHistoryPendingForDispatch(entry)).toBe(false);
+          expect(isSessionHistoryStatusAwaitingStart(entry.status)).toBe(false);
+          expect(isDispatchCandidate(dispatchEntry(entry))).toBe(false);
+        }
+        expect(await services.readDispatchHistory!([])).toEqual([]);
+      },
+    });
+  }, 30000);
+
+  it('scopes compatibility to local workspaces, rejects malformed records, and preserves normal Node entries', async () => {
+    const { NodeLodyHistory } = await import('@loro-dev/roost/lody-history');
+    const validLegacy = {
+      id: 'rust-valid',
+      lodyTurnId: 'rust-valid',
+      authorUserId: null,
+      userPrompt: 'valid legacy',
+      assistantBlocks: [],
+      outcome: 'finished',
+    };
+
+    // Non-local workspace must ignore legacy Rust records completely.
+    await withLegacySessionFixture({
+      workspaceId: 'ws-non-local-workspace',
+      sessionId: 'sess-legacy-rust-cloud',
+      seed: async ({ streamId, owner, client }) => {
+        const history = new NodeLodyHistory(client.stream(streamId), owner);
+        await history.accept(
+          {
+            kind: 'message',
+            businessId: validLegacy.id,
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson(validLegacy),
+          },
+          { seal: true }
+        );
+      },
+      run: async ({ services }) => {
+        expect(await services.sessionData.history.readAll()).toEqual([]);
+        expect(await services.sessionData.history.count()).toBe(0);
+      },
+    });
+
+    // Mixed local stream: reject malformed records, keep normal Node entries,
+    // and avoid synthesizing a duplicate when a real assistant:<id> entry exists.
+    await withLegacySessionFixture({
+      workspaceId: 'lw_fedcba9876543210fedcba9876543210',
+      sessionId: 'sess-legacy-rust-mixed',
+      seed: async ({ streamId, owner, client }) => {
+        const history = new NodeLodyHistory(client.stream(streamId), owner);
+        await history.accept(
+          {
+            kind: 'message',
+            businessId: 'bad-extra-key',
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson({
+              id: 'bad-extra-key',
+              lodyTurnId: 'bad-extra-key',
+              userPrompt: 'nope',
+              assistantBlocks: [],
+              outcome: 'finished',
+              unexpected: true,
+            }),
+          },
+          { seal: true }
+        );
+        await history.accept(
+          {
+            kind: 'message',
+            businessId: 'bad-id-mismatch',
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson({
+              id: 'bad-id-mismatch',
+              lodyTurnId: 'other-id',
+              userPrompt: 'nope',
+              assistantBlocks: [],
+              outcome: 'finished',
+            }),
+          },
+          { seal: true }
+        );
+        await history.accept(
+          {
+            kind: 'message',
+            businessId: 'bad-block',
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson({
+              id: 'bad-block',
+              lodyTurnId: 'bad-block',
+              userPrompt: 'nope',
+              assistantBlocks: [{ kind: 'mystery', data: 1 }],
+              outcome: 'finished',
+            }),
+          },
+          { seal: true }
+        );
+        await history.accept(
+          {
+            kind: 'message',
+            businessId: validLegacy.id,
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson(validLegacy),
+          },
+          { seal: true }
+        );
+        await history.accept(
+          {
+            kind: 'message',
+            businessId: `assistant:${validLegacy.id}`,
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson({
+              id: `assistant:${validLegacy.id}`,
+              role: 'assistant',
+              userTurnId: validLegacy.id,
+              timestamp: '2026-10-03T00:00:01.000Z',
+              finished: true,
+              items: [{ type: 'text', text: 'Real Node assistant entry' }],
+            }),
+          },
+          { seal: true }
+        );
+      },
+      run: async ({ services }) => {
+        const all = await services.sessionData.history.readAll();
+        expect(all.map((entry) => entry.id)).toEqual([
+          validLegacy.id,
+          `assistant:${validLegacy.id}`,
+        ]);
+        expect(all[1]!.items).toEqual([{ type: 'text', text: 'Real Node assistant entry' }]);
+        expect(all[1]!.timestamp).toBe('2026-10-03T00:00:01.000Z');
+      },
+    });
+  }, 30000);
+
+  it('traverses >40 mixed physical primaries via small tail/older/oldest/newer pages without duplicates, gaps, or rewrites', async () => {
+    const { NodeLodyHistory } = await import('@loro-dev/roost/lody-history');
+    const physicalCount = 45;
+    const expandedLegacyIndices = new Set([0, 4, 5, 40, 44]);
+    const canceledLegacyIndex = 12;
+    const expectedIds: string[] = [];
+    const rawById = new Map<string, Record<string, unknown>>();
+    let initialCursor = 0n;
+
+    await withLegacySessionFixture({
+      workspaceId: 'lw_11112222333344445555666677778888',
+      sessionId: 'sess-legacy-rust-multipage',
+      seed: async ({ streamId, owner, client }) => {
+        const history = new NodeLodyHistory(client.stream(streamId), owner);
+        for (let i = 0; i < physicalCount; i += 1) {
+          const id = `mp-${String(i).padStart(2, '0')}`;
+          if (expandedLegacyIndices.has(i)) {
+            const payload = {
+              id,
+              lodyTurnId: id,
+              authorUserId: 'local:0123456789abcdef0123456789abcdef',
+              userPrompt: `legacy prompt ${i}`,
+              assistantBlocks: [{ kind: 'text', text: `legacy reply ${i}` }],
+              outcome: 'finished',
+            };
+            rawById.set(id, payload);
+            expectedIds.push(id, `assistant:${id}`);
+            await history.accept(
+              {
+                kind: 'message',
+                businessId: id,
+                segmentId: 'primary',
+                parents: [],
+                content: fromApplicationJson(payload),
+              },
+              { seal: true }
+            );
+          } else if (i === canceledLegacyIndex) {
+            const payload = {
+              id,
+              lodyTurnId: id,
+              authorUserId: null,
+              userPrompt: `canceled legacy ${i}`,
+              assistantBlocks: [],
+              outcome: 'canceled',
+            };
+            rawById.set(id, payload);
+            expectedIds.push(id);
+            await history.accept(
+              {
+                kind: 'message',
+                businessId: id,
+                segmentId: 'primary',
+                parents: [],
+                content: fromApplicationJson(payload),
+              },
+              { seal: true }
+            );
+          } else {
+            const isUser = i % 2 === 0;
+            expectedIds.push(id);
+            await history.accept(
+              {
+                kind: 'message',
+                businessId: id,
+                segmentId: 'primary',
+                parents: [],
+                content: fromApplicationJson({
+                  id,
+                  role: isUser ? 'user' : 'assistant',
+                  timestamp: `2026-10-03T00:00:${String(i).padStart(2, '0')}.000Z`,
+                  ...(isUser ? { status: 'handled' } : { finished: true }),
+                  items: [{ type: 'text', text: `node entry ${i}` }],
+                }),
+              },
+              { seal: true }
+            );
+          }
+        }
+        initialCursor = await history.observedEventCursor();
+      },
+      run: async ({ dbPath, streamId, owner, services }) => {
+        const history = services.sessionData.history;
+        const fullReadSpy = vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries');
+        try {
+          expect(await history.count()).toBe(expectedIds.length);
+
+          // Backward traversal: tail -> older pages at limit=7 (crosses physical & legacy boundaries)
+          const backPages: string[][] = [];
+          let backPage = await history.readLatestDirectoryPage!(7);
+          for (let step = 0; step < expectedIds.length; step += 1) {
+            expect(backPage.rows.length).toBeGreaterThan(0);
+            expect(backPage.rows.length).toBeLessThanOrEqual(7);
+            backPages.unshift(backPage.rows.map((row) => row.turnId!));
+            if (!backPage.hasMoreOlder) {
+              expect(backPage.cursor).toBeNull();
+              break;
+            }
+            expect(backPage.rows).toHaveLength(7);
+            expect(backPage.cursor).toBeTruthy();
+            backPage = await history.readOlderDirectoryPage!(backPage.cursor!, 7);
+          }
+          expect(backPage.hasMoreOlder).toBe(false);
+          expect(backPages.flat()).toEqual(expectedIds);
+
+          // Forward traversal: oldest -> newer pages at limit=7
+          const fwdIds: string[] = [];
+          let fwdPage = await history.readOldestDirectoryPage!(7);
+          expect(fwdPage.hasMoreOlder).toBe(false);
+          expect(fwdPage.cursor).toBeNull();
+          for (let step = 0; step < expectedIds.length; step += 1) {
+            expect(fwdPage.rows.length).toBeGreaterThan(0);
+            expect(fwdPage.rows.length).toBeLessThanOrEqual(7);
+            fwdIds.push(...fwdPage.rows.map((row) => row.turnId!));
+            if (!fwdPage.hasMoreNewer) {
+              expect(fwdPage.forwardCursor).toBeNull();
+              break;
+            }
+            expect(fwdPage.rows).toHaveLength(7);
+            expect(fwdPage.forwardCursor).toBeTruthy();
+            fwdPage = await history.readNewerDirectoryPage!(fwdPage.forwardCursor!, 7);
+            expect(fwdPage.hasMoreOlder).toBe(true);
+            expect(fwdPage.cursor).toBeTruthy();
+          }
+          expect(fwdPage.hasMoreNewer).toBe(false);
+          expect(fwdIds).toEqual(expectedIds);
+          expect(fullReadSpy).not.toHaveBeenCalled();
+        } finally {
+          fullReadSpy.mockRestore();
+        }
+
+        // Verify physical frames and event cursor remain untouched.
+        const verifier = new RoostNativeClient({
+          dbPath,
+          owner,
+          allowedOwners: 'any',
+          clockMs: 1_700_000_000_000n,
+          maxQueuedRequests: 16,
+          maxQueuedBytes: 8 * 1024 * 1024,
+        });
+        try {
+          await verifier.ready;
+          const rawHistory = new NodeLodyHistory(verifier.stream(streamId), owner);
+          expect(await rawHistory.observedEventCursor()).toBe(initialCursor);
+          expect(await rawHistory.countVisiblePrimaries()).toBe(physicalCount);
+          const stored = await rawHistory.readVisibleByBusinessId('mp-00');
+          expect(stored).toHaveLength(1);
+          expect(stored[0]!.states).toHaveLength(0);
+          const rawRead = await verifier.stream(streamId).readTurn(stored[0]!.primary.turnId);
+          expect(rawRead.kind).toBe('found');
+          if (rawRead.kind !== 'found') throw new Error('Expected raw legacy frame');
+          const parsed = JSON.parse(rawRead.turn.contentJson) as {
+            content?: Record<string, unknown>;
+          };
+          expect(parsed.content).toEqual(rawById.get('mp-00'));
+          expect('role' in (parsed.content ?? {})).toBe(false);
+        } finally {
+          await verifier.close();
+        }
+      },
+    });
   }, 30000);
 });

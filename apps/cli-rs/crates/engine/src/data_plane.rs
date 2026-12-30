@@ -826,7 +826,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 let (ns_tx_before, room_tx_before) =
                     self.probe_flock_room_tx(workspace_id, &key)?;
                 let (req, delta_vv, compact_len) =
-                    build_flock_import_request(&workspace_id.0, &key, parsed)?;
+                    build_flock_import_request(&workspace_id.0, &key, parsed, true)?;
                 let should_compact = entry_count >= 32 || compact_len >= 128 * 1024;
                 let res = self.engine().execute(req).map_err(map_v2_err)?;
                 if let RpcResult::Ack {
@@ -2248,7 +2248,7 @@ mod tests {
         let bundle = peer.export_json(None, None, None);
         let room = RoomKey::flock("mf-test".to_string());
         let (req, vv, compact_len) =
-            build_flock_import_request("ws-1", &room, bundle).expect("build request");
+            build_flock_import_request("ws-1", &room, bundle, true).expect("build request");
         match req {
             ClientRequest::ImportRoomState {
                 snapshot_b64,

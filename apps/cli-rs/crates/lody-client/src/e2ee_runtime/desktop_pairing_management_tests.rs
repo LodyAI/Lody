@@ -1833,6 +1833,224 @@ async fn offline_request_account_pairing_reports_pairing_unavailable_not_invalid
     drop(std::fs::remove_dir_all(&dir_b));
 }
 
+#[tokio::test]
+async fn desktop_legacy_creation_reopen_by_request_id_enumerates_isolates_accounts_and_keeps_pending()
+ {
+    let account_a = "acct-a-legacy-creation";
+    let account_b = "acct-b-legacy-creation";
+    let req_pending = "req_legacy_pending_0001";
+    let req_completed = "req_legacy_done_00001";
+    let ws_done = WorkspaceId("ws-legacy-done-0001".to_string());
+    let ws_uncreated = WorkspaceId("ws-legacy-pending-001".to_string());
+
+    let dir = make_temp_dir("legacy-creation-reopen");
+    let kek = Arc::new(TestKekPort::default());
+    let cloud = Arc::new(SharedPairingCloud::default());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+
+    // Seed one pending creation (no recordCreated) and one completed creation under account A.
+    let (engine_seed, _b1, task_seed) = build_device_engine_at(
+        &dir,
+        Arc::clone(&kek),
+        account_a,
+        Arc::clone(&cloud),
+        Arc::clone(&clock),
+    );
+    let prep_pending = exec_json(
+        &engine_seed,
+        &WorkspaceId("__account__".into()),
+        "desktop_prepare_creation",
+        json!({
+            "accountId": account_a,
+            "requestId": req_pending,
+            "name": "Pending Vault",
+            "slug": "pending-vault",
+        }),
+    )
+    .await
+    .expect("prepare pending creation");
+    let pending_gh = prep_pending["genesisHashHex"].as_str().unwrap().to_string();
+    let done_gh = create_encrypted_workspace_on_device(
+        &engine_seed,
+        &cloud,
+        account_a,
+        &ws_done,
+        req_completed,
+    )
+    .await;
+    task_seed.abort();
+    drop(engine_seed);
+
+    // Reopen as account A: existing creations journal enumerates both records, keeps pending
+    // creation Prepared (not Completed), matches retries by requestId, and rejects conflicts.
+    let (engine_a, _ba, task_a) = build_device_engine_at(
+        &dir,
+        Arc::clone(&kek),
+        account_a,
+        Arc::clone(&cloud),
+        Arc::clone(&clock),
+    );
+    let map_a = engine_a
+        .load_creations_map()
+        .await
+        .expect("load creations map as A");
+    assert_eq!(map_a.len(), 2);
+
+    let pending_entry = map_a
+        .get(&creation_key(account_a, req_pending))
+        .expect("pending creation must survive reopen");
+    assert_eq!(pending_entry.account_id, account_a);
+    assert_eq!(pending_entry.request_id, req_pending);
+    assert_eq!(pending_entry.genesis_hash_hex, pending_gh);
+    assert_eq!(pending_entry.stage, DesktopCreationStage::Prepared);
+    assert!(pending_entry.bound_workspace_id.is_none());
+
+    let done_entry = map_a
+        .get(&creation_key(account_a, req_completed))
+        .expect("completed creation must survive reopen");
+    assert_eq!(done_entry.account_id, account_a);
+    assert_eq!(done_entry.request_id, req_completed);
+    assert_eq!(done_entry.genesis_hash_hex, done_gh);
+    assert_eq!(done_entry.stage, DesktopCreationStage::Completed);
+    assert_eq!(
+        done_entry.bound_workspace_id.as_deref(),
+        Some(ws_done.0.as_str())
+    );
+
+    let retry_pending = exec_json(
+        &engine_a,
+        &WorkspaceId("__account__".into()),
+        "desktop_prepare_creation",
+        json!({
+            "accountId": account_a,
+            "requestId": req_pending,
+            "name": "Pending Vault",
+            "slug": "pending-vault",
+        }),
+    )
+    .await
+    .expect("same-account retry by requestId must return original preparation");
+    assert_eq!(retry_pending, prep_pending);
+
+    let conflict_err = exec_json(
+        &engine_a,
+        &WorkspaceId("__account__".into()),
+        "desktop_prepare_creation",
+        json!({
+            "accountId": account_a,
+            "requestId": req_pending,
+            "name": "Pending Vault",
+            "slug": "other-slug",
+        }),
+    )
+    .await
+    .expect_err("same requestId with different slug must conflict");
+    assert_eq!(conflict_err.kind, PortErrorKind::Conflict);
+    assert_eq!(conflict_err.message, "e2ee_conflict");
+
+    // Pending creation must not be openable or reported as a completed workspace.
+    let open_err = exec_json(
+        &engine_a,
+        &ws_uncreated,
+        "desktop_open",
+        json!({ "expectedAccountId": account_a }),
+    )
+    .await
+    .expect_err("pending creation cannot open as completed");
+    assert_eq!(open_err.kind, PortErrorKind::NotFound);
+    assert_eq!(open_err.message, "e2ee_missing-binding");
+    let status_err = exec_json(
+        &engine_a,
+        &ws_uncreated,
+        "desktop_status",
+        json!({ "expectedAccountId": account_a }),
+    )
+    .await
+    .expect_err("pending creation cannot report open status");
+    assert_eq!(status_err.kind, PortErrorKind::NotFound);
+    assert_eq!(status_err.message, "e2ee_missing-binding");
+
+    task_a.abort();
+    drop(engine_a);
+
+    // Reopen as account B: account A's entries are isolated by account_id + creation_key.
+    let (engine_b, _bb, task_b) = build_device_engine_at(
+        &dir,
+        Arc::clone(&kek),
+        account_b,
+        Arc::clone(&cloud),
+        Arc::clone(&clock),
+    );
+    let map_b = engine_b
+        .load_creations_map()
+        .await
+        .expect("load creations map as B");
+    assert!(!map_b.contains_key(&creation_key(account_b, req_pending)));
+    assert!(!map_b.contains_key(&creation_key(account_b, req_completed)));
+    assert_eq!(
+        map_b
+            .values()
+            .filter(|entry| entry.account_id == account_b)
+            .count(),
+        0
+    );
+
+    let cross_err = exec_json(
+        &engine_b,
+        &WorkspaceId("__account__".into()),
+        "desktop_prepare_creation",
+        json!({
+            "accountId": account_a,
+            "requestId": req_pending,
+            "name": "Pending Vault",
+            "slug": "pending-vault",
+        }),
+    )
+    .await
+    .expect_err("account B must not replay account A's pending creation");
+    assert_eq!(cross_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(cross_err.message, "e2ee_account_mismatch");
+
+    // Reusing the same requestId under account B creates a distinct scoped entry without
+    // overwriting or exposing account A's pending record.
+    let prep_b = exec_json(
+        &engine_b,
+        &WorkspaceId("__account__".into()),
+        "desktop_prepare_creation",
+        json!({
+            "accountId": account_b,
+            "requestId": req_pending,
+            "name": "Pending Vault",
+            "slug": "pending-vault",
+        }),
+    )
+    .await
+    .expect("account B prepare with same requestId stays isolated");
+    assert_ne!(prep_b["genesisHashHex"], prep_pending["genesisHashHex"]);
+
+    let map_after = engine_b
+        .load_creations_map()
+        .await
+        .expect("reload creations map after B prepare");
+    let a_after = map_after
+        .get(&creation_key(account_a, req_pending))
+        .expect("account A pending entry preserved");
+    assert_eq!(a_after.genesis_hash_hex, pending_gh);
+    assert_eq!(a_after.stage, DesktopCreationStage::Prepared);
+    assert!(a_after.bound_workspace_id.is_none());
+    assert_eq!(
+        map_after
+            .get(&creation_key(account_b, req_pending))
+            .expect("account B entry created")
+            .genesis_hash_hex,
+        prep_b["genesisHashHex"].as_str().unwrap()
+    );
+
+    task_b.abort();
+    drop(engine_b);
+    drop(std::fs::remove_dir_all(&dir));
+}
+
 #[cfg(test)]
 #[path = "desktop_member_tests.rs"]
 mod member_tests;

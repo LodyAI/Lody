@@ -22,7 +22,8 @@ import { appendUserPromptHistory } from './session';
 import { prepareSessionInput } from './session';
 import path from 'node:path';
 import os from 'node:os';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LoroRepo } from 'loro-repo';
@@ -4554,6 +4555,177 @@ describe('GitLab worktree session creation', () => {
       expect(prepared.meta.repoFullName).toBeUndefined();
     } finally {
       await repo.destroy();
+    }
+  });
+});
+
+describe('session history CLI cursor paging', () => {
+  it('emits nextCursor, forwards opaque --cursor to the local Rust daemon, and rejects unsupported uses', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'lody-session-history-cli-'));
+    const runDir = path.join(dir, 'run');
+    mkdirSync(runDir, { recursive: true });
+    const ctrlSock = path.join(runDir, 'c.sock');
+    const probeSock = path.join(runDir, 'p.sock');
+    const opaqueCursor = 'opaque.v1/before=2:token+abc';
+    const receivedRequests: Array<Record<string, unknown>> = [];
+
+    const ctrlServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
+        receivedRequests.push(body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        const result =
+          body.cursor === opaqueCursor
+            ? {
+                total: 3,
+                hasMore: false,
+                items: [{ index: 0, id: 'u1', role: 'user', text: 'first' }],
+              }
+            : {
+                total: 3,
+                hasMore: true,
+                nextCursor: opaqueCursor,
+                items: [
+                  { index: 1, id: 'a1', role: 'assistant', text: 'second' },
+                  { index: 2, id: 'u2', role: 'user', text: 'third' },
+                ],
+              };
+        res.end(
+          JSON.stringify({
+            ok: true,
+            responses: [
+              {
+                type: 'session/cli-history_response',
+                workspaceId: 'local',
+                result,
+              },
+            ],
+          })
+        );
+      });
+    });
+    const probeServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, machineId: 'mach-1' }));
+    });
+    await new Promise<void>((resolve) => ctrlServer.listen(ctrlSock, resolve));
+    await new Promise<void>((resolve) => probeServer.listen(probeSock, resolve));
+    writeFileSync(
+      path.join(runDir, 'daemon.json'),
+      JSON.stringify({ pid: process.pid, controlSocketPath: ctrlSock, socketPath: probeSock })
+    );
+
+    const exitCode = process.exitCode;
+    const setup = vi.spyOn(commandRuntime, 'syncCommandTime').mockImplementation(async () => {});
+    const flush = vi.spyOn(telemetry, 'flushTelemetry').mockImplementation(async () => {});
+    vi.stubEnv('LODY_DATA_DIR', dir);
+    vi.stubEnv('LODY_SESSION_ID', '');
+
+    try {
+      const { sessionCommand } = await import('./session');
+      const historyCmd = sessionCommand.commands.find((cmd) => cmd.name() === 'history');
+      if (!historyCmd) throw new Error('missing session history command');
+
+      const runHistory = async (args: string[]) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const capture = (chunks: string[]) =>
+          new Writable({
+            write(chunk, _encoding, done) {
+              chunks.push(String(chunk));
+              done();
+            },
+          });
+        vi.stubGlobal('console', new Console({ stdout: capture(out), stderr: capture(err) }));
+        for (const opt of historyCmd.options) {
+          historyCmd.setOptionValue(opt.attributeName(), undefined);
+        }
+        process.exitCode = 0;
+        await sessionCommand.parseAsync(['history', ...args], { from: 'user' });
+        return {
+          exitCode: process.exitCode,
+          json: JSON.parse(out.join('')) as Record<string, unknown>,
+        };
+      };
+
+      const first = await runHistory(['sess-1', '--workspace', 'local', '--limit', '2', '--json']);
+      expect(first.exitCode).toBe(0);
+      expect(first.json).toMatchObject({
+        ok: true,
+        workspaceId: 'local',
+        sessionId: 'sess-1',
+        total: 3,
+        hasMore: true,
+        nextCursor: opaqueCursor,
+        returned: 2,
+      });
+
+      const second = await runHistory([
+        'sess-1',
+        '--workspace',
+        'local',
+        '--limit',
+        '2',
+        '--cursor',
+        opaqueCursor,
+        '--json',
+      ]);
+      expect(second.exitCode).toBe(0);
+      expect(receivedRequests[1]).toMatchObject({ limit: 2, cursor: opaqueCursor });
+      expect(second.json).toMatchObject({
+        ok: true,
+        total: 3,
+        hasMore: false,
+        returned: 1,
+      });
+      expect(second.json).not.toHaveProperty('nextCursor');
+
+      const conflict = await runHistory([
+        'sess-1',
+        '--workspace',
+        'local',
+        '--all',
+        '--cursor',
+        opaqueCursor,
+        '--json',
+      ]);
+      expect(conflict.exitCode).toBe(1);
+      expect(conflict.json).toMatchObject({ ok: false });
+      expect(String(conflict.json.error)).toContain('--all cannot be combined');
+
+      const blankCursor = await runHistory([
+        'sess-1',
+        '--workspace',
+        'local',
+        '--cursor',
+        '   ',
+        '--json',
+      ]);
+      expect(blankCursor.exitCode).toBe(1);
+      expect(String(blankCursor.json.error)).toContain('Empty history cursor');
+
+      const nonRust = await runHistory([
+        'sess-1',
+        '--workspace',
+        'ws-cloud-1',
+        '--cursor',
+        opaqueCursor,
+        '--json',
+      ]);
+      expect(nonRust.exitCode).toBe(1);
+      expect(String(nonRust.json.error)).toContain('running Rust daemon');
+      expect(receivedRequests).toHaveLength(2);
+    } finally {
+      process.exitCode = exitCode;
+      setup.mockRestore();
+      flush.mockRestore();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+      await new Promise<void>((resolve) => ctrlServer.close(() => resolve()));
+      await new Promise<void>((resolve) => probeServer.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

@@ -464,6 +464,7 @@ import {
   type NativeCloudWorkspace,
 } from '@lody/shared/node/native-cloud-workspace';
 import {
+  importRustLocalWorkspace,
   openNativeSessionReader,
   openNativeWorkspaceMeta,
   usesNativeWorkspaceMeta,
@@ -2375,6 +2376,23 @@ export class LoroDocumentManager {
     installCliHttpGlobalDispatcher({ logger });
     if (options.encryptedWorkspace && !options.encryptedWorkspace.repositoryDirectory)
       throw new Error('e2ee_invalid_input');
+    const localMachineId = options.localMachineId;
+    if (
+      options.documentCursorScope === 'shared-durable' &&
+      localMachineId &&
+      !options.encryptedWorkspace &&
+      !options.streamsTokens &&
+      getCliPlatformKind() === 'local' &&
+      !usesNativeWorkspaceMeta(false)
+    ) {
+      await traceAsync(
+        logger,
+        'startup.rust_local_handoff',
+        { workspaceId },
+        async () =>
+          await importRustLocalWorkspace({ workspaceId, userId, machineId: localMachineId }, logger)
+      );
+    }
     const cliSqliteRepoStore = await traceAsync(
       logger,
       'startup.loro_sqlite_store',

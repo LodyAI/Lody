@@ -311,10 +311,50 @@ pub(crate) use ipc_helpers::{
 };
 pub use ipc_helpers::{format_history_json, resolve_local_machine_name};
 
+/// Node's implicit local selector is also the name of a legacy store. Only
+/// rebind existing sessions in the owned data-directory workspace. Never
+/// search projects, user folders or cloud workspaces to guess a write target.
+fn existing_local_session_scope(
+    st: &ServerState,
+    session_id: &SessionId,
+    writing: bool,
+) -> PortResult<Option<(WorkspaceId, UserId)>> {
+    if let Some((id, owner)) =
+        crate::local_workspaces_ipc::default_session_scope(&st.data_dir, &st.machine_id)
+        && !st.service.is_workspace_encrypted(&id.0)
+        && !st
+            .service
+            .local_workspaces()
+            .is_some_and(|port| port.directory(&id).is_some())
+        && st.service.owns_local_session(&id, session_id, &owner)?
+    {
+        return Ok(Some((id, owner)));
+    }
+    // On a miss, legacy chat admission can create metadata and archive can
+    // record a tombstone. Require an exact legacy match before any mutation.
+    if writing {
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: Some(UserId(st.user_id_in("local"))),
+        };
+        if !st.service.session_exists_in_workspace(
+            &caller,
+            &WorkspaceId("local".into()),
+            session_id,
+        )? {
+            return Err(PortError::with_code(
+                lody_app::ErrorCode::SessionNotFound,
+                format!("session '{}' not found", session_id.0),
+            ));
+        }
+    }
+    Ok(None)
+}
+
 async fn handle_session_control(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(payload): Json<Value>,
+    Json(mut payload): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(err) = check_token(&headers, &st.token) {
         return err.into_response();
@@ -325,6 +365,60 @@ async fn handle_session_control(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let session_id_str = payload
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let session_id = SessionId(session_id_str.clone());
+    // chat/cancel/archive can create metadata, tombstones, or pause the inbox on a miss;
+    // steer is side-effect-free on an exact-workspace miss and returns no-active-turn.
+    let writing = matches!(
+        req_type.as_str(),
+        "session/chat" | "session/cancel" | "session/archive"
+    );
+    let local_alias_op = writing
+        || matches!(
+            req_type.as_str(),
+            "session/steer" | "session/status" | "session/cli-history" | "session/history"
+        );
+    if payload.get("workspaceId").and_then(Value::as_str) == Some("local")
+        && !session_id_str.trim().is_empty()
+        && local_alias_op
+    {
+        if payload
+            .get("machineId")
+            .is_some_and(|mid| mid != st.machine_id.as_str())
+        {
+            return session_control_port_err(
+                &headers,
+                &PortError::new(PortErrorKind::Forbidden, "local session owner mismatch"),
+            );
+        }
+        let state = Arc::clone(&st);
+        let sid = session_id.clone();
+        let resolved = crate::local_workspaces_ipc::blocking(move || {
+            existing_local_session_scope(&state, &sid, writing)
+        })
+        .await;
+        match resolved {
+            Err(err) => return session_control_port_err(&headers, &err),
+            Ok(Some((id, owner))) => {
+                if payload
+                    .get("userId")
+                    .is_some_and(|uid| uid != owner.0.as_str())
+                {
+                    return session_control_port_err(
+                        &headers,
+                        &PortError::new(PortErrorKind::Forbidden, "local session owner mismatch"),
+                    );
+                }
+                payload["workspaceId"] = Value::String(id.0);
+                payload["userId"] = Value::String(owner.0);
+            }
+            Ok(None) => {}
+        }
+    }
     let workspace_id = WorkspaceId(
         payload
             .get("workspaceId")
@@ -332,12 +426,6 @@ async fn handle_session_control(
             .unwrap_or("local")
             .to_string(),
     );
-    let session_id_str = payload
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let session_id = SessionId(session_id_str.clone());
     let user_id = payload
         .get("userId")
         .and_then(Value::as_str)

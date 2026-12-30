@@ -2,6 +2,9 @@ use crate::DaemonRuntime;
 use crate::mcp_session_read_helpers::*;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use lody_app::history_query::{
+    CliHistoryWindow, HistoryCursorV1, check_cli_history_page, check_cli_history_size,
+};
 use lody_app::{
     AppResponse, DEFAULT_MCP_SESSION_HISTORY_LIMIT, DEFAULT_MCP_SESSION_HISTORY_TOKENS,
     DEFAULT_MCP_SESSION_LIST_LIMIT, MAX_MCP_SESSION_HISTORY_BYTES, MAX_MCP_SESSION_HISTORY_CHARS,
@@ -22,6 +25,13 @@ enum HistoryRead {
     None,
     LocalList,
     Full,
+}
+
+/// Both readers use the same selector, admission and snapshot. Only the host
+/// can request a CLI transcript without MCP token and single-entry truncation.
+pub(crate) enum TranscriptQuery {
+    Mcp(McpSessionHistoryQuery),
+    Cli(SessionId, CliHistoryWindow),
 }
 
 impl DaemonRuntime {
@@ -2018,14 +2028,30 @@ impl DaemonRuntime {
         Ok(ok_json(payload))
     }
 
-    pub(crate) async fn mcp_get_session_history(
+    pub(crate) async fn read_session_history(
         &self,
         caller: &VerifiedPrincipal,
         workspace_id: WorkspaceId,
-        mut query: McpSessionHistoryQuery,
+        request: TranscriptQuery,
     ) -> PortResult<AppResponse> {
         let (requester_user_id, caller_sid) =
             self.authorize_mcp_caller(caller, &workspace_id).await?;
+        let is_cli = matches!(request, TranscriptQuery::Cli(..));
+        let mut query = match request {
+            TranscriptQuery::Mcp(query) => query,
+            TranscriptQuery::Cli(session_id, window) => {
+                let (limit, cursor) = match window {
+                    CliHistoryWindow::Latest { limit, cursor } => (Some(limit.get()), cursor),
+                    CliHistoryWindow::All => (None, None),
+                };
+                McpSessionHistoryQuery {
+                    session_id: Some(session_id.0),
+                    limit,
+                    cursor,
+                    ..Default::default()
+                }
+            }
+        };
         query.cursor = query
             .cursor
             .take()
@@ -2058,7 +2084,8 @@ impl DaemonRuntime {
                 }
             }
         }
-        if let Some(limit) = query.limit
+        if !is_cli
+            && let Some(limit) = query.limit
             && !(1..=MAX_MCP_SESSION_HISTORY_LIMIT).contains(&limit)
         {
             return Ok(mcp_err(
@@ -2295,33 +2322,12 @@ impl DaemonRuntime {
             let cursor_pos: Option<usize> = match query.cursor.as_deref() {
                 None => None,
                 Some(raw) => {
-                    let Ok(bytes) = URL_SAFE_NO_PAD.decode(raw) else {
-                        return Ok(mcp_err(
-                            "CURSOR_INVALID",
-                            "History cursor is malformed, belongs to a different Session, or was issued for the other direction.",
-                            false,
-                        ));
-                    };
-                    let Ok(cur) = serde_json::from_slice::<HistoryCursorV1>(&bytes) else {
-                        return Ok(mcp_err(
-                            "CURSOR_INVALID",
-                            "History cursor is malformed, belongs to a different Session, or was issued for the other direction.",
-                            false,
-                        ));
-                    };
-                    if cur.v != 1 || cur.session_id != target_sid {
-                        return Ok(mcp_err(
-                            "CURSOR_INVALID",
-                            "History cursor is malformed, belongs to a different Session, or was issued for the other direction.",
-                            false,
-                        ));
-                    }
-                    let pos = if direction == "backward" {
-                        cur.before_index
-                    } else {
-                        cur.from_index
-                    };
-                    let Some(p) = pos else {
+                    let Some(p) = URL_SAFE_NO_PAD
+                        .decode(raw)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<HistoryCursorV1>(&bytes).ok())
+                        .and_then(|cur| cur.position(&target_sid, direction == "forward"))
+                    else {
                         return Ok(mcp_err(
                             "CURSOR_INVALID",
                             "History cursor is malformed, belongs to a different Session, or was issued for the other direction.",
@@ -2332,7 +2338,11 @@ impl DaemonRuntime {
                 }
             };
 
-            let limit = query.limit.unwrap_or(DEFAULT_MCP_SESSION_HISTORY_LIMIT);
+            let limit = query.limit.unwrap_or(if is_cli {
+                usize::MAX // only the explicit CLI --all request
+            } else {
+                DEFAULT_MCP_SESSION_HISTORY_LIMIT
+            });
             let max_tokens = query
                 .max_tokens
                 .unwrap_or(DEFAULT_MCP_SESSION_HISTORY_TOKENS);
@@ -2355,23 +2365,38 @@ impl DaemonRuntime {
             let mut selected_indices: Vec<(usize, String)> = Vec::new();
             let mut has_older = false;
             let mut forward_next_pos = 0usize;
+            let mut cli_total = None;
 
             if direction == "backward" {
                 let end = cursor_pos
                     .unwrap_or(raw_entries.len())
                     .min(raw_entries.len());
                 let mut idx = end;
+                let mut text_bytes = 0usize;
                 while idx > 0 && selected_indices.len() < limit {
                     idx -= 1;
                     if let Some(text) = is_matching_visible(&raw_entries[idx]) {
+                        if is_cli {
+                            text_bytes = text_bytes.saturating_add(text.len());
+                            check_cli_history_size(text_bytes)?;
+                        }
                         selected_indices.push((idx, text));
                     }
                 }
                 selected_indices.reverse();
-                has_older = selected_indices
-                    .first()
-                    .map(|(first_idx, _)| *first_idx > 0)
-                    .unwrap_or(false);
+                if is_cli {
+                    // Count only visible turns, from the same admitted snapshot.
+                    // Rows on the far side of the cursor count toward total, never hasMore.
+                    let older = visible_transcript_count(&raw_entries[..idx]);
+                    let newer = visible_transcript_count(&raw_entries[end..]);
+                    cli_total = Some(older + selected_indices.len() + newer);
+                    has_older = older > 0;
+                } else {
+                    has_older = selected_indices
+                        .first()
+                        .map(|(first_idx, _)| *first_idx > 0)
+                        .unwrap_or(false);
+                }
             } else {
                 let start = cursor_pos.unwrap_or(0).min(raw_entries.len());
                 let mut idx = start;
@@ -2460,10 +2485,10 @@ impl DaemonRuntime {
                             obj.insert("truncated".to_string(), json!(true));
                             obj.insert("originalChars".to_string(), json!(chars.len()));
                         } else {
-                            obj.insert("text".to_string(), json!(raw_text));
+                            obj.insert("text".to_string(), Value::String(raw_text));
                         }
                     } else {
-                        obj.insert("text".to_string(), json!(raw_text));
+                        obj.insert("text".to_string(), Value::String(raw_text));
                     }
                     let failure_key = if role == "assistant" {
                         entry.get("userTurnId").and_then(Value::as_str)
@@ -2484,10 +2509,9 @@ impl DaemonRuntime {
                 .collect();
 
             let mut trimmed = false;
-            let make_page = |cur_rows: &[Value], is_trimmed: bool| -> Value {
+            let make_page = |cur_rows: Vec<Value>, is_trimmed: bool| -> Value {
                 let mut page = serde_json::Map::new();
                 page.insert("sessionId".to_string(), json!(target_sid));
-                page.insert("items".to_string(), Value::Array(cur_rows.to_vec()));
                 if direction == "forward" {
                     let from_idx = if is_trimmed
                         && let Some(last_idx) = cur_rows
@@ -2530,11 +2554,20 @@ impl DaemonRuntime {
                         );
                     }
                 }
+                page.insert("items".to_string(), Value::Array(cur_rows));
                 Value::Object(page)
             };
 
+            if let Some(total) = cli_total {
+                let mut page = make_page(rows, false);
+                page["hasMore"] = json!(has_older);
+                page["total"] = json!(total);
+                check_cli_history_page(&page)?;
+                return Ok(ok_json(page));
+            }
+
             let exceeds_budget = |cur_rows: &[Value], is_trimmed: bool| -> bool {
-                let candidate = make_page(cur_rows, is_trimmed);
+                let candidate = make_page(cur_rows.to_vec(), is_trimmed);
                 let Ok(serialized) = serde_json::to_string(&candidate) else {
                     return true;
                 };
@@ -2575,7 +2608,7 @@ impl DaemonRuntime {
                     }
                 }
             }
-            make_page(&rows, trimmed)
+            make_page(rows, trimmed)
         };
 
         if !caller_sid.0.is_empty() {

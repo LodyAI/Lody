@@ -818,6 +818,26 @@ impl ApplicationService for DaemonRuntime {
         resolve_session_exists_in_workspace(self, workspace_id, session_id)
     }
 
+    fn owns_local_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        owner: &UserId,
+    ) -> PortResult<bool> {
+        if !lody_ports::is_local_workspace_id(&workspace_id.0) {
+            return Ok(false);
+        }
+        Ok(self
+            .deps
+            .engine
+            .read_session_meta(workspace_id, session_id)?
+            .is_some_and(|meta| {
+                !meta.deleted
+                    && meta.owner_machine_id == self.deps.machine_id
+                    && meta.owner_user_id == *owner
+            }))
+    }
+
     fn has_web_preview(&self) -> bool {
         self.preview_worker.has_worker_override()
             || lody_agent::node_runtime::EMBEDDED

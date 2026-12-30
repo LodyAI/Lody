@@ -694,6 +694,12 @@ The desktop renderer uses local IPC; remote browsers sync an IndexedDB
 over workspace Streams and need neither a Node addon nor the owning machine to read.
 Runtime packaging and verification: [native runtime note](../../../../.agents/notes/implemented/architecture/2026-10-09-roost-native-runtime.md).
 
+For the [local handoff](../../../cli-rs/A2-INTEROP-INVENTORY.md#local-handoff), one standalone Rust primary can represent a user message and its reply.
+The plaintext owner projects those entries on read. A real assistant entry with the same
+ID takes precedence. The directory cursor identifies the projected half, so either
+direction can stop between the two messages. Do not rewrite these primaries, infer
+a queued input from an unknown outcome or apply the projection to encrypted readers.
+
 The owner retains decoded bodies for its installed physical message snapshots.
 Content refresh converts changed rows and reuses unchanged snapshots; identity
 index construction needs no body conversion. Patch planning may reuse decoded

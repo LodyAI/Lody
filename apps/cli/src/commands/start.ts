@@ -45,6 +45,12 @@ import { formatErrorMessage } from '@/utils/format-error';
 import { createStartShutdownController, handleLoroMemoryRestart } from './start-shutdown';
 import { LODY_AUTH_SITE_URL, LODY_AUTH_URL, LODY_SERVER_URL, SITE_URL } from '@/utils/const';
 import { getEnvMachineId, getOrCreateMachineId } from '@/lib/machine-identity';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import {
+  LocalWriterLockConflictError,
+  acquireLocalWriterSharedLock,
+  type LocalWriterLock,
+} from '@/lib/local-writer-lock';
 import {
   applyLocalPlatformEnv,
   getCliPlatformKind,
@@ -289,6 +295,24 @@ export const startCommand = new Command('start')
       }
     }
 
+    let localWriterLock: LocalWriterLock | null = null;
+    if (platformKind === 'local' && !options.pairedWorkspace) {
+      try {
+        localWriterLock = acquireLocalWriterSharedLock(getLodyDataDir(platformKind));
+      } catch (error) {
+        if (error instanceof LocalWriterLockConflictError) {
+          logger.error(`Cannot start: ${error.message}`);
+          await workerLease?.close();
+          await foregroundHostLease?.close();
+          process.exit(EXIT_CODE_ALREADY_RUNNING);
+        }
+        logger.error(formatErrorMessage(error));
+        await workerLease?.close();
+        await foregroundHostLease?.close();
+        process.exit(1);
+      }
+    }
+
     if (platformKind === 'local') {
       // Zero-cloud-I/O invariant (specs/platform-providers.md): blank the
       // cloud endpoints before anything reads them.
@@ -367,6 +391,9 @@ export const startCommand = new Command('start')
       logger.error(
         `Unknown CLI types: ${cliSelection.invalid.join(', ')}. Supported values: kimi, grok, claude, codex, deepseek, antigravity, devin, pi.`
       );
+      localWriterLock?.close();
+      await workerLease?.close();
+      await foregroundHostLease?.close();
       process.exit(1);
     }
 
@@ -605,6 +632,7 @@ export const startCommand = new Command('start')
         recoverRejectedCredential,
         foregroundHostLease,
         workerLease,
+        localWriterLock,
         supervisorIdentity,
         machineLifecycleCapability,
         unregisterStartupSupervisorControl,
@@ -627,6 +655,7 @@ export const startCommand = new Command('start')
       });
       await flushTelemetry();
       await workerLease?.close();
+      localWriterLock?.close();
       process.exit(1);
     }
   });
@@ -648,6 +677,7 @@ async function startAgentService(
   recoverRejectedCredential: () => Promise<RejectedCredentialRecovery>,
   foregroundHostLease: LocalCliHostLease | null,
   workerLease: LocalCliWorkerLease | null,
+  localWriterLock: LocalWriterLock | null,
   supervisorIdentity: LocalSupervisorIdentity | null,
   machineLifecycleCapability: ReturnType<typeof resolveMachineLifecycleCapability>,
   unregisterStartupSupervisorControl: () => void,
@@ -796,7 +826,13 @@ async function startAgentService(
   const closeWorkerLease = async () => {
     const lease = workerLease;
     workerLease = null;
-    await lease?.close();
+    try {
+      await lease?.close();
+    } finally {
+      const writerLock = localWriterLock;
+      localWriterLock = null;
+      writerLock?.close();
+    }
   };
   const stopDaemonAndApplication = async () => {
     if (treeObservationTimer) clearInterval(treeObservationTimer);

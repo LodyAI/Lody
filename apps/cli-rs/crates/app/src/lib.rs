@@ -656,6 +656,14 @@ pub enum AppQuery {
         workspace_id: WorkspaceId,
         session_id: SessionId,
     },
+    /// Visible CLI transcript. Only a local host can request a CLI-sized page.
+    /// Keeping this out of serialized queries leaves the MCP limits unconditional.
+    #[serde(skip)]
+    CliSessionHistory {
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+        window: history_query::CliHistoryWindow,
+    },
     McpListSessions {
         workspace_id: WorkspaceId,
         params: McpSessionListQuery,
@@ -758,6 +766,7 @@ impl AppQuery {
             | Self::ListSessions { workspace_id }
             | Self::GetSessionStatuses { workspace_id, .. }
             | Self::GetSessionHistory { workspace_id, .. }
+            | Self::CliSessionHistory { workspace_id, .. }
             | Self::McpListSessions { workspace_id, .. }
             | Self::McpGetSessionStatuses { workspace_id, .. }
             | Self::McpGetSessionHistory { workspace_id, .. }
@@ -1183,6 +1192,12 @@ pub fn enforce_command_policy(caller: &VerifiedPrincipal, cmd: &AppCommand) -> P
 }
 
 pub fn enforce_query_policy(caller: &VerifiedPrincipal, query: &AppQuery) -> PortResult<()> {
+    if matches!(query, AppQuery::CliSessionHistory { .. }) && !caller.has_local_host_authority() {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "CLI transcript reads require local host authority",
+        ));
+    }
     if matches!(
         query,
         AppQuery::ResolveProjectWorkspace { .. } | AppQuery::ListProjectCatalog { .. }
@@ -1784,6 +1799,16 @@ pub trait ApplicationService: Send + Sync {
         _caller: &VerifiedPrincipal,
         _workspace_id: &WorkspaceId,
         _session_id: &SessionId,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+    /// An implicit local selector may be rebound only with persisted evidence
+    /// of ownership. An actor or a session identifier alone is insufficient.
+    fn owns_local_session(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _owner: &UserId,
     ) -> PortResult<bool> {
         Ok(false)
     }

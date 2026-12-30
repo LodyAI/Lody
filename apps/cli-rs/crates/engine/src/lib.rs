@@ -11,6 +11,7 @@ mod flock_sync_cache;
 pub mod history;
 pub mod hub;
 mod local_workspaces;
+mod local_writer_lock;
 pub mod memory_budget;
 mod project_group_scope;
 pub mod projects;
