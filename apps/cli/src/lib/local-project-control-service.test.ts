@@ -43,7 +43,7 @@ async function createDirectorySymlink(targetPath: string, linkPath: string): Pro
 }
 
 describe('LocalProjectControlService file browsing security', () => {
-  it('scans just the two Codex entries for the requested Magpie gateway', async () => {
+  it('lists native Codex skills and keeps the requested Magpie gateway scoped', async () => {
     const homePath = await createTempProject();
     vi.stubEnv('LODY_DATA_DIR', join(homePath, '.lody-test'));
     const service = new LocalProjectControlService(createLogger());
@@ -55,19 +55,39 @@ describe('LocalProjectControlService file browsing security', () => {
         await writeFile(join(dir, 'SKILL.md'), `---\nname: ${name}\n---\nSynthetic.`);
       }
       const normal = await service.listGlobalSkills({ homePath });
-      expect(normal.groups).toEqual([]);
+      expect(
+        normal.groups.map(({ scope, dir, skills }) => ({
+          scope,
+          dir,
+          names: skills.map(({ name }) => name),
+        }))
+      ).toEqual([
+        {
+          scope: 'global',
+          dir: '~/.codex/skills',
+          names: ['magpie-setup', 'magpie-skills', 'personal'],
+        },
+      ]);
       const scoped = await service.listGlobalSkills({
         homePath,
         magpieGatewayUrl: gateway,
         knownFingerprint: normal.contentFingerprint,
       });
       expect(
-        scoped.groups.flatMap((group) => group.skills.map((skill) => skill.absolutePath))
-      ).toEqual(
-        ['magpie-setup', 'magpie-skills'].map((name) =>
-          join(homePath, '.codex/skills', name, 'SKILL.md')
+        scoped.groups.flatMap((group) =>
+          group.skills.map((skill) => ({ name: skill.name, path: skill.absolutePath }))
         )
-      );
+      ).toEqual([
+        { name: 'personal', path: join(homePath, '.codex/skills/personal/SKILL.md') },
+        {
+          name: 'magpie-setup',
+          path: join(homePath, '.codex/skills/magpie-setup/SKILL.md'),
+        },
+        {
+          name: 'magpie-skills',
+          path: join(homePath, '.codex/skills/magpie-skills/SKILL.md'),
+        },
+      ]);
       const profile = magpieProfileDirectory(
         join(getLodyDataDir(undefined, homePath), 'magpie'),
         gateway,
@@ -81,7 +101,18 @@ describe('LocalProjectControlService file browsing security', () => {
         magpieGatewayUrl: gateway,
         knownFingerprint: scoped.contentFingerprint,
       });
-      expect(changed.groups[0]?.skills[0]?.absolutePath).toBe(join(local, 'SKILL.md'));
+      expect(
+        changed.groups.flatMap((group) =>
+          group.skills.map((skill) => ({ name: skill.name, path: skill.absolutePath }))
+        )
+      ).toEqual([
+        { name: 'personal', path: join(homePath, '.codex/skills/personal/SKILL.md') },
+        { name: 'magpie-setup', path: join(local, 'SKILL.md') },
+        {
+          name: 'magpie-skills',
+          path: join(homePath, '.codex/skills/magpie-skills/SKILL.md'),
+        },
+      ]);
     } finally {
       vi.unstubAllEnvs();
       await rm(homePath, { recursive: true, force: true });
@@ -541,12 +572,25 @@ name: imagegen
 `
       );
 
+      await mkdir(join(homePath, '.codex', 'skills', 'personal'), { recursive: true });
+      await writeFile(
+        join(homePath, '.codex', 'skills', 'personal', 'SKILL.md'),
+        '---\nname: personal\n---\n'
+      );
+
       const service = new LocalProjectControlService(createLogger());
       const result = await service.listGlobalSkills({ homePath });
 
-      expect(result.groups.map((group) => ({ scope: group.scope, dir: group.dir }))).toEqual([
-        { scope: 'global', dir: '~/.agents/skills' },
-        { scope: 'system', dir: '~/.codex/skills/.system' },
+      expect(
+        result.groups.map(({ scope, dir, skills }) => ({
+          scope,
+          dir,
+          names: skills.map(({ name }) => name),
+        }))
+      ).toEqual([
+        { scope: 'global', dir: '~/.agents/skills', names: ['pr-writer'] },
+        { scope: 'global', dir: '~/.codex/skills', names: ['personal'] },
+        { scope: 'system', dir: '~/.codex/skills/.system', names: ['imagegen'] },
       ]);
     } finally {
       await rm(homePath, { recursive: true, force: true });

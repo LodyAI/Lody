@@ -28,6 +28,8 @@ import type {
 import {
   ALL_KNOWN_GLOBAL_SKILL_DIRS,
   ALL_KNOWN_SYSTEM_SKILL_DIRS,
+  CODEX_USER_SKILL_DIR,
+  MAGPIE_CODEX_SKILLS,
   applyProjectSkillsResultBudget,
   buildProjectSkill,
   isBinaryImagePath,
@@ -1092,6 +1094,9 @@ async function scanProjectSkillGroup(args: {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) {
       continue;
     }
+    if (args.scope === 'global' && `~/${groupDir}` === CODEX_USER_SKILL_DIR && name === '.system') {
+      continue;
+    }
 
     const displaySkillDir = normalizeProjectRelativePath(`${groupDir}/${name}`);
     if (isBlockedLocalProjectRelativePath(displaySkillDir)) {
@@ -1452,7 +1457,6 @@ async function listGlobalSkillsAtHomePath(
   const { magpieGatewayUrl } = options;
   const homeRealPath = await fs.promises.realpath(homePath);
   const fingerprintParts: SkillFingerprintPart[] = [];
-
   const [globalGroups, systemGroups] = await Promise.all([
     scanHomeSkillDirs(homeRealPath, ALL_KNOWN_GLOBAL_SKILL_DIRS, 'global', fingerprintParts),
     scanHomeSkillDirs(homeRealPath, ALL_KNOWN_SYSTEM_SKILL_DIRS, 'system', fingerprintParts),
@@ -1470,6 +1474,15 @@ async function listGlobalSkillsAtHomePath(
         paths.set(
           `~/.codex/skills/${entry.name}`,
           entry.existing ? entry.destination : entry.native
+        );
+      }
+    }
+    const profileSkillDirs = new Set(MAGPIE_CODEX_SKILLS.map((name) => '.codex/skills/' + name));
+    // Keep ordinary native skills while letting the profile scan own these two entries.
+    for (const entry of globalGroups) {
+      if (entry.kind === 'scanned' && entry.group.dir === '.codex/skills') {
+        entry.group.candidates = entry.group.candidates.filter(
+          (candidate) => !profileSkillDirs.has(candidate.displaySkillDir)
         );
       }
     }

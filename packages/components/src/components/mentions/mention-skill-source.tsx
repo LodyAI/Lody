@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { useAtomValue } from 'jotai';
 import {
+  CODEX_USER_SKILL_DIR,
   MAGPIE_CODEX_SKILLS,
   compareProjectSkillScope,
   getRegisteredGlobalSkillDirs,
@@ -191,7 +192,8 @@ function isSkillMentionDirAllowed(dir: string, allowedDirs: ReadonlySet<string>)
     return true;
   }
   for (const allowedDir of allowedDirs) {
-    if (dir.startsWith(`${allowedDir}/`)) {
+    // The Codex root and gateway-specific entries have different owners.
+    if (allowedDir !== CODEX_USER_SKILL_DIR && dir.startsWith(`${allowedDir}/`)) {
       return true;
     }
   }
@@ -210,14 +212,17 @@ export function getAllowedSkillMentionDirs(
     return null;
   }
   const agent = { cliType: skillAgent.cliType, agentType: skillAgent.agentType };
-  return new Set([
-    ...(agent.cliType === 'builtin' && agent.agentType === 'codex' && skillAgent.magpieGatewayUrl
-      ? MAGPIE_CODEX_SKILLS.map((name) => '~/.codex/skills/' + name)
-      : []),
+  const dirs = new Set([
     ...getRegisteredSkillDirs([agent]),
     ...getRegisteredGlobalSkillDirs([agent]),
     ...getRegisteredSystemSkillDirs([agent]),
   ]);
+  if (agent.cliType === 'builtin' && agent.agentType === 'codex' && skillAgent.magpieGatewayUrl) {
+    for (const name of MAGPIE_CODEX_SKILLS) {
+      dirs.add(`${CODEX_USER_SKILL_DIR}/${name}`);
+    }
+  }
+  return dirs;
 }
 
 export function getSkillMentionReferencePath(item: SkillMentionItem): string {
