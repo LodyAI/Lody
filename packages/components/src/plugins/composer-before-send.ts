@@ -1,7 +1,7 @@
 import { extractPromptPreviewFromInputBlocks, type SessionInputBlock } from '@lody/shared';
 import type { ClientPluginRegistry } from '@lody/plugin-sdk/client';
 
-import { isLeadingSlashCommandPrompt } from '../lib/leading-slash-command';
+import { buildAgentPrompt } from '../lib/leading-slash-command';
 type Handler = Parameters<ClientPluginRegistry['composer']['beforeSend']>[0];
 const hooks = new Set<{ workspace: string; signal: AbortSignal; value: Handler }>();
 export function registerComposerTransform(workspace: string, signal: AbortSignal, value: Handler) {
@@ -95,7 +95,11 @@ export async function prepareInteractivePrompt(
   }
 }
 
-/** The agent configuration and Role precede the task only on a new session's first turn. */
+/**
+ * Compose a new session's first turn with optional Agent Config and Role
+ * instructions. `prompt` carries the composed execution text while `inputBlocks`
+ * stays authored-only unless a user-confirmed plugin transform rewrites it.
+ */
 export async function prepareFirstComposerInput(options: {
   workspace: string;
   inputBlocks: SessionInputBlock[];
@@ -105,13 +109,7 @@ export async function prepareFirstComposerInput(options: {
   isCurrent: () => boolean;
 }) {
   const authored = extractPromptPreviewFromInputBlocks(options.inputBlocks);
-  // An authored slash command is dispatched to the agent verbatim — it must
-  // keep its leading `/` for command parsing, so instructions never precede it.
-  const effective = isLeadingSlashCommandPrompt(authored)
-    ? authored
-    : [options.configPrompt, options.rolePrompt, authored]
-        .filter((part) => part?.trim())
-        .join('\n\n');
+  const effective = buildAgentPrompt(authored, options.configPrompt, options.rolePrompt);
   const result = await prepareInteractivePrompt(
     options.workspace,
     effective,

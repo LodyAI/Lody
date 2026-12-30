@@ -1,6 +1,7 @@
-import type { MachineId, SessionId } from './index';
+import type { AgentRoleId, MachineId, McpServerId, SessionId } from './index';
 import type { AgentConfigCliType, SessionInputBlock, SessionTurnInputConfig } from './ai';
 import { AgentConfigCliTypeSchema, ProjectRefSchema } from './message-schemas';
+import type { PluginSessionCreateReceipt } from './plugins/machine-rpc';
 import { getProjectRefBranch, resolveProjectGitHubRepo } from './project';
 import type { SessionHistoryInput, SessionMeta } from './schema';
 import { SessionStatusFactory } from './session-status-machine';
@@ -13,39 +14,71 @@ import {
 
 export const initialSessionBootstrapProjectSchema = ProjectRefSchema.optional();
 
-export const buildInitialHistoryEntry = (args: {
-  userId: string;
-  timestamp: string;
-  cliType: AgentConfigCliType;
-  agentType: string;
-  prompt: string | undefined;
-  inputBlocks: SessionInputBlock[] | undefined;
-  modeId?: string;
-  modelId?: string;
-  configOptionValues?: SessionTurnInputConfig['configOptionValues'];
-  issuePRMentions?: SessionTurnInputConfig['issuePRMentions'];
-  resume?: SessionTurnInputConfig['resume'];
-}): SessionHistoryInput | null => {
-  const normalizedInputBlocks = normalizeSessionInputBlocks(args.inputBlocks, args.prompt ?? '');
+export type InitialHistoryEntryInput =
+  | {
+      /** User-visible authored input blocks (rendered in history & attachments). */
+      inputBlocks: readonly SessionInputBlock[];
+      /**
+       * Effective execution text dispatched to the agent (e.g. with Agent Config,
+       * Role, or plugin instructions). Never copied into visible history items.
+       */
+      executionPrompt: string;
+      prompt?: never;
+    }
+  | {
+      /**
+       * Plain/legacy input where visible and execution text are identical.
+       * Callers that prepend Agent Config / Role / plugin instructions must
+       * pass `inputBlocks` and `executionPrompt` instead.
+       */
+      prompt: string | undefined;
+      inputBlocks?: readonly SessionInputBlock[];
+      executionPrompt?: never;
+    };
+
+type InitialHistoryTurnConfigFields = Omit<
+  Parameters<typeof buildSessionTurnInputConfig>[0],
+  'inputBlocks' | 'prompt'
+>;
+
+export const buildInitialHistoryEntry = (
+  args: {
+    id?: string;
+    userId: string;
+    timestamp: string;
+  } & InitialHistoryTurnConfigFields &
+    InitialHistoryEntryInput
+): SessionHistoryInput | null => {
+  const {
+    id,
+    userId,
+    timestamp,
+    inputBlocks,
+    executionPrompt,
+    prompt: rawPrompt,
+    ...turnConfigFields
+  } = args;
+  const normalizedInputBlocks = normalizeSessionInputBlocks(
+    inputBlocks,
+    executionPrompt !== undefined ? '' : (rawPrompt ?? '')
+  );
   if (normalizedInputBlocks.length === 0) {
     return null;
   }
 
+  const prompt =
+    executionPrompt !== undefined
+      ? executionPrompt.trim()
+      : rawPrompt?.trim() || extractPromptPreviewFromInputBlocks(normalizedInputBlocks);
   const inputConfig: SessionTurnInputConfig = buildSessionTurnInputConfig({
+    ...turnConfigFields,
     inputBlocks: normalizedInputBlocks,
-    prompt: args.prompt?.trim() || extractPromptPreviewFromInputBlocks(normalizedInputBlocks),
-    cliType: args.cliType,
-    agentType: args.agentType,
-    modeId: args.modeId,
-    modelId: args.modelId,
-    configOptionValues: args.configOptionValues,
-    issuePRMentions: args.issuePRMentions,
-    resume: args.resume,
+    prompt,
   });
   const pendingEntry = buildPendingUserHistoryEntry({
-    userId: args.userId,
+    userId,
     inputBlocks: normalizedInputBlocks,
-    timestamp: args.timestamp,
+    timestamp,
     inputConfig,
   });
   if (!pendingEntry) {
@@ -54,9 +87,71 @@ export const buildInitialHistoryEntry = (args: {
 
   return {
     ...pendingEntry,
-    id: crypto.randomUUID(),
+    id: id ?? crypto.randomUUID(),
   };
 };
+
+export type PluginInitialPromptInput = {
+  prompt: string;
+  skillIds?: readonly string[];
+};
+
+export const pluginCreateTurnId = (sessionId: string): string => `plugin-create:${sessionId}`;
+
+/**
+ * Split a plugin session-create input into user-visible authored text and
+ * composed execution text (with frozen Role/skill instructions).
+ */
+export function composePluginInitialPrompts(
+  input: PluginInitialPromptInput,
+  receipt: Pick<PluginSessionCreateReceipt, 'role' | 'skillPrompt'>
+): { authored: string; execution: string } {
+  const authored = [
+    input.prompt.trim(),
+    ...(input.skillIds ?? []).filter((id) => !id.startsWith('plugin:')).map((id) => `$${id}`),
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const execution = [receipt.role?.prefix?.trim(), receipt.skillPrompt?.trim(), authored]
+    .filter(Boolean)
+    .join('\n\n');
+  return { authored, execution };
+}
+
+/**
+ * Build the deterministic initial history entry for a reserved plugin session,
+ * keeping Role/skill instructions in `inputConfig.prompt` and authored input
+ * in visible `items`.
+ */
+export function buildPluginInitialHistoryEntry(args: {
+  userId: string;
+  receipt: PluginSessionCreateReceipt;
+  authored: string;
+  execution: string;
+}): SessionHistoryInput | null {
+  const role = args.receipt.role;
+  return buildInitialHistoryEntry({
+    id: pluginCreateTurnId(args.receipt.sessionId),
+    userId: args.userId,
+    timestamp: args.receipt.createdAt,
+    cliType: args.receipt.cliType,
+    agentType: args.receipt.agentType,
+    inputBlocks: args.authored ? [{ type: 'text', text: args.authored }] : [],
+    executionPrompt: args.execution,
+    modeId: role?.modeId,
+    modelId: role?.modelId,
+    configOptionValues: role?.configOptionValues,
+    ...(role
+      ? {
+          agentRoleId: role.snapshot.id as AgentRoleId,
+          agentRoleRevision: role.snapshot.revision,
+          agentRoleSnapshot: role.snapshot,
+          ...(role.mcpServerIds ? { mcpServerIds: role.mcpServerIds as McpServerId[] } : {}),
+          ...(role.memory ? { memory: role.memory } : {}),
+        }
+      : {}),
+  });
+}
 
 export const buildInitialSessionMetaPatch = (args: {
   sessionId: SessionId;

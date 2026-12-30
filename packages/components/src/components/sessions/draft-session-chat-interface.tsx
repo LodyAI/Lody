@@ -131,6 +131,7 @@ export type DraftSessionSendPayload = {
   attachments?: SessionAttachmentDraft[];
   draftId: DraftSessionTab['id'];
   sessionId: SessionId;
+  /** Authored user input for visible history, analytics, and draft titles (`inputConfig.prompt` holds composed execution text). */
   inputBlocks: SessionInputBlock[];
   preservedInputText?: string;
   agentConfigId?: DraftSessionTab['agentConfigId'];

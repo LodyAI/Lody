@@ -816,6 +816,56 @@ describe('useSessionActions', () => {
     expect(metaRepo.getSession(ordinaryId)).not.toHaveProperty('bot');
   });
 
+  it('derives default draft titles in startSession from authored inputBlocks without leaking Role/Config prefixes', async () => {
+    const metaRepo = createSessionMetaRepo([]);
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    const actions = await renderActions(runtime);
+    const pathId = 'session-role-path' as SessionId;
+    const attachmentOnlyId = 'session-role-attachment' as SessionId;
+    const privateId = 'ps1_private-draft' as SessionId;
+
+    await actions.startSession(createSessionPayload(pathId), {
+      ...userInput('/tmp/handoff.md\nFollow up'),
+      inputConfig: {
+        prompt: 'ROLE_INSTRUCTION\n\n/tmp/handoff.md\nFollow up',
+        inputBlocks: [{ type: 'text', text: '/tmp/handoff.md\nFollow up' }],
+        cliType: 'builtin',
+        agentType: 'codex',
+      },
+    });
+    await actions.startSession(
+      createSessionPayload(attachmentOnlyId),
+      {
+        ...userInput(''),
+        items: [],
+        inputConfig: {
+          prompt: 'ROLE_INSTRUCTION',
+          inputBlocks: [],
+          cliType: 'builtin',
+          agentType: 'codex',
+        },
+      },
+      [
+        {
+          id: 'att-1',
+          kind: 'image',
+          name: 'shot.png',
+          mimeType: 'image/png',
+          lastModified: 1,
+          source: new Blob(['png'], { type: 'image/png' }),
+        },
+      ]
+    );
+    await actions.startSession(createSessionPayload(privateId), userInput('secret prompt'));
+
+    expect(metaRepo.getSession(pathId)).toMatchObject({
+      title: '/tmp/handoff.md',
+      titleSource: 'draft',
+    });
+    expect(metaRepo.getSession(attachmentOnlyId)?.title).toBeUndefined();
+    expect(metaRepo.getSession(privateId)?.title).toBeUndefined();
+  });
+
   it('writes a Focus orderKey below every existing key so a new top-level session leads 进行中', async () => {
     const sessionId = 'session-focus-order' as SessionId;
     const metaRepo = createSessionMetaRepo([]);
@@ -2229,10 +2279,15 @@ describe('useSessionActions', () => {
     ]);
     await create(target, request);
     expect(await readHistory(runtime, id)).toEqual([
-      expect.objectContaining({ id: signer.signed[0]?.userTurnId, e2eeIntent: expect.any(String) }),
+      expect.objectContaining({
+        id: signer.signed[0]?.userTurnId,
+        e2eeIntent: expect.any(String),
+        items: [{ type: 'text', text: 'hello $review' }],
+      }),
     ]);
     expect(signer.signed[0]?.inputConfig).toMatchObject({
       prompt: 'Review carefully\n\nhello $review',
+      inputBlocks: [{ type: 'text', text: 'hello $review' }],
       agentRoleId: 'reviewer',
       modeId: 'plan',
     });

@@ -36,16 +36,28 @@ const project = {
   name: 'Lody',
 };
 
-function config(id: string, name: string, targetMachineId = machineId): AgentConfigMeta {
+function config(
+  id: string,
+  name: string,
+  targetMachineId = machineId,
+  prompt?: string
+): AgentConfigMeta {
   return {
     id: id as AgentConfigId,
     machineId: targetMachineId,
     name,
     description: undefined,
+    ...(prompt === undefined ? {} : { prompt }),
     cliType: 'builtin',
     agentType: 'claude',
     env: {},
   };
+}
+
+function setTextareaValue(textarea: HTMLTextAreaElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+  setter?.call(textarea, value);
+  textarea.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
 describe('first task Agent Provider state', () => {
@@ -101,8 +113,10 @@ describe('first task Agent Provider state', () => {
     expect(sessionActions.requestSessionDispatch).not.toHaveBeenCalled();
   });
 
-  it('enters Lody before background Session creation settles', async () => {
-    const selected = config('selected', 'Claude Code');
+  async function renderFirstTask(
+    selected: AgentConfigMeta,
+    onContinue = vi.fn().mockResolvedValue(true)
+  ) {
     const store = createStore();
     store.set(userAtom, { id: 'user-1', name: 'User', email: 'user@example.com' });
     store.set(runtimeAtom, {
@@ -112,20 +126,6 @@ describe('first task Agent Provider state', () => {
     store.set(agentConfigMetaCacheAtom, {
       [getAgentConfigRoomId(selected.id)]: selected,
     });
-    let resolveStart:
-      | ((value: {
-          sessionId: string;
-          historyEntry: { id: string; inputConfig: Record<string, unknown> };
-        }) => void)
-      | undefined;
-    sessionActions.startSession.mockReturnValue(
-      new Promise((resolve) => {
-        resolveStart = resolve;
-      })
-    );
-    sessionActions.requestSessionDispatch.mockResolvedValue(true);
-    const onContinue = vi.fn().mockResolvedValue(true);
-
     await act(async () => {
       root?.render(
         <Provider store={store}>
@@ -140,6 +140,23 @@ describe('first task Agent Provider state', () => {
         </Provider>
       );
     });
+    return { onContinue };
+  }
+
+  it('enters Lody before background Session creation settles', async () => {
+    let resolveStart:
+      | ((value: {
+          sessionId: string;
+          historyEntry: { id: string; inputConfig: Record<string, unknown> };
+        }) => void)
+      | undefined;
+    sessionActions.startSession.mockReturnValue(
+      new Promise((resolve) => {
+        resolveStart = resolve;
+      })
+    );
+    sessionActions.requestSessionDispatch.mockResolvedValue(true);
+    const { onContinue } = await renderFirstTask(config('selected', 'Claude Code'));
 
     const runButton = Array.from(container.querySelectorAll('button')).find(
       (button) => button.textContent === 'Run first task'
@@ -166,5 +183,35 @@ describe('first task Agent Provider state', () => {
     });
     expect(sessionActions.requestSessionDispatch).toHaveBeenCalledOnce();
     expect(onContinue).toHaveBeenCalledOnce();
+  });
+
+  it('keeps Agent config instructions out of the visible first history message while dispatching them', async () => {
+    sessionActions.startSession.mockResolvedValue({
+      sessionId: 'session-1',
+      historyEntry: { id: 'turn-1', inputConfig: {} },
+    });
+    sessionActions.requestSessionDispatch.mockResolvedValue(true);
+    await renderFirstTask(config('selected', 'Claude Code', machineId, 'CONFIG_INSTRUCTION'));
+
+    const textarea = container.querySelector('textarea');
+    expect(textarea).not.toBeNull();
+    const authored = '/tmp/handoff.md\nFollow up';
+    await act(async () => {
+      setTextareaValue(textarea!, authored);
+    });
+
+    const runButton = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Run first task'
+    );
+    await act(async () => {
+      runButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    expect(sessionActions.startSession).toHaveBeenCalledOnce();
+    const [meta, entry] = sessionActions.startSession.mock.calls[0]!;
+    expect(meta.title).toBeUndefined();
+    expect(entry.items).toEqual([{ type: 'text', text: authored }]);
+    expect(entry.inputConfig?.prompt).toBe(`CONFIG_INSTRUCTION\n\n${authored}`);
+    expect(entry.inputConfig?.inputBlocks).toEqual([{ type: 'text', text: authored }]);
   });
 });

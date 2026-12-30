@@ -242,7 +242,7 @@ it('preserves the real session metadata on replay after archive and manager rest
   try {
     const agentConfigId = await manager.createAgentConfig('builtin', 'codex', machineId);
     await runtime.runPromise(Effect.flatMap(Registry, (r) => r.start));
-    const invokeCreate = (requestId = 'machine-write') =>
+    const invokeCreate = (requestId = 'machine-write', extra: Record<string, unknown> = {}) =>
       handler.handlePluginMachineRpc(
         {
           method: 'plugin/mutate',
@@ -253,7 +253,7 @@ it('preserves the real session metadata on replay after archive and manager rest
             pluginId: 'plugin',
             descriptorId: 'create',
             target: { workspaceId, machineId },
-            input: { prompt: 'machine plugin', requestId },
+            input: { prompt: 'machine plugin', requestId, ...extra },
           },
         },
         'owner',
@@ -433,6 +433,7 @@ it('preserves the real session metadata on replay after archive and manager rest
       ownerUserId: 'other',
       visibility: 'private' as const,
       name: 'Reviewer',
+      promptPrefix: 'ROLE_INSTRUCTION',
       machineId,
       agentConfigId,
       runConfig: { modeId: 'plan' },
@@ -525,14 +526,14 @@ it('preserves the real session metadata on replay after archive and manager rest
       title: 'edited',
     });
     dropAcceptedReply = true;
-    await expect(invokeCreate('lost-reply')).rejects.toBeDefined();
+    await expect(invokeCreate('lost-reply', { roleId })).rejects.toBeDefined();
     expect(unacknowledged).toMatchObject({ sessionId: expect.any(String) });
     // Simulate an archive received while the daemon watcher is offline.
     await manager.repo.flush();
     await manager.cleanUp({ fast: true });
     manager = await open();
     expect(await create('1')).toBe(first);
-    const recovered = await invokeCreate('lost-reply');
+    const recovered = await invokeCreate('lost-reply', { roleId });
     expect(recovered).toMatchObject({ ok: true, result: { data: unacknowledged } });
     const recoveredId = (unacknowledged as { sessionId: import('@lody/shared').SessionId })
       .sessionId;
@@ -542,7 +543,14 @@ it('preserves the real session metadata on replay after archive and manager rest
     expect(await recoveredBackend.history.count()).toBe(1);
     expect(await recoveredBackend.readTurn(`plugin-create:${recoveredId}`)).toMatchObject({
       state: 'ready',
-      turn: { role: 'user' },
+      turn: {
+        role: 'user',
+        items: [{ type: 'text', text: 'machine plugin' }],
+        inputConfig: {
+          prompt: 'ROLE_INSTRUCTION\n\nmachine plugin',
+          inputBlocks: [{ type: 'text', text: 'machine plugin' }],
+        },
+      },
     });
 
     expect((await manager.repo.getDocMeta(getSessionRoomId(first)))?.meta).toMatchObject({

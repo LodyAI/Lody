@@ -249,3 +249,7 @@ export const pluginMethods: ReadonlySet<string> = new Set([
   'plugin/attachment-resolve',
 ]);
 export type PluginMachineResult = z.infer<typeof pluginRpcResultSchema>;
+export type PluginSessionCreateReceipt = Extract<
+  PluginMachineResult,
+  { type: 'plugin/session-create' }
+>;

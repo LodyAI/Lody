@@ -1,4 +1,4 @@
-import { prepareInteractivePrompt } from '../../../plugins/composer-before-send';
+import { prepareFirstComposerInput } from '../../../plugins/composer-before-send';
 import { useCallback, useEffect, useRef, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
@@ -19,7 +19,6 @@ import { getAllAgentConfigAtom } from '@/atoms/agents';
 import type { DesktopOnboardingProjectSelection } from '@/atoms/onboarding';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useSessionActions } from '@/hooks/use-session-actions';
-import { buildAgentPrompt } from '@/lib';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
@@ -134,18 +133,20 @@ export function FirstTaskScreen({
     void (async () => {
       const controller = new AbortController();
       preparing.current = controller;
-      let effective: string;
+      let prepared: NonNullable<Awaited<ReturnType<typeof prepareFirstComposerInput>>>;
       try {
-        const result = await prepareInteractivePrompt(
-          runtime.workspaceId,
-          buildAgentPrompt(trimmedPrompt, config.prompt ?? ''),
-          controller.signal
-        );
-        if (!result?.text || controller.signal.aborted) {
+        const result = await prepareFirstComposerInput({
+          workspace: runtime.workspaceId,
+          inputBlocks: [{ type: 'text', text: trimmedPrompt }],
+          configPrompt: config.prompt ?? undefined,
+          signal: controller.signal,
+          isCurrent: () => !controller.signal.aborted,
+        });
+        if (!result?.prompt || controller.signal.aborted) {
           setStartRequested(false);
           return;
         }
-        effective = result.text;
+        prepared = result;
       } catch (error) {
         if (!controller.signal.aborted)
           toast.error(error instanceof Error ? error.message : 'Plugin action failed');
@@ -176,8 +177,8 @@ export function FirstTaskScreen({
           timestamp: new Date(getServerNow()).toISOString(),
           cliType: config.cliType,
           agentType: config.agentType,
-          prompt: effective,
-          inputBlocks: undefined,
+          inputBlocks: prepared.inputBlocks,
+          executionPrompt: prepared.prompt,
         });
         if (!entry) throw new Error('Could not build the first turn');
         const result = await startSession(
@@ -192,8 +193,6 @@ export function FirstTaskScreen({
             agentConfigId: config.id,
             env: config.env,
             project: projectRef,
-            title: trimmedPrompt.slice(0, 50),
-            titleSource: 'draft',
           },
           entry
         );

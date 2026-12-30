@@ -1,13 +1,19 @@
 import { writePluginAnnotation } from '@lody/shared/plugins/annotations';
 import {
+  buildPluginInitialHistoryEntry,
+  composePluginInitialPrompts,
   getSessionRoomId,
+  pluginCreateTurnId,
   type MachineId,
   type WorkspaceId,
   type SessionId,
   type SessionHistoryInput,
   type SessionMeta,
 } from '@lody/shared';
-import type { PluginMachineRequest, PluginMachineResult } from '@lody/shared/plugins/machine-rpc';
+import type {
+  PluginMachineRequest,
+  PluginSessionCreateReceipt,
+} from '@lody/shared/plugins/machine-rpc';
 import { createSessionBackend } from '../../session/session-backend';
 import type { SessionExecutionService } from '../../session/session-execution-service';
 import type { LoroDocumentManager } from '../../lib/loro/doc';
@@ -24,10 +30,7 @@ export function bindDaemonCommands(ctx: {
   sessionId?: string;
   projectId?: string;
   check(): void;
-  create(
-    p: Omit<Create, 'clientDigest'>,
-    check: () => void
-  ): Promise<Extract<PluginMachineResult, { type: 'plugin/session-create' }>>;
+  create(p: Omit<Create, 'clientDigest'>, check: () => void): Promise<PluginSessionCreateReceipt>;
   sessionScope(id: SessionId): Promise<readonly string[]>;
   manager: LoroDocumentManager;
   execution: SessionExecutionService;
@@ -326,7 +329,7 @@ export async function acceptVerifiedPluginCreation(
   manager: LoroDocumentManager,
   userId: string,
   p: Omit<Create, 'clientDigest'>,
-  reserve: () => Promise<Extract<PluginMachineResult, { type: 'plugin/session-create' }>>,
+  reserve: () => Promise<PluginSessionCreateReceipt>,
   guard: () => void,
   sign?: (input: {
     sessionId: SessionId;
@@ -343,40 +346,15 @@ export async function acceptVerifiedPluginCreation(
   if (receipt.userId !== userId) throw Error('forbidden');
   if (receipt.archived) return receipt;
   const sid = receipt.sessionId as SessionId,
-    turnId = `plugin-create:${sid}`;
+    turnId = pluginCreateTurnId(sid);
   const doc = await manager.getOrCreateSessionDoc(sid);
   const backend = await createSessionBackend(doc);
-  const { buildInitialHistoryEntry } = await import('@lody/shared');
-  const entry = buildInitialHistoryEntry({
+  const entry = buildPluginInitialHistoryEntry({
     userId,
-    timestamp: receipt.createdAt,
-    cliType: receipt.cliType,
-    agentType: receipt.agentType,
-    prompt: [
-      receipt.role?.prefix?.trim(),
-      receipt.skillPrompt,
-      [
-        p.input.prompt,
-        ...(p.input.skillIds ?? []).filter((id) => !id.startsWith('plugin:')).map((id) => `$${id}`),
-      ].join(' '),
-    ]
-      .filter(Boolean)
-      .join('\n\n'),
-    inputBlocks: undefined,
-    modeId: receipt.role?.modeId,
-    modelId: receipt.role?.modelId,
-    configOptionValues: receipt.role?.configOptionValues,
+    receipt,
+    ...composePluginInitialPrompts(p.input, receipt),
   });
   if (!entry || !entry.inputConfig) throw Error('Initial input unavailable');
-  entry.id = turnId;
-  if (receipt.role)
-    Object.assign(entry.inputConfig, {
-      agentRoleId: receipt.role.snapshot.id,
-      agentRoleRevision: receipt.role.snapshot.revision,
-      agentRoleSnapshot: receipt.role.snapshot,
-      ...(receipt.role.mcpServerIds ? { mcpServerIds: receipt.role.mcpServerIds } : {}),
-      ...(receipt.role.memory ? { memory: receipt.role.memory } : {}),
-    });
   if (backend.kind === 'loro') {
     const accept = async () => {
       guard();

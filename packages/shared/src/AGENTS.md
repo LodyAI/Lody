@@ -107,7 +107,7 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
   target is a v1 row, more are v2 ([Spec](../../../specs/agent-role-machine-targets.md)).
   Unavailable targets stay listed, unmentionable; only a retired mode pin counts, when a runtime probe lists alternatives. Model pins never block and fall back on rejection. Freeze prompt/target/revision/config
   at acceptance; retries ignore edits. Session Role metadata: provenance only.
-  `resolveSessionExecutionInputBlocks` owns text; raw blocks supply attachments.
+  Keep composed Config/Role/plugin prefixes in `inputConfig.prompt`/`executionPrompt` only (pass authored `inputBlocks` separately to `buildInitialHistoryEntry`): execution reads `resolveSessionExecutionInputBlocks`, while visible history, draft titles (`deriveDraftSessionTitle`), and analytics read authored `inputBlocks` (`resolveSessionAuthoredText`).
 - Memory stores provider/id references, frozen per turn; daemon/env rules:
   [memory contract](../../../specs/agent-role-memory.md).
 - Keep `author`, human `userId`, and recipient execution config separate.

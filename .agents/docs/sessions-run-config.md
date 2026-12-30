@@ -113,7 +113,10 @@ this page is the full text of the rules summarised there.
   Never route a draft through `selectSessionAgentRoles`: that same-type subset
   is only correct after a Session exists. The Role id persists with a non-empty
   draft, its current revision re-seeds the composer after an edit, and its
-  instruction is frozen into the first Turn before draft promotion.
+  instruction is frozen into the first Turn's `inputConfig.prompt` only;
+  promoted draft titles (derived inside `startSession`), visible history items,
+  and analytics read authored `inputBlocks` via `resolveSessionAuthoredText` /
+  `deriveDraftSessionTitle`.
 
   **An existing session** (`useSessionAgentRole`) keeps its machine fixed, so it
   offers only Roles bound to that exact machine + active Agent Config (either
