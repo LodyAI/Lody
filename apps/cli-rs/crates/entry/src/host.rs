@@ -999,6 +999,23 @@ pub async fn dispatch_machine_rpc_value(
                 }),
             }
         }
+        "session/list-interactions" | "session/respond-interaction" => {
+            let sid = SessionId(extract_session_id(params, session_id_hint).ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
+            })?);
+            let reply = if method == "session/respond-interaction" {
+                Some(params.get("reply").cloned().ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "missing params.reply")
+                })?)
+            } else {
+                None
+            };
+            tokio::task::spawn_blocking(move || {
+                service.session_interactions(&caller, &workspace_id, &sid, reply.as_ref())
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+        }
         "session/live-status" => {
             let sid_str = extract_session_id(params, session_id_hint).ok_or_else(|| {
                 PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")

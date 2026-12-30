@@ -6530,6 +6530,8 @@
   "sessions.permission.position": "{{index}}/{{total}}",
   "sessions.permission.previous": "Предыдущий запрос",
   "sessions.permission.next": "Следующий запрос",
+  "sessions.permission.unavailable": "Не удалось загрузить запрос агента.",
+  "sessions.permission.checking": "Ожидание запроса агента…",
   "sessions.permission.stop": "Остановить агента",
   "sessions.permission.sendFailed": "Ваш ответ не дошёл до агента. Повторите попытку.",
   "sessions.permission.connecting": "Подключение к рабочему пространству…",

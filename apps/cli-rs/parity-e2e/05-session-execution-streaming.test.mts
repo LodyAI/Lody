@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { InteractionResultSchema } from '../../../packages/shared/src/pending-interaction.ts';
 import {
   Flock,
   LoroDoc,
@@ -31,7 +32,7 @@ async function registerMockAgentAndProject(daemon: DaemonHandle, dp: DataPlaneTe
   assert.equal(addRes.status, 200);
   const localProjectId = addRes.json.result.localProjectId as string;
 
-  await registerMockAcpV2(daemon, dp);
+  await registerMockAcpV2(daemon, dp, undefined, { mode: 'rpc' });
   return { localProjectId, repoDir };
 }
 
@@ -196,6 +197,18 @@ test('05.1 Meta-activated session dispatch, V2 streaming, set_config_option, war
 });
 
 test('05.2 Interactive session/request_permission approval round-trip via Loro session doc', async () => {
+  await exercisePermission('history');
+});
+
+for (const kind of ['approval', 'question', 'plan', 'parallel', 'stop'] as const) {
+  test(`05.2 Owner can serve ${kind} before history hydration and fence duplicate or stale answers`, async () => {
+    await exercisePermission(kind);
+  });
+}
+
+async function exercisePermission(
+  kind: 'history' | 'approval' | 'question' | 'plan' | 'parallel' | 'stop'
+) {
   const daemon = await startDaemon();
   const dp = await daemon.connectDataPlane();
   try {
@@ -211,7 +224,7 @@ test('05.2 Interactive session/request_permission approval round-trip via Loro s
 
     const doc = new LoroDoc();
     const turnId = 'turn-perm-1';
-    writeUserTurnPlain(doc, sid, turnId, 'NEED_PERMISSION run command', { userId: daemon.userId });
+    writeUserTurnPlain(doc, sid, turnId, `NEED_PERMISSION ${kind}`, { userId: daemon.userId });
     dp.sendUpdate(wsId, 'peer-perm', sessionRoom, {
       kind: 'doc-update',
       dataBase64: Buffer.from(doc.export({ mode: 'snapshot' })).toString('base64'),
@@ -236,55 +249,207 @@ test('05.2 Interactive session/request_permission approval round-trip via Loro s
       name: 'parity-sess-repo',
       path: repoDir,
     });
-    dp.sendUpdate(wsId, 'peer-perm', { scope: 'meta' }, { kind: 'flock-json', bundle: meta.exportJson() });
-
-    const permDoc = await waitUntil(
-      () => {
-        const merged = mergeSessionDocFromMessages(dp.messages, roomId);
-        const json = merged.toJSON() as any;
-        const hist: any[] = Array.isArray(json.history) ? json.history : [];
-        const asst = hist.find((h) => h.role === 'assistant' && h.userTurnId === turnId);
-        const tc = asst?.items?.find((i: any) => i.type === 'tool_call' && i.permissionRequest && !i.permissionRequest.outcome);
-        return tc ? { merged, asstIdx: hist.indexOf(asst), itemIdx: asst.items.indexOf(tc) } : null;
-      },
-      'pending permissionRequest emitted in Loro history',
-      25_000
+    dp.sendUpdate(
+      wsId,
+      'peer-perm',
+      { scope: 'meta' },
+      { kind: 'flock-json', bundle: meta.exportJson() }
     );
 
-    const prevVv = permDoc.merged.oplogVersion();
-    const histList = permDoc.merged.getList('history');
-    const asstMap = histList.get(permDoc.asstIdx) as any;
-    const itemsList = asstMap.get('items');
-    const tcMap = itemsList.get(permDoc.itemIdx);
-    const existingPerm = tcMap.get('permissionRequest');
-    const existingObj = typeof existingPerm?.toJSON === 'function' ? existingPerm.toJSON() : existingPerm;
-    tcMap.set('permissionRequest', {
-      ...existingObj,
-      outcome: { outcome: 'selected', optionId: 'allow-once' },
-    });
-    permDoc.merged.commit();
-    dp.sendUpdate(wsId, 'peer-perm', sessionRoom, {
-      kind: 'doc-update',
-      dataBase64: Buffer.from(permDoc.merged.export({ mode: 'update', from: prevVv })).toString('base64'),
-    });
+    if (kind !== 'history') {
+      // A newly opened renderer has no session document. Do not inspect or
+      // write the replicated history until the agent has received its answer.
+      const rpc = async (reply?: Record<string, unknown>) => {
+        const res = await daemon.machineRpc({
+          method: reply ? 'session/respond-interaction' : 'session/list-interactions',
+          machineId: mid,
+          workspaceId: wsId,
+          params: { sessionId: sid, ...(reply ? { reply } : {}) },
+        });
+        assert.equal(res.status, 200, JSON.stringify(res.json));
+        assert.equal(res.json?.ok, true, JSON.stringify(res.json));
+        assert.equal(res.json.result.sessionId, sid);
+        InteractionResultSchema.parse(res.json.result);
+        return res.json.result;
+      };
+      const requests = await waitUntil(
+        async () => {
+          const { pending } = await rpc();
+          return pending.length === (kind === 'parallel' ? 2 : 1) ? pending : null;
+        },
+        'owner exposes the active wait',
+        25_000
+      );
+      const pending = requests.find((item: any) => item.toolCall.toolCallId === 'tc-perm-1');
+      if (kind === 'parallel') {
+        const other = requests.find((item: any) => item.toolCall.toolCallId === 'tc-perm-2');
+        assert.notEqual(other.interactionId, pending.interactionId);
+        const response = await rpc({
+          interactionId: other.interactionId,
+          turnId: other.turnId,
+          requestId: other.toolCall.permissionRequest.requestId,
+          responseId: crypto.randomUUID(),
+          outcome: { outcome: 'selected', optionId: 'reject-once' },
+        });
+        assert.equal(response.disposition, 'accepted');
+        assert.deepEqual((await rpc()).pending, [pending]);
+      }
+      const { interactionId, turnId: ownerTurnId, toolCall } = pending;
+      assert.ok(interactionId && ownerTurnId);
+      assert.equal(
+        toolCall.title,
+        kind === 'question'
+          ? 'Choose a database'
+          : kind === 'plan'
+            ? 'Approve implementation plan'
+            : 'Run shell command'
+      );
+      if (kind === 'plan') assert.equal(toolCall.kind, 'switch_mode');
+      assert.equal(toolCall.permissionRequest.options[0].optionId, 'allow-once');
+      if (kind === 'question')
+        assert.equal(
+          toolCall.permissionRequest._meta.claudeCode.askUserQuestion.questions[0].question,
+          'Which database?'
+        );
+      if (kind === 'plan')
+        assert.equal(toolCall.rawInput.plan, 'Use Postgres');
+      const reply = {
+        interactionId,
+        turnId: ownerTurnId,
+        requestId: toolCall.permissionRequest.requestId,
+        responseId: crypto.randomUUID(),
+        outcome: {
+          outcome: 'selected',
+          optionId: 'allow-once',
+          ...(kind === 'question'
+            ? { _meta: { claudeCode: { askUserQuestion: { answers: { Database: 'Postgres' } } } } }
+            : {}),
+        },
+      };
+      assert.equal((await rpc({ ...reply, turnId: 'wrong-turn' })).disposition, 'stale');
+      assert.equal(
+        (await rpc({ ...reply, interactionId: crypto.randomUUID() })).disposition,
+        'stale'
+      );
+      assert.equal(
+        (await rpc({ ...reply, outcome: { outcome: 'selected', optionId: 'not-offered' } }))
+          .disposition,
+        'rejected'
+      );
+      assert.deepEqual((await rpc()).pending, [pending]);
+      if (kind === 'stop') {
+        const stop = await daemon.machineRpc({
+          method: 'session/cancel',
+          machineId: mid,
+          workspaceId: wsId,
+          params: { sessionId: sid, cancelId: crypto.randomUUID(), turnId: ownerTurnId },
+        });
+        assert.equal(stop.json?.ok, true, JSON.stringify(stop.json));
+        assert.equal(stop.json.result.success, true, JSON.stringify(stop.json));
+        await waitUntil(
+          async () => (await rpc()).pending.length === 0,
+          'stop invalidates the pending request'
+        );
+        assert.equal((await rpc(reply)).disposition, 'stale');
+        return;
+      }
+      const replies = [reply, { ...reply, responseId: crypto.randomUUID() }];
+      const [responses, retries] = await Promise.all([
+        Promise.all(replies.map((r) => rpc(r))),
+        Promise.all(replies.map((r) => rpc(r))),
+      ]);
+      for (const [index, response] of responses.entries()) {
+        assert.equal(
+          response.disposition === 'accepted',
+          retries[index].disposition === 'accepted',
+          'an overlapping retry sees the same accepted decision'
+        );
+      }
+      const winner = responses.findIndex((r) => r.disposition === 'accepted');
+      assert.equal(
+        responses.filter((r) => r.disposition === 'accepted').length,
+        1,
+        JSON.stringify(responses)
+      );
+      assert.equal((await rpc(replies[winner])).disposition, 'accepted');
+      assert.equal((await rpc(replies[1 - winner])).disposition, 'stale');
+      assert.deepEqual((await rpc()).pending, []);
+    } else {
+      const permDoc = await waitUntil(
+        () => {
+          const merged = mergeSessionDocFromMessages(dp.messages, roomId);
+          const json = merged.toJSON() as any;
+          const hist: any[] = Array.isArray(json.history) ? json.history : [];
+          const asst = hist.find((h) => h.role === 'assistant' && h.userTurnId === turnId);
+          const tc = asst?.items?.find(
+            (i: any) =>
+              i.type === 'tool_call' && i.permissionRequest && !i.permissionRequest.outcome
+          );
+          return tc
+            ? { merged, asstIdx: hist.indexOf(asst), itemIdx: asst.items.indexOf(tc) }
+            : null;
+        },
+        'pending permissionRequest emitted in Loro history',
+        25_000
+      );
 
+      const prevVv = permDoc.merged.oplogVersion();
+      const histList = permDoc.merged.getList('history');
+      const asstMap = histList.get(permDoc.asstIdx) as any;
+      const itemsList = asstMap.get('items');
+      const tcMap = itemsList.get(permDoc.itemIdx);
+      const existingPerm = tcMap.get('permissionRequest');
+      const existingObj =
+        typeof existingPerm?.toJSON === 'function' ? existingPerm.toJSON() : existingPerm;
+      tcMap.set('permissionRequest', {
+        ...existingObj,
+        outcome: { outcome: 'selected', optionId: 'allow-once' },
+      });
+      permDoc.merged.commit();
+      dp.sendUpdate(wsId, 'peer-perm', sessionRoom, {
+        kind: 'doc-update',
+        dataBase64: Buffer.from(permDoc.merged.export({ mode: 'update', from: prevVv })).toString(
+          'base64'
+        ),
+      });
+    }
     const finished = await waitUntil(
       () => {
         const merged = mergeSessionDocFromMessages(dp.messages, roomId);
         const json = merged.toJSON() as any;
         const hist: any[] = Array.isArray(json.history) ? json.history : [];
-        return hist.find((h) => h.role === 'assistant' && h.userTurnId === turnId && h.finished === true) ?? null;
+        return (
+          hist.find(
+            (h) => h.role === 'assistant' && h.userTurnId === turnId && h.finished === true
+          ) ?? null
+        );
       },
       'turn completes after permission approval',
       25_000
     );
     const reply = extractTextFromItems(finished.items);
-    assert.ok(reply.includes('Permission outcome=selected'), `unexpected permission reply: ${reply}`);
+    assert.ok(
+      reply.includes('Permission outcome=selected'),
+      `unexpected permission reply: ${reply}`
+    );
+    if (kind !== 'history') {
+      const tool = finished.items.find(
+        (i: any) => i.type === 'tool_call' && i.toolCallId === 'tc-perm-1'
+      );
+      assert.equal(tool.permissionRequest.outcome.optionId, 'allow-once');
+      if (kind === 'question') {
+        assert.equal(
+          tool.permissionRequest.outcome._meta.claudeCode.askUserQuestion.answers.Database,
+          'Postgres'
+        );
+        assert.ok(reply.includes('answer=Postgres'), 'the provider receives the form answer');
+      }
+    }
   } finally {
     dp.close();
     await daemon.stop();
   }
-});
+}
 
 test('05.3 Mid-turn cancel, message queue (mq) promotion, and cmd/archiveSession', async () => {
   const daemon = await startDaemon();

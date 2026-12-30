@@ -6523,6 +6523,8 @@
   "sessions.permission.position": "{{index}}/{{total}}",
   "sessions.permission.previous": "前のリクエスト",
   "sessions.permission.next": "次のリクエスト",
+  "sessions.permission.unavailable": "エージェントからリクエストを取得できませんでした。",
+  "sessions.permission.checking": "エージェントからのリクエストを待っています…",
   "sessions.permission.stop": "エージェントを停止",
   "sessions.permission.sendFailed": "回答がエージェントに届きませんでした。もう一度お試しください。",
   "sessions.permission.connecting": "ワークスペースに接続中…",
