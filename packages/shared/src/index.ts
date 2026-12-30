@@ -38,6 +38,7 @@ export * from './message-quote';
 export * from './bot-threads';
 export * from './bot-actions';
 export * from './bot-inbox';
+export * from './bot-inbox-domain';
 export * from './bot-inbox-flock';
 export * from './bot-question';
 export * from './bot-work-items';

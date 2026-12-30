@@ -504,6 +504,7 @@ import {
   type BotCollabAttachmentPort,
 } from '@/bot/bot-collab-attachments';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
+import { BotDomainCardService } from '@/bot/bot-domain-card-service';
 import { MemoryRepoService } from '@/memory';
 import { readBotWorkItemsForSession, readWorkspaceBotForSession } from '@/bot/bot-catalog';
 import {
@@ -1381,6 +1382,7 @@ export class MessageHandler {
   private sessionEditAndResendService: SessionEditAndResendService;
   private operationCoordinator: LodyOperationCoordinator;
   private botRuntime: BotRuntimeService;
+  private botDomainCards: BotDomainCardService;
   private memoryRepos: MemoryRepoService;
   private turnPostProcessingService: TurnPostProcessingService;
   private localProjectControlService: LocalProjectControlService;
@@ -5711,6 +5713,13 @@ export class MessageHandler {
         void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
       },
       resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
+    });
+    this.botDomainCards = new BotDomainCardService({
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      userId: this.userId,
+      manager: this.workspaceDocument,
+      logger: this.logger,
     });
     this.memoryRepos = new MemoryRepoService({
       repo: this.workspaceDocument.repo,
@@ -14606,6 +14615,16 @@ export class MessageHandler {
         await waitingStatus;
         resolved = true;
         resolving = false;
+        void this.botDomainCards
+          .settlePermissionInteraction({
+            sessionId,
+            interactionId: requestId,
+            outcome:
+              (effectiveOutcome as { outcome?: string }).outcome === 'cancelled'
+                ? 'cancelled'
+                : 'approved',
+          })
+          .catch(() => {});
         cleanup();
         this.getTonboHold().markActivity('permission-resolved');
 
@@ -14887,6 +14906,19 @@ export class MessageHandler {
       pendingRequests.set(requestId, wait);
       this.pendingPermissionRequests.set(sessionId, pendingRequests);
       permissionHold?.beginPermissionWait(requestId);
+      void this.workspaceDocument.repo
+        .getDocMeta(getSessionRoomId(sessionId))
+        .then((record) => {
+          const meta = record?.meta as SessionMeta | undefined;
+          const botId = meta?.bot?.botId;
+          if (!botId) return undefined;
+          return this.botDomainCards.syncPermissionRequest({
+            sessionId,
+            botId,
+            interactionId: requestId,
+          });
+        })
+        .catch(() => {});
       const waitingStatus = isAsyncAskUserQuestion
         ? Promise.resolve()
         : (async () => {
