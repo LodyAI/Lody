@@ -1,6 +1,6 @@
-//! Bounded read-only paging and change watching for local plaintext Roost conversations.
+//! Bounded paging and change watching for local plaintext Roost conversations.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lody_mobile_projection::roost_history::{ProjectedRoostEntry, RoostProjectionOptions};
@@ -24,12 +24,11 @@ use super::{
 };
 use crate::rooms::session_doc_id;
 use crate::roost_index_client::{
-    McTurnIndex, McTurnKind, next_index_ready, next_suppressed, read_biz_entries_batch,
-    read_roost_event_cursor, scan_turn_entries,
+    McTurnIndex, McTurnKind, advance_next_index, next_suppressed, read_biz_entries_batch,
+    read_index_header, read_roost_event_cursor, reset_derived_tables_and_cursor, scan_turn_entries,
 };
 use crate::roost_turns::{
-    LinkedTurnIds, authoritative_primaries, linked_turn_ids, project_entries,
-    read_linked_entry_turns,
+    LinkedTurnIds, linked_turn_ids, project_entries, read_linked_entry_turns,
 };
 use crate::rpc::roost_write::{is_hex_bytes, load_roost_writer_identity};
 use crate::session_sync_roost::RoostReadError;
@@ -127,52 +126,93 @@ async fn authorize_local_session(
     Ok(session)
 }
 
-async fn collect_batch_authoritative(
-    roost: &RoostHandle,
-    rows: Vec<(String, McTurnIndex)>,
-    local_owner_hex: Option<&str>,
-) -> Result<Vec<(String, McTurnIndex)>, RoostReadError> {
-    let candidates: Vec<(String, McTurnIndex)> = rows
-        .into_iter()
-        .filter(|(_, info)| info.kind == McTurnKind::Primary && !info.superseded)
-        .collect();
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut biz_ids = Vec::new();
-    let mut biz_seen = HashSet::new();
-    let mut supp_query_ids = Vec::new();
-    let mut supp_seen = HashSet::new();
-    for (tid, info) in &candidates {
-        let lower = tid.to_ascii_lowercase();
-        if supp_seen.insert(lower.clone()) {
-            supp_query_ids.push(lower);
+// The shared index admits only validated primaries, ordered by physical key.
+// For local plaintext the latest live candidate wins (pick_authoritative_primary_index).
+// Encrypted histories have different selection rules and cannot use this shortcut.
+#[derive(Default)]
+struct PrimarySelection {
+    winners: HashMap<String, Option<String>>,
+    extra_probes: usize,
+}
+
+impl PrimarySelection {
+    async fn select(
+        &mut self,
+        roost: &RoostHandle,
+        rows: &mut Vec<(String, McTurnIndex)>,
+    ) -> Result<Option<String>, RoostReadError> {
+        rows.retain(|(_, info)| info.kind == McTurnKind::Primary && !info.superseded);
+        let ids: Vec<_> = rows
+            .iter()
+            .filter_map(|(_, info)| info.business_id.as_ref())
+            .filter(|id| !self.winners.contains_key(*id))
+            .cloned()
+            .collect();
+        let mut groups = read_biz_entries_batch(roost, &ids).await?;
+        let mut check: HashSet<_> = rows.iter().map(|(key, _)| key.clone()).collect();
+        for group in groups.values_mut() {
+            group
+                .primary_turn_ids
+                .retain(|key| group.superseded_turn_ids.binary_search(key).is_err());
+            check.extend(group.primary_turn_ids.last().cloned());
         }
-        if let Some(biz) = info.business_id.as_ref().filter(|b| !b.is_empty())
-            && biz_seen.insert(biz.clone())
-        {
-            biz_ids.push(biz.clone());
-        }
-    }
-    if !biz_ids.is_empty() {
-        let biz_map = read_biz_entries_batch(roost, &biz_ids).await?;
-        for entry in biz_map.into_values() {
-            for tid in entry.primary_turn_ids {
-                let lower = tid.to_ascii_lowercase();
-                if supp_seen.insert(lower.clone()) {
-                    supp_query_ids.push(lower);
+        let mut suppressed =
+            next_suppressed(roost, &check.iter().cloned().collect::<Vec<_>>()).await?;
+        let mut fallback = Vec::new();
+        // Spend extra probes only if the newest is hidden. Keys on
+        // this scan page are already known even if another group consumed
+        // the budget for probes outside the page.
+        let mut extra = Vec::new();
+        for id in ids {
+            let Some(group) = groups.remove(&id) else {
+                continue;
+            };
+            let mut candidates = Vec::new();
+            for key in group.primary_turn_ids.into_iter().rev() {
+                if check.contains(&key) {
+                    if !suppressed.contains(&key) {
+                        candidates.push(key);
+                        break;
+                    }
+                } else {
+                    if self.extra_probes == NEXT_INDEX_LIMIT {
+                        break;
+                    }
+                    self.extra_probes += 1;
+                    extra.push(key.clone());
+                    candidates.push(key);
                 }
             }
+            fallback.push((id, candidates));
         }
+        if !extra.is_empty() {
+            suppressed.extend(next_suppressed(roost, &extra).await?);
+        }
+        for (id, candidates) in fallback {
+            let winner = candidates.into_iter().find(|key| !suppressed.contains(key));
+            self.winners.insert(id, winner);
+        }
+        let mut gap = None;
+        rows.retain(|(tid, info)| {
+            if gap.is_some() || suppressed.contains(tid) {
+                return false;
+            }
+            let Some(id) = &info.business_id else {
+                return true;
+            };
+            match self.winners.get(id).and_then(Option::as_ref) {
+                Some(winner) => winner == tid,
+                // A visible physical key without a verified winner means a
+                // missing index row or more hidden candidates than the probe
+                // budget permits. Preserve a cursor and never expose a loser.
+                None => {
+                    gap = Some(tid.clone());
+                    false
+                }
+            }
+        });
+        Ok(gap)
     }
-    let suppressed = next_suppressed(roost, &supp_query_ids).await?;
-    let opts = RoostProjectionOptions {
-        encrypted: false,
-        local_owner_hex: local_owner_hex.map(ToOwned::to_owned),
-        suppressed_turn_ids: suppressed,
-        authoritative_primary_by_business_id: None,
-    };
-    authoritative_primaries(roost, candidates, &opts).await
 }
 
 async fn project_batch(
@@ -220,12 +260,14 @@ async fn hot_page(
         .await
         .ok()
         .map(|(_, hex)| hex);
+    let mut selection = PrimarySelection::default();
     let mut scan_cursor = boundary.map(str::to_owned);
     let mut selected: Vec<(String, McTurnIndex)> = Vec::with_capacity(limit);
     let mut scanned = 0usize;
     let mut more = false;
     let mut partial = false;
     let mut continuation = None;
+    let mut gap = None;
 
     'batches: for batch_idx in 0..NEXT_MAX_BATCHES {
         let remaining_budget = NEXT_INDEX_LIMIT.saturating_sub(scanned);
@@ -242,7 +284,7 @@ async fn hot_page(
         let batch_limit = target
             .clamp(NEXT_SCAN_MIN, NEXT_SCAN_MAX)
             .min(remaining_budget);
-        let (rows, used_limit) =
+        let (mut rows, used_limit) =
             scan_turn_entries(roost, reverse, batch_limit, scan_cursor.as_deref()).await?;
         if rows.is_empty() {
             more = false;
@@ -258,9 +300,8 @@ async fn hot_page(
             break;
         }
 
-        let auth_rows =
-            collect_batch_authoritative(roost, rows, local_owner_hex.as_deref()).await?;
-        for row in auth_rows {
+        let unavailable = selection.select(roost, &mut rows).await?;
+        for row in rows {
             if selected.len() == limit {
                 more = true;
                 continuation = selected.last().map(|(k, _)| k.clone());
@@ -269,6 +310,17 @@ async fn hot_page(
             selected.push(row);
         }
 
+        if let Some(key) = unavailable {
+            partial = true;
+            more = true;
+            if selected.len() < limit {
+                continuation = Some(key.clone());
+                gap = Some(NextPrimary { key, entry: None });
+            } else {
+                continuation = selected.last().map(|(k, _)| k.clone());
+            }
+            break;
+        }
         if batch_exhausted {
             more = false;
             continuation = None;
@@ -290,7 +342,7 @@ async fn hot_page(
 
     if selected.is_empty() {
         return Ok(NextRoostPage {
-            entries: Vec::new(),
+            entries: gap.into_iter().collect(),
             scanned,
             more,
             continuation,
@@ -303,15 +355,15 @@ async fn hot_page(
     // each primary. Every state is relative to the original primary, so the
     // latest valid state wins independently of all older states.
     let mut primaries: Vec<_> = selected
-        .into_iter()
-        .map(|(key, info)| RoostPrimary::new(key, info.business_id))
+        .iter()
+        .map(|(key, info)| RoostPrimary::new(key.clone(), info.business_id.clone()))
         .collect();
     let mut linked = linked_turn_ids(roost, &primaries, &HashSet::new()).await?;
     let mut remaining = NEXT_BODY_LIMIT;
     let mut probe = None;
     let mut truncated = None;
     if let (Some(primary), Some(links)) = (primaries.first(), linked.first_mut())
-        && links.visible.len() >= NEXT_BODY_LIMIT
+        && links.visible.len() >= remaining
         && let Some(newest) = links.visible.pop()
     {
         // A long edit history can consume the entire body budget. Try the
@@ -346,44 +398,42 @@ async fn hot_page(
         linked.truncate(keep);
         more = true;
         partial = true;
+        gap = None;
         continuation = primaries.last().map(|p| p.turn_id.clone());
     }
     let mut projected = match probe {
         Some(recent) => recent,
         None => project_batch(roost, primaries, linked, local_owner_hex).await?,
     };
-    if let Some(key) = truncated
-        && !projected
-            .iter()
-            .any(|p| p.primary_turn_id == key && p.latest_state_turn_id.is_some())
-    {
-        // Missing, suppressed, or corrupt recent states cannot prove that
-        // the original text is current. Never substitute it for an edit.
-        // This primary consumed the entire budget. Keep its position and
-        // continuation so a damaged row does not block the conversation.
-        lody_telemetry::tracing::warn!(
-            scanned,
-            "Next Roost state not confirmed within page budget"
-        );
-        return Ok(NextRoostPage {
-            entries: vec![NextPrimary { key, entry: None }],
-            scanned,
-            more,
-            continuation,
-            partial: true,
-            revision,
-        });
-    }
     if reverse {
         projected.reverse();
     }
-    let entries = projected
-        .into_iter()
-        .map(|p| NextPrimary {
-            key: p.primary_turn_id,
-            entry: Some(p.entry),
-        })
-        .collect();
+    // Keep the expected physical positions even if a body is missing or
+    // no longer validates. A compact legacy turn may have two logical rows.
+    let mut entries = Vec::with_capacity(keep);
+    let mut projected = projected.into_iter().peekable();
+    for (key, info) in selected.into_iter().take(keep) {
+        let start = entries.len();
+        while let Some(row) = projected.next_if(|row| row.primary_turn_id == key) {
+            if row.business_id == info.business_id
+                && (truncated.as_ref() != Some(&key) || row.latest_state_turn_id.is_some())
+            {
+                entries.push(NextPrimary {
+                    key: row.primary_turn_id,
+                    entry: Some(row.entry),
+                });
+            }
+        }
+        if entries.len() == start {
+            partial = true;
+            lody_telemetry::tracing::warn!(
+                scanned,
+                "Next Roost primary not confirmed within page budget"
+            );
+            entries.push(NextPrimary { key, entry: None });
+        }
+    }
+    entries.extend(gap);
     Ok(NextRoostPage {
         entries,
         scanned,
@@ -394,10 +444,17 @@ async fn hot_page(
     })
 }
 
+// Only malformed derived data can use the bounded raw fallback. Access,
+// receive-halt and storage errors must escape intact.
+fn corrupt_index(err: &RoostReadError) -> bool {
+    matches!(err, RoostReadError::Port(e) if e.source.as_deref()
+        .is_some_and(|s| s.is::<crate::roost_index_client::CorruptIndex>()))
+}
+
 impl DesktopWindow {
-    /// Seeks straight to the latest page without building an index. An explicit
-    /// non-tail request needs the derived index for cross-page edits, suppression
-    /// and deduplication. Only that request may catch up a missing/stale index.
+    /// Reads the latest page via the derived index when ready or incrementally
+    /// caught up within a small budget, falling back to `cold_page` on fresh,
+    /// corrupt, or far-behind tails. Explicit non-tail requests still catch up.
     pub async fn next_roost_page(
         self: &Arc<Self>,
         ws: &WorkspaceId,
@@ -409,6 +466,9 @@ impl DesktopWindow {
         let boundary = validate_page_args(ws, sid, boundary, limit)?;
         let session = authorize_local_session(self, ws, sid).await?;
         let open = open_roost(self, &session).await?;
+        let is_tail = reverse && boundary.is_none();
+        let mut repair_guard = None;
+        let mut attempted_repair = false;
 
         for attempt in 0..NEXT_MAX_READ_ATTEMPTS {
             if attempt > 0 {
@@ -419,29 +479,65 @@ impl DesktopWindow {
             let rev_before = read_roost_event_cursor(&open.roost)
                 .await
                 .map_err(map_read_err)?;
-            let ready = next_index_ready(&open.roost).await.map_err(map_read_err)?;
-            if !ready && (!reverse || boundary.is_some()) {
-                if !reverse && boundary.is_none() {
-                    return Err(invalid_input("forward paging requires a cursor"));
-                }
-                open.catch_up().await.map_err(map_read_err)?;
-                continue;
-            }
-            let mut page = if ready {
-                hot_page(
-                    self,
-                    &open.roost,
-                    reverse,
-                    boundary.as_deref(),
-                    limit,
-                    rev_before,
-                )
-                .await
-                .map_err(map_read_err)?
-            } else {
-                cold_page(&open.roost, reverse, boundary.as_deref(), limit)
+            let indexed: Result<_, RoostReadError> = async {
+                if advance_next_index(&open.roost, rev_before).await? {
+                    return hot_page(
+                        self,
+                        &open.roost,
+                        reverse,
+                        boundary.as_deref(),
+                        limit,
+                        rev_before,
+                    )
                     .await
-                    .map_err(map_read_err)?
+                    .map(Some);
+                }
+                if !is_tail {
+                    if !reverse && boundary.is_none() {
+                        return Err(invalid_input("forward paging requires a cursor").into());
+                    }
+                    open.catch_up().await?;
+                }
+                Ok(None)
+            }
+            .await;
+            let mut page = match indexed {
+                Ok(Some(page)) => page,
+                Ok(None) if !is_tail => continue,
+                Err(err) if !corrupt_index(&err) || attempted_repair => {
+                    return Err(map_read_err(err));
+                }
+                Err(_) if !is_tail => {
+                    // Only explicit pagination may recover a corrupt secondary
+                    // row. Confirm it on another read and guard the reset by
+                    // the exact header so a concurrent repair always wins.
+                    authorize_local_plaintext_check(self, ws, sid).await?;
+                    if let Some(expected) = repair_guard.take() {
+                        attempted_repair = true;
+                        let reset = reset_derived_tables_and_cursor(&open.roost, false, expected)
+                            .await
+                            .map_err(map_read_err)?;
+                        lody_telemetry::tracing::warn!(
+                            committed = reset.is_some(),
+                            "Next history repairing damaged derived index"
+                        );
+                        if reset.is_some() {
+                            open.catch_up().await.map_err(map_read_err)?;
+                        }
+                    } else {
+                        repair_guard =
+                            Some(read_index_header(&open.roost).await.map_err(map_read_err)?);
+                    }
+                    continue;
+                }
+                Err(_) | Ok(None) => {
+                    if indexed.is_err() {
+                        lody_telemetry::tracing::warn!("Next history index corrupt on tail seek");
+                    }
+                    cold_page(&open.roost, reverse, boundary.as_deref(), limit)
+                        .await
+                        .map_err(map_read_err)?
+                }
             };
             authorize_local_plaintext_check(self, ws, sid).await?;
             let rev_after = read_roost_event_cursor(&open.roost)

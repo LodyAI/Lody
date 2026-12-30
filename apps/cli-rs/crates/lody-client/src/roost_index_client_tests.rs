@@ -18,6 +18,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 type OnSyncRoomsHook = Box<dyn Fn(&mut BTreeMap<(String, Vec<u8>), Vec<u8>>) + Send>;
+type OnBeforeCasHook = Box<dyn FnOnce(&mut BTreeMap<(String, Vec<u8>), Vec<u8>>) + Send>;
 
 struct MockRoostState {
     /// Ordered turns oldest-first (matching Roost chronological order).
@@ -26,12 +27,26 @@ struct MockRoostState {
     events: Vec<(u64, String)>,
     /// Local non-replicated index tables `(table, key) -> value`.
     index_tables: BTreeMap<(String, Vec<u8>), Vec<u8>>,
+    /// Recorded `(after, limit)` pairs issued via `RoostQuery::Events`.
+    event_queries: Vec<(u64, usize)>,
+    /// Number of `RoostCompareAndWriteIndex` attempts observed.
+    cas_writes: usize,
+    fail_cas_on: Option<usize>,
+    /// One-shot error injected on the next `RoostQuery::Events` request.
+    next_events_error: Option<RepoError>,
+    /// One-shot flag bumping the first event cursor in the next `Events` page to create a gap.
+    tamper_event_cursor_gap: bool,
+    empty_nonterminal_events: bool,
+    /// One-shot flag simulating a peer committing the same CAS changes first (returns `committed=false`).
+    simulate_peer_cas_win: bool,
     /// Optional simulated frame-budget cap for `RoostQuery::Events`.
     max_events_limit: Option<usize>,
     /// Optional simulated frame-budget cap for `RoostQuery::IndexScan`.
     max_scan_limit: Option<usize>,
     /// Optional hook executed during `ClientRequest::SyncRooms` to simulate concurrent writes.
     on_sync_rooms: Option<OnSyncRoomsHook>,
+    /// Optional one-shot hook executed immediately before the next CAS comparison.
+    on_before_cas: Option<OnBeforeCasHook>,
     /// Namespace name returned in `GetRemoteStatus` when `SyncRooms` is used.
     remote_status_namespace: Option<String>,
 }
@@ -42,9 +57,17 @@ impl MockRoostState {
             turns_oldest_first: Vec::new(),
             events: Vec::new(),
             index_tables: BTreeMap::new(),
+            event_queries: Vec::new(),
+            cas_writes: 0,
+            fail_cas_on: None,
+            next_events_error: None,
+            tamper_event_cursor_gap: false,
+            empty_nonterminal_events: false,
+            simulate_peer_cas_win: false,
             max_events_limit: None,
             max_scan_limit: None,
             on_sync_rooms: None,
+            on_before_cas: None,
             remote_status_namespace: None,
         }
     }
@@ -80,18 +103,33 @@ fn spawn_mock_roost_server(
             let reply = {
                 let mut st = state.lock();
                 match env.request {
+                    ClientRequest::RoostCompareAndWriteIndex { .. }
+                        if st.fail_cas_on == Some(st.cas_writes + 1) =>
+                    {
+                        st.fail_cas_on = None;
+                        ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Storage("interrupted split index commit".into()),
+                        }
+                    }
                     ClientRequest::RoostCompareAndWriteIndex {
                         expected, changes, ..
                     } => {
-                        let matched = expected.iter().all(|e| {
-                            let k = STANDARD.decode(&e.key_b64).unwrap_or_default();
-                            let exp_v = e
-                                .value_b64
-                                .as_deref()
-                                .map(|b| STANDARD.decode(b).unwrap_or_default());
-                            st.index_tables.get(&(e.table.clone(), k)) == exp_v.as_ref()
-                        });
-                        if matched {
+                        st.cas_writes += 1;
+                        if let Some(hook) = st.on_before_cas.take() {
+                            hook(&mut st.index_tables);
+                        }
+                        let peer_win = std::mem::take(&mut st.simulate_peer_cas_win);
+                        let matched = !peer_win
+                            && expected.iter().all(|e| {
+                                let k = STANDARD.decode(&e.key_b64).unwrap_or_default();
+                                let exp_v = e
+                                    .value_b64
+                                    .as_deref()
+                                    .map(|b| STANDARD.decode(b).unwrap_or_default());
+                                st.index_tables.get(&(e.table.clone(), k)) == exp_v.as_ref()
+                            });
+                        if matched || peer_win {
                             for ch in changes {
                                 let k = STANDARD.decode(&ch.key_b64).unwrap_or_default();
                                 match ch.value_b64 {
@@ -116,8 +154,14 @@ fn spawn_mock_roost_server(
                     ClientRequest::RoostRead { query, .. } => match query {
                         RoostQuery::Events { after, limit } => {
                             let after_u = after.parse::<u64>().unwrap_or(0);
+                            st.event_queries.push((after_u, limit));
                             let max_c = st.max_cursor();
-                            if after_u > max_c {
+                            if let Some(error) = st.next_events_error.take() {
+                                ServerMessage::Err {
+                                    req_id: env.req_id,
+                                    error,
+                                }
+                            } else if after_u > max_c {
                                 ServerMessage::Err {
                                     req_id: env.req_id,
                                     error: RepoError::InvalidPatch(
@@ -132,14 +176,23 @@ fn spawn_mock_roost_server(
                                     ),
                                 }
                             } else {
-                                let page: Vec<(u64, String)> = st
+                                let mut page: Vec<(u64, String)> = st
                                     .events
                                     .iter()
                                     .filter(|(c, _)| *c > after_u)
                                     .take(limit)
                                     .cloned()
                                     .collect();
+                                if std::mem::take(&mut st.tamper_event_cursor_gap)
+                                    && let Some(first) = page.first_mut()
+                                {
+                                    first.0 = first.0.saturating_add(1);
+                                }
                                 let next_c = page.last().map_or(after_u, |(c, _)| *c);
+                                let empty = std::mem::take(&mut st.empty_nonterminal_events);
+                                if empty {
+                                    page.clear();
+                                }
                                 let events: Vec<Value> = page
                                     .into_iter()
                                     .map(|(c, tid)| {
@@ -158,7 +211,7 @@ fn spawn_mock_roost_server(
                                             "data": {
                                                 "events": events,
                                                 "next_cursor": next_c.to_string(),
-                                                "has_more": next_c < max_c
+                                                "has_more": empty || next_c < max_c
                                             }
                                         }))
                                         .expect("events"),
@@ -1259,7 +1312,8 @@ async fn unretired_burned_primary_blocks_supp_drain_and_disp_preserves_deferred_
 }
 
 #[tokio::test]
-async fn next_index_ready_is_read_only_and_checks_plaintext_meta_and_cursor() {
+async fn next_index_ignores_incompatible_meta_without_rebuilding() {
+    let owner = "a".repeat(64);
     let state = Arc::new(Mutex::new(MockRoostState::new()));
     let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
     let ws = WorkspaceId("ws-next-ready".to_string());
@@ -1270,14 +1324,14 @@ async fn next_index_ready_is_read_only_and_checks_plaintext_meta_and_cursor() {
 
     {
         let mut st = state.lock();
-        // Prove neither `IndexScan` nor `Events` is ever issued by `next_index_ready`.
+        // Prove neither `IndexScan` nor `Events` is ever issued on invalid/fresh headers.
         st.max_scan_limit = Some(0);
         st.max_events_limit = Some(0);
-        st.push_turn(json!({ "turn_id": hex_tid(1) }));
-        st.push_turn(json!({ "turn_id": hex_tid(2) }));
+        st.push_turn(user_turn(&hex_tid(1), &owner, "u-1", "handled", "one"));
+        st.push_turn(user_turn(&hex_tid(2), &owner, "u-2", "handled", "two"));
     }
 
-    assert!(!next_index_ready(&roost).await.expect("missing meta"));
+    assert!(!advance_next_index(&roost, 2).await.expect("missing meta"));
     assert!(state.lock().index_tables.is_empty());
 
     let set_meta = |meta: McIndexMeta| {
@@ -1297,13 +1351,9 @@ async fn next_index_ready_is_read_only_and_checks_plaintext_meta_and_cursor() {
         generation: 7,
     };
     set_meta(valid.clone());
-    assert!(next_index_ready(&roost).await.expect("caught up"));
+    assert!(advance_next_index(&roost, 2).await.expect("caught up"));
 
     for bad in [
-        McIndexMeta {
-            event_cursor: 1,
-            ..valid.clone()
-        },
         McIndexMeta {
             event_cursor: 3,
             ..valid.clone()
@@ -1322,15 +1372,15 @@ async fn next_index_ready_is_read_only_and_checks_plaintext_meta_and_cursor() {
         },
         McIndexMeta {
             generation: 0,
-            ..valid
+            ..valid.clone()
         },
     ] {
         let expected = set_meta(bad);
-        assert!(!next_index_ready(&roost).await.expect("invalid meta"));
+        assert!(!advance_next_index(&roost, 2).await.expect("invalid meta"));
         assert_eq!(
             state.lock().index_tables.get(&meta_key),
             Some(&expected),
-            "next_index_ready must never reset or catch up meta"
+            "advance_next_index must never reset or overwrite invalid meta"
         );
     }
 
@@ -1339,8 +1389,22 @@ async fn next_index_ready_is_read_only_and_checks_plaintext_meta_and_cursor() {
         .lock()
         .index_tables
         .insert(meta_key.clone(), corrupt.clone());
-    assert!(!next_index_ready(&roost).await.expect("corrupt meta"));
+    assert!(!advance_next_index(&roost, 2).await.expect("corrupt meta"));
     assert_eq!(state.lock().index_tables.get(&meta_key), Some(&corrupt));
+
+    // A small lag on a valid plaintext header now advances incrementally without resetting.
+    state.lock().max_events_limit = None;
+    set_meta(McIndexMeta {
+        event_cursor: 1,
+        ..valid.clone()
+    });
+    assert!(advance_next_index(&roost, 2).await.expect("small lag"));
+    let meta: McIndexMeta = decode_index_json(
+        state.lock().index_tables.get(&meta_key).expect("meta"),
+        MC_IDX_META_TABLE,
+    )
+    .expect("decode meta");
+    assert_eq!((meta.event_cursor, meta.generation), (2, valid.generation));
 
     srv.abort();
 }
@@ -1397,5 +1461,476 @@ async fn next_suppressed_point_reads_without_scanning_supp_table() {
     .expect("point lookup");
     assert_eq!(result, HashSet::from([t1]));
 
+    srv.abort();
+}
+
+#[tokio::test]
+async fn advance_next_index_catches_up_incrementally_and_is_idempotent() {
+    let owner = "a".repeat(64);
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    let push_user = |st: &mut MockRoostState, i: u32| {
+        st.push_turn(user_turn(
+            &hex_tid(i),
+            &owner,
+            &format!("u-{i}"),
+            "handled",
+            &format!("m-{i}"),
+        ));
+    };
+    {
+        let mut st = state.lock();
+        push_user(&mut st, 1);
+        push_user(&mut st, 2);
+    }
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ws = WorkspaceId("ws-next-adv".to_string());
+    let sid = SessionId("s-next-adv".to_string());
+    let roost = client
+        .namespace(&ws.0, NamespaceConfig::default())
+        .roost(crate::rooms::session_roost_id(&ws, &sid));
+    let meta_key = (MC_IDX_META_TABLE.to_string(), MC_IDX_META_KEY.to_vec());
+    let read_meta = || -> McIndexMeta {
+        decode_index_json(
+            state.lock().index_tables.get(&meta_key).expect("meta"),
+            MC_IDX_META_TABLE,
+        )
+        .expect("meta json")
+    };
+    let seeded = ensure_client_roost_index_caught_up(&roost, false)
+        .await
+        .expect("seed");
+    let (t3, t4, t5) = (hex_tid(3), hex_tid(4), hex_tid(5));
+
+    // Single append (2 -> 3) then batch append + state edit (3 -> 5), never replaying from 0.
+    for (prev, target, batch) in [(2_u64, 3_u64, false), (3, 5, true)] {
+        {
+            let mut st = state.lock();
+            st.event_queries.clear();
+            st.cas_writes = 0;
+            if !batch {
+                push_user(&mut st, 3);
+            } else {
+                push_user(&mut st, 4);
+                st.push_turn(json!({
+                    "turn_id": t5, "owner": owner, "parents": [], "next_seq": 1,
+                    "sealed": true, "body_verified": true, "hash_verified": true,
+                    "content": {
+                        "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-3", "segmentId": format!("state:{t3}:{owner}:1") },
+                        "content": { "format": "lody-message-state", "version": 1, "primaryTurnId": t3, "patches": [{ "kind": "set", "path": [{ "key": "finished" }], "contentJson": "true" }] }
+                    }
+                }));
+            }
+        }
+        assert!(advance_next_index(&roost, target).await.expect("advance"));
+        let st = state.lock();
+        assert!(!st.event_queries.is_empty() && st.event_queries.iter().all(|(a, _)| *a >= prev));
+        assert!(st.cas_writes > 0);
+        assert!(st.index_tables.contains_key(&(
+            MC_IDX_TURN_TABLE.to_string(),
+            if batch { t4.as_bytes() } else { t3.as_bytes() }.to_vec()
+        )));
+        if batch {
+            let states: Vec<String> = decode_index_json(
+                st.index_tables
+                    .get(&(MC_IDX_STATE_TABLE.to_string(), t3.as_bytes().to_vec()))
+                    .expect("state row"),
+                MC_IDX_STATE_TABLE,
+            )
+            .expect("states");
+            assert_eq!(states, vec![t5.clone()]);
+        }
+        drop(st);
+        let meta = read_meta();
+        assert_eq!(
+            (
+                meta.event_cursor,
+                meta.generation,
+                meta.rebuilding,
+                meta.encrypted
+            ),
+            (target, seeded.generation, false, false)
+        );
+    }
+
+    state.lock().event_queries.clear();
+    state.lock().cas_writes = 0;
+    assert!(advance_next_index(&roost, 5).await.expect("idempotent"));
+    assert!(state.lock().event_queries.is_empty() && state.lock().cas_writes == 0);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn advance_next_index_bounds_gap_and_rejects_cross_generation_cas() {
+    let owner = "a".repeat(64);
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    let push_user = |st: &mut MockRoostState, i: u32| {
+        st.push_turn(user_turn(
+            &hex_tid(i),
+            &owner,
+            &format!("u-{i}"),
+            "handled",
+            &format!("m-{i}"),
+        ));
+    };
+    {
+        let mut st = state.lock();
+        for i in 1..=70_u32 {
+            push_user(&mut st, i);
+        }
+    }
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ws = WorkspaceId("ws-next-adv-gap".to_string());
+    let sid = SessionId("s-next-adv-gap".to_string());
+    let roost = client
+        .namespace(&ws.0, NamespaceConfig::default())
+        .roost(crate::rooms::session_roost_id(&ws, &sid));
+    let meta_key = (MC_IDX_META_TABLE.to_string(), MC_IDX_META_KEY.to_vec());
+    let meta_bytes = |cursor: u64, generation: u64, rebuilding: bool| {
+        encode_json_bytes(&McIndexMeta {
+            version: MC_IDX_VERSION,
+            encrypted: false,
+            event_cursor: cursor,
+            rebuilding,
+            generation,
+        })
+        .expect("meta")
+    };
+
+    // Gap 65 (> 64): refused with zero event reads, zero CAS writes, untouched meta.
+    let gap65 = meta_bytes(5, 42, false);
+    state
+        .lock()
+        .index_tables
+        .insert(meta_key.clone(), gap65.clone());
+    assert!(!advance_next_index(&roost, 70).await.expect("gap 65"));
+    assert!(state.lock().event_queries.is_empty() && state.lock().cas_writes == 0);
+    assert_eq!(state.lock().index_tables.get(&meta_key), Some(&gap65));
+
+    // Gap 64 (exact limit): advances from cursor 6 to 70 preserving generation.
+    state
+        .lock()
+        .index_tables
+        .insert(meta_key.clone(), meta_bytes(6, 42, false));
+    assert!(advance_next_index(&roost, 70).await.expect("gap 64"));
+    {
+        let st = state.lock();
+        assert!(!st.event_queries.is_empty() && st.event_queries.iter().all(|(a, _)| *a >= 6));
+        let meta: McIndexMeta = decode_index_json(
+            st.index_tables.get(&meta_key).expect("meta"),
+            MC_IDX_META_TABLE,
+        )
+        .expect("meta json");
+        assert_eq!(
+            (meta.event_cursor, meta.generation, meta.rebuilding),
+            (70, 42, false)
+        );
+    }
+
+    // Cross-generation CAS race: refuse to overwrite a newer generation installed before CAS.
+    let next_gen = meta_bytes(0, 43, true);
+    let (hook_key, hook_val) = (meta_key.clone(), next_gen.clone());
+    {
+        let mut st = state.lock();
+        push_user(&mut st, 71);
+        st.cas_writes = 0;
+        st.on_before_cas = Some(Box::new(move |tables| {
+            tables.insert(hook_key, hook_val);
+        }));
+    }
+    assert!(!advance_next_index(&roost, 71).await.expect("cross-gen"));
+    assert!(state.lock().cas_writes >= 1);
+    assert_eq!(state.lock().index_tables.get(&meta_key), Some(&next_gen));
+    srv.abort();
+}
+
+#[tokio::test]
+async fn advance_next_index_rejects_1500_supersedes_without_mutation_and_full_catch_up_completes() {
+    const SUPERSEDE_COUNT: u32 = 1500;
+
+    let owner = "c".repeat(64);
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    let t_sup_biz = hex_tid(1);
+    let t_keep = hex_tid(2000);
+    let t_sup = hex_tid(2001);
+
+    {
+        let mut st = state.lock();
+        st.push_turn(user_turn(&t_sup_biz, &owner, "u-sup", "handled", "old"));
+        st.push_turn(user_turn(&t_keep, &owner, "u-keep", "handled", "keep"));
+    }
+
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ws = WorkspaceId("ws-next-mega-sup".to_string());
+    let sid = SessionId("s-next-mega-sup".to_string());
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+
+    let before_meta = ensure_client_roost_index_caught_up(&roost, false)
+        .await
+        .expect("initial catch up");
+    assert_eq!(before_meta.event_cursor, 2);
+    assert_eq!(
+        visible_user_turns(&ns, &ws, &sid).await,
+        vec!["u-sup".to_string(), "u-keep".to_string()]
+    );
+
+    let targets: Vec<String> = (1..=SUPERSEDE_COUNT).map(hex_tid).collect();
+    let parents: Vec<Value> = targets
+        .iter()
+        .map(|id| json!({ "id": id, "hash": "f".repeat(64) }))
+        .collect();
+    let target_cursor = {
+        let mut st = state.lock();
+        st.push_turn(json!({
+            "turn_id": t_sup,
+            "owner": owner,
+            "parents": parents,
+            "next_seq": 1,
+            "sealed": true,
+            "body_verified": true,
+            "hash_verified": true,
+            "content": {
+                "lodyHistory": {
+                    "version": "1",
+                    "kind": "supersession",
+                    "businessId": "sup-mega",
+                    "segmentId": "supersession"
+                },
+                "content": {
+                    "version": "1",
+                    "supersedes": targets
+                }
+            }
+        }));
+        st.max_cursor()
+    };
+    assert_eq!(target_cursor, 3);
+
+    let before_tables = state.lock().index_tables.clone();
+    assert!(
+        !advance_next_index(&roost, target_cursor)
+            .await
+            .expect("oversized advance returns Ok(false)")
+    );
+    assert_eq!(
+        state.lock().index_tables,
+        before_tables,
+        "advance_next_index must leave meta and all data tables untouched on >499 dirty keys"
+    );
+
+    let after_meta = ensure_client_roost_index_caught_up(&roost, false)
+        .await
+        .expect("full catch up handles 1500 supersedes");
+    assert_eq!(after_meta.event_cursor, target_cursor);
+    assert_eq!(after_meta.generation, before_meta.generation);
+    assert!(!after_meta.rebuilding);
+    assert!(
+        advance_next_index(&roost, target_cursor)
+            .await
+            .expect("index ready")
+    );
+
+    assert_eq!(
+        visible_user_turns(&ns, &ws, &sid).await,
+        vec!["u-keep".to_string()]
+    );
+
+    let sample_tombstone = hex_tid(2);
+    let turns = read_turn_entries_batch(
+        &roost,
+        &[t_sup_biz.clone(), t_keep.clone(), sample_tombstone.clone()],
+    )
+    .await
+    .expect("read turn entries");
+    assert!(turns.get(&t_sup_biz).expect("sup_biz").superseded);
+    assert!(!turns.get(&t_keep).expect("keep").superseded);
+    let tomb = turns.get(&sample_tombstone).expect("tombstone");
+    assert_eq!(tomb.kind, McTurnKind::Tombstone);
+    assert!(tomb.superseded);
+
+    let biz = read_biz_entries_batch(&roost, &["u-sup".to_string(), "u-keep".to_string()])
+        .await
+        .expect("read biz entries");
+    assert_eq!(
+        biz.get("u-sup").expect("u-sup").superseded_turn_ids,
+        vec![t_sup_biz]
+    );
+    assert!(
+        biz.get("u-keep")
+            .expect("u-keep")
+            .superseded_turn_ids
+            .is_empty()
+    );
+
+    // Replay with an interruption after the first committed chunk. Until a
+    // repair succeeds even a reader at the previous cut cannot use it.
+    {
+        let mut st = state.lock();
+        st.index_tables = before_tables;
+        st.fail_cas_on = Some(st.cas_writes + 2);
+    }
+    assert!(
+        ensure_client_roost_index_caught_up(&roost, false)
+            .await
+            .is_err()
+    );
+    let interrupted: McIndexMeta = serde_json::from_slice(
+        &read_index_header(&roost)
+            .await
+            .expect("header")
+            .expect("fenced"),
+    )
+    .expect("valid marker");
+    assert!(interrupted.rebuilding);
+    assert_ne!(interrupted.generation, before_meta.generation);
+    assert!(
+        !advance_next_index(&roost, before_meta.event_cursor)
+            .await
+            .expect("old cut")
+    );
+    assert!(
+        !advance_next_index(&roost, target_cursor)
+            .await
+            .expect("new cut")
+    );
+    let repaired = ensure_client_roost_index_caught_up(&roost, false)
+        .await
+        .expect("recovered");
+    assert!(!repaired.rebuilding);
+    assert_eq!(repaired.event_cursor, target_cursor);
+    assert_eq!(visible_user_turns(&ns, &ws, &sid).await, vec!["u-keep"]);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn advance_next_index_propagates_errors_rejects_cursor_gap_and_handles_same_gen_cas() {
+    use loro_repo_client::loro_repo_types::RoostErrorKind;
+    let owner = "a".repeat(64);
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    for i in 1..=2_u32 {
+        state.lock().push_turn(user_turn(
+            &hex_tid(i),
+            &owner,
+            &format!("u-{i}"),
+            "handled",
+            &format!("m-{i}"),
+        ));
+    }
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ws = WorkspaceId("ws-next-adv-edge".to_string());
+    let sid = SessionId("s-next-adv-edge".to_string());
+    let roost = client
+        .namespace(&ws.0, NamespaceConfig::default())
+        .roost(crate::rooms::session_roost_id(&ws, &sid));
+    let seeded = ensure_client_roost_index_caught_up(&roost, false)
+        .await
+        .expect("seed");
+    for i in 3..=4_u32 {
+        state.lock().push_turn(user_turn(
+            &hex_tid(i),
+            &owner,
+            &format!("u-{i}"),
+            "handled",
+            &format!("m-{i}"),
+        ));
+    }
+    let before = state.lock().index_tables.clone();
+
+    // 1. One-shot Events errors propagate instead of falling back to Ok(false)/cold read.
+    for (label, injected, check) in [
+        (
+            "halted",
+            RepoError::ReceiveHalted {
+                namespace: ws.0.clone(),
+            },
+            (|e: &RoostReadError| matches!(e, RoostReadError::ReceiveHalted))
+                as fn(&RoostReadError) -> bool,
+        ),
+        (
+            "storage",
+            RepoError::Storage("disk io".into()),
+            |e| matches!(e, RoostReadError::Port(p) if p.kind == PortErrorKind::Internal),
+        ),
+        (
+            "unauthorized",
+            RepoError::RoostError {
+                kind: RoostErrorKind::Unauthorized,
+                message: "denied".into(),
+            },
+            |e| matches!(e, RoostReadError::Port(p) if p.kind == PortErrorKind::Forbidden),
+        ),
+    ] {
+        {
+            let mut st = state.lock();
+            st.cas_writes = 0;
+            st.next_events_error = Some(injected);
+        }
+        let err = advance_next_index(&roost, 4).await.expect_err(label);
+        assert!(check(&err), "{label}: {err:?}");
+        let st = state.lock();
+        assert!(st.cas_writes == 0 && st.index_tables == before, "{label}");
+    }
+
+    // 2. Tampered same-page event cursor gap -> Ok(false), index untouched.
+    {
+        let mut st = state.lock();
+        st.cas_writes = 0;
+        st.tamper_event_cursor_gap = true;
+    }
+    assert!(!advance_next_index(&roost, 4).await.expect("cursor gap"));
+    assert!(state.lock().cas_writes == 0 && state.lock().index_tables == before);
+
+    // A fallback to the explicit repair path must not accept the same gap,
+    // or certify an empty page which advertises a new high water mark.
+    state.lock().tamper_event_cursor_gap = true;
+    ensure_client_roost_index_caught_up(&roost, false)
+        .await
+        .expect_err("gap on repair");
+    state.lock().empty_nonterminal_events = true;
+    assert!(!advance_next_index(&roost, 4).await.expect("missing events"));
+    state.lock().empty_nonterminal_events = true;
+    ensure_client_roost_index_caught_up(&roost, false)
+        .await
+        .expect_err("empty nonterminal repair page");
+    assert_eq!(state.lock().index_tables, before);
+
+    // Neither a malformed changed id nor a missing changed turn can
+    // advance the checkpoint and permanently hide the update.
+    let original = state.lock().events.last().expect("event").1.clone();
+    for invalid in [String::new(), hex_tid(9999)] {
+        state.lock().events.last_mut().expect("event").1 = invalid;
+        assert!(
+            !advance_next_index(&roost, 4)
+                .await
+                .expect("unusable changed turn")
+        );
+        assert_eq!(state.lock().index_tables, before);
+    }
+    state.lock().events.last_mut().expect("event").1 = original;
+
+    // 3. Same-gen, same-target concurrent CAS won by peer -> no second write, Ok(true).
+    {
+        let mut st = state.lock();
+        st.cas_writes = 0;
+        st.simulate_peer_cas_win = true;
+    }
+    assert!(
+        advance_next_index(&roost, 4)
+            .await
+            .expect("same-gen peer win")
+    );
+    let st = state.lock();
+    assert_eq!(st.cas_writes, 1);
+    let meta: McIndexMeta = decode_index_json(
+        st.index_tables
+            .get(&(MC_IDX_META_TABLE.to_string(), MC_IDX_META_KEY.to_vec()))
+            .expect("meta"),
+        MC_IDX_META_TABLE,
+    )
+    .expect("meta json");
+    assert_eq!(
+        (meta.event_cursor, meta.generation, meta.rebuilding),
+        (4, seeded.generation, false)
+    );
     srv.abort();
 }

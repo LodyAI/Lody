@@ -16,7 +16,8 @@ Root `AGENTS.md` and [`apps/cli-rs/AGENTS.md`](../../../../AGENTS.md) also apply
 - A window refreshes on a `sealingHeld` transition. Suppress repeated identical hints per window, and forget them on lock, loss, attachment changes or lag. Always forward access loss and preserve shared access invalidation.
 - A structural Roost observation may name affected business ids only for a complete, contiguous event interval, including edits to surviving turns. Uncertain coverage, suppression changes and supersession require a structural refresh without ids.
 
-- A Next history tail read must seek directly to the newest locally visible messages. Keep the work bounded across batches, including subscriptions and acknowledgements. Defer index catch-up to operations that need the full index and expose incomplete coverage explicitly.
+- A Next history tail read must seek directly to the newest locally visible messages. It may advance an existing index by one contiguous event page in one atomic write. Bound work across batches, including subscriptions and acknowledgements. Defer full catch-up to explicit seeks or repairs and mark incomplete coverage.
+- Capture changed session IDs and their Meta revision together. Coalesce repeated changes by ID, include deletions and invalidate missing intervals on snapshot replacement or eviction.
 
 ## Single `E2eeAction` enum
 
