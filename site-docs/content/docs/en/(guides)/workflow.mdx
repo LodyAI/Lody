@@ -32,6 +32,8 @@ Run independent tasks side by side from the Home composer. Every GitHub and GitL
 - **Mix providers freely:** run Claude Code on an architectural refactor, Codex on unit tests, Antigravity on UI polish, and Kimi Code on docs — simultaneously in the same workspace.
 - **Orchestrate an Agent Team with `@role`:** when a task spans multiple repos, files, or implement-and-review passes, let one coordinator session delegate to specialized [Agent Roles](/docs/agent-roles) (`@fixer`, `@reviewer`, `@docs`). Child sessions fold under the parent with zero unread spam and automatically wake the coordinator with completion receipts (see [Multi-Agent Collaboration](/docs/agent-collaboration)).
 
+Looking for per-worktree port/database isolation scripts and a comparison against Conductor, T3 Code, and Orca? See [A mobile Conductor alternative for parallel Git worktrees](/blog/guides/mobile-conductor-alternative/).
+
 <SessionListPreview locale="en" />
 
 </Step>
@@ -149,7 +151,7 @@ Avoid reusing a finished session for unrelated work. Archiving it frees the mana
 
 ### What happens if my machine hits a provider quota limit mid-day?
 
-Turn on **Recover from capacity limits** under [Automations](/docs/automations) so Lody automatically resumes paused turns once capacity returns, or switch to another provider mid-session from the composer run-config menu (see [Sessions](/docs/session)).
+Turn on **Recover from capacity limits** under [Automations](/docs/automations/) so Lody automatically resumes paused turns once capacity returns, or switch to another provider mid-session from the composer run-config menu (see [Sessions](/docs/session/)). For a step-by-step walkthrough of handing off a stalled thread, see [Hit Claude Code's 5-hour limit? Switch to Codex or Antigravity](/blog/guides/switch-claude-code-codex-antigravity/).
 
 ## Next
 

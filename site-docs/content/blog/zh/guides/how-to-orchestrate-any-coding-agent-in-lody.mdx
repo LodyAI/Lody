@@ -7,6 +7,8 @@ tag: '指南'
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
 
+*最后核对：2026 年 12 月。*
+
 <figure className="guide-media">
   <video
     ref={playGuideWhenVisible}
@@ -78,6 +80,8 @@ Lody 通过 MCP 提供[会话调度工具](/zh/docs/session-orchestration/)。�
 每个修复都在自己的分支上。合并前，让主 Agent 把改动汇总到一个集成分支，跑一遍完整测试。
 
 如果任务之间有依赖，先完成大家都依赖的改动。如果只是想让另一个 Agent 接手做到一半的任务，可以[在当前对话里切换 Agent](/zh/blog/guides/switch-claude-code-codex-antigravity/)。
+
+更多主 Agent 协作模板——包括梳理 PR 与 Issue、跨仓库协同修复以及审查与修复循环——请看[多 Agent 协作指南](/zh/docs/agent-collaboration/)。
 
 [在 Lody 中试试](/zh/download/)
 
