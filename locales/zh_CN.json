@@ -8818,6 +8818,8 @@
   "workspace.projects.configureAgents": "配置 Agent",
   "workspace.projects.defaultMcp.editMachineDefaults": "编辑机器默认设置",
   "workspace.projects.defaultMcp.addConnection": "添加连接",
+  "workspace.projects.name": "名称",
+  "workspace.projects.renameFailed": "无法重命名项目",
   "settings.agentRoles.form.addAgentOnMachine": "在 {{machine}} 上添加 Agent",
   "settings.agentRoles.leaveTitle": "不保存并离开？",
   "settings.agentRoles.leaveDescription": "对此角色的更改将丢失。",

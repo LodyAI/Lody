@@ -8822,6 +8822,8 @@
   "workspace.projects.configureAgents": "エージェントを設定",
   "workspace.projects.defaultMcp.editMachineDefaults": "マシンのデフォルトを編集",
   "workspace.projects.defaultMcp.addConnection": "接続を追加",
+  "workspace.projects.name": "名前",
+  "workspace.projects.renameFailed": "プロジェクト名を変更できませんでした",
   "settings.agentRoles.form.addAgentOnMachine": "{{machine}} にエージェントを追加",
   "settings.agentRoles.leaveTitle": "保存せずに離れますか？",
   "settings.agentRoles.leaveDescription": "このロールへの変更は失われます。",

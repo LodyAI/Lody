@@ -8822,6 +8822,8 @@
   "workspace.projects.configureAgents": "Configurar agentes",
   "workspace.projects.defaultMcp.editMachineDefaults": "Editar valores predeterminados de la máquina",
   "workspace.projects.defaultMcp.addConnection": "Añadir conexión",
+  "workspace.projects.name": "Nombre",
+  "workspace.projects.renameFailed": "No se pudo cambiar el nombre del proyecto",
   "settings.agentRoles.form.addAgentOnMachine": "Añadir un agente en {{machine}}",
   "settings.agentRoles.leaveTitle": "¿Salir sin guardar?",
   "settings.agentRoles.leaveDescription": "Se perderán los cambios de este rol.",

@@ -8966,6 +8966,8 @@
   "workspace.projects.configureAgents": "Настроить агентов",
   "workspace.projects.defaultMcp.editMachineDefaults": "Изменить настройки машины по умолчанию",
   "workspace.projects.defaultMcp.addConnection": "Добавить подключение",
+  "workspace.projects.name": "Название",
+  "workspace.projects.renameFailed": "Не удалось переименовать проект",
   "settings.agentRoles.form.addAgentOnMachine": "Добавить агента на {{machine}}",
   "settings.agentRoles.leaveTitle": "Выйти без сохранения?",
   "settings.agentRoles.leaveDescription": "Изменения этой роли будут потеряны.",

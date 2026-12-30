@@ -438,6 +438,48 @@ fn select_project_workspaces(
     }
 }
 
+fn is_project_root(project: &LocalProjectRecord, canonical_root: &Path) -> bool {
+    std::fs::canonicalize(&project.root_path)
+        .map(|root| root == canonical_root)
+        .unwrap_or_else(|_| project.root_path == canonical_root)
+}
+
+/// The name an add without one leaves: the registered project's own, else the folder's.
+pub(crate) fn default_project_name(
+    store: &dyn ProjectStorePort,
+    root_path: &Path,
+) -> PortResult<String> {
+    let canonical = std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+    if let Some(project) = store
+        .list_projects()?
+        .into_iter()
+        .find(|project| is_project_root(project, &canonical))
+    {
+        return Ok(project.name);
+    }
+    Ok(root_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "project".to_string()))
+}
+
+pub(crate) fn rename_project(
+    deps: &DaemonDependencies,
+    workspace_id: &WorkspaceId,
+    local_project_id: &LocalProjectId,
+    name: &str,
+) -> PortResult<LocalProjectRecord> {
+    with_project_store(deps, workspace_id, |store| {
+        store.rename_project(local_project_id, name)
+    })?
+    .ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::NotFound,
+            format!("Local project not found: {}", local_project_id.0),
+        )
+    })
+}
+
 pub(crate) fn prepare_project_add(
     deps: &DaemonDependencies,
     root_path: &Path,
@@ -445,16 +487,15 @@ pub(crate) fn prepare_project_add(
 ) -> PortResult<PreparedProjectAdd> {
     let (local_project_id, name, canonical_root) = deps.worktree.prepare_project_root(root_path)?;
     let canonical_str = canonical_root.to_string_lossy().into_owned();
-    let already_registered = match deps.projects.list_projects() {
-        Ok(list) => list.iter().any(|p| {
-            p.project_id == local_project_id
-                || std::fs::canonicalize(&p.root_path)
-                    .map(|c| c == canonical_root)
-                    .unwrap_or_else(|_| p.root_path == canonical_root)
-        }),
-        Err(err) if err.kind == PortErrorKind::Unavailable => false,
+    let registered = match deps.projects.list_projects() {
+        Ok(list) => list
+            .into_iter()
+            .find(|p| p.project_id == local_project_id || is_project_root(p, &canonical_root)),
+        Err(err) if err.kind == PortErrorKind::Unavailable => None,
         Err(err) => return Err(err),
     };
+    let already_registered = registered.is_some();
+    let name = registered.map_or(name, |project| project.name);
     let inspection = inspect.then(|| deps.worktree.probe_local_project_member(&canonical_root));
     Ok(PreparedProjectAdd {
         local_project_id,
