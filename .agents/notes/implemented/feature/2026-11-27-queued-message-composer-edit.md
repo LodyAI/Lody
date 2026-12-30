@@ -24,7 +24,11 @@ ordinary draft.
   own draft and Role choice are stashed per Session and restored when the edit
   ends; the edit's run-config draft and Role choice use their own scope keyed by
   the row. Only one row is edited at a time.
-- **One write on Save.** Start writes `isEditing` and `editingStartedAt`, which
+- **Versioned rows.** The [owner protocol](../../../../apps/cli-rs/README.md#versioned-queue-operations)
+  checks both the source revision and a lease held by the editing runtime.
+  A lock visible in another window grants no authority. A conflicting save
+  remains local so that a concurrent claim cannot erase the replacement.
+- **One write on Save.** For legacy rows, Start writes `isEditing` and `editingStartedAt`, which
   the CLI already treats as a head-of-queue lock (`EDITING_LEASE_MS`). Content and
   configuration are written once on Save through the shared send admission
   (`acceptSessionUserTurn` with `queueReplace`), which records the human-input

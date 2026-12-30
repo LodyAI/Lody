@@ -44,10 +44,36 @@ cloud plane, `acceptOnCloudOrOwner` in `roost-session-bridge.ts` commits the sam
 input to that replica and tracks its upload; on the local plane the owner request below
 applies. The old [send journal removal](../simplification/2026-09-29-remove-session-send-journal.md)
 still applies as guidance: unprepared Blobs are still memory-only, and an
-uncertain guide is never replayed. The new retained record is limited to immutable
-ready Roost input and final attachment references.
+uncertain guide is never replayed. The retained record originally covered ready
+Roost input and final attachment references.
+
+## Versioned plaintext inputs
+
+For an existing Session on a [capable host](../../../../apps/cli-rs/README.md#versioned-queue-operations),
+the same local owner retains frozen direct sends, Steers, enqueues and saves on
+Loro and Roost. A local history write alone cannot reserve the version the host
+will run. Reusing admission order and Web Locks keeps both routes in one FIFO.
+The source retains the body until the exact revision is visible in the queue or
+in hydrated history with owner evidence. This also covers a synced decision
+arriving after an RPC timeout. New Sessions, local-only attachment references and
+encrypted sends keep their existing admission paths.
+
+[Stored inputs](../../../../packages/components/src/lib/session-input-storage.ts)
+use record v2 for bound operations and v1 for legacy input. Adding fields to v1
+would let older readers strip the binding and resend an ordinary Roost request.
+Putting both versions in the same IndexedDB range would break the old reader's
+entire workspace scan. A compound workspace key isolates v2 while both ranges
+share one transaction and admission counter. A new reader moves earlier v2 rows
+on the next checkpoint. Conflicting IDs across ranges retain both copies and
+stop only dependent work. [Acceptance tests](../../../../packages/components/tests/session-accepted-inputs.test.ts)
+exercise the old scan, mixed checkpoints, damaged commands and late evidence
+using a local IndexedDB implementation. Deployed clients can still have
+different upgrade schedules.
 
 ## Responsibilities and lifecycle
+
+The following describes the existing Roost acceptance route when the versioned
+owner protocol does not apply.
 
 1. Admission freezes account/workspace, source user, target, session/turn identity,
    content, input configuration and delivery intent. New routing metadata commits
@@ -267,7 +293,7 @@ On a packaged macOS arm64 test build of this repair, the tester reported improve
 after enabling Roost for a new conversation. This is qualitative manual evidence, not a
 measured latency bound.
 
-### Ordinary input in one owner request
+### Ordinary Roost acceptance in one owner request
 
 `sessionInputDispatch` v1 independently gates `accept_input_and_dispatch` and the
 optional `inputAcceptance.acceptAndDispatch` port. Ordinary sends refuse older
@@ -335,9 +361,8 @@ the handoff to pending and delivered authoritative rows. This establishes the
 presentation defect; it does not measure owner confirmation latency.
 The adjacent-spinner regression uses a fake clock to compare the actual Loro and
 local Roost rows: at 499 ms neither loads, at 500 ms both load, and an owner receipt
-removes loading while preserving the check through history handoff. Before the
-spinner change, the Loro case passed and the Roost case failed. A separate case
-covers error, retry, and a receipt before the retry timer expires. The confirmed Storybook
+removes loading while preserving the check through history handoff. A separate
+case covers a failure, retry and early receipt before the retry timer expires. The confirmed Storybook
 story shows no spinner. These checks do not measure packaged-app confirmation timing or
 production end-to-end latency.
 

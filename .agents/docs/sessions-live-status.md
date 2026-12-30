@@ -35,8 +35,10 @@ this page is the full text of the rules summarised there.
   `liveSessionStatuses` map), not `SessionMeta.status` / `lastRunningSeen`.
   Session meta status is durable/historical state and can be stale until a write
   lands; presence is the single source for "is working now". The meta dispatch
-  pointers (`latestUserMsgId` / `lastHandledUserMsgId` / `processingUserMsgId`)
-  are CLI dispatch mechanics and must not drive UI either — a stale meta plane
+  pointers (`latestUserMsgId`, `lastHandledUserMsgId`, `processingUserMsgId`)
+  and [owner markers](../../apps/cli-rs/README.md#upgrade-and-rollback)
+  (`queueActivation`, `processingOwnedInputId`) also belong to dispatch.
+  They cannot establish live activity. A stale meta plane
   once left finished conversations showing "Starting…" forever. The one
   frontend-derived activity state is the dispatched-but-not-started window,
   read from the trailing `pending`/`seen` user turn in session history via
@@ -87,13 +89,23 @@ this page is the full text of the rules summarised there.
   (busy-send queue routing) shares the SAME time-bounded pre-start signal, so a
   stalled dispatch no longer holds the composer in a busy state either.
 
+## Versioned input status
+
+The [input delivery draft](../../specs/session-input-delivery.md) separates
+storage and execution. The [shared reader](../../packages/shared/src/session-input-delivery.ts)
+joins a hydrated user row to its revision, claim, current head and owner receipt.
+The local draft remains visible while those facts arrive separately, even if a
+reply arrives first. An applied Steer belongs to its original assistant. A
+refused Steer can wait for ordinary execution. Unknown delivery stays distinct
+from either outcome. Presence continues to describe the live session.
+
 ## Stop and retained queue drafts
 
 Stop pauses existing queue rows without removing their content or adding them to model context.
 The queue keeps editing and removal, and offers Send while idle. The first queued row
 and paused drafts offer Interrupt & Send whenever the latest assistant is unfinished,
 including when native Steer is available. A normal row keeps its ID and position
-until daemon promotion. A missing cancellation reply leaves the action retryable.
+until daemon promotion. For legacy rows a missing cancellation reply leaves the action retryable. A [versioned transfer](../../apps/cli-rs/README.md#versioned-queue-operations) keeps its source revision and original target until the owner decides.
 The [owner handles cleanup and queue wakeup](../../apps/cli/src/session/README.md#dead-turns).
 Explicitly
 sending a paused row creates a fresh input with its frozen configuration; other paused rows stay
