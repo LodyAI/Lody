@@ -90,18 +90,18 @@ When opening a session, the UI picks the message to show and when to scroll back
 | UI need | SDK contract |
 | --- | --- |
 | Read once | `read(query, window)` returns a bounded result. Cancellation ends this wait only |
-| Keep visible | `observe(query, window)` returns a disposable handle. Listeners receive current state first, then the latest available window. `move(anchor)` changes position within that query. Changing filters or order starts a new query. `close()` is idempotent and ends callbacks |
+| Keep visible | `observe(query, window)` returns a disposable handle. Listeners receive current state first, then the latest available window. `move(window)` changes position within that query. Following an edge and staying on a row are distinct choices. Changing filters or order starts a new query. `close()` is idempotent and ends callbacks |
 | Submit intent | Use a role-specific operation such as `session.send(input)`. Merge echo, notifications, responses and reconciliation by business ID. For unknown outcomes the SDK checks the receipt. The service decides whether an operation can resume under [§4.4](#44-outcomes-errors-and-retries) |
 
-**Watch lifetime.** Components may share a watch only with identical connection, grant generation, purpose, query, projection, window and budget. Give each its own reference and split before scrolling independently. Cancel pending reads and close the watch on last release. On reconnection the SDK revalidates identity and restores visible windows at stable anchors. Old callbacks, pages and cursors cannot cross generations.
+**Watch lifetime.** Components may share a watch only with identical connection, grant generation, purpose, query, projection, window and budget. Distinct edit sources can share underlying reads at the service but cannot share watches containing folds, selection, echo or undo state. Give each its own reference and split before scrolling independently. Cancel pending reads and close the watch on last release. On reconnection the SDK revalidates identity and restores visible windows using their original positioning intent. Old callbacks, pages and cursors cannot cross generations.
 
-**Cross-language delivery.** Return a bounded window initially and on structural changes. For one changed row deliver only that row or the required fragment, optionally by stable SDK reference. Never copy the page across the bridge for every fragment or reimplement delta validation per binding. Keep only the latest pending display state for a slow UI. Deliver command results separately and prioritize mandatory clears over view callbacks.
+**Cross-language delivery.** Start from the version each listener actually took. Deliver a bounded window initially and on structural changes. For continuous updates deliver changed rows, contiguous fragments or references under the original grant. Keep one pending notice for a slow UI and coalesce changes when it takes the value. A UI showing “好” can take “的。” in one update. If two rows changed include both. Fall back to the current row or window when continuity is uncertain. Never copy the page across the bridge per fragment. Track consumption locally without extra wire acknowledgements. Deliver command results separately and prioritize mandatory clears.
 
 Desktop delivers Rust SDK results to TS through a restricted bridge. Swift and Kotlin use UniFFI. A thin client may embed the same library and trusted Web may use its unprivileged Wasm build. [§6.6](#66-cross-device-display) still governs remote display. In-process calls may skip serialization but enforce the same validation, cancellation and limits. Charge UI-side SDK buffers, language conversions and pending results to the renderer. The SDK holds no cloud credentials, Lody keys, complete documents or second durable outbox.
 
 ### 2.4 Sharing Rust with Web
 
-Build the calling SDK, service domain core and host adapters separately. The **SDK** connects to different personal services. The **service core** shares command decisions, authorization, query projections, delta production and recovery rules. The **host** provides storage, custody, network, clocks, system randomness, log output, scheduling and system interaction. Expose differences through the capability intersection in [§4.3](#43-types-and-capability-negotiation).
+Build the calling SDK, service domain core and host adapters separately. The **SDK** connects to different personal services. The **service core** shares command decisions, authorization, query projections, delta production and recovery rules. The **host** provides storage, custody, network, clocks, system randomness, log output, scheduling and system interaction. Storage adapters report commit evidence, definite failure or an unknown outcome. The core decides whether to report `saved` or resume. Expose differences through the capability intersection in [§4.3](#43-types-and-capability-negotiation).
 
 | Deployment | UI to service | Service and upstream owner |
 | --- | --- | --- |
@@ -130,13 +130,13 @@ Named requests go from the caller to the personal service. Host callbacks are li
 
 | Interface | Input or direction | Immediate outcome | Definition |
 | --- | --- | --- | --- |
-| `view/read` | Query and window, or watch and observed sequence | Item, page, range, loading state or refresh result | [Views §2.1](rust-app-server-views.md#21-methods-and-notifications) |
-| `view/watch` | Query, window and optional push limits | Initial result, `watchId` and effective limits at one cut | [Views §4.1](rust-app-server-views.md#41-create-replace-and-close) |
-| `view/changed` | Service → SDK, one-way | Applicable delta, range to reread or termination | [Views §4.2](rust-app-server-views.md#42-deltas-and-invalidations) |
+| `view/read` | Query and window (optional refresh on the first account directory page), or watch, observed sequence and baseline revision | Item, page, range, loading state or refresh result | [Views §2.1](rust-app-server-views.md#21-methods-and-notifications) |
+| `view/watch` | Query, window and optional push limits. Move by prior watch and new window | Initial result, `watchId` and effective limits at one cut | [Views §4.1](rust-app-server-views.md#41-create-replace-and-close) |
+| `view/changed` | Service → SDK, one-way | Applicable delta, window invalidation or watch termination | [Views §4.2](rust-app-server-views.md#42-deltas-and-invalidations) |
 | `view/ack` | SDK → service, one-way | Cumulative acknowledgement of applied deltas permits more pushes | [Views §4.3](rust-app-server-views.md#43-acknowledgement-and-recovery) |
 | `scope/invalidated` | Service → SDK, one-way control | Stop delivery and clear display data under the old grant | [§6.5](#65-offline-use-revocation-and-cleanup) |
 | `watch/close` | Watch identity | Releases this watch only | [Views §4.1](rust-app-server-views.md#41-create-replace-and-close) |
-| `call/cancel` | Request on this connection | Stops waiting. Check committed effects separately | [Views §2.1](rust-app-server-views.md#21-methods-and-notifications) |
+| `call/cancel` | Pending `view/read` on this connection | Request cancellation. The original read must still settle | [Views §2.1](rust-app-server-views.md#21-methods-and-notifications) |
 
 The following selectors are inputs to read or watch. [Views §6 Query catalog and definitions](rust-app-server-views.md#6-query-catalog-and-definitions) defines filters, order and lookup keys for each family.
 
@@ -156,11 +156,11 @@ The following selectors are inputs to read or watch. [Views §6 Query catalog an
 | `transport.watch()` | Adapter, this connection | Current value followed by changes | [§5.2](#52-ui-connection-to-the-personal-service) |
 | `transport.reconnect()` | Adapter, this connection | Coalesced attempt. Connection requires a successful handshake | [§5.2](#52-ui-connection-to-the-personal-service) |
 | `auth/start` | Installation, method and attempt | Next step in sign-in or registration | [§5.3](#53-startup-and-account) |
-| `auth/cancel` | Original attempt | Ends this attempt. Check the session after an uncertain exchange | [§5.3](#53-startup-and-account) |
+| `auth/cancel` | Original attempt | Ends this attempt. Check redemption only with evidence, otherwise preserve the unknown outcome | [§5.3](#53-startup-and-account) |
 | `auth/retry` | Current account recovery | Rechecks the account. Startup shows progress | [§5.3](#53-startup-and-account) |
 | `auth/signOut` | Current account generation | Invalidates the identity. Local and remote cleanup are separate | [§5.3](#53-startup-and-account) |
 | `workspace/select` | Window or navigation and workspace | Selects a target, including a locked one | [§5.4](#54-discovery-selection-and-creation) |
-| `workspace/create` | Account, mode, alias and original request | Tracks creation, payment, device setup and backup | [§5.4](#54-discovery-selection-and-creation) |
+| `workspace/create` | Account and creation inputs or original request to resume | Tracks creation, payment, device setup and backup | [§5.4](#54-discovery-selection-and-creation) |
 | `workspace/attach` | Connection, identity and workspace | Binds a limited scope and reports readiness | [§5.7](#57-attach-and-detach) |
 | `workspace/detach` | Existing attachment | Releases this attachment only | [§5.7](#57-attach-and-detach) |
 | `workspace/reconnect` | Explicit workspace | Starts or joins a check. Read workspace state for completion | [§5.8](#58-workspace-reconnection) |
@@ -178,7 +178,7 @@ The following selectors are inputs to read or watch. [Views §6 Query catalog an
 | `input/retry` | Original input ID | Resumes only missing steps with deduplication evidence | [§8.3](#83-reconciliation-and-retry) |
 | `input/abandon` | Original sender, target and input ID | Durably stops local redelivery. Remote outcome is independent | [§8.4](#84-stopping-local-redelivery) |
 | `queue/move` | Row and neighboring positions | Revalidated order | [§8.5](#85-queueing-editing-and-withdrawal) |
-| `queue/edit` | Row, edit lock and observed version | Lock or in-place save result | [§8.5](#85-queueing-editing-and-withdrawal) |
+| `queue/edit` | Row, edit lock, observed version and save operation ID | Lock or in-place save result | [§8.5](#85-queueing-editing-and-withdrawal) |
 | `queue/promote` | Selected row | Moves to history after checking idle, lock and pause state | [§8.5](#85-queueing-editing-and-withdrawal) |
 | `queue/withdraw` | Row and input ID | Machine confirms withdrawal, start or unknown | [§8.5](#85-queueing-editing-and-withdrawal) |
 | `turn/stop` | Expected turn or activity | Stop request and turn outcome are separate | [§8.6](#86-stop-steer-respond-and-delegate) |
@@ -191,7 +191,7 @@ The following selectors are inputs to read or watch. [Views §6 Query catalog an
 | `session/markRead` | Observed read position | Advances to that boundary only | [§9.3](#93-reading-naming-and-closing) |
 | `session/markUnread` | Selected item | Unread marker with activity time preserved | [§9.3](#93-reading-naming-and-closing) |
 | `session/acknowledgeFailure` | Original failure message | Acknowledges this failure only | [§9.3](#93-reading-naming-and-closing) |
-| `session/suggestTitle` | Session | Title candidate. Renaming requires confirmation | [§9.3](#93-reading-naming-and-closing) |
+| `session/suggestTitle` | Session, attempt ID and generate or cancel | Title candidate or that attempt’s cancellation result | [§9.3](#93-reading-naming-and-closing) |
 | `session/setTabClosed` | Tab and observed relationship | Shared tab state | [§9.3](#93-reading-naming-and-closing) |
 | `session/setCollaborationStopped` | Logical session tree | Per-machine setting and actual stop reported separately | [§9.3](#93-reading-naming-and-closing) |
 | `session/setParent` | Session and new parent or detach intent | Verified relationship | [§9.4](#94-sidebar-archive-and-delete) |
@@ -216,8 +216,8 @@ The following selectors are inputs to read or watch. [Views §6 Query catalog an
 | `automation/configure` | Session or tab and specific option | Independent settings | [§11.3](#113-schedules-and-automations) |
 | `automation/cancel` | Original wait ID | Cancels that wait and unsent continuation | [§11.3](#113-schedules-and-automations) |
 | `surface/update` | Window and visible sessions | Updates or clears time-limited visibility | [§12.1](#121-visibility-and-push) |
-| `push/register` | Trusted host, installation, account generation, channel and purpose | Registers a token or live activity and confirms its binding | [§12.1](#121-visibility-and-push) |
-| `push/unregister` | Trusted host and prior binding | Revokes the local binding and reports remote cleanup separately | [§12.1](#121-visibility-and-push) |
+| `push/register` | Trusted host, installation, account generation, channel, purpose and binding version | Registers a token or live activity and confirms its binding | [§12.1](#121-visibility-and-push) |
+| `push/unregister` | Trusted host and versioned prior binding | Revokes the local binding and reports remote cleanup separately | [§12.1](#121-visibility-and-push) |
 | `share/intake` | Trusted staging manifest and edit or send intent | Draft or outbox handoff | [§12.2](#122-receiving-and-publishing-shares) |
 | `share/publish` | Frozen selection and original request | Check upload, sealing and publication separately | [§12.2](#122-receiving-and-publishing-shares) |
 | `runtime/networkChanged` | Service host, instance and increasing version | Records a network hint. Connectivity needs verification | [§5.2](#52-ui-connection-to-the-personal-service) |
@@ -233,7 +233,7 @@ The following selectors are inputs to read or watch. [Views §6 Query catalog an
 | Boundary | Interfaces specified by responsibility | Definition |
 | --- | --- | --- |
 | Both peers | Verify credentials and negotiate role, version, capabilities and limits | [§5.1](#51-handshake-and-caller-eligibility) |
-| Display and personal host | Grant, renew, revoke, submit control-bound input and transfer approved device content | [§6.6](#66-cross-device-display) |
+| Display and personal host | Grant, renew, revoke, submit intents for visible targets and versions and transfer approved device content | [§6.6](#66-cross-device-display) |
 | Service → trusted host | Purpose-bound confirmation, credential entry, file selection, response and cancellation | [§6.1](#61-roles-and-reverse-requests) |
 | Workspace administration | Invites, links, applications, seats, members, transfer, rename, leave, deletion and account closure | [§5.5](#55-membership-and-workspace-lifetime) |
 | Devices and keys | Claim, confirm pairing, rotate keys, update devices, revoke, share, audit and recover | [§6.3](#63-control-operations-and-recovery) |
@@ -249,6 +249,7 @@ The following selectors are inputs to read or watch. [Views §6 Query catalog an
 | Dedicated channels | Terminals, tunnels, web annotations, device preview and control | [§11.2](#112-terminals-web-and-device-preview) |
 | Background work | Scheduled messages, pause, resume, cancel and per-item cleanup | [§11.3](#113-schedules-and-automations) |
 | Inbox and bots | Reminders, cards, bot requests, triggers, channels, memory and migration | [§11.4](#114-inbox-bots-and-memory) |
+| OS notifications | Trusted hosts pass incoming pushes to the personal service to verify recipient, expiry and summary | [§12.1](#121-visibility-and-push) |
 | OS sharing | Receive external content and deliver links, images or static copies | [§12.2](#122-receiving-and-publishing-shares) |
 | Data transfer | Local directories, export, import and cloud migration | [§12.3](#123-local-directories-transfer-and-cloud-migration) |
 | Installation host | Reset, binding repair, process handoff, exit and upgrade | [§12.6](#126-reset-shutdown-and-upgrade) |
@@ -309,9 +310,11 @@ Reads retrieve authorized state without subscribing or starting an agent. Watche
 | --- | --- | --- |
 | `Busy` | Overload rejected the request before execution | Bounded retry with backoff |
 | Definitive denial or conflict | A precondition failed | Keep input and reread the authorized target and revision. A changed payload on retry under the same identity must return a conflict |
-| `OutcomeUnknown` | Timeout, disconnect or reply loss leaves a sent write unresolved | Look up the original receipt with `view/read` before considering any retry |
+| `OutcomeUnknown` | Timeout, disconnect or reply loss leaves a sent write unresolved | Look up the original receipt with `view/read` (when available) before considering any retry |
 | Missing record, expired identity, changed machine owner or unavailable verification | Evidence remains insufficient | Keep the outcome unknown. Never recreate deleted history or expired identity. Use a new input ID only for a deliberate new send |
 | Owner verifies safe recovery | Original ID and content deduplicate, or the same state can be set again under still-valid conditions | Resume only missing steps. Other writes must not retry automatically |
+
+Reading the current value does not identify the writer. Only evidence from the owner tied to the original operation confirms its completion. Keep an unknown result when no receipt is available. Client-generated IDs and local serialization cannot supply upstream deduplication or version checks.
 
 After restart even the request ID may be missing. For work promised to survive restart, its owner retains original identity and required recovery evidence before the first effect. Outbox, pending workspace creations and installations each expose outstanding items within the currently authorized scope, including first sends before a session appears in the catalog. Reconcile by original ID without guessing from history. Mark limits for temporary preparation or uncertain retention and never promise recovery for those items.
 
@@ -327,15 +330,19 @@ Both control and content obey [Views §5.2 Message limits and flow control](rust
 
 ### 5.1 Handshake and caller eligibility
 
-Local clients use Unix sockets, Windows named pipes or in-process adapters. The handshake verifies credentials, protocol major version, role and capabilities and negotiates message and in-flight limits. Reject any required mismatch. The Electron bridge scopes access by window and isolates per-message serialization failures. Cross-device use also requires [§6.6 Cross-device display](#66-cross-device-display).
+Local clients use Unix sockets, Windows named pipes or in-process adapters. The handshake verifies credentials, protocol major version, role and capabilities and negotiates message and in-flight limits. Reject any required mismatch. Cross-device use also requires [§6.6 Cross-device display](#66-cross-device-display).
+
+Each window instance owns a logical connection even over a shared transport. The trusted bridge scopes access by source and preserves SDK request IDs throughout. Cancellation, notifications, acknowledgements and closure use the same ID space. An encoding failure before dispatch rejects just that request. Reconcile a failed write response by original operation. If a watch update cannot be encoded or delivered, invalidate or terminate the watch without silently skipping an update. If ordered delivery still fails, the port changes or the window reloads, close only that instance’s connection.
 
 ### 5.2 UI connection to the personal service
 
 | Adapter state | Permitted behavior |
 | --- | --- |
-| Connecting, reconnecting or disconnected | `transport.state()` gives current state and disconnect reason. `transport.watch()` starts with the current value and releases on close. The local network hint is online, offline or unknown. Live workspace state is unknown. A thin client clears its display. |
+| Connecting, reconnecting or disconnected | `transport.state()` gives current state and disconnect reason. `transport.watch()` starts with the current value and releases on close. The local network hint is online, offline or unknown. Live workspace state is unknown |
 | Service unreachable | The button invokes `transport.reconnect()` locally and coalesces concurrent requests. Never send that request over the broken connection. |
 | Connected | Report connected only after handshake. Recheck identity and target. Rebuild only needed attachments and watches. Report loss when the connection dies. |
+
+If the UI loses its service connection, replaces a port or misses an authorization control message, immediately hide and clear protected display results on that connection. Revalidate before delivery resumes. Follow deployment rules for unconfirmed input. During an upstream outage alone the local service may still verify offline access under [§6.5](#65-offline-use-revocation-and-cleanup).
 
 The host running the personal service reports network changes through `runtime/networkChanged` or an equivalent local callback. Include instance, increasing revision, foreground state, availability, interface type, constrained and metered hints. Accept only the latest revision for the instance. It can trigger rechecks or defer warming, never establish connectivity. A display device changing networks affects only its own connection.
 
@@ -346,14 +353,14 @@ The host running the personal service reports network changes through `runtime/n
 | Action | Scope and result |
 | --- | --- |
 | `auth/start` | Start supported sign-in or registration. Verification, resend and password reset requests report the next step. Sending mail does not sign the user in. Native resets finish on a trusted site. Distinguish unverified, denied, throttled and unsupported |
-| Callback and `auth/cancel` | Route OS and browser callbacks to the original installation channel and attempt only. Keep credentials out of ordinary views. Cancel only this attempt. After timeout check the session without repeating redemption |
+| Callback and `auth/cancel` | Route OS and browser callbacks to the original installation channel and attempt only. Keep credentials out of ordinary views. Cancel only this attempt. After a timeout check only with existing credentials or evidence specific to the attempt. If unverifiable keep the outcome unknown and end that attempt. Allow a fresh sign-in without redeeming the original code again |
 | `auth/signOut` or switch account | Invalidate the old generation immediately. Report local sign-out, credential clearing and remote cleanup separately. Late results cannot restore the previous identity |
 
 ### 5.4 Discovery, selection and creation
 
 **Directory discovery**
 
-Watch the workspace list on account recovery, even when empty. Foreground, network recovery and changes to either ordinary or encrypted membership invalidate it. Rust reconciles both sources and deduplicates by ID. Mark missing coverage and retain encrypted evidence. Stale refreshes cannot undo a local create, rename or departure. Pause in background and reconcile on return. Reestablish the foreground account watch with backoff independently of any workspace connection.
+Watch the directory on account recovery, even when empty. A first-page account directory `view/read` may request `refresh: true` without a workspace. Coalesce concurrent refreshes for that login and return verification progress or the latest result. Reject the option on continuation pages. Refresh neither signs in nor attaches a workspace. Foreground return, network recovery and membership changes also trigger reconciliation. Pause directory watches in the background and rebuild independently with backoff on return. Stale replies cannot undo a completed local create, rename or departure.
 
 **Selection and direct navigation**
 
@@ -361,7 +368,7 @@ Watch the workspace list on account recovery, even when empty. Foreground, netwo
 
 **Creation and recovery**
 
-`workspace/create` checks mode, slug availability, allowance and restrictions first. An exhausted allowance cannot block reconciliation of an earlier request. Report creation, payment, device preparation and backup separately. Rust persists the account, name, slug and original genesis for encrypted requests. Resume by request. Archiving hides it and suppresses auto-resume. Before deleting a confirmed pending request reconcile its original identity. Delete a created workspace through its owner. Drop a request directly only with proof of no reservation. Unknown outcomes and failed deletion retain the request and archive state.
+For new requests only, `workspace/create` checks creation flags, mode, slug availability and allowance. Reconcile a resumed attempt by original identity and request first. Its own slug or allowance consumption cannot block it. Still verify identity, mode and authority for the actual action. Report creation, payment, device preparation and backup separately. Rust persists the account, name, slug and original genesis for encrypted requests. Resume by request. Archiving hides it and suppresses auto-resume. Before deleting a confirmed pending request reconcile its original identity. Delete a created workspace through its owner. Drop a request directly only with proof of no reservation. Unknown outcomes and failed deletion retain the request and archive state.
 
 ### 5.5 Membership and workspace lifetime
 
@@ -392,14 +399,16 @@ Check actual Rust capabilities and blocking reasons per step. An adapter limited
 
 `workspace/attach` binds the connection, actual identity, workspace, engine and authorization generation. A purpose can only narrow that scope. `workspace/detach` releases only the caller’s attachment. Account admission can precede attachment. Opening a directory or attaching a workspace does not imply full sync. See [§7 Documents and sync](#7-documents-and-sync).
 
+**First key.** For a verified admitted device still missing the first key, allow a control-only reader attachment. While the user waits in the foreground, the service shares key reception by identity and workspace. Observe the mailbox or recheck with capped backoff when hints are unavailable. An empty mailbox is inconclusive. Ledger heads alone cannot signal arrival. Recheck admission and keys before opening content for remaining demand. Stop the corresponding task on access loss, account change or last release. Pause waiting driven by a backgrounded UI.
+
 ### 5.8 Workspace reconnection
 
-With the service reachable and permission to query and retry, call `workspace/reconnect({workspaceId})`. A `Display` submits intent only through an authorized control at the observed revision.
+With the service reachable and permission to query and retry, call `workspace/reconnect({workspaceId})`. A `Display` submits only authorized intents for a visible target at the observed revision.
 
 | Condition | Rust behavior |
 | --- | --- |
 | Detached | Refresh admission evidence only. A pending applicant can check again |
-| Attached | Recheck access, then repair authorized Meta and document connections still in use, including disconnected rooms under an online parent |
+| Attached | Recheck access. While waiting for the first key, check only control state and key reception. With content permission repair needed Meta and document connections, including disconnected rooms under an online parent |
 | Local-only, blocked or permanently closed | No network in local-only mode. Explain blocks. Never restart after permanent closure |
 
 A check cannot recreate the workspace, force full sync, replay commands or start pairing.
@@ -427,17 +436,20 @@ When a user joins a workspace on a phone, it should appear even on a desktop wit
 | Seats, entitlements, usage, push registration and cloud settings | Read authoritative values and verify each action's outcome. Keep the owners in [§10.2](#102-settings-owners-and-activation). Device preferences and machine settings stay with their owners | Request OS permissions, obtain the push identifier and open payment pages. Check outcomes on return |
 | Sessions, documents, attachments and execution | Obtain scoped short-lived credentials. Use the selected history store, Streams for sync and object storage for binary data. The authorized executor calls the model and reports execution results | Submit intent and watch `sessionState` and the history window. Convex does not relay each model fragment |
 
-**Shared service ports.** The personal service accesses hosted Convex or a self-hosted service through typed domain ports on `LodyControlBackend`. Keep public operation names and data structures in `packages/cloud-api`. Share request and result conversion, subscription management, credential renewal and error handling in Rust. Hosts adapt only transport, system custody and login interaction. Declare one-shot reads, continuous observation and side effects separately. Updating a cache cannot confirm a remote commit. Reconcile uncertain results under [§4.4](#44-outcomes-errors-and-retries).
+**Shared service ports.** The personal service accesses hosted Convex or a self-hosted service through typed domain ports on `LodyControlBackend`. Keep public contracts in `packages/cloud-api`. Share request and result mapping, subscription management, renewal and error handling in Rust. Hosts supply transport, system custody, login interaction and trusted deployment configuration. Auth, control, Streams, object and push endpoints may differ.
+
+**Deployment and identity.** Isolate credentials, subscriptions, visible caches and push bindings by deployment and login generation. Durable work retains its original deployment, account and operation identity. Reauthorize after sign-in before reconciliation or resumption. On endpoint changes stop old delivery first. Never replay across deployments or fall back to the default cloud.
 
 **Access boundary.** The UI, SDK and plugins have no direct workspace cloud connection, personal credentials or generic proxy for calling cloud functions by name. Executors keep their own machine identity. Local-only deployments never initialize or probe product cloud services. Local workspaces in a cloud build also work independently of cloud access.
 
 **Upstream watch lifetime**
 
-1. Share equivalent upstream reads by deployment endpoint, account and login generation, workspace, grant generation and visible fields, operation and normalized arguments. The foreground account owns its directory. Other watches follow visible views or background work and close on last release. Pending writes and authorization checks hold their own references.
-2. Leave no gap between initial results and notifications. For hints, subscribe before reconciling and coalesce changes during that read into another check. After reconnection, foreground return or missed events, catch up from verified state. Bind callbacks to the individual subscription. Discard old callbacks and superseded replies even if the same account immediately reopens with identical parameters. A one-shot source exposes verification time and refresh options without claiming live coverage. Apply [§6.5](#65-offline-use-revocation-and-cleanup) when continuity is lost.
-3. Request upstream pages or ranges. Only small bounded results may be read once and sliced. Unbounded sources require upstream paging or an explicit limitation. Never subscribe to an unbounded collection and trim it afterwards. Window closure, watch acknowledgements and successful upstream writes are independent facts.
+1. Share equivalent reads by deployment, account and login generation, workspace, grant generation, visible fields, operation and normalized arguments. The foreground account owns the directory. Visible views, outstanding work or active authorization scopes hold other reads until last release.
+2. Do not block the initial read on a live connection. When a source supports observation but cannot guarantee continuity from the initial snapshot, start the read and subscription together. Show verified results, reconcile any gap once subscribed and coalesce hints received during the read. After reconnect, foreground return or missed events catch up from verified state. Report live, refresh only or unavailable and last verification per source. Discard retired subscriptions and stale responses even on immediate reopen with identical arguments. Apply [§6.5](#65-offline-use-revocation-and-cleanup) when authorization evidence is insufficient.
+3. Use the login service's organization list for ordinary membership. A Convex membership fingerprint triggers revalidation. Verify encrypted membership separately. Merge by workspace ID and retain verified encryption status. Page summaries and fetch members separately. Report limited coverage on missing pages, truncation, dropped records or failed sources. Never infer departure, revocation or a downgrade to ordinary from these gaps.
+4. Only complete results with hard size limits may be read once and sliced. Other sources require targeted reads or consistent versioned pages. Report limitations instead of subscribing to unbounded data and trimming. Replace a list used for authorization only after checking completeness. Apply explicit targeted denials immediately.
 
-**Migration.** Switch one capability at a time. Compare old reads within their original authorization. Before taking over writes, retire the old entry, transfer pending operations and verify a single writer. If the new path fails, keep original business IDs and unresolved outcomes. Never fall back to the old writer for a second attempt. [§6.8](#68-standalone-web-cutover) covers standalone Web.
+**Migration.** Check actual upstream support per operation for single reads, observation, conditional writes, deduplication and receipts. Defer only actions missing required guarantees. Compare old reads within their original authorization. Before taking over writes, retire the old entry, transfer pending operations and verify a single writer. If the new path fails, keep original business IDs and unresolved outcomes. Never fall back to the old writer for a second attempt. [§6.8](#68-standalone-web-cutover) covers standalone Web.
 
 ## 6. Authorization, cryptography and security boundaries
 
@@ -446,9 +458,11 @@ When a user joins a workspace on a phone, it should appear even on a desktop wit
 | Role | Allowed operations and limits |
 | --- | --- |
 | Local window | Read views and submit commands under current rights. No key management. Static sharing is limited to published content |
-| Desktop host | Own OS interactions and the local Agent lifecycle. Ordinary calls have deadlines. System prompts may wait for an answer, cancellation or host replacement. Responses bypass work awaiting them |
+| Trusted host | Own OS interactions and permitted local Agent lifecycle actions. Ordinary calls have deadlines. System prompts may wait for an answer, cancellation or host replacement. Responses bypass work awaiting them |
 | Read-only diagnostics | Read approved diagnostics without taking over the host |
 | Runner | Bind source, execution context and actual user. Authorize targets separately. After a clean turn, finish follow-up work under the grant. Stop, exit or a new turn ends it. Calling another user’s private Bot grants no access to private chat |
+
+For a system interaction initiated by a window, the trusted host binds it to the original operation and source UI instance (desktop page, iOS scene or Android Activity). Recheck before opening and on reply. If the instance is destroyed, reloads or loses authority, cancel the interaction and discard late replies. Never route it to the focused window instead. Reconcile committed effects by original operation.
 
 **Encrypted workspace derivation rules take precedence.** For shared members only the active driving turn can derive work, and only on that machine. Descendants retain one non-derived, personally signed root and share at most 20 durable start reservations across restarts. Check member rights, machine sharing and all implicated projects at start and subsequent protected actions. For an owner on the same machine retain and revalidate the root signer. Recheck root authority before owner cross-machine dispatch and retain the machine signature path. Runner behavior, plugin tools, continuation and steer fallback cannot override these restrictions.
 
@@ -508,6 +522,8 @@ Expose account vault, coverage and events before opening a workspace. Distinguis
 2. Pending choices and version hints grant no access. Combine effective grants and apply inheritance for direct tabs and side chats. Read access includes history and permitted Turn Diff. It grants no execution, management, terminal, file write or machine-wide file rights.
 3. Reading registered roots or live Diff in ordinary workspaces requires separate scope confirmation by the owner unless already covered by machine rights. Existing shares never expand automatically. Follow [session access](session-access.md) and [V3](code-collab-v3.md).
 
+Recheck grants even when content stays unchanged. Track ordinary machine, project and session visibility. Track encrypted ledger and machine sharing policy separately. Policy versions can change independently of the ledger. On a version hint verify the latest policy under current device identity, machine generation and existing rules before recomputing inheritance. An account summary alone grants no access.
+
 The service filters history and references per viewer. Existing workspaces share content keys. Members holding those keys have no guarantee of per-session cryptographic isolation.
 
 ### 6.5 Offline use, revocation and cleanup
@@ -516,13 +532,16 @@ The service filters history and references per viewer. Existing workspaces share
 
 The SDK and binding immediately hide and clear affected pages, one-shot results, content references and pending deltas. Cancel old watches. Control can precede the initial result. Exclude old callbacks until all in-flight deliveries drain. Close that connection if tracking would exceed its limit. Only revalidation can open a new scope. Clearing a display never authorizes deletion of durable local data. Disconnection and offline retention follow deployment rules.
 
+One-shot results can remain visible. Share authorization checks by scope independently of content watches until invalidation or disconnection. For one-shot authority recheck before the existing grant expires and invalidate if renewal fails. The service may retire scopes early to bound usage. The SDK must withhold protected results lacking a valid scope.
+
 **Offline and cleanup.** Local folders belong to the local machine identity across sign-in changes. Preserve verified local admission for ordinary and encrypted workspaces separately. Only the specified latest-ledger outage permits existing remote machine windows of 24 hours for same-member reads, four hours for same-member execution and 15 minutes for other members, still subject to sharing policy. Failures never renew these windows. Stop on explicit denial or untrusted evidence. Restart requires online revalidation. This exception grants no display access.
 
 | Event | Required behavior |
 | --- | --- |
 | Lody lock, scope closure, logout, cache cleanup or temporary failure | Invalidate affected in-flight results. Keep identities and uncertain operations held by the service |
-| Missed authorization event or missing list item | Suspend delivery and reverify after lost events. Absence from a list alone cannot establish revocation |
-| Confirmed revocation | A ledger verified locally from pinned genesis explicitly removes the member or revokes the device, or the original device credentials receive a matching typed denial under that account. Immediately end that identity’s access and display grants. Pairing again does not inherit them |
+| Interrupted grant evidence | When continuous verification is required and evidence is insufficient, pause affected delivery and recheck. Losing optional ledger hints does not invalidate existing evidence or trigger polling. A missing list entry cannot confirm revocation |
+| Narrower ordinary grants or shares | On confirmed denial immediately end affected and inherited access. Durably invalidate stale admission caches across restart and offline fallback until newer authorization. This does not justify clearing device keys |
+| Confirmed encrypted member or device revocation | A ledger verified locally from pinned genesis explicitly removes the member or revokes the device, or the original device credentials receive a matching typed denial under that account. Immediately end that identity’s access and display grants. Pairing again does not inherit them |
 
 Isolate and drain by original account, workspace, genesis and device identity. Treat indexes and plugin-private data like their sources. Follow each host’s custody rules for terminal markers, deletion scope, key retention and replacement timing. Resume interrupted cleanup without letting old callbacks affect a new identity. Other workspaces stay available.
 
@@ -543,8 +562,8 @@ Isolate and drain by original account, workspace, genesis and device identity. T
 
 #### 6.6.3 Controls, input and files
 
-- `Display` can only observe granted views, submit intents bound to visible controls, targets and versions, and reconcile its own actions. Separately grant copying, import, export, writing and execution. No management connections, machine RPC, arbitrary paths, host takeover or identity confirmation. Intersect the grant with current rights at every delivery and execution. Device pairing, disclosure of secrets and changes to admission or grant expansion require trusted host confirmation.
-- Negotiate control versions, viewport, pixel format, language, time zone, accessibility, inputs and resource limits. Return bounded controls, text and media regions. Actions identify element, resource, current view identity and observed version. A click cannot land on a different row after reorder. Echo keys, drag and composition locally. Never replay raw events. Restore focus and selection by stable positions. The display protocol delivers no executable scripts to renderers. Enable only actions the control set can perform losslessly.
+- `Display` can only observe granted views, submit authorized intents bound to visible targets and versions, and reconcile its own actions. Separately grant copying, import, export, writing and execution. No management connections, machine RPC, arbitrary paths, host takeover or identity confirmation. Intersect the grant with current rights at every delivery and execution. Device pairing, disclosure of secrets and changes to admission or grant expansion require trusted host confirmation.
+- Built-in screens reuse bounded SDK views and typed actions. Keep layout, language, accessibility, input composition and focus local. The service checks the current view, visible target, permitted action and observed version. A stale click must never hit another row after reorder. Submit intents without replaying keys, drag or composition. Only dynamic plugins negotiate [host controls](workspace-plugins.md#31-registration-and-native-ui). Enable only lossless actions when controls are missing. The display protocol delivers no executable scripts.
 - File grants name device, direction, version and purpose. After picking a file on the display, confirm transfer to the personal host, then stream. Only a validated, stored file can be referenced. Downloads go to a user-selected destination after completion. Permission to read a host file grants no transfer to a display or executor. Clipboard, camera, microphone and browser require the corresponding gesture and system permission. Cache cleanup cannot erase user files or guarantee removal from the system clipboard.
 
 ### 6.7 Local custody handoff
@@ -562,10 +581,12 @@ The goal is to open a Web workspace without a desktop or phone online. The servi
 | Capability | Evidence required from the host and service |
 | --- | --- |
 | Identity and custody | Pages and plugins can only read projections and submit intent through authorized operations. The service alone holds identity and upstream credentials, with dedicated adapters for protected storage and user confirmation. Verify same-origin authority boundaries, device admission, recovery, revocation and custody failures. A worker, a non-exportable key or successful login cannot prove isolation |
-| Storage and tabs | Use browser storage with transactional recovery for documents, indexes, pending inputs and receipts. Isolate deployment, installation and storage partition, account and workspace. Allow one writer per replica. Other tabs connect to that owner or explicitly wait. Verify retirement before takeover. Never interpret quota, read-only access, eviction or loss as a successful save, empty store or plaintext workspace |
+| Storage and tabs | Persist and recover documents, pending inputs and receipts transactionally. Rebuildable indexes can be discarded. Isolate deployment, installation and storage partition, account and workspace. Allow one writer per replica. Other tabs connect to the owner or wait with cancellation and a deadline, then report contention. Suspension or timeout never proves retirement. Verify it before takeover. Never interpret quota, read-only access, eviction or loss as a successful save, empty store or plaintext workspace |
 | Network and execution | Use browser-supported HTTP and WebSocket adapters for the services in [§5.9](#59-convex-and-cloud-responsibilities). Verify login renewal, cross-origin rules, Streams catch-up, chunked objects and remote dispatch. Deliver only to authorized machines. Limit capabilities on failure and never hand credentials to the page to forward requests |
 | Interruption and recovery | Suspension or termination can occur at any step. Saving must not depend on unload handlers. Report `saved` only after a committed transaction provides recovery evidence, with local retention limits made clear. On reopen verify identity and exclusive ownership before looking up original receipts and rebuilding watches. Handed-off execution may continue. Do not promise local delivery after closing the page |
 | Memory | The page and dedicated worker share the 32 MB peak limit, including Wasm linear memory, bridge copies and caches. Reduce capabilities or offer display mode only if it cannot fit. Running service code does not exempt a worker from this budget |
+
+**Recovery passwords.** The default Argon2id operation in the [recovery vault](e2ee/recovery-vault.md) requires 64 MiB, exceeding the entire renderer budget. The candidate standalone Wasm host cannot offer creation or unlock with this default profile. A capable native personal service performs these steps on the trusted side with the original parameters. Never lower them, pass passwords to a page or delegate the work to the cloud.
 
 For example, an admitted standalone host watches only `sessionState` and the history tail on opening a session. The worker service saves and dispatches input. Remote output syncs to the service and the SDK applies visible deltas. After closing the tab during submission, check `inputReceipt` on reopen to distinguish pending and established handoff. An unknown outcome forbids resubmission. Web needs no separate send, subscription or write interface.
 
@@ -578,6 +599,8 @@ This proposes replacing the approved standalone Web path in [personal custody](e
 **Per-installation handoff**
 
 Hand over each **browser installation and storage partition, account and workspace** separately. For both ordinary and encrypted workspaces, sign the same account into a desktop or native personal service and prove it can open the same workspace and read original content. For encrypted workspaces also verify device admission, genesis and usable keys. If the browser is the sole admitted device, use it while still available to approve a new personal device through the existing flow or complete independent recovery with a recovery file, passkey or recovery password on a supported host. Never move the non-exportable browser KEK.
+
+Before cutover check the original installation and account for pending recovery, vault replacement and creation. Include creations with only a request ID even when there is no workspace or device record. Resume or explicitly abandon them under existing rules. Retain the original entry for unsettled scopes. For each workspace, isolated from old storage, preflight the actual channel, display grant and permitted actions in the target browser against the replacement host. Do not activate a second writer. Where a recovery password is the only path, demonstrate recovery on that host. Defer both cutover and old device retirement if either check fails.
 
 First stop new writes in all old tabs and background workers for that scope. Under current rights drain or explicitly resolve unsynced edits, pending approvals and inputs bound to the previous identity. The service checks final progress and the replacement path. Persist handover and disable old writes for that scope. Resume interrupted transitions at the recorded step. When an offline browser returns, first identify old local state and preserve the original client's completion path for that installation. Another browser's success, an empty vault, inactivity or page upgrade cannot establish completion. Apply existing custody rules to revocation and uncertain identity. Migration cannot restore authority.
 
@@ -605,7 +628,11 @@ Separate login, invitation landing, billing and published static sharing pages r
 
 **Edit targeting and conflicts**
 
-Edits carry original operation identity, document and stable target, base version, selection and replacement. Echo immediately. Rust orders dependent edits of an object. It may combine adjacent input while acknowledging each item. Independent writers have distinct Loro peers. Transform only when location and intent remain provable. On conflict retain input. Other stores keep their conditional write rules.
+Edits carry edit source, original operation identity, document and stable target, base version, selection and replacement. Echo immediately. Rust orders dependent edits of an object. It may combine adjacent input while acknowledging each item. Independent writers have distinct Loro peers. Transform only when location and intent remain provable. On conflict retain input. Other stores keep their conditional write rules.
+
+**Retiring local echo.** On initial read, refresh, reopen and in `meta` for relevant deltas the editing view identifies this source's operations included in the current revision by ID or equivalent gap-free progress. Reconcile only bounded pending inputs. The SDK updates the window and retires those echoes atomically. Identical peer text, a write response or a delta acknowledgement cannot prove inclusion. Without evidence keep uncertain input as a separate draft and reconcile the original operation without overlaying it again.
+
+**Tracking positions.** The service resolves stable selections and comment anchors against the same content revision, returning only positions in the visible slice or lookup information. Defer positioning and request the relevant slice on a version mismatch. Mark deleted targets detached. Never relocate a comment to new content at the same offset.
 
 **Durability and sync progress**
 
@@ -651,7 +678,7 @@ First `input/submit` can include reserved session ID, execution choices and Role
 
 ### 8.3 Reconciliation and retry
 
-Under [§4.4 Outcomes, errors and retries](#44-outcomes-errors-and-retries), use `view/read` to look up `inputReceipt` by original workspace, target, verified caller and input ID. Without evidence the outcome remains unknown.
+Under [§4.4 Outcomes, errors and retries](#44-outcomes-errors-and-retries), use `view/read` to look up `inputReceipt` by original workspace, target, verified caller and input ID. Without evidence the outcome remains unknown. Within a declared retention period the original list also exposes locators for recently completed inputs even after outbox cleanup. No second body copy is needed.
 
 `inputReceipt` also reports what Rust can safely do next. Wait, correct and submit anew, or continue the original. `input/retry` resumes missing stages including dispatch or wake only while both original and deduplication evidence remain. Rechecking a receipt, removing a local placeholder or releasing a view cannot dispatch, discard the only copy or unblock later inputs.
 
@@ -670,7 +697,7 @@ The shared queue owns pending drafts. Turning the page cannot establish that a r
 | Action | Request and checks | Completion condition |
 | --- | --- | --- |
 | `queue/move` | Supply row ID and neighboring position | Use the revalidated row position |
-| `queue/edit` | Acquire, renew or release the row lock. Revalidate it on save. A valid lock prevents promotion | Preserve row, position and input ID. Update author and applicable signatures only when content changes |
+| `queue/edit` | Acquire, renew or release the row lock. Revalidate it on save. A valid lock prevents promotion | Preserve row, position and input ID. Update author and applicable signatures only when content changes. Reconcile each save by its own operation ID and return the stored version. After promotion check the version actually taken. Keep the edit draft if unproven |
 | `queue/promote` | Check target row, idle state, lock and pause status. Recheck a changed head. Wake requests can take only eligible rows | Remove the row only after promotion to history succeeds |
 | `queue/withdraw` | Identify row and input ID. The machine decides for remote work that can start automatically | Report withdrawn, started or unconfirmed. Local removal or sync alone cannot prove withdrawal |
 
@@ -682,7 +709,7 @@ The shared queue owns pending drafts. Turning the page cannot establish that a r
 
 - Stop pauses existing drafts. Explicitly resending a paused item uses a new ID.
 - Interrupt and send preserves queue state. It neither pauses the queue nor reactivates paused items.
-- Steering distinguishes applied, definitely not applied and unknown. Only definite non-application permits a new turn for an ordinary user. Never replay an uncertain steer. Cross-machine Agent delegation has a narrow exception. If the executor has not taken over recovery and input is still pending adoption, ordinary dispatch may take over with a risk of duplicate execution after a lost reply.
+- Steering distinguishes applied, definitely not applied and unknown. An ordinary user may follow up under the original input ID only after confirming non-application, absence of recovery ownership by the executor and an allowed fallback. Never resubmit after takeover or on uncertainty. Cross-machine Agent delegation has a narrow exception. If the executor has not taken over recovery and input is still pending adoption, ordinary dispatch may take over with a risk of duplicate execution after a lost reply.
 
 **Responses**
 
@@ -697,6 +724,8 @@ Look up each batch target by requesting session and `operationId`. Admission can
 ### 9.1 Readiness and target
 
 `sessionState(sessionId)` is independent of the history page. Rust reports the current target, separate history, control and send readiness, live presence, unfinished turn, inputs awaiting takeover, allowed actions and blocking reasons separately. Without live evidence do not display running. Allow Stop for a controllable unfinished turn and queue ordinary follow-ups behind it. Steer also requires a live target and capability. `session/retrySync` restores only the original target's session and history, never resubmitting an input. Verify Agent switch support at the target. A pending switch pins the machine and provider. While unresolved do not send, resume or steer on the previous Agent.
+
+**Recovery for visible sessions.** While a foreground view still watches a session, the personal service coalesces recovery for that target. Keep retrying transient stream outages with backoff capped at 30 seconds on mobile. Pause retries driven by that UI in the background and recheck immediately once on foreground return. Timers cannot override explicit closure, revocation, protocol mismatch, overflow or restart protection. Follow the corresponding recovery conditions. This is independent of a single workspace reconnect and the SDK connection to the service.
 
 ### 9.2 History, forks and proposals
 
@@ -722,7 +751,7 @@ Prepare an editable draft by original user turn for `session/editAndResend`. Sub
 
 **Reading and naming**
 
-`session/markRead` marks through the actual position seen. Automatic marks require foreground viewing and respect manual unread. `session/markUnread` can flag quiet items without moving activity time. `session/acknowledgeFailure` targets the exact failed message ID. Opening a tab may also acknowledge the root’s expired reminder, never concurrent arrivals or parent content. `session/suggestTitle` returns a candidate only. Rename on confirmation. Input suggestions bind machine and session and cannot overwrite a draft.
+`session/markRead` marks through the actual position seen. Automatic marks require foreground viewing and respect manual unread. `session/markUnread` can flag quiet items without moving activity time. `session/acknowledgeFailure` targets the exact failed message ID. Opening a tab may also acknowledge the root’s expired reminder, never concurrent arrivals or parent content. `session/suggestTitle` returns a candidate only. Rename on confirmation. Dismissing the sheet can cancel that generation by original caller, session and attempt ID. Discard late candidates when completion races cancellation. Leave later attempts alone. Input suggestions bind machine and session and cannot overwrite a draft.
 
 **Closure and collaboration**
 
@@ -763,6 +792,7 @@ Each writable setting declares its scope, owner, domain, inheritance rule, write
 1. Specify target, observed revision, operation ID and typed assignments or resets. Send only changed fields. Use verified input references for large values and stable IDs to add, remove or move collection members.
 2. Reject arbitrary paths, escalated scopes and replacing a collection from one page. Each owner validates and commits an entire atomic unit. Report results separately across owners.
 3. On a version conflict return a current authorized projection and preserve the draft. CRDT preconditions cover locally known versions only. Other devices’ concurrent writes still merge under existing rules.
+4. Conditional cloud settings require the upstream owner to check the observed version. Keys with unconditional assignment alone keep their original semantics. Never promise conflict protection or attribute a matching readback to a particular write.
 
 Installation, verification, payment, authorization, deletion and restart retain their own commands.
 
@@ -825,7 +855,7 @@ Confirm email completion and verification, name changes, avatar upload and avata
 
 **Billing and usage**
 
-Check offers, referral attribution or dismissal, reward history and redemption by account. Reconcile checkout and cancellation, portal, interval preview and payment, renewal cancellation or resumption, and invoice lookup and voiding by payer and original transaction. Returning to the app triggers reconciliation only. Former payers retain authorized billing access after workspace deletion without restoring content access. Disabling usage sharing takes effect on the device immediately and retains the pending account preference.
+Check offers, referral attribution or dismissal, reward history and redemption by account. Reconcile checkout and cancellation, portal, interval preview and payment, renewal cancellation or resumption, and invoice lookup and voiding by payer and original transaction. Returning to the app triggers reconciliation only. With only workspace-level lookup or cancellation, show the current billing state but never retry an old cancellation against a later transaction. Former payers retain authorized billing access after workspace deletion without restoring content access. Disabling usage sharing takes effect on the device immediately and retains the pending account preference.
 
 **Diagnostics**
 
@@ -923,7 +953,11 @@ Manage memory provider profiles by machine. Track installation, login, per-agent
 
 **Who is watching.** Use `surface/update` to publish or withdraw the visible session of this window. The service supplies identity and expiry. Clear on navigation away, disconnection or expiry. Publish only allowed ephemeral presence. Desktop hosts also report whether the app is open and the system asleep or locked. Losing focus does not imply a lock. Suppress mobile outcome and action requests only with the opt-in enabled and fresh evidence that the recipient's desktop app is open, awake and unlocked. Service liveness alone is insufficient. Inbox, desktop notifications and Live Activities remain independent.
 
-**Who can display.** Only one displayed desktop window per workspace receives notifications. Rust filters new candidates by original recipient, event ID, freshness, foreground state and source capability. Handover takes a baseline. Never replay notifications on reconnect or create a durable notification queue. Trusted hosts use `push/register` and `push/unregister` to manage system tokens and Live Activities by installation, account generation, channel and purpose. Remove local bindings immediately on account switch and report unconfirmed remote cleanup separately. Even on cold start show only authorized summaries for the current recipient. Recheck access on click. Only a restricted local Rust app-server inside the system extension may process encrypted notifications for the original notification purpose. It cannot open the workspace or export subkeys. Use generic text when unverified, unsupported or timed out.
+**Who can display.** Only one displayed desktop window per workspace receives notifications. Rust filters new candidates by original recipient, event ID, freshness, foreground state and source capability. Handover takes a baseline. Never replay notifications on reconnect or create a durable notification queue. Even on cold start show only authorized summaries for the current recipient. Recheck access on click. Only a restricted local Rust app-server inside the system extension may process encrypted notifications for the original notification purpose. It cannot open the workspace or export subkeys. Use generic text when unverified, unsupported or timed out.
+
+**Push and catalog overlap.** The trusted host passes OS pushes to the personal service for verification by original recipient and purpose. The service owns `attention`. While the catalog is loading or cannot prove coverage of that event, retain authorized, unexpired summaries. Never order opaque revisions. Replace or remove summaries on verified newer state. Lock, revocation and expiry take precedence.
+
+**Registration and account changes.** Trusted hosts use `push/register` and `push/unregister` by deployment, installation, account generation, channel and purpose. The cloud must check binding versions, rejecting late registrations and unregistering only the original binding. Disable old local bindings immediately on account switch. Report unconfirmed remote cleanup separately. On iOS register Live Activity start and per-activity tokens only after APNs binding is confirmed. Reconcile again after rebinding even with unchanged tokens.
 
 ### 12.2 Receiving and publishing shares
 
@@ -980,11 +1014,13 @@ sequenceDiagram
     R->>M: Existing delivery continues
     W->>R: view/read (inputReceipt, i7) after reconnect
     R-->>W: Source found, execution unconfirmed
+    W->>R: view/watch again for session state and history tail
+    R-->>W: Current page and watch ID for each
     M-->>R: Turn t4 took input i7
     R-->>W: Session changed, update i7 and t4
 ```
 
-Three identities matter. The request number matches a single reply. `i7` associates input with its delivery receipt. `t4` identifies execution. If a new window lacks even the input ID, page through authorized pending work for the account and target first, then read the receipt by the recovered ID. After handoff, the window restores display only.
+Three identities matter. The request number matches a single reply. `i7` associates input with its delivery receipt. `t4` identifies execution. If a new window lacks even the input ID, page through authorized pending and recently completed work for the account and target first, then read the receipt by the recovered ID. After handoff, the window restores display only.
 
 On reconnect the SDK checks `i7` under the original identity and restores both watches if still visible. Once the reply row appears, [append text with cumulative acknowledgements](rust-app-server-views.md#8-example-of-moving-a-watch-between-history-anchors). Scrolling back moves only the history window. Execution status and pending approvals still update. Closing the session releases both watches and leaves handed-off execution running.
 
@@ -1007,13 +1043,14 @@ Verify through real adapters and target environments. Cover permitted, read-only
 
 | Requirement and scenario | Exercise and pass condition | Definition |
 | --- | --- | --- |
+| R2 / R3 / R5 · From the first implementation | Starting with the first implementation PR, CI builds the actual SDK and service core separately for native and `wasm32-unknown-unknown` targets and checks transitive dependencies. Compare native and browser results step by step with identical synthetic inputs and host outcomes for authorization, initial page, append, acknowledgement, clearing on revocation and uncertain writes. Protocol types or a browser-specific copy cannot substitute. This check is independent of approval for browser custody | [§2.4](#24-sharing-rust-with-web) |
 | R1 / R5 · SDK parity | Run the same fixtures through the desktop bridge, Swift, Kotlin and Wasm bindings. Compare visible pages, receipts and errors. Share a watch, navigate independently, release and reconnect. When an echo and update precede a command reply, show one copy and never resubmit automatically | [§2.3](#23-shared-rust-client-sdk) |
-| R2 / R5 · Cloud ownership | Join ordinary and encrypted workspaces from an empty directory. Open two windows and verify one active subscription per equivalent source. Close and reopen with identical parameters, interrupt upstream, switch accounts and back, delay old callbacks and revoke one grant. Other windows, pending work and background jobs stay isolated. Local-only deployments issue no product cloud requests | [§5.9](#59-convex-and-cloud-responsibilities) |
-| R1 / R2 / R3 · Web host | Build the unprivileged SDK and candidate service separately. Verify that display mode cannot open a local workspace. Exercise contending tabs, tab closure, restart, eviction, quota failure and revocation. Report browser, storage mode and combined page and worker peak. Leave unverified capabilities disabled | [§6.8.1](#681-admission-criteria-for-a-standalone-wasm-service) |
+| R2 / R5 · Cloud ownership | Start with an empty directory and a delayed subscription. Read first, then change each source independently. Two windows share a live source, one-shot sources allow refresh, missing pages never imply departure. Reopen, change deployment and switch accounts and back. Delay callbacks and push registration and removal. Preserve the new binding. Resume pending writes only after reauthorization under the original deployment and account. Local-only deployments issue no product cloud requests | [§5.9](#59-convex-and-cloud-responsibilities) |
+| R1 / R2 / R3 · Web host | Verify that display mode cannot open a local workspace. Before enabling standalone hosting also exercise contending tabs, tab closure, restart, eviction, quota failure and revocation. Report browser, storage mode and combined page and worker peak. Leave unverified capabilities disabled | [§6.8.1](#681-admission-criteria-for-a-standalone-wasm-service) |
 | R1 / R6 · Memory and extensions | Use both companion contracts to measure peak renderer memory and verify all reads, independent Today delivery and a new plugin. Claim only verified capabilities. Local or simulated checks cannot establish cross-device outcomes. | [Views §5](rust-app-server-views.md#5-memory-budget-per-renderer) |
 | R2 · Independent disconnects | Disconnect a thin client from its host, then separately disconnect sync for workspace A while B stays online. Retry simultaneously from two windows. Restore only rooms still needed in A. Before attachment, check pending approval, enrollment without a key, offline cache, read-only access and explicit revocation, then deliver the old check after an account switch. Never report false write access, delete data in error or restore stale rights. | [§5.8](#58-workspace-reconnection) |
-| R2 · Access changes | Start with no workspaces. Add a membership only on the encrypted source. Interrupt refresh, switch accounts and wake a stale window. The membership can appear before attachment. Old replies cannot affect the next account. Exercise readable prior keys, expiry of write grace and delivery of the current key. Only corresponding capabilities change without repeating pairing or rotation. | [§5.6](#56-workspace-connectivity-access-and-actions) |
-| R2 · Revocation | Answer the same prompt on two devices, then revoke one device. Show only established outcomes. Old answers and pages cannot overwrite newer state. Other workspaces remain available. | [§6.5](#65-offline-use-revocation-and-cleanup) |
+| R2 · Access changes | Start with no workspaces. Add a membership only on the encrypted source. Interrupt refresh, switch accounts and wake a stale window. The membership can appear before attachment. Old replies cannot affect the next account. After device admission hold the ledger head fixed and deliver the first key to an initially empty mailbox without manual refresh. Exercise readable prior keys, expiry of write grace and delivery of the current key. Only corresponding capabilities change without repeating pairing or rotation. | [§5.6](#56-workspace-connectivity-access-and-actions) |
+| R2 · Revocation | Answer the same prompt on two devices, then revoke one device. Show only established outcomes. Old answers and pages cannot overwrite newer state. With an unchanged ledger revoke ordinary and encrypted shares independently. Clear even one-shot pages and prevent stale access on offline restart. Other workspaces remain available. | [§6.5](#65-offline-use-revocation-and-cleanup) |
 | R2 · Display and migration | Exercise display disconnect separately from loss of cloud connectivity. Edit, reconnect, switch account and revoke. Another execution machine cannot assume display authority or obtain keys. Inspect bridge, FFI, logs, plugin and tool results for raw documents and cryptographic material on display interfaces. Exercise reconnection after a network switch under host lock with and without consent, Lody lock, loss of custody and display lock. Cover retry after an interrupted handshake, ordinary and encrypted workspaces, a sole browser, late edits from an offline browser, partial recovery and interrupted cleanup after revocation. | [§6.6](#66-cross-device-display) |
 | R3 · Delivery and recovery | Send an image and text followed by another text message. Disconnect during upload, after local acceptance and after machine admission. Preserve order and known results. Never blindly replay unknown writes. Make `i7` unverifiable. Lose the abandonment reply, restart and deliver a late receipt. Reconcile the original only. Allow `i8` to proceed after redelivery stops. An uncertain first send cannot duplicate Session creation. Recover the pending item from a fresh window with no request ID and no session row in the catalog. Another account must not see it. | [§8.4](#84-stopping-local-redelivery) |
 | R3 · Queue races | A runs with B and C queued. Withdraw B as A finishes naturally. Only machine confirmation guarantees B cannot start. C retains its place and can run. A late Stop for A cannot interrupt C. | [§8.5](#85-queueing-editing-and-withdrawal) |

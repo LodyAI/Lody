@@ -33,11 +33,17 @@ PR: [#5539](https://github.com/LodyAI/Lody/pull/5539)
 
 [桌面成员关系监听](../../../../packages/components/src/hooks/use-desktop-workspace-membership-sync.ts#L13-L45)会通知账号存储刷新，[云端适配](../../../../packages/components/src/providers/cloud-platform-api.ts#L285-L351)另管监听与登录状态。仅把 Convex 客户端搬进公共 SDK，会让每种显示环境继续接触账号凭据，并把同一账号的上游监听和页面绑在一起。建议由个人服务统一核验来源，SDK 只复用调用方的窗口、重连与确认逻辑。代价是服务要接管登录续期、跨窗口的上游订阅和后台任务的资源释放。
 
+[会话分享](../../../../packages/components/src/providers/cloud-session-access.ts#L126-L153)和[密钥邮箱](../../../../packages/cloud-api/src/index.ts#L697-L705)能在账本头不变时更新。对仍在显示的单次结果，结束内容读取后也须保留范围核验。[普通会话权限](../../../../packages/cloud-api/src/index.ts#L1297-L1308)和[加密目录](../../../../packages/cloud-api/src/index.ts#L655-L657)的公开查询没有分页参数。若把第一页交给需要[完整权限集合](../../../../apps/cli-rs/crates/lody-client/src/desktop_workspace/access.rs#L1045-L1066)的调用方，其余行会被当成不可见。因此接管前要证明结果有界，或改用定点核验和一致分页。
+
+[偏好赋值](../../../../packages/cloud-api/src/index.ts#L1143-L1155)没有条件版本，[取消结账](../../../../packages/cloud-api/src/index.ts#L1015-L1018)只指定工作区，[推送注销](https://github.com/LodyAI/lody-ios/blob/8ea53b43e0e70cf88bf3aaab903416e295f479f4/packages/LodyKit/Sources/LodyKit/Notifications/PushRegistration.swift#L77-L108)只指定安装。仅依据这些公开参数无法确认某次写入或保证只取消旧目标。是否接管取决于各动作可验证的上游保证。
+
 一次变化接一次补读会多一次往返。即使直接推数据，若等上一条确认后才推下一条，连续刷新仍受往返时间限制。[按窗口累计确认](../../../../specs/rust-app-server-views.zh.md#43-确认与恢复)让多个小变化可以同时在途。代价是 SDK 必须预留它们同时占用的内存，还要核对前一版的正文和游标。限制到已有行替换和末尾追加，让跨页重排仍由持有索引的服务完成。
+
+[桥上的额度](../../../../apps/electron/src/main/app-server-bridge.ts#L897-L916)、SDK 已合入的版本和控件已取走的版本可能不同。慢控件丢掉中间回调后，最后一行更新无法代表整个窗口。[桌面编辑器](../../../../packages/components/src/components/today/editor/loro-lexical-binding.ts#L76-L105)能在同步写入时识别自身回显，[Android](https://github.com/LodyAI/lody-android/blob/e3c89b0c368693655cb3af7e8486fc787bd8b403/app/src/main/kotlin/app/lody/android/today/TodayRowViews.kt#L555-L567)还会延迟提交。异步交付时，由服务给出本来源操作在该版本中的覆盖情况，可避免拿相同文字猜写入者。
 
 ## WebAssembly 的复用边界
 
-在 `9e656287da` 的 `apps/cli-rs` 下保留锁定依赖，用 `rustc 1.94.0-nightly (4fa80a5e7)` 以 `wasm32-unknown-unknown` 为目标逐包检查。浏览器验证使用 macOS、Playwright 1.58.2 和合成数据。
+目标复核使用 `2d75d17f10` 中 `apps/cli-rs` 的锁定依赖、`rustc 1.94.0-nightly (4fa80a5e7)` 和 `wasm32-unknown-unknown`。逐包执行 `cargo check --frozen`，另对下表五个库执行 `cargo build --frozen`。浏览器数据来自 `9e656287da` 在 macOS 上使用 Playwright 1.58.2 和合成输入的实验，两版 Rust 源码与锁文件相同。
 
 | 验证范围 | 结果 |
 | --- | --- |
@@ -50,6 +56,8 @@ PR: [#5539](https://github.com/LodyAI/Lody/pull/5539)
 [Rust 目标说明](https://doc.rust-lang.org/rustc/platform-support/wasm32-unknown-unknown.html)和 [Tokio 运行时限制](https://docs.rs/tokio/1.54.1/tokio/#wasm-support)解释了为什么要拆开宿主依赖。锁定的[文档引擎](https://github.com/loro-dev/loro-repo/blob/6d397d237cf6383a42e46e953d5c03c14a646c96/rust/crates/loro-repo-engine/Cargo.toml#L20-L35)本身也依赖原生网络和存储，换掉命令行入口仍不够。
 
 [Worker 随时可能终止](https://developer.mozilla.org/en-US/docs/Web/API/Worker/terminate)。[网页信任边界](https://www.w3.org/TR/webcrypto/#security-considerations)也不会因编译语言改变。现有[个人保管](../../../../specs/e2ee/client-custody.zh.md)已说明同源代码的影响。因而将无特权 SDK 与独立宿主分开评审，不以一份能运行的 Wasm 文件推断密钥隔离或 32 MB 达标。
+
+[现行恢复密码实现](../../../../apps/cli-rs/crates/lody-client/src/e2ee_runtime/recovery_core.rs#L789-L797)使用[默认参数](../../../../specs/e2ee/recovery-vault.zh.md#L362)。单次 64 MiB 已超出全页预算，故仍需可承载它的受信宿主。旧端还有[按请求保存的建库记录](../../../../packages/client-e2ee/src/creation.ts#L700-L715)，只枚举工作区会漏掉它。[浏览器写入锁](../../../../packages/e2ee-core/src/adapters/browser-custody/writer.ts#L91-L103)不可用时只说明未获锁，不能据此接管。
 
 ## 为什么让服务持有文档
 
@@ -100,6 +108,6 @@ PR: [#5539](https://github.com/LodyAI/Lody/pull/5539)
 
 ## 有限验证和剩余成本
 
-临时决策模型用固定身份、有限步骤和抽象字节额度检验双向分页、变更提示、显示授权、配置继承、跨日交接、更新接手和 Diff 短读。模拟同一快照下的过滤、并列键、空页及长字段。另用合成例子检查切号后的目录刷新、旧代可读但不能再写、不同动作的选集、迟到的认证步骤、写入后只补卡片以及预演后换包。另一个临时模型检查至多 10 步的推送、确认、补读与重开，覆盖不推送和 1、2、4 条在途额度。另测授权失效早于初值、切号后迟到的确认和 UTF-8 片段边界。模拟同一账号用相同参数重开时，仅凭查询标识会让旧结果覆盖新值，按每次监听区分回调后通过。模型不执行存储、网络或密码操作。已有[发送测试](../../../../packages/components/tests/session-accepted-inputs.test.ts)和[反向请求测试](../../../../apps/cli-rs/bins/lody-app-server/tests/app_server_e2e/reverse_rpc_dispatch.rs)也只覆盖各自的当前路径。
+临时决策模型用固定身份、有限步骤和抽象字节额度检验双向分页、变更提示、显示授权、配置继承、跨日交接、更新接手和 Diff 短读。模拟同一快照下的过滤、并列键、空页及长字段。另用合成例子检查切号后的目录刷新、旧代可读但不能再写、不同动作的选集、迟到的认证步骤、写入后只补卡片以及预演后换包。另一个临时模型检查至多 10 步的推送、确认、补读与重开，覆盖不推送和 1、2、4 条在途额度。另测授权失效先于初值、切号后迟到的确认、跨页插入、同文回显、慢界面跳帧和 UTF-8 尾段移动。模拟同一账号用相同参数重开时，仅凭查询标识会让旧结果覆盖新值，按每次监听区分回调后通过。模拟多跳排队时，关闭抢在建立之前会残留订阅。撤回未发请求或保持同一观察内的顺序可避免残留，撤权仍能绕过阻塞。模型不执行存储、网络或密码操作。已有[发送测试](../../../../packages/components/tests/session-accepted-inputs.test.ts)和[反向请求测试](../../../../apps/cli-rs/bins/lody-app-server/tests/app_server_e2e/reverse_rpc_dispatch.rs)也只覆盖各自的当前路径。
 
 这次没有验证实现延迟、Renderer 的 32 MB 峰值目标、真机系统密钥保管、平台安装许可或托管额度。实际成本包括服务侧的索引、持续同步、受保护的临时数据、文档峰值和编译隔离。若省去这些成本只能依赖客户端整包解密、在每页重扫全库或让插件处理原始密钥，就没有达到目标。
