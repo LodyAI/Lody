@@ -224,7 +224,13 @@ export function createSessionInputStorage(
     save: (send: PendingSessionSend) =>
       transact('readwrite', async (tx) => {
         const store = tx.objectStore(INPUTS);
-        const existing: unknown = await request(store.get(key(send.id)));
+        const order = tx.objectStore(ORDER);
+        // Queue each independent pair together. In a busy renderer each
+        // additional request after an await can cost a full render.
+        const [existing, previous] = await Promise.all([
+          request<unknown>(store.get(key(send.id))),
+          request<unknown>(order.get(scope)),
+        ]);
         const clean = (sequence: number) =>
           sendSchema.parse({
             ...send,
@@ -241,8 +247,6 @@ export function createSessionInputStorage(
             throw new Error('Stored input identity was reused with different content');
           return prior;
         }
-        const order = tx.objectStore(ORDER);
-        const previous: unknown = await request(order.get(scope));
         if (
           previous !== undefined &&
           (typeof previous !== 'number' || !Number.isSafeInteger(previous) || previous < 0)
@@ -260,8 +264,10 @@ export function createSessionInputStorage(
           canceled: false,
           deliveryStarted: false,
         });
-        await request(order.put(sequence, scope));
-        await request(store.add(row));
+        // transact waits for the whole transaction and propagates an abort
+        // from either write, including a duplicate input id.
+        order.put(sequence, scope);
+        store.add(row);
         return row;
       }),
     patch: (

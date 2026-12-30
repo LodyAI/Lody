@@ -1,7 +1,7 @@
 ---
 title: "Una alternativa móvil a Conductor para worktrees de Git en paralelo"
 date: 2026-12-28
-description: "Compara Conductor, T3 Code, Orca, Claude Squad, Paradev y Lody para ejecutar worktrees de Git en paralelo en macOS, Windows y Linux con control desde iOS/Android y rutas de salida local-first."
+description: "Compara Conductor, T3 Code, Orca, Claude Squad, Paradev y Lody para worktrees Git en paralelo en macOS, Windows, Linux, iOS y Android."
 image: /_docs-assets/conductor-alternative/cover.jpg
 imageAlt: "Ramas de worktree de Git en paralelo conectadas por líneas punteadas a un teléfono inteligente."
 tag: Guía
@@ -35,7 +35,7 @@ Para entornos que incluyen iOS o Android:
 | **Worktrees** | Por espacio de trabajo | Por tarea | Por hilo o en el sitio | Automático en GitHub/GitLab; opcional en carpetas locales |
 | **Agentes** | Claude Code, Codex, Antigravity, Cursor, OpenCode | Claude Code, Codex, OpenCode, Grok, Gemini CLI | Claude Code, Codex, Cursor, Copilot, Antigravity | Claude Code, Codex, Antigravity, [agentes ACP](/es/docs/ai-providers/) |
 | **Relay / privacidad** | Meta / Conductor Cloud | Directo / autogestionado | LAN/Tailscale directo; T3 Connect usa Cloudflare Tunnels (no E2EE) | Relay TLS alojado (legible por el servidor; sin entrenamiento de modelos) |
-| **Precios** | Mac local gratis; ~50 $/mes Cloud e iOS | Gratis (BYOK) | Gratis (BYOK) | Gratis (200 sesiones, 30 prompts de usuario/sesión) o [Plus](/es/price/) (8–10 $/mes) |
+| **Precios** | Mac local gratis; ~50 $/mes Cloud e iOS | Gratis (BYOK) | Gratis (BYOK) | Gratis (2 espacios de trabajo, 200 sesiones/espacio, turnos ilimitados) o [Plus](/es/price/) (8–10 $/mes) |
 
 ### Cómo elegir entre T3 Code, Orca, Conductor y Lody
 
@@ -55,7 +55,7 @@ Si quieres sacar la nube por completo, el repositorio público Apache 2.0 ([Lody
 
 En espacios de trabajo alojados, tu árbol de código, API keys y tokens OAuth se quedan en tu máquina. Las transcripciones sincronizadas y los diffs que abres en el móvil viajan por TLS y se guardan legibles por el servidor en los servidores de Lody para que la app móvil pueda cargar el historial en cualquier momento. No entrenamos modelos con tus datos y puedes borrar espacios de trabajo o datos de tu cuenta cuando quieras ([Política de privacidad](/es/privacy/)). Si tu empresa prohíbe cualquier relay legible por el servidor, elige T3 Code sobre Tailscale u Orca.
 
-Los espacios de trabajo Free alojados incluyen 2 espacios de trabajo, hasta 200 sesiones existentes por espacio y 30 prompts de usuario por sesión, con móvil incluido. Archivar limpia la carpeta worktree de una sesión y la oculta de la barra lateral conservando el historial. Para liberar huecos bajo el tope de 200 debes **eliminar** sesiones antiguas. Plus (8 $/asiento/mes anual o 10 $/mes) quita ambos límites.
+Los espacios de trabajo Free alojados incluyen 2 espacios de trabajo, hasta 200 sesiones existentes por espacio, turnos ilimitados por sesión, hasta 3 miembros del equipo y acceso móvil. Archivar limpia la carpeta worktree de una sesión y la oculta de la barra lateral conservando el historial. Para liberar huecos bajo el tope de 200 debes **eliminar** sesiones antiguas. Plus (8 $/asiento/mes anual o 10 $/mes) elimina los límites de espacios de trabajo, sesiones y miembros.
 
 ## Desbloquear worktrees en paralelo desde iOS y Android
 
@@ -78,6 +78,8 @@ En iOS, los worktrees activos quedan fijados en Dynamic Island y en las Live Act
 Cuando un agente se detiene para pedir aprobación de una herramienta, pulsar el aviso abre el comando exacto y el diff para confirmar o rechazar desde el teléfono. Si tu móvil se queda sin cobertura en un tren, las ejecuciones locales continúan en el daemon del host y las respuestas en cola se envían al recuperar señal. Si el host se desconecta a mitad de turno, la ejecución se pausa hasta que el daemon reconecta.
 
 También puedes pulsar **+ New** en el móvil para crear un worktree en cualquier host Mac, Windows o Linux en línea, dejar comentarios en línea en el [visor de diffs](/es/docs/diff-viewer/) o [pasar un hilo atascado de Claude Code a Codex](/es/blog/guides/switch-claude-code-codex-antigravity/) en la misma máquina. Los traspasos pasan un resumen de tu petición y los turnos recientes manteniendo en disco los archivos sin confirmar, lo que sirve muy bien para rematar un test que falla aunque no traslade todo el contexto profundo de una refactorización compleja en múltiples archivos.
+
+Para una comparativa más profunda de soluciones de control remoto desde el teléfono —incluidos Claude Code `/rc`, el emparejamiento con ChatGPT Desktop, SSH + `tmux` sobre Tailscale, Happy y configuraciones seguras de permisos desatendidos— consulta [Controla Claude Code y Codex desde el móvil](/es/blog/guides/remote-control-claude-code-codex-from-phone/).
 
 <div className="guide-media-grid">
   <figure className="guide-media">
@@ -139,3 +141,9 @@ Migrar un proyecto existente lleva unos minutos:
 - En equipos Linux sin entorno gráfico, ejecuta `loginctl enable-linger "$USER"` para que `lody daemon` siga activo tras desconectarte de SSH ([Máquinas y conexiones](/es/docs/machines/)).
 
 Las descargas de escritorio, móvil y CLI están en la [página de descargas](/es/download/), y el código fuente está en [GitHub](https://github.com/LodyAI/Lody).
+
+## Guías relacionadas
+
+- [Controla Claude Code y Codex desde tu móvil](/es/blog/guides/remote-control-claude-code-codex-from-phone/) — Compara apps oficiales, SSH + tmux, Happy y Lody para revisar diffs y aprobar permisos.
+- [Cómo orquestar cualquier agente de código en Lody](/es/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — Coordina varios agentes o sesiones paralelas en worktrees aislados desde un solo chat.
+- [Cambiar entre Claude Code, Codex y Antigravity](/es/blog/guides/switch-claude-code-codex-antigravity/) — Continúa en la misma conversación y worktree cuando alcanzas el límite de uso.

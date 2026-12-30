@@ -171,7 +171,7 @@ export function AcpSessionSelect({
 
   return (
     <Menu.Root>
-      <Menu.Trigger render={trigger}>{trigger}</Menu.Trigger>
+      <Menu.Trigger render={trigger} />
       <Menu.Content
         align={align}
         minWidth={120}

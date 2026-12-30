@@ -158,7 +158,8 @@ import {
   terminalDockCanCreateAtom,
   terminalDockOpenAtom,
 } from '@/components/terminal/terminal-controller';
-import { isElectronRenderer, isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
+import { isElectronRenderer } from '@/lib/electron';
 import {
   useMacTrafficLightRowPadStyle,
   useWindowsCaptionPadStyle,
@@ -210,6 +211,11 @@ import {
 } from '@/atoms/doc-meta';
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { sessionProjectMemberSelectionAtomFamily } from '@/atoms/session-project-member-selection';
+import {
+  BotFollowingButton,
+  BotHostCrumb,
+  useHostBotId,
+} from '@/components/bot/bot-hosted-session';
 import { SessionTabBar, type ViewerTabItem } from './session-tab-bar';
 import {
   getSideChatLauncherState,
@@ -1383,8 +1389,8 @@ const SessionDetail = ({
   const isZenLayoutMode = useAtomValue(zenLayoutModeAtom);
   const setZenLayoutMode = useSetAtom(zenLayoutModeAtom);
   const hidesBillingUi = isMobile || isNativeAppShell();
+  const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
   const { openSettings } = useOpenSettings();
-  const isElectronFullscreen = useElectronFullscreen();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   const windowsCaptionBorderedRowPadStyle = useWindowsCaptionRowPadStyle({
@@ -2252,11 +2258,15 @@ const SessionDetail = ({
   // Active session doc sync state for the visible top headers. The header
   // spinner only covers active catch-up (degraded states surface in the
   // composer status strip), with a short delay against session-switch flicker.
+  // Match `SessionChatInterface`: never acquire or sync a fork target room
+  // while its `session/fork` RPC is still in flight (`requesting`).
+  const activeTabOptimisticFork = useOptimisticForkRecord(activeSessionTabId ?? sessionId);
+  const isActiveTabOptimisticForkRequesting = activeTabOptimisticFork?.status.kind === 'requesting';
   const {
     syncState: activeSessionDocSyncState,
     forkBlockedByAgentSwitch: activeTabDocForkBlockedByAgentSwitch,
   } = useSessionDocSyncState(activeSessionTabId ?? sessionId, {
-    enabled: activeSessionTabId !== null,
+    enabled: activeSessionTabId !== null && !isActiveTabOptimisticForkRequesting,
   });
   const activeSessionDocIsSyncing = useDelayedFlag(
     activeSessionTabId !== null && isSyncingRoomSyncState(activeSessionDocSyncState),
@@ -2397,7 +2407,9 @@ const SessionDetail = ({
       fileDiffsByTurn,
     },
   } = useSessionDiffSummary(activeSessionTabId ?? sessionId, {
-    enabled: activeSessionTabId !== null || activeDraftTab !== null || isEmptyConversation,
+    enabled:
+      !isActiveTabOptimisticForkRequesting &&
+      (activeSessionTabId !== null || activeDraftTab !== null || isEmptyConversation),
     fileProvider: activeSessionFileProvider,
     fileProviderPending: activeSessionDiffOrTreePending,
     refreshChanges: isChangesSidebarActive || mobileDiffState?.view === 'files',
@@ -5050,12 +5062,10 @@ const SessionDetail = ({
         const resolution = await resolveSessionFileProviderOpenPath(
           activeSessionFileProvider,
           openingPath
-        ).catch(
-          (): SessionFileProviderOpenPathResolution => ({
-            path: openingPath,
-            redirected: false,
-          })
-        );
+        ).catch((): SessionFileProviderOpenPathResolution => ({
+          path: openingPath,
+          redirected: false,
+        }));
         if (request !== fileLinkRequestSeqsRef.current.get(destinationKey)) return;
         const resolvedFilePath = resolution.path;
 
@@ -5153,12 +5163,10 @@ const SessionDetail = ({
           const resolution = await resolveSessionFileProviderOpenPath(
             activeSessionFileProvider,
             tab.filePath
-          ).catch(
-            (): SessionFileProviderOpenPathResolution => ({
-              path: tab.filePath,
-              redirected: false,
-            })
-          );
+          ).catch((): SessionFileProviderOpenPathResolution => ({
+            path: tab.filePath,
+            redirected: false,
+          }));
           if (!resolution.redirected || resolution.path === tab.filePath) {
             return { tab, next: tab };
           }
@@ -5734,22 +5742,18 @@ const SessionDetail = ({
     });
     const combined: SessionSidePanelTabItem[] = [
       ...instanceTabs,
-      ...visibleSideSessions.map(
-        (sideSession): SessionSidePanelTabItem => ({
-          id: getSideSessionPanelTabId(sideSession.id),
-          label: sideSession.title?.trim() || t('sessions.detailTabs.sideSession', 'Side Chat'),
-          kind: 'session',
-          closeable: !isWorkspaceArchived,
-          pending: closingSideSessionIds.has(sideSession.id),
-        })
-      ),
-      ...viewerTabItems.map(
-        (tab): SessionSidePanelTabItem => ({
-          ...tab,
-          kind: tab.type === 'url' ? 'browser' : tab.type,
-          closeable: true,
-        })
-      ),
+      ...visibleSideSessions.map((sideSession): SessionSidePanelTabItem => ({
+        id: getSideSessionPanelTabId(sideSession.id),
+        label: sideSession.title?.trim() || t('sessions.detailTabs.sideSession', 'Side Chat'),
+        kind: 'session',
+        closeable: !isWorkspaceArchived,
+        pending: closingSideSessionIds.has(sideSession.id),
+      })),
+      ...viewerTabItems.map((tab): SessionSidePanelTabItem => ({
+        ...tab,
+        kind: tab.type === 'url' ? 'browser' : tab.type,
+        closeable: true,
+      })),
     ];
     return orderSidePanelTabs(combined, sidePanelTabOrder);
   }, [
@@ -6451,12 +6455,20 @@ const SessionDetail = ({
         : null,
     [activeSideSessionId, visibleSideSessions]
   );
-  useEffect(() => {
-    if (!effectiveActiveSideSessionId || mountedSideSessionIds.has(effectiveActiveSideSessionId)) {
-      return;
-    }
-    setMountedSideSessionIds((current) => new Set(current).add(effectiveActiveSideSessionId));
-  }, [effectiveActiveSideSessionId, mountedSideSessionIds]);
+  // Mount a newly selected Side Chat in the same commit (matching
+  // `mountedChatSessionIds` for top child tabs) so opening it never paints a
+  // blank frame before mounting.
+  if (
+    !isMobile &&
+    effectiveActiveSideSessionId !== null &&
+    !mountedSideSessionIds.has(effectiveActiveSideSessionId)
+  ) {
+    setMountedSideSessionIds((current) =>
+      current.has(effectiveActiveSideSessionId)
+        ? current
+        : new Set(current).add(effectiveActiveSideSessionId)
+    );
+  }
   useEffect(() => {
     if (
       !docMetaCacheReady ||
@@ -7426,6 +7438,7 @@ const SessionDetail = ({
     }`
   );
 
+  const hostBotId = useHostBotId();
   const sidebarToggleButton = useMemo(
     () => (
       <Button
@@ -8953,10 +8966,6 @@ const SessionDetail = ({
     );
   }
 
-  // Traffic lights auto-hide in native fullscreen — no inset to reserve then.
-  const hasMacOSTitlebarInset =
-    !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
-
   // Viewers and side chats render their own absolutely positioned surfaces on
   // top; the fixed-panel body only shows when neither owns the panel.
   const showFixedSidePanelBody =
@@ -9180,6 +9189,7 @@ const SessionDetail = ({
 
   const desktopHeaderToolbar = (
     <>
+      <BotFollowingButton session={activeSession} />
       <div ref={setDesktopToolbarContainer} />
       {currentWorkspaceId && (
         <PluginSessionActions session={eventRefs(currentWorkspaceId, activeSession).session} />
@@ -9211,7 +9221,16 @@ const SessionDetail = ({
       onTabRestore={handleTabRestore}
       onTabReorder={handleSessionTabReorder}
       onMentionSession={handleInsertDroppedSessionMention}
-      leftSlot={leftSidebarExpandButton}
+      leftSlot={
+        hostBotId ? (
+          <>
+            {leftSidebarExpandButton}
+            <BotHostCrumb botId={hostBotId} />
+          </>
+        ) : (
+          leftSidebarExpandButton
+        )
+      }
       rightSlot={desktopHeaderToolbar}
       xstyle={[
         detailStyles.topBarHeight,

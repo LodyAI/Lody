@@ -1233,6 +1233,10 @@ rl.on('line', (line) => {
     }
     return;
   }
+  if (msg.id === 'perm-req-2' && msg.result) {
+    // The first call remains blocked. Its reply is what ends the turn.
+    return;
+  }
   if (msg.id === 'perm-req-1' && msg.result) {
     const outcome = msg.result?.outcome?.outcome;
     send({
@@ -1257,7 +1261,8 @@ rl.on('line', (line) => {
         update: {
           sessionUpdate: 'agent_message_chunk',
           messageId: 'perm-reply-' + turnCounter,
-          content: { type: 'text', text: 'Permission outcome=' + String(outcome) },
+          content: { type: 'text', text: 'Permission outcome=' + String(outcome)
+            + (msg.result.outcome?._meta?.claudeCode?.askUserQuestion?.answers?.Database === 'Postgres' ? ' answer=Postgres' : '') },
         },
       },
     });
@@ -1434,31 +1439,48 @@ rl.on('line', (line) => {
       return;
     }
     if (text.includes('NEED_PERMISSION')) {
-      send({
-        jsonrpc: '2.0',
-        method: 'session/update',
-        params: {
-          sessionId: 'acp-v2-sess-1',
-          update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-perm-1', title: 'Run shell command', status: 'pending', kind: 'execute' },
-        },
-      });
-      send({
-        jsonrpc: '2.0',
-        id: 'perm-req-1',
-        method: 'session/request_permission',
-        params: {
-          sessionId: 'acp-v2-sess-1',
-          title: 'Run shell command',
-          subject: {
-            type: 'tool_call',
-            toolCall: { toolCallId: 'tc-perm-1', title: 'Run shell command', status: 'pending', kind: 'execute' },
+      const plan = text.includes('NEED_PERMISSION plan');
+      const question = text.includes('NEED_PERMISSION question');
+      const parallel = text.includes('NEED_PERMISSION parallel');
+      const title = plan ? 'Approve implementation plan' : question ? 'Choose a database' : 'Run shell command';
+      const kind = plan ? 'switch_mode' : question ? 'think' : 'execute';
+      const meta = question ? {
+        claudeCode: {
+          requestType: 'askUserQuestion',
+          askUserQuestion: {
+            version: 1,
+            allowCustomAnswer: true,
+            questions: [{
+              question: 'Which database?', header: 'Database',
+              options: [{ label: 'Postgres', description: 'PostgreSQL' }], multiSelect: false,
+            }],
           },
-          options: [
-            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
-            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
-          ],
         },
-      });
+      } : undefined;
+      for (const n of parallel ? [1,2] : [1]) {
+        const toolCall = {
+          toolCallId: 'tc-perm-' + n, title, status: 'pending', kind,
+          ...(plan ? {rawInput: {plan: 'Use Postgres'}} : {}),
+        };
+        send({
+          jsonrpc: '2.0', method: 'session/update',
+          params: {
+            sessionId: 'acp-v2-sess-1',
+            update: {sessionUpdate: 'tool_call_update', ...toolCall},
+          },
+        });
+        send({
+          jsonrpc: '2.0', id: 'perm-req-' + n, method: 'session/request_permission',
+          params: {
+            sessionId: 'acp-v2-sess-1', title, _meta: meta,
+            subject: { type: 'tool_call', toolCall },
+            options: [
+              { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+            ],
+          },
+        });
+      }
       return;
     }
 

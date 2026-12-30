@@ -500,6 +500,12 @@ export type WorkspaceRuntime = {
       pauseInbox?: boolean;
     }
   ) => Promise<SessionCancelResponse | null>;
+  requestSessionInteractions?: (
+    machineId: MachineId,
+    sessionId: SessionId,
+    requesterUserId: string,
+    command: import('@lody/shared').InteractionCommand
+  ) => Promise<import('@lody/shared').InteractionResult>;
   requestSessionLiveStatus?: (
     machineId: MachineId,
     sessionId: SessionId,

@@ -49,6 +49,7 @@ export type AuthRecoverySupervisor = {
   start: () => void;
   stop: () => void;
   updateConvexAuth: (value: ConvexAuthSnapshot) => void;
+  updateConvexConnection: (connected: boolean) => void;
 };
 
 export type AuthRecoverySupervisorLease = {
@@ -72,6 +73,7 @@ export function createAuthRecoverySupervisor(
   let started = false;
   let recoveryAttempt = 0;
   let recoveryAllowed = canRecoverAuthNow();
+  let convexConnected = true;
   let recoveryRequested = false;
   let isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
   let pendingRecovery: PendingRecovery | null = null;
@@ -181,7 +183,7 @@ export function createAuthRecoverySupervisor(
   };
 
   const scheduleRecovery = (isRecovering: boolean) => {
-    if (!isRecovering || !recoveryAllowed || pendingRecovery) {
+    if (!isRecovering || !recoveryAllowed || !convexConnected || pendingRecovery) {
       clearRecoveryTimer();
       return;
     }
@@ -201,7 +203,7 @@ export function createAuthRecoverySupervisor(
   };
 
   const scheduleHealthyReset = (needsRecovery: boolean) => {
-    if (needsRecovery || !convexAuth.isAuthenticated || convexAuth.isLoading) {
+    if (needsRecovery || !convexConnected || !convexAuth.isAuthenticated || convexAuth.isLoading) {
       clearHealthyResetTimer();
       return;
     }
@@ -270,7 +272,7 @@ export function createAuthRecoverySupervisor(
       retryAuthRecovery,
       needsRecovery,
       recoveryExhausted,
-      isOffline,
+      isOffline: isOffline || !convexConnected,
     });
 
     scheduleRecovery(isRecovering);
@@ -350,6 +352,11 @@ export function createAuthRecoverySupervisor(
     },
     updateConvexAuth(value) {
       convexAuth = value;
+      reconcile();
+    },
+    updateConvexConnection(connected) {
+      if (connected === convexConnected) return;
+      convexConnected = connected;
       reconcile();
     },
   };

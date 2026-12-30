@@ -32,6 +32,8 @@ Lody는 **병렬적이고 검토 가능하며 반복 재사용할 수 있는 에
 - **프로바이더 자유 조합:** 같은 워크스페이스에서 Claude Code는 아키텍처 리팩터링, Codex는 단위 테스트, Antigravity는 UI 다듬기, Kimi Code는 문서 작성을 동시에 진행할 수 있습니다.
 - **`@role`로 Agent Team 조율:** 여러 저장소에 걸치거나「구현 + 독립 리뷰 + 문서 갱신」이 필요한 작업은 하나의 코디네이터 세션에서 `@fixer`, `@reviewer`, `@docs` 같은 [에이전트 역할](/ko/docs/agent-roles)에 위임하세요. 자식 세션은 부모 아래로 깔끔하게 접히고 읽지 않음 알림을 남발하지 않으며 완료 시 자동으로 부모를 깨웁니다([멀티 에이전트 협업](/ko/docs/agent-collaboration)).
 
+워크트리별 포트·데이터베이스 격리 스크립트와 Conductor, T3 Code, Orca 비교가 필요하신가요? [모바일로 제어하는 Conductor 대안: Git 워크트리 클로드 코드 병렬 실행 가이드](/ko/blog/guides/mobile-conductor-alternative/)를 참고하세요.
+
 <SessionListPreview locale="ko" />
 
 </Step>
@@ -149,7 +151,7 @@ Lody는 작업을 분기·병렬화·인계하는 6가지 방식을 제공합니
 
 ### 작업 도중 프로바이더 할당량 한도에 도달하면 어떻게 되나요?
 
-[자동화](/ko/docs/automations)에서 **용량 제한 복구**를 켜 두면 할당량이 회복될 때 멈춘 턴이 자동 재개됩니다. 또는 작성기 실행 설정 메뉴에서 같은 머신의 다른 프로바이더로 중간 전환할 수 있습니다([세션](/ko/docs/session) 참고).
+[자동화](/ko/docs/automations/)에서 **용량 제한 복구**를 켜 두면 할당량이 회복될 때 멈춘 턴이 자동 재개됩니다. 또는 작성기 실행 설정 메뉴에서 같은 머신의 다른 프로바이더로 중간 전환할 수 있습니다([세션](/ko/docs/session/) 참고). 멈춘 스레드를 다른 에이전트로 넘기는 단계별 안내는 [Claude Code 5시간 한도에 걸렸나요? Codex나 Antigravity로 전환하세요](/ko/blog/guides/switch-claude-code-codex-antigravity/)를 참고하세요.
 
 ## 다음 단계
 

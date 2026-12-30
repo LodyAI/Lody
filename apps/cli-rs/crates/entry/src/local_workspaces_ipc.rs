@@ -165,6 +165,11 @@ fn is_default_local_catalog_row(row: &Value) -> bool {
 
 /// Ensures an unauthenticated daemon always exposes a default data-dir local workspace in
 /// `workspace-catalog.json`, including when an existing cloud catalog already sits on disk.
+///
+/// Requires [`crate::daemon_lifecycle::UnauthenticatedLocalCatalogProof`] so callers cannot
+/// accidentally fabricate a default local workspace while deferred cloud auth is still pending
+/// or transiently unavailable.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_local_catalog(
     data_dir: &Path,
     machine_id: &str,
@@ -173,6 +178,7 @@ pub(crate) fn ensure_local_catalog(
     derived_workspace_id: &str,
     now_ms: u64,
     has_folder_workspaces: bool,
+    _proof: crate::daemon_lifecycle::UnauthenticatedLocalCatalogProof,
 ) {
     let catalog_path = data_dir.join("workspace-catalog.json");
     let Ok(default_row) = to_value(CatalogRow {
@@ -568,6 +574,7 @@ mod tests {
             "lw_default_0",
             1,
             true,
+            crate::daemon_lifecycle::UnauthenticatedLocalCatalogProof::for_test(),
         );
         assert!(list_workspaces(tmp.path(), &StubWorkspaces(vec![])).is_empty());
 
@@ -593,6 +600,7 @@ mod tests {
             "lw_default_1",
             2,
             true,
+            crate::daemon_lifecycle::UnauthenticatedLocalCatalogProof::for_test(),
         );
         assert!(list_workspaces(tmp.path(), &StubWorkspaces(vec![])).is_empty());
 
@@ -604,6 +612,7 @@ mod tests {
             "lw_default_1",
             2,
             false,
+            crate::daemon_lifecycle::UnauthenticatedLocalCatalogProof::for_test(),
         );
 
         let rows = list_workspaces(tmp.path(), &StubWorkspaces(vec![]));
@@ -629,6 +638,7 @@ mod tests {
             "lw_default_2",
             3,
             false,
+            crate::daemon_lifecycle::UnauthenticatedLocalCatalogProof::for_test(),
         );
         let rows_after = list_workspaces(tmp.path(), &StubWorkspaces(vec![]));
         assert_eq!(rows_after.len(), 1);
@@ -644,6 +654,7 @@ mod tests {
             "lw_default_2",
             4,
             false,
+            crate::daemon_lifecycle::UnauthenticatedLocalCatalogProof::for_test(),
         );
         let rows_after_move = list_workspaces(tmp.path(), &StubWorkspaces(vec![]));
         assert_eq!(rows_after_move.len(), 1);

@@ -27,9 +27,13 @@ export function* workspaceSurfaceCode({
   yield () => import('./settings/open-source-attributions-content');
   yield () => import('./settings/usage-calendar-visualization');
   yield () => import('./settings/usage-share-image-dialog');
-  yield () => import('./sessions/session-monaco-text-viewer');
-  yield () => import('./sessions/session-file-docx-renderer');
-  yield () => import('./sessions/session-file-xlsx-renderer');
-  yield () => import('./sessions/session-file-pptx-renderer');
-  yield () => import('./sessions/session-file-pdf-preview');
+  // Electron can load bundled viewers from disk on first use. Keep their code
+  // out of chat-only renderers for the lifetime of each workspace window.
+  if (!electron) {
+    yield () => import('./sessions/session-monaco-text-viewer');
+    yield () => import('./sessions/session-file-docx-renderer');
+    yield () => import('./sessions/session-file-xlsx-renderer');
+    yield () => import('./sessions/session-file-pptx-renderer');
+    yield () => import('./sessions/session-file-pdf-preview');
+  }
 }

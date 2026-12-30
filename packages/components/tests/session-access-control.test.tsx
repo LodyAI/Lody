@@ -505,4 +505,54 @@ describe('SessionAccessControl', () => {
     expect(trigger().textContent).toContain('Private');
     expect(panelButton('Private').getAttribute('aria-selected')).toBe('true');
   });
+
+  it('keeps tabs and member controls interactive while a change is in flight and lets the owner switch back immediately', async () => {
+    const deferred: Array<{
+      level: 'read' | null;
+      resolve: () => void;
+      reject: (error: Error) => void;
+    }> = [];
+    await render({
+      state: {
+        ...privateState,
+        access: 'private',
+        ownerUserId: 'owner',
+        memberUserIds: ['reader'],
+        availableMembers: [
+          { userId: 'owner', name: 'Owner Alice' },
+          { userId: 'reader', name: 'Reader Bob' },
+          { userId: 'new', name: 'New Carol' },
+        ],
+        setMemberReadAccess: async () => {},
+        setReadAccess: (level) =>
+          new Promise<void>((resolve, reject) => {
+            deferred.push({ level, resolve, reject });
+          }),
+      },
+    });
+    await openPanel();
+
+    await act(async () => panelButton('Team read-only').click());
+    expect(trigger().textContent).toContain('Team read-only');
+    expect(panelButton('Private').getAttribute('aria-disabled')).toBe('false');
+    expect(panelButton('Team read-only').getAttribute('aria-disabled')).toBe('false');
+    expect(panelButton('Add member').disabled).toBe(false);
+    expect(
+      document.querySelector<HTMLButtonElement>('button[aria-label="Remove Reader Bob"]')?.disabled
+    ).toBe(false);
+
+    // Owner immediately switches back before the first request answers.
+    await act(async () => panelButton('Private').click());
+    expect(trigger().textContent).toContain('Shared with 1 person');
+    expect(panelButton('Private').getAttribute('aria-selected')).toBe('true');
+    expect(deferred.map((entry) => entry.level)).toEqual(['read', null]);
+
+    // A stale rejection from the superseded first request does not override the newer choice.
+    await act(async () => deferred[0]!.reject(new Error('stale')));
+    expect(trigger().textContent).toContain('Shared with 1 person');
+    expect(panelButton('Private').getAttribute('aria-selected')).toBe('true');
+
+    await act(async () => deferred[1]!.resolve());
+    expect(trigger().textContent).toContain('Shared with 1 person');
+  });
 });

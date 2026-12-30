@@ -27,7 +27,7 @@ import { BOT_AVATAR_REV_MAX_CHARS, BOT_AVATAR_URL_MAX_CHARS } from './workspace-
  * Separating these from `{workspaceId}:wf:workspace` keeps the always-synced
  * workspace catalog small (~8–20 KB) and quiet:
  * - `{workspaceId}:bot:{botKey}`: owner-private per-Bot operational state
- *   (WorkItems), opened only while viewing a Bot's task/observability view or
+ *   (WorkItems), opened only while viewing a Bot's task view or
  *   executing a turn/trigger/channel for that Bot.
  * - `{workspaceId}:br`: cross-member Bot collaboration requests, gated on Bot
  *   mode and isolated from MCP/Role/Project/Bot catalog churn.

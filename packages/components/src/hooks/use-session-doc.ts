@@ -25,6 +25,7 @@ import {
   type SessionDocInput,
   type SessionDocState,
   type SessionDocStore,
+  type WorkspaceRuntime,
 } from '@/atoms/runtime';
 import { browserOnlineAtom } from '@/atoms/control-connection';
 import type { RoomSyncState } from '@/lib/room-sync-state';
@@ -574,22 +575,30 @@ export function useSessionDoc(
   };
 }
 
-type SessionDocSyncSnapshot = {
+type SessionDocSyncStateFields = {
   ready: boolean;
   syncState: RoomSyncState;
   hasLocalHistory: boolean;
   forkBlockedByAgentSwitch: boolean;
 };
 
-const EMPTY_SYNC_SNAPSHOT: SessionDocSyncSnapshot = {
-  ready: false,
-  syncState: 'idle',
-  hasLocalHistory: false,
-  forkBlockedByAgentSwitch: false,
+type SessionDocSyncStateSnapshot = SessionDocSyncStateFields & {
+  sessionId: SessionId;
+  runtime: WorkspaceRuntime | null;
+  enabled: boolean;
 };
 
-function readSessionDocSyncSnapshot(store: SessionDocStore | undefined): SessionDocSyncSnapshot {
-  if (!store) return EMPTY_SYNC_SNAPSHOT;
+function readSessionDocSyncStateFields(
+  store: SessionDocStore | null | undefined
+): SessionDocSyncStateFields {
+  if (!store) {
+    return {
+      ready: false,
+      syncState: 'idle',
+      hasLocalHistory: false,
+      forkBlockedByAgentSwitch: false,
+    };
+  }
   return {
     ready: true,
     syncState: store.getSyncState(),
@@ -598,15 +607,18 @@ function readSessionDocSyncSnapshot(store: SessionDocStore | undefined): Session
   };
 }
 
-function sameSessionDocSyncSnapshot(
-  left: SessionDocSyncSnapshot,
-  right: SessionDocSyncSnapshot
+function sameSessionDocSyncStateSnapshot(
+  prev: SessionDocSyncStateSnapshot,
+  next: SessionDocSyncStateSnapshot
 ): boolean {
   return (
-    left.ready === right.ready &&
-    left.syncState === right.syncState &&
-    left.hasLocalHistory === right.hasLocalHistory &&
-    left.forkBlockedByAgentSwitch === right.forkBlockedByAgentSwitch
+    prev.sessionId === next.sessionId &&
+    prev.runtime === next.runtime &&
+    prev.enabled === next.enabled &&
+    prev.ready === next.ready &&
+    prev.syncState === next.syncState &&
+    prev.hasLocalHistory === next.hasLocalHistory &&
+    prev.forkBlockedByAgentSwitch === next.forkBlockedByAgentSwitch
   );
 }
 
@@ -617,9 +629,15 @@ export function useSessionDocSyncState(
   const enabled = options.enabled ?? true;
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const browserOnline = useAtomValue(browserOnlineAtom);
-  const [snapshot, setSnapshot] = useState<SessionDocSyncSnapshot>(() =>
-    readSessionDocSyncSnapshot(enabled ? runtime?.peekSessionStore?.(sessionId) : undefined)
-  );
+  // Peek any already-open store synchronously so switching between cached
+  // sessions or tabs does not flash a 1-frame reset of sync/fork state.
+  const peekedStore = enabled ? (runtime?.peekSessionStore?.(sessionId) ?? null) : null;
+  const [snapshot, setSnapshot] = useState<SessionDocSyncStateSnapshot>(() => ({
+    sessionId,
+    runtime,
+    enabled,
+    ...readSessionDocSyncStateFields(peekedStore),
+  }));
 
   useEffect(() => {
     let cancelled = false;
@@ -627,10 +645,17 @@ export function useSessionDocSyncState(
     let releaseSync: (() => void) | null = null;
     let unsubscribeStore: (() => void) | null = null;
     let unsubscribeSyncState: (() => void) | null = null;
-    const immediate = readSessionDocSyncSnapshot(
-      enabled ? runtime?.peekSessionStore?.(sessionId) : undefined
+
+    const openStore = enabled ? (runtime?.peekSessionStore?.(sessionId) ?? null) : null;
+    const initialSnapshot: SessionDocSyncStateSnapshot = {
+      sessionId,
+      runtime,
+      enabled,
+      ...readSessionDocSyncStateFields(openStore),
+    };
+    setSnapshot((prev) =>
+      sameSessionDocSyncStateSnapshot(prev, initialSnapshot) ? prev : initialSnapshot
     );
-    setSnapshot((prev) => (sameSessionDocSyncSnapshot(prev, immediate) ? prev : immediate));
 
     if (!enabled || !runtime) {
       return () => {};
@@ -646,32 +671,34 @@ export function useSessionDocSyncState(
           return;
         }
 
-        const initial = readSessionDocSyncSnapshot(store);
-        setSnapshot((prev) => (sameSessionDocSyncSnapshot(prev, initial) ? prev : initial));
+        const commitFromStore = () => {
+          const next: SessionDocSyncStateSnapshot = {
+            sessionId,
+            runtime,
+            enabled,
+            ...readSessionDocSyncStateFields(store),
+          };
+          setSnapshot((prev) => (sameSessionDocSyncStateSnapshot(prev, next) ? prev : next));
+        };
+        commitFromStore();
         releaseSync = store.acquireSync();
         unsubscribeStore = subscribeOnFrame(
           (listener) => store.history.subscribe(listener),
           () => {
             if (!cancelled) {
-              const nextHasLocalHistory = store.history.turnCount > 0;
-              const nextForkBlocked = isLatestAssistantForkBlockedByAgentSwitch(store.history);
-              setSnapshot((prev) =>
-                prev.hasLocalHistory === nextHasLocalHistory &&
-                prev.forkBlockedByAgentSwitch === nextForkBlocked
-                  ? prev
-                  : {
-                      ...prev,
-                      hasLocalHistory: nextHasLocalHistory,
-                      forkBlockedByAgentSwitch: nextForkBlocked,
-                    }
-              );
+              commitFromStore();
             }
           }
         );
         unsubscribeSyncState = store.subscribeSyncState((nextState) => {
           if (!cancelled) {
             setSnapshot((prev) =>
-              prev.syncState === nextState ? prev : { ...prev, syncState: nextState }
+              prev.sessionId === sessionId &&
+              prev.runtime === runtime &&
+              prev.enabled === enabled &&
+              prev.syncState === nextState
+                ? prev
+                : { ...prev, sessionId, runtime, enabled, syncState: nextState }
             );
           }
         });
@@ -697,11 +724,16 @@ export function useSessionDocSyncState(
     };
   }, [enabled, runtime, sessionId]);
 
+  const effective =
+    snapshot.sessionId === sessionId && snapshot.runtime === runtime && snapshot.enabled === enabled
+      ? snapshot
+      : readSessionDocSyncStateFields(peekedStore);
+
   return {
-    ready: snapshot.ready,
-    syncState: snapshot.syncState,
-    synced: browserOnline && snapshot.syncState === 'synced',
-    hasLocalHistory: snapshot.hasLocalHistory,
-    forkBlockedByAgentSwitch: snapshot.forkBlockedByAgentSwitch,
+    ready: effective.ready,
+    syncState: effective.syncState,
+    synced: browserOnline && effective.syncState === 'synced',
+    hasLocalHistory: effective.hasLocalHistory,
+    forkBlockedByAgentSwitch: effective.forkBlockedByAgentSwitch,
   };
 }

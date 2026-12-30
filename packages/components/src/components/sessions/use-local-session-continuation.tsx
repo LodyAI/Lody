@@ -117,7 +117,7 @@ export function useLocalSessionContinuation(
   const requesterUserId = target?.remote?.requesterUserId;
 
   const execute = useCallback(
-    async (command: RemoteAutomationOperation) => {
+    async (command: Exclude<RemoteAutomationOperation, { type: 'interactions' }>) => {
       if (!workspaceId || !machineId || !sessionId)
         throw new Error('Automation target unavailable');
       if (remoteRuntime && requesterUserId) {

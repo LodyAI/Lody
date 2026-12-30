@@ -1,5 +1,5 @@
 import { JELLYFISH_FRAGMENT, SCENE_VERTEX, WINDOW_FRAGMENT } from './scene-shaders';
-import { beginProgram, programsReady, releaseContext, type Program } from './webgl';
+import { beginProgram, programsReady, releaseContext, type Program } from '@/lib/webgl-program';
 import { createTexture, loadImage, nextFrame } from './texture';
 
 /** Weights of the four painted skies: dawn, day, dusk, night. */

@@ -63,9 +63,9 @@ before validating the permitted fields, so a legacy detail cannot drop valid liv
 
 The ID fields also have format bounds: session IDs must be UUIDs (36 chars).
 Internally generated instance IDs also allow the legacy browser timestamp/base36
-form (at most 30); machine IDs are UUIDs or
-64 lowercase hex characters; user IDs are 32 alphanumerics, UUIDs, or `local:` plus
-32 lowercase hex characters. These are syntax checks, not proof of session existence
+form (at most 30). Machine IDs are UUIDs or strings of 32 or 64 lowercase hex
+characters. User IDs are 32 alphanumerics, UUIDs, or `local:` plus 32 lowercase
+hex characters. These are syntax checks, not proof of session existence
 or identity. Non-UUID session IDs do not publish presence in minimal mode: the
 shape of a legacy fallback cannot prove its provenance. Supporting an actual legacy
 session would require trusted local session-record confirmation, not a route value.

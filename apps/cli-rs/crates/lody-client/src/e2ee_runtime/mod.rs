@@ -218,6 +218,7 @@ pub struct LoroE2eeRuntimeEngine {
         RwLock<BTreeMap<String, desktop_local_agent::PersistedLocalPairingEntry>>,
     desktop_account_pairing: RwLock<desktop_pairing::DesktopAccountPairingState>,
     local_agent_control: RwLock<Option<Arc<dyn LocalAgentE2eeControlPort>>>,
+    pub(super) device_notes_last_pull_ms: RwLock<BTreeMap<WorkspaceId, u64>>,
 }
 
 impl std::fmt::Debug for LoroE2eeRuntimeEngine {
@@ -300,6 +301,7 @@ impl LoroE2eeRuntimeEngine {
                 desktop_pairing::DesktopAccountPairingState::default(),
             ),
             local_agent_control: RwLock::new(None),
+            device_notes_last_pull_ms: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -551,6 +553,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.private_rings.lock().clear();
         self.unsealed_deks.write().clear();
+        self.device_notes_last_pull_ms.write().clear();
         let (vault_cleared_sync, vault_state_cleared_sync) = self.clear_cached_vault_sync();
         let mounted: Vec<(WorkspaceId, Arc<loro_e2ee::E2eeRuntime>)> = self
             .workspaces

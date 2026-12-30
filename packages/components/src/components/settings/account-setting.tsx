@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { useLegacyWorkspaceMutation } from '@/hooks/use-legacy-workspace-query';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
+import { useSeatInvitePreviewRefresh } from '@/hooks/use-seat-invite-preview-refresh';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -184,7 +185,7 @@ function CloudAccountSettings({
   );
   // Admission accrues any additional seat fee; collection is deferred to the billing date.
   const refreshAdmissionBilling = useCloudAction(
-    cloudOperations.billing.purchaseWorkspaceMemberSeat
+    cloudOperations.billing.refreshWorkspaceSeatInvitePreview
   );
   const [seatPolicyRefreshKey, refreshSeatPolicy] = useState(0);
   const seatInvitePreview = useCloudQuery(
@@ -196,6 +197,10 @@ function CloudAccountSettings({
         }
       : 'skip'
   );
+  const { refreshSeatPreview, refreshingSeatPreview } = useSeatInvitePreviewRefresh({
+    workspaceId: activeOrganizationId && !encrypted ? activeOrganizationId : null,
+    preview: seatInvitePreview,
+  });
   useReferralPolicyRefresh(
     seatInvitePreview?.status === 'billed'
       ? (seatInvitePreview.policyNextChangeAt ?? seatInvitePreview.promoEndsAt)
@@ -921,6 +926,8 @@ function CloudAccountSettings({
       memberLimitReached={memberLimitReachedFromError || memberLimitState?.canInvite === false}
       billingUiAvailable={billingUiAvailable}
       seatPreview={seatInvitePreview}
+      onRefreshSeatPreview={refreshSeatPreview}
+      refreshingSeatPreview={refreshingSeatPreview}
       onSignOut={() => {
         void signOut();
       }}

@@ -7,16 +7,7 @@ Translation: current
 
 ## Abstract
 
-As conversations (sessions) multiply, a sidebar listed by conversation costs too much attention. The new mode makes the **project** the basic unit: the sidebar lists projects and keeps a Projects / Conversations switch. Opening a project shows a **coordinator** conversation on the left and all of that project's child conversations on the right.
-
-Spawning child conversations, PR/CI observation and grouping by project already exist. Four things are missing:
-
-1. A conversation cannot be given a system prompt, and its tools cannot be restricted.
-2. There is no "coordinator" conversation type, and a child does not record which project's coordinator it belongs to.
-3. There is no task status, and no channel that tells the coordinator a child is stuck.
-4. There is no project page, and an independent conversation cannot be hosted in a right-hand tab.
-
-This is a proposal. Round 4 changed direction: the coordinator reuses the existing providers and the first version is product code (see "Settled (round 4)"). That first version is built: a coordinator marker on the conversation and its system prompt delivered over ACP, offered behind Developer mode only for agents that accept it (see "First version as built"). The contracts for the later steps are not designed yet.
+Several child conversations may finish at different times on a single request. Reporting every turn leaves people to work out whether the job is done, while silence can hide a missed commitment. This proposal keeps direct collaboration and task grouping from the project coordinator prototype. Workspace Bots now have guidance to report against the user's requested outcome. Whether this reduces interruptions without delaying results during parallel work still needs testing.
 
 ## Workspace Bots and project coordinators
 
@@ -24,7 +15,13 @@ The earlier project conversation aggregates child work within one project. Work 
 
 [Orca's custody transfer](https://github.com/stablyai/orca/blob/ec478d4304ee1aab02c81d318e711925b46bacc4/src/main/bots/bot-side-chat-handover.ts) shows how a successor can receive later worker reports. [DS Bot's context rotation](https://github.com/Fei-Craft/DS-Bot/blob/f45bf59c9820616ed0d774d96eb2dc28f51a9288/ds-bot/src/host/parts.js) shows how to maintain continuity across execution sessions. A summary cannot rebind workers, and changing a return address cannot explain prior decisions. The proposal handles both without requiring users to manage background chats. This costs additional coordination of work ownership, origin permissions and return addresses across devices. The comparison is from source inspection. Cross-member authorization and offline rotation remain unverified.
 
-## Settled (stated by the owner in the request)
+## Evaluating workspace Bot replies
+
+The [adopted reporting guidance](../../implemented/feature/2026-12-29-bot-visible-replies.md) separates receipts, replies and notifications. A useful trial would run two workers on one goal while the user discusses another topic in the main chat. Check for one delivery, no missed decisions and a way forward after a wait fails or expires. A direct question left without an answer, dispatch or registered wait needs to be distinguishable from a one-way note acknowledged by a reaction. Start with existing batching and foreground notification rules before considering timed catch-up or a dedicated silence tool.
+
+A [single chat quote](../../../../apps/cli/src/commands/session-default-fallback.test.ts) preserves authorship and shows the beginning and end of text over 2,000 code points with an omission count and source. Creation and batch dispatch still require relaying the relevant words manually. If constraints go missing, consider extending `quotes` to these paths with recipient-scoped access. Keep quoted words separate from the assignment and the rest of the private conversation out of the handoff.
+
+## Initial decisions for the project coordinator prototype (owner-confirmed)
 
 - The project is the basic unit of the new mode; the sidebar gains a Projects / Conversations switch and the conversation mode stays.
 - The project page has the coordinator on the left and child conversations on the right, grouped as "needs you / unread / done". Clicking a child opens a new right-hand tab with its conversation, file changes and PR.
@@ -54,7 +51,7 @@ All of these are the owner's decisions.
 - **Which machine runs the prototype**: the owner chooses.
 - **Target experience**: the user only needs to message the coordinator at any time and does not need to track child status. The coordinator must brief tasks clearly, collect results clearly, and know what stage each child is in. This needs new tools or a shared document. The owner cannot yet say what counts as success.
 
-## Current state: what already exists
+## Capabilities at the start of the prototype
 
 | Capability                                | State                                                                                                                                                                 | Source                                                             |
 | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
@@ -71,7 +68,7 @@ All of these are the owner's decisions.
 
 A "project" has three forms today: a local project (one directory on one machine), a GitHub repository (a repository name only, with no record of its own), and a multi-repository `WorkspaceProject` (a workspace-level record whose Spec is still a draft). A conversation links to one of them through `SessionMeta.project`.
 
-**Unverified:** the Spec says an idle parent is woken when a result arrives; `apps/cli/src/mcp/README.md` says result arrival alone never wakes an idle session. The coordinator's proactive reporting depends entirely on this. Nobody has run the code to confirm which is current; it is in plan step 1.
+The [orchestration tests](../../../../apps/cli/src/orchestration/operation-coordinator.test.ts) now cover the wake behavior that was uncertain in the prototype. An eligible delegated result can [wake an idle, unpaused parent](../../../../specs/session-orchestration.md#idempotent-message-consumption) without accepted queued input. Finishing a direct human turn in a child creates no such receipt.
 
 ## Gaps
 
@@ -202,7 +199,7 @@ Known limits of single-shot communication, accepted for the prototype:
 
 ## Coordinator system prompt (first version)
 
-This is the drafter's first system prompt for the coordinator conversation; the owner can edit it directly. It is handed to the agent over ACP each time the conversation's agent session is established (new, load, resume and fork) and is not concatenated into the user message. The repository copy, `apps/cli/src/session/coordinator-system-prompt.md`, is what ships; edit that file. It is written in English and tells the coordinator to answer in the user's language.
+The first prototype prompt is preserved below. Current Bots send a [context-specific system prompt](../../../../apps/cli/src/bot/bot-system-prompt.ts) separately over ACP on new, load, resume and fork. The [interactive chat protocol](../../../../apps/cli/src/bot/bot-system-prompt.md) asks for replies in the user's language.
 
 ```text
 You are the coordinator for this project in Lody. The user talks only to you, like a
@@ -366,6 +363,6 @@ When a child is created with a Role, its permission mode comes from that Role's 
 - How often the coordinator does work itself when constrained only by `promptPrefix`.
 - Whether single-shot communication is enough: how many times the user had to open a child to learn what happened.
 
-## Verification limits
+## Prototype verification limits
 
-The current state above comes from reading documents and code; no flow was run. The first version is covered by unit tests of request construction, capability recording and metadata writes (`apps/cli/src/agent/agent-client-session-start.test.ts`, `apps/cli/src/lib/loro/machine-document-capabilities.test.ts`, `packages/components/tests/use-session-actions.test.ts`); no real provider received the prompt in a test. One point is unverified: whether a completion receipt wakes an idle parent. The Lody Agent's system prompt and tool allowlist interfaces are added separately by the owner and their implementation is not covered here. Related earlier discussion is #529, cited at the end of the [session relations Spec](../../../../specs/session-relations.md) (worker status aggregation, unread routing, worker panels).
+The original gap analysis relied on documents and code. Unit tests for the first version covered request construction, capability recording and metadata writes (`apps/cli/src/agent/agent-client-session-start.test.ts`, `apps/cli/src/lib/loro/machine-document-capabilities.test.ts`, `packages/components/tests/use-session-actions.test.ts`). No real provider received the prompt in those tests. The owner added the Lody Agent system prompt and tool allowlist interfaces separately. Their implementation was outside that verification. Earlier discussion of child status aggregation, unread routing and panels appears in #529 at the end of the [session relations Spec](../../../../specs/session-relations.md).

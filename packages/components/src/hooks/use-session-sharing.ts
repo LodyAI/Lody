@@ -1,7 +1,7 @@
 import { useAtomValue } from 'jotai';
 import { sessionReadRootsAtom, type SessionReadRootMeta } from '@/atoms/session-meta-cache';
 import { resolveSessionReadRoot, isSessionReadShared } from '@/lib/session-visibility';
-import { useCallback, useRef } from 'react';
+import { useCallback } from 'react';
 import type { SessionMeta, WorkspaceId } from '@lody/shared';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { useVisibleLocalProjects } from './use-visible-local-projects';
@@ -46,7 +46,6 @@ export function useSessionSharing(options: UseSessionSharingOptions = {}) {
   const { machines, accessByMachineId, isLoading: machineVisibilityLoading } = machineIndex;
   const { projects, accessByProjectKey, isLoading: localProjectVisibilityLoading } = projectIndex;
   const isLoading = machineVisibilityLoading || localProjectVisibilityLoading || access.loading;
-  const pending = useRef(new Map<string, { requestId: string; level: 'read' | null }>());
   const setReadAccess = useCallback(
     async (
       machineId: string,
@@ -54,45 +53,10 @@ export function useSessionSharing(options: UseSessionSharingOptions = {}) {
       level: 'read' | null,
       audience: 'team' | { userId: string } = 'team'
     ) => {
-      if (!access.port || !access.workspaceId || !access.enabled)
-        throw new Error('session_access_unavailable');
-      const latest = await access.port.read(access.workspaceId, machineId);
-      if (!latest.canManage) throw new Error('session_access_not_owned');
-      const key = JSON.stringify([
-        currentUserId,
-        access.workspaceId,
-        machineId,
-        latest.generation,
-        sessionId,
-        audience,
-      ]);
-      const retained = pending.current.get(key);
-      const interrupted = latest.pendingRequest;
-      if (
-        (retained && retained.level !== level) ||
-        (interrupted &&
-          (interrupted.sessionId !== sessionId ||
-            interrupted.level !== level ||
-            JSON.stringify(interrupted.audience ?? 'team') !== JSON.stringify(audience)))
-      )
-        throw new Error('sharing_conflict');
-      const requestId =
-        interrupted?.requestId ?? retained?.requestId ?? crypto.randomUUID().replaceAll('-', '');
-      pending.current.set(key, { requestId, level });
-      const result = await access.port.set({
-        workspaceId: access.workspaceId,
-        machineId,
-        sessionId,
-        level,
-        audience,
-        generation: latest.generation,
-        requestId,
-      });
-      if (result.status !== 'pending') pending.current.delete(key);
-      await access.store?.refresh();
-      if (result.status !== 'saved') throw new Error(`sharing_${result.status}`);
+      if (!access.store) throw new Error('session_access_unavailable');
+      await access.store.setReadAccess({ machineId, sessionId, level, audience });
     },
-    [access.port, access.workspaceId, access.enabled, access.store, currentUserId]
+    [access.store]
   );
   const resolve = useCallback(
     (session: SessionMeta): SessionSharingState => {
@@ -122,10 +86,15 @@ export function useSessionSharing(options: UseSessionSharingOptions = {}) {
           canManage: false,
         };
       }
-      const grant = access.views.get(session.machineId);
+      const grant = access.displayViews.get(session.machineId);
       const root = resolveSessionReadRoot<SessionReadRootMeta>(session, sessionsById);
       const rootId = root.id;
-      const readShared = isSessionReadShared(session, access.views, sessionsById, currentUserId);
+      const readShared = isSessionReadShared(
+        session,
+        access.displayViews,
+        sessionsById,
+        currentUserId
+      );
       const assignedRead = !!currentUserId && session.userId === currentUserId && !base.canManage;
       const effective =
         base.visibility === 'team' ? 'edit' : readShared || assignedRead ? 'read' : 'private';
@@ -154,6 +123,7 @@ export function useSessionSharing(options: UseSessionSharingOptions = {}) {
             : base.visibility,
         canManage: grant?.canManage ?? base.canManage,
         setReadAccess: (level) => setReadAccess(session.machineId, rootId, level),
+        optimisticManaged: true,
       };
     },
     [
@@ -168,7 +138,7 @@ export function useSessionSharing(options: UseSessionSharingOptions = {}) {
       accessByProjectKey,
       openLocalProjectMachineIds,
       isLoading,
-      access.views,
+      access.displayViews,
       sessionsById,
       setReadAccess,
       openSettings,

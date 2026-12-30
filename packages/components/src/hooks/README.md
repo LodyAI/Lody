@@ -137,8 +137,11 @@ snapshot, so another auth consumer does not add listeners or retry budgets.
 Convex's auth mismatch recovery is a separate ref-counted room from
 `getAuthRecoverySupervisor`/`acquireAuthRecoverySupervisor`; it owns the per-session
 attempt budget, deadlines, visibility/network pause, pending Convex reset and
-automatic-command fence. `AuthenticatedConvexProvider` only bridges the SDK auth
-snapshot, borrows/releases the room, projects its snapshot and renders the existing
+automatic-command fence. The [bounded recovery policy](../../../../.agents/notes/implemented/bug-fix/2026-10-10-bounded-auth-recovery.md)
+pauses new attempts while the Convex socket is disconnected, even if the browser
+reports it is online. Socket recovery resumes the remaining attempts without
+granting access. `AuthenticatedConvexProvider` bridges SDK auth and connection
+state, borrows/releases the room, projects its snapshot and renders the existing
 nonmodal recovery notice. The Convex adapter may still observe SDK auth state because
 `ConvexProviderWithAuth` is a React API, but it does not own session reads, retry
 budgets or browser lifecycle work.
@@ -238,7 +241,7 @@ inbox hosts. The shared router supplies that context; standalone login must stil
 render without it.
 
 Authentication recovery status is presented separately from query retries:
-`AuthenticatedConvexProvider` owns its budget and actions; `AuthRecoveryEntryProvider`
+The auth supervisor owns the budget and actions. `AuthRecoveryEntryProvider`
 places a nonmodal icon beside the existing sidebar workspace control through
 `AuthRecoveryEntrySlot`. No status row is added; composer and footer geometry stay
 unchanged. Details open on request and leave drafts and page focus intact. See the

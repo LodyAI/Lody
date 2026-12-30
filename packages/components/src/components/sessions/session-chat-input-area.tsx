@@ -46,6 +46,7 @@ import { getSessionChatInputAreaShellClassName } from '@/components/chat/compose
 export { getSessionChatInputAreaShellClassName } from '@/components/chat/composer-surface';
 import { getKeptAttachmentMentionId } from './message-queue/queued-message-edit';
 import { useScheduledMessage } from '../schedules/use-scheduled-message';
+import { formatKeyBinding } from '@/lib/commands';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import type { ConversationView } from '@/lib/conversation-view/types';
 import { useComposerMessageRecall } from './composer-message-recall';
@@ -128,15 +129,19 @@ import { useAtomValue } from 'jotai';
 import {
   ArrowUp,
   Check,
+  CornerDownRight,
   File as FileIcon,
+  ListPlus,
   MessageSquareQuote,
   Pencil,
   Trash2,
   Undo2,
   X,
+  Zap,
 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
+import { Tooltip } from '@lody/ui/tooltip';
 import { AlertDialog } from '@/ui/dialog';
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import { useSessionAgentRole, type SessionAgentRoleControl } from '@/hooks/use-session-agent-role';
@@ -598,10 +603,54 @@ function keptBlockLabel(block: SessionInputBlock, t: TFunction) {
 }
 
 const sessionImageDraftsCache = new Map<SessionId, PendingImage[]>();
+const sessionCommentReferencesCache = new Map<SessionId, CommentReferenceChipItem[]>();
+const sessionVisualAnnotationReferencesCache = new Map<
+  SessionId,
+  VisualAnnotationReferenceChipItem[]
+>();
+
+/** Debounce keystroke persistence to localStorage; blur/unmount/pagehide/clear flush immediately. */
+const DRAFT_PERSIST_DEBOUNCE_MS = 300;
 
 const getSessionImageDrafts = (sessionId: SessionId): PendingImage[] => [
   ...(sessionImageDraftsCache.get(sessionId) ?? []),
 ];
+
+const getSessionCommentReferences = (sessionId: SessionId): CommentReferenceChipItem[] => [
+  ...(sessionCommentReferencesCache.get(sessionId) ?? []),
+];
+
+const setSessionCommentReferencesCache = (
+  sessionId: SessionId,
+  items: readonly CommentReferenceChipItem[]
+): CommentReferenceChipItem[] => {
+  const next = [...items];
+  if (next.length === 0) {
+    sessionCommentReferencesCache.delete(sessionId);
+  } else {
+    sessionCommentReferencesCache.set(sessionId, next);
+  }
+  return next;
+};
+
+const getSessionVisualAnnotationReferences = (
+  sessionId: SessionId
+): VisualAnnotationReferenceChipItem[] => [
+  ...(sessionVisualAnnotationReferencesCache.get(sessionId) ?? []),
+];
+
+const setSessionVisualAnnotationReferencesCache = (
+  sessionId: SessionId,
+  items: readonly VisualAnnotationReferenceChipItem[]
+): VisualAnnotationReferenceChipItem[] => {
+  const next = [...items];
+  if (next.length === 0) {
+    sessionVisualAnnotationReferencesCache.delete(sessionId);
+  } else {
+    sessionVisualAnnotationReferencesCache.set(sessionId, next);
+  }
+  return next;
+};
 
 const abortPendingFileUploads = (files: readonly PendingFile[]): void => {
   for (const file of files) {
@@ -690,6 +739,24 @@ export const restorePendingSendDraftToSessionCaches = (
   if (draft.files.length > 0) {
     setSessionFileDrafts(sessionId, [...draft.files, ...getSessionFileDrafts(sessionId)]);
   }
+  if (draft.commentReferences.length > 0) {
+    let nextComments = getSessionCommentReferences(sessionId);
+    for (const reference of draft.commentReferences) {
+      nextComments = addCommentReferenceItem(nextComments, reference, createLocalFileId).items;
+    }
+    setSessionCommentReferencesCache(sessionId, nextComments);
+  }
+  if (draft.visualAnnotationReferences.length > 0) {
+    let nextAnnotations = getSessionVisualAnnotationReferences(sessionId);
+    for (const reference of draft.visualAnnotationReferences) {
+      nextAnnotations = addVisualAnnotationReferenceItem(
+        nextAnnotations,
+        reference,
+        createLocalFileId
+      ).items;
+    }
+    setSessionVisualAnnotationReferencesCache(sessionId, nextAnnotations);
+  }
 };
 
 /** Evict only in-memory composer draft caches in tests to simulate a cold reload. */
@@ -738,6 +805,8 @@ export const finishQueuedMessageEditDraft = (
     setSessionFileDrafts(sessionId, stash.files);
     setSessionPastedTextDrafts(sessionId, stash.pastedText);
     setSessionMentionRanges(sessionId, stash.mentions);
+    setSessionCommentReferencesCache(sessionId, stash.comments);
+    setSessionVisualAnnotationReferencesCache(sessionId, stash.annotations);
     return { comments: stash.comments, annotations: stash.annotations };
   }
   const current = sessionDraftsCache.get(sessionId)?.trim() ?? '';
@@ -750,6 +819,14 @@ export const finishQueuedMessageEditDraft = (
   setSessionPastedTextDrafts(sessionId, [
     ...getSessionPastedTextDrafts(sessionId),
     ...stash.pastedText,
+  ]);
+  setSessionCommentReferencesCache(sessionId, [
+    ...getSessionCommentReferences(sessionId),
+    ...stash.comments,
+  ]);
+  setSessionVisualAnnotationReferencesCache(sessionId, [
+    ...getSessionVisualAnnotationReferences(sessionId),
+    ...stash.annotations,
   ]);
   return { comments: stash.comments, annotations: stash.annotations };
 };
@@ -768,6 +845,8 @@ export const clearSessionChatInputDrafts = (sessionId: SessionId): void => {
   sessionImageDraftsCache.delete(sessionId);
   sessionFileDraftsCache.delete(sessionId);
   sessionPastedTextDraftsCache.delete(sessionId);
+  sessionCommentReferencesCache.delete(sessionId);
+  sessionVisualAnnotationReferencesCache.delete(sessionId);
   // The ranges belong to the text that was just cleared. Left behind, they land
   // on whatever the user types next at the old offsets.
   sessionMentionRangesCache.delete(sessionId);
@@ -841,6 +920,12 @@ export interface SessionChatInputAreaProps {
   isMachineRemoved: boolean;
   isAgentBusy: boolean;
   canStopAgent?: boolean;
+  /** True while a stop request for the active turn is still in flight. */
+  isStoppingAgent?: boolean;
+  /** Expected submission route while the agent is busy, used to label the Send action. */
+  busySubmitRoute?: 'queue' | 'guide' | 'interrupt_and_queue' | null;
+  /** True when Mod+Shift+Enter can invert the configured busy-send route (queue <-> steer). */
+  canInvertBusySubmit?: boolean;
   isExternalHistoryRefreshing?: boolean;
   externalHistorySyncLabel?: string;
   isDark: boolean;
@@ -1030,7 +1115,11 @@ export const SessionChatInputArea = memo(
       claimNavigationFocus,
       sessionLocalProjectRootPath,
       isMachineRemoved,
+      isAgentBusy,
       canStopAgent = false,
+      isStoppingAgent = false,
+      busySubmitRoute = null,
+      canInvertBusySubmit = false,
       isExternalHistoryRefreshing = false,
       externalHistorySyncLabel,
       isDark,
@@ -1231,22 +1320,27 @@ export const SessionChatInputArea = memo(
     const [pastedTextDrafts, setPastedTextDrafts] = useState<PastedTextDraft[]>(() =>
       getSessionPastedTextDrafts(session.id)
     );
-    const [commentReferences, setCommentReferences] = useState<CommentReferenceChipItem[]>([]);
-    const commentReferencesRef = useRef<CommentReferenceChipItem[]>([]);
+    const [commentReferences, setCommentReferences] = useState<CommentReferenceChipItem[]>(() =>
+      getSessionCommentReferences(session.id)
+    );
+    const commentReferencesRef = useRef<CommentReferenceChipItem[]>(commentReferences);
     const commentRefIdCounter = useRef(0);
     const [visualAnnotationReferences, setVisualAnnotationReferences] = useState<
       VisualAnnotationReferenceChipItem[]
-    >([]);
-    const visualAnnotationReferencesRef = useRef<VisualAnnotationReferenceChipItem[]>([]);
+    >(() => getSessionVisualAnnotationReferences(session.id));
+    const visualAnnotationReferencesRef = useRef<VisualAnnotationReferenceChipItem[]>(
+      visualAnnotationReferences
+    );
     const visualAnnotationRefIdCounter = useRef(0);
 
     const publishCommentReferences = useCallback(
       (items: CommentReferenceChipItem[]) => {
-        commentReferencesRef.current = items;
-        setCommentReferences(items);
-        onCommentReferencesChange?.(items.map((item) => item.reference));
+        const next = setSessionCommentReferencesCache(session.id, items);
+        commentReferencesRef.current = next;
+        setCommentReferences(next);
+        onCommentReferencesChange?.(next.map((item) => item.reference));
       },
-      [onCommentReferencesChange]
+      [onCommentReferencesChange, session.id]
     );
 
     const createCommentReferenceLocalId = useCallback(
@@ -1256,11 +1350,12 @@ export const SessionChatInputArea = memo(
 
     const publishVisualAnnotationReferences = useCallback(
       (items: VisualAnnotationReferenceChipItem[]) => {
-        visualAnnotationReferencesRef.current = items;
-        setVisualAnnotationReferences(items);
-        onVisualAnnotationReferencesChange?.(items.map((item) => item.reference));
+        const next = setSessionVisualAnnotationReferencesCache(session.id, items);
+        visualAnnotationReferencesRef.current = next;
+        setVisualAnnotationReferences(next);
+        onVisualAnnotationReferencesChange?.(next.map((item) => item.reference));
       },
-      [onVisualAnnotationReferencesChange]
+      [onVisualAnnotationReferencesChange, session.id]
     );
 
     const createVisualAnnotationReferenceLocalId = useCallback(
@@ -1490,10 +1585,12 @@ export const SessionChatInputArea = memo(
       setPersistedMentionRanges(getSessionMentionRanges(session.id));
       setDraftMentionRevision(0);
       mentionRangesRef.current = [];
-      commentReferencesRef.current = [];
-      setCommentReferences([]);
-      visualAnnotationReferencesRef.current = [];
-      setVisualAnnotationReferences([]);
+      const cachedComments = getSessionCommentReferences(session.id);
+      commentReferencesRef.current = cachedComments;
+      setCommentReferences(cachedComments);
+      const cachedAnnotations = getSessionVisualAnnotationReferences(session.id);
+      visualAnnotationReferencesRef.current = cachedAnnotations;
+      setVisualAnnotationReferences(cachedAnnotations);
     } else if (storageDraftKey && hydratedDraftKey !== storageDraftKey) {
       setHydratedDraftKey(storageDraftKey);
       if (
@@ -1537,29 +1634,40 @@ export const SessionChatInputArea = memo(
     }, [session.id, setUserInput]);
 
     const quoteStorageWarning = useRef<string | null>(null);
-    useEffect(() => {
-      if (!workspaceId) return;
-      // An edit's text is not the Session's draft; the stored draft stays as it was.
-      if (sessionQueueEditStash.has(session.id)) return;
-      const key = conversationQuoteDraftKey(workspaceId, session.id);
+    const draftPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const pendingQuoteDraftSaveRef = useRef<{
+      key: string;
+      sessionId: SessionId;
+      userInput: string;
+      pastedTextDrafts: PastedTextDraft[];
+    } | null>(null);
+    const flushPendingQuoteDraftSave = useCallback(() => {
+      if (draftPersistTimerRef.current !== null) {
+        clearTimeout(draftPersistTimerRef.current);
+        draftPersistTimerRef.current = null;
+      }
+      const pending = pendingQuoteDraftSaveRef.current;
+      if (!pending) return;
+      pendingQuoteDraftSaveRef.current = null;
+      if (sessionQueueEditStash.has(pending.sessionId)) return;
       let saved = false;
       try {
         saved = saveConversationQuoteDraft(
           localStorage,
-          key,
-          userInput,
-          pastedTextDrafts,
-          getSessionMentionRanges(session.id)
+          pending.key,
+          pending.userInput,
+          pending.pastedTextDrafts,
+          getSessionMentionRanges(pending.sessionId)
         );
       } catch {
         /* No browser storage. */
       }
       if (
         !saved &&
-        pastedTextDrafts.some((draft) => draft.kind === 'message_quote') &&
-        quoteStorageWarning.current !== key
+        pending.pastedTextDrafts.some((draft) => draft.kind === 'message_quote') &&
+        quoteStorageWarning.current !== pending.key
       ) {
-        quoteStorageWarning.current = key;
+        quoteStorageWarning.current = pending.key;
         toast.error(
           t(
             'composer.messageQuoteDraftStorageFailed',
@@ -1567,7 +1675,57 @@ export const SessionChatInputArea = memo(
           )
         );
       }
-    }, [draftMentionRevision, pastedTextDrafts, session.id, t, userInput, workspaceId]);
+    }, [t]);
+
+    useEffect(() => {
+      if (typeof window === 'undefined') return () => flushPendingQuoteDraftSave();
+      window.addEventListener('pagehide', flushPendingQuoteDraftSave);
+      return () => {
+        window.removeEventListener('pagehide', flushPendingQuoteDraftSave);
+        flushPendingQuoteDraftSave();
+      };
+    }, [flushPendingQuoteDraftSave]);
+
+    useEffect(() => {
+      const nextKey = workspaceId ? conversationQuoteDraftKey(workspaceId, session.id) : null;
+      if (pendingQuoteDraftSaveRef.current && pendingQuoteDraftSaveRef.current.key !== nextKey) {
+        flushPendingQuoteDraftSave();
+      }
+      if (!nextKey) return undefined;
+      // An edit's text is not the Session's draft; the stored draft stays as it was.
+      if (sessionQueueEditStash.has(session.id)) return undefined;
+      pendingQuoteDraftSaveRef.current = {
+        key: nextKey,
+        sessionId: session.id,
+        userInput,
+        pastedTextDrafts,
+      };
+      // Clearing a draft (including post-send retirement) writes immediately so a
+      // quick reload never resurrects a submitted message.
+      if (userInput === '' && pastedTextDrafts.length === 0) {
+        flushPendingQuoteDraftSave();
+        return undefined;
+      }
+      if (draftPersistTimerRef.current !== null) {
+        clearTimeout(draftPersistTimerRef.current);
+      }
+      draftPersistTimerRef.current = setTimeout(() => {
+        flushPendingQuoteDraftSave();
+      }, DRAFT_PERSIST_DEBOUNCE_MS);
+      return () => {
+        if (draftPersistTimerRef.current !== null) {
+          clearTimeout(draftPersistTimerRef.current);
+          draftPersistTimerRef.current = null;
+        }
+      };
+    }, [
+      draftMentionRevision,
+      flushPendingQuoteDraftSave,
+      pastedTextDrafts,
+      session.id,
+      userInput,
+      workspaceId,
+    ]);
 
     const clearPendingImages = useCallback(() => {
       const images = getSessionImageDrafts(session.id);
@@ -2844,7 +3002,9 @@ export const SessionChatInputArea = memo(
           files: sessionFileDraftsCache.get(session.id),
           pastedText: sessionPastedTextDraftsCache.get(session.id),
           comments: commentReferencesRef.current,
+          cachedComments: sessionCommentReferencesCache.get(session.id),
           annotations: visualAnnotationReferencesRef.current,
+          cachedAnnotations: sessionVisualAnnotationReferencesCache.get(session.id),
         };
         const submission = beginSubmission({ restoreFocusOnComplete: !usesMobileKeyboardAction });
         if (!submission) return;
@@ -2985,7 +3145,10 @@ export const SessionChatInputArea = memo(
               sessionDraftsCache.get(session.id) === submittedDraft.text &&
               sessionImageDraftsCache.get(session.id) === submittedDraft.images &&
               sessionFileDraftsCache.get(session.id) === submittedDraft.files &&
-              sessionPastedTextDraftsCache.get(session.id) === submittedDraft.pastedText
+              sessionPastedTextDraftsCache.get(session.id) === submittedDraft.pastedText &&
+              sessionCommentReferencesCache.get(session.id) === submittedDraft.cachedComments &&
+              sessionVisualAnnotationReferencesCache.get(session.id) ===
+                submittedDraft.cachedAnnotations
             ) {
               // Acceptance retires the original cached draft even after unmount.
               // A later edit owns a different snapshot and must survive. Never
@@ -3106,6 +3269,44 @@ export const SessionChatInputArea = memo(
       commentReferences.length > 0 ||
       visualAnnotationReferences.length > 0;
     const showStopButton = canStopAgent && !hasDraft && !isArchived && !scheduled.at && !queueEdit;
+    const showCompactStopAlongsideSend =
+      canStopAgent && hasDraft && !isArchived && !scheduled.at && !queueEdit;
+    const activeBusyRoute =
+      isAgentBusy && !isArchived && !scheduled.at && !queueEdit && hasSendableContent
+        ? busySubmitRoute
+        : null;
+    const invertShortcutLabel = formatKeyBinding('Mod+Shift+Enter');
+    const sendActionLabel =
+      isExternalHistoryRefreshing && externalHistorySyncLabel
+        ? externalHistorySyncLabel
+        : activeBusyRoute === 'queue'
+          ? t('sessions.composer.queueMessage', 'Queue message')
+          : activeBusyRoute === 'guide'
+            ? t('sessions.composer.steerMessage', 'Steer response')
+            : activeBusyRoute === 'interrupt_and_queue'
+              ? t('sessions.composer.interruptAndSend', 'Interrupt and send')
+              : t('sessions.send');
+    const sendActionTooltip =
+      activeBusyRoute === 'queue'
+        ? canInvertBusySubmit
+          ? t('sessions.composer.queueWithSteerShortcut', 'Queue message ({{shortcut}} to steer)', {
+              shortcut: invertShortcutLabel,
+            })
+          : sendActionLabel
+        : activeBusyRoute === 'guide'
+          ? canInvertBusySubmit
+            ? t(
+                'sessions.composer.steerWithQueueShortcut',
+                'Steer response ({{shortcut}} to queue)',
+                { shortcut: invertShortcutLabel }
+              )
+            : sendActionLabel
+          : activeBusyRoute === 'interrupt_and_queue'
+            ? sendActionLabel
+            : null;
+    const stopActionLabel = isStoppingAgent
+      ? t('sessions.stopping', 'Stopping…')
+      : t('sessions.stop');
     const isSendActionDisabled =
       !isVisible ||
       submissionPending ||
@@ -3555,49 +3756,109 @@ export const SessionChatInputArea = memo(
         onClick={() => {
           void onStop();
         }}
+        disabled={isStoppingAgent}
+        aria-busy={isStoppingAgent}
         variant="solid"
         size={isMobile ? 'medium' : 'small'}
         shape="pill"
         icon
-        aria-label={t('sessions.stop')}
+        aria-label={stopActionLabel}
+        title={stopActionLabel}
         className={stylex.props(composerActionButtonTheme).className}
         xstyle={styles.primaryAction}
       >
-        <span
-          {...stylex.props(
-            styles.stopGlyph,
-            isMobile ? styles.stopGlyphMobile : styles.stopGlyphDesktop
-          )}
-          aria-hidden="true"
-        />
-      </Button>
-    ) : (
-      <Button
-        data-testid="composer-send"
-        type="button"
-        icon
-        variant="solid"
-        size={isMobile ? 'medium' : 'small'}
-        shape="pill"
-        onClick={() => {
-          void sendMessage();
-        }}
-        onMouseDown={(event) => event.preventDefault()}
-        disabled={!hasSendableContent || isSendActionDisabled}
-        aria-label={
-          isExternalHistoryRefreshing && externalHistorySyncLabel
-            ? externalHistorySyncLabel
-            : t('sessions.send')
-        }
-        className={stylex.props(composerActionButtonTheme).className}
-        xstyle={styles.primaryAction}
-      >
-        {submissionPending || isExternalHistoryRefreshing ? (
+        {isStoppingAgent ? (
           <Spinner size={isMobile ? 'medium' : 'small'} />
         ) : (
-          <ArrowUp {...stylex.props(isMobile ? styles.sendIconMobile : styles.sendIconDesktop)} />
+          <span
+            {...stylex.props(
+              styles.stopGlyph,
+              isMobile ? styles.stopGlyphMobile : styles.stopGlyphDesktop
+            )}
+            aria-hidden="true"
+          />
         )}
       </Button>
+    ) : (
+      (() => {
+        const iconProps = stylex.props(isMobile ? styles.sendIconMobile : styles.sendIconDesktop);
+        const sendGlyph =
+          submissionPending || isExternalHistoryRefreshing ? (
+            <Spinner size={isMobile ? 'medium' : 'small'} />
+          ) : activeBusyRoute === 'queue' ? (
+            <ListPlus {...iconProps} />
+          ) : activeBusyRoute === 'guide' ? (
+            <CornerDownRight {...iconProps} />
+          ) : activeBusyRoute === 'interrupt_and_queue' ? (
+            <Zap {...iconProps} />
+          ) : (
+            <ArrowUp {...iconProps} />
+          );
+        const sendButton = (
+          <Button
+            data-testid="composer-send"
+            data-busy-route={activeBusyRoute ?? undefined}
+            type="button"
+            icon
+            variant="solid"
+            size={isMobile ? 'medium' : 'small'}
+            shape="pill"
+            onClick={() => {
+              void sendMessage();
+            }}
+            onMouseDown={(event) => event.preventDefault()}
+            disabled={!hasSendableContent || isSendActionDisabled}
+            aria-label={sendActionLabel}
+            className={stylex.props(composerActionButtonTheme).className}
+            xstyle={styles.primaryAction}
+          >
+            {sendGlyph}
+          </Button>
+        );
+        const sendAction =
+          !isMobile && sendActionTooltip ? (
+            <Tooltip.Root>
+              <Tooltip.Trigger delay={250} render={sendButton} />
+              <Tooltip.Content side="top">{sendActionTooltip}</Tooltip.Content>
+            </Tooltip.Root>
+          ) : (
+            sendButton
+          );
+        if (!showCompactStopAlongsideSend) return sendAction;
+        return (
+          <span {...stylex.props(styles.queueEditActions)}>
+            <Button
+              data-testid="composer-stop"
+              type="button"
+              variant="secondary"
+              size={isMobile ? 'medium' : 'small'}
+              shape="pill"
+              icon
+              disabled={isStoppingAgent}
+              aria-busy={isStoppingAgent}
+              aria-label={stopActionLabel}
+              title={stopActionLabel}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => {
+                void onStop();
+              }}
+            >
+              {isStoppingAgent ? (
+                <Spinner size={isMobile ? 'medium' : 'small'} />
+              ) : (
+                <span
+                  {...stylex.props(
+                    styles.stopGlyph,
+                    isMobile ? styles.stopGlyphMobile : styles.stopGlyphDesktop
+                  )}
+                  aria-hidden="true"
+                />
+              )}
+            </Button>
+            {sendAction}
+          </span>
+        );
+      })()
     );
 
     const scheduledAction =
@@ -3928,6 +4189,11 @@ export const SessionChatInputArea = memo(
           if (event.button === 0 && event.target === event.currentTarget) {
             event.preventDefault();
             textareaRef.current?.focus({ preventScroll: true });
+          }
+        }}
+        onBlurCapture={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+            flushPendingQuoteDraftSave();
           }
         }}
       >

@@ -2307,15 +2307,15 @@ mod moved_tests {
                 &self,
                 _machine_id: String,
             ) -> std::pin::Pin<
-                Box<
-                    dyn std::future::Future<
-                            Output = Option<(Arc<dyn lody_app::RemoteSyncBridge>, Option<String>)>,
-                        > + Send
-                        + '_,
-                >,
+                Box<dyn std::future::Future<Output = DeferredRemoteSyncOutcome> + Send + '_>,
             > {
                 let b = Arc::clone(&self.bridge);
-                Box::pin(async move { Some((b, Some("user-barrier".to_string()))) })
+                Box::pin(async move {
+                    DeferredRemoteSyncOutcome::Attached {
+                        bridge: b,
+                        authenticated_user_id: Some("user-barrier".to_string()),
+                    }
+                })
             }
         }
 
@@ -2409,6 +2409,239 @@ mod moved_tests {
             polls_at_shutdown,
             "no background catalog polls may run after shutdown"
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_remote_sync_only_provisions_default_local_workspace_when_unauthenticated() {
+        use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
+
+        struct StubService {
+            ids: Arc<SequentialIdGenerator>,
+            clock: Arc<VirtualClock>,
+        }
+        impl ApplicationService for StubService {
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _cmd: AppCommand,
+            ) -> PortResult<AppResponse> {
+                Ok(AppResponse::TerminalAck)
+            }
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                match query {
+                    AppQuery::MachineIdentity => Ok(AppResponse::MachineIdentity {
+                        machine_id: lody_ports::MachineId("m-deferred-local".to_string()),
+                    }),
+                    _ => Ok(AppResponse::TerminalAck),
+                }
+            }
+            fn clock(&self) -> Arc<dyn ClockPort> {
+                Arc::clone(&self.clock) as Arc<dyn ClockPort>
+            }
+            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
+            }
+        }
+
+        struct NoopSyncPort;
+        impl lody_app::DataPlaneSyncPort for NoopSyncPort {
+            fn export_room_delta(
+                &self,
+                _ws: &WorkspaceId,
+                _room: &DataPlaneRoom,
+                _have_version: Option<&str>,
+            ) -> PortResult<lody_app::DataPlaneSyncResult> {
+                Ok(lody_app::DataPlaneSyncResult {
+                    payload: None,
+                    server_version: None,
+                })
+            }
+            fn import_room_delta(
+                &self,
+                _ws: &WorkspaceId,
+                _room: &DataPlaneRoom,
+                _delta: lody_app::DataPlaneDelta,
+            ) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        struct StaticHandle;
+        impl lody_app::DataPlanePushSink for StaticHandle {
+            fn notify_room_updated(&self, _ws: &str, _room: DataPlaneRoom) {}
+            fn push_session_presence(&self, _ws: &str, _sid: &str, _st: Option<Value>) {}
+        }
+        impl lody_app::RemoteSyncHandle for StaticHandle {
+            fn shutdown(&self) {}
+        }
+
+        struct StaticBridge;
+        impl lody_app::RemoteSyncBridge for StaticBridge {
+            fn bootstrap_catalog(
+                &self,
+                _data_dir: &Path,
+                _machine_id: &str,
+            ) -> PortResult<Option<lody_app::RemoteCatalogBootstrap>> {
+                Ok(Some(lody_app::RemoteCatalogBootstrap {
+                    user_id: "user-cloud-1".to_string(),
+                    machine_name: Some("CloudMac".to_string()),
+                    workspaces: vec![lody_app::RemoteCatalogWorkspace {
+                        workspace_id: "ws_cloud_1".to_string(),
+                        name: "Cloud".to_string(),
+                        slug: "cloud".to_string(),
+                        role: "owner".to_string(),
+                    }],
+                }))
+            }
+            fn start(
+                &self,
+                _ctx: lody_app::RemoteSyncContext,
+            ) -> PortResult<Arc<dyn lody_app::RemoteSyncHandle>> {
+                Ok(Arc::new(StaticHandle))
+            }
+        }
+
+        enum Case {
+            Attached,
+            Unavailable,
+            Unauthenticated,
+        }
+
+        struct CaseResolver(Case);
+        impl DeferredRemoteSyncResolver for CaseResolver {
+            fn resolve(
+                &self,
+                _machine_id: String,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = DeferredRemoteSyncOutcome> + Send + '_>,
+            > {
+                let outcome = match self.0 {
+                    Case::Attached => DeferredRemoteSyncOutcome::Attached {
+                        bridge: Arc::new(StaticBridge),
+                        authenticated_user_id: Some("user-cloud-1".to_string()),
+                    },
+                    Case::Unavailable => DeferredRemoteSyncOutcome::Unavailable,
+                    Case::Unauthenticated => DeferredRemoteSyncOutcome::Unauthenticated,
+                };
+                Box::pin(async move { outcome })
+            }
+        }
+
+        for (label, case, expect_local) in [
+            ("attached", Case::Attached, false),
+            ("unavailable", Case::Unavailable, false),
+            ("unauthenticated", Case::Unauthenticated, true),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data_dir = dir.path().join("data");
+            let home_dir = dir.path().join("home");
+            fs::create_dir_all(&data_dir).unwrap();
+            fs::create_dir_all(&home_dir).unwrap();
+            // Seed an existing cloud workspace catalog (matching TS -> Rust cutover).
+            fs::write(
+                data_dir.join("workspace-catalog.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 1,
+                    "identity": { "userId": "user-cloud-1" },
+                    "machine": { "machineId": "m-deferred-local", "machineName": "CloudMac" },
+                    "workspaces": [{
+                        "workspaceId": "ws_cloud_1",
+                        "name": "Cloud",
+                        "slug": "cloud",
+                        "role": "owner",
+                        "contentMode": "plaintext",
+                        "state": "active",
+                        "cachedAt": 1
+                    }],
+                    "sessions": []
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let (settled_tx, mut settled_rx) = tokio::sync::watch::channel(false);
+            let shutdown = CancellationToken::new();
+            let ext_srv = shutdown.clone();
+            let dd_srv = data_dir.clone();
+            let hd_srv = home_dir.clone();
+            let svc: Arc<dyn ApplicationService> = Arc::new(StubService {
+                ids: Arc::new(SequentialIdGenerator::new(1)),
+                clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+            });
+            let sync_port: Arc<dyn lody_app::DataPlaneSyncPort> = Arc::new(NoopSyncPort);
+            let resolver: Arc<dyn DeferredRemoteSyncResolver> = Arc::new(CaseResolver(case));
+
+            let serve_task = tokio::spawn(async move {
+                serve_local_daemon(
+                    &dd_srv,
+                    &hd_srv,
+                    "lody-test",
+                    "0.1.0",
+                    false,
+                    svc,
+                    Some(sync_port),
+                    None,
+                    LocalDaemonOptions {
+                        exit_on_stdin_eof: false,
+                        shutdown_budget: Some(Duration::from_secs(2)),
+                        external_shutdown: Some(ext_srv),
+                        skip_signal_handlers: true,
+                        desktop_host_managed: true,
+                        deferred_remote_sync: Some(resolver),
+                        cloud_sync_settled_tx: Some(settled_tx),
+                        ..Default::default()
+                    },
+                )
+                .await
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                settled_rx.wait_for(|settled| *settled),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{label}: deferred resolver timed out"))
+            .expect("settled channel alive");
+
+            let catalog: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(data_dir.join("workspace-catalog.json")).unwrap(),
+            )
+            .unwrap();
+            let local_rows: Vec<&serde_json::Value> = catalog["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| {
+                    row["workspaceId"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("lw_"))
+                })
+                .collect();
+            if expect_local {
+                assert_eq!(
+                    local_rows.len(),
+                    1,
+                    "{label}: unauthenticated deferred startup must provision default local workspace, got {catalog}"
+                );
+                assert_eq!(local_rows[0]["slug"], "local");
+            } else {
+                assert!(
+                    local_rows.is_empty(),
+                    "{label}: must NEVER fabricate default local workspace, got {catalog}"
+                );
+            }
+
+            shutdown.cancel();
+            tokio::time::timeout(Duration::from_secs(4), serve_task)
+                .await
+                .expect("shutdown join")
+                .expect("join ok")
+                .expect("serve ok");
+        }
     }
 
     #[tokio::test]

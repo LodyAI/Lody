@@ -9,6 +9,20 @@ use std::time::Duration;
 const MAX_RPC_BATCH_BYTES: usize = 40 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
 
+/// Gateways can reject a bodyless PUT without an explicit length (HTTP 411).
+/// Reopening an RPC stream must not append a placeholder JSON record.
+pub(crate) fn json_stream_put(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+) -> reqwest::RequestBuilder {
+    client
+        .put(url)
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::CONTENT_LENGTH, 0)
+}
+
 /// Implements [`RpcStreamsHttp`] over `reqwest` with redirect-free, retry-free
 /// semantics, URL scheme/userinfo/fragment validation, and profile [`BackendNetworkPolicy`]
 /// (custom CA bundle, proxy configuration, and connect timeouts).
@@ -111,11 +125,7 @@ impl RpcStreamsHttp for ReqwestRpcStreamsHttp {
         Box::pin(async move {
             Self::validate_url(url)?;
             let response = Self::perform(
-                self.client
-                    .put(url)
-                    .bearer_auth(token)
-                    .header("content-type", "application/json")
-                    .header("stream-ttl", "86400"),
+                json_stream_put(&self.client, url, token).header("stream-ttl", "86400"),
                 true,
             )
             .await?;
@@ -237,6 +247,35 @@ mod tests {
             assert_eq!(err.kind, PortErrorKind::InvalidInput, "url={bad}");
             assert_eq!(err.message, "rpc_stream_invalid_url", "url={bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn reopens_existing_rpc_stream_through_a_length_requiring_gateway() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::put;
+
+        let app = axum::Router::new().route(
+            "/ds/lody/replies",
+            put(|headers: HeaderMap| async move {
+                if headers.get("content-length").is_none_or(|v| v != "0") {
+                    return StatusCode::LENGTH_REQUIRED;
+                }
+                StatusCode::CONFLICT
+            })
+            .head(|| async {
+                [
+                    ("content-type", "application/json"),
+                    ("stream-next-offset", "42"),
+                ]
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ds/lody/replies", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = ReqwestRpcStreamsHttp::new(&BackendNetworkPolicy::default()).unwrap();
+        let result = http.ensure(&url, "tok").await;
+        server.abort();
+        result.expect("an existing compatible JSON stream remains usable on reconnect");
     }
 
     #[tokio::test]

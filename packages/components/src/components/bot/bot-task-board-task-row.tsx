@@ -1,3 +1,4 @@
+import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -46,6 +47,7 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
   },
   glyph: { flexShrink: 0 },
+  handedOver: { flexShrink: 0, color: colors.tertiaryLabel },
   truncate: {
     minWidth: 0,
     overflow: 'hidden',
@@ -431,6 +433,7 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
       title={title}
       titleTooltip={update ? `${title}\n${update}` : title}
       quiet={isQuiet}
+      mention={primarySessionId ? { sessionId: primarySessionId, title } : undefined}
       onOpen={primarySessionId ? () => onOpenSession(primarySessionId) : undefined}
       onLocate={jumpTurnId && onJumpToMessage ? () => onJumpToMessage(jumpTurnId) : undefined}
       locateTurnId={jumpTurnId ?? undefined}
@@ -460,6 +463,13 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
           >
             <OriginIcon size={11} aria-hidden="true" {...stylex.props(styles.glyph)} />
             <span {...stylex.props(styles.truncate)}>{origin.label}</span>
+          </span>
+        ) : null
+      }
+      badge={
+        row.isHandedOver ? (
+          <span {...stylex.props(styles.handedOver)} data-bot-task-handed-over="">
+            {t('bot.board.createdByYou', 'Created by you')}
           </span>
         ) : null
       }
@@ -516,6 +526,9 @@ function ConversationLink({
       href={href}
       title={title}
       onClick={handleClick}
+      onDragStart={(event) =>
+        startSessionMentionDrag(event, { sessionId, title, placeable: false })
+      }
       {...stylex.props(styles.conversation, botSurface.subtleHover)}
     >
       {children}

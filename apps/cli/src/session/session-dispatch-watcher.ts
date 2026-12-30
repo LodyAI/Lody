@@ -12,6 +12,7 @@ import {
   normalizeSessionTurnInputConfig,
   getSessionRoomId,
   isAgentIdentityDifferent,
+  isBotWatchdogTurn,
   isSessionCancelRequestMarker,
   type ChatFailedReason,
   isLoroRepoDocDeleted,
@@ -1820,6 +1821,8 @@ export class SessionDispatchWatcher {
               sourceTurnId: nextUserTurn.id,
               requesterUserId: verifiedRequesterUserId ?? nextUserTurn.userId,
               inputConfig: nextUserTurn.inputConfig ?? {},
+              botWatchdog:
+                dispatchSource !== 'rpc' && isBotWatchdogTurn(freshMeta, nextUserTurn.id),
               notificationAudience:
                 dispatchSource === 'rpc'
                   ? { kind: 'unknown' }

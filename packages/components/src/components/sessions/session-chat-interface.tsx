@@ -1,3 +1,4 @@
+import { usePendingInteractions } from '@/components/sessions/use-pending-interactions';
 import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from '@/hooks/use-github-workspace';
 import { radius as sharedRadius, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { colors, colors as uiColors } from '@lody/ui/tokens/colors.stylex';
@@ -159,7 +160,7 @@ import { useRouter } from '@tanstack/react-router';
 import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import { Button } from '@lody/ui/button';
-import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import { WINDOW_DRAG_EXEMPT_CLASS } from '@/ui/window-drag-region';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { matchesKeyboardEvent } from '@/lib/commands/key-matcher';
@@ -1015,6 +1016,7 @@ const styles = stylex.create({
       '@media (hover: hover)': {
         ':hover': 'hsl(var(--foreground) / 0.28)',
       },
+      ':is([aria-expanded="true"])': 'hsl(var(--foreground) / 0.28)',
     },
     backgroundColor: 'transparent',
     paddingInline: 'calc(var(--spacing) * 2)',
@@ -1026,6 +1028,7 @@ const styles = stylex.create({
       '@media (hover: hover)': {
         ':hover': colors.label,
       },
+      ':is([aria-expanded="true"])': colors.label,
     },
     outlineStyle: 'none',
     transitionProperty:
@@ -1113,6 +1116,8 @@ const ACTION_OPTIONS: ActionOption[] = [{ id: 'copy-path', label: 'Copy Path', I
 
 const EMPTY_ASSISTANT_QUICK_ACTIONS: AssistantMessageAction[] = [];
 const DISPATCHING_TIMEOUT_MS = 15_000;
+/** Bound optimistic Stopping feedback so an unacknowledged cancel stays retryable. */
+const STOPPING_FEEDBACK_TIMEOUT_MS = 15_000;
 /** Grace before the header "Syncing" spinner appears (kills session-switch flicker). */
 const TITLE_SYNCING_INDICATOR_DELAY_MS = 400;
 
@@ -3011,7 +3016,7 @@ export const SessionChatInterface = memo(
     const isMobile = useIsMobile();
     const isNativeApp = isNativeAppShell();
     const hidesBillingUi = isMobile || isNativeApp;
-    const isElectronFullscreen = useElectronFullscreen();
+    const macWindowControlsOverPage = useMacWindowControlsOverPage();
     const resolvedTheme = useResolvedTheme();
     const isDark = resolvedTheme === 'dark';
     const postHog = usePostHog();
@@ -3678,6 +3683,10 @@ export const SessionChatInterface = memo(
     const previousStatusTypeRef = useRef<SessionStatus['type'] | undefined>(session.status?.type);
     const pendingUserInterruptRef = useRef(false);
     const steeringQueueItemIdsRef = useRef(new Set<string>());
+    const [steeringQueueItemIds, setSteeringQueueItemIds] = useState<ReadonlySet<string>>(
+      () => new Set()
+    );
+    const [stoppingTargetKey, setStoppingTargetKey] = useState<string | null>(null);
     const [interruptingQueueItem, setInterruptingQueueItem] = useState<{
       cid: string;
       turnId: string;
@@ -3731,6 +3740,11 @@ export const SessionChatInterface = memo(
     const chatStreamRef = useRef<SessionChatStreamHandle>(null);
     const shareSelection = useMessageSelection(session.id);
     const inputAreaRef = useRef<SessionChatInputAreaHandle>(null);
+    const composerWrapperRef = useRef<HTMLDivElement>(null);
+    const composerFocusedRef = useRef(false);
+    const restoreComposerFocusAfterPermissionRef = useRef(false);
+    const suppressPermissionAutoFocusRef = useRef(false);
+    const prevReplaceComposerWithPermissionRef = useRef(false);
     const queuedEditorUserId =
       (runtime?.contentMode === 'e2ee' ? runtime.accountId : null) ??
       currentUser?.id ??
@@ -4362,17 +4376,6 @@ export const SessionChatInterface = memo(
       pendingDispatchAtMs != null &&
       expiredDispatch !== pendingDispatchAtMs &&
       isUnstartedTrailingDispatchPreStart(dispatchTail, getServerNow());
-    const isSessionWorking = isSessionActive || hasPendingDispatch;
-
-    useAppStoreReviewPrompt({
-      sessionId: session.id,
-      sessionOwnerId: session.userId,
-      currentUserId: currentUser?.id,
-      history: sessionHistory,
-      historyHydrated: sessionDocReady && sessionDocSynced,
-      sessionCompleted: session.status?.type === 'idle' && !isSessionWorking,
-      lastCompletedAssistantMessageId,
-    });
 
     const runningActivity = useMemo<AgentActivity | null>(() => {
       if (liveSessionStatus == null) {
@@ -4411,6 +4414,97 @@ export const SessionChatInterface = memo(
       runConfigDraftScope: queuedEditDraftScope,
       finishDraftWithoutComposer: finishQueuedMessageEditDraft,
       onEvent: captureSessionEvent,
+    });
+    const pendingSenderUserId =
+      (runtime?.contentMode === 'e2ee' ? runtime.accountId : null) ?? currentUser?.id ?? null;
+    const pendingSender = useWorkspaceSenderProfile({
+      userId: pendingSenderUserId,
+      workspaceId,
+    });
+    const setDocMetaByRoomId = useSetAtom(setDocMetaByRoomIdAtom);
+    const handleEditPendingSend = useCallback(
+      async (send: PendingSessionSend): Promise<boolean> => {
+        if (session.isArchived || !runtime?.pendingSends) return false;
+        if (queuedMessageEdit.edit) {
+          toast.info(
+            t(
+              'sessions.editPendingSendBlockedByQueueEdit',
+              'Finish or cancel your current queued message edit first.'
+            )
+          );
+          return false;
+        }
+        const restored = extractPendingSendComposerDraft(send, {
+          restoreInlineAttachments: Boolean(getComposerInlineAttachmentsPolicy(workspaceId)),
+        });
+        const capacity = checkPendingSendRestoreCapacity(session.id, restored);
+        if (!capacity.ok) {
+          revokeRestoredDraftPreviews(restored);
+          toast.error(
+            capacity.reason === 'images'
+              ? t('sessions.imageCountLimit', 'At most {{count}} images are allowed', {
+                  count: SESSION_IMAGE_MAX_COUNT,
+                })
+              : t('sessions.fileCountLimit', 'At most {{count}} files are allowed', {
+                  count: SESSION_FILE_MAX_COUNT,
+                })
+          );
+          return false;
+        }
+        try {
+          if (send.creation) {
+            await prepareUserTurnWrite(runtime, send);
+            setDocMetaByRoomId(getSessionRoomId(send.sessionId), send.creation);
+          }
+          await runtime.pendingSends.cancel(send.id);
+        } catch (error) {
+          revokeRestoredDraftPreviews(restored);
+          throw error;
+        }
+        const applied = inputAreaRef.current
+          ? inputAreaRef.current.restorePendingSendDraft(restored)
+          : false;
+        if (!applied) {
+          restorePendingSendDraftToSessionCaches(session.id, restored);
+          toast.info(
+            t(
+              'sessions.editPendingSendSavedToDraft',
+              'Restored to your composer draft. It will appear once the prompt closes.'
+            )
+          );
+        }
+        return true;
+      },
+      [
+        queuedMessageEdit.edit,
+        runtime,
+        session.id,
+        session.isArchived,
+        setDocMetaByRoomId,
+        t,
+        workspaceId,
+      ]
+    );
+    const pendingMessages = useSessionPendingMessages({
+      sessionId: session.id,
+      history: conversationView,
+      user: pendingSender,
+      showSenderIdentity: isMultiMember,
+      conversationFontSize,
+      onNavigateSession,
+      onEditPendingSend: session.isArchived ? undefined : handleEditPendingSend,
+    });
+    const isSessionWorking =
+      isSessionActive || hasPendingDispatch || pendingMessages.hasUnlandedDispatch;
+
+    useAppStoreReviewPrompt({
+      sessionId: session.id,
+      sessionOwnerId: session.userId,
+      currentUserId: currentUser?.id,
+      history: sessionHistory,
+      historyHydrated: sessionDocReady && sessionDocSynced,
+      sessionCompleted: session.status?.type === 'idle' && !isSessionWorking,
+      lastCompletedAssistantMessageId,
     });
     const focusQueuedEditComposer = useCallback(() => {
       inputAreaRef.current?.focusInput();
@@ -4749,7 +4843,9 @@ export const SessionChatInterface = memo(
           }
         } catch (error) {
           console.warn('Edit and resend RPC failed', error);
-          toast.error(t('sessions.editAndResendFailed', 'Unable to edit and resend this message'));
+          toast.error(t('sessions.editAndResendFailed', 'Unable to edit and resend this message'), {
+            description: getErrorMessage(error),
+          });
           return false;
         }
         captureSessionEvent('session/edit_and_resend_succeeded', {
@@ -5040,7 +5136,7 @@ export const SessionChatInterface = memo(
         const target = (byResult ?? byBlock) as HTMLElement | null;
 
         if (target) {
-          target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          chatStreamRef.current?.revealContent(target, { smooth: false });
           suppressStickyAutoScrollRef.current = false;
           return;
         }
@@ -5205,10 +5301,23 @@ export const SessionChatInterface = memo(
       lastMessageAt: session.lastMessageAt,
       peekStore: peekSessionStore,
     });
+    const interactions = usePendingInteractions({
+      runtime,
+      machineId: session.machineId,
+      sessionId: session.id,
+      userId: currentUser?.id,
+      supported:
+        !isArchivedSession && (sessionMachine?.protocolCapabilities?.pendingInteractions ?? 0) >= 1,
+      visible: isVisible && !preparingWindow,
+      connection: sessionMachineOnlineStatus,
+      status: liveSessionStatus?.type,
+      awaitingUserSince: session.awaitingUserSince,
+    });
+    const interactionTurnId = interactions?.pending[0]?.turnId;
     const stopAction = useMemo(
       () =>
         resolveSessionStopAction({
-          activeAssistantTurnId,
+          activeAssistantTurnId: interactionTurnId ?? activeAssistantTurnId,
           isSessionActive,
           pausableGoal: isGoalActive && canPauseGoal ? latestGoal : null,
           history: sessionHistory,
@@ -5217,6 +5326,7 @@ export const SessionChatInterface = memo(
       [
         activeAssistantTurnId,
         canPauseGoal,
+        interactionTurnId,
         isGoalActive,
         isSessionActive,
         latestGoal,
@@ -5225,6 +5335,39 @@ export const SessionChatInterface = memo(
       ]
     );
     const canStopAgent = stopAction !== null;
+    const stopActionTargetKey = stopAction
+      ? stopAction.kind === 'cancel'
+        ? `cancel:${stopAction.cancelTurnId}`
+        : `pause:${stopAction.pauseGoal.threadId}`
+      : null;
+    if (stoppingTargetKey !== null && stoppingTargetKey !== stopActionTargetKey) {
+      setStoppingTargetKey(null);
+    }
+    const isStoppingAgent =
+      stoppingTargetKey !== null &&
+      stopActionTargetKey !== null &&
+      stoppingTargetKey === stopActionTargetKey;
+    useEffect(() => {
+      if (stoppingTargetKey === null) return undefined;
+      const timer = window.setTimeout(() => {
+        setStoppingTargetKey((current) => (current === stoppingTargetKey ? null : current));
+      }, STOPPING_FEEDBACK_TIMEOUT_MS);
+      return () => window.clearTimeout(timer);
+    }, [stoppingTargetKey]);
+    const resolvedComposerBusyRoute = resolveSessionMessageSubmitRoute({
+      forceDirect: false,
+      forceQueue: false,
+      invertBehavior: false,
+      isPromptBusy: isAgentBusy,
+      hasUnfinishedAssistantTurn: activeAssistantTurnId != null,
+      queuedMessageBehavior,
+      nativeSteerSupport: isSessionActive ? nativeSteerSupport : 'unknown',
+      steerForceInterrupt,
+    });
+    const composerBusySubmitRoute =
+      resolvedComposerBusyRoute.type === 'direct_dispatch' ? null : resolvedComposerBusyRoute.type;
+    const canInvertBusySubmit =
+      isSessionActive && nativeSteerSupport === 'supported' && activeAssistantTurnId != null;
     const latestCompletedProposedPlan = useMemo(
       () => latestProposedPlanFromFacts(turnFacts.ordered),
       [turnFacts.ordered]
@@ -5350,114 +5493,44 @@ export const SessionChatInterface = memo(
       workspaceId,
     ]);
     const isFinalizing = isSessionFinalizing(liveSessionStatus);
-    const pendingSenderUserId =
-      (runtime?.contentMode === 'e2ee' ? runtime.accountId : null) ?? currentUser?.id ?? null;
-    const pendingSender = useWorkspaceSenderProfile({
-      userId: pendingSenderUserId,
-      workspaceId,
-    });
-    const setDocMetaByRoomId = useSetAtom(setDocMetaByRoomIdAtom);
-    const handleEditPendingSend = useCallback(
-      async (send: PendingSessionSend): Promise<boolean> => {
-        if (session.isArchived || !runtime?.pendingSends) return false;
-        if (queuedMessageEdit.edit) {
-          toast.info(
-            t(
-              'sessions.editPendingSendBlockedByQueueEdit',
-              'Finish or cancel your current queued message edit first.'
-            )
-          );
-          return false;
-        }
-        const restored = extractPendingSendComposerDraft(send, {
-          restoreInlineAttachments: Boolean(getComposerInlineAttachmentsPolicy(workspaceId)),
-        });
-        const capacity = checkPendingSendRestoreCapacity(session.id, restored);
-        if (!capacity.ok) {
-          revokeRestoredDraftPreviews(restored);
-          toast.error(
-            capacity.reason === 'images'
-              ? t('sessions.imageCountLimit', 'At most {{count}} images are allowed', {
-                  count: SESSION_IMAGE_MAX_COUNT,
-                })
-              : t('sessions.fileCountLimit', 'At most {{count}} files are allowed', {
-                  count: SESSION_FILE_MAX_COUNT,
-                })
-          );
-          return false;
-        }
-        try {
-          if (send.creation) {
-            await prepareUserTurnWrite(runtime, send);
-            setDocMetaByRoomId(getSessionRoomId(send.sessionId), send.creation);
-          }
-          await runtime.pendingSends.cancel(send.id);
-        } catch (error) {
-          revokeRestoredDraftPreviews(restored);
-          throw error;
-        }
-        const applied = inputAreaRef.current
-          ? inputAreaRef.current.restorePendingSendDraft(restored)
-          : false;
-        if (!applied) {
-          restorePendingSendDraftToSessionCaches(session.id, restored);
-        }
-        return true;
-      },
-      [
-        queuedMessageEdit.edit,
-        runtime,
-        session.id,
-        session.isArchived,
-        setDocMetaByRoomId,
-        t,
-        workspaceId,
-      ]
-    );
-    const pendingMessages = useSessionPendingMessages({
-      sessionId: session.id,
-      history: conversationView,
-      user: pendingSender,
-      showSenderIdentity: isMultiMember,
-      conversationFontSize,
-      onNavigateSession,
-      onEditPendingSend: session.isArchived ? undefined : handleEditPendingSend,
-    });
     // Presence owns liveness; the same pending queue as the composer supplies
     // the kind of human input. Core metadata works for every ACP provider.
     const permissionSessionHistory = availableSessionTailHistory as unknown as Parameters<
       typeof FloatingPermissionRequest
     >[0]['sessionHistory'];
-    const isAwaitingQuestion = hasPendingAskUserQuestion(
-      liveSessionStatus ?? undefined,
-      permissionSessionHistory
-    );
+    const isAwaitingQuestion = interactions
+      ? interactions.pending.some((entry) => entry.askQuestionMeta !== null)
+      : hasPendingAskUserQuestion(liveSessionStatus ?? undefined, permissionSessionHistory);
     const agentActivityLabel = forkSurface.isWaitingForSend
       ? t('sessions.forkFinishing', 'Finishing fork…')
-      : initStatusLabel && !isEmptyConversation
-        ? initStatusLabel
-        : isSessionActive
-          ? isAwaitingQuestion
-            ? t('sessions.statusIndicator.waitingForAnswer')
-            : liveSessionStatus?.type === 'requestPermission'
-              ? t('sessions.statusIndicator.requestPermission')
-              : isFinalizing
-                ? t('sessions.statusIndicator.finalizing')
-                : runningActivity === 'imageGenerating'
-                  ? t('sessions.statusIndicator.imageGenerating')
-                  : // Reading, running and editing all read as "Working"; the
-                    // collapsed tool groups above already say which.
-                    runningActivity === 'exploring' || runningActivity === 'writing'
-                    ? t('sessions.working', 'Working')
-                    : t('sessions.statusIndicator.thinking')
-          : hasPendingDispatch && statusStripState == null
-            ? // Pre-start only while the turn can actually start: any
-              // connection/machine problem (browser offline, machine removed or
-              // offline) hands the story to the status chip instead.
-              t('sessions.statusIndicator.pendingDispatch')
-            : pendingMessages.isSending && statusStripState == null
-              ? t('sessions.sendStatus.sendingWithoutSize')
-              : null;
+      : isStoppingAgent
+        ? t('sessions.stopping', 'Stopping…')
+        : initStatusLabel && !isEmptyConversation
+          ? initStatusLabel
+          : isSessionActive
+            ? isAwaitingQuestion
+              ? t('sessions.statusIndicator.waitingForAnswer')
+              : liveSessionStatus?.type === 'requestPermission'
+                ? t('sessions.statusIndicator.requestPermission')
+                : isFinalizing
+                  ? t('sessions.statusIndicator.finalizing')
+                  : runningActivity === 'imageGenerating'
+                    ? t('sessions.statusIndicator.imageGenerating')
+                    : // Reading, running and editing all read as "Working"; the
+                      // collapsed tool groups above already say which.
+                      runningActivity === 'exploring' || runningActivity === 'writing'
+                      ? t('sessions.working', 'Working')
+                      : t('sessions.statusIndicator.thinking')
+            : hasPendingDispatch && statusStripState == null
+              ? // Pre-start only while the turn can actually start: any
+                // connection/machine problem (browser offline, machine removed or
+                // offline) hands the story to the status chip instead.
+                t('sessions.statusIndicator.pendingDispatch')
+              : pendingMessages.isSending && statusStripState == null
+                ? t('sessions.sendStatus.sendingWithoutSize')
+                : pendingMessages.hasUnlandedDispatch && statusStripState == null
+                  ? t('sessions.statusIndicator.pendingDispatch')
+                  : null;
     const agentActivityTone =
       isSessionActive && (isAwaitingQuestion || liveSessionStatus?.type === 'requestPermission')
         ? 'warning'
@@ -6216,7 +6289,7 @@ export const SessionChatInterface = memo(
           <ConversationSkeleton />
         ) : contentSyncState === 'failed' ? (
           <ConversationLoadFailed onRetry={retryContentSync} />
-        ) : isChildSession ? (
+        ) : isChildSession && isEmptyConversation ? (
           <ChildTabEmptyState onSuggest={handleChildEmptyStateSuggest} />
         ) : (
           EMPTY_CHAT_STREAM_EMPTY_STATE
@@ -6225,6 +6298,7 @@ export const SessionChatInterface = memo(
         contentSyncState,
         handleChildEmptyStateSuggest,
         isChildSession,
+        isEmptyConversation,
         pendingMessages.trailingContent,
         retryContentSync,
         unsentFirstMessage,
@@ -6505,9 +6579,17 @@ export const SessionChatInterface = memo(
       }
     }, [jotaiStore, latestPr?.status, latestPrView?.displayStatus, prSessionId]);
 
+    const activePrQueuedForMerge = Boolean(activePrData?.pullRequest.mergeQueue?.inQueue);
+    const activePrAutoMergeEnabled = Boolean(activePrData?.pullRequest.autoMerge?.enabled);
+    const isOpenPrMergeStateKnown =
+      effectivePrStatus !== 'open' ||
+      latestPrState?.m != null ||
+      activePrQueuedForMerge ||
+      activePrAutoMergeEnabled;
     const { awaiting: awaitedPrStatus, awaitStatus: awaitPrStatus } = useAwaitedPrStatus(
       latestPr?.url ?? null,
-      effectivePrStatus
+      effectivePrStatus,
+      isOpenPrMergeStateKnown
     );
     const isMergeSettling =
       isActivePrMerging ||
@@ -7157,8 +7239,6 @@ export const SessionChatInterface = memo(
     });
 
     const activePrMergeQueueEnabled = Boolean(activePrData?.pullRequest.mergeQueue?.enabled);
-    const activePrQueuedForMerge = Boolean(activePrData?.pullRequest.mergeQueue?.inQueue);
-    const activePrAutoMergeEnabled = Boolean(activePrData?.pullRequest.autoMerge?.enabled);
     const activePrCanEnableAutoMerge = Boolean(
       activePrData?.pullRequest.autoMerge?.viewerCanEnable && !activePrData?.pullRequest.stack
     );
@@ -7184,6 +7264,7 @@ export const SessionChatInterface = memo(
           effectivePrDisplayStatus === 'queued',
         prAutoMergeEnabled: activePrAutoMergeEnabled,
         canEnableAutoMerge: activePrCanEnableAutoMerge,
+        isReadySettling,
       }).map((actionId) => {
         const disabledForHydration = shouldDisableSessionInfoBarGitHubActionForHydration(
           actionId,
@@ -7232,11 +7313,10 @@ export const SessionChatInterface = memo(
           case 'ready-for-review':
             return {
               id: actionId,
-              label: isReadySettling
-                ? t('sessions.prTab.markingReadyForReview', 'Marking ready…')
-                : t('sessions.prTab.readyForReview', 'Ready for review'),
+              label: t('sessions.prTab.readyForReview', 'Ready for review'),
               onClick: () => void handleMarkReadyForReview(),
               disabled: activePrState !== 'ready' || isReadySettling,
+              isPending: isReadySettling,
             };
           case 'merge':
             return {
@@ -7521,6 +7601,13 @@ export const SessionChatInterface = memo(
       pendingUserInterruptRef.current = false;
       setPendingGoalCommand(null);
       setInterruptingQueueItem(null);
+      setStoppingTargetKey(null);
+      steeringQueueItemIdsRef.current.clear();
+      setSteeringQueueItemIds(new Set());
+      composerFocusedRef.current = false;
+      restoreComposerFocusAfterPermissionRef.current = false;
+      suppressPermissionAutoFocusRef.current = false;
+      prevReplaceComposerWithPermissionRef.current = false;
     }
 
     useEffect(() => {
@@ -7574,11 +7661,15 @@ export const SessionChatInterface = memo(
         return;
       }
 
-      if (!stopAction) {
+      if (!stopAction || !stopActionTargetKey) {
         captureSessionEvent('session/stop_blocked', {
           reason: 'missing_active_turn',
         });
         toast.error(t('sessions.stopError'));
+        return;
+      }
+
+      if (stoppingTargetKey === stopActionTargetKey) {
         return;
       }
 
@@ -7591,8 +7682,15 @@ export const SessionChatInterface = memo(
         });
       }
 
+      setStoppingTargetKey(stopActionTargetKey);
+
       if (stopAction.kind === 'pause_goal') {
-        await handleGoalCommand('pause', stopAction.pauseGoal, { showPending: false });
+        const paused = await handleGoalCommand('pause', stopAction.pauseGoal, {
+          showPending: false,
+        });
+        if (!paused) {
+          setStoppingTargetKey((current) => (current === stopActionTargetKey ? null : current));
+        }
         return;
       }
 
@@ -7615,6 +7713,7 @@ export const SessionChatInterface = memo(
       } catch (error) {
         console.error('Failed to request session cancel', error);
         pendingUserInterruptRef.current = false;
+        setStoppingTargetKey((current) => (current === stopActionTargetKey ? null : current));
         captureSessionEvent('session/stop_request_failed', {
           ...stopAnalyticsProperties,
           duration_ms: getDurationSinceMs(stopStartedAtMs),
@@ -7637,6 +7736,8 @@ export const SessionChatInterface = memo(
       requestSessionCancel,
       session.id,
       stopAction,
+      stopActionTargetKey,
+      stoppingTargetKey,
       t,
       workspaceId,
     ]);
@@ -7669,6 +7770,11 @@ export const SessionChatInterface = memo(
         );
         if (targetTurnId && !guide && !item.paused && messageQueue[0]?.$cid !== item.$cid) return;
         steeringQueueItemIdsRef.current.add(item.$cid);
+        setSteeringQueueItemIds((current) => {
+          const next = new Set(current);
+          next.add(item.$cid);
+          return next;
+        });
         try {
           if (runtime) {
             const current = await runtime.sendResources.withSessionStore(session.id, (store) => {
@@ -7733,7 +7839,7 @@ export const SessionChatInterface = memo(
             { delivery }
           );
           await removeMessageQueueItem(item.$cid, 'after-send');
-          trackMessageSend(entry.id);
+          if (accepted !== 'pending') trackMessageSend(entry.id);
           void touchSessionActivity(session.id).catch((error: unknown) => {
             console.warn('Failed to update session activity for queued send', error);
           });
@@ -7766,6 +7872,12 @@ export const SessionChatInterface = memo(
           toast.error(t('sessions.sendError'), { description: getErrorMessage(error) });
         } finally {
           steeringQueueItemIdsRef.current.delete(item.$cid);
+          setSteeringQueueItemIds((current) => {
+            if (!current.has(item.$cid)) return current;
+            const next = new Set(current);
+            next.delete(item.$cid);
+            return next;
+          });
         }
       },
       [
@@ -8240,10 +8352,119 @@ export const SessionChatInterface = memo(
 
     const headerGitHubActions = headerActionsSlot !== undefined ? headerActionsSlot : prBadge;
 
-    const shouldReplaceComposerWithPermission = hasPendingPermissionRequest(
-      liveSessionStatus ?? undefined,
-      permissionSessionHistory
+    const shouldReplaceComposerWithPermission = interactions
+      ? interactions.pending.length > 0
+      : hasPendingPermissionRequest(liveSessionStatus ?? undefined, permissionSessionHistory);
+    if (shouldReplaceComposerWithPermission && !prevReplaceComposerWithPermissionRef.current) {
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      const wasComposerFocused =
+        composerFocusedRef.current ||
+        Boolean(active && composerWrapperRef.current?.contains(active));
+      restoreComposerFocusAfterPermissionRef.current = wasComposerFocused;
+      suppressPermissionAutoFocusRef.current = wasComposerFocused;
+    } else if (
+      !shouldReplaceComposerWithPermission &&
+      prevReplaceComposerWithPermissionRef.current
+    ) {
+      suppressPermissionAutoFocusRef.current = false;
+    }
+    prevReplaceComposerWithPermissionRef.current = shouldReplaceComposerWithPermission;
+
+    useEffect(() => {
+      if (shouldReplaceComposerWithPermission || !restoreComposerFocusAfterPermissionRef.current) {
+        return undefined;
+      }
+      restoreComposerFocusAfterPermissionRef.current = false;
+      const frame = requestAnimationFrame(() => {
+        const active = typeof document !== 'undefined' ? document.activeElement : null;
+        if (!active || active === document.body) {
+          inputAreaRef.current?.focusInput();
+        }
+      });
+      return () => cancelAnimationFrame(frame);
+    }, [shouldReplaceComposerWithPermission]);
+
+    const handleStreamCopyContext = useCallback(
+      (messageId: string) => {
+        void handleCopyConversationHistory(messageId);
+      },
+      [handleCopyConversationHistory]
     );
+    const handleStreamForkAsText = useCallback(
+      (messageId: string) => {
+        void handleForkAsText(messageId);
+      },
+      [handleForkAsText]
+    );
+    const handleResumeTreeCollaboration = useCallback(() => {
+      void setTreeCollaborationStopped(session.id, false)
+        .then(continuation.refresh)
+        .catch(() => toast.error(t('sessions.relations.controlFailed')));
+    }, [continuation.refresh, session.id, setTreeCollaborationStopped, t]);
+    const handleTurnOffAutoDeliver = useCallback(() => {
+      setAutoDeliver(false);
+    }, [setAutoDeliver]);
+    const streamTrailingContent = useMemo(() => {
+      if (unsentFirstMessage) return undefined;
+      const hasAutomationNotes =
+        Boolean(autoDeliveryDisplay.status) || continuation.views.length > 0;
+      if (!pendingMessages.trailingContent && !hasAutomationNotes) return undefined;
+      return (
+        <>
+          {pendingMessages.trailingContent}
+          {hasAutomationNotes ? (
+            // The stream's trailing row is full-bleed, so the
+            // automation notes mount one shared conversation column.
+            <ConversationColumn {...stylex.props(styles.continuationNotesColumn)}>
+              {autoDeliveryDisplay.status ? (
+                <SessionAutoDeliveryNote
+                  status={autoDeliveryDisplay.status}
+                  provider={gitHostProvider ?? undefined}
+                  knownInstances={knownGitHostInstancesFromSession(workspaceSession ?? session)}
+                  starting={autoDeliveryDisplay.starting}
+                  now={continuationNow}
+                  compact={isMobile}
+                  options={continuation.autoDeliverOptions}
+                  onOptionsChange={continuation.supported ? setAutoDeliver : undefined}
+                  onTurnOff={continuation.supported ? handleTurnOffAutoDeliver : undefined}
+                  onDismiss={continuation.supported ? handleTurnOffAutoDeliver : undefined}
+                  onResume={handleResumeTreeCollaboration}
+                />
+              ) : null}
+              {continuation.views.map((view) => (
+                <SessionContinuationNote
+                  key={view.id}
+                  view={continuation.error ? { ...view, block: 'unavailable' } : view}
+                  now={continuationNow}
+                  compact={isMobile}
+                  statusUnavailable={continuation.error}
+                  onCancel={continuation.cancel}
+                  onResume={handleResumeTreeCollaboration}
+                />
+              ))}
+            </ConversationColumn>
+          ) : null}
+        </>
+      );
+    }, [
+      autoDeliveryDisplay.starting,
+      autoDeliveryDisplay.status,
+      continuation.autoDeliverOptions,
+      continuation.cancel,
+      continuation.error,
+      continuation.supported,
+      continuation.views,
+      continuationNow,
+      gitHostProvider,
+      handleResumeTreeCollaboration,
+      handleTurnOffAutoDeliver,
+      isMobile,
+      pendingMessages.trailingContent,
+      session,
+      setAutoDeliver,
+      unsentFirstMessage,
+      workspaceSession,
+    ]);
 
     /* Shared header pieces used by both header variants. */
     const isLauncherPillVisible = () => (launcherPillRef.current?.getClientRects().length ?? 0) > 0;
@@ -9147,10 +9368,7 @@ export const SessionChatInterface = memo(
                     endSlot={headerEndSlot}
                     nativeApp={isNativeApp}
                     reserveMacTrafficLightInset={
-                      !isNativeApp &&
-                      Boolean(headerStartSlot) &&
-                      isMacOSElectronRenderer() &&
-                      !isElectronFullscreen
+                      Boolean(headerStartSlot) && macWindowControlsOverPage
                     }
                   />
                 </ErrorBoundary>
@@ -9232,88 +9450,7 @@ export const SessionChatInterface = memo(
                                     {...stylex.props(styles.stream)}
                                     leadingContent={openedByConversationStart}
                                     emptyState={chatStreamEmptyState}
-                                    trailingContent={
-                                      unsentFirstMessage ? undefined : (
-                                        <>
-                                          {pendingMessages.trailingContent}
-                                          {autoDeliveryDisplay.status ||
-                                          continuation.views.length > 0 ? (
-                                            // The stream's trailing row is full-bleed, so the
-                                            // automation notes mount one shared conversation column.
-                                            <ConversationColumn
-                                              {...stylex.props(styles.continuationNotesColumn)}
-                                            >
-                                              {autoDeliveryDisplay.status ? (
-                                                <SessionAutoDeliveryNote
-                                                  status={autoDeliveryDisplay.status}
-                                                  provider={gitHostProvider ?? undefined}
-                                                  knownInstances={knownGitHostInstancesFromSession(
-                                                    workspaceSession ?? session
-                                                  )}
-                                                  starting={autoDeliveryDisplay.starting}
-                                                  now={continuationNow}
-                                                  compact={isMobile}
-                                                  options={continuation.autoDeliverOptions}
-                                                  onOptionsChange={
-                                                    continuation.supported
-                                                      ? setAutoDeliver
-                                                      : undefined
-                                                  }
-                                                  onTurnOff={
-                                                    continuation.supported
-                                                      ? () => setAutoDeliver(false)
-                                                      : undefined
-                                                  }
-                                                  onDismiss={
-                                                    continuation.supported
-                                                      ? () => setAutoDeliver(false)
-                                                      : undefined
-                                                  }
-                                                  onResume={() => {
-                                                    void setTreeCollaborationStopped(
-                                                      session.id,
-                                                      false
-                                                    )
-                                                      .then(continuation.refresh)
-                                                      .catch(() =>
-                                                        toast.error(
-                                                          t('sessions.relations.controlFailed')
-                                                        )
-                                                      );
-                                                  }}
-                                                />
-                                              ) : null}
-                                              {continuation.views.map((view) => (
-                                                <SessionContinuationNote
-                                                  key={view.id}
-                                                  view={
-                                                    continuation.error
-                                                      ? { ...view, block: 'unavailable' }
-                                                      : view
-                                                  }
-                                                  now={continuationNow}
-                                                  compact={isMobile}
-                                                  statusUnavailable={continuation.error}
-                                                  onCancel={continuation.cancel}
-                                                  onResume={() => {
-                                                    void setTreeCollaborationStopped(
-                                                      session.id,
-                                                      false
-                                                    )
-                                                      .then(continuation.refresh)
-                                                      .catch(() =>
-                                                        toast.error(
-                                                          t('sessions.relations.controlFailed')
-                                                        )
-                                                      );
-                                                  }}
-                                                />
-                                              ))}
-                                            </ConversationColumn>
-                                          ) : null}
-                                        </>
-                                      )
-                                    }
+                                    trailingContent={streamTrailingContent}
                                     localUserMessages={pendingMessages.localUserMessages}
                                     agentActivityLabel={agentActivityLabel}
                                     agentActivityTone={agentActivityTone}
@@ -9333,16 +9470,8 @@ export const SessionChatInterface = memo(
                                     messageFileDiffEntriesByTurn={messageFileDiffEntriesByTurn}
                                     assistantActions={assistantQuickActions}
                                     assistantActionsMessageId={latestCompletedProposedPlan?.entryId}
-                                    onCopyContext={(messageId) => {
-                                      void handleCopyConversationHistory(messageId);
-                                    }}
-                                    onForkAsText={
-                                      privateChat
-                                        ? undefined
-                                        : (messageId) => {
-                                            void handleForkAsText(messageId);
-                                          }
-                                    }
+                                    onCopyContext={handleStreamCopyContext}
+                                    onForkAsText={privateChat ? undefined : handleStreamForkAsText}
                                     onForkLastAssistant={
                                       privateChat ? undefined : onForkLastAssistant
                                     }
@@ -9438,7 +9567,10 @@ export const SessionChatInterface = memo(
                         liftAboveKeyboard={isMobile}
                         sessionId={session.id}
                         sessionStatus={liveSessionStatus ?? undefined}
+                        interactions={interactions}
                         sessionHistory={permissionSessionHistory}
+                        isStopping={isStoppingAgent}
+                        autoFocus={!suppressPermissionAutoFocusRef.current}
                         onStop={() => {
                           void handleStop();
                         }}
@@ -9620,6 +9752,7 @@ export const SessionChatInterface = memo(
                               nativeSteerAvailable={isSessionActive && nativeSteerAvailable}
                               sendWhileIdle={queueSendWhileIdle}
                               pendingSendCid={pendingSendQueueCid}
+                              pendingSendCids={steeringQueueItemIds}
                               roomy={isMobile}
                               footerPosition={isMobile ? 'inline' : 'below'}
                             />
@@ -9688,6 +9821,15 @@ export const SessionChatInterface = memo(
                         </div>
                       ) : null}
                       <div
+                        ref={composerWrapperRef}
+                        onFocusCapture={() => {
+                          composerFocusedRef.current = true;
+                        }}
+                        onBlurCapture={(event) => {
+                          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                            composerFocusedRef.current = false;
+                          }
+                        }}
                         {...stylex.props(
                           styles.composerContents,
                           shareSelection.active && styles.composerHidden
@@ -9718,6 +9860,9 @@ export const SessionChatInterface = memo(
                             isMachineRemoved={isMachineRemoved}
                             isAgentBusy={isAgentBusy}
                             canStopAgent={canStopAgent}
+                            isStoppingAgent={isStoppingAgent}
+                            busySubmitRoute={composerBusySubmitRoute}
+                            canInvertBusySubmit={canInvertBusySubmit}
                             isExternalHistoryRefreshing={isExternalHistoryRefreshing}
                             externalHistorySyncLabel={externalHistorySyncLabel}
                             isDark={isDark}

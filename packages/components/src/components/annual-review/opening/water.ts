@@ -1,7 +1,7 @@
 import { FILM_ART } from '../art';
 import { JELLYFISH_FRAGMENT, SCENE_VERTEX } from '../paint/scene-shaders';
 import { createTexture, loadImage, nextFrame } from '../paint/texture';
-import { beginProgram, programsReady, releaseContext, type Program } from '../paint/webgl';
+import { beginProgram, programsReady, releaseContext, type Program } from '@/lib/webgl-program';
 import { PLACED_VERTEX, WATER_FRAGMENT } from './dive-shader';
 
 export function canDive(): boolean {

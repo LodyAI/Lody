@@ -33,8 +33,8 @@ another crypto lifecycle and its availability costs for this feature.
   Known invalid fields discard only that entry.
 - ID validation is separate from branding: session IDs must be UUIDs. Only internally
   generated instance IDs may also use the bounded legacy browser timestamp/base36
-  form; machines are UUIDs or 64 lowercase
-  hex; users are 32 alphanumerics, UUIDs or `local:` plus 32 lowercase hex.
+  form. Machine IDs are UUIDs or strings of 32 or 64 lowercase hex characters.
+  User IDs are 32 alphanumerics, UUIDs or `local:` plus 32 lowercase hex.
   Invalid viewing parameters clear the previous view before any retention/heartbeat.
   CLI rejects invalid IDs before retaining producer keys: Loro deletes emit a key
   even when no corresponding set was admitted. Validation failures never throw.

@@ -7,6 +7,8 @@ tag: Guide
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
 
+*Last checked: December 2026.*
+
 <figure className="guide-media">
   <video
     ref={playGuideWhenVisible}
@@ -79,5 +81,12 @@ Each fix stays on its own branch. Before merging, ask the coordinator to combine
 
 When tasks depend on each other, finish the shared change first. If you just want a different agent to pick up the same unfinished task, [switch agents in the current chat](/blog/guides/switch-claude-code-codex-antigravity/).
 
+For more coordinator templates—including PR triage, cross-repo fixes, and review-and-fix loops—see [Multi-Agent Collaboration](/docs/agent-collaboration/).
+
 [Try this in Lody](/download/)
 
+## Related guides
+
+- [Mobile Conductor Alternative for Parallel Git Worktrees](/blog/guides/mobile-conductor-alternative/) — Compare parallel worktree workspaces across macOS, Windows, Linux, iOS, and Android.
+- [Remote Control Claude Code & Codex from Your Phone](/blog/guides/remote-control-claude-code-codex-from-phone/) — Compare official remote apps, SSH + tmux, Happy, and Lody for mobile diffs and approvals.
+- [Share & Hand Off a Claude Code Session with Your Team](/blog/handoff-claude-code-session/) — Step-by-step walkthrough for inviting a teammate into the same live session, diffs, and worktree.

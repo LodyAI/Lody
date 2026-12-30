@@ -15,6 +15,10 @@ use std::time::UNIX_EPOCH;
 /// Maximum bounded diagnostic events retained in memory for `daemon/debug-snapshot`.
 pub const MAX_RECENT_DIAGNOSTIC_EVENTS: usize = 100;
 
+/// Latency threshold at which a completed RPC is promoted to a structured `warn` and
+/// recorded in `DiagnosticTracker` so `daemon/debug-snapshot` surfaces slow calls.
+pub const SLOW_RPC_WARN_MS: u64 = 1_000;
+
 /// Retention window (7 days) for listing recent sync-log files in `daemon/debug-snapshot`.
 pub const SYNC_LOG_RECENT_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -209,21 +213,66 @@ pub fn emit_rpc_error_diagnostic(
     error_code: i64,
     summary: &str,
 ) {
+    emit_rpc_error_diagnostic_with_op(
+        diagnostics,
+        clock,
+        connection_id,
+        role,
+        req_id,
+        method,
+        None,
+        workspace_id,
+        None,
+        start_ms,
+        error_class,
+        error_code,
+        summary,
+    );
+}
+
+/// Emits a structured warning log and diagnostic ring-buffer event for an RPC failure,
+/// attaching optional sub-operation (`op`) and `session_id` context for multiplexed methods
+/// such as `client/execute`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_rpc_error_diagnostic_with_op(
+    diagnostics: &DiagnosticTracker,
+    clock: &dyn ClockPort,
+    connection_id: &str,
+    role: Option<ClientRole>,
+    req_id: &str,
+    method: &str,
+    op: Option<&str>,
+    workspace_id: Option<&str>,
+    session_id: Option<&str>,
+    start_ms: i64,
+    error_class: ErrorClass,
+    error_code: i64,
+    summary: &str,
+) {
     let now_ms = clock.now_epoch_ms().as_i64();
     let duration_ms = u64::try_from(now_ms.saturating_sub(start_ms).max(0)).unwrap_or(0);
     let role_str = role.map_or("unknown", ClientRole::as_str);
+    let op_str = op.unwrap_or("");
+    let sid_str = session_id.unwrap_or("");
     lody_telemetry::tracing::warn!(
         conn_id = %connection_id,
         role = role_str,
         req_id = %req_id,
         method = %method,
+        op = op_str,
         workspace_id = workspace_id.unwrap_or(""),
+        session_id = sid_str,
         duration_ms,
         error_class = error_class.as_str(),
         error_code,
         error = %redact_log_text(summary),
         "rpc failed"
     );
+    let diag_summary = if op_str.is_empty() {
+        format!("{method}: {summary}")
+    } else {
+        format!("{method} ({op_str}): {summary}")
+    };
     diagnostics.record_event(
         now_ms,
         "rpc",
@@ -232,7 +281,51 @@ pub fn emit_rpc_error_diagnostic(
         Some(connection_id),
         Some(error_class),
         Some(error_code),
-        &format!("{method}: {summary}"),
+        &diag_summary,
+    );
+}
+
+/// Emits a structured warning log and diagnostic ring-buffer event for a slow completed RPC.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_slow_rpc_diagnostic(
+    diagnostics: &DiagnosticTracker,
+    now_ms: i64,
+    connection_id: &str,
+    role: ClientRole,
+    req_id: &str,
+    method: &str,
+    op: Option<&str>,
+    workspace_id: Option<&str>,
+    session_id: Option<&str>,
+    duration_ms: u64,
+) {
+    let op_str = op.unwrap_or("");
+    let sid_str = session_id.unwrap_or("");
+    lody_telemetry::tracing::warn!(
+        conn_id = %connection_id,
+        role = role.as_str(),
+        req_id = %req_id,
+        method = %method,
+        op = op_str,
+        workspace_id = workspace_id.unwrap_or(""),
+        session_id = sid_str,
+        duration_ms,
+        "slow rpc completed"
+    );
+    let diag_summary = if op_str.is_empty() {
+        format!("{method} took {duration_ms}ms")
+    } else {
+        format!("{method} ({op_str}) took {duration_ms}ms")
+    };
+    diagnostics.record_event(
+        now_ms,
+        "rpc",
+        "slow_rpc",
+        workspace_id,
+        Some(connection_id),
+        None,
+        None,
+        &diag_summary,
     );
 }
 

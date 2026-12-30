@@ -64,6 +64,26 @@ await test('pageHead serializes JSON-LD scripts and does not noindex by default'
   );
 });
 
+await test('pageHead emits article published and modified timestamps when provided', () => {
+  const head = pageHead({
+    title: 'Guide | Lody',
+    path: '/blog/guides/switch-claude-code-codex-antigravity',
+    locale: 'en-US',
+    type: 'article',
+    publishedTime: '2026-12-24',
+    modifiedTime: '2026-12-28',
+  });
+  assert.equal(head.meta.find((entry) => entry.property === 'og:type')?.content, 'article');
+  assert.equal(
+    head.meta.find((entry) => entry.property === 'article:published_time')?.content,
+    '2026-12-24'
+  );
+  assert.equal(
+    head.meta.find((entry) => entry.property === 'article:modified_time')?.content,
+    '2026-12-28'
+  );
+});
+
 await test('pageHead falls back to the product description', () => {
   const head = pageHead({
     title: 'Introduction | Lody',
@@ -223,7 +243,27 @@ await test('landing SEO maps localized primary keywords, titles, descriptions, a
     assert.equal(organization?.['@type'], 'Organization');
     assert.equal(organization?.name, 'Lody');
     assert.equal(organization?.url, 'https://lody.ai/');
+    assert.deepEqual(organization?.alternateName, ['Lody AI', 'LodyAI']);
+    assert.match(
+      String(organization?.disambiguatingDescription ?? ''),
+      /AI coding agents.*ice cream/iu
+    );
+    assert.ok(Array.isArray(organization?.sameAs));
+    for (const url of [
+      'https://github.com/LodyAI/Lody',
+      'https://www.npmjs.com/package/lody',
+      'https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528',
+      'https://x.com/lody_ai',
+      'https://agentclientprotocol.com/clients',
+    ]) {
+      assert.ok(
+        organization.sameAs.includes(url),
+        `Organization sameAs for ${locale} must include ${url}`
+      );
+    }
     assert.equal(jsonLd['@type'], 'SoftwareApplication');
+    assert.equal(jsonLd.codeRepository, 'https://github.com/LodyAI/Lody');
+    assert.equal(jsonLd.license, 'https://www.apache.org/licenses/LICENSE-2.0');
     assert.equal(jsonLd.inLanguage, localeCode(locale));
     assert.equal(jsonLd.description, description);
     assert.equal(jsonLd.url, `https://lody.ai${localePrefix(locale)}/`);

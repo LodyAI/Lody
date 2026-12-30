@@ -410,7 +410,6 @@ describe('createSessionControlPlaneMirror', () => {
         },
       ],
     });
-    expect(prompt).toContain('trigger.grant_delegate');
   });
 
   it('bounds editable tails at agent_switched notices', () => {

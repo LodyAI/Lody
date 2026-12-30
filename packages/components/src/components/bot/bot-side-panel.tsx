@@ -15,15 +15,6 @@ import { SessionBrowserPanelView } from '@/components/sessions/session-browser-p
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 
 /**
- * Project mode keeps the coordinator's board as a resident tab of the session's
- * right side panel. It is never persisted: the stored side-panel state names
- * only the shared fixed panels, so the board is re-selected on entry instead.
- */
-export const BOT_TASK_BOARD_PANEL_TAB_ID = 'bot-task-board';
-export const BOT_CONNECTORS_PANEL_TAB_ID = 'bot-connectors';
-export const BOT_MEMORY_PANEL_TAB_ID = 'bot-memory';
-
-/**
  * Conversations opened from the board into the coordinator's right panel. They
  * are independent Sessions (own machine, workspace and lifecycle), shown in the
  * panel the way a Side Chat is; closing the tab never deletes them.

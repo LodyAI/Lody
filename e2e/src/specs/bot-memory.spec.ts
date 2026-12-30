@@ -55,7 +55,7 @@ test(
                 arguments: {
                   path: RELEASE_NOTE_PATH,
                   content: RELEASE_NOTE_CONTENT,
-                  mode: 'create',
+                  expectedRevision: 0,
                 },
               },
               {

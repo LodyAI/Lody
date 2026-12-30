@@ -49,6 +49,7 @@ import { allSessionsIncludingArchivedAtom } from '@/atoms/doc-meta';
 import { activeWorkspaceRuntimeAtom, type SessionDocDraft } from '@/atoms/runtime';
 import { buildChildSessionsByParent } from '@/components/sessions/session-list-rows';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
+import { useBotHostedSessions } from '@/hooks/use-bot-hosted-sessions';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useVisibleLocalProjectsFromMachineIndex } from '@/hooks/use-visible-local-projects';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
@@ -547,6 +548,13 @@ function useBotTaskBoardDataInternal(
     [boardSessions]
   );
 
+  const hostedSessions = useBotHostedSessions();
+  const hostBotId = owningBot?.id ?? null;
+  const hostedSessionIds = useMemo(
+    () => new Set([...hostedSessions].flatMap(([id, botId]) => (botId === hostBotId ? [id] : []))),
+    [hostBotId, hostedSessions]
+  );
+
   return useMemo(
     () =>
       buildBotTaskBoard({
@@ -554,6 +562,7 @@ function useBotTaskBoardDataInternal(
         childSessionsByParent,
         coordinatorSessionId: resolvedCoordinatorSessionId,
         botId: isOwnerOfBot ? (owningBot?.id ?? null) : null,
+        hostedSessionIds,
         currentUserId,
         liveSessionStatuses: liveStatuses,
         sendStates,
@@ -567,6 +576,7 @@ function useBotTaskBoardDataInternal(
       childSessionsByParent,
       currentUserId,
       effectiveWorkItems,
+      hostedSessionIds,
       includeArchived,
       isOwnerOfBot,
       liveStatuses,

@@ -1,6 +1,6 @@
 ---
 title: "Soporte de funciones ACP"
-description: "Compara de forma interactiva las capacidades estándar de ACP y las extensiones de Lody en los proveedores integrados, junto con detalles del protocolo para autores de adaptadores."
+description: "Compara interactivamente las capacidades estándar de ACP y las extensiones de Lody entre proveedores, con detalles para autores de adaptadores."
 ---
 
 # Soporte de funciones ACP
@@ -30,7 +30,7 @@ Para una comparativa independiente y versionada de implementaciones estándar de
 - **Tareas en segundo plano vs. tareas programadas:** **Claude Code, Codex, Kimi Code y DeepSeek Harness** declaran **tareas en segundo plano**; **Grok** declara **tareas programadas**. Ningún proveedor integrado declara ambas. Consulta [Capacidades avanzadas de sesión](/es/docs/claude-codex-capabilities#tareas-en-segundo-plano-y-sugerencias-de-seguimiento).
 - **Controles de subagentes (`◐`):** **Claude Code** y **Codex** solo informan eventos del ciclo de vida de subagentes, sin consultas de listado, cancelación ni salida. **Kimi Code**, **Pi**, **DeepSeek Harness**, **Dimcode** y **MiniMax Code** exponen controles completos de subagentes.
 - **Títulos de sesión en Kimi Code:** se anuncian solo cuando el motor Kimi instalado admite generación nativa de títulos; en caso contrario, Lody genera el título por sí mismo.
-- **Entrada de imágenes en DeepSeek Harness (`◐`):** depende del modelo; se habilita automáticamente solo cuando el modelo seleccionado declara soporte de entrada de imágenes.
+- **Entrada de imágenes en DeepSeek Harness (`◐`):** depende del modelo; se habilita automáticamente solo cuando el modelo seleccionado declara soporte de entrada de imágenes. Para ver una guía sobre el comportamiento ACP de DeepSeek Harness junto con Claude Code y Codex en escritorio, móvil y hosts compartidos, consulta [DeepSeek Harness en escritorio, móvil y hosts compartidos](/es/blog/guides/deepseek-harness-desktop-mobile-remote/).
 - **Transportes MCP:** MCP por `stdio` forma parte de la base ACP estándar en todos los proveedores excepto **Dimcode**, que anuncia Streamable HTTP y SSE mientras informa que MCP por `stdio` no es compatible. Para servidores personalizados configurados en Lody, consulta [Servidores MCP](/es/docs/mcp).
 - **Proxy vs. servidores externos:** en **Devin**, **Grok** y **MiniMax Code**, las capacidades estándar de ACP reflejan sus entornos originales mientras que las filas de extensiones de Lody reflejan lo que añade el proxy de compatibilidad de Lody. **Bub** y **Dimcode** implementan directamente las extensiones de Lody que declaran.
 

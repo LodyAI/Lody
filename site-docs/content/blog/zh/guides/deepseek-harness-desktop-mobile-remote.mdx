@@ -7,7 +7,7 @@ imageAlt: "工作站上的 DeepSeek Harness 连接到手机、第二台电脑与
 tag: '指南'
 ---
 
-*先说明：Lody 是我们自己做的产品。*
+*最后核对：2026 年 12 月。先说明：Lody 是我们自己做的产品。*
 
 如果你只想在一台电脑上用 DeepSeek Harness（`@deepseek-ai/dsh`），直接去 [DeepSeek 官方下载页](https://deepseek.com/download/) 装**官方桌面端**就行（提供 macOS、Windows 安装包，[英文下载页](https://www.deepseek.com/en/download/) 另有 Linux x64 AppImage；页面上的 iOS / Android 是 DeepSeek 聊天应用，不是 Harness 远程端）。
 
@@ -327,3 +327,9 @@ Lody 用同一套 ACP 接口跑 `dsh`、Claude Code、Codex、Kimi Code 和 Anti
 - **客户端与纯本地模式：** 桌面端、CLI、iOS 和 Android 客户端均以 Apache 2.0 开源。预编译桌面安装包连托管工作区；从 [LodyAI/Lody](https://github.com/LodyAI/Lody) 源码构建 `local` 目标即可免账号纯本地使用，无会话数上限。
 - **托管同步的隐私边界：** 多机配对、手机访问和实时团队共享走托管工作区。在本文使用的**普通托管工作区**里，同步的对话和取回的 Diff 经 TLS 传输，Lody 服务器能读到这些内容（见[隐私政策](/zh/privacy/)）。加密工作区是独立能力，升级 Plus 不会自动开启（见[价格页](/zh/price/)）。同步后端目前暂不支持自托管。
 - **费用：** 模型 API 费用直接由你的模型服务商结算（BYOK）。托管**免费版**包含 2 个工作区、每工作区 200 个会话、单会话不限轮次、手机访问和最多 3 名成员；**Plus** 为年付 $8/席位/月（月付 $10/席位/月），解除会话和成员上限，团队多人使用 Plus 按席位计费（见[价格页](/zh/price/)）。
+
+## 相关指南
+
+- [用手机远程控制 Claude Code 与 Codex](/zh/blog/guides/remote-control-claude-code-codex-from-phone/) — 对比官方远程应用、SSH + tmux、Happy 与 Lody，了解移动端审查 Diff 与审批方案。
+- [在 Claude Code、Codex 与 Antigravity 之间切换](/zh/blog/guides/switch-claude-code-codex-antigravity/) — 遇到额度上限或想换模型时，在同一段对话和工作树中无缝切换 Agent。
+- [如何在 Lody 中编排调度任意编程 Agent](/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — 在一个对话里指挥多个不同 Agent 或并行工作树子会话协同推进复杂任务。

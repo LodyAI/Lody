@@ -617,6 +617,8 @@ interface SpecialistBotDialogProps {
   readonly mode: 'create' | 'edit';
   readonly editBot?: WorkspaceBot | null;
   readonly preferredMachineId?: MachineId | null;
+  /** Who a new Bot starts out visible to. */
+  readonly initialVisibility?: WorkspaceBot['visibility'];
   readonly onCreated?: (botId: BotId) => void;
   readonly onArchived?: (botId: BotId) => void;
 }
@@ -627,6 +629,7 @@ export function SpecialistBotDialog({
   mode,
   editBot,
   preferredMachineId,
+  initialVisibility = 'private',
   onCreated,
   onArchived,
 }: SpecialistBotDialogProps) {
@@ -805,7 +808,7 @@ export function SpecialistBotDialog({
       setSoulLoaded(false);
       setSoulUnavailable(false);
       setAvatarUrl(null);
-      setVisibility('private');
+      setVisibility(initialVisibility);
       const defaultMachineCandidate =
         (preferredMachineId && machineCandidates.find((m) => m.id === preferredMachineId)) ||
         machineCandidates[0] ||
@@ -824,6 +827,7 @@ export function SpecialistBotDialog({
     defaultSoul,
     defaultSoulTone,
     editBot,
+    initialVisibility,
     machineCandidates,
     mode,
     open,

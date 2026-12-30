@@ -21,6 +21,8 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   article’s FAQPage JSON-LD to `pageHead`.
 - `after-first-paint.ts` schedules post-`load` idle work including the optional
   homepage promotion. Keep the hero screenshot in the initial HTML.
+- Keep `bindWaterControls` in `water-controls.ts` self-contained. The static build
+  inlines it, and React reuses it without resetting the native controls.
 - `module-preload.ts` is the HTML-only `modulepreload` allowlist. JS hosts keep
   extracted route CSS so client nav to `/price` or legal is not unstyled.
 - `stable-downloads.ts` shares Stable desktop and Android `version.json` parsing,

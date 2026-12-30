@@ -1,3 +1,4 @@
+import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import {
   memo,
   useCallback,
@@ -73,6 +74,13 @@ export type SessionSidePanelTabItem = {
   kind: SidePanelKind;
   filePath?: string;
   closeable?: boolean;
+  /**
+   * A fixed view of its owner: it stays left of the scrolling tabs, outside drag
+   * and split, and shows only its icon once other tabs need the room.
+   */
+  pinned?: boolean;
+  /** The conversation this tab shows, dragged out of the bar as a mention. */
+  mentionSessionId?: string;
   dirty?: boolean;
   saving?: boolean;
   conflict?: boolean;
@@ -303,6 +311,19 @@ const styles = stylex.create({
   },
   tabCompact: {
     paddingInline: '9px',
+  },
+  tabIconOnly: {
+    minWidth: '28px',
+    width: '28px',
+    justifyContent: 'center',
+    paddingInline: 0,
+  },
+  pinnedList: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: space[1],
+    paddingInlineStart: '4px',
   },
   tabBusy: {
     cursor: 'wait',
@@ -555,6 +576,7 @@ const styles = stylex.create({
         default: null,
         '@media (hover: hover)': 'hsl(var(--hover-foreground))',
       },
+      ':is([aria-expanded="true"])': 'hsl(var(--hover-foreground))',
     },
     transitionProperty:
       'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
@@ -566,6 +588,7 @@ const styles = stylex.create({
         default: null,
         '@media (hover: hover)': 'hsl(var(--hover))',
       },
+      ':is([aria-expanded="true"])': 'hsl(var(--hover))',
       ':disabled:hover': {
         default: null,
         '@media (hover: hover)': 'transparent',
@@ -689,6 +712,7 @@ type CachedDragGeometry = {
 type SidePanelTabProps = {
   tab: SessionSidePanelTabItem;
   active: boolean;
+  iconOnly?: boolean;
   /** Member styling inside a split group; null for a standalone tab. */
   groupRole: 'focused' | 'background' | 'idle' | null;
   draggable: boolean;
@@ -717,6 +741,7 @@ type SidePanelTabProps = {
 function SidePanelTab({
   tab,
   active,
+  iconOnly = false,
   groupRole,
   draggable,
   dragging,
@@ -783,11 +808,24 @@ function SidePanelTab({
       aria-label={tab.label}
       title={tab.label}
       {...listeners}
+      draggable={tab.mentionSessionId ? true : undefined}
+      // `onDragStart` on a motion element is its own pan gesture, not the native event.
+      onDragStartCapture={
+        tab.mentionSessionId
+          ? (event) =>
+              startSessionMentionDrag(event, {
+                sessionId: tab.mentionSessionId!,
+                title: tab.label,
+                placeable: false,
+              })
+          : undefined
+      }
       className={cn(
         stylex.props(
           stylex.defaultMarker(),
           styles.tab,
           tab.closeable ? styles.tabPadded : styles.tabCompact,
+          iconOnly && styles.tabIconOnly,
           pillStyle,
           draggable && styles.tabDraggable,
           dragging && styles.tabDragging,
@@ -823,11 +861,16 @@ function SidePanelTab({
           aria-hidden="true"
         />
       ) : null}
-      <span
-        {...stylex.props(styles.tabLabel, tab.closeable && tab.kind === 'file' && styles.monoLabel)}
-      >
-        {tab.label}
-      </span>
+      {iconOnly ? null : (
+        <span
+          {...stylex.props(
+            styles.tabLabel,
+            tab.closeable && tab.kind === 'file' && styles.monoLabel
+          )}
+        >
+          {tab.label}
+        </span>
+      )}
       {tab.closeable ? (
         <button
           type="button"
@@ -923,7 +966,7 @@ type SidePanelTabStripProps = Omit<
 
 function SidePanelTabStrip({
   barRef,
-  tabs,
+  tabs: allTabs,
   activeTabId,
   availablePanels = [],
   onTabSelect,
@@ -941,6 +984,8 @@ function SidePanelTabStrip({
   closeOtherTabsLabel = 'Close other tabs',
   duplicatePanelLabel,
 }: SidePanelTabStripProps) {
+  const pinnedTabs = useMemo(() => allTabs.filter((tab) => tab.pinned), [allTabs]);
+  const tabs = useMemo(() => allTabs.filter((tab) => !tab.pinned), [allTabs]);
   const layoutGroupId = useId();
   const mountedRef = useRef(false);
   useEffect(() => {
@@ -1303,6 +1348,19 @@ function SidePanelTabStrip({
 
   return (
     <>
+      {pinnedTabs.length > 0 ? (
+        <div role="tablist" {...stylex.props(styles.pinnedList)}>
+          {pinnedTabs.map((tab) => (
+            <SidePanelTab
+              key={tab.id}
+              {...getTabProps(tab)}
+              draggable={false}
+              iconOnly={tabs.length > 0}
+              groupRole={null}
+            />
+          ))}
+        </div>
+      ) : null}
       <ScrollArea
         axis="horizontal"
         compact

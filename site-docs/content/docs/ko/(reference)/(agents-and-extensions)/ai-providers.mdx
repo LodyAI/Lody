@@ -15,22 +15,26 @@ Lody는 두 가지 런타임 모델에 걸쳐 11개의 내장 프로바이더를
 
 | 프로바이더 | 런타임 관리 방식 | 참고 |
 | --- | --- | --- |
-| **Codex** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트; 격리된 다중 계정 프로필 지원 |
-| **Claude Code** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트; 격리된 다중 계정 프로필 지원 |
-| **Antigravity** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트; 머신 기본 로그인만 지원 |
-| **Grok** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트; 격리된 다중 계정 프로필 지원 |
-| **Pi** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트 |
-| **Kimi Code** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트; 머신 기본 로그인만 지원 |
-| **Devin** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트 |
-| **DeepSeek Harness** | 번들 / 로컬 (`lody dsh`) | `lody dsh`로 실행; [`lody dsh plugin`](/ko/docs/cli-automation#lody-dsh)으로 플러그인 관리 |
+| **Codex** | Lody 관리형 | 첫 사용 시 다운로드 및 Lody가 업데이트; 격리된 다중 계정 프로필 지원 |
+| **Claude Code** | Lody 관리형 | 첫 사용 시 다운로드 및 Lody가 업데이트; 격리된 다중 계정 프로필 지원 |
+| **Antigravity** | Lody 관리형 | 첫 사용 시 다운로드 및 Lody가 업데이트; 로컬 설정 자동 감지; 머신 기본 로그인만 지원 |
+| **Grok** | Lody 관리형 | 첫 사용 시 다운로드 및 Lody가 업데이트; 격리된 다중 계정 프로필 지원 |
+| **Pi** | Lody 관리형 | 첫 사용 시 다운로드 및 Lody가 업데이트; 로컬 설정 자동 감지 |
+| **Kimi Code** | Lody 관리형 | 첫 사용 시 다운로드 및 Lody가 업데이트; 머신 기본 로그인만 지원 |
+| **Devin** | Lody 관리형 | 첫 사용 시 다운로드 및 Lody가 업데이트; 로컬 설정 자동 감지 |
+| **DeepSeek Harness** | 번들 / 로컬 (`lody dsh`) | `lody dsh`로 실행; `DEEPSEEK_API_KEY` 또는 `($DSH_HOME \|\| ~/.dsh)/settings.yaml` 감지 시 자동 등록(`lody start --cli-types deepseek`도 지원); [`lody dsh plugin`](/ko/docs/cli-automation/#lody-dsh)으로 플러그인 관리 |
 | **Bub** | 로컬 CLI (`bub acp`) | 호스트 머신에 설치된 `bub` CLI 및 ACP 플러그인 사용 |
 | **Dimcode** | 로컬 CLI (`dimcode acp`) | 호스트 머신에 설치된 `dimcode` 바이너리 사용 |
 | **MiniMax Code** | 로컬 CLI (`mcode`) | Lody 호환성 프록시 뒤에서 사용자가 설치한 `mcode` CLI 사용; 격리된 프로필 지원 |
+
+DeepSeek Harness 데스크톱 설치, Tailscale과 `dsh web` QR 페어링, Liveshare 비교 및 팀 공유 방법은 [데스크톱, 모바일, 공유 호스트에서 DeepSeek Harness 쓰기](/ko/blog/guides/deepseek-harness-desktop-mobile-remote/)를 참고하세요.
 
 ### Lody 관리형 런타임 업데이트
 
 7개의 Lody 관리형 프로바이더는 **Settings → AI Providers**에서 각 항목 옆에 설치된 버전이 표시됩니다.
 
+- **첫 사용 시 온디맨드 다운로드:** 온보딩, 에이전트 추가, 자동 기능 새로고침 단계에서는 더 이상 관리형 런타임을 미리 다운로드하지 않습니다. Lody는 처음 실행할 때나 사용자가 직접 **Download**, **Test**, **Refresh**를 클릭하거나 로그인할 때 관리형 런타임을 다운로드합니다. 이미 설치된 런타임은 백그라운드에서 계속 업데이트됩니다.
+- **로컬 환경 자동 감지:** 머신이 연결되면 두 데몬 모두 로컬의 **Antigravity**, **Devin**, **Pi**, 그리고 **DeepSeek Harness**(`DEEPSEEK_API_KEY` 또는 `($DSH_HOME || ~/.dsh)/settings.yaml`, 및 `lody start --cli-types deepseek`) 설정을 자동으로 감지해 등록합니다.
 - 첫 설치 시 **Download**, 더 새로운 지원 버전이 있을 때 **Update to**, 네트워크 오류 후에는 **Retry download**를 클릭합니다.
 - 같은 머신에서 동일한 관리형 런타임을 사용하는 여러 설정은 검증된 다운로드 하나를 공유합니다.
 - 이미 실행 중인 세션은 현재 런타임 버전을 유지하며, 다음 시작부터 업데이트된 버전으로 자동 전환됩니다.
@@ -131,5 +135,11 @@ Lody는 **Launch command**를 바이너리와 인자 목록으로 파싱해 직�
   </Card>
   <Card href="/ko/docs/mcp" title="MCP 서버">
     공식 원클릭 MCP 연동이나 커스텀 stdio / Streamable HTTP 서버를 연결합니다.
+  </Card>
+  <Card href="/ko/blog/guides/switch-claude-code-codex-antigravity/" title="Claude Code, Codex, Antigravity 전환하기">
+    사용량 한도에 도달했을 때 같은 대화와 작업 트리에서 다른 에이전트로 바로 전환하세요.
+  </Card>
+  <Card href="/ko/blog/guides/deepseek-harness-desktop-mobile-remote/" title="데스크톱·모바일·공유 호스트에서 DeepSeek Harness 쓰기">
+    DeepSeek Harness 설치, 원격 기기 연결, 다양한 원격 제어 방식을 비교합니다.
   </Card>
 </Cards>

@@ -91,7 +91,9 @@ mod tests {
     #[cfg(unix)]
     use super::*;
     #[cfg(unix)]
-    use crate::assembly::{DaemonSubsystemConfig, resolve_embedded_remote_sync};
+    use crate::assembly::{
+        DaemonSubsystemConfig, EmbeddedRemoteSyncOutcome, resolve_embedded_remote_sync,
+    };
     #[cfg(unix)]
     use lody_client::ClientHostBridge;
     #[cfg(unix)]
@@ -181,10 +183,13 @@ mod tests {
             DaemonSubsystemConfig::new(data_dir.clone(), Arc::clone(&clock), Arc::clone(&ids));
         disk_cfg.host_env = Some(host_env.clone());
         disk_cfg.desktop_host_managed = false;
-        let (_disk_bridge, _) =
-            resolve_embedded_remote_sync(&disk_cfg, "m-auto-test", None, Some(&wiring_disk))
-                .await
-                .expect("disk embedded bridge must resolve");
+        let EmbeddedRemoteSyncOutcome::Attached {
+            bridge: _disk_bridge,
+            ..
+        } = resolve_embedded_remote_sync(&disk_cfg, "m-auto-test", None, Some(&wiring_disk)).await
+        else {
+            panic!("disk embedded bridge must resolve as Attached");
+        };
         let attached_disk = wiring_disk.attached_bridges();
         assert_eq!(
             attached_disk.len(),
@@ -210,10 +215,13 @@ mod tests {
         host_cfg.host_env = Some(host_env);
         host_cfg.desktop_host_managed = true;
         host_cfg.host_bridge = Some(Arc::new(StaticHostBridge));
-        let (_host_bridge, _) =
-            resolve_embedded_remote_sync(&host_cfg, "m-auto-test", None, Some(&wiring_host))
-                .await
-                .expect("desktop-host embedded bridge must resolve");
+        let EmbeddedRemoteSyncOutcome::Attached {
+            bridge: _host_bridge,
+            ..
+        } = resolve_embedded_remote_sync(&host_cfg, "m-auto-test", None, Some(&wiring_host)).await
+        else {
+            panic!("desktop-host embedded bridge must resolve as Attached");
+        };
         let attached_host = wiring_host.attached_bridges();
         assert_eq!(
             attached_host.len(),

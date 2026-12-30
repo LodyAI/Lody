@@ -16,6 +16,7 @@ import type { WorkspaceId } from '@lody/shared';
 import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
 import { createTestQueryClient } from '../src/lib/query-client';
 import { clearLocalAuthState } from '../src/lib/auth';
+import { MachineRpcQueryCacheGuard } from '../src/routes/__root';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const { move, list } = vi.hoisted(() => ({
@@ -233,7 +234,6 @@ describe('LocalWorkspaceMoveCard', () => {
 describe('MachineRpcQueryCacheGuard', () => {
   it('clears the entire QueryClient cache when local auth state is cleared', async () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-    const { MachineRpcQueryCacheGuard } = await import('../src/routes/__root');
     const queryClient = createTestQueryClient();
     queryClient.setQueryData(['convex-swr', 'session-1', 'projects:list', '{}'], {
       value: [{ id: 'p-1' }],
@@ -268,7 +268,6 @@ describe('MachineRpcQueryCacheGuard', () => {
 
   it('evicts machine-rpc and pr-diff queries for the previous workspace on workspace switch', async () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-    const { MachineRpcQueryCacheGuard } = await import('../src/routes/__root');
     const queryClient = createTestQueryClient();
     const store = createStore();
     store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);

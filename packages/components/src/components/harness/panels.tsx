@@ -375,7 +375,7 @@ function ProviderSetupNotice({
           {setup.failureCode === 'runtime-unavailable'
             ? t(
                 'harness.bootstrap.runtimeUnavailableOnMachine',
-                "Lody Agent can't run on {{name}}: its runtime or a system dependency it needs (such as bubblewrap, socat, or ripgrep) is missing or unsupported there. Fix {{name}} first; retrying alone won't help.",
+                "Lody Agent can't run on {{name}}: its built-in runtime doesn't support that machine's system. Update Lody on {{name}}, then try again.",
                 { name: machineName }
               )
             : setup.failureCode === 'runtime-install-failed'
@@ -1453,10 +1453,16 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
               disabled={deleting || locked}
               onClick={() => {
                 setDeleting(true);
-                void sorbetActions.deleteEndpoint(custom.id).finally(() => {
-                  setDeleting(false);
-                  setConfirmDelete(false);
-                });
+                setError('');
+                void sorbetActions
+                  .deleteEndpoint(custom.id)
+                  .catch(() => {
+                    setError(t('harness.endpoint.removeFailed', 'Could not remove this endpoint.'));
+                  })
+                  .finally(() => {
+                    setDeleting(false);
+                    setConfirmDelete(false);
+                  });
               }}
             >
               {deleting ? <Spinner size={12} /> : null} {t('harness.endpoint.remove', 'Remove')}

@@ -169,20 +169,28 @@ export function useMessageSelection(scopeId = '') {
         .messageSelectionId;
       if (id) extend(id);
     };
+    const edgeSpeed = (root: HTMLElement): number => {
+      const bounds = root.getBoundingClientRect();
+      const edge = 48;
+      return y < bounds.top + edge
+        ? -Math.min(1, (bounds.top + edge - y) / edge)
+        : y > bounds.bottom - edge
+          ? Math.min(1, (y - bounds.bottom + edge) / edge)
+          : 0;
+    };
     const tick = (time: number) => {
       const root = gesture.current?.scrollRoot;
       if (!root) {
         frame = 0;
+        previousTime = null;
         return;
       }
-      const bounds = root.getBoundingClientRect();
-      const edge = 48;
-      const speed =
-        y < bounds.top + edge
-          ? -Math.min(1, (bounds.top + edge - y) / edge)
-          : y > bounds.bottom - edge
-            ? Math.min(1, (y - bounds.bottom + edge) / edge)
-            : 0;
+      const speed = edgeSpeed(root);
+      if (speed === 0) {
+        frame = 0;
+        previousTime = null;
+        return;
+      }
       root.scrollTop += speed * Math.min(32, previousTime === null ? 0 : time - previousTime) * 0.7;
       previousTime = time;
       hitTest();
@@ -203,7 +211,7 @@ export function useMessageSelection(scopeId = '') {
       }
       hitTest();
       paintOverlay();
-      if (!frame && gesture.current.scrollRoot) frame = requestAnimationFrame(tick);
+      if (!frame && root && edgeSpeed(root) !== 0) frame = requestAnimationFrame(tick);
     };
     const end = () => {
       gesture.current = null;

@@ -32,6 +32,8 @@ Lody は**並列・レビュー可能・再現可能なエージェント作業*
 - **プロバイダーを自由に組み合わせ：** 設計リファクタは Claude Code、単体テストは Codex、UI 調整は Antigravity、ドキュメントは Kimi Code というように同一ワークスペースで並列実行できます。
 - **`@role` で Agent Team を統括：** 複数リポジトリや「実装＋独立レビュー＋ドキュメント更新」にまたがる仕事は、1 つのコーディネーターセッションから `@fixer`・`@reviewer`・`@docs` などの [Agent Roles](/ja/docs/agent-roles) へ委譲します。子セッションは親の下に折りたたまれ、未読通知で邪魔せず、完了時に自動で親を再開します（[マルチエージェント協調](/ja/docs/agent-collaboration)）。
 
+Worktree ごとのポート・データベース分離スクリプトや、Conductor・T3 Code・Orca との比較については、[スマホから操作できる Conductor 代替：Git ワークツリー並列実行ガイド](/ja/blog/guides/mobile-conductor-alternative/)をご覧ください。
+
 <SessionListPreview locale="ja" />
 
 </Step>
@@ -149,7 +151,7 @@ Lody には作業を分岐・並列化・引き継ぐ 6 つの方法がありま
 
 ### 作業中にプロバイダーのクォータ上限に達したらどうなりますか？
 
-[オートメーション](/ja/docs/automations)で **容量制限から自動回復** をオンにしておくと、枠が戻ったタイミングで自動再開されます。コンポーザーの実行設定メニューから同一マシン上の別プロバイダーへ途中切り替えすることも可能です（[セッション](/ja/docs/session)参照）。
+[オートメーション](/ja/docs/automations/)で **容量制限から自動回復** をオンにしておくと、枠が戻ったタイミングで自動再開されます。コンポーザーの実行設定メニューから同一マシン上の別プロバイダーへ途中切り替えすることも可能です（[セッション](/ja/docs/session/)参照）。停止したスレッドを引き継ぐ具体的な手順は、[Claude Code の 5時間制限に達したら？Codex や Antigravity に切り替える](/ja/blog/guides/switch-claude-code-codex-antigravity/)をご覧ください。
 
 ## 次のステップ
 
