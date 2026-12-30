@@ -1059,10 +1059,11 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
         ..crate::test_support::noop_deps(mid.clone())
     };
 
-    // 1. Spawn a real short-lived child (`sleep`) to simulate a live agent holding a lease.
+    // The leased PID waits for EOF on a pipe owned by this test. Killing it
+    // cannot leave a shell grandchild holding the test runner's output open.
     #[cfg(unix)]
-    let mut live_child = Command::new("sh")
-        .args(["-c", "sleep 30"])
+    let mut live_child = Command::new("cat")
+        .stdin(Stdio::piped())
         .spawn()
         .expect("spawn live child");
     #[cfg(unix)]

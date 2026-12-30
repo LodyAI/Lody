@@ -432,6 +432,28 @@ async fn wait_for_permission_reply_count(state: &ControlledAcpState, count: usiz
     .expect("timed out waiting for ACP permission reply")
 }
 
+// Live status can become idle before InFlightTurnGuard drops. Wait for
+// the hold worker to arm the idle timer before advancing its fake clock.
+async fn wait_for_idle_window(hold: &TonboHoldManager) {
+    let mut settled = hold.inner.quiescent_tx.subscribe();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let epoch = *settled.borrow_and_update();
+            {
+                let state = hold.inner.state.lock();
+                if epoch == state.target_epoch
+                    && matches!(state.hold_state, super::HoldState::HoldingIdleWindow { .. })
+                {
+                    return;
+                }
+            }
+            settled.changed().await.expect("hold worker stopped");
+        }
+    })
+    .await
+    .expect("work did not release into the idle window");
+}
+
 async fn wait_for_live_state(
     runtime: &DaemonRuntime,
     caller: &VerifiedPrincipal,
@@ -575,7 +597,7 @@ async fn real_loro_session_turn_and_permission_wait_releases_and_reacquires_hold
         meta: None,
     });
     wait_for_live_state(&runtime, &caller, &ws, &sid, "waiting").await;
-    hold.flush().await;
+    wait_for_idle_window(&hold).await;
 
     // Waiting 180s without approval expires the idle window and releases the Tonbo hold.
     timers.advance_by(&hold, 180_000).await;
@@ -619,7 +641,7 @@ async fn real_loro_session_turn_and_permission_wait_releases_and_reacquires_hold
         stop_reason: "end_turn".to_string(),
     });
     wait_for_live_state(&runtime, &caller, &ws, &sid, "idle").await;
-    hold.flush().await;
+    wait_for_idle_window(&hold).await;
 
     timers.advance_by(&hold, 179_000).await;
     assert_eq!(
@@ -1033,7 +1055,7 @@ async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_
         activity: lody_ports::AcpNativeActivity::RequiresAction,
     });
     wait_for_live_state(&runtime, &caller, &ws, &sid_native, "waiting").await;
-    hold.flush().await;
+    wait_for_idle_window(&hold).await;
 
     timers.advance_by(&hold, 179_000).await;
     assert_eq!(
@@ -1063,7 +1085,7 @@ async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_
         activity: lody_ports::AcpNativeActivity::Idle,
     });
     wait_for_live_state(&runtime, &caller, &ws, &sid_native, "idle").await;
-    hold.flush().await;
+    wait_for_idle_window(&hold).await;
 
     timers.advance_by(&hold, 179_000).await;
     assert_eq!(
@@ -1092,7 +1114,7 @@ async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_
         stop_reason: "end_turn".to_string(),
     });
     wait_for_live_state(&runtime, &caller, &ws, &sid_late, "idle").await;
-    hold.flush().await;
+    wait_for_idle_window(&hold).await;
 
     // Let the post-turn idle window expire completely -> DELETE.
     timers.advance_by(&hold, 180_000).await;
@@ -1115,9 +1137,7 @@ async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_
     // Advance 30s so late stream activity expires -> idle_acp_pump ticks AdvanceClock -> live state returns to idle.
     timers.advance_by(&hold, 30_000).await;
     wait_for_live_state(&runtime, &caller, &ws, &sid_late, "idle").await;
-    // Allow idle_acp_pump's bounded late-activity timer tick to process AdvanceClock and release the work hold.
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    hold.flush().await;
+    wait_for_idle_window(&hold).await;
 
     // Now the full 180s idle window runs out cleanly and sends DELETE.
     timers.advance_by(&hold, 179_000).await;
@@ -1168,8 +1188,7 @@ async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_
     // Advance past the 30s late-activity window: the restored idle pump must expire it and release the hold.
     timers.advance_by(&hold, 30_000).await;
     wait_for_live_state(&runtime, &caller, &ws, &sid_late, "idle").await;
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    hold.flush().await;
+    wait_for_idle_window(&hold).await;
 
     timers.advance_by(&hold, 180_000).await;
     assert_eq!(
