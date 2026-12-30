@@ -14,12 +14,13 @@ use loro_repo_client::loro_repo_types::{
     ClientRequest, FlockKey, FlockOp, FlockPageCursor, FlockReadBudget, FlockReadSelector,
     FlockScanQuery, FlockStateEntry, RepoError, RoomKey, RpcResult, TxId, UpdateOrigin, WireValue,
 };
-use loro_repo_client::{ClientError, Namespace, Observed, ReadMode, RepoClient};
+use loro_repo_client::{ClientError, ConnectionState, Namespace, Observed, ReadMode, RepoClient};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -1009,6 +1010,45 @@ async fn run_meta_observation(
     ws: WorkspaceId,
     ns: Namespace,
 ) {
+    let mut last_failed_generation = None;
+    let mut delay = Duration::ZERO;
+    while let Err(message) = observe_meta_once(&weak, &repo_client, clock.as_ref(), &ws, &ns).await
+    {
+        {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let closed = *repo_client.connection_state().borrow() == ConnectionState::Closed;
+            let mut st = shared.state.lock();
+            // Fail the first open promptly. For an existing projection, allow one
+            // quick retry before waking pending commits with an availability error.
+            let terminal = closed || !st.initialized;
+            if terminal || last_failed_generation == Some(st.snapshot_gen) {
+                st.failed = Some(message);
+                drop(st);
+                shared.notify_progress();
+                if terminal {
+                    return;
+                }
+            } else {
+                last_failed_generation = Some(st.snapshot_gen);
+                delay = Duration::from_millis(100);
+            }
+        }
+        // Drop the failed observation before waiting so its unbounded delta queue
+        // cannot grow. Hold no strong reference to the projection during backoff.
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(5));
+    }
+}
+
+async fn observe_meta_once(
+    weak: &Weak<SharedWorkspaceMeta>,
+    repo_client: &RepoClient,
+    clock: &dyn ClockPort,
+    ws: &WorkspaceId,
+    ns: &Namespace,
+) -> Result<(), String> {
     let ready_start_ms = clock.now_epoch_ms().as_i64();
     let mut obs = ns.meta().observe();
     if let Err(err) = obs.ready().await {
@@ -1018,11 +1058,7 @@ async fn run_meta_observation(
             error = %err,
             "desktop meta observation ready failed"
         );
-        if let Some(shared) = weak.upgrade() {
-            shared.state.lock().failed = Some(err.to_string());
-            shared.notify_progress();
-        }
-        return;
+        return Err(err.to_string());
     }
     lody_telemetry::tracing::debug!(
         workspace_id = %ws.0,
@@ -1032,12 +1068,12 @@ async fn run_meta_observation(
 
     while let Some(event) = obs.next().await {
         let Some(shared) = weak.upgrade() else {
-            break;
+            return Ok(());
         };
         match event {
             Observed::Snapshot(snap) => {
                 let scan_start_ms = clock.now_epoch_ms().as_i64();
-                let legacy_docs = match scan_legacy_meta_objects(&repo_client, &ws).await {
+                let legacy_docs = match scan_legacy_meta_objects(repo_client, ws).await {
                     Ok(docs) => docs,
                     Err(err) => {
                         lody_telemetry::tracing::warn!(
@@ -1046,9 +1082,7 @@ async fn run_meta_observation(
                             error = %err.message,
                             "desktop meta legacy scan failed"
                         );
-                        shared.state.lock().failed = Some(err.message);
-                        shared.notify_progress();
-                        return;
+                        return Err(err.message);
                     }
                 };
                 let legacy_scan_ms = elapsed_ms(scan_start_ms, clock.now_epoch_ms().as_i64());
@@ -1213,14 +1247,8 @@ async fn run_meta_observation(
         "desktop meta observation loop ended"
     );
 
-    if let Some(shared) = weak.upgrade() {
-        let mut st = shared.state.lock();
-        if st.failed.is_none() {
-            st.failed = Some("native_meta_closed".to_owned());
-        }
-        drop(st);
-        shared.notify_progress();
-    }
+    // The client can end just this observation if its own resync scan fails.
+    Err("native_meta_closed".to_owned())
 }
 
 // ---------------------------------------------------------------------------

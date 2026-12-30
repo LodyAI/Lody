@@ -88,6 +88,8 @@ struct EngineState {
     subscribe_counts: HashMap<RoomKey, usize>,
     unsubscribe_count: usize,
     force_precondition_fail: usize,
+    legacy_scan_failures: usize,
+    baseline_scan_failures: usize,
     sync_blocked_rooms: usize,
     remote_health: RemoteHealthState,
     engine_info_calls: usize,
@@ -111,6 +113,8 @@ impl EngineState {
             subscribe_counts: HashMap::new(),
             unsubscribe_count: 0,
             force_precondition_fail: 0,
+            legacy_scan_failures: 0,
+            baseline_scan_failures: 0,
             sync_blocked_rooms: 0,
             remote_health: RemoteHealthState::Current,
             engine_info_calls: 0,
@@ -462,9 +466,27 @@ fn handle_request(
             RpcResult::ack(TxId(st.tx_id), TxId::ZERO)
         }
         ClientRequest::FlockScanPage {
-            namespace, room, ..
+            namespace,
+            room,
+            query,
+            ..
         } => {
             let mut st = eng.lock();
+            let failures = if query.prefix.is_none() {
+                &mut st.baseline_scan_failures
+            } else {
+                &mut st.legacy_scan_failures
+            };
+            if room == RoomKey::meta() && *failures > 0 {
+                *failures -= 1;
+                return (
+                    ServerMessage::Err {
+                        req_id,
+                        error: RepoError::Storage("temporary read failure".into()),
+                    },
+                    Vec::new(),
+                );
+            }
             let entries: Vec<FlockStateEntry> = st
                 .rooms
                 .get(&(namespace.clone(), room.clone()))
@@ -1023,6 +1045,82 @@ async fn meta_two_windows_share_projection_commit_delivers_and_release_stops_eve
         .execute("release", json!({ "observationId": OBS_2 }))
         .await
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn meta_resync_recovers_after_scan_errors_and_delivers_subsequent_edits() {
+    let h = TestHarness::start("ws-resync").await;
+    let (win, mut rx) = h.window();
+    win.execute(
+        "open",
+        json!({ "workspaceId": h.ws.0, "observationId": OBS_1 }),
+    )
+    .await
+    .unwrap();
+
+    // A missed remote write must appear in the replacement snapshot, even if
+    // the legacy scan fails both during resync and on the first retry.
+    {
+        let mut st = h.engine.lock();
+        let _ = st.apply_ops(
+            &h.ws.0,
+            &RoomKey::meta(),
+            &[
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("e")).unwrap(),
+                        wire_value_from_json(&json!("session-1")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!(true)).unwrap(),
+                },
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("m")).unwrap(),
+                        wire_value_from_json(&json!("session-1")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!({ "userId": "owner" })).unwrap(),
+                },
+            ],
+            UpdateOrigin::Remote,
+        );
+        st.legacy_scan_failures = 2;
+    }
+    h.push_gap(&RoomKey::meta());
+    let snapshot = recv_event(&mut rx).await;
+    assert_eq!(h.engine.lock().legacy_scan_failures, 0);
+    assert_eq!(
+        snapshot.payload["update"]["snapshot"]["docs"][0]["meta"]["userId"],
+        "owner"
+    );
+
+    let receipt = tokio::time::timeout(
+        Duration::from_secs(3),
+        meta::commit_for_test(
+            &h.runtime,
+            &h.ws,
+            json!({ "kind": "upsert-doc", "docId": "session-1", "patch": { "title": "Updated" } }),
+        ),
+    )
+    .await
+    .expect("commit visibility")
+    .unwrap();
+    assert_eq!(receipt["outcome"], "committed");
+    let edit = recv_event(&mut rx).await;
+    assert_eq!(
+        edit.payload["update"]["changes"]["docs"][0]["meta"],
+        json!({ "userId": "owner", "title": "Updated" })
+    );
+
+    // A storage failure in the client's own baseline scan ends the event stream.
+    // The same window must still receive a complete replacement snapshot.
+    h.engine.lock().baseline_scan_failures = 1;
+    h.push_gap(&RoomKey::meta());
+    let recovered = recv_event(&mut rx).await;
+    assert_eq!(h.engine.lock().baseline_scan_failures, 0);
+    assert_eq!(
+        recovered.payload["update"]["snapshot"]["docs"][0]["meta"],
+        json!({ "userId": "owner", "title": "Updated" })
+    );
 }
 
 #[tokio::test]
