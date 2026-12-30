@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 
 use lody_mobile_projection::{
     RetryPendingInputState as State, SendTurnParams,
-    session_input::{Receipt, host_queue, identifier, revision},
+    session_input::{Receipt, host_queue, revision},
 };
 use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
-    input_queue::{QueueBody, QueueCommand, QueueRequest},
+    input_queue::{QueueBody, QueueCommand, QueueRequest, destination_id, identifier},
 };
 use loro_repo_client::loro_repo_types::RoomKey;
 use loro_repo_client::{Namespace, ReadMode};
@@ -535,12 +535,12 @@ impl Owner {
         let target = options["steerTarget"].as_str();
         if !revision(rev)
             || options["queueSourceRevision"] != rev[4..]
-            || (id != input && id != format!("queue-resend:{input}"))
+            || (id != input && id != destination_id(input, true))
         {
             return None;
         }
-        let Some(op) = root["inputQueueClaims"][rev].as_str() else {
-            if entry.is_some() || root["inputQueueClaims"].get(rev).is_some() {
+        if root["inputQueueClaims"].get(rev).is_none() {
+            if entry.is_some() {
                 return None;
             }
             let r = Receipt::lookup(root, options["queueOperationId"].as_str()?)?;
@@ -571,13 +571,10 @@ impl Owner {
                 return Some(State::Queued);
             }
             return None;
-        };
-        let r = Receipt::lookup(root, op)?;
+        }
+        let r = Receipt::evidence(root, id, rev)?;
         let row = entry?;
-        if r.state != "queue_consumed"
-            || r.input_id.as_deref() != Some(input)
-            || r.revision_id.as_deref() != Some(rev)
-            || r.destination_id.as_deref() != Some(id)
+        if r.input_id.as_deref() != Some(input)
             || row["role"] != "user"
             || row["userId"] != self.user
             || row["id"] != id
@@ -586,38 +583,15 @@ impl Owner {
         {
             return None;
         }
-        if r.action == "steer" {
-            if target.is_none() || r.expected_turn_id.as_deref() != target {
-                return None;
-            }
-            return if r.has_delivery() {
+        match r.action.as_str() {
+            "steer" if target.is_some() && r.expected_turn_id.as_deref() == target => {
                 Some(r.decision())
-            } else {
-                match r.outcome.as_deref() {
-                    Some("preserved") => Some(State::SteerRejected),
-                    Some("applied") => Some(State::SteerApplied),
-                    Some("delivery-unknown" | "submitting") => Some(State::SteerUnknown),
-                    Some("unsupported" | "not-applied" | "no-active-turn") => {
-                        Some(State::SteerWaiting)
-                    }
-                    _ => None,
-                }
-            };
+            }
+            "automatic" | "send" | "interrupt" => Some(r.decision()),
+            _ => None,
         }
-        if !matches!(r.action.as_str(), "automatic" | "send" | "interrupt") {
-            return None;
-        }
-        Some(if r.has_delivery() {
-            r.decision()
-        } else if matches!(
-            row["status"].as_str(),
-            Some("handled" | "failed" | "canceled")
-        ) {
-            State::Settled
-        } else {
-            State::Accepted
-        })
     }
+
     async fn inspect_enqueue(
         &self,
         runtime: &LodyClientRuntime,
@@ -636,7 +610,7 @@ impl Owner {
                     && r.state == "accepted"
                     && r.input_id.as_deref() == Some(input)
             })
-            .and_then(|r| r.revision_id);
+            .and_then(|r| r.revision_id.clone());
         if let Some(entry) = entry {
             if let Some(rev) = revision
                 && entry["id"] == input
@@ -804,11 +778,7 @@ fn matched_destination(row: &Value, r: &Receipt) -> bool {
     let Some(id) = row["userTurnId"].as_str() else {
         return false;
     };
-    let destination = if row["paused"] == true {
-        format!("queue-resend:{id}")
-    } else {
-        id.to_owned()
-    };
+    let destination = destination_id(id, row["paused"] == true);
     r.input_id.as_deref() == Some(id) && r.destination_id.as_ref() == Some(&destination)
 }
 fn operation_id(params: &Value) -> PortResult<String> {
@@ -1162,7 +1132,8 @@ mod tests {
         r["action"] = json!("steer");
         r["outcome"] = json!("applied");
         r["destinationId"] = json!("queue-resend:turn");
-        let mut root = json!({"inputQueueClaims":{(rev.clone()):"tap"},"inputQueueReceipts":{"tap":r},"inputQueue":[v["queued"]]});
+        r["delivery"] = json!({"phase":"applied","generation":7,"executionId":"assistant-active","historyFingerprint":v["historyFingerprint"]});
+        let root = json!({"inputQueueHeads":{"turn":"tap"},"inputQueueClaims":{(rev.clone()):"tap"},"inputQueueReceipts":{"tap":r},"inputQueue":[v["queued"]]});
         let params = json!({"queueSourceId":"turn","queueSourceCid":rev,"queueSourceRevision":&rev[4..],"steerTarget":"assistant-active"});
         let mut row = v["history"].clone();
         let id = "queue-resend:turn";
@@ -1183,9 +1154,20 @@ mod tests {
             let mut edited = row.clone();
             edited["queueRevisionId"] = v["queued"]["revisionId"].clone();
             assert_eq!(probe(&root, Some(&edited)), None);
-            root["inputQueueReceipts"]["tap"]["expectedTurnId"] = json!("successor");
-            assert_eq!(probe(&root, Some(&row)), None);
-            root["inputQueueReceipts"]["tap"]["expectedTurnId"] = json!("assistant-active");
+            let mut partial = root.clone();
+            partial["inputQueueHeads"]["turn"] = json!("another");
+            assert_eq!(probe(&partial, Some(&row)), None);
+            partial["inputQueueHeads"] = json!({});
+            assert_eq!(probe(&partial, Some(&row)), None);
+            let mut different = root.clone();
+            different["inputQueueReceipts"]["tap"]["expectedTurnId"] = json!("successor");
+            assert_eq!(probe(&different, Some(&row)), None);
+            let mut missing = root.clone();
+            missing["inputQueueReceipts"]["tap"]
+                .as_object_mut()
+                .unwrap()
+                .remove("delivery");
+            assert_eq!(probe(&missing, Some(&row)), None);
         }
     }
 }

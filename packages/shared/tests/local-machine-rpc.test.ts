@@ -242,6 +242,12 @@ describe('local Machine RPC', () => {
       fingerprint: 'b'.repeat(64),
       sourceFingerprint: 'c'.repeat(64),
       outcome: 'applied',
+      delivery: {
+        phase: 'applied',
+        executionId: command.expectedTurnId,
+        generation: 1,
+        historyFingerprint: 'd'.repeat(64),
+      },
     };
     const result = { type: 'session/queue-operation_response', sessionId: 's', receipt };
     expect(LocalMachineRpcResponseSchema.parse({ ok: true, result })).toEqual({ ok: true, result });
@@ -251,6 +257,7 @@ describe('local Machine RPC', () => {
       'sourceFingerprint',
       'revisionId',
       'expectedTurnId',
+      'delivery',
     ]) {
       expect(
         LocalMachineRpcResponseSchema.safeParse({

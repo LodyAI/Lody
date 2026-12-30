@@ -10,6 +10,8 @@
 - For [owned inputs](../README.md#versioned-queue-operations), claim the revision and target
   before writing history. Retire the source only after matching history and publication.
   Keep activation and processing for owned inputs separate from legacy pointers.
+  Use the receipt types from `lody-ports` for both owner and mobile reads. Projection
+  and recovery must verify the same claim, current head and delivery record.
 - Persist the execution binding and recheck ownership at the Agent call. Keep an unknown
   delivery unresolved without replay. Settle every applied input with the outcome of its
   execution. Test SDK projections against the [shared

@@ -6,6 +6,7 @@ import {
   machineSupportsSessionInputOwnership,
   machineSupportsSessionQueueOperations,
   matchedSessionQueueResponse,
+  queueDestinationId,
   sessionHostQueue,
   resolveSessionAuthoredText,
   hasSessionHostOffer,
@@ -119,8 +120,7 @@ function storedReceipt(
     backend,
     operation
   );
-  if (!proof) throw uncertain();
-  return proof.receipt;
+  return proof?.receipt ?? null;
 }
 
 function accepted(send: PendingSessionSend, r: SessionQueueReceipt) {
@@ -149,13 +149,7 @@ export function ownerInputVisible(send: PendingSessionSend, store: SessionDocSto
   )
     return false;
   const doc = sessionInputDocument(store.getState());
-  const raw = doc.getMap('inputQueueReceipts').get(op.operationId);
-  const proof = matchedSessionQueueResponse(
-    { type: 'session/queue-operation_response', sessionId: op.sessionId, receipt: raw },
-    send.workspaceId,
-    backend,
-    op
-  )?.receipt;
+  const proof = storedReceipt(doc, send.workspaceId, backend, op);
   const revision = proof?.revisionId;
   if (!revision || proof?.inputId !== send.entry.id || proof.state === 'rejected') return false;
   if (
@@ -257,6 +251,7 @@ export async function acceptOwnerInput(
         if (store.historyBackend !== backend) throw unavailable();
         const doc = sessionInputDocument(store.getState());
         const proof = storedReceipt(doc, send.workspaceId, backend, op);
+        if (proof === null) throw uncertain();
         if (proof) return accepted(send, proof);
         if ('inputId' in op.command && hasSessionHostOffer(doc, op.command.inputId))
           throw uncertain();
@@ -267,9 +262,9 @@ export async function acceptOwnerInput(
   }
   const response = await runtime.requestSessionQueueOperation(op, backend);
   throwIfSendAborted(signal);
-  const proof = matchedSessionQueueResponse(response, send.workspaceId, backend, op);
-  if (!proof) throw uncertain();
-  const result = accepted(send, proof.receipt);
+  // Both RPC transports match live replies. Only stored receipts need decoding here.
+  if (!response) throw uncertain();
+  const result = accepted(send, response.receipt);
   if (
     op.command.action === 'save' &&
     editLeases(runtime).get(op.command.revisionId) === op.command.leaseId
@@ -410,9 +405,8 @@ async function commandForOwner(
       operationId: uuid(),
       command,
     });
-    const result = await runtime.requestSessionQueueOperation(op, backend);
+    const response = await runtime.requestSessionQueueOperation(op, backend);
     throwIfSendAborted(signal);
-    const response = matchedSessionQueueResponse(result, runtime.workspaceId, backend, op);
     if (!response) throw uncertain();
     if (response.receipt.state === 'rejected') throw unavailable();
     return response.receipt;
@@ -483,7 +477,7 @@ export async function moveOwnerRow(
     sessionId,
     action === 'send' ? { action, revisionId } : { action, revisionId, expectedTurnId: target! }
   );
-  const destination = row.paused ? 'queue-resend:' + row.userTurnId : row.userTurnId;
+  const destination = queueDestinationId(row.userTurnId, !!row.paused);
   if (result.inputId !== row.userTurnId || result.destinationId !== destination) throw uncertain();
   return result;
 }

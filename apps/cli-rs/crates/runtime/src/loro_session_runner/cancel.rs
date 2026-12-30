@@ -356,8 +356,6 @@ impl LoroSessionRunner {
                         }
                     };
                     self.finalize_turn_step(
-                        ws,
-                        session_id,
                         &turn_id,
                         aid,
                         &reason,

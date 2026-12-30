@@ -4,20 +4,20 @@ import { sha256Hex } from './incremental-sha256';
 import {
   readQueueReply,
   queueFingerprintPayload,
-  QueueRevisionIdSchema,
-  SessionQueueReceiptSchema,
+  queueCommands,
+  queueIdentifier as id,
+  queueScopeId as scopeId,
+  SessionQueueOperationResponseSchema,
 } from './session-input-delivery';
 
 export {
+  SessionQueueOperationResponseSchema,
   QueueRevisionIdSchema,
   SessionQueueReceiptSchema,
   type SessionQueueReceipt,
 } from './session-input-delivery';
 
 /** Plaintext owner RPC v1. The host derives the workspace and the decision time. */
-const id = z.string().regex(/^[A-Za-z0-9._:-]{1,256}$/);
-const scopeId = z.string().trim().min(1);
-const revisionId = QueueRevisionIdSchema;
 const queueInput = z
   .object({
     task: z.string(),
@@ -63,36 +63,7 @@ const queueInput = z
       }),
   })
   .strict();
-const locked = { revisionId, leaseId: id };
-const targeted = { revisionId, expectedTurnId: id };
-
-export const SessionQueueCommandSchema = z.discriminatedUnion('action', [
-  z
-    .object({
-      action: z.literal('dispatch'),
-      inputId: id,
-      historyBackend: z.enum(['loro', 'roost']),
-      expectedTurnId: id.optional(),
-      body: queueInput,
-    })
-    .strict(),
-  z.object({ action: z.literal('enqueue'), inputId: id, body: queueInput }).strict(),
-  z.object({ action: z.literal('resolveEnqueue'), inputId: id }).strict(),
-  z.object({ action: z.literal('lock'), ...locked }).strict(),
-  z.object({ action: z.literal('unlock'), ...locked }).strict(),
-  z.object({ action: z.literal('save'), ...locked, body: queueInput }).strict(),
-  z.object({ action: z.literal('remove'), revisionId, leaseId: id.optional() }).strict(),
-  z
-    .object({
-      action: z.literal('reorder'),
-      expected: z.array(revisionId),
-      ordered: z.array(revisionId),
-    })
-    .strict(),
-  z.object({ action: z.literal('send'), revisionId }).strict(),
-  z.object({ action: z.literal('steer'), ...targeted }).strict(),
-  z.object({ action: z.literal('interrupt'), ...targeted }).strict(),
-]);
+export const SessionQueueCommandSchema = z.discriminatedUnion('action', queueCommands(queueInput));
 
 export const SessionQueueOperationSchema = z
   .object({
@@ -109,15 +80,6 @@ export const SessionQueueOperationSchema = z
       : !operationId.startsWith('dispatch:')
   );
 export type SessionQueueOperation = z.infer<typeof SessionQueueOperationSchema>;
-
-/** A receipt describes a durable decision. Applied Steer needs a separate outcome. */
-export const SessionQueueOperationResponseSchema = z
-  .object({
-    type: z.literal('session/queue-operation_response'),
-    sessionId: scopeId,
-    receipt: SessionQueueReceiptSchema,
-  })
-  .strict();
 
 export type SessionQueueOperationResponse = z.infer<typeof SessionQueueOperationResponseSchema>;
 
@@ -141,17 +103,14 @@ export function matchedSessionQueueResponse(
 ): SessionQueueOperationResponse | null {
   const { operationId, sessionId, command } = operation;
   if (command.action === 'dispatch' && command.historyBackend !== backend) return null;
-  const response = SessionQueueOperationResponseSchema.safeParse(raw);
-  if (!response.success) return null;
   try {
-    readQueueReply(
-      response.data,
+    return readQueueReply(
+      raw,
       sessionId,
       operationId,
       command,
       sessionQueueFingerprint(workspaceId, backend, operation)
     );
-    return response.data;
   } catch {
     return null;
   }

@@ -1,6 +1,7 @@
 //! Read the Session owner's decision independently of history order. These are
 //! public document fields. The mobile client is never a writer of owner state.
 use crate::RetryPendingInputState as State;
+use lody_ports::input_queue::{DeliveryPhase as Phase, InputDelivery, QueueReceipt, identifier};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -15,41 +16,15 @@ pub fn revision(value: &str) -> bool {
     value.strip_prefix("qr1:").is_some_and(digest)
 }
 
-pub fn identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 256
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b":._-".contains(&c))
-}
+/// A protocol receipt validated at the mobile read boundary.
+pub struct Receipt(QueueReceipt);
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Delivery {
-    phase: String,
-    history_fingerprint: String,
-    execution_id: Option<String>,
-    generation: Option<u64>,
-    terminal: Option<String>,
-}
+impl std::ops::Deref for Receipt {
+    type Target = QueueReceipt;
 
-/// The decision in a control document or a session/queue-operation response.
-/// Parse through [Receipt::read] before using the outcome.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Receipt {
-    pub action: String,
-    pub operation_id: String,
-    pub state: String,
-    pub fingerprint: String,
-    pub input_id: Option<String>,
-    pub revision_id: Option<String>,
-    pub expected_turn_id: Option<String>,
-    pub destination_id: Option<String>,
-    pub source_revision_id: Option<String>,
-    source_fingerprint: Option<String>,
-    pub outcome: Option<String>,
-    delivery: Option<Delivery>,
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl Receipt {
@@ -64,7 +39,7 @@ impl Receipt {
         {
             return None;
         }
-        let r = Self::deserialize(raw).ok()?;
+        let r = Self(QueueReceipt::deserialize(raw).ok()?);
         r.valid().then_some(r)
     }
 
@@ -72,23 +47,18 @@ impl Receipt {
         Self::read(doc.get("inputQueueReceipts")?.get(op)?).filter(|r| r.operation_id == op)
     }
 
-    fn guide(&self) -> bool {
-        self.action == "steer" || self.action == "dispatch" && self.expected_turn_id.is_some()
-    }
-
-    fn valid_delivery(&self, d: &Delivery) -> bool {
-        if self.state != "queue_consumed"
-            || !digest(&d.history_fingerprint)
+    fn valid_delivery(&self, d: &InputDelivery) -> bool {
+        if !digest(&d.history_fingerprint)
             || d.terminal.as_deref().is_some_and(|s| {
                 !matches!(s, "handled" | "failed" | "canceled")
-                    || !matches!(d.phase.as_str(), "ready" | "submitting" | "applied")
-                    || d.phase == "ready" && s == "handled"
+                    || !matches!(d.phase, Phase::Ready | Phase::Submitting | Phase::Applied)
+                    || d.phase == Phase::Ready && s == "handled"
             })
         {
             return false;
         }
         let execution = d.execution_id.as_deref();
-        let guide = self.guide();
+        let guide = self.is_steer();
         if d.generation.is_some() {
             let (Some(exec), Some(target)) = (execution, self.expected_turn_id.as_deref()) else {
                 return false;
@@ -96,26 +66,26 @@ impl Receipt {
             if !guide
                 || !identifier(exec)
                 || !(exec == target || exec.strip_prefix("assistant-") == Some(target))
-                || d.phase == "submitting"
+                || d.phase == Phase::Submitting
             {
                 return false;
             }
         } else if let Some(exec) = execution
             && (!identifier(exec)
                 || exec.strip_prefix("assistant-") != self.destination_id.as_deref()
-                || !matches!(d.phase.as_str(), "submitting" | "unknown"))
+                || !matches!(d.phase, Phase::Submitting | Phase::Unknown))
         {
             return false;
         }
         let result = self.outcome.as_deref();
         let promoted = guide.then_some("not-applied");
-        match d.phase.as_str() {
-            "ready" => execution.is_none() && result == promoted,
-            "submitting" => execution.is_some() && result == promoted,
-            "steering" => guide && result == Some("submitting"),
-            "applied" => guide && result == Some("applied") && d.generation.is_some(),
-            "preserved" => guide && result == Some("preserved"),
-            "unknown" => {
+        match d.phase {
+            Phase::Ready => execution.is_none() && result == promoted,
+            Phase::Submitting => execution.is_some() && result == promoted,
+            Phase::Steering => guide && result == Some("submitting"),
+            Phase::Applied => guide && result == Some("applied") && d.generation.is_some(),
+            Phase::Preserved => guide && result == Some("preserved"),
+            Phase::Unknown => {
                 execution.is_some()
                     && if d.generation.is_some() {
                         guide && result == Some("delivery-unknown")
@@ -123,7 +93,6 @@ impl Receipt {
                         result == promoted
                     }
             }
-            _ => false,
         }
     }
 
@@ -154,6 +123,7 @@ impl Receipt {
                 .as_deref()
                 .is_some_and(|f| !digest(f))
             || outcome == Some("")
+            || (self.state == "queue_consumed") != self.delivery.is_some()
             || self
                 .delivery
                 .as_ref()
@@ -197,10 +167,7 @@ impl Receipt {
         }
         let dispatch = action == "dispatch";
         if dispatch
-            && (input != dest
-                || self.operation_id.strip_prefix("dispatch:") != input
-                || !minted
-                || self.state == "queue_consumed" && self.delivery.is_none())
+            && (input != dest || self.operation_id.strip_prefix("dispatch:") != input || !minted)
         {
             return false;
         }
@@ -214,11 +181,7 @@ impl Receipt {
             && rev.is_some()
             && source
             && (dispatch || matches!(action, "steer" | "interrupt") == target.is_some())
-            && (outcome.is_none() || self.guide() && self.state == "queue_consumed")
-    }
-
-    pub fn has_delivery(&self) -> bool {
-        self.delivery.is_some()
+            && (outcome.is_none() || self.is_steer() && self.state == "queue_consumed")
     }
 
     /// A storage acknowledgement does not establish application or settlement.
@@ -230,7 +193,7 @@ impl Receipt {
             if d.terminal.is_some() {
                 return State::Settled;
             }
-            if d.phase == "unknown" {
+            if d.phase == Phase::Unknown {
                 return if d.generation.is_some() {
                     State::SteerUnknown
                 } else {
@@ -238,7 +201,7 @@ impl Receipt {
                 };
             }
         }
-        if !self.guide() {
+        if !self.is_steer() {
             return State::Accepted;
         }
         match self.outcome.as_deref() {
@@ -280,7 +243,7 @@ pub(crate) fn project(doc: &Value, id: &str, entry: &mut Map<String, Value>) {
     let Some(r) = receipt else { return };
     let Some(d) = &r.delivery else { return };
     entry.insert("inputResult".into(), json!(r.decision()));
-    if r.guide() {
+    if r.is_steer() {
         entry.insert("inputTarget".into(), json!(r.expected_turn_id));
         if d.terminal.is_none() {
             let label = match r.decision() {
@@ -296,13 +259,13 @@ pub(crate) fn project(doc: &Value, id: &str, entry: &mut Map<String, Value>) {
     if let Some(status) = d
         .terminal
         .as_deref()
-        .or_else(|| (d.phase == "unknown").then_some("delivery_unknown"))
+        .or_else(|| (d.phase == Phase::Unknown).then_some("delivery_unknown"))
     {
         entry.insert("status".into(), json!(status));
     }
     entry.insert(
         "delivered".into(),
-        Value::Bool(d.phase == "applied" || d.terminal.is_some()),
+        Value::Bool(d.phase == Phase::Applied || d.terminal.is_some()),
     );
 }
 

@@ -10,10 +10,6 @@ use lody_ports::{
 const RUNS: &str = "inputExecutions";
 const POLICY: &str = "inputCancellationPolicy";
 
-pub(super) fn is_steer(r: &QueueReceipt) -> bool {
-    r.action == "steer" || (r.action == "dispatch" && r.expected_turn_id.is_some())
-}
-
 // Status, read markers and assistant output can change after publication.
 // Bind the actual user input and its provenance to this owner's scope.
 fn history_fingerprint(
@@ -61,7 +57,7 @@ pub(super) fn publish(
     r: &QueueReceipt,
 ) -> PortResult<InputDelivery> {
     Ok(InputDelivery {
-        phase: if is_steer(r) {
+        phase: if r.is_steer() {
             DeliveryPhase::Steering
         } else {
             DeliveryPhase::Ready
@@ -105,7 +101,7 @@ fn exact(
 }
 
 fn ordinary_copy(entry: &Value, r: &QueueReceipt) -> bool {
-    if is_steer(r) {
+    if r.is_steer() {
         // This durable decision is also the ordinary activation. The
         // original pending_apply row alone can never authorize it.
         r.outcome.as_deref() == Some("not-applied") && entry["status"] == "pending_apply"
@@ -371,7 +367,7 @@ impl Queue<'_> {
         verdict: DeliveryVerdict,
     ) -> PortResult<QueueProgress> {
         let mut r = read_receipt(self.doc, op)?.ok_or_else(conflict)?;
-        if !is_steer(&r) || r.state != "queue_consumed" {
+        if !r.is_steer() || r.state != "queue_consumed" {
             return Err(conflict());
         }
         let d = r.delivery.as_mut().ok_or_else(conflict)?;
@@ -495,7 +491,7 @@ impl Queue<'_> {
                     Some(_) => {
                         d.phase == DeliveryPhase::Steering
                             && run.generation == generation
-                            && is_steer(&r)
+                            && r.is_steer()
                             && r.outcome.as_deref() == Some("submitting")
                             && entry["status"] == "pending_apply"
                     }

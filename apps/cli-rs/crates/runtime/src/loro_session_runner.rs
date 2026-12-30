@@ -1190,15 +1190,8 @@ impl LoroSessionRunner {
         };
         let sink = self.history_sink_for(workspace_id, session_id, is_roost);
         if self.is_pre_start_canceled(workspace_id, session_id, &turn_id) {
-            self.finish_pre_submit_canceled(
-                workspace_id,
-                session_id,
-                &turn_id,
-                &assistant_id,
-                slot,
-                &sink,
-            )
-            .await;
+            self.finish_canceled(&turn_id, &assistant_id, None, slot, &sink)
+                .await;
             roost_steer::clear_slot_active_assistant_id(slot);
             return TurnExecOutcome::Completed;
         }
@@ -1318,16 +1311,8 @@ impl LoroSessionRunner {
                             None,
                         )
                         .await;
-                    self.finish_simple_failure(
-                        workspace_id,
-                        session_id,
-                        &turn_id,
-                        &assistant_id,
-                        message,
-                        slot,
-                        &sink,
-                    )
-                    .await;
+                    self.finish_simple_failure(&turn_id, &assistant_id, message, slot, &sink)
+                        .await;
                     roost_steer::clear_slot_active_assistant_id(slot);
                     return TurnExecOutcome::Completed;
                 }
@@ -1362,14 +1347,8 @@ impl LoroSessionRunner {
         {
             Ok(prepared) => prepared,
             Err(reason) => {
-                self.finish_prepare_start_failed(
-                    workspace_id,
-                    session_id,
-                    &turn_id,
-                    &assistant_id,
-                    &reason,
-                    slot,
-                );
+                self.finish_prepare_start_failed(&sink, &turn_id, &assistant_id, &reason, slot)
+                    .await;
                 return TurnExecOutcome::Completed;
             }
         };
@@ -1390,15 +1369,8 @@ impl LoroSessionRunner {
             return TurnExecOutcome::Completed;
         }
         if self.is_turn_canceled_before_submit(workspace_id, session_id, slot, &turn_id) {
-            self.finish_pre_submit_canceled(
-                workspace_id,
-                session_id,
-                &turn_id,
-                &assistant_id,
-                slot,
-                &sink,
-            )
-            .await;
+            self.finish_canceled(&turn_id, &assistant_id, None, slot, &sink)
+                .await;
             roost_steer::clear_slot_active_assistant_id(slot);
             return TurnExecOutcome::Completed;
         }
@@ -1424,16 +1396,8 @@ impl LoroSessionRunner {
                     "Failed to read session history for the agent switch ({}).",
                     err.code().as_str()
                 );
-                self.finish_simple_failure(
-                    workspace_id,
-                    session_id,
-                    &turn_id,
-                    &assistant_id,
-                    &reason,
-                    slot,
-                    &sink,
-                )
-                .await;
+                self.finish_simple_failure(&turn_id, &assistant_id, &reason, slot, &sink)
+                    .await;
                 return TurnExecOutcome::Completed;
             }
         };
@@ -1499,16 +1463,8 @@ impl LoroSessionRunner {
             match plugin_mounts {
                 Ok(mounts) => external_mcp.mounts.extend(mounts),
                 Err(err) => {
-                    self.finish_simple_failure(
-                        workspace_id,
-                        session_id,
-                        &turn_id,
-                        &assistant_id,
-                        &err.message,
-                        slot,
-                        &sink,
-                    )
-                    .await;
+                    self.finish_simple_failure(&turn_id, &assistant_id, &err.message, slot, &sink)
+                        .await;
                     roost_steer::clear_slot_active_assistant_id(slot);
                     return TurnExecOutcome::Completed;
                 }
@@ -1520,16 +1476,8 @@ impl LoroSessionRunner {
             &mut cfg.env,
             &mut mcp_selection_digest,
         ) {
-            self.finish_simple_failure(
-                workspace_id,
-                session_id,
-                &turn_id,
-                &assistant_id,
-                err.message(),
-                slot,
-                &sink,
-            )
-            .await;
+            self.finish_simple_failure(&turn_id, &assistant_id, err.message(), slot, &sink)
+                .await;
             roost_steer::clear_slot_active_assistant_id(slot);
             return TurnExecOutcome::Completed;
         }
@@ -1604,15 +1552,8 @@ impl LoroSessionRunner {
             .await
             || self.is_turn_canceled_before_submit(workspace_id, session_id, slot, &turn_id)
         {
-            self.finish_pre_submit_canceled(
-                workspace_id,
-                session_id,
-                &turn_id,
-                &assistant_id,
-                slot,
-                &sink,
-            )
-            .await;
+            self.finish_canceled(&turn_id, &assistant_id, None, slot, &sink)
+                .await;
             roost_steer::clear_slot_active_assistant_id(slot);
             return TurnExecOutcome::Completed;
         }
@@ -2199,8 +2140,6 @@ impl LoroSessionRunner {
                         outcome,
                     } => {
                         self.finalize_turn_step(
-                            workspace_id,
-                            session_id,
                             &tid,
                             assistant_id,
                             &reason,
@@ -2634,8 +2573,6 @@ impl LoroSessionRunner {
                 LoroTurnLoopExit::FailedNoRetry => {
                     self.drop_warm_agent(slot).await;
                     self.finish_simple_failure(
-                        workspace_id,
-                        session_id,
                         turn_id,
                         assistant_id,
                         "ACP disconnected before responding",

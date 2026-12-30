@@ -19,7 +19,7 @@ use lody_ports::{
     PortError, PortErrorKind, PortResult,
     input_queue::{
         QueueBody, QueueCommand, QueueContext, QueueProgress, QueueReceipt, QueueRequest,
-        QueueStep, source_input_id,
+        QueueStep, destination_id, identifier, source_input_id,
     },
 };
 use loro::{LoroDoc, LoroList, ValueOrContainer};
@@ -109,11 +109,7 @@ impl Row {
     }
 
     fn destination(&self) -> String {
-        if self.paused {
-            format!("queue-resend:{}", self.input_id)
-        } else {
-            self.input_id.clone()
-        }
+        destination_id(&self.input_id, self.paused)
     }
 }
 
@@ -150,14 +146,6 @@ fn fingerprint(value: &impl Serialize) -> PortResult<String> {
     Ok(hex::encode(Sha256::digest(
         serde_json::to_vec(&wire).map_err(|_| invalid())?,
     )))
-}
-
-fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 256
-        && id
-            .bytes()
-            .all(|ch| ch.is_ascii_alphanumeric() || b":_-.".contains(&ch))
 }
 
 /// Version one accepts human plaintext input and uploaded references only.
@@ -434,7 +422,7 @@ impl Queue<'_> {
         {
             return Err(forbidden());
         }
-        if !valid_id(&request.operation_id)
+        if !identifier(&request.operation_id)
             || request.operation_id.starts_with("auto:")
             || request.operation_id.starts_with("pause:")
             || (request.operation_id.starts_with("dispatch:")
@@ -509,13 +497,13 @@ impl Queue<'_> {
                         || result.operation_id != format!("dispatch:{input_id}")
                         || expected_turn_id
                             .as_ref()
-                            .is_some_and(|id| !valid_id(id) || id == input_id)
+                            .is_some_and(|id| !identifier(id) || id == input_id)
                     {
                         return Err(invalid());
                     }
                     result.expected_turn_id = expected_turn_id.clone();
                 }
-                if !valid_id(input_id)
+                if !identifier(input_id)
                     || ["queue-resend:", "inbox-", "automation:", "schedule:"]
                         .iter()
                         .any(|prefix| input_id.starts_with(prefix))
@@ -578,7 +566,7 @@ impl Queue<'_> {
                 // The caller lost the ACK. Stream absence alone cannot rule
                 // out a late RPC. Serialize the resolution with acceptance and
                 // reserve an unaccepted ID before allowing an explicit new send.
-                if !valid_id(input_id) {
+                if !identifier(input_id) {
                     return Err(invalid());
                 }
                 result.input_id = Some(input_id.clone());
@@ -664,7 +652,7 @@ impl Queue<'_> {
             expected_turn_id, ..
         } = command
         {
-            if !valid_id(expected_turn_id) {
+            if !identifier(expected_turn_id) {
                 return Err(invalid());
             }
             result.expected_turn_id = Some(expected_turn_id.clone());
@@ -694,7 +682,7 @@ impl Queue<'_> {
         let locked = row.remaining(ctx.now_ms).is_some();
         match command {
             QueueCommand::Lock { lease_id, .. } => {
-                if !valid_id(lease_id) {
+                if !identifier(lease_id) {
                     return Err(invalid());
                 }
                 if locked && row.lease_id() != Some(lease_id) {
@@ -808,7 +796,7 @@ impl Queue<'_> {
                 first.get_or_insert(i);
                 if read_receipt(self.doc, op)?
                     .as_ref()
-                    .is_some_and(delivery::is_steer)
+                    .is_some_and(QueueReceipt::is_steer)
                 {
                     return self.resume(i, guard);
                 }
@@ -914,7 +902,7 @@ impl Queue<'_> {
             return Err(conflict());
         }
         self.verify_claim(row, &receipt)?;
-        let is_steer = delivery::is_steer(&receipt);
+        let is_steer = receipt.is_steer();
         let task = &row.body.task;
         let cfg = &row.body.acp_session_config;
         let status = if is_steer {

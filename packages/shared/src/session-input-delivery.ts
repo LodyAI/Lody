@@ -9,9 +9,52 @@ export interface SessionInputDocument {
 
 const id = z.string().regex(/^[A-Za-z0-9._:-]{1,256}$/);
 const scopeId = z.string().trim().min(1);
+export { id as queueIdentifier, scopeId as queueScopeId };
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 export const QueueRevisionIdSchema = z.string().regex(/^qr1:[0-9a-f]{64}$/);
 const revisionId = QueueRevisionIdSchema;
+const locked = { revisionId, leaseId: id };
+const targeted = { revisionId, expectedTurnId: id };
+
+// The desktop validates ACP payloads. Standalone WebViews keep that part opaque.
+export function queueCommands<T extends z.ZodType>(body: T) {
+  return [
+    z
+      .object({
+        action: z.literal('dispatch'),
+        inputId: id,
+        historyBackend: z.enum(['loro', 'roost']),
+        expectedTurnId: id.optional(),
+        body,
+      })
+      .strict(),
+    z.object({ action: z.literal('enqueue'), inputId: id, body }).strict(),
+    z.object({ action: z.literal('resolveEnqueue'), inputId: id }).strict(),
+    z.object({ action: z.literal('lock'), ...locked }).strict(),
+    z.object({ action: z.literal('unlock'), ...locked }).strict(),
+    z.object({ action: z.literal('save'), ...locked, body }).strict(),
+    z.object({ action: z.literal('remove'), revisionId, leaseId: id.optional() }).strict(),
+    z
+      .object({
+        action: z.literal('reorder'),
+        expected: z.array(revisionId),
+        ordered: z.array(revisionId),
+      })
+      .strict(),
+    z.object({ action: z.literal('send'), revisionId }).strict(),
+    z.object({ action: z.literal('steer'), ...targeted }).strict(),
+    z.object({ action: z.literal('interrupt'), ...targeted }).strict(),
+  ] as const;
+}
+
+export function queueDestinationId(inputId: string, paused: boolean) {
+  return paused ? 'queue-resend:' + inputId : inputId;
+}
+
+function isSteer(receipt: { action: string; expectedTurnId?: string }) {
+  return receipt.action === 'steer' || (receipt.action === 'dispatch' && !!receipt.expectedTurnId);
+}
+
 export const SessionQueueReceiptSchema = z
   .object({
     operationId: id,
@@ -61,10 +104,10 @@ export const SessionQueueReceiptSchema = z
   .refine((receipt) => {
     const d = receipt.delivery;
     const dispatch = receipt.action === 'dispatch';
-    const steer = receipt.action === 'steer' || (dispatch && !!receipt.expectedTurnId);
+    const steer = isSteer(receipt);
+    if ((receipt.state === 'queue_consumed') !== !!d) return false;
     if (d) {
       if (
-        receipt.state !== 'queue_consumed' ||
         (d.terminal && !['ready', 'submitting', 'applied'].includes(d.phase)) ||
         (d.phase === 'ready' && d.terminal === 'handled') ||
         (d.generation !== undefined && !d.executionId)
@@ -117,8 +160,7 @@ export const SessionQueueReceiptSchema = z
       (!receipt.inputId ||
         receipt.destinationId !== receipt.inputId ||
         receipt.operationId !== 'dispatch:' + receipt.inputId ||
-        receipt.revisionId !== 'qr1:' + receipt.fingerprint ||
-        (receipt.state === 'queue_consumed' && !d))
+        receipt.revisionId !== 'qr1:' + receipt.fingerprint)
     )
       return false;
     if (receipt.state === 'accepted') {
@@ -235,7 +277,7 @@ export function deliveryResult(r: SessionQueueReceipt): {
     | 'steer_confirming';
 } {
   if (r.delivery?.terminal) return { state: 'settled' };
-  const steer = r.action === 'steer' || (r.action === 'dispatch' && !!r.expectedTurnId);
+  const steer = isSteer(r);
   if (r.delivery?.phase === 'unknown')
     // A refused Steer can have its own ordinary execution. An interrupted
     // follow-up supersedes "waiting" without changing the Steer verdict.
@@ -252,7 +294,7 @@ export function deliveryResult(r: SessionQueueReceipt): {
 
 // Only a matched chain (user row -> claim -> head -> owner result)
 // supplies delivery evidence. A stale page or a reply cannot synthesize it.
-export function inputEvidence(doc: SessionInputDocument, inputId: string, revisionId: string) {
+export function consumedReceipt(doc: SessionInputDocument, inputId: string, revisionId: string) {
   if (!QueueRevisionIdSchema.safeParse(revisionId).success) return;
   const op = doc.getMap('inputQueueClaims').get(revisionId);
   if (typeof op !== 'string') return;
@@ -262,17 +304,22 @@ export function inputEvidence(doc: SessionInputDocument, inputId: string, revisi
   if (
     !r.delivery ||
     !r.inputId ||
-    r.state !== 'queue_consumed' ||
     r.operationId !== op ||
     r.destinationId !== inputId ||
     r.revisionId !== revisionId ||
     doc.getMap('inputQueueHeads').get(r.inputId) !== op
   )
     return;
+  return r;
+}
+
+export function inputEvidence(doc: SessionInputDocument, inputId: string, revisionId: string) {
+  const r = consumedReceipt(doc, inputId, revisionId);
+  if (!r?.delivery) return;
   const inputResult = deliveryResult(r).state;
   const status =
     r.delivery.terminal ?? (r.delivery.phase === 'unknown' ? 'delivery_unknown' : undefined);
-  const guide = r.action === 'steer' || (r.action === 'dispatch' && !!r.expectedTurnId);
+  const guide = isSteer(r);
   const delivery =
     !guide || r.delivery.terminal
       ? undefined
@@ -308,6 +355,15 @@ export function queueFingerprintPayload(
   return canonicalJson([workspaceId, backend === 'roost', wire]);
 }
 
+/** A receipt describes a durable decision. Applied Steer needs a separate outcome. */
+export const SessionQueueOperationResponseSchema = z
+  .object({
+    type: z.literal('session/queue-operation_response'),
+    sessionId: scopeId,
+    receipt: SessionQueueReceiptSchema,
+  })
+  .strict();
+
 export function readQueueReply(
   value: unknown,
   sessionId: string,
@@ -320,13 +376,7 @@ export function readQueueReply(
   },
   fingerprint: string
 ) {
-  const parsed = z
-    .object({
-      type: z.literal('session/queue-operation_response'),
-      sessionId: scopeId,
-      receipt: SessionQueueReceiptSchema,
-    })
-    .safeParse(value);
+  const parsed = SessionQueueOperationResponseSchema.safeParse(value);
   if (!parsed.success || parsed.data.sessionId !== sessionId) throw new Error('queue_unconfirmed');
   const { receipt } = parsed.data;
   if (
@@ -335,7 +385,7 @@ export function readQueueReply(
     receipt.fingerprint !== fingerprint
   )
     throw new Error('queue_unconfirmed');
-  if (receipt.state === 'rejected') return receipt;
+  if (receipt.state === 'rejected') return parsed.data;
   if (
     (command.action === 'resolveEnqueue' &&
       (receipt.inputId !== command.inputId || receipt.state !== 'accepted')) ||
@@ -349,7 +399,7 @@ export function readQueueReply(
       receipt.expectedTurnId !== command.expectedTurnId)
   )
     throw new Error('queue_unconfirmed');
-  return receipt;
+  return parsed.data;
 }
 
 // The Rust owner orders UTF-8 keys lexicographically (Unicode scalar order).

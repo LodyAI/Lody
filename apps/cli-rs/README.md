@@ -209,7 +209,10 @@ frozen requests from one that would ignore the extra fields. The target
 machine must independently advertise the relevant operation. The WebViews
 and desktop use the [shared decoder](../../packages/shared/src/session-input-delivery.ts).
 Rust [projects the same decisions](crates/lody-mobile-projection/src/session_input.rs)
-from both history backends. The [shared events](../../packages/shared/src/session-input-vectors.json)
+from both history backends. The projection depends only on the pure
+[port types](crates/ports/src/input_queue.rs) within the workspace. Its validated
+receipt reader checks the same claim, head and delivery for display and recovery.
+The [shared events](../../packages/shared/src/session-input-vectors.json)
 exercise missing, partial and late evidence, including a reply before the claim.
 The SDK and WebViews also verify the full frozen request on a repair.
 

@@ -12,6 +12,22 @@ pub fn source_input_id(id: &str) -> &str {
     id.strip_prefix("queue-resend:").unwrap_or(id)
 }
 
+pub fn destination_id(input: &str, paused: bool) -> String {
+    if paused {
+        format!("queue-resend:{input}")
+    } else {
+        input.to_owned()
+    }
+}
+
+pub fn identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b":._-".contains(&c))
+}
+
 /// Meta can precede the claim and history. Reserve both IDs of a paused
 /// input without granting permission to execute or settle either one.
 pub fn has_owned_input_marker(fields: &serde_json::Map<String, Value>, id: &str) -> bool {
@@ -171,7 +187,7 @@ pub enum QueueStep<'a> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueueReceipt {
     pub operation_id: String,
     pub action: String,
@@ -195,6 +211,12 @@ pub struct QueueReceipt {
     pub outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<InputDelivery>,
+}
+
+impl QueueReceipt {
+    pub fn is_steer(&self) -> bool {
+        self.action == "steer" || (self.action == "dispatch" && self.expected_turn_id.is_some())
+    }
 }
 
 /// Only a definitive negative can authorize an ordinary activation.

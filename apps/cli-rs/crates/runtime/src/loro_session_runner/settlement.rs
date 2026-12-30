@@ -198,11 +198,43 @@ impl LoroSessionRunner {
             })
     }
 
+    /// The owner records one outcome for the execution. Legacy readers also
+    /// need every absorbed user row updated before the final history pointer.
+    pub(super) async fn settle_execution_inputs(
+        &self,
+        sink: &LoroHistorySink,
+        slot: &Arc<Mutex<SessionSlot>>,
+        turn_id: &str,
+        assistant_id: &str,
+        outcome: TurnOutcome,
+    ) {
+        let status = terminal_status(outcome).0;
+        self.finish_owned_execution(
+            &sink.workspace_id,
+            &sink.session_id,
+            slot,
+            assistant_id,
+            status,
+        );
+        let absorbed = {
+            let guard = slot.lock();
+            if guard.ownership_lost || guard.absorbed_turn_ids.len() < 2 {
+                return;
+            }
+            guard.absorbed_turn_ids.clone()
+        };
+        sink.settle_absorbed_inputs(
+            &absorbed,
+            turn_id,
+            status,
+            super::FinalizationStageBudgets::default().default_stage,
+        )
+        .await;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn finalize_turn_step(
         &self,
-        ws: &WorkspaceId,
-        session_id: &str,
         turn_id: &str,
         assistant_id: &str,
         reason: &TurnTerminalReason,
@@ -211,79 +243,38 @@ impl LoroSessionRunner {
         slot: &Arc<Mutex<SessionSlot>>,
         sink: &LoroHistorySink,
     ) {
-        if slot.lock().ownership_lost {
-            slot.lock().resolve_cancel_waiters();
-            return;
-        }
-        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        self.finish_owned_execution(
-            ws,
-            session_id,
-            slot,
-            assistant_id,
-            terminal_status(outcome).0,
-        );
         if outcome == TurnOutcome::Canceled {
-            let user_stop = !slot.lock().interrupt_cancel;
-            let outcome_ok = sink
-                .persist_user_turn_outcome(turn_id, "canceled", true)
+            self.finish_canceled(turn_id, assistant_id, Some(fallback_msg), slot, sink)
                 .await;
-            let end_ok = sink
-                .end_assistant_turn(turn_id, assistant_id, now_ms, None)
-                .await;
-            sink.set_idle_meta_and_presence(now_ms, outcome_ok).await;
-            let turn_ids = take_settled_turn_ids(slot, turn_id);
-            if outcome_ok && end_ok {
-                for tid in &turn_ids {
-                    self.record_terminal_turn(ws, session_id, tid, "canceled", false);
-                }
-            } else {
-                lody_telemetry::tracing::error!(
-                    workspace_id = %ws.0,
-                    session_id = %session_id,
-                    turn_id = %turn_id,
-                    "loro_session_runner.finalize_turn_step history persistence failed; withholding terminal turn record"
-                );
-            }
-            slot.lock().resolve_cancel_waiters();
-            self.diff_stats.schedule_for_session_turn(ws, session_id);
-            self.emit_turn_settlement(LoroTurnSettlement::canceled(
-                ws,
-                session_id,
-                turn_ids,
-                assistant_id,
-                user_stop,
-                fallback_msg,
-            ));
         } else {
             let msg = match reason {
                 TurnTerminalReason::AgentFailed { code } => code.as_str(),
                 _ => fallback_msg,
             };
-            self.finish_simple_failure(ws, session_id, turn_id, assistant_id, msg, slot, sink)
+            self.finish_simple_failure(turn_id, assistant_id, msg, slot, sink)
                 .await;
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn finish_pre_submit_canceled(
+    pub(super) async fn finish_canceled(
         &self,
-        ws: &WorkspaceId,
-        session_id: &str,
         turn_id: &str,
         assistant_id: &str,
+        submitted_reason: Option<&str>,
         slot: &Arc<Mutex<SessionSlot>>,
         sink: &LoroHistorySink,
     ) {
+        let (ws, session_id) = (&sink.workspace_id, sink.session_id.as_str());
         if slot.lock().ownership_lost {
             slot.lock().resolve_cancel_waiters();
             return;
         }
-        self.finish_owned_execution(ws, session_id, slot, assistant_id, "canceled");
+        self.settle_execution_inputs(sink, slot, turn_id, assistant_id, TurnOutcome::Canceled)
+            .await;
         let user_stop = !slot.lock().interrupt_cancel;
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let outcome_ok = sink
-            .persist_user_turn_outcome(turn_id, "canceled", false)
+            .persist_user_turn_outcome(turn_id, "canceled", submitted_reason.is_some())
             .await;
         let end_ok = sink
             .end_assistant_turn(turn_id, assistant_id, now_ms, None)
@@ -299,25 +290,25 @@ impl LoroSessionRunner {
                 workspace_id = %ws.0,
                 session_id = %session_id,
                 turn_id = %turn_id,
-                "loro_session_runner.finish_pre_submit_canceled history persistence failed; withholding terminal turn record"
+                "loro_session_runner.finish_canceled history persistence failed; withholding terminal turn record"
             );
         }
         slot.lock().resolve_cancel_waiters();
+        if submitted_reason.is_some() {
+            self.diff_stats.schedule_for_session_turn(ws, session_id);
+        }
         self.emit_turn_settlement(LoroTurnSettlement::canceled(
             ws,
             session_id,
             turn_ids,
             assistant_id,
             user_stop,
-            "Turn cancelled before start",
+            submitted_reason.unwrap_or("Turn cancelled before start"),
         ));
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn finish_simple_failure(
         &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
         turn_id: &str,
         assistant_id: &str,
         msg: &str,
@@ -328,7 +319,9 @@ impl LoroSessionRunner {
             slot.lock().resolve_cancel_waiters();
             return;
         }
-        self.finish_owned_execution(workspace_id, session_id, slot, assistant_id, "failed");
+        let (workspace_id, session_id) = (&sink.workspace_id, sink.session_id.as_str());
+        self.settle_execution_inputs(sink, slot, turn_id, assistant_id, TurnOutcome::Failed)
+            .await;
         let persisted =
             finish_loro_simple_failure(sink, &self.deps.clock, turn_id, assistant_id, msg).await;
         let turn_ids = take_settled_turn_ids(slot, turn_id);
@@ -354,10 +347,9 @@ impl LoroSessionRunner {
         ));
     }
 
-    pub(super) fn finish_prepare_start_failed(
+    pub(super) async fn finish_prepare_start_failed(
         &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
+        sink: &LoroHistorySink,
         turn_id: &str,
         assistant_id: &str,
         reason: &str,
@@ -367,9 +359,13 @@ impl LoroSessionRunner {
             let guard = slot.lock();
             (guard.ownership_lost, guard.state.is_archived())
         };
+        let (workspace_id, session_id) = (&sink.workspace_id, sink.session_id.as_str());
+        if !ownership_lost && !archived {
+            self.settle_execution_inputs(sink, slot, turn_id, assistant_id, TurnOutcome::Failed)
+                .await;
+        }
         let settled_ids = take_settled_turn_ids(slot, turn_id);
         if !ownership_lost && !archived {
-            self.finish_owned_execution(workspace_id, session_id, slot, assistant_id, "failed");
             for tid in &settled_ids {
                 self.record_terminal_turn(workspace_id, session_id, tid, "failed", true);
             }
