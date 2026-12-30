@@ -51,6 +51,8 @@ const MAIN_COLUMN_MIN_WIDTH_PX = 500;
 
 const styles = stylex.create({
   resizeIndicator: {
+    position: 'relative',
+    left: { default: '-6px', '@media (pointer: coarse)': '-15px' },
     pointerEvents: 'none',
     height: 'calc(var(--spacing) * 7)',
     width: '3px',
@@ -139,6 +141,11 @@ const styles = stylex.create({
     pointerEvents: 'none',
   },
   resizeHandle: {
+    zIndex: 1,
+    // The library expands both edges equally. Shift the hit box one margin
+    // toward the sidebar, keeping the indicator on the seam and the native
+    // conversation scrollbar outside the drag target.
+    left: { default: '6px', '@media (pointer: coarse)': '15px' },
     backgroundColor: 'transparent',
     transitionProperty: 'opacity',
     transitionDuration: 'var(--default-transition-duration)',
@@ -336,13 +343,7 @@ export function DesktopSessionDetailLayout({
 
         <ResizableHandle
           disabled={!splitSidebarOpen}
-          // The seam is the side panel's own left hairline; the handle paints
-          // nothing at rest. Hover or keyboard focus reveals one small ink
-          // block centred on the seam — focus is taller and darker than hover,
-          // drag darkest — so the divider stays quiet until someone reaches
-          // for it. The 12px hit-area margins (not a wide element) own the
-          // pointer target, so the block never shifts panel geometry.
-          hitAreaMargins={{ coarse: 15, fine: 12 }}
+          hitAreaMargins={{ coarse: 15, fine: 6 }}
           onDragging={setIsResizing}
           xstyle={[
             styles.resizeHandle,
