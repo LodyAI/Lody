@@ -32,6 +32,8 @@ Lanza varias tareas independientes a la vez desde el inicio. Cada sesión de Git
 - **Combina proveedores libremente:** ejecuta Claude Code en una refactorización, Codex en pruebas unitarias, Antigravity en ajustes de UI y Kimi Code en documentación, todo al mismo tiempo en el mismo espacio de trabajo.
 - **Orquesta un Agent Team con `@rol`:** cuando una tarea abarca varios repositorios o fases de implementación + revisión + documentación, deja que una sesión coordinadora delegue en [Roles de agente](/es/docs/agent-roles) especializados (`@fixer`, `@reviewer`, `@docs`). Las sesiones hijas se pliegan bajo la principal sin ruido de no leídos y despiertan al coordinador automáticamente al terminar ([Colaboración multiagente](/es/docs/agent-collaboration)).
 
+¿Buscas scripts de aislamiento de puertos y bases de datos por worktree y una comparativa frente a Conductor, T3 Code y Orca? Consulta [Una alternativa móvil a Conductor para worktrees de Git en paralelo](/es/blog/guides/mobile-conductor-alternative/).
+
 <SessionListPreview locale="es" />
 
 </Step>
@@ -149,7 +151,7 @@ Evita reutilizar sesiones terminadas para trabajo no relacionado. Archivar liber
 
 ### ¿Qué pasa si mi máquina alcanza el límite de cuota del proveedor a mitad del día?
 
-Activa **Recuperación tras límite de capacidad** en [Automatizaciones](/es/docs/automations) para reanudar turnos pausados automáticamente cuando vuelva la cuota, o cambia a otro proveedor a mitad de sesión desde el menú del editor (ver [Sesiones](/es/docs/session)).
+Activa **Recuperación tras límite de capacidad** en [Automatizaciones](/es/docs/automations/) para reanudar turnos pausados automáticamente cuando vuelva la cuota, o cambia a otro proveedor a mitad de sesión desde el menú del editor (ver [Sesiones](/es/docs/session/)). Para ver una guía paso a paso sobre cómo traspasar un hilo bloqueado, consulta [¿Alcanzaste el límite de 5 horas de Claude Code? Cambia a Codex o Antigravity](/es/blog/guides/switch-claude-code-codex-antigravity/).
 
 ## Siguiente paso
 

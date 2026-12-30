@@ -281,16 +281,27 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
     }
     return undefined;
   };
+  let initialReloadStarted = false;
   const observation = port.observePaths((event) => {
-    const touched =
-      event.kind === 'reset'
-        ? roots
-        : roots.filter((root) => event.changes.some((change) => change.path[0] === root));
+    if (event.kind === 'reset') {
+      // `observeDocPaths` emits an initial baseline `reset` before `observation.ready` resolves.
+      // `ready` already schedules the initial `reload(roots)` once `observation.ready` settles,
+      // so skip duplicate pre-ready resets while preserving all live/reconnect resets afterward.
+      if (!initialReloadStarted) return;
+      void serial(() => reload(roots)).catch(() => {});
+      return;
+    }
+    const touched = roots.filter((root) => event.changes.some((change) => change.path[0] === root));
     if (touched.length) void serial(() => reload(touched)).catch(() => {});
   });
 
   return {
-    ready: observation.ready.then(() => serial(() => reload(roots))),
+    ready: observation.ready.then(() =>
+      serial(() => {
+        initialReloadStarted = true;
+        return reload(roots);
+      })
+    ),
     getState: () => state,
     subscribe(listener) {
       listeners.add(listener);

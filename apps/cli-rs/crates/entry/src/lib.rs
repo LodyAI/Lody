@@ -68,9 +68,10 @@ pub use host::{
     dispatch_machine_rpc_value, prepare_daemon_host_context, read_daemon_update_status,
 };
 pub use ipc::{
-    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, DeferredRemoteSyncResolver,
-    LocalDaemonOptions, format_history_json, probe_live_daemon, query_live_daemon_machine_id,
-    resolve_local_machine_name, send_unix_http, send_unix_http_with_headers, serve_local_daemon,
+    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, DeferredRemoteSyncOutcome,
+    DeferredRemoteSyncResolver, LocalDaemonOptions, format_history_json, probe_live_daemon,
+    query_live_daemon_machine_id, resolve_local_machine_name, send_unix_http,
+    send_unix_http_with_headers, serve_local_daemon,
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort, ErrorCode,

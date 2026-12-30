@@ -7,6 +7,8 @@ tag: 'Guía'
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
 
+*Última revisión: diciembre de 2026.*
+
 <figure className="guide-media">
   <video
     ref={playGuideWhenVisible}
@@ -78,6 +80,8 @@ El coordinador envía la petición con `lody_session_chat`. La sesión conserva 
 Cada corrección queda en su propia rama. Antes de fusionarlas, pide al coordinador que las reúna en una rama de integración y ejecute todas las pruebas.
 
 Si las tareas dependen unas de otras, empieza por el cambio común. Si solo quieres que otro agente retome una tarea a medias, [cambia de agente en el chat actual](/es/blog/guides/switch-claude-code-codex-antigravity/).
+
+Para ver más plantillas de coordinación —como clasificación de PRs, correcciones entre repositorios y ciclos de revisión y corrección— consulta [Colaboración multiagente](/es/docs/agent-collaboration/).
 
 [Probar en Lody](/es/download/)
 

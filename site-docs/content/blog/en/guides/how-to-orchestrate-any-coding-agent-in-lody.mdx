@@ -7,6 +7,8 @@ tag: Guide
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
 
+*Last checked: December 2026.*
+
 <figure className="guide-media">
   <video
     ref={playGuideWhenVisible}
@@ -78,6 +80,8 @@ The coordinator forwards this with `lody_session_chat`, keeping the worker's fil
 Each fix stays on its own branch. Before merging, ask the coordinator to combine them on an integration branch and run the full test suite.
 
 When tasks depend on each other, finish the shared change first. If you just want a different agent to pick up the same unfinished task, [switch agents in the current chat](/blog/guides/switch-claude-code-codex-antigravity/).
+
+For more coordinator templates—including PR triage, cross-repo fixes, and review-and-fix loops—see [Multi-Agent Collaboration](/docs/agent-collaboration/).
 
 [Try this in Lody](/download/)
 

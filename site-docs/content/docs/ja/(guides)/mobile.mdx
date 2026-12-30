@@ -13,7 +13,7 @@ Lody の **iOS**・**Android** クライアントは **100% ネイティブア�
 <Tab value="iOS">
 
 - **インストール：** iPhone・iPad 向けに [App Store からダウンロード](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528)するか、先行ビルドを試せる [TestFlight](https://testflight.apple.com/join/unptfXM3) に参加してください。
-- **ライブアクティビティ & Dynamic Island：** ロック画面と Dynamic Island でエージェントの実行状況をリアルタイム確認でき、アプリを開き直さずに権限リクエストへそのまま応答できます。
+- **ライブアクティビティ & Dynamic Island：** ロック画面と Dynamic Island で並列実行中のエージェントをリアルタイム確認できます。通知をタップすると Lody が開き、コマンド全文と Diff を確認してから承認できます。
 - ホーム画面の**ウィジェット**一覧で Lody を検索し、**会話の進捗**、**トークン使用量**、**エージェント枠**から小サイズまたは中サイズを選べます。タップすると Lody が開き、現在の標準ワークスペースのデータが更新されます。15 分間更新されなかったデータは非表示になります。
 - **共有拡張機能 & Universal Links：** 他の iOS アプリからテキスト・URL・スクリーンショット・ファイルを Lody へ直接共有でき（オフライン時もローカル受信箱へ保存）、`https://lody.ai/<workspace>/sessions/<id>` リンクをタップすると該当セッションとタブへ直接移動します。
 - **ネイティブ iOS / iPadOS 操作性：** Liquid Glass ナビゲーション、iPad 最適化レイアウト、アーカイブ一覧での 2 本指ドラッグ複数選択、**読み上げ再生**（**Settings → Preferences → Read-aloud language**）、アプリアイコンのカスタマイズ（**Settings → Preferences**）。
@@ -39,12 +39,14 @@ Lody の **iOS**・**Android** クライアントは **100% ネイティブア�
 - **キュー管理パネル：** エージェント実行中に後続プロンプトをキューへ積み、入力欄上の折りたたみパネルから **Steer / Send now**、メイン入力欄での**編集**、並び替え、削除を行えます。
 - **権限承認と質問への回答：** ネイティブシートからいつでも承認・回答してエージェントのブロックを解除できます。
 
+macOS・Windows・Linux で並列 Git ブランチを走らせ、iOS や Android から承認や判断の詰まりを解消したい場合は、[スマホから操作できる Conductor 代替：Git ワークツリー並列実行ガイド](/ja/blog/guides/mobile-conductor-alternative/)をご覧ください。
+
 ### コード・メディア・PR・オートメーションのレビュー
 
 - **Diff レビュー、行コメント、プロジェクトファイル閲覧：** ラウンドごとの [Diff](/ja/docs/diff-viewer) と行コメントを確認できるほか、**Projects → Files** からセッションを開かずにディレクトリツリーやソースファイルを閲覧できます。
-- **ネイティブ GenUI カード：** [GenUI](/ja/docs/genui) の見積もりツール、チャート、図解、アクションボタンを iOS / Android ネイティブ UI としてチャット内で直接操作できます。
+- **ネイティブ GenUI カード（全 69 コンポーネント）：** フローチャート、テーブル、コード差分、タイムライン、見積もりツール、チャート、アクションボタンを含む全 69 種類の [GenUI](/ja/docs/genui/) コンポーネントを、iOS / Android ネイティブ UI としてチャット内で直接操作できます。
 - **画像スタック、ネイティブ動画再生、画像として共有：** グループ化された画像をスワイプ閲覧し、フルスクリーンでピンチズームやオリジナル画像のコピー・保存・共有が可能。ローカル動画はネイティブプレーヤーで再生でき、大容量リモートファイルの分割ダウンロードや、選択したターンをカード PNG 化する **Share as image** にも対応しています。
-- **PR、リモートライブプレビュー、Automations：** 関連する GitHub / GitLab PR（**Merge Queue `Queued`** 表示、Merge、Ready for review、コメント、リンク解除）を確認し、Quick Tunnel のリモート[ライブプレビュー](/ja/docs/preview)をアプリ内で表示できるほか、会話内から[自動デリバリーとオートメーション](/ja/docs/automations)の監視・再開も行えます。
+- **ネイティブ Pull Requests 一覧、リモートライブプレビュー、Automations：** ネイティブの Pull Requests 一覧からリポジトリ横断でオープン中の PR / MR を閲覧でき、関連する GitHub / GitLab PR（**Merge Queue `Queued`** 表示、Merge、Ready for review、コメント、リンク解除）の確認、Quick Tunnel のリモート[ライブプレビュー](/ja/docs/preview/)のアプリ内表示、会話内からの[自動デリバリーとオートメーション](/ja/docs/automations/)の監視・再開も行えます。
 
 ### Today・スケジュール・ワークスペース設定の管理
 
@@ -54,7 +56,9 @@ Lody の **iOS**・**Android** クライアントは **100% ネイティブア�
 
 ## プッシュ通知
 
-**Settings → Preferences → Notifications** でプッシュ通知を有効にすると、ターン完了と権限承認リクエストをすぐ受け取れます。詳細は[通知](/ja/docs/notification)をご覧ください。
+**Settings → Preferences → Notifications** でプッシュ通知を有効にすると、ターン完了と権限承認リクエストをすぐ受け取れます。詳細は[通知](/ja/docs/notification/)をご覧ください。
+
+Claude Code `/rc`、ChatGPT デスクトップ連携、Tailscale 越しの SSH + `tmux`、Happy との比較については、[Claude Code・Codex をスマホ（iOS / Android）からリモート操作する 4 つの方法](/ja/blog/guides/remote-control-claude-code-codex-from-phone/)をご覧ください。
 
 <NotificationPreview locale="ja" variant="mobile" />
 

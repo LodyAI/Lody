@@ -7,6 +7,8 @@ tag: 'Guide'
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
 
+*Dernière vérification : décembre 2026.*
+
 <figure className="guide-media">
   <video
     ref={playGuideWhenVisible}
@@ -78,6 +80,8 @@ Le coordinateur transmet la demande avec `lody_session_chat`. La session conserv
 Chaque correction reste sur sa branche. Avant la fusion, demandez au coordinateur de les réunir sur une branche d’intégration et de lancer tous les tests.
 
 Si les tâches dépendent les unes des autres, commencez par la modification commune. Pour passer la main en cours de tâche, [changez d’agent dans la conversation en cours](/fr/blog/guides/switch-claude-code-codex-antigravity/).
+
+Pour d'autres modèles de coordination — tri de PR, correctifs multi-dépôts et boucles revue/correction — consultez [Collaboration multi-agents](/fr/docs/agent-collaboration/).
 
 [Essayer dans Lody](/fr/download/)
 

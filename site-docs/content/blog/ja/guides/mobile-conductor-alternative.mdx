@@ -35,7 +35,7 @@ iOS / Android からの操作を含む構成で比較すると次の通りです
 | **Worktree** | ワークスペースごと | タスクごと | スレッドごと、またはインプレース | GitHub / GitLab は自動作成、ローカルフォルダはオプトイン |
 | **対応エージェント** | Claude Code、Codex、Antigravity、Cursor、OpenCode | Claude Code、Codex、OpenCode、Grok、Gemini CLI | Claude Code、Codex、Cursor、Copilot、Antigravity | Claude Code、Codex、Antigravity、[ACP エージェント](/ja/docs/ai-providers/) |
 | **リレー / プライバシー** | Meta / Conductor Cloud | 直結 / 自己管理 | LAN / Tailscale 直結。T3 Connect は Cloudflare Tunnels（非 E2EE） | ホスト型 TLS リレー（サーバー側で可読、モデル学習には不使用） |
-| **料金** | ローカル Mac 無料、Cloud & iOS は月約 $50 | 無料（BYOK） | 無料（BYOK） | Free（200 セッション、1 セッションあたり 30 ユーザープロンプト）または [Plus](/ja/price/)（月 $8〜10） |
+| **料金** | ローカル Mac 無料、Cloud & iOS は月約 $50 | 無料（BYOK） | 無料（BYOK） | Free（ワークスペース 2 つまで、ワークスペースあたり 200 セッション、ターン数無制限）または [Plus](/ja/price/)（月 $8〜10） |
 
 ### T3 Code・Orca・Conductor・Lody の選び分け
 
@@ -55,7 +55,7 @@ Lody は `~/.lody/repos/<repoId>/worktrees/<sessionId>` 配下に普通のロー
 
 ホスト型ワークスペースでも、ソースツリー・API キー・OAuth トークンは自分のマシンに留まります。モバイルから開いた会話ログと Diff は TLS で転送され、スマホアプリがいつでも履歴を読めるよう Lody のサーバー上にサーバー側で可読な状態で保持されます。モデル学習には使用せず、ワークスペースやアカウントデータはいつでも削除できます（[プライバシーポリシー](/ja/privacy/)）。会社のポリシーでサーバー可読リレーが全面禁止なら、Tailscale 経由の T3 Code か Orca を選んでください。
 
-ホスト型の Free ワークスペースは、2 ワークスペース、ワークスペースあたり既存セッション最大 200 件、1 セッションあたり 30 ユーザープロンプト、モバイル利用込みです。アーカイブすると履歴を残したまま worktree フォルダを片付けてサイドバーから隠せますが、200 件の上限枠を空けるには古いセッションを**削除**する必要があります。Plus（年払いで $8/シート/月、または月 $10）で両方の制限が解除されます。
+ホスト型の Free ワークスペースは、ワークスペース 2 つまで、ワークスペースあたり既存セッション最大 200 件、1 セッションあたりのターン数無制限、チームメンバー最大 3 名、モバイルアクセスを含みます。アーカイブすると履歴を残したまま worktree フォルダを片付けてサイドバーから隠せますが、200 件の上限枠を空けるには古いセッションを**削除**する必要があります。Plus（年払いで $8/シート/月、または月 $10）でワークスペース数・セッション数・メンバー数の上限が解除されます。
 
 ## iOS / Android から並列ワークツリーの詰まりを解消する
 
@@ -78,6 +78,8 @@ iOS では稼働中の worktree が Dynamic Island とロック画面のライ�
 ツール承認で止まったときは、プッシュ通知をタップすればコマンド全文と Diff がそのまま開くので、スマホから承認・却下できます。電車内でスマホの電波が切れてもホストデーモン上の実行は止まらず、キューに積んだ返信は圏内に戻ったタイミングで送信されます。ホスト側がターン途中でオフラインになった場合は、デーモンが再接続するまで実行が一時停止します。
 
 また、モバイルの **+ New** からオンラインの Mac / Windows / Linux ホスト上に新しい worktree を切ったり、[Diff ビューアー](/ja/docs/diff-viewer/)に行コメントを残したり、同じマシン上で[止まったスレッドを Claude Code から Codex へ引き継いだり](/ja/blog/guides/switch-claude-code-codex-antigravity/)できます。引き継ぎ時は元の依頼内容の要約と直近のターンを渡し、ディスク上の未コミット変更をそのまま残します。落ちているテストを仕上げる用途には十分実用的ですが、複数ファイルに跨がる複雑なリファクタリングの深い文脈までは引き継げません。
+
+Claude Code `/rc`、ChatGPT デスクトップ連携、Tailscale 越しの SSH + `tmux`、Happy、安全な無人実行の権限設定を含めたスマホ向けリモート操作の詳細な比較は、[Claude Code・Codex をスマホ（iOS / Android）からリモート操作する 4 つの方法](/ja/blog/guides/remote-control-claude-code-codex-from-phone/)をご覧ください。
 
 <div className="guide-media-grid">
   <figure className="guide-media">

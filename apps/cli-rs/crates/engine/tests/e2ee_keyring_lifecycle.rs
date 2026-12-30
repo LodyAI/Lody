@@ -1094,6 +1094,24 @@ async fn private_conversation_stays_sealed_until_its_own_keys_arrive() {
         let opened = open_via_hub_protector(&owner, &ws, &room, &wire).expect("owner reads");
         assert_eq!(opened.items, vec![b"secret".to_vec()]);
         assert!(open_via_hub_protector(&colleague, &ws, &room, &wire).is_err());
+        if room.kind == RoomKind::RoostStream {
+            let shared = RoomKey::new(RoomKind::RoostStream, "ws-private:sh:shared");
+            let public = seal_via_hub_protector(&owner, &ws, &shared, Some("default"), b"hello")
+                .expect("shared frame");
+            let requests = [
+                unpack_open_request(&ws.0, &shared, None, &public)
+                    .expect("shared")
+                    .0,
+                unpack_open_request(&ws.0, &room, None, &wire)
+                    .expect("private")
+                    .0,
+            ];
+            let reader = colleague.content_protector();
+            assert!(reader.open_batch(&requests[1..]).is_none());
+            assert!(reader.open_batch(&requests).is_none());
+            assert!(reader.open(&requests[0]).is_ok());
+            assert!(reader.open(&requests[1]).is_err());
+        }
     }
 
     let public = RoomKey::new(RoomKind::LoroDoc, "session-shared");

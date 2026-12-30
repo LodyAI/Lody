@@ -32,6 +32,8 @@ Lody 围绕**并行、可审阅且可沉淀复用的 Agent 协作**设计：与�
 - **自由混用不同 Agent：** 同一个工作区里可以一边用 Claude Code 做核心重构，一边让 Codex 补单测、Antigravity 调界面、Kimi Code 写文档。
 - **用 `@角色` 组织 Agent Team 协作：** 当任务横跨多个仓库或需要「实现 + 独立审查 + 更新文档」协作时，只需在一个主会话中 `@fixer`、`@reviewer`、`@docs` 委派对应的 [Agent 角色](/zh/docs/agent-roles)。子会话自动折叠在父会话下方、不刷未读红点，完成后自动向主会话投递回执并唤醒推进（详见[多 Agent 协作指南](/zh/docs/agent-collaboration)）。
 
+想了解按工作树隔离端口与数据库的初始化脚本，以及与 Conductor、T3 Code 和 Orca 的对比？请看[支持手机控制的 Conductor 替代方案：用 Git Worktree 并行运行 Coding Agent](/zh/blog/guides/mobile-conductor-alternative/)。
+
 <SessionListPreview locale="zh" />
 
 </Step>
@@ -149,7 +151,7 @@ Lody 提供六种拆分、并行与交接方式，按场景选最轻量的一种
 
 ### 中途遇到模型额度上限怎么办？
 
-在[自动化设置](/zh/docs/automations)中开启**容量恢复后继续**，Lody 会在额度恢复后自动续跑；也可以直接在输入框运行配置里中途切换同一台机器上的其他 Agent 继续当前对话（详见[会话](/zh/docs/session)）。
+在[自动化设置](/zh/docs/automations/)中开启**容量恢复后继续**，Lody 会在额度恢复后自动续跑；也可以直接在输入框运行配置里中途切换同一台机器上的其他 Agent 继续当前对话（详见[会话](/zh/docs/session/)）。中途交接卡住对话的分步实战见[Claude Code 触发 5 小时限额了？直接切换到 Codex 或 Antigravity](/zh/blog/guides/switch-claude-code-codex-antigravity/)。
 
 ## 下一步
 

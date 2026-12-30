@@ -15,7 +15,7 @@ Child directories such as `sessions/`, `mobile/`, `chat/`, and `archive/` own th
 
 ## Workspace code warm-up
 
-After the workspace is ready, Web and the main Electron window [warm UI code](workspace-code-warmup.ts) one import per idle turn. Lazy page modules come from the [router](../lib/workspace-route-code.ts); independently split controls, editors and previews belong in the [surface list](workspace-surface-code.ts) for the layouts that use them. Warming code does not navigate, run route data loaders or mount the features. User navigation does not wait for the queue.
+After the workspace is ready, Web and the main Electron window [warm UI code](workspace-code-warmup.ts) one import per idle turn. Lazy page modules come from the [router](../lib/workspace-route-code.ts). The [surface list](workspace-surface-code.ts) selects independently split controls for each layout. Web also preloads Monaco, Office and PDF viewers. Electron loads these bundled viewers from disk on first use to keep their code out of chat-only windows. Warming code does not navigate, run route data loaders or mount the features. User navigation does not wait for the queue.
 
 ## About notices
 

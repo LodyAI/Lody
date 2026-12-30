@@ -24,7 +24,7 @@ En cuanto combinas Claude Code y Codex, pagas con API keys o ejecutas tus agente
 | **Privacidad / relay** | Servidores de Anthropic / OpenAI | WireGuard directo + SSH | E2EE (TweetNaCl; servidor autoalojable) | Relay TLS alojado (legible por el servidor) |
 | **Push y estado** | Alertas push del proveedor | Requiere hooks propios | Push móvil | Push, Live Activities en iOS, Live Updates en Android 16 |
 | **Diffs** | Bloques en línea / diffs de archivo | Terminal envuelto (~48 col.) | Diffs móviles con color | Visor de diffs con comentarios por línea |
-| **Coste** | Incluido en el plan del proveedor | Gratis (+ app SSH) | Gratis | Gratis (200 sesiones, 30 prompts de usuario/sesión) o [Plus](/es/price/) (8–10 $/mes) |
+| **Coste** | Incluido en el plan del proveedor | Gratis (+ app SSH) | Gratis | Gratis (2 espacios de trabajo, 200 sesiones/espacio, turnos ilimitados) o [Plus](/es/price/) (8–10 $/mes) |
 
 **Atajo a la sección que necesitas:**
 - Solo Claude Code de pago en un equipo → ve a la **Sección 1**.
@@ -218,7 +218,7 @@ Lejos del escritorio rara vez escribimos parches grandes desde el móvil. Lo hab
 
 En iOS, las ejecuciones activas permanecen en Dynamic Island y en las Live Activities de la pantalla de bloqueo, junto con widgets de la pantalla de inicio para el progreso de sesiones y las cuotas restantes de 5h/7d de cada proveedor. Android 16 usa Live Updates; Android 14 y 15 recurren a notificaciones estándar. Si una sesión se para a pedir aprobación de una herramienta, pulsar el aviso abre el comando completo y el diff antes de confirmar.
 
-Cuando una rama termina, puedes revisar los archivos modificados en el [visor de diffs](/es/docs/diff-viewer/), adjuntar comentarios por línea directamente al siguiente prompt (o enviarlos a revisiones de PR en GitHub con **Sync to GitHub**), o pasar el hilo de Claude Code a Codex en el mismo host si alcanzas la [cuota de 5 horas de Claude](/es/blog/guides/switch-claude-code-codex-antigravity/).
+Cuando una rama termina, puedes revisar los archivos modificados en el [visor de diffs](/es/docs/diff-viewer/), adjuntar comentarios por línea directamente al siguiente prompt (o enviarlos a revisiones de PR en GitHub con **Sync to GitHub**), o pasar el hilo de Claude Code a Codex en el mismo host si alcanzas la [cuota de 5 horas de Claude](/es/blog/guides/switch-claude-code-codex-antigravity/). Si ejecutas varias ramas Git aisladas en paralelo y buscas hooks de puertos/bases de datos por worktree o una comparativa con Conductor, T3 Code y Orca, consulta [Una alternativa móvil a Conductor para worktrees de Git en paralelo](/es/blog/guides/mobile-conductor-alternative/).
 
 <div className="guide-media-grid">
   <figure className="guide-media">
@@ -264,7 +264,7 @@ Añade `sudo` delante de `loginctl` si polkit lo pide y comprueba después con `
 
 ### Alcance open source y precios
 
-Las apps de escritorio, CLI, iOS y Android de Lody son open source bajo licencia Apache 2.0. El repositorio incluye un modo desktop/CLI solo local sin cuenta en la nube y sin límites de sesiones o turnos del plan Free; la sincronización remota con el teléfono es lo que requiere hoy el backend alojado. En espacios de trabajo alojados, el plan Free incluye 2 espacios de trabajo, hasta 200 sesiones existentes por espacio, 30 prompts de usuario por sesión y acceso móvil (borrar sesiones antiguas libera huecos dentro del límite de 200). **Plus** (8 $/asiento/mes con facturación anual o 10 $/mes) elimina esos límites ([Precios](/es/price/)).
+Las apps de escritorio, CLI, iOS y Android de Lody son open source bajo licencia Apache 2.0. El repositorio incluye un modo desktop/CLI solo local sin cuenta en la nube y sin límites de espacios de trabajo o sesiones del plan Free; la sincronización remota con el teléfono es lo que requiere hoy el backend alojado. En espacios de trabajo alojados, el plan Free incluye 2 espacios de trabajo, hasta 200 sesiones existentes por espacio, turnos ilimitados por sesión, hasta 3 miembros del equipo y acceso móvil (borrar sesiones antiguas libera huecos dentro del límite de 200). **Plus** (8 $/asiento/mes con facturación anual o 10 $/mes) elimina esos límites ([Precios](/es/price/)).
 
 ## Guías relacionadas
 

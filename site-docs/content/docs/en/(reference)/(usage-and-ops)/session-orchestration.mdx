@@ -35,6 +35,8 @@ Every Lody agent receives a set of **built-in Lody MCP tools** to coordinate ses
 | `lody_session_cancel`         | Request stopping one session's active turn; preserves queued inputs and does not cancel other sessions or revert edits                                                                                                   |
 | `lody_session_manage`         | `rename`, `archive`, `settle` (only on explicit user request), `set_parent` (reparent or pass `null` to detach as standalone), `share` (user-approved static bearer link), and `pr_link`, `pr_unlink`, `pr_list` (calling session only)                  |
 
+For a practical example of `lody_session_create` and `lody_session_chat` orchestrating parallel worker sessions from a single chat, see [How to orchestrate any coding agent in Lody](/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/).
+
 ### Inspection and async Operations
 
 | MCP Tool                   | Actions / Purpose                                                                                                                                                                                                                                                                                                                                                  |

@@ -26,6 +26,7 @@ Lody offers several ways to branch work, add parallel views, or bring someone el
 | --- | --- | --- | --- |
 | **Fork to new tab** | Yes (up to that reply) | Yes (same uncommitted changes) | Trying an alternative prompt or follow-up on the current edits |
 | **Fork to new worktree** | Yes (up to that reply) | No (fresh worktree from `HEAD`) | Exploring a divergent implementation without touching current files |
+| **Fork to new session** | Yes (up to that reply) | No (standalone non-worktree session) | Branching a standalone chat or non-worktree local project into an independent top-level session |
 | **Fork as text** | Yes, as text (up to that message) | You choose the project | Continuing with a different Agent, project, or machine |
 | **Edit in a New Tab** | Yes (up to previous reply) | Yes (same current files) | Rewriting an earlier prompt while keeping the original thread intact |
 | **Side Chat** | Yes (latest eligible reply) | Yes (same directory) | Asking a quick review or explanation question beside the main chat |
@@ -42,6 +43,7 @@ When the active Agent supports native session forking, the latest completed Agen
   - **Fork to new tab:** opens a new tab sharing the same directory and uncommitted changes as the source session.
   - **Fork to new worktree:** creates an independent session in a fresh worktree checked out from the latest committed `HEAD` (uncommitted and untracked files remain on the source).
   - If **Fork to new worktree** is not offered, forking stays on the current workspace. Side Chat always uses the shared workspace.
+- **Fork to new session (non-worktree sessions):** For standalone chats and local projects without Git Worktree, choose **Fork to new session** to branch into an independent top-level session.
 - **Edit in a new tab:** On an earlier plain-text prompt you sent, open the fork menu and choose **Edit in a new tab** when available. The new tab keeps history up to the preceding reply and preloads your prompt as an editable draft; sending leaves the original thread untouched while both tabs share current files.
 - **Fork as text (any Agent):** open the fork menu under any message and choose **Fork conversation as text**. The new-conversation page opens with the history up to that message attached as **Fork this conversation**, with its name and approximate token count. Pick a different project, machine, Agent, or model, add your own message and files, then send; remove the attachment to stop forking. The new session links back to its source. File changes are not carried over, and anyone who can read the new session can read the attached history.
 
@@ -91,6 +93,8 @@ Selecting another Agent stages the switch in the composer and takes effect when 
   To preserve coherent history across the handoff boundary, editing/resending or native forking from turns before an agent switch is disabled.
 </Callout>
 
+For a step-by-step walkthrough of continuing a thread when Claude Code hits its 5-hour quota, see [switching from Claude Code to Codex or Antigravity](/blog/guides/switch-claude-code-codex-antigravity/).
+
 ## Sidebar views & status organization
 
 The left sidebar shows sessions from chats, local projects, GitHub, and GitLab. Hover any row to inspect its repository, branch, PR/MR badge, CI status, and diff line count in the hover card; right-click for quick actions (rename, pin, move to section, snooze, archive, copy URL, copy branch, or open in new window).
@@ -108,7 +112,7 @@ Switch between three sidebar organizations:
 - **By status:** action-oriented triage divided into four sections:
   - **Pinned & custom Pinned Sections:** pin priority threads at the top, and create custom named groups (**New Section…**) to organize workstreams (for example, `Release`, `Reviews`, or `Waiting on CI`). Drag sessions between sections or hide sections you don't need right now.
   - **Focus:** every conversation you have not pinned, snoozed, settled, or archived. Inactivity alone never moves one out.
-  - **Later:** snoozed sessions hidden from **Focus** until they are due again. Right-click a session → **Later** and choose a preset — **1h**, **3h**, **Tomorrow morning**, **Next week**, or **Custom** — and the session automatically returns to **Focus** when the timer expires.
+  - **Snoozed (Later):** snoozed sessions appear in a unified **Snoozed** section across all sidebar sort views (**By project**, **By updated**, and **By status**) until they are due again. Right-click a session → **Later** and choose a preset — **1h**, **3h**, **Tomorrow morning**, **Next week**, or **Custom**. When the timer expires, the session returns quietly to your list without floating to the top or marking itself unread.
   - **Settled:** completed conversations. Hover the section header and open **…** to **Mark all as read** (respecting current filters, including collapsed items) or bulk **Archive** sessions settled more than 30 days ago, more than 7 days ago, or all in the section.
 
 ## Find in session & Copy / Share
@@ -130,7 +134,12 @@ Unlike global navigation search (`Cmd/Ctrl+K`, which matches session titles, pro
 | ✅ Indexed | Your messages, Agent replies, thinking blocks, proposed plans (including text inside collapsed work groups), and file paths or code written directly in prose |
 | ❌ Excluded | Tool call titles/paths/JSON payloads, terminal commands & output, code diffs, structured plan checklists, goals, and worktree script output |
 
-To search files or source code across the repository itself, use [File Tree & Code Search](/docs/file-list).
+To search files or source code across the repository itself, use [File Tree & Code Search](/docs/file-list/).
+
+### Quoting passages & Markdown messages
+
+- **Multi-passage & formula quote highlighting:** Select one or more passages—or rendered math formulas—in any message and click **Quote** to attach them to your draft. Quoted passages stay highlighted in the conversation (formulas highlight as a single box) until you send or remove the quote; clicking a draft quote chip jumps straight back to and flashes the exact source passage.
+- **Markdown in user messages:** Prompts you send render Markdown formatting (headings, lists, inline code, fenced code blocks, links, and blockquotes) directly in the conversation thread.
 
 ### Copy & share
 

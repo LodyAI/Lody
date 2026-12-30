@@ -1,5 +1,7 @@
 import { extractPromptPreviewFromInputBlocks, type SessionInputBlock } from '@lody/shared';
 import type { ClientPluginRegistry } from '@lody/plugin-sdk/client';
+
+import { isLeadingSlashCommandPrompt } from '../lib/leading-slash-command';
 type Handler = Parameters<ClientPluginRegistry['composer']['beforeSend']>[0];
 const hooks = new Set<{ workspace: string; signal: AbortSignal; value: Handler }>();
 export function registerComposerTransform(workspace: string, signal: AbortSignal, value: Handler) {
@@ -105,7 +107,7 @@ export async function prepareFirstComposerInput(options: {
   const authored = extractPromptPreviewFromInputBlocks(options.inputBlocks);
   // An authored slash command is dispatched to the agent verbatim — it must
   // keep its leading `/` for command parsing, so instructions never precede it.
-  const effective = authored.trimStart().startsWith('/')
+  const effective = isLeadingSlashCommandPrompt(authored)
     ? authored
     : [options.configPrompt, options.rolePrompt, authored]
         .filter((part) => part?.trim())

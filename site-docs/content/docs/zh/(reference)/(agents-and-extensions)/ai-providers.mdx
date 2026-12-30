@@ -15,22 +15,26 @@ Lody 原生支持 11 个内置 Provider，分为「Lody 自动托管」与「内
 
 | Provider | 运行时管理方式 | 说明 |
 | --- | --- | --- |
-| **Codex** | Lody 托管 | 自动下载与更新；支持多账号隔离 Profile |
-| **Claude Code** | Lody 托管 | 自动下载与更新；支持多账号隔离 Profile |
-| **Antigravity** | Lody 托管 | 自动下载与更新；仅使用本机默认登录 |
-| **Grok** | Lody 托管 | 自动下载与更新；支持多账号隔离 Profile |
-| **Pi** | Lody 托管 | 自动下载与更新 |
-| **Kimi Code** | Lody 托管 | 自动下载与更新；仅使用本机默认登录 |
-| **Devin** | Lody 托管 | 自动下载与更新 |
-| **DeepSeek Harness** | 内置 / 本机（`lody dsh`） | 通过 `lody dsh` 运行，可用 [`lody dsh plugin`](/zh/docs/cli-automation#lody-dsh) 管理插件 |
+| **Codex** | Lody 托管 | 首次使用时按需下载并由 Lody 更新；支持多账号隔离 Profile |
+| **Claude Code** | Lody 托管 | 首次使用时按需下载并由 Lody 更新；支持多账号隔离 Profile |
+| **Antigravity** | Lody 托管 | 首次使用时按需下载并由 Lody 更新；自动探测本机配置；仅使用本机默认登录 |
+| **Grok** | Lody 托管 | 首次使用时按需下载并由 Lody 更新；支持多账号隔离 Profile |
+| **Pi** | Lody 托管 | 首次使用时按需下载并由 Lody 更新；自动探测本机配置 |
+| **Kimi Code** | Lody 托管 | 首次使用时按需下载并由 Lody 更新；仅使用本机默认登录 |
+| **Devin** | Lody 托管 | 首次使用时按需下载并由 Lody 更新；自动探测本机配置 |
+| **DeepSeek Harness** | 内置 / 本机（`lody dsh`） | 通过 `lody dsh` 运行；检测到 `DEEPSEEK_API_KEY` 或 `($DSH_HOME \|\| ~/.dsh)/settings.yaml` 时自动注册（也支持 `lody start --cli-types deepseek`）；可用 [`lody dsh plugin`](/zh/docs/cli-automation/#lody-dsh) 管理插件 |
 | **Bub** | 本机 CLI（`bub acp`） | 调用目标机器上已安装的 `bub` CLI 与 ACP 插件 |
 | **Dimcode** | 本机 CLI（`dimcode acp`） | 调用目标机器上已安装的 `dimcode` 可执行文件 |
 | **MiniMax Code** | 本机 CLI（`mcode`） | 通过 Lody 兼容代理运行本机安装的 `mcode` CLI；支持多账号隔离 |
+
+关于 DeepSeek Harness 桌面端安装、用 Tailscale 与 `dsh web` 扫码配对、Liveshare 对比以及团队共享，请看[DeepSeek Harness 桌面端、手机远程与团队共享](/zh/blog/guides/deepseek-harness-desktop-mobile-remote/)。
 
 ### 更新 Lody 托管运行时
 
 对于 7 个 Lody 托管的 Provider，**设置 → AI Providers** 会在条目旁显示当前已安装版本：
 
+- **首次按需下载**：新手引导、添加 Agent 与自动刷新能力时不再预先下载托管运行时。Lody 仅在首次运行——或你主动点击 **Download**、**Test**、**Refresh** 或登录时——按需下载；已安装的运行时仍会在后台自动更新。
+- **本机配置自动探测**：机器连接时，两套守护进程会自动探测并注册本机的 **Antigravity**、**Devin**、**Pi** 与 **DeepSeek Harness**（通过 `DEEPSEEK_API_KEY` 或 `($DSH_HOME || ~/.dsh)/settings.yaml`，以及 `lody start --cli-types deepseek`）。
 - 首次使用点击 **Download**（下载），有新版本时点击 **Update to**（更新至），下载失败可点击 **Retry download** 重试。
 - 同一台机器上复用同一托管运行时的多个配置会共享一份已校验的下载包。
 - 正在运行中的会话会继续使用原版本，下一次启动会话时自动切换到新版本。

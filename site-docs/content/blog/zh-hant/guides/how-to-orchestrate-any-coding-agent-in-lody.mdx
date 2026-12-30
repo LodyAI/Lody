@@ -7,6 +7,8 @@ tag: '指南'
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
 
+*最後核對：2026 年 12 月。*
+
 <figure className="guide-media">
   <video
     ref={playGuideWhenVisible}
@@ -78,6 +80,8 @@ Lody 透過 MCP 提供[工作階段調度工具](/zh-hant/docs/session-orchestra
 每個修正都在自己的分支上。合併前，請主 Agent 將變更整合到同一個分支，跑一遍完整測試。
 
 如果任務之間有相依性，先完成大家都需要的變更。如果只想讓另一個 Agent 接手未完成的任務，可以[在目前的對話中切換 Agent](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)。
+
+如需更多協調者範本（包括梳理 PR 與 Issue、跨儲存庫協同修復與審查修復循環），請參閱[多 Agent 協作指南](/zh-hant/docs/agent-collaboration/)。
 
 [在 Lody 試試看](/zh-hant/download/)
 

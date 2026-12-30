@@ -208,6 +208,19 @@ impl ContentProtector for HubContentProtector {
             })?;
         Ok(plaintext)
     }
+
+    fn open_batch(&self, requests: &[OpenRequest]) -> Option<Vec<Result<Vec<u8>, RepoError>>> {
+        // Private sessions also need a room key and may trigger key loading.
+        // Keep them on the complete two-layer path, including mixed batches.
+        if requests.iter().any(|req| {
+            req.room.kind != RoomKind::RoostStream
+                || req.kind != PayloadKind::UpdateBatch
+                || PrivateRoom::of(&req.namespace, &req.room, req.kind).is_some()
+        }) {
+            return None;
+        }
+        self.inner.open_batch(requests)
+    }
 }
 
 struct PrivateRoom<'a> {

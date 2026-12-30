@@ -9,6 +9,8 @@ sidebar: false
 aside: false
 ---
 
+*Dernière vérification : décembre 2026.*
+
 Vous passez une heure dans une session Claude Code. L'agent connaît déjà le contexte du dépôt, les pistes abandonnées et dispose d'un correctif à moitié rédigé. Puis un collègue doit prendre le relais.
 
 Le réflexe habituel consiste à envoyer une capture d'écran, exporter la transcription ou coller un lien de partage à la ChatGPT. Ces méthodes permettent à quelqu'un de **lire** ce qui s'est passé. Elles ne lui permettent pas d'ouvrir la **même** session pour continuer.
@@ -32,14 +34,14 @@ Dans Lody, un [passage de relais d'une session d'agent de code](/fr/docs/session
 
 Il récupère :
 
-- la [conversation](/fr/docs/session) en direct
-- les [diffs](/fr/docs/diff-viewer) de fichiers produits par l'agent
-- le [worktree](/fr/docs/worktrees) et la branche de la session
-- la même [configuration d'agent](/fr/docs/ai-providers) — y compris Claude Code — afin de pouvoir envoyer le prompt suivant
+- la [conversation](/fr/docs/session/) en direct
+- les [diffs](/fr/docs/diff-viewer/) de fichiers produits par l'agent
+- le [worktree](/fr/docs/worktrees/) et la branche de la session
+- la même [configuration d'agent](/fr/docs/ai-providers/) — y compris Claude Code — afin de pouvoir envoyer le prompt suivant
 
 Ce n'est ni un fork, ni un nouveau fil dans le compositeur. Il ouvre **cette** session.
 
-Lody permet toujours de [copier une conversation en Markdown](/fr/docs/session) lorsque vous n'avez besoin que d'une trace écrite. Copier l'URL d'une session sans la partager n'accorde pas non plus l'accès : le lien continue de fonctionner uniquement pour le propriétaire.
+Lody permet toujours de [copier une conversation en Markdown](/fr/docs/session/) lorsque vous n'avez besoin que d'une trace écrite. Copier l'URL d'une session sans la partager n'accorde pas non plus l'accès : le lien continue de fonctionner uniquement pour le propriétaire.
 
 ## Comparatif des options habituelles
 
@@ -49,7 +51,7 @@ Lody permet toujours de [copier une conversation en Markdown](/fr/docs/session) 
 | Export transcription / Markdown | Du texte statique à coller ailleurs | Non — il démarre une nouvelle discussion |
 | Lien de partage à la ChatGPT | Un instantané de conversation en lecture seule | Non |
 | [Lore](https://lore.link/share) | Un fil mis en forme que l'on peut consulter ou forker vers une **nouvelle** session d'agent | Non — la session d'origine reste là où elle a tourné |
-| **Lody** | La [session](/fr/docs/session) existante de l'espace de travail | **Oui** — il l'ouvre et continue |
+| **Lody** | La [session](/fr/docs/session/) existante de l'espace de travail | **Oui** — il l'ouvre et continue |
 
 La comparaison complète, incluant SpecStory et le modèle de permissions, se trouve dans [Partager une session d'agent de code](/fr/docs/session-handoff/).
 
@@ -59,12 +61,12 @@ Le passage de relais s'effectue au sein d'un espace de travail d'équipe. La ses
 
 ### 1. Inviter votre collègue dans l'espace de travail
 
-1. Ouvrez **Settings** -> **Workspace** -> **General**.
-2. Dans la section **Members**, cliquez sur **Invite Member**.
+1. Ouvrez **Paramètres** → **Membres**.
+2. Cliquez sur **Inviter un membre**.
 3. Saisissez son adresse e-mail et choisissez un rôle.
 4. Il peut accepter l'invitation depuis l'e-mail, ou vous pouvez copier le lien d'invitation et le lui envoyer directement.
 
-Détails : [Inviter des membres](/fr/docs/team#inviter-des-membres).
+Détails : [Inviter des membres](/fr/docs/team/#inviter-des-membres).
 
 ### 2. Rendre la session visible pour l'équipe
 
@@ -76,7 +78,7 @@ Depuis la session :
 2. Choisissez **Share with team…** (le libellé peut afficher **Share device with team…** ou **Share project with team…** selon les autorisations manquantes).
 3. Confirmez. Lody partage la machine requise et, s'il s'agit d'un projet local, le projet, puis copie un lien.
 
-Seul le **propriétaire de l'appareil** peut effectuer le partage. Si l'appareil n'est pas enregistré pour l'accès en équipe, enregistrez-le d'abord. Vous pouvez également partager une machine depuis **Settings** -> **Machines** -> **Share machine** sans ouvrir de session particulière. Consultez [Visibilité des machines en équipe](/fr/docs/team#visibilité-des-machines-déquipe).
+Seul le **propriétaire de l'appareil** peut effectuer le partage. Si l'appareil n'est pas enregistré pour l'accès en équipe, enregistrez-le d'abord. Vous pouvez également partager une machine depuis **Settings** -> **Machines** -> **Share machine** sans ouvrir de session particulière. Consultez [Visibilité des machines en équipe](/fr/docs/team/#visibilité-des-machines-déquipe).
 
 Le partage d'une session peut partager sa machine et/ou son projet local avec tous les membres de l'espace de travail. D'autres conversations présentes sur cet appareil peuvent alors également devenir visibles. La boîte de dialogue de confirmation précise la portée exacte avant que vous ne validiez.
 
@@ -93,21 +95,21 @@ Il doit ouvrir **cette** session — ni un fork, ni un nouveau fil dans le compo
 
 Une fois dans la session, il peut lire l'intégralité de la conversation, passer en revue les diffs actuels, continuer à travailler dans le même worktree et sur la même branche, et envoyer le prompt suivant à la même configuration d'agent Claude Code (ou autre).
 
-Le fork est un autre outil : il copie l'historique dans une **nouvelle** session sur la même machine et dans le même répertoire. Utilisez le fork lorsque vous souhaitez créer une branche privée de la conversation. Utilisez le partage lorsque vous voulez qu'un collègue rejoigne la session d'origine. Consultez [Forker une session](/fr/docs/session#forker-une-session).
+Le fork est un autre outil : il crée une **nouvelle** conversation dérivée de ce point — dans un nouvel onglet du même espace de travail, un nouveau worktree Git (**Forker dans un nouveau worktree**), une session indépendante pour les discussions sans worktree (**Forker dans une nouvelle session**), ou vers un autre projet, une autre machine ou un autre agent (**Forker la conversation en texte**). Utilisez le fork lorsque vous souhaitez une branche distincte de la conversation. Utilisez le partage lorsque vous voulez qu'un collègue rejoigne la session d'origine. Consultez [Forker une session](/fr/docs/session/#forker-une-session).
 
-Pour coordonner plusieurs conversations depuis un même agent, consultez [Contrôle des sessions d'agent](/fr/docs/session-orchestration).
+Pour coordonner plusieurs conversations depuis un même agent, consultez [Contrôle des sessions d'agent](/fr/docs/session-orchestration/).
 
 ## S'il ne voit pas la session
 
 Vérifiez trois points : il a accepté l'invitation à l'espace de travail, la machine (et le projet local, le cas échéant) est partagée, et il consulte **All Tasks** plutôt que **My Tasks**. Les machines non partagées ne synchronisent jamais leurs conversations dans la barre latérale des autres membres.
 
-Rejoindre un espace de travail n'expose **pas** votre ordinateur portable. Les machines restent privées tant que vous ne les partagez pas. Les configurations d'agent peuvent être partagées séparément afin que vos collègues utilisent la même configuration CLI ; consultez [Configuration d'agent](/fr/docs/ai-providers) et [Fonctionnalités d'équipe](/fr/docs/team).
+Rejoindre un espace de travail n'expose **pas** votre ordinateur portable. Les machines restent privées tant que vous ne les partagez pas. Les configurations d'agent peuvent être partagées séparément afin que vos collègues utilisent la même configuration CLI ; consultez [Configuration d'agent](/fr/docs/ai-providers/) et [Fonctionnalités d'équipe](/fr/docs/team/).
 
 ## Quand vous n'avez besoin que d'une trace écrite
 
-Si votre collègue a seulement besoin de lire ce qui s'est passé, copiez un message ou utilisez **Copy as Markdown** dans le menu de la session. Il s'agit d'une transcription, pas d'un passage de relais. Consultez [Copier des conversations](/fr/docs/session).
+Si votre collègue a seulement besoin de lire ce qui s'est passé, copiez un message ou utilisez **Copy as Markdown** dans le menu de la session. Il s'agit d'une transcription, pas d'un passage de relais. Consultez [Copier des conversations](/fr/docs/session/).
 
 ## Pour commencer
 
-- [Télécharger Lody](/fr/download)
+- [Télécharger Lody](/fr/download/)
 - Guide produit : [Partager une session d'agent de code](/fr/docs/session-handoff/)
