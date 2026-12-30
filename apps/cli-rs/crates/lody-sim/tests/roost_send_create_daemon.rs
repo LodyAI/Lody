@@ -140,6 +140,21 @@ impl RemoteMachineRpcPort for RealDaemonRpcBridge {
             .expect("lock")
             .push(method.to_string());
         match method {
+            "session/queue-operation" => {
+                let result = self.daemon.verified_session_control(
+                    &self.caller,
+                    workspace_id,
+                    method,
+                    params,
+                )?;
+                if *self.force_steer_post_send_timeout.lock().unwrap() {
+                    return Err(PortError::new(PortErrorKind::Timeout, "rpc_timeout"));
+                }
+                Ok(RemoteFeatureRpcReply {
+                    result,
+                    responder_device_id: "real-daemon".into(),
+                })
+            }
             "session/steer" => {
                 if *self.force_steer_offline.lock().expect("lock") {
                     return Err(PortError::new(
@@ -1273,4 +1288,189 @@ async fn client_create_session_rejects_deleted_session_id_early_and_in_cas_loop(
         Some(json!(false)),
         "in-loop rejection must keep e = false"
     );
+}
+
+async fn advertise_queue_owner(ns: &Namespace, mid: &MachineId) {
+    let capabilities = json!({
+        "sessionHistory": 5,
+        "sessionQueueOperations": 1,
+        "sessionInputOwnership": 1,
+    });
+    ns.meta()
+        .batch(
+            vec![set_doc_meta_field(
+                format!("machine-{}", mid.0),
+                "protocolCapabilities",
+                wire_val(&capabilities),
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_receipt_survives_loss_of_the_mobile_rpc_reply() {
+    let (_tmp, _hub, _daemon, rt, bridge, ns, ws, mid) =
+        setup_client_and_real_daemon("owned-input").await;
+    advertise_queue_owner(&ns, &mid).await;
+    for (backend, suffix) in [("loro", 1), ("roost", 2)] {
+        let sid = format!("55555555-5555-4555-8555-55555555559{suffix}");
+        let created=rt.runtime_call(Some(&ws),"createSession",json!({
+            "sessionId":sid,"machineId":mid.0,"agentConfigId":"cfg-1","preferRoost":backend=="roost"
+        })).await.unwrap();
+        assert_eq!(created["state"], "created", "{created}");
+        rt.runtime_call(Some(&ws), "openSession", json!({"sessionId":sid}))
+            .await
+            .unwrap();
+        let mut args = json!({"sessionId":sid,"machineId":mid.0,"userId":"user-1","id":"direct",
+            "text":"turn from mobile","guide":true,"steerTarget":"original-assistant"});
+        let prepared = rt
+            .runtime_call(Some(&ws), "sendTurn", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(prepared["state"], "prepared", "{backend}: {prepared}");
+        args["ownedRequest"] = prepared["ownedRequest"].clone();
+        args["ownedRevision"] = prepared["ownedRevision"].clone();
+        let wire: Value = serde_json::from_str(args["ownedRequest"].as_str().unwrap()).unwrap();
+        assert_eq!(wire["command"]["historyBackend"], backend);
+        *bridge.force_steer_post_send_timeout.lock().unwrap() = true;
+        let lost = rt
+            .runtime_call(Some(&ws), "sendTurn", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(lost["state"], "unknown", "{backend}: {lost}");
+        *bridge.force_steer_post_send_timeout.lock().unwrap() = false;
+        let probe = json!({"sessionId":sid,"inputId":"direct","readOnly":true,
+            "ownedRequest":args["ownedRequest"],"ownedRevision":args["ownedRevision"],"steerTarget":"original-assistant"});
+        let recovered = rt
+            .runtime_call(Some(&ws), "retryPendingInput", probe.clone())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                recovered["state"].as_str(),
+                Some("steer_confirming" | "steer_waiting" | "steer_rejected" | "settled")
+            ),
+            "{backend} lost owner decision: {recovered}"
+        );
+        let ack = rt.runtime_call(Some(&ws), "sendTurn", args).await.unwrap();
+        assert_eq!(ack["state"], "uploaded", "{backend}: {ack}");
+        assert_eq!(ack["awaitingGuide"], true);
+        let mut wrong = probe;
+        wrong["steerTarget"] = json!("successor");
+        assert!(
+            rt.runtime_call(Some(&ws), "retryPendingInput", wrong)
+                .await
+                .is_err()
+        );
+    }
+    rt.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_edit_preserves_the_new_revision_across_a_stale_mobile_tap() {
+    let (_tmp, hub, _daemon, rt, _bridge, ns, ws, mid) =
+        setup_client_and_real_daemon("owned-queue").await;
+    advertise_queue_owner(&ns, &mid).await;
+    for (backend, suffix) in [("loro", 1), ("roost", 2)] {
+        let sid = format!("55555555-5555-4555-8555-55555555558{suffix}");
+        let created=rt.runtime_call(Some(&ws),"createSession",json!({
+            "sessionId":sid,"machineId":mid.0,"agentConfigId":"cfg-1","preferRoost":backend=="roost"
+        })).await.unwrap();
+        assert_eq!(created["state"], "created", "{created}");
+        hub.update_loro_session_meta_fields(
+            &ws,
+            &sid,
+            &BTreeMap::from([("queuePaused".into(), json!(true))]),
+        )
+        .unwrap();
+        rt.runtime_call(Some(&ws), "openSession", json!({"sessionId":sid}))
+            .await
+            .unwrap();
+        let ack = rt
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({"sessionId":sid,"machineId":mid.0,"userId":"user-1",
+            "id":"queued","text":"before","queue":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack["state"], "queued", "{backend}: {ack}");
+        let id = ack["revisionId"].as_str().unwrap();
+        let probe = json!({"sessionId":sid,"inputId":"queued","readOnly":true});
+        let ready = rt
+            .runtime_call(Some(&ws), "retryPendingInput", probe.clone())
+            .await
+            .unwrap();
+        assert_eq!(ready, json!({"state":"queued","revisionId":id}));
+        let save = json!({"action":"save","sessionId":sid,"userId":"user-1","itemId":id,
+                "queueOperationId":"edit-1","text":"after"});
+        let unauthorized = rt
+            .runtime_call(Some(&ws), "manageMessageQueue", save.clone())
+            .await
+            .unwrap();
+        assert_eq!(unauthorized["reason"], "lease_changed");
+        let lock = rt
+            .runtime_call(
+                Some(&ws),
+                "manageMessageQueue",
+                json!({"action":"lock","sessionId":sid,"itemId":id}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lock["state"], "ok", "{lock}");
+        let saved = rt
+            .runtime_call(Some(&ws), "manageMessageQueue", save)
+            .await
+            .unwrap();
+        assert_eq!(saved["state"], "ok", "{saved}");
+        let stale = rt
+            .runtime_call(
+                Some(&ws),
+                "controlTurn",
+                json!({"action":"steer","sessionId":sid,
+          "machineId":mid.0,"turnId":"active","messageId":"queued","queueSourceCid":id,
+          "queueSourceRevision":&id[4..],"queueOperationId":"stale"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale["state"], "not_applied", "{stale}");
+        let remove = rt
+            .runtime_call(
+                Some(&ws),
+                "manageMessageQueue",
+                json!({"action":"remove","sessionId":sid,"itemId":id}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remove["state"], "gone", "{remove}");
+        let after = rt
+            .runtime_call(Some(&ws), "retryPendingInput", probe)
+            .await
+            .unwrap();
+        assert_eq!(after["state"], "pending");
+        let raw = ns
+            .doc(format!("session-{sid}"), None)
+            .read(Vec::new(), ReadMode::LocalOnly)
+            .await
+            .unwrap();
+        let doc = json!(WireValue(raw.value));
+        let rows = doc["inputQueue"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["body"]["task"], "after");
+        assert_eq!(rows[0]["body"]["acpSessionConfig"]["prompt"], "after");
+        assert_ne!(rows[0]["revisionId"], id);
+        assert_eq!(saved["revisionId"], rows[0]["revisionId"]);
+        assert_eq!(doc["inputQueueHeads"]["queued"], "edit-1");
+        assert_eq!(doc["inputQueueReceipts"]["edit-1"]["sourceRevisionId"], id);
+        assert_eq!(
+            doc["inputQueueReceipts"]["edit-1"]["revisionId"],
+            saved["revisionId"]
+        );
+        assert!(rows[0].get("claim").is_none());
+        assert!(doc["inputQueueClaims"].get(id).is_none());
+    }
+    rt.stop().await.unwrap();
 }

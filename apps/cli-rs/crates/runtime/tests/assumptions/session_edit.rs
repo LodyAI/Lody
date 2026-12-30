@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 
 const USER: &str = "user-local";
 
+#[path = "input_delivery.rs"]
+mod input_delivery;
+
 fn seed_claude_config(fx: &Fixture) {
     let cfg = json!({
         "id": "cfg-claude", "machineId": MID, "name": "Claude",

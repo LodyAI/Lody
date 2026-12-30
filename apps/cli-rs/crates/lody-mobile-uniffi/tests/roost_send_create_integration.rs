@@ -1064,6 +1064,7 @@ async fn direct_queued_suppression_e2ee_lock_and_capability_changes() {
     assert_eq!(
         queued,
         SendTurnResult::Queued {
+            revision_id: None,
             id: "t-queued-1".to_string()
         }
     );
@@ -1153,6 +1154,7 @@ async fn direct_queued_suppression_e2ee_lock_and_capability_changes() {
     assert_eq!(
         upgraded,
         SendTurnResult::Queued {
+            revision_id: None,
             id: "t-cap-up".to_string()
         }
     );
@@ -2306,4 +2308,145 @@ async fn sealed_turn_never_returns_not_sent_without_meta_and_post_seal_receipt_i
         },
         "restarted attached ReceiveHalted probe MUST still return Unknown for sealed turn"
     );
+}
+
+// The RPC drops the first response. A user may leave the conversation and
+// recover from the control document without issuing a second guide.
+#[tokio::test]
+async fn versioned_input_reopens_from_the_same_owner_for_loro_and_roost() {
+    let dir = make_temp_dir("versioned-send");
+    let cloud = SimStreamsCloud::new();
+    let rpc = Arc::new(ScriptedRpcPort::new());
+    let (_engine, client, rt, e2ee) =
+        start_sim_runtime(&dir, cloud, [0x19u8; 32], "parent-owner", rpc.clone()).await;
+    let capabilities = rt
+        .runtime_call(None, "capabilities", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(capabilities["sessionInputProtocol"], 1);
+    let ws = WorkspaceId("ws-versioned".into());
+    e2ee.set_plaintext(&ws);
+    attach_workspace(&rt, &ws).await;
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    seed_machine(
+        &ns,
+        &ws,
+        "m-1",
+        json!({"sessionHistory":5,"sessionQueueOperations":1,"sessionInputOwnership":1}),
+        "cfg-1",
+    )
+    .await;
+    for (backend, suffix) in [("loro", 1), ("roost", 2)] {
+        let sid = SessionId(format!("12345678-1111-4111-8111-12345678900{suffix}"));
+        seed_session_meta(&ns, &sid, "m-1", backend).await;
+        sync_rooms_ok(&ns, vec![RoomKey::meta()]).await;
+        let doc = session_doc(&ns, &sid);
+        let mut args = json!({"sessionId":sid.0,"userId":"parent-owner","machineId":"m-1","id":"turn-a",
+           "guide":true,"steerTarget":"guide-a","text":"keep me","modelId":"selected"});
+        let first = rt
+            .runtime_call(Some(&ws), "sendTurn", args.clone())
+            .await
+            .expect("prepare");
+        assert_eq!(first["state"], "prepared", "{backend}: {first}");
+        assert!(rpc.take_calls().is_empty());
+        let wire: Value = serde_json::from_str(first["ownedRequest"].as_str().unwrap()).unwrap();
+        let revision = first["ownedRevision"].as_str().unwrap();
+        assert_eq!(wire["command"]["historyBackend"], backend);
+        assert_eq!(wire["command"]["expectedTurnId"], "guide-a");
+        assert_eq!(
+            wire["command"]["body"]["acpSessionConfig"]["prompt"],
+            "keep me"
+        );
+        args["ownedRequest"] = first["ownedRequest"].clone();
+        assert!(
+            rt.runtime_call(Some(&ws), "sendTurn", args.clone())
+                .await
+                .is_err()
+        );
+        args["ownedRevision"] = first["ownedRevision"].clone();
+        let mut edited = wire.clone();
+        edited["command"]["body"]["task"] = json!("changed before the first write");
+        let mut invalid = args.clone();
+        invalid["ownedRequest"] = json!(edited.to_string());
+        assert!(
+            rt.runtime_call(Some(&ws), "sendTurn", invalid)
+                .await
+                .is_err()
+        );
+        let bad_repair = json!({"sessionId":sid.0, "inputId":"turn-a", "steerTarget":"guide-a",
+            "ownedRequest":edited.to_string(), "ownedRevision":revision});
+        assert!(
+            rt.runtime_call(Some(&ws), "retryPendingInput", bad_repair)
+                .await
+                .is_err()
+        );
+        assert!(rpc.take_calls().is_empty());
+        args["text"] = json!("must not be recomposed");
+        let lost = rt
+            .runtime_call(Some(&ws), "sendTurn", args.clone())
+            .await
+            .expect("lost response");
+        assert_eq!(lost["state"], "unknown");
+        let calls = rpc.take_calls();
+        assert_eq!(
+            calls.iter().map(|c| c.method.as_str()).collect::<Vec<_>>(),
+            ["session/queue-operation"]
+        );
+        assert_eq!(calls[0].params["command"], wire["command"]);
+        args["steerTarget"] = json!("another");
+        assert!(rt.runtime_call(Some(&ws), "sendTurn", args).await.is_err());
+        let mut probe = json!({"sessionId":sid.0,"inputId":"turn-a","ownedRequest":first["ownedRequest"],"ownedRevision":revision,
+            "steerTarget":"guide-a","readOnly":true});
+        let pending = rt
+            .runtime_call(Some(&ws), "retryPendingInput", probe.clone())
+            .await
+            .unwrap();
+        assert_eq!(pending["state"], "pending");
+        let op = "dispatch:turn-a";
+        let receipt = json!({"action":"dispatch","operationId":op,"fingerprint":&revision[4..],
+           "sourceFingerprint":"f".repeat(64),"state":"claimed","inputId":"turn-a","destinationId":"turn-a",
+           "expectedTurnId":"guide-a","revisionId":revision});
+        patch_doc(
+            &doc,
+            vec![
+                json!({"op":"set","path":["inputQueueHeads","turn-a"],"value":op}),
+                json!({"op":"set","path":["inputQueueClaims",revision],"value":op}),
+                json!({"op":"set","path":["inputQueueReceipts",op],"value":receipt}),
+            ],
+        )
+        .await;
+        sync_rooms_ok(&ns, vec![RoomKey::doc(session_doc_id(&sid))]).await;
+        probe["readOnly"] = json!(false);
+        let recovered = rt
+            .runtime_call(Some(&ws), "retryPendingInput", probe)
+            .await
+            .unwrap();
+        assert_eq!(recovered["state"], "steer_confirming", "{backend}");
+        assert!(rpc.take_calls().is_empty());
+        let queued = rt
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({"sessionId":sid.0,"machineId":"m-1",
+            "userId":"parent-owner","id":"queued-a","text":"a pending queue item","queue":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queued["state"], "unknown");
+        let root = read_doc_root(&doc).await;
+        assert_eq!(root["inputQueueOffers"]["queued-a"]["backend"], backend);
+        assert!(root["mq"].as_array().is_none_or(|items| items.is_empty()));
+        assert_eq!(rpc.take_calls()[0].params["command"]["action"], "enqueue");
+        let check = rt
+            .runtime_call(
+                Some(&ws),
+                "retryPendingInput",
+                json!({"sessionId":sid.0,"inputId":"queued-a","readOnly":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(check["state"], "pending");
+        assert!(rpc.take_calls().is_empty());
+    }
+    rt.stop().await.expect("stop");
 }

@@ -1,0 +1,1191 @@
+//! Session input protocol v1. The caller persists a prepared request before
+//! dispatch. A missing reply never selects a second transport or a new target.
+use std::collections::BTreeMap;
+
+use lody_mobile_projection::{
+    RetryPendingInputState as State, SendTurnParams,
+    session_input::{Receipt, host_queue, identifier, revision},
+};
+use lody_ports::{
+    PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
+    input_queue::{QueueBody, QueueCommand, QueueRequest},
+};
+use loro_repo_client::loro_repo_types::RoomKey;
+use loro_repo_client::{Namespace, ReadMode};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::roost_access::{
+    assert_roost_write_allowed, find_roost_turn_by_id, is_roost_session, machine_fields_from_rows,
+    read_session_doc_root_strict, roost_read_sync,
+};
+use super::turns_helpers::is_encrypted_workspace;
+use super::{
+    S3_S4_CAS_RETRIES, apply_doc_patch_cas, best_effort_feature_rpc, load_session_meta_fields_cas,
+    read_machine_rows, read_session_doc_root, require_user_id, require_writable,
+};
+use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
+use crate::rooms::session_doc;
+use crate::runtime::LodyClientRuntime;
+
+fn changed() -> PortError {
+    PortError::new(PortErrorKind::Conflict, "input_owner_changed")
+}
+fn unconfirmed() -> PortError {
+    PortError::new(PortErrorKind::Conflict, "queue_unconfirmed")
+}
+
+#[derive(PartialEq, Eq)]
+struct Owner {
+    workspace: WorkspaceId,
+    session: SessionId,
+    machine: String,
+    user: String,
+    roost: bool,
+    owns_input: bool,
+}
+
+fn sorted(mut value: Value) -> PortResult<String> {
+    value.sort_all_objects();
+    serde_json::to_string(&value).map_err(|_| unconfirmed())
+}
+
+pub(super) fn offered(root: &Value, input: &str) -> bool {
+    ["inputQueueOffers", "inputQueueHeads"]
+        .iter()
+        .any(|key| root[*key].get(input).is_some())
+}
+
+fn legacy(root: &Value, input: &str) -> bool {
+    root["history"]
+        .as_array()
+        .is_some_and(|entries| entries.iter().any(|e| e["id"] == input))
+        || root["mq"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["userTurnId"] == input))
+        || root["humanInputReceipts"].get(input).is_some()
+}
+
+impl Owner {
+    fn backend(&self) -> &'static str {
+        if self.roost { "roost" } else { "loro" }
+    }
+    fn marker(&self) -> Value {
+        json!({"machineId":self.machine,"userId":self.user,"sessionId":self.session.0,
+            "workspaceId":self.workspace.0,"backend":self.backend()})
+    }
+    fn matches(&self, row: &Value) -> bool {
+        row["machineId"] == self.machine
+            && row["userId"] == self.user
+            && row["sessionId"] == self.session.0
+            && row["workspaceId"] == self.workspace.0
+    }
+    // Re-read machine and account scope on every invocation. A cached offer
+    // remains binding even if the capability disappears during an upgrade.
+    async fn resolve(
+        runtime: &LodyClientRuntime,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        fields: &BTreeMap<String, Value>,
+    ) -> PortResult<Option<Self>> {
+        if !matches!(
+            runtime.e2ee_engine().workspace_security_mode(ws),
+            lody_ports::WorkspaceSecurityMode::Plaintext
+        ) {
+            return Ok(None);
+        }
+        let Some(machine) = super::trimmed_str(fields.get("machineId")) else {
+            return Ok(None);
+        };
+        let rows = map_to_flock_rows(
+            &scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta())
+                .await?
+                .rows,
+        );
+        let catalog = machine_fields_from_rows(&rows, &machine);
+        if !rows.is_empty() && catalog.is_none() {
+            return Ok(None);
+        }
+        let local = read_machine_rows(runtime, ws, &machine)
+            .await
+            .and_then(|r| machine_fields_from_rows(&r, &machine));
+        let caps = local
+            .as_ref()
+            .and_then(|f| f.get("protocolCapabilities"))
+            .or_else(|| catalog.as_ref()?.get("protocolCapabilities"));
+        let supported = |key: &str| {
+            caps.and_then(|c| c.get(key))
+                .and_then(Value::as_u64)
+                .is_some_and(|v| (1..=9_007_199_254_740_991).contains(&v))
+        };
+        if !supported("sessionQueueOperations") {
+            return Ok(None);
+        }
+        let user = super::require_user_id(runtime, None).await?;
+        if fields.get("userId").and_then(Value::as_str) != Some(user.as_str()) {
+            return Ok(None);
+        }
+        if fields.get("isArchived") == Some(&Value::Bool(true)) {
+            return Err(changed());
+        }
+        Ok(Some(Self {
+            workspace: ws.clone(),
+            session: sid.clone(),
+            machine,
+            user,
+            roost: is_roost_session(fields),
+            owns_input: supported("sessionInputOwnership"),
+        }))
+    }
+    fn request(&self, operation_id: String, command: QueueCommand) -> QueueRequest {
+        QueueRequest {
+            operation_id,
+            command,
+            session_id: self.session.0.clone(),
+            user_id: self.user.clone(),
+            machine_id: self.machine.clone(),
+        }
+    }
+    fn fingerprint(&self, req: &QueueRequest) -> PortResult<String> {
+        Ok(hex::encode(Sha256::digest(
+            sorted(json!([self.workspace.0, self.roost, req]))?.as_bytes(),
+        )))
+    }
+    fn prepare(&self, input: &str, target: Option<&str>, body: QueueBody) -> PortResult<Value> {
+        let op = format!("dispatch:{input}");
+        if !identifier(input) || !identifier(&op) || target.is_some_and(|v| !identifier(v)) {
+            return Err(changed());
+        }
+        let req = self.request(
+            op,
+            QueueCommand::Dispatch {
+                input_id: input.to_owned(),
+                body,
+                history_backend: self.backend().to_owned(),
+                expected_turn_id: target.map(String::from),
+            },
+        );
+        let mut value = json!(req);
+        value["workspaceId"] = json!(self.workspace.0);
+        Ok(
+            json!({"id":input,"state":"prepared","ownedRequest":sorted(value)?,
+            "ownedRevision":format!("qr1:{}",self.fingerprint(&req)?)}),
+        )
+    }
+    fn read_dispatch(
+        &self,
+        raw: &Value,
+        input: &str,
+        target: Option<&str>,
+    ) -> PortResult<QueueRequest> {
+        let mut value: Value =
+            serde_json::from_str(raw.as_str().ok_or_else(changed)?).map_err(|_| changed())?;
+        if value.as_object_mut().and_then(|o| o.remove("workspaceId"))
+            != Some(json!(self.workspace.0))
+        {
+            return Err(changed());
+        }
+        let req: QueueRequest = serde_json::from_value(value.clone()).map_err(|_| changed())?;
+        let QueueCommand::Dispatch {
+            input_id,
+            history_backend,
+            expected_turn_id,
+            body,
+        } = &req.command
+        else {
+            return Err(changed());
+        };
+        if value != json!(req)
+            || req.session_id != self.session.0
+            || req.machine_id != self.machine
+            || req.user_id != self.user
+            || req.operation_id != format!("dispatch:{input}")
+            || !identifier(&req.operation_id)
+            || !identifier(input)
+            || target.is_some_and(|v| !identifier(v))
+            || history_backend != self.backend()
+            || input_id != input
+            || !body.acp_session_config.is_object()
+            || expected_turn_id.as_deref() != target
+        {
+            return Err(changed());
+        }
+        Ok(req)
+    }
+
+    fn read_bound_dispatch(
+        &self,
+        raw: &Value,
+        input: &str,
+        target: Option<&str>,
+        revision: Option<&str>,
+    ) -> PortResult<QueueRequest> {
+        let req = self.read_dispatch(raw, input, target)?;
+        if revision.and_then(|v| v.strip_prefix("qr1:")) != Some(self.fingerprint(&req)?.as_str()) {
+            return Err(changed());
+        }
+        Ok(req)
+    }
+
+    fn check(&self, req: &QueueRequest, r: &Receipt) -> PortResult<()> {
+        if r.operation_id != req.operation_id
+            || json!(req.command)["action"] != r.action
+            || r.fingerprint != self.fingerprint(req)?
+        {
+            return Err(unconfirmed());
+        }
+        if r.state == "rejected" {
+            return Ok(());
+        }
+        let valid = match &req.command {
+            QueueCommand::Dispatch {
+                input_id,
+                expected_turn_id,
+                ..
+            } => {
+                r.input_id.as_ref() == Some(input_id)
+                    && r.expected_turn_id == *expected_turn_id
+                    && r.revision_id.is_some()
+            }
+            QueueCommand::Enqueue { input_id, .. } => {
+                r.input_id.as_ref() == Some(input_id)
+                    && r.state == "accepted"
+                    && r.revision_id.is_some()
+            }
+            QueueCommand::ResolveEnqueue { input_id } => {
+                r.input_id.as_ref() == Some(input_id) && r.state == "accepted"
+            }
+            QueueCommand::Save { revision_id, .. } => {
+                r.state == "accepted"
+                    && r.revision_id.is_some()
+                    && r.source_revision_id.as_ref() == Some(revision_id)
+            }
+            QueueCommand::Steer {
+                revision_id,
+                expected_turn_id,
+            }
+            | QueueCommand::Interrupt {
+                revision_id,
+                expected_turn_id,
+            } => {
+                r.revision_id.as_ref() == Some(revision_id)
+                    && r.expected_turn_id.as_ref() == Some(expected_turn_id)
+            }
+            QueueCommand::Lock { revision_id, .. }
+            | QueueCommand::Unlock { revision_id, .. }
+            | QueueCommand::Remove { revision_id, .. }
+            | QueueCommand::Send { revision_id } => r.revision_id.as_ref() == Some(revision_id),
+            QueueCommand::Reorder { .. } => r.state == "accepted",
+        };
+        if valid { Ok(()) } else { Err(unconfirmed()) }
+    }
+    async fn store(&self, runtime: &LodyClientRuntime, req: &QueueRequest) -> PortResult<Receipt> {
+        let ws = &self.workspace;
+        let sid = &self.session;
+        if self.roost {
+            let (_, meta) = load_session_meta_fields_cas(runtime, ws, sid).await?;
+            assert_roost_write_allowed(runtime, ws, &meta, None).await?;
+        }
+        let (_, meta) = load_session_meta_fields_cas(runtime, ws, sid).await?;
+        let current = Self::resolve(runtime, ws, sid, &meta)
+            .await?
+            .ok_or_else(changed)?;
+        require_writable(runtime, ws)?;
+        if current != *self
+            || is_encrypted_workspace(runtime, ws)
+            || (matches!(req.command, QueueCommand::Dispatch { .. }) && !self.owns_input)
+        {
+            return Err(changed());
+        }
+        let reply = best_effort_feature_rpc(
+            runtime,
+            ws,
+            &self.machine,
+            "session/queue-operation",
+            json!(req),
+        )
+        .await?;
+        if reply["type"] != "session/queue-operation_response"
+            || reply["sessionId"] != self.session.0
+        {
+            return Err(unconfirmed());
+        }
+        let receipt = Receipt::read(&reply["receipt"]).ok_or_else(unconfirmed)?;
+        self.check(req, &receipt)?;
+        Ok(receipt)
+    }
+    async fn pin(&self, ns: &Namespace, input: &str) -> PortResult<()> {
+        let doc = session_doc(ns, &self.session);
+        for _attempt in 0..S3_S4_CAS_RETRIES {
+            let (tx, root) = read_session_doc_root(&doc, ReadMode::LocalOnly).await?;
+            if offered(&root, input)
+                || legacy(&root, input)
+                || root["mq"].as_array().is_some_and(|q| !q.is_empty())
+            {
+                return Err(unconfirmed());
+            }
+            let mut ops = Vec::new();
+            super::steer::push_map_entry_set_op(
+                &mut ops,
+                &root,
+                "inputQueueOffers",
+                input,
+                self.marker(),
+            );
+            if apply_doc_patch_cas(&doc, ops, tx).await?.is_ok() {
+                return Ok(());
+            }
+        }
+        Err(unconfirmed())
+    }
+}
+
+fn unknown(id: &str) -> Value {
+    json!({"id":id,"state":"unknown","reason":"queue_unconfirmed"})
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn dispatch(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    meta: &BTreeMap<String, Value>,
+    params: &SendTurnParams,
+    input: &str,
+    raw: &Value,
+) -> PortResult<Value> {
+    let owner = Owner::resolve(runtime, ws, sid, meta)
+        .await?
+        .ok_or_else(changed)?;
+    if params.id.as_deref() != Some(input)
+        || params.machine_id != owner.machine
+        || params.user_id.as_ref().is_some_and(|u| *u != owner.user)
+    {
+        return Err(changed());
+    }
+    let target = params.steer_target.as_deref();
+    let req = owner.read_bound_dispatch(raw, input, target, params.owned_revision.as_deref())?;
+    // The owner fences a duplicate by operation ID and body before execution.
+    let Ok(receipt) = owner.store(runtime, &req).await else {
+        return Ok(unknown(input));
+    };
+    if receipt.state == "rejected" {
+        return Ok(unknown(input));
+    }
+    Ok(if target.is_some() {
+        json!({"id":input,"state":"uploaded","awaitingGuide":true})
+    } else {
+        json!({"id":input,"state":"accepted","rpcAccepted":true})
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn offer(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    ns: &Namespace,
+    sid: &SessionId,
+    meta: &BTreeMap<String, Value>,
+    root: &Value,
+    params: &SendTurnParams,
+    input: &str,
+    machine: &str,
+    user: &str,
+    active_target: Option<&str>,
+    roost: &[lody_mobile_projection::RawRoostTurn],
+    options: &lody_mobile_projection::RoostProjectionOptions,
+    mut body: QueueBody,
+) -> PortResult<Option<Value>> {
+    if offered(root, input)
+        || root["history"].as_array().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e["id"] == input && e.get("queueRevisionId").is_some())
+        })
+    {
+        return Ok(Some(unknown(input)));
+    }
+    let legacy_pending = root["mq"].as_array().is_some_and(|q| !q.is_empty());
+    let owned_pending = root["inputQueue"].as_array().is_some_and(|q| !q.is_empty());
+    if legacy(root, input) {
+        return Ok(None);
+    }
+    let Some(owner) = Owner::resolve(runtime, ws, sid, meta).await? else {
+        return Ok(owned_pending
+            .then(|| json!({"id":input,"state":"not_sent","reason":"queue_owner_unavailable"})));
+    };
+    if owner.machine != machine || owner.user != user {
+        return Err(changed());
+    }
+    let history = root["history"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let remote = lody_mobile_projection::roost_history::reconstruct_roost_entries_with_options(
+        roost, options,
+    );
+    if remote
+        .iter()
+        .any(|e| e["id"] == input && e.get("queueRevisionId").is_some())
+    {
+        return Ok(Some(unknown(input)));
+    }
+    if remote.iter().any(|e| e["id"] == input) {
+        return Ok(None);
+    }
+    let target = params
+        .steer_target
+        .as_deref()
+        .or(active_target)
+        .filter(|_| params.guide == Some(true) && params.switch_agent_config_id.is_none());
+    let queued = active_target.is_none()
+        && (params.queue == Some(true)
+            || legacy_pending
+            || owned_pending
+            || root["meta"]["queuePaused"] == true
+            || super::turns_helpers::entries_have_in_flight(history, Some(input))
+            || super::turns_helpers::entries_have_in_flight(&remote, Some(input)));
+    if owner.owns_input
+        && (!queued || target.is_some())
+        && (params.guide != Some(true) || target.is_some())
+    {
+        return owner.prepare(input, target, body).map(Some);
+    }
+    if queued && !legacy_pending {
+        body.acp_session_config["chainDepth"] = json!(0);
+        let req = owner.request(
+            format!("enqueue:{input}"),
+            QueueCommand::Enqueue {
+                input_id: input.to_owned(),
+                body,
+            },
+        );
+        if !identifier(input) || !identifier(&req.operation_id) {
+            return Err(changed());
+        }
+        owner.pin(ns, input).await?;
+        let Ok(receipt) = owner.store(runtime, &req).await else {
+            return Ok(Some(unknown(input)));
+        };
+        if receipt.state != "accepted" {
+            return Ok(Some(unknown(input)));
+        }
+        return Ok(Some(
+            json!({"id":input,"state":"queued","revisionId":receipt.revision_id}),
+        ));
+    }
+    if owned_pending && active_target.is_none() {
+        return Err(changed());
+    }
+    Ok(None)
+}
+
+pub(super) fn bound(params: &Value) -> bool {
+    params["readOnly"] == true
+        || params["repairDispatch"] == true
+        || [
+            "ownedRequest",
+            "ownedRevision",
+            "steerTarget",
+            "queueSourceCid",
+            "queueSourceId",
+            "queueSourceRevision",
+            "queueOperationId",
+        ]
+        .iter()
+        .any(|k| !params[*k].is_null())
+}
+
+fn pending() -> Value {
+    json!({"state":"pending"})
+}
+
+impl Owner {
+    // Missing *both* records means an identical operation may be stored.
+    // Any disagreement, including a malformed receipt, means inspect only.
+    fn inspect_dispatch(&self, root: &Value, req: &QueueRequest, input: &str) -> Option<State> {
+        let op = req.operation_id.as_str();
+        if root["inputQueueReceipts"].get(op).is_none() {
+            return offered(root, input).then_some(State::Pending);
+        }
+        let Some(receipt) = Receipt::lookup(root, op) else {
+            return Some(State::Pending);
+        };
+        if self.check(req, &receipt).is_err()
+            || receipt.state == "rejected"
+            || root["inputQueueHeads"][input] != op
+            || !receipt.revision_id.as_ref().is_some_and(|rev| {
+                root["inputQueueClaims"][rev] != Value::Null && root["inputQueueClaims"][rev] == op
+            })
+        {
+            return Some(State::Pending);
+        }
+        Some(receipt.decision())
+    }
+
+    fn inspect_transfer(
+        &self,
+        root: &Value,
+        options: &Value,
+        id: &str,
+        entry: Option<&Value>,
+    ) -> Option<State> {
+        let rev = options["queueSourceCid"].as_str()?;
+        let input = options["queueSourceId"].as_str()?;
+        let target = options["steerTarget"].as_str();
+        if !revision(rev)
+            || options["queueSourceRevision"] != rev[4..]
+            || (id != input && id != format!("queue-resend:{input}"))
+        {
+            return None;
+        }
+        let Some(op) = root["inputQueueClaims"][rev].as_str() else {
+            if entry.is_some() || root["inputQueueClaims"].get(rev).is_some() {
+                return None;
+            }
+            let r = Receipt::lookup(root, options["queueOperationId"].as_str()?)?;
+            if r.state != "rejected"
+                || r.revision_id.as_deref() != Some(rev)
+                || r.action != if target.is_some() { "steer" } else { "send" }
+                || r.expected_turn_id.as_deref() != target
+                || r.input_id.as_ref().is_some_and(|v| v != input)
+                || !matches!(
+                    r.outcome.as_deref(),
+                    Some("locked" | "busy" | "revision_changed")
+                )
+            {
+                return None;
+            }
+            let head = Receipt::lookup(root, root["inputQueueHeads"][input].as_str()?)?;
+            if head.state == "accepted"
+                && head.input_id.as_deref() == Some(input)
+                && matches!(head.action.as_str(), "enqueue" | "save" | "pause")
+                && head.revision_id.as_deref() == Some(rev)
+                && host_queue(root).any(|row| {
+                    row["$cid"] == rev
+                        && row["userTurnId"] == input
+                        && row["claim"].is_null()
+                        && self.matches(&row)
+                })
+            {
+                return Some(State::Queued);
+            }
+            return None;
+        };
+        let r = Receipt::lookup(root, op)?;
+        let row = entry?;
+        if r.state != "queue_consumed"
+            || r.input_id.as_deref() != Some(input)
+            || r.revision_id.as_deref() != Some(rev)
+            || r.destination_id.as_deref() != Some(id)
+            || row["role"] != "user"
+            || row["userId"] != self.user
+            || row["id"] != id
+            || row["queueRevisionId"] != rev
+            || host_queue(root).any(|item| item["$cid"] == rev)
+        {
+            return None;
+        }
+        if r.action == "steer" {
+            if target.is_none() || r.expected_turn_id.as_deref() != target {
+                return None;
+            }
+            return if r.has_delivery() {
+                Some(r.decision())
+            } else {
+                match r.outcome.as_deref() {
+                    Some("preserved") => Some(State::SteerRejected),
+                    Some("applied") => Some(State::SteerApplied),
+                    Some("delivery-unknown" | "submitting") => Some(State::SteerUnknown),
+                    Some("unsupported" | "not-applied" | "no-active-turn") => {
+                        Some(State::SteerWaiting)
+                    }
+                    _ => None,
+                }
+            };
+        }
+        if !matches!(r.action.as_str(), "automatic" | "send" | "interrupt") {
+            return None;
+        }
+        Some(if r.has_delivery() {
+            r.decision()
+        } else if matches!(
+            row["status"].as_str(),
+            Some("handled" | "failed" | "canceled")
+        ) {
+            State::Settled
+        } else {
+            State::Accepted
+        })
+    }
+    async fn inspect_enqueue(
+        &self,
+        runtime: &LodyClientRuntime,
+        root: &Value,
+        input: &str,
+        entry: Option<&Value>,
+        read_only: bool,
+    ) -> Value {
+        if root["inputQueueOffers"][input] != self.marker() {
+            return pending();
+        }
+        let op = format!("enqueue:{input}");
+        let revision = Receipt::lookup(root, &op)
+            .filter(|r| {
+                r.action == "enqueue"
+                    && r.state == "accepted"
+                    && r.input_id.as_deref() == Some(input)
+            })
+            .and_then(|r| r.revision_id);
+        if let Some(entry) = entry {
+            if let Some(rev) = revision
+                && entry["id"] == input
+                && entry["userId"] == self.user
+                && entry["role"] == "user"
+                && entry["queueRevisionId"] == rev
+                && Receipt::evidence(root, input, &rev)
+                    .is_some_and(|r| r.decision() == State::Settled)
+            {
+                return json!({"state":"settled","revisionId":rev});
+            }
+            return pending();
+        }
+        if let Some(row) = host_queue(root).find(|r| r["userTurnId"] == input) {
+            if let Some(rev) = revision
+                && row["$cid"] == rev
+                && row["claim"].is_null()
+                && root["inputQueueHeads"][input] == op
+                && self.matches(&row)
+            {
+                return json!({"state":"queued","revisionId":rev});
+            }
+            return pending();
+        }
+        if !read_only {
+            let req = self.request(
+                format!("resolve:{input}"),
+                QueueCommand::ResolveEnqueue {
+                    input_id: input.to_owned(),
+                },
+            );
+            if let Ok(r) = self.store(runtime, &req).await
+                && r.state == "accepted"
+                && r.outcome.as_deref() == Some("not_saved")
+            {
+                return json!({"state":"terminal"});
+            }
+        }
+        pending()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn inspect(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    ns: &Namespace,
+    sid: &SessionId,
+    meta: &BTreeMap<String, Value>,
+    input: &str,
+    options: &Value,
+    root: &Value,
+) -> PortResult<Option<Value>> {
+    let bound = bound(options);
+    if is_encrypted_workspace(runtime, ws) {
+        return Ok(bound.then(pending));
+    }
+    if !bound && !offered(root, input) {
+        let versioned = root["history"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|v| v["id"] == input && v.get("queueRevisionId").is_some())
+        });
+        return Ok(versioned.then(pending));
+    }
+    let user = require_user_id(runtime, None).await?;
+    if meta.get("userId").and_then(Value::as_str) != Some(user.as_str()) {
+        return Ok(Some(pending()));
+    }
+    let current = Owner::resolve(runtime, ws, sid, meta).await?;
+    // Capability loss prevents writes. It does not erase earlier ownership.
+    let writable = current.is_some();
+    let owner = current.unwrap_or(Owner {
+        workspace: ws.clone(),
+        session: sid.clone(),
+        machine: super::trimmed_str(meta.get("machineId")).ok_or_else(changed)?,
+        user,
+        roost: is_roost_session(meta),
+        owns_input: false,
+    });
+    let read_only = options["readOnly"] == true || !writable;
+    let target = options["steerTarget"].as_str();
+    if !options["ownedRequest"].is_null() || !options["ownedRevision"].is_null() {
+        if !options["queueSourceCid"].is_null() {
+            return Ok(Some(pending()));
+        }
+        let req = owner.read_bound_dispatch(
+            &options["ownedRequest"],
+            input,
+            target,
+            options["ownedRevision"].as_str(),
+        )?;
+        if let Some(state) = owner.inspect_dispatch(root, &req, input) {
+            return Ok(Some(json!({"state":state})));
+        }
+        if !read_only
+            && owner.owns_input
+            && !legacy(root, input)
+            && let Ok(receipt) = owner.store(runtime, &req).await
+            && receipt.state != "rejected"
+        {
+            return Ok(Some(
+                json!({"state":if target.is_some(){"steer_confirming"}else{"accepted"}}),
+            ));
+        }
+        return Ok(Some(pending()));
+    }
+    let entry = if owner.roost {
+        find_roost_turn_by_id(
+            ns,
+            ws,
+            sid,
+            input,
+            roost_read_sync(runtime, ws),
+            false,
+            None,
+        )
+        .await
+        .map_err(|_| unconfirmed())?
+        .map(|e| e.entry)
+    } else {
+        root["history"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|v| v["id"] == input))
+            .cloned()
+    };
+    if !options["queueSourceCid"].is_null()
+        || !options["queueSourceId"].is_null()
+        || !options["queueSourceRevision"].is_null()
+    {
+        let state = owner
+            .inspect_transfer(root, options, input, entry.as_ref())
+            .unwrap_or(State::Pending);
+        return Ok(Some(json!({"state":state})));
+    }
+    if offered(root, input) {
+        return Ok(Some(
+            owner
+                .inspect_enqueue(runtime, root, input, entry.as_ref(), read_only)
+                .await,
+        ));
+    }
+    if let Some(e) = entry
+        && e["role"] == "user"
+        && e["userId"] == owner.user
+        && e.get("queueRevisionId").is_none()
+        && matches!(
+            e["status"].as_str(),
+            Some("handled" | "failed" | "canceled")
+        )
+    {
+        return Ok(Some(json!({"state":"settled"})));
+    }
+    Ok(Some(pending()))
+}
+
+use super::turns_helpers::{SaveExtras, edited_queue_body};
+use crate::session_sync::WorkspaceSessionCoordinator;
+use crate::util::random_uuid_v4;
+use lody_mobile_projection::{ControlTurnParams, ManageMessageQueueParams as Manage};
+
+fn rejection(reason: &str) -> Value {
+    json!({"state":"rejected","reason":reason})
+}
+fn matched_destination(row: &Value, r: &Receipt) -> bool {
+    let Some(id) = row["userTurnId"].as_str() else {
+        return false;
+    };
+    let destination = if row["paused"] == true {
+        format!("queue-resend:{id}")
+    } else {
+        id.to_owned()
+    };
+    r.input_id.as_deref() == Some(id) && r.destination_id.as_ref() == Some(&destination)
+}
+fn operation_id(params: &Value) -> PortResult<String> {
+    if params["queueOperationId"].is_null() {
+        return random_uuid_v4();
+    }
+    params["queueOperationId"]
+        .as_str()
+        .filter(|s| identifier(s))
+        .map(String::from)
+        .ok_or_else(changed)
+}
+fn queue_result(r: &Receipt) -> Value {
+    if r.state != "rejected" {
+        return json!({"state":"ok"});
+    }
+    let gone = matches!(
+        r.outcome.as_deref(),
+        Some("revision_changed" | "claimed" | "lease_changed")
+    );
+    json!({"state":if gone{"gone"}else{"rejected"},"reason":r.outcome})
+}
+fn queue_unknown() -> Value {
+    json!({"state":"unknown","reason":"queue_unconfirmed"})
+}
+pub(super) fn is_revision_operation(params: &Value) -> bool {
+    ["queueSourceCid", "itemId"]
+        .iter()
+        .any(|k| params[*k].as_str().is_some_and(revision))
+        || ["expectedIds", "orderedIds"].iter().any(|k| {
+            params[*k]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(revision)))
+        })
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn manage(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    ns: &Namespace,
+    sid: &SessionId,
+    meta: &BTreeMap<String, Value>,
+    coordinator: &WorkspaceSessionCoordinator,
+    parsed: &Manage,
+    params: &Value,
+    extras: &SaveExtras,
+) -> PortResult<Value> {
+    let Some(owner) = Owner::resolve(runtime, ws, sid, meta).await? else {
+        return Ok(rejection("session_owner_changed"));
+    };
+    let (_, root) = read_session_doc_root_strict(runtime, ns, ws, sid).await?;
+    if let Manage::Reorder { ordered_ids, .. } = parsed {
+        let Some(expected) = params["expectedIds"]
+            .as_array()
+            .filter(|ids| !ids.is_empty())
+        else {
+            return Ok(rejection("order_changed"));
+        };
+        if root["mq"].as_array().is_some_and(|items| !items.is_empty())
+            || !ordered_ids.iter().all(|v| revision(v))
+            || !expected.iter().all(|v| v.as_str().is_some_and(revision))
+        {
+            return Ok(rejection("mixed_queue"));
+        }
+        let expected = expected
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        let req = owner.request(
+            random_uuid_v4()?,
+            QueueCommand::Reorder {
+                expected,
+                ordered: ordered_ids.clone(),
+            },
+        );
+        return Ok(owner
+            .store(runtime, &req)
+            .await
+            .as_ref()
+            .map_or_else(|_| queue_unknown(), queue_result));
+    }
+    let revision_id = params["itemId"]
+        .as_str()
+        .filter(|v| revision(v))
+        .ok_or_else(changed)?
+        .to_owned();
+    let Some(row) = host_queue(&root).find(|r| r["$cid"] == revision_id) else {
+        return Ok(json!({"state":"gone"}));
+    };
+    if !owner.matches(&row) {
+        return Ok(rejection("session_owner_changed"));
+    }
+    let proposed = matches!(parsed, Manage::Lock { .. })
+        .then(random_uuid_v4)
+        .transpose()?;
+    let lease = coordinator.queue_lease(sid, &revision_id, proposed);
+    let command = match parsed {
+        Manage::Remove { .. } => QueueCommand::Remove {
+            revision_id: revision_id.clone(),
+            lease_id: lease.clone(),
+        },
+        Manage::Send {
+            machine_id,
+            user_id,
+            ..
+        } => {
+            if *machine_id != owner.machine
+                || *user_id != owner.user
+                || params["queueSourceCid"] != revision_id
+                || params["queueSourceRevision"] != row["$queueRevision"]
+            {
+                return Ok(rejection("revision_changed"));
+            }
+            QueueCommand::Send {
+                revision_id: revision_id.clone(),
+            }
+        }
+        _ => {
+            let Some(lease_id) = lease.clone() else {
+                return Ok(rejection("lease_changed"));
+            };
+            match parsed {
+                Manage::Lock { .. } => QueueCommand::Lock {
+                    revision_id: revision_id.clone(),
+                    lease_id,
+                },
+                Manage::Unlock { .. } => QueueCommand::Unlock {
+                    revision_id: revision_id.clone(),
+                    lease_id,
+                },
+                Manage::Save { user_id, .. } if *user_id == owner.user => {
+                    let body = edited_queue_body(parsed, extras, &row)?;
+                    QueueCommand::Save {
+                        revision_id: revision_id.clone(),
+                        lease_id,
+                        body,
+                    }
+                }
+                _ => return Ok(rejection("session_owner_changed")),
+            }
+        }
+    };
+    // The native edit was checkpointed with this operation ID. Changing it
+    // would detach the receipt from that draft on a lost or delayed reply.
+    let op = match &command {
+        QueueCommand::Save { lease_id, .. } if params["queueOperationId"].is_null() => {
+            format!("save:{lease_id}")
+        }
+        QueueCommand::Send { .. } | QueueCommand::Save { .. } => operation_id(params)?,
+        _ => random_uuid_v4()?,
+    };
+    let req = owner.request(op, command);
+    let Ok(receipt) = owner.store(runtime, &req).await else {
+        return Ok(queue_unknown());
+    };
+    if receipt.state != "rejected" && receipt.input_id.as_deref() != row["userTurnId"].as_str() {
+        return Ok(queue_unknown());
+    }
+    if let Some(id) = lease
+        && match parsed {
+            Manage::Unlock { .. } => true,
+            Manage::Lock { .. } => receipt.state == "rejected",
+            Manage::Save { .. } | Manage::Remove { .. } => {
+                receipt.state == "accepted" || receipt.outcome.as_deref() == Some("lease_changed")
+            }
+            _ => false,
+        }
+    {
+        coordinator.release_queue_lease(sid, &revision_id, &id);
+    }
+    if matches!(parsed, Manage::Send { .. })
+        && receipt.state != "rejected"
+        && !matched_destination(&row, &receipt)
+    {
+        return Ok(queue_unknown());
+    }
+    if matches!(parsed, Manage::Save { .. }) && receipt.state == "accepted" {
+        return Ok(json!({"state":"ok", "revisionId":receipt.revision_id}));
+    }
+    Ok(queue_result(&receipt))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn steer(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    meta: &BTreeMap<String, Value>,
+    root: &Value,
+    parsed: &ControlTurnParams,
+    params: &Value,
+) -> PortResult<Option<Value>> {
+    let id = parsed.message_id.as_deref().unwrap_or("");
+    let owned = host_queue(root).find(|r| r["userTurnId"] == id);
+    if !is_revision_operation(params) && owned.is_none() && !offered(root, id) {
+        return Ok(None);
+    }
+    let refused = || Some(json!({"state":"not_applied","reason":"revision_changed"}));
+    let Some(row) = owned else {
+        return Ok(refused());
+    };
+    let Some(owner) = Owner::resolve(runtime, ws, sid, meta).await? else {
+        return Ok(refused());
+    };
+    if parsed.machine_id != owner.machine
+        || !owner.matches(&row)
+        || row["$cid"] != params["queueSourceCid"]
+        || row["$queueRevision"] != params["queueSourceRevision"]
+        || !identifier(&parsed.turn_id)
+    {
+        return Ok(refused());
+    }
+    let revision_id = row["$cid"].as_str().ok_or_else(changed)?.to_owned();
+    let expected_turn_id = parsed.turn_id.clone();
+    let interrupt = parsed.interrupt == Some(true);
+    let command = if interrupt {
+        QueueCommand::Interrupt {
+            revision_id,
+            expected_turn_id,
+        }
+    } else {
+        QueueCommand::Steer {
+            revision_id,
+            expected_turn_id,
+        }
+    };
+    let req = owner.request(operation_id(params)?, command);
+    let Ok(r) = owner.store(runtime, &req).await else {
+        return Ok(Some(queue_unknown()));
+    };
+    if r.state == "rejected" {
+        return Ok(Some(json!({"state":"not_applied","reason":r.outcome})));
+    }
+    if !matched_destination(&row, &r) {
+        return Ok(Some(queue_unknown()));
+    }
+    if interrupt {
+        return Ok(Some(json!({"state":"waiting"})));
+    }
+    if r.state != "queue_consumed" {
+        return Ok(Some(queue_unknown()));
+    }
+    Ok(Some(match r.outcome.as_deref() {
+        Some("applied") => json!({"state":"applied"}),
+        Some("not-applied" | "no-active-turn" | "unsupported") => json!({"state":"waiting"}),
+        _ => queue_unknown(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_operations_are_portable_and_cannot_change_owner_or_target() {
+        let v: Value = serde_json::from_str(include_str!(
+            "../../../../../../packages/shared/src/session-input-vectors.json"
+        ))
+        .unwrap();
+        let target = Some("assistant-active");
+        for roost in [false, true] {
+            let owner = Owner {
+                workspace: WorkspaceId("w1".into()),
+                session: SessionId("s1".into()),
+                machine: "m1".into(),
+                user: "u1".into(),
+                roost,
+                owns_input: true,
+            };
+            let mut fixture = v["request"].clone();
+            fixture["command"]["historyBackend"] = json!(owner.backend());
+            let prepared = owner
+                .prepare(
+                    "turn",
+                    target,
+                    serde_json::from_value(fixture["command"]["body"].clone()).unwrap(),
+                )
+                .unwrap();
+            let revision = if roost {
+                &v["roostRevision"]
+            } else {
+                &v["receipt"]["revisionId"]
+            };
+            assert_eq!(&prepared["ownedRevision"], revision);
+            assert_eq!(prepared["ownedRequest"], sorted(fixture.clone()).unwrap());
+            let req = owner
+                .read_dispatch(&prepared["ownedRequest"], "turn", target)
+                .unwrap();
+            assert!(
+                owner
+                    .read_dispatch(&prepared["ownedRequest"], "turn", Some("other"))
+                    .is_err()
+            );
+            for key in [
+                "userId",
+                "workspaceId",
+                "sessionId",
+                "machineId",
+                "operationId",
+            ] {
+                let mut changed = fixture.clone();
+                changed[key] = json!("different");
+                assert!(
+                    owner
+                        .read_dispatch(&json!(changed.to_string()), "turn", target)
+                        .is_err()
+                );
+            }
+            let mut root = json!({});
+            assert_eq!(owner.inspect_dispatch(&root, &req, "turn"), None);
+            let op = "dispatch:turn";
+            root["inputQueueHeads"] = json!({"turn":op});
+            assert_eq!(
+                owner.inspect_dispatch(&root, &req, "turn"),
+                Some(State::Pending)
+            );
+            let mut receipt = v["receipt"].clone();
+            receipt["state"] = json!("claimed");
+            receipt["revisionId"] = revision.clone();
+            receipt["fingerprint"] = json!(&revision.as_str().unwrap()[4..]);
+            root["inputQueueReceipts"] = json!({op:receipt});
+            assert_eq!(
+                owner.inspect_dispatch(&root, &req, "turn"),
+                Some(State::Pending)
+            );
+            root["inputQueueClaims"] = json!({(revision.as_str().unwrap()):op});
+            assert_eq!(
+                owner.inspect_dispatch(&root, &req, "turn"),
+                Some(State::SteerConfirming)
+            );
+            fixture["command"]["body"]["task"] = json!("different");
+            let other = owner
+                .read_dispatch(&json!(fixture.to_string()), "turn", target)
+                .unwrap();
+            assert_eq!(
+                owner.inspect_dispatch(&root, &other, "turn"),
+                Some(State::Pending)
+            );
+        }
+    }
+
+    #[test]
+    fn queue_handoff_requires_the_claim_and_exact_destination_in_both_histories() {
+        let v: Value = serde_json::from_str(include_str!(
+            "../../../../../../packages/shared/src/session-input-vectors.json"
+        ))
+        .unwrap();
+        let mut r = v["receipt"].clone();
+        let rev = r["revisionId"].as_str().unwrap().to_owned();
+        r["operationId"] = json!("tap");
+        r["action"] = json!("steer");
+        r["outcome"] = json!("applied");
+        r["destinationId"] = json!("queue-resend:turn");
+        let mut root = json!({"inputQueueClaims":{(rev.clone()):"tap"},"inputQueueReceipts":{"tap":r},"inputQueue":[v["queued"]]});
+        let params = json!({"queueSourceId":"turn","queueSourceCid":rev,"queueSourceRevision":&rev[4..],"steerTarget":"assistant-active"});
+        let mut row = v["history"].clone();
+        let id = "queue-resend:turn";
+        row["id"] = json!(id);
+        for roost in [false, true] {
+            let owner = Owner {
+                workspace: WorkspaceId("w1".into()),
+                session: SessionId("s1".into()),
+                machine: "m1".into(),
+                user: "u1".into(),
+                roost,
+                owns_input: true,
+            };
+            let probe =
+                |root: &Value, row: Option<&Value>| owner.inspect_transfer(root, &params, id, row);
+            assert_eq!(probe(&root, None), None);
+            assert_eq!(probe(&root, Some(&row)), Some(State::SteerApplied));
+            let mut edited = row.clone();
+            edited["queueRevisionId"] = v["queued"]["revisionId"].clone();
+            assert_eq!(probe(&root, Some(&edited)), None);
+            root["inputQueueReceipts"]["tap"]["expectedTurnId"] = json!("successor");
+            assert_eq!(probe(&root, Some(&row)), None);
+            root["inputQueueReceipts"]["tap"]["expectedTurnId"] = json!("assistant-active");
+        }
+    }
+}

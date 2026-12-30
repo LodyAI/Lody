@@ -377,6 +377,7 @@ async fn dispatch_local_machine_rpc_payload(
     );
     let local_uid = st.user_id_in(&workspace_id.0);
     let caller = if method == "session/get-active-invocation-context"
+        || method == "session/queue-operation"
         || method.starts_with("code-collab/v3-")
     {
         VerifiedPrincipal::LocalHost {
@@ -529,6 +530,7 @@ async fn dispatch_local_machine_rpc_payload(
         | "session/dispatch-turn"
         | "session/cancel"
         | "session/steer"
+        | "session/queue-operation"
         | "session/terminate"
         | "session/edit-and-resend"
         | "session/get-active-invocation-context"

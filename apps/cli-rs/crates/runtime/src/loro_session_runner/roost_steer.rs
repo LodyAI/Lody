@@ -1,5 +1,7 @@
 use super::{LoroSessionRunner, OfferAuthority};
-use crate::kernel_action_exec::{LoroActionStep, SessionSlot, execute_or_classify_loro_action};
+use crate::kernel_action_exec::{
+    InputCallDenied, LoroActionStep, SessionSlot, execute_or_classify_loro_action,
+};
 use lody_app::SessionSteerRpcOutcome;
 use lody_kernel::{
     FrozenTurnInvocation, KernelEvent, SessionPhase, SteerFlightState, SteerOutcome,
@@ -45,15 +47,16 @@ impl LoroSessionRunner {
         session_id: &str,
         invocation: FrozenTurnInvocation,
     ) -> PortResult<SteerVerdict> {
-        self.steer_session_targeted(workspace_id, session_id, invocation, None)
+        self.steer_session_targeted(workspace_id, session_id, invocation, None, None)
             .await
     }
-    async fn steer_session_targeted(
+    pub(super) async fn steer_session_targeted(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
         invocation: FrozenTurnInvocation,
         expected: Option<&str>,
+        owned_attempt: Option<(&str, u64)>,
     ) -> PortResult<SteerVerdict> {
         let targets = self.existing_targets(workspace_id, session_id);
         let Some((_, slot)) = targets.into_iter().next() else {
@@ -70,11 +73,19 @@ impl LoroSessionRunner {
                 let SessionPhase::Running(running) = &guard.state.phase else {
                     return Ok(SteerVerdict::NotApplied);
                 };
-                if !expected_turn_matches_active(
-                    Some(expected),
-                    &running.invocation.turn_id,
-                    guard.active_assistant_id.as_deref(),
-                ) {
+                if guard.ownership_lost
+                    || guard.stopping
+                    || guard.turn_cancel.is_cancelled()
+                    || owned_attempt.is_some_and(|(execution, generation)| {
+                        guard.active_assistant_id.as_deref() != Some(execution)
+                            || running.generation.0 != generation
+                    })
+                    || !expected_turn_matches_active(
+                        Some(expected),
+                        &running.invocation.turn_id,
+                        guard.active_assistant_id.as_deref(),
+                    )
+                {
                     return Ok(SteerVerdict::NotApplied);
                 }
             }
@@ -108,7 +119,7 @@ impl LoroSessionRunner {
                 } => {
                     let res = match &port {
                         Some(p) => {
-                            if is_roost {
+                            if is_roost && owned_attempt.is_none() {
                                 self.record_roost_steer_attempt_started(
                                     workspace_id,
                                     session_id,
@@ -118,12 +129,32 @@ impl LoroSessionRunner {
                             }
                             let p_clone = Arc::clone(p);
                             let prompt = prompt_text.clone();
-                            let out = tokio::task::spawn_blocking(move || p_clone.steer(&prompt))
-                                .await
-                                .map_err(|e| {
-                                    PortError::new(PortErrorKind::Internal, e.to_string())
-                                })?;
-                            if is_roost && matches!(out, Ok(SteerVerdict::NotApplied)) {
+                            let guard = owned_attempt.map(|(_, generation)| {
+                                self.input_call_guard(
+                                    workspace_id,
+                                    session_id,
+                                    &slot,
+                                    &steer_turn_id,
+                                    Some(generation),
+                                )
+                            });
+                            let out = tokio::task::spawn_blocking(move || {
+                                if let Some(check) = guard
+                                    && let Err(reason) = check()
+                                {
+                                    return Ok(match reason {
+                                        InputCallDenied::Canceled => SteerVerdict::NotApplied,
+                                        InputCallDenied::Unverified => SteerVerdict::Unknown,
+                                    });
+                                }
+                                p_clone.steer(&prompt)
+                            })
+                            .await
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                            if is_roost
+                                && owned_attempt.is_none()
+                                && matches!(out, Ok(SteerVerdict::NotApplied))
+                            {
                                 self.clear_dispatched_roost_steer_attempt(
                                     workspace_id,
                                     session_id,
@@ -182,7 +213,10 @@ impl LoroSessionRunner {
                     }
                     if outcome == SteerOutcome::NotApplied {
                         Self::release_rejected_steer_inbox_turn(&slot, &steer_turn_id);
-                    } else if outcome == SteerOutcome::Applied && !is_roost {
+                    } else if outcome == SteerOutcome::Applied
+                        && !is_roost
+                        && owned_attempt.is_none()
+                    {
                         sink.mark_applied_steer(&steer_turn_id).await;
                     }
                 }
@@ -217,6 +251,18 @@ impl LoroSessionRunner {
         let (resolved_ws, meta) = self
             .resolve_steer_workspace_and_meta(workspace_id, session_id)
             .await?;
+        let _steer_guard = self
+            .steer_lock_for(&resolved_ws, session_id)
+            .lock_owned()
+            .await;
+        if let Some(info) = meta.as_ref()
+            && self.reserved_input(&resolved_ws, info, &turn.turn_id)?
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "Input is already owned",
+            ));
+        }
         let is_roost = meta.as_ref().and_then(|m| m.history_backend.as_deref()) == Some("roost");
         if !is_roost {
             if let Some(ref meta_info) = meta
@@ -250,7 +296,13 @@ impl LoroSessionRunner {
                 from_inbox: false,
             };
             let res = self
-                .steer_session_targeted(&resolved_ws, session_id, invocation, expected_turn_id)
+                .steer_session_targeted(
+                    &resolved_ws,
+                    session_id,
+                    invocation,
+                    expected_turn_id,
+                    None,
+                )
                 .await;
             if matches!(res, Ok(SteerVerdict::Applied)) {
                 self.record_applied_steer_config(&resolved_ws, session_id, &turn_for_config);
@@ -267,9 +319,6 @@ impl LoroSessionRunner {
         {
             return Ok(steer_rpc_outcome(false, false, "no-active-turn", None));
         }
-
-        let lock = self.steer_lock_for(&resolved_ws, session_id);
-        let _steer_guard = lock.lock().await;
 
         let slot_snapshot = self.snapshot_slot_for_steer(&resolved_ws, session_id);
         match slot_snapshot {
@@ -426,7 +475,13 @@ impl LoroSessionRunner {
                     from_inbox: false,
                 };
                 match self
-                    .steer_session_targeted(&resolved_ws, session_id, invocation, expected_turn_id)
+                    .steer_session_targeted(
+                        &resolved_ws,
+                        session_id,
+                        invocation,
+                        expected_turn_id,
+                        None,
+                    )
                     .await
                 {
                     Ok(SteerVerdict::Applied) => {
@@ -540,6 +595,9 @@ impl LoroSessionRunner {
         }
         let lock = self.steer_lock_for(&resolved_ws, session_id);
         let _steer_guard = lock.lock().await;
+        if self.reserved_input(&resolved_ws, &meta_info, &turn.turn_id)? {
+            return Ok(());
+        }
         match self.snapshot_slot_for_steer(&resolved_ws, session_id) {
             SlotSteerSnapshot::Preparing { turn_id, .. }
             | SlotSteerSnapshot::Running { turn_id, .. }
@@ -627,6 +685,11 @@ impl LoroSessionRunner {
         session_id: &str,
     ) -> Arc<AsyncMutex<()>> {
         let mut guard = self.steer_locks.lock();
+        // Queue drains use this lock even for sessions that never Steer.
+        // Only the map owns an idle lock. Holders and waiters retain an Arc.
+        if guard.len() >= 64 {
+            guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         Arc::clone(
             guard
                 .entry((workspace_id.0.clone(), session_id.to_string()))

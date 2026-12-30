@@ -216,6 +216,13 @@ impl LoroSessionRunner {
             return;
         }
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+        self.finish_owned_execution(
+            ws,
+            session_id,
+            slot,
+            assistant_id,
+            terminal_status(outcome).0,
+        );
         if outcome == TurnOutcome::Canceled {
             let user_stop = !slot.lock().interrupt_cancel;
             let outcome_ok = sink
@@ -272,6 +279,7 @@ impl LoroSessionRunner {
             slot.lock().resolve_cancel_waiters();
             return;
         }
+        self.finish_owned_execution(ws, session_id, slot, assistant_id, "canceled");
         let user_stop = !slot.lock().interrupt_cancel;
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let outcome_ok = sink
@@ -320,6 +328,7 @@ impl LoroSessionRunner {
             slot.lock().resolve_cancel_waiters();
             return;
         }
+        self.finish_owned_execution(workspace_id, session_id, slot, assistant_id, "failed");
         let persisted =
             finish_loro_simple_failure(sink, &self.deps.clock, turn_id, assistant_id, msg).await;
         let turn_ids = take_settled_turn_ids(slot, turn_id);
@@ -360,6 +369,7 @@ impl LoroSessionRunner {
         };
         let settled_ids = take_settled_turn_ids(slot, turn_id);
         if !ownership_lost && !archived {
+            self.finish_owned_execution(workspace_id, session_id, slot, assistant_id, "failed");
             for tid in &settled_ids {
                 self.record_terminal_turn(workspace_id, session_id, tid, "failed", true);
             }

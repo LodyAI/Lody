@@ -223,6 +223,25 @@ pub(super) fn entries_have_in_flight(entries: &[Value], exclude_turn_id: Option<
     })
 }
 
+/// A guide that lost its original target can follow ordinary pre-submit
+/// routing. Hydration must never retarget it to the next running assistant.
+pub(super) fn guide_target(
+    request: &SendTurnParams,
+    doc: Option<&Value>,
+    roost_turns: &[RawRoostTurn],
+    options: &RoostProjectionOptions,
+) -> Option<String> {
+    if request.guide != Some(true) {
+        return None;
+    }
+    find_active_assistant_turn_id(doc, roost_turns, options).filter(|active| {
+        request
+            .steer_target
+            .as_ref()
+            .is_none_or(|selected| selected == active)
+    })
+}
+
 pub(super) fn find_active_assistant_turn_id(
     doc: Option<&Value>,
     roost_turns: &[RawRoostTurn],
@@ -364,6 +383,12 @@ pub(super) async fn append_mq_turn_doc_cas(
 ) -> PortResult<(Value, bool, bool, bool)> {
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
+        if super::owned_input::offered(&root_val, turn_id) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "input_owner_changed",
+            ));
+        }
         let mq = root_val
             .get("mq")
             .and_then(Value::as_array)
@@ -558,6 +583,126 @@ fn retain_queued_attachments(original: Vec<Value>, retained: &[String]) -> PortR
         .collect())
 }
 
+pub(super) fn edited_queue_body(
+    parsed: &ManageMessageQueueParams,
+    save_extras: &SaveExtras,
+    existing: &Value,
+) -> PortResult<lody_ports::input_queue::QueueBody> {
+    let ManageMessageQueueParams::Save {
+        text,
+        quotes,
+        attachment_blocks,
+        model_id,
+        mode_id,
+        reasoning_effort,
+        reasoning_effort_config_id,
+        config_option_values,
+        agent_role_id,
+        ..
+    } = parsed
+    else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "expected queue edit",
+        ));
+    };
+    if let Some(opts) = config_option_values
+        && let Err(err) = validate_config_option_values(opts)
+    {
+        return Err(PortError::new(PortErrorKind::InvalidInput, err));
+    }
+    let validated_att =
+        normalize_and_validate_attachments(attachment_blocks.as_deref(), None, None, None)
+            .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
+
+    let mut cfg = existing
+        .get("acpSessionConfig")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let quotes_slice = quotes.as_deref().unwrap_or(&[]);
+    let (composed, spans) = append_message_quotes(text.trim(), Vec::new(), quotes_slice);
+    let original_attachments = existing
+        .pointer("/acpSessionConfig/inputBlocks")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) != Some("text"))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut effective_attachments = match &save_extras.retained_ids {
+        Some(retained) => {
+            let mut kept = retain_queued_attachments(original_attachments, retained)?;
+            kept.extend(validated_att);
+            kept
+        }
+        None if validated_att.is_empty() && attachment_blocks.is_none() => original_attachments,
+        None => validated_att,
+    };
+    for blk in &mut effective_attachments {
+        lody_mobile_projection::strip_null_optional_attachment_keys(blk);
+    }
+    lody_mobile_projection::check_attachment_limits(&effective_attachments)
+        .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
+    if composed.is_empty() && effective_attachments.is_empty() {
+        return Err(PortError::new(PortErrorKind::InvalidInput, "empty_message"));
+    }
+    let mut blocks = Vec::new();
+    if !composed.is_empty() {
+        let mut tb = Map::new();
+        tb.insert("type".to_string(), json!("text"));
+        tb.insert("text".to_string(), json!(composed));
+        if !spans.is_empty()
+            && let Ok(spans_val) = serde_json::to_value(&spans)
+        {
+            tb.insert("spans".to_string(), spans_val);
+        }
+        blocks.push(Value::Object(tb));
+    }
+    blocks.extend(effective_attachments.iter().cloned());
+    cfg.insert("prompt".to_string(), Value::String(composed.clone()));
+    cfg.insert("inputBlocks".to_string(), Value::Array(blocks));
+    let current_task = build_queue_task_preview(&composed, &effective_attachments);
+
+    if let Some(role) = agent_role_id {
+        let next_role = role
+            .as_deref()
+            .map(lody_core::js_trim)
+            .filter(|s| !s.is_empty())
+            .map_or(Value::Null, |id| Value::String(id.to_string()));
+        let role_changed = cfg.get("agentRoleId") != Some(&next_role);
+        cfg.insert("agentRoleId".to_string(), next_role.clone());
+        if role_changed || next_role.is_null() {
+            cfg.remove("agentRoleRevision");
+            cfg.remove("agentRoleSnapshot");
+        }
+    }
+    if cfg.get("agentRoleId").is_none_or(Value::is_null) {
+        cfg.remove("agentRoleRevision");
+        cfg.remove("agentRoleSnapshot");
+    }
+    apply_full_run_config(
+        &mut cfg,
+        model_id.as_ref(),
+        mode_id.as_deref(),
+        reasoning_effort.as_ref(),
+        reasoning_effort_config_id.as_deref(),
+        save_extras.fast_mode,
+        save_extras.speed_tier.as_deref(),
+        save_extras.plan_mode,
+        config_option_values.as_ref(),
+    );
+
+    Ok(lody_ports::input_queue::QueueBody {
+        task: current_task,
+        acp_session_config: Value::Object(cfg),
+        user_name: existing["userName"].as_str().map(String::from),
+    })
+}
+
 pub(super) fn plan_mq_mutation(
     parsed: &ManageMessageQueueParams,
     save_extras: &SaveExtras,
@@ -671,126 +816,23 @@ pub(super) fn plan_mq_mutation(
                 None,
             ))
         }
-        ManageMessageQueueParams::Save {
-            item_id,
-            text,
-            quotes,
-            attachment_blocks,
-            model_id,
-            mode_id,
-            reasoning_effort,
-            reasoning_effort_config_id,
-            config_option_values,
-            agent_role_id,
-            ..
-        } => {
+        ManageMessageQueueParams::Save { item_id, .. } => {
             let Some(idx) = find_idx(item_id) else {
                 return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
             };
             let existing = &mq[idx];
-            if let Some(opts) = config_option_values
-                && let Err(err) = validate_config_option_values(opts)
-            {
-                return Err(PortError::new(PortErrorKind::InvalidInput, err));
-            }
-            let validated_att =
-                normalize_and_validate_attachments(attachment_blocks.as_deref(), None, None, None)
-                    .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
-
-            let mut cfg = existing
-                .get("acpSessionConfig")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-
-            let quotes_slice = quotes.as_deref().unwrap_or(&[]);
-            let (composed, spans) = append_message_quotes(text.trim(), Vec::new(), quotes_slice);
-            let original_attachments = existing
-                .pointer("/acpSessionConfig/inputBlocks")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|b| b.get("type").and_then(Value::as_str) != Some("text"))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let mut effective_attachments = match &save_extras.retained_ids {
-                Some(retained) => {
-                    let mut kept = retain_queued_attachments(original_attachments, retained)?;
-                    kept.extend(validated_att);
-                    kept
-                }
-                None if validated_att.is_empty() && attachment_blocks.is_none() => {
-                    original_attachments
-                }
-                None => validated_att,
-            };
-            for blk in &mut effective_attachments {
-                lody_mobile_projection::strip_null_optional_attachment_keys(blk);
-            }
-            lody_mobile_projection::check_attachment_limits(&effective_attachments)
-                .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
-            if composed.is_empty() && effective_attachments.is_empty() {
-                return Err(PortError::new(PortErrorKind::InvalidInput, "empty_message"));
-            }
-            let mut blocks = Vec::new();
-            if !composed.is_empty() {
-                let mut tb = Map::new();
-                tb.insert("type".to_string(), json!("text"));
-                tb.insert("text".to_string(), json!(composed));
-                if !spans.is_empty()
-                    && let Ok(spans_val) = serde_json::to_value(&spans)
-                {
-                    tb.insert("spans".to_string(), spans_val);
-                }
-                blocks.push(Value::Object(tb));
-            }
-            blocks.extend(effective_attachments.iter().cloned());
-            cfg.insert("prompt".to_string(), Value::String(composed.clone()));
-            cfg.insert("inputBlocks".to_string(), Value::Array(blocks));
-            let current_task = build_queue_task_preview(&composed, &effective_attachments);
-
-            if let Some(role) = agent_role_id {
-                let next_role = role
-                    .as_deref()
-                    .map(lody_core::js_trim)
-                    .filter(|s| !s.is_empty())
-                    .map_or(Value::Null, |id| Value::String(id.to_string()));
-                let role_changed = cfg.get("agentRoleId") != Some(&next_role);
-                cfg.insert("agentRoleId".to_string(), next_role.clone());
-                if role_changed || next_role.is_null() {
-                    cfg.remove("agentRoleRevision");
-                    cfg.remove("agentRoleSnapshot");
-                }
-            }
-            if cfg.get("agentRoleId").is_none_or(Value::is_null) {
-                cfg.remove("agentRoleRevision");
-                cfg.remove("agentRoleSnapshot");
-            }
-            apply_full_run_config(
-                &mut cfg,
-                model_id.as_ref(),
-                mode_id.as_deref(),
-                reasoning_effort.as_ref(),
-                reasoning_effort_config_id.as_deref(),
-                save_extras.fast_mode,
-                save_extras.speed_tier.as_deref(),
-                save_extras.plan_mode,
-                config_option_values.as_ref(),
-            );
-
+            let body = edited_queue_body(parsed, save_extras, existing)?;
             Ok((
                 vec![
                     json!({
                         "op": "set",
                         "path": ["mq", idx, "task"],
-                        "value": current_task,
+                        "value": body.task,
                     }),
                     json!({
                         "op": "set",
                         "path": ["mq", idx, "acpSessionConfig"],
-                        "value": Value::Object(cfg),
+                        "value": body.acp_session_config,
                     }),
                     json!({
                         "op": "set",
@@ -1195,6 +1237,33 @@ pub(super) fn map_pre_meta_create_err(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guide_cannot_cross_turns_during_loro_or_roost_hydration() {
+        let request: SendTurnParams = serde_json::from_value(json!({
+            "sessionId":"s","id":"guide-b","guide":true,"steerTarget":"a","text":"steer"
+        }))
+        .unwrap();
+        let opts = RoostProjectionOptions::default();
+        for id in ["a", "newer"] {
+            let entry = json!({"role":"assistant","id":id,"timestamp":"2026-12-18T00:00:00Z",
+                "status":"streaming","finished":false,"items":[]});
+            let request_target = (id == "a").then(|| "a".to_string());
+            let doc = json!({"history":[entry]});
+            assert_eq!(
+                guide_target(&request, Some(&doc), &[], &opts),
+                request_target
+            );
+            let roost:RawRoostTurn=serde_json::from_value(json!({
+                "turnId":"d".repeat(32),"ownerHex":"d".repeat(64),
+                "content":{"lodyHistory":{"version":"1","kind":"message","businessId":id,"segmentId":"primary"},"content":entry}
+            })).unwrap();
+            assert_eq!(
+                guide_target(&request, None, &[roost], &opts),
+                request_target
+            );
+        }
+    }
 
     // Each agent reads question answers only from its own namespace; answers anywhere
     // else are silently ignored and the agent sees an unanswered question.

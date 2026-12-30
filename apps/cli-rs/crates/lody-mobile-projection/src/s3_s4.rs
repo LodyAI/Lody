@@ -154,6 +154,14 @@ pub struct SendTurnParams {
     pub queue: Option<bool>,
     #[serde(default)]
     pub guide: Option<bool>,
+    /// The assistant observed by the composer before any uploads or sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_target: Option<String>,
+    /// Immutable handoff, persisted by the caller before the second invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_revision: Option<String>,
     #[serde(default)]
     pub machine_id: String,
     #[serde(default)]
@@ -226,7 +234,17 @@ pub enum SendTurnResult {
         awaiting_guide: Option<bool>,
     },
     #[serde(rename_all = "camelCase")]
-    Queued { id: String },
+    Queued {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision_id: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Prepared {
+        id: String,
+        owned_request: String,
+        owned_revision: String,
+    },
     #[serde(rename_all = "camelCase")]
     Accepted {
         id: String,
@@ -598,12 +616,20 @@ pub enum RetryPendingInputState {
     Settled,
     NotSaved,
     Terminal,
+    SteerConfirming,
+    SteerApplied,
+    SteerWaiting,
+    SteerRejected,
+    SteerUnknown,
+    DeliveryUnknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RetryPendingInputResult {
     pub state: RetryPendingInputState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

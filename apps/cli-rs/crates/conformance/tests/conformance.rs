@@ -1090,7 +1090,7 @@ mod e2ee_sorbet_ipc_conformance {
             "tampered ExecutionIntentV2 must fail, got {st_intent}"
         );
 
-        // 5. Reject all 10 E2eeLocalOnlyMethod methods over HTTP IPC.
+        // 5. Reject each excluded method on the encrypted feature channel over HTTP IPC.
         for (idx, local_method) in E2EE_LOCAL_ONLY_METHODS.iter().enumerate() {
             let m = local_method.as_str();
             let rid = format!("conf-local-only-{idx}");

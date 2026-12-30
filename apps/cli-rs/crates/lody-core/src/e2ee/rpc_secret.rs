@@ -602,7 +602,8 @@ pub fn agent_config_exchange_context(
     )
 }
 
-/// Same-machine IPC methods that MUST NEVER be admitted on the encrypted remote feature channel.
+/// Methods excluded from the encrypted feature channel. Queue operations require
+/// a plaintext workspace. Dispatch uses a separate, signed path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum E2eeLocalOnlyMethod {
     IosSimulatorAgentControl,
@@ -613,6 +614,7 @@ pub enum E2eeLocalOnlyMethod {
     SessionGetActiveInvocationContext,
     FileResolveLocal,
     SessionDispatchTurn,
+    SessionQueueOperation,
     SessionPreviewEndpointAcquire,
     SessionPreviewEndpointRelease,
     CodeCollabV3Context,
@@ -630,6 +632,7 @@ impl E2eeLocalOnlyMethod {
             Self::SessionGetActiveInvocationContext => "session/get-active-invocation-context",
             Self::FileResolveLocal => "file/resolve-local",
             Self::SessionDispatchTurn => "session/dispatch-turn",
+            Self::SessionQueueOperation => "session/queue-operation",
             Self::SessionPreviewEndpointAcquire => "session/preview-endpoint-acquire",
             Self::SessionPreviewEndpointRelease => "session/preview-endpoint-release",
             Self::CodeCollabV3Context => "code-collab/v3-context",
@@ -637,8 +640,8 @@ impl E2eeLocalOnlyMethod {
     }
 }
 
-/// Exhaustive 11-entry remote denial table (`E2eeLocalOnlyMethod` in `e2ee-rpc.ts`).
-pub const E2EE_LOCAL_ONLY_METHODS: [E2eeLocalOnlyMethod; 11] = [
+/// Encrypted feature denial table (`E2eeLocalOnlyMethod` in `e2ee-rpc.ts`).
+pub const E2EE_LOCAL_ONLY_METHODS: [E2eeLocalOnlyMethod; 12] = [
     E2eeLocalOnlyMethod::IosSimulatorAgentControl,
     E2eeLocalOnlyMethod::AndroidEmulatorAgentControl,
     E2eeLocalOnlyMethod::McpListTools,
@@ -647,12 +650,13 @@ pub const E2EE_LOCAL_ONLY_METHODS: [E2eeLocalOnlyMethod; 11] = [
     E2eeLocalOnlyMethod::SessionGetActiveInvocationContext,
     E2eeLocalOnlyMethod::FileResolveLocal,
     E2eeLocalOnlyMethod::SessionDispatchTurn,
+    E2eeLocalOnlyMethod::SessionQueueOperation,
     E2eeLocalOnlyMethod::SessionPreviewEndpointAcquire,
     E2eeLocalOnlyMethod::SessionPreviewEndpointRelease,
     E2eeLocalOnlyMethod::CodeCollabV3Context,
 ];
 
-/// Returns `true` iff `method` is in the 11-method local-only remote-denial table.
+/// Returns whether the encrypted feature channel explicitly denies this method.
 pub fn is_e2ee_local_only_method(method: &str) -> bool {
     E2EE_LOCAL_ONLY_METHODS.iter().any(|m| m.as_str() == method)
 }
@@ -844,7 +848,7 @@ pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 79] = [
 ];
 
 /// Looks up the policy for an admitted remote E2EE RPC method. Returns `None` (fail-closed)
-/// for all 10 `E2eeLocalOnlyMethod`s and any unknown method.
+/// for every excluded or unknown method.
 pub fn e2ee_rpc_policy(method: &str) -> Option<E2eeRpcPolicy> {
     if is_e2ee_local_only_method(method) {
         return None;
@@ -961,7 +965,7 @@ pub const fn e2ee_code_collab_v3_response_envelope_bytes(
 /// Fail-closed authorization gate for any remote E2EE RPC invocation.
 ///
 /// Rejects:
-/// - All 10 `E2eeLocalOnlyMethod`s (with `Forbidden`),
+/// - All methods in `E2EE_LOCAL_ONLY_METHODS` (with `Forbidden`),
 /// - Unknown methods (with `Forbidden`),
 /// - `ownerOnly` methods invoked by a non-owner (with `Forbidden`),
 /// - `remoteControl` methods when the target does not advertise `e2eeRemoteControl`
@@ -1160,7 +1164,7 @@ mod tests {
 
     #[test]
     fn e2ee_rpc_policies_cover_all_scopes_lanes_and_reject_all_local_only_methods() {
-        assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 11);
+        assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 12);
         assert_eq!(E2EE_RPC_POLICIES.len(), 79);
         assert_eq!(
             e2ee_rpc_policy("machine/memory-repo"),
@@ -1179,6 +1183,7 @@ mod tests {
             Some(SESSION_READ)
         );
         assert_eq!(e2ee_rpc_policy("code-collab/v3-save"), Some(MACHINE_WRITE));
+        assert!(is_e2ee_local_only_method("session/queue-operation"));
         assert!(is_e2ee_local_only_method("code-collab/v3-context"));
         assert!(!is_e2ee_local_only_method("code-collab/v3-save"));
         assert!(!is_code_collab_v3_e2ee_method("code-collab/v3-context"));
@@ -1204,7 +1209,7 @@ mod tests {
             Some(E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES + 2)
         );
 
-        // Verify all 10 local-only methods are unique and fail-closed on remote RPC.
+        // All exclusions must be unique and fail closed on encrypted RPC.
         let mut local_names = BTreeSet::new();
         for local in E2EE_LOCAL_ONLY_METHODS {
             let name = local.as_str();

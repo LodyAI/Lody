@@ -916,6 +916,7 @@ impl LodyClientRuntime {
             }
             "capabilities" => {
                 let result = RuntimeCapabilitiesResult {
+                    session_input_protocol: 1,
                     engine: RUNTIME_ENGINE_NAME.to_string(),
                     protocol_version: RUNTIME_PROTOCOL_VERSION,
                     methods: supported_methods(),

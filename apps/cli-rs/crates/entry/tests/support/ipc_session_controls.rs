@@ -414,7 +414,7 @@ async fn machine_rpc_session_fork_round_trips_the_fork_response_envelope() {
 }
 
 #[tokio::test]
-async fn machine_rpc_serves_session_terminate_and_edit_and_resend() {
+async fn machine_rpc_preserves_session_controls_and_binds_queue_authority() {
     use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
 
     struct ControlService;
@@ -433,12 +433,17 @@ async fn machine_rpc_serves_session_terminate_and_edit_and_resend() {
         }
         fn verified_session_control(
             &self,
-            _: &VerifiedPrincipal,
+            principal: &VerifiedPrincipal,
             workspace_id: &lody_app::WorkspaceId,
             method: &str,
             params: Value,
         ) -> PortResult<Value> {
-            Ok(json!([workspace_id.0, method, params]))
+            Ok(json!([
+                workspace_id.0,
+                method,
+                params,
+                principal.effective_user_id().map(|id| &id.0)
+            ]))
         }
     }
 
@@ -463,12 +468,25 @@ async fn machine_rpc_serves_session_terminate_and_edit_and_resend() {
     });
     let mut headers = HeaderMap::new();
     headers.insert(IPC_TOKEN_HEADER, "tok".parse().expect("header"));
-    for method in ["session/terminate", "session/edit-and-resend"] {
+    for (method, bound) in [
+        ("session/terminate", "s1"),
+        ("session/edit-and-resend", "s1"),
+        ("session/queue-operation", "s1"),
+        ("session/queue-operation", "s2"),
+    ] {
+        let params = if method == "session/queue-operation" {
+            // A supplied userId must never become the principal.
+            json!({"sessionId":"s1","userId":"another","machineId":"m-local",
+                "operationId":"resolve:q","command":{"action":"resolveEnqueue","inputId":"q"}})
+        } else {
+            json!({"sessionId":"s1"})
+        };
         let raw_body = serde_json::to_vec(&json!({
             "machineId": "m-local",
             "workspaceId": "ws-control",
             "method": method,
-            "params": { "sessionId": "s1" },
+            "ownerSessionId": bound,
+            "params": params,
         }))
         .expect("serialize request");
         let resp = crate::machine_rpc_ipc::handle_machine_rpc(
@@ -478,6 +496,10 @@ async fn machine_rpc_serves_session_terminate_and_edit_and_resend() {
         )
         .await
         .into_response();
+        if bound != "s1" {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            continue;
+        }
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .expect("body");
@@ -485,7 +507,7 @@ async fn machine_rpc_serves_session_terminate_and_edit_and_resend() {
         assert_eq!(body["ok"], true, "{body}");
         assert_eq!(
             body["result"],
-            json!(["ws-control", method, { "sessionId": "s1" }])
+            json!(["ws-control", method, params, "u-local"])
         );
     }
 }

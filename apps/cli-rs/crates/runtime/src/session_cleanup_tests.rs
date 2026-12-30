@@ -90,6 +90,7 @@ impl AcpSessionPort for RecordingPort {
 struct FakeMetaDataPlane {
     sessions: Mutex<BTreeMap<(String, String), serde_json::Map<String, Value>>>,
     deleted: Mutex<BTreeMap<(String, String), serde_json::Map<String, Value>>>,
+    snapshot: Mutex<Option<MachineSessionLifecycleScan>>,
 }
 
 impl FakeMetaDataPlane {
@@ -238,6 +239,9 @@ impl DataPlaneSyncPort for FakeMetaDataPlane {
         ws: &WorkspaceId,
         machine_id: &str,
     ) -> PortResult<MachineSessionLifecycleScan> {
+        if let Some(scan) = self.snapshot.lock().take() {
+            return Ok(scan);
+        }
         let active = self.list_machine_sessions_needing_dispatch(ws, machine_id)?;
         let tombstoned = self
             .deleted
@@ -416,6 +420,67 @@ async fn archive_via_meta_closes_terminals_preview_and_agent_even_without_slot()
     );
     assert!(!h.runner.has_session(&ws, "s-with-slot"));
     assert_eq!(port.terminate_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_meta_scan_started_before_session_creation_keeps_the_new_owners_input()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness();
+    let ws = WorkspaceId("ws".into());
+    let sid = "new-session";
+    // The workspace scan captures an empty list. Before its result is
+    // processed, a new local Session accepts a turn behind a busy drain.
+    let empty = || MachineSessionLifecycleScan {
+        active: vec![],
+        tombstoned: vec![],
+    };
+    *h.dp.snapshot.lock() = Some(empty());
+    h.dp.set_session(&ws.0, sid, json!({"machineId":"m1","userId":"u1"}));
+    install_warm_slot(&h.runner, &ws, sid, RecordingPort::new(), Some("running")).await;
+    let slot = h.runner.slot_for(&ws, sid);
+    slot.lock().set_drain_active(true);
+    let next = serde_json::from_value(json!({
+        "turnId":"next", "userId":"u1", "prompt":"second", "status":"pending", "configOptionValues":{}
+    }))?;
+    let accepted = h.runner.offer_rpc_turn(&ws, sid, next)?;
+    assert_eq!(accepted, "accepted");
+    h.runner
+        .handle_room_changed(ws.clone(), DataPlaneRoom::Meta)
+        .await;
+    assert!(h.runner.has_rpc_pending_turn(&ws.0, sid));
+    assert!(!slot.lock().turn_cancel.is_cancelled());
+    assert!(h.pty.closed_sessions.lock().is_empty());
+
+    // Repeat after the owner has been observed by a full scan. Changing
+    // the owning account in a point read must still revoke this work.
+    h.runner
+        .handle_room_changed(ws.clone(), DataPlaneRoom::Meta)
+        .await;
+    *h.dp.snapshot.lock() = Some(empty());
+    h.runner
+        .handle_room_changed(ws.clone(), DataPlaneRoom::Meta)
+        .await;
+    assert!(h.runner.has_rpc_pending_turn(&ws.0, sid));
+    assert!(!slot.lock().turn_cancel.is_cancelled());
+    slot.lock().set_drain_active(false);
+    *h.dp.snapshot.lock() = Some(empty());
+    h.dp.set_session(&ws.0, sid, json!({"machineId":"m1","userId":"u2"}));
+    h.runner
+        .handle_room_changed(ws.clone(), DataPlaneRoom::Meta)
+        .await;
+    // A queued rescan may already have created a slot for the new owner.
+    // The old provider and the accepted offer cannot move to that slot.
+    assert!(!h.runner.has_rpc_pending_turn(&ws.0, sid));
+    assert!(
+        h.runner
+            .slots
+            .lock()
+            .get(&(ws.0.clone(), sid.to_owned()))
+            .is_none_or(|current| !Arc::ptr_eq(current, &slot))
+    );
+    assert!(slot.lock().turn_cancel.is_cancelled());
+    assert!(h.pty.closed_sessions.lock().iter().any(|id| id == sid));
+    Ok(())
 }
 
 #[tokio::test]
