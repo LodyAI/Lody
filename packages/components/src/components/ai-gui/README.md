@@ -74,7 +74,15 @@ the reasoning behind those rules.
   `message-quote-markdown.ts`, `message-quote-navigation.ts`, and `markdown-table.tsx`.
   GitHub reference chips pair their body and localized `aria-label` structurally
   through `useGitHubReferenceChip` rather than emitting an inline visually-hidden
-  text node. See the
+  text node. A pull request chip takes the shared status icon, colour and label
+  (`getGitHostPresentation`) once its status is known; otherwise it keeps the plain
+  icon and stays an ordinary link. Chips only declare their PR in
+  `lib/pull-request-link-status.ts`. One `PullRequestLinkStatusHost` in the workspace
+  layout answers for all of them: from Session metadata where a visible Session
+  tracks the PR, else through `useRepoPullRequests`, which reads hosted repositories
+  by number in one batch and machine or public ones from their recent and open lists
+  (an older merged or closed PR there keeps the plain icon). Read-only shares mount no
+  host and ask nothing. See the
   [selection copy decision](../../../../../.agents/notes/implemented/feature/2026-12-22-markdown-selection-copy.md).
   `markdown-code-block.tsx` owns fenced
   blocks, wrap, and Markdown-fence preview (`markdown-code-highlight.ts` the Highlights

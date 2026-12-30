@@ -6422,7 +6422,6 @@ function WorkspaceChatLanding({
   const { expand: expandSkillMentionsForPrompt } = useMentionPromptExpansion({
     source: mentionSource,
     skillAgent,
-    promptValue: prompt,
     botMentionScope: 'direct',
   });
   const promptPlaceholder = t(

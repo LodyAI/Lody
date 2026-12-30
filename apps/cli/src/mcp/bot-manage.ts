@@ -182,7 +182,7 @@ export const BotManageToolInputSchema = z
       .enum(['private', 'workspace'])
       .optional()
       .describe(
-        'private (default on create): only the owner can discover and chat; workspace: teammates in this workspace can chat with this Specialist Bot in isolated sessions.'
+        'private (default on create): only the owner can discover and chat; workspace: teammates in this workspace share this Specialist Bot’s single conversation thread.'
       ),
     machineId: z
       .string()
@@ -328,6 +328,7 @@ export function formatWorkspaceBotForMcp(
   }
 ) {
   const isOwner = bot.ownerUserId === options.requesterUserId;
+  const canDirectChat = canDirectChatWorkspaceBot(bot, options.requesterUserId);
   return {
     botId: bot.id,
     botKind: bot.kind,
@@ -335,11 +336,11 @@ export function formatWorkspaceBotForMcp(
     ...(options.includeCatalogFlags
       ? {
           isOwner,
-          canDirectChat: canDirectChatWorkspaceBot(bot, options.requesterUserId),
+          canDirectChat,
           requiresApproval: !isOwner && bot.kind === 'primary',
         }
       : {}),
-    ...(isOwner && bot.activeSessionId ? { sessionId: bot.activeSessionId } : {}),
+    ...(canDirectChat && bot.activeSessionId ? { sessionId: bot.activeSessionId } : {}),
     name: bot.name,
     ...(bot.description ? { description: bot.description } : {}),
     visibility: bot.visibility,
@@ -352,7 +353,7 @@ export function formatWorkspaceBotForMcp(
     ...(options.includeCatalogFlags
       ? {
           isCurrent: Boolean(
-            isOwner &&
+            canDirectChat &&
             options.currentSessionId &&
             bot.activeSessionId &&
             bot.activeSessionId === options.currentSessionId

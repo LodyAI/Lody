@@ -1307,7 +1307,7 @@ export function SpecialistBotDialog({
           <span {...stylex.props(styles.visibilityCardDesc)}>
             {t(
               'bot.specialist.visibilityWorkspaceHint',
-              'Visible under Team Bots for teammates. Each member gets their own private chat.'
+              'Visible under Team Bots for teammates. Everyone shares the same conversation thread.'
             )}
           </span>
         </button>
