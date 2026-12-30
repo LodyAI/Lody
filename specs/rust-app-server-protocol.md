@@ -34,6 +34,8 @@ This document specifies interactions between clients and the personal Rust app-s
 
 [Demand-driven views](rust-app-server-views.md#1-requirements-and-scope) specifies paging, memory limits and Code Collab V3 for every read. [Workspace plugins](workspace-plugins.md#1-requirements-and-scope) specifies packages, Services and Agent Tools. Both use the identity, authorization and recovery rules in this document.
 
+The [implementation and migration DAG](../.agents/notes/proposed/architecture/2026-12-30-rust-app-server-migration.md) for all three documents identifies parallel work, per-scope cutover prerequisites and evidence for retiring old entries.
+
 The sections below specify intended behavior. “Must” and “must not” state requirements. “May” indicates a choice. Examples illustrate rules and acceptance scenarios test them. [§A Implementation gaps and references](#a-implementation-gaps-and-references) records implementation gaps. **The standalone Web cutover still needs a product decision** under [§6.8](#68-standalone-web-cutover).
 
 ## 2. System model

@@ -34,6 +34,8 @@ Translation: current
 
 [按需视图](rust-app-server-views.zh.md#1-总体需求与范围)规定所有读取的分页、内存和 Code Collab V3 约束。[工作区插件](workspace-plugins.zh.md#1-总体需求与范围)规定包、Service 与 Agent Tools 的边界。两份分册均沿用本文的身份、授权和恢复规则。
 
+三份协议的[实施与迁移 DAG](../.agents/notes/proposed/architecture/2026-12-30-rust-app-server-migration.zh.md)列出可并行的工作、逐项切换的前置条件与旧入口退役的依据。
+
 正文描述目标行为。“必须”和“禁止”表示实现要求，“可以”表示允许的选择。示例只帮助理解，验收场景用于检查要求。附录列出现状与差距。**独立 Web 的切换条件仍需产品确认**，见 [§6.8](#68-独立-web-的切换条件)。
 
 ## 2. 系统模型
