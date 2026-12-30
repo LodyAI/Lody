@@ -52,6 +52,7 @@
  */
 
 import type { MessageContent, SessionImagePayload, ToolCallContent } from './ai';
+import { stripAssistantDirectives } from './assistant-directives';
 import {
   formatCommentReferenceForPrompt,
   formatVisualAnnotationReferenceForPrompt,
@@ -121,13 +122,18 @@ export function collectConversationMessages(history: SessionHistoryInput[]): Con
     const rawSpans: MessageTextSpan[] = [];
     const images: SessionImagePayload[] = [];
     for (const item of (entry.items ?? []) as MessageContent[]) {
-      if (item.type === 'text' && item.text?.trim()) {
+      if (item.type === 'text' && typeof item.text === 'string') {
+        const text = entry.role === 'assistant' ? stripAssistantDirectives(item.text) : item.text;
+        if (!text.trim()) continue;
         if (joined) {
           joined += '\n\n';
         }
         const offset = joined.length;
-        joined += item.text;
-        const itemSpans = sanitizeMessageTextSpans(item.text, (item as { spans?: unknown }).spans);
+        joined += text;
+        const itemSpans =
+          text === item.text
+            ? sanitizeMessageTextSpans(text, (item as { spans?: unknown }).spans)
+            : undefined;
         if (itemSpans) {
           for (const span of itemSpans) {
             rawSpans.push({
@@ -1095,7 +1101,11 @@ export function buildConversationMarkdown(
     ...entry,
     items: (entry.items ?? []).map((item) => {
       if ((item.type === 'text' || item.type === 'thought') && typeof item.text === 'string') {
-        return { ...item, text: normalizeSessionLinksForExport(item.text, options.workspaceId) };
+        const text =
+          entry.role === 'assistant' && item.type === 'text'
+            ? stripAssistantDirectives(item.text)
+            : item.text;
+        return { ...item, text: normalizeSessionLinksForExport(text, options.workspaceId) };
       }
       if (item.type === 'proposed_plan' && typeof item.markdown === 'string') {
         return {

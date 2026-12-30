@@ -3,6 +3,7 @@ import {
   displayItemHints,
   applyTextRewrites,
   sanitizeMessageTextSpans,
+  stripAssistantDirectives,
   type MessageContent,
   type MessageTextSpan,
   type MessageTextSpanKind,
@@ -24,20 +25,30 @@ export const USER_TEXT_RENDER_CHAR_LIMIT = 900;
 // button must pick it up to stay consistent with every other message's copy
 // action (a plan-only message would otherwise show no footer copy button).
 // Extend the dispatch here when another content variant carries copyable text.
-const getCopyableItemText = (content: MessageContent): string =>
-  content.type === 'text' ? content.text : content.type === 'proposed_plan' ? content.markdown : '';
+const getCopyableItemText = (content: MessageContent, stripDirectives = false): string => {
+  if (content.type === 'text') {
+    return stripDirectives ? stripAssistantDirectives(content.text) : content.text;
+  }
+  return content.type === 'proposed_plan' ? content.markdown : '';
+};
 
 // The footer only needs to know whether the action is available. Assemble
 // the complete, ordered text on the copy gesture, including folded prose.
-export const hasCopyableProse = (items: readonly MessageContent[]) =>
-  items.some((item) => getCopyableItemText(item).trim().length > 0);
+export const hasCopyableProse = (
+  items: readonly MessageContent[],
+  options?: { stripDirectives?: boolean }
+) => items.some((item) => getCopyableItemText(item, options?.stripDirectives).trim().length > 0);
 
-function readCopyText(item: MessageContent) {
+function readCopyText(item: MessageContent, stripDirectives = false) {
   if (item.type !== 'text' && item.type !== 'proposed_plan') return '';
-  return displayItemHints(item)?.readForCopy?.() ?? getCopyableItemText(item);
+  const raw = displayItemHints(item)?.readForCopy?.() ?? getCopyableItemText(item);
+  return stripDirectives && item.type === 'text' ? stripAssistantDirectives(raw) : raw;
 }
 
-export const getTextContentFromMessageItems = (items: MessageContent[]): string => {
+export const getTextContentFromMessageItems = (
+  items: MessageContent[],
+  options?: { stripDirectives?: boolean }
+): string => {
   const coordinatorBodies = items
     .filter(
       (item): item is Extract<MessageContent, { type: 'bot_message' }> =>
@@ -46,14 +57,19 @@ export const getTextContentFromMessageItems = (items: MessageContent[]): string 
     .map((item) => item.body.trim())
     .filter((text) => text.length > 0);
   if (coordinatorBodies.length > 0) return coordinatorBodies.join('\n\n');
+  const stripDirectives = options?.stripDirectives === true;
   return items
-    .map(readCopyText)
+    .map((item) => readCopyText(item, stripDirectives))
     .filter((text) => text.trim().length > 0)
     .join('\n\n');
 };
 
-export async function collectReplyText(items: MessageContent[]): Promise<string> {
+export async function collectReplyText(
+  items: MessageContent[],
+  options?: { stripDirectives?: boolean }
+): Promise<string> {
   const parts: string[] = [];
+  const stripDirectives = options?.stripDirectives === true;
   // A display getter can go empty after disposal or see a newer revision.
   // Validate across yields before handing any data to the clipboard.
   let watch: { validate(): void; dispose(): void } | undefined;
@@ -61,7 +77,7 @@ export async function collectReplyText(items: MessageContent[]): Promise<string>
     let started = performance.now();
     for (const item of items) {
       watch ??= displayItemHints(item)?.watchCopy?.();
-      const text = readCopyText(item);
+      const text = readCopyText(item, stripDirectives);
       if (text.trim()) parts.push(text);
       if (performance.now() - started >= 4) {
         await yieldConversationWork();

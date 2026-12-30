@@ -1,4 +1,5 @@
 import type { MessageContent } from './ai';
+import { ASSISTANT_DIRECTIVE_SCAN_TAIL, stripAssistantDirectives } from './assistant-directives';
 import { LODY_INTERNAL_PROMPT_SCAN_TAIL, sanitizeLodyInternalInstructions } from './goal';
 import { isDraft, original } from 'immer';
 
@@ -50,7 +51,16 @@ type TextAnalysis = {
   tail: string;
 };
 const textAnalysis = new WeakMap<object, TextAnalysis>();
-const textTailLength = Math.max(4096, LODY_INTERNAL_PROMPT_SCAN_TAIL, '<proposed_plan>'.length - 1);
+const textTailLength = Math.max(
+  4096,
+  LODY_INTERNAL_PROMPT_SCAN_TAIL,
+  ASSISTANT_DIRECTIVE_SCAN_TAIL,
+  '<proposed_plan>'.length - 1
+);
+const sanitizeStreamText = (kind: StreamText['type'], text: string): string => {
+  const withoutInternal = sanitizeLodyInternalInstructions(text);
+  return kind === 'text' ? stripAssistantDirectives(withoutInternal) : withoutInternal;
+};
 const containsAssistantTags = (text: string) =>
   text.includes('<thinking>') || text.includes('<proposed_plan>');
 const containsClosingTags = (text: string) =>
@@ -61,7 +71,7 @@ const analyzeText = (item: StreamText): TextAnalysis => {
   if (cached?.source === item.text) return cached;
   const analysis = {
     source: item.text,
-    clean: sanitizeLodyInternalInstructions(item.text) === item.text,
+    clean: sanitizeStreamText(item.type, item.text) === item.text,
     tags: containsAssistantTags(item.text),
     closes: containsClosingTags(item.text),
     tail: item.text.slice(-textTailLength),
@@ -78,7 +88,7 @@ export const mergeHistoryStreamText = (item: StreamText, delta: string) => {
     const stored = item.text as string;
     const merged =
       !stored || delta.startsWith(stored) ? delta : stored + streamChunkSuffix(stored, delta);
-    return { item: { ...item, text: sanitizeLodyInternalInstructions(merged) }, suffix: undefined };
+    return { item: { ...item, text: sanitizeStreamText(item.type, merged) }, suffix: undefined };
   }
   const prior = analyzeText(item);
   const suffix = streamChunkSuffix(item.text, delta, prior?.tail);
@@ -88,8 +98,8 @@ export const mergeHistoryStreamText = (item: StreamText, delta: string) => {
     prior !== undefined &&
     boundary !== undefined &&
     prior.clean &&
-    sanitizeLodyInternalInstructions(boundary) === boundary;
-  const text = clean ? merged : sanitizeLodyInternalInstructions(merged);
+    sanitizeStreamText(item.type, boundary) === boundary;
+  const text = clean ? merged : sanitizeStreamText(item.type, merged);
   const next: StreamText = { ...item, text };
   if (clean && prior && boundary !== undefined)
     textAnalysis.set(next, {

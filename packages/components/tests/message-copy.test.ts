@@ -7,9 +7,11 @@ import {
 import { buildPastedTextRewrites } from '../src/lib/pasted-text-draft';
 import { describe, expect, it } from 'vitest';
 import {
+  collectReplyText,
   getCopyTextFromMessageItems,
   getTextContentFromMessageItems,
   getMessageQuoteEditDraft,
+  hasCopyableProse,
   USER_TEXT_RENDER_CHAR_LIMIT,
   getUserTextRenderSlice,
 } from '../src/components/ai-gui/message-copy';
@@ -99,6 +101,31 @@ describe('message-copy', () => {
         spans: [{ start: 6, end: 26, kind: 'pasted_text', label: 'Pasted 4,182 chars' }],
       };
       expect(getCopyTextFromMessageItems([pasted])).toBe('here: the whole pasted log');
+    });
+
+    it('strips browser-complete directives for assistant copy while preserving user prompts', async () => {
+      const directiveOnly: MessageContent[] = [
+        text('::browser-complete{title="Checked Claude folder alignment"}'),
+      ];
+      const glued: MessageContent[] = [
+        text(
+          '::browser-complete{title="Saved Claude desktop screenshot"}Claude 的实机截图已保存。'
+        ),
+      ];
+
+      expect(hasCopyableProse(directiveOnly, { stripDirectives: true })).toBe(false);
+      expect(getTextContentFromMessageItems(glued, { stripDirectives: true })).toBe(
+        'Claude 的实机截图已保存。'
+      );
+      await expect(collectReplyText(glued, { stripDirectives: true })).resolves.toBe(
+        'Claude 的实机截图已保存。'
+      );
+
+      // Default (user edit/recall) preserves raw directive text verbatim.
+      expect(hasCopyableProse(directiveOnly)).toBe(true);
+      expect(getTextContentFromMessageItems(glued)).toBe(
+        '::browser-complete{title="Saved Claude desktop screenshot"}Claude 的实机截图已保存。'
+      );
     });
   });
 });

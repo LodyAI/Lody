@@ -11,6 +11,7 @@
  */
 
 import type { MessageContent, ToolCallContent, ResumeFromExternalChatHistoryMeta } from './ai';
+import { stripAssistantDirectives } from './assistant-directives';
 import type { SessionHistoryInput } from './schema';
 import { describeForkedConversationForReplay } from './forked-conversation';
 import { isAgentSwitchedEntry } from './session-agent-switch';
@@ -254,10 +255,17 @@ function extractTextFromToolCall(
   return parts.length > 0 ? parts.join('\n') : null;
 }
 
-function extractTextFromItem(item: MessageContent, pass: GenerationPass): string | null {
+function extractTextFromItem(
+  item: MessageContent,
+  pass: GenerationPass,
+  role?: 'user' | 'assistant'
+): string | null {
   switch (item.type) {
-    case 'text':
-      return item.text;
+    case 'text': {
+      if (role !== 'assistant') return item.text;
+      const stripped = stripAssistantDirectives(item.text);
+      return stripped.length > 0 ? stripped : null;
+    }
     case 'bot_message': {
       const parts: string[] = [];
       if (item.body.trim()) parts.push(item.body);
@@ -785,7 +793,7 @@ function extractAgentSwitchRawParts(
       continue;
     }
 
-    const text = extractTextFromItem(item, prosePass);
+    const text = extractTextFromItem(item, prosePass, entry.role);
     if (text && text.trim().length > 0) proseParts.push(text);
   }
 
@@ -1025,7 +1033,7 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
       for (const candidate of candidates) {
         let parts = 0;
         for (const item of entry.items ?? []) {
-          const text = extractTextFromItem(item as MessageContent, candidate.pass);
+          const text = extractTextFromItem(item as MessageContent, candidate.pass, entry.role);
           if (!text) continue;
           append(candidate, parts ? '\n\n' : entry.role === 'user' ? '[User]\n' : '[Assistant]\n');
           append(candidate, text);

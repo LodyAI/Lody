@@ -2,7 +2,7 @@ import { cn } from '@lody/views/lib/cn';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowUpRight, MessageSquareReply } from 'lucide-react';
-import type { SessionId } from '@lody/shared';
+import { stripAssistantDirectives, type SessionId } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
 import type { TokensFromVarGroup } from '@stylexjs/stylex/lib/types/StyleXTypes';
 
@@ -255,7 +255,10 @@ export function OperationReplyCard(props: OperationReplyCardProps) {
   const { t } = useTranslation();
   const title = useOperationTargetTitle(sessionId, fallbackTitle);
   const [open, setOpen] = useState(false);
-  const reply = props.status === 'succeeded' ? props.reply?.trim() : undefined;
+  const reply =
+    props.status === 'succeeded' && props.reply
+      ? stripAssistantDirectives(props.reply).trim() || undefined
+      : undefined;
   const opening = reply ? replyOpening(reply) : '';
   const failed = props.status === 'failed';
 

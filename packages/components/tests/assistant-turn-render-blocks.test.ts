@@ -523,5 +523,26 @@ describe('assistant-message-render-items', () => {
         entry: { content: { type: 'text', text: 'Done' }, itemIndex: 1 },
       });
     });
+
+    it('drops persisted standalone browser-complete commentary items while keeping prose and code examples', () => {
+      const items: MessageContent[] = [
+        {
+          type: 'text',
+          text: '::browser-complete{title="Checked Claude folder alignment"}',
+          messagePhase: 'commentary',
+        },
+        {
+          type: 'text',
+          text: '::browser-complete{title="Saved Claude desktop screenshot"}Claude 的实机截图已保存。',
+          messagePhase: 'commentary',
+        },
+        {
+          type: 'text',
+          text: '`::browser-complete{title="Quoted example"}`',
+        },
+      ];
+      const entries = buildAssistantMessageRenderItems(items);
+      expect(entries.map((entry) => entry.itemIndex)).toEqual([1, 2]);
+    });
   });
 });

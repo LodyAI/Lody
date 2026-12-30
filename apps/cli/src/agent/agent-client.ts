@@ -22,7 +22,9 @@ import {
 } from 'acp-extension-core';
 import {
   ACPSessionId,
+  AssistantDirectiveStream,
   MODEL_THOUGHT_LEVEL_META_KEY,
+  parseLodyMessagePhase,
   type MachineId,
   type AcpConfigOptionValue,
   type AcpCommandSummary,
@@ -727,6 +729,13 @@ export class AgentClient {
   private readonly sessionRuntime: AgentSessionRuntimeLegacy;
   private readonly codexRetryTracker: V1CodexRetryTracker;
   private readonly antigravityPlanTracker = new V1AntigravityPlanTracker();
+  private readonly assistantDirectiveStream = new AssistantDirectiveStream();
+  private bufferedDirectiveChunk: {
+    readonly sessionId: acp.SessionId;
+    readonly messageId?: string;
+    readonly phase?: 'commentary' | 'final_answer';
+    readonly meta?: Record<string, unknown> | null;
+  } | null = null;
   logger: Logger;
   private readonly terminalManager: TerminalManager;
   private readonly terminalEnabled: boolean;
@@ -802,13 +811,70 @@ export class AgentClient {
     });
     this.codexRetryTracker = new V1CodexRetryTracker(
       () => this.isCodexAgent(),
-      (synthetic) => this.options.onUpdateMessage(synthetic)
+      (synthetic) => this.emitSessionUpdate(synthetic)
     );
+  }
+
+  private flushAssistantDirectiveStream(): void {
+    const rest = this.assistantDirectiveStream.flush();
+    const meta = this.bufferedDirectiveChunk;
+    this.bufferedDirectiveChunk = null;
+    if (!rest || !meta) return;
+    this.options.onUpdateMessage({
+      sessionId: meta.sessionId,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: rest },
+        ...(meta.messageId !== undefined ? { messageId: meta.messageId } : {}),
+        ...(meta.meta !== undefined ? { _meta: meta.meta } : {}),
+      },
+    } as AcpSessionNotification);
+  }
+
+  private emitSessionUpdate(notification: AcpSessionNotification): void {
+    const { update } = notification;
+    if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
+      const messageId =
+        'messageId' in update && typeof update.messageId === 'string'
+          ? update.messageId
+          : undefined;
+      const phase = parseLodyMessagePhase(update._meta);
+      const prev = this.bufferedDirectiveChunk;
+      if (
+        prev &&
+        (prev.sessionId !== notification.sessionId ||
+          prev.messageId !== messageId ||
+          prev.phase !== phase)
+      ) {
+        this.flushAssistantDirectiveStream();
+      }
+      this.bufferedDirectiveChunk = {
+        sessionId: notification.sessionId,
+        messageId,
+        phase,
+        meta: update._meta,
+      };
+      const filtered = this.assistantDirectiveStream.push(update.content.text);
+      if (filtered.length === 0) return;
+      this.options.onUpdateMessage({
+        ...notification,
+        update: {
+          ...update,
+          content: { ...update.content, text: filtered },
+        },
+      });
+      return;
+    }
+
+    this.flushAssistantDirectiveStream();
+    this.options.onUpdateMessage(notification);
   }
 
   private disposeActiveTransport(): void {
     this.notifiedNativeWork = null;
     this.inFlightConfigSeqs.clear();
+    this.assistantDirectiveStream.reset();
+    this.bufferedDirectiveChunk = null;
     if (this.transport.kind === 'disconnected') return;
     const prev = this.transport;
     this.transport = { kind: 'disconnected' };
@@ -1324,7 +1390,7 @@ export class AgentClient {
         }
       }
 
-      this.options.onUpdateMessage(notification);
+      this.emitSessionUpdate(notification);
       return;
     } finally {
       this.inFlightConfigSeqs.delete(seq);
@@ -1731,7 +1797,7 @@ export class AgentClient {
             continue;
           }
         }
-        this.options.onUpdateMessage(notification);
+        this.emitSessionUpdate(notification);
       }
     } finally {
       this.inFlightConfigSeqs.delete(seq);
@@ -3772,6 +3838,7 @@ export class AgentClient {
       span.fail(error);
       throw error;
     } finally {
+      this.flushAssistantDirectiveStream();
       this.codexRetryTracker.completeActive();
     }
   }

@@ -1,4 +1,8 @@
-import { displayItemHints } from '@lody/shared';
+import {
+  displayItemHints,
+  MAX_ASSISTANT_DIRECTIVE_LENGTH,
+  stripAssistantDirectives,
+} from '@lody/shared';
 import type { MessageContent } from '@lody/shared';
 
 type AssistantMessageRenderSeed = {
@@ -21,6 +25,16 @@ const isHiddenCompletedActivity = (item: MessageContent): boolean =>
 const isBlankThoughtItem = (item: MessageContent): boolean =>
   item.type === 'thought' &&
   (displayItemHints(item)?.blankThought ?? item.text.trim().length === 0);
+
+const isDirectiveOnlyAssistantTextItem = (item: MessageContent): boolean => {
+  if (item.type !== 'text') return false;
+  const proseLength = displayItemHints(item)?.proseLength?.();
+  if (proseLength !== undefined && proseLength > MAX_ASSISTANT_DIRECTIVE_LENGTH) return false;
+  return (
+    item.text.includes('browser-complete') &&
+    stripAssistantDirectives(item.text).trim().length === 0
+  );
+};
 
 const withDisplayIndexes = (
   items: readonly AssistantMessageRenderSeed[]
@@ -49,7 +63,10 @@ export const buildAssistantMessageRenderItems = (
   items: readonly MessageContent[]
 ): AssistantMessageRenderItem[] => {
   const visibleItems = items.flatMap((content, itemIndex) =>
-    isSubagentTaskItem(content) || isHiddenCompletedActivity(content) || isBlankThoughtItem(content)
+    isSubagentTaskItem(content) ||
+    isHiddenCompletedActivity(content) ||
+    isBlankThoughtItem(content) ||
+    isDirectiveOnlyAssistantTextItem(content)
       ? []
       : [{ content, itemIndex }]
   );
