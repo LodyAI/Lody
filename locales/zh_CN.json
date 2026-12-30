@@ -6812,6 +6812,8 @@
   "sessions.permission.position": "{{index}}/{{total}}",
   "sessions.permission.previous": "上一个请求",
   "sessions.permission.next": "下一个请求",
+  "sessions.permission.unavailable": "无法从 Agent 加载请求。",
+  "sessions.permission.checking": "正在等待 Agent 的请求…",
   "sessions.permission.stop": "停止 Agent",
   "sessions.permission.sendFailed": "回答没有送达 Agent，请重试。",
   "sessions.permission.connecting": "正在连接工作区…",

@@ -40,12 +40,7 @@ The [live-status guide](../../../docs/sessions-live-status.md) owns current beha
 Tests exercise Core-form parsing, real question-card selection/cancellation and
 ACP response content, plus a deterministic 255-second wait. The synthetic reader
 regression below covers both enrichment of an existing tool and a synthetic new
-tool. The four owning suites contain 74 passing tests. Component typecheck and
-i18n checks pass; scoped lint has no errors. Four existing question-recovery
-browser journeys pass in system Chrome. Manual visual, live DSH, and full desktop checks remain unperformed.
-Root formatting passes; `pnpm check` stops while building the Claude ACP submodule
-because its dependencies are absent. Repository docs check reports ten
-links into uninitialized Kimi/Pi/Grok submodules, outside the changed documents.
+tool.
 
 ## Question visibility during partial hydration
 
@@ -57,8 +52,10 @@ unrelated older body could hide an already-hydrated question in a newer turn,
 while the independently windowed message stream kept displaying updates.
 
 The hook now additionally exposes identity-stable `availableTurns` from the same
-leased window, skipping unloaded bodies. The composer permission queue and activity
-question predicate consume that selection. Existing contiguous-history consumers,
+leased window, skipping unloaded bodies. On older CLIs the composer and activity
+question predicate still consume that selection. For `pendingInteractions` v1,
+the CLI supplies the complete queue even when the active body is missing.
+See the [request contract](../../../../specs/permission-requests.md). Existing contiguous-history consumers,
 read leases, epoch fencing, cache ownership, and storage contracts stay unchanged;
 no full-history mirror or second loading path is introduced.
 
