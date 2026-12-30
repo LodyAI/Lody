@@ -1,7 +1,7 @@
 ---
 title: "Мобильная альтернатива Conductor для параллельных Git worktree"
 date: 2026-12-28
-description: "Сравнение Conductor, T3 Code, Orca, Claude Squad, Paradev и Lody для запуска параллельных Git worktree на macOS, Windows и Linux с управлением с iOS/Android и local-first путями выхода."
+description: "Сравнение Conductor, T3 Code, Orca, Claude Squad, Paradev и Lody для параллельных Git worktree на macOS, Windows, Linux, iOS и Android."
 image: /_docs-assets/conductor-alternative/cover.jpg
 imageAlt: "Параллельные ветки Git worktree, соединённые пунктирными линиями со смартфоном."
 tag: Руководство
@@ -139,3 +139,9 @@ pnpm install --frozen-lockfile && pnpm db:push
 - На headless Linux-машинах выполните `loginctl enable-linger "$USER"`, чтобы `lody daemon` не останавливался после закрытия SSH ([Машины и подключения](/ru/docs/machines/)).
 
 Сборки для десктопа, телефона и CLI доступны на [странице загрузок](/ru/download/), а исходный код — на [GitHub](https://github.com/LodyAI/Lody).
+
+## Похожие руководства
+
+- [Удалённое управление Claude Code и Codex с телефона](/ru/blog/guides/remote-control-claude-code-codex-from-phone/) — Сравните официальные приложения, SSH + tmux, Happy и Lody для мобильного ревью и одобрений.
+- [Как оркестрировать любых кодинг-агентов в Lody](/ru/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — Координируйте несколько агентов и параллельные worktree-сессии из одного диалога.
+- [Переключение между Claude Code, Codex и Antigravity](/ru/blog/guides/switch-claude-code-codex-antigravity/) — Продолжайте работу в той же сессии и worktree, когда заканчивается лимит одного агента.

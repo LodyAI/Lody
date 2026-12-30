@@ -139,3 +139,9 @@ pnpm install --frozen-lockfile && pnpm db:push
 - 无界面 Linux 宿主机记得执行 `loginctl enable-linger "$USER"`，防止 SSH 断开后 `lody daemon` 被系统杀掉（[机器与连接](/zh/docs/machines/)）。
 
 桌面端、移动端和 CLI 安装包都在[下载页](/zh/download/)，源码在 [GitHub](https://github.com/LodyAI/Lody)。
+
+## 相关指南
+
+- [用手机远程控制 Claude Code 与 Codex](/zh/blog/guides/remote-control-claude-code-codex-from-phone/) — 对比官方远程应用、SSH + tmux、Happy 与 Lody，了解移动端审查 Diff 与审批方案。
+- [如何在 Lody 中编排调度任意编程 Agent](/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — 在一个对话里指挥多个不同 Agent 或并行工作树子会话协同推进复杂任务。
+- [在 Claude Code、Codex 与 Antigravity 之间切换](/zh/blog/guides/switch-claude-code-codex-antigravity/) — 遇到额度上限或想换模型时，在同一段对话和工作树中无缝切换 Agent。

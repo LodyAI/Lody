@@ -1,7 +1,7 @@
 ---
 title: Remote control Claude Code and Codex from your phone (iOS & Android)
 date: 2026-12-28
-description: Compare Claude Code Remote Control, ChatGPT desktop pairing, SSH + tmux over Tailscale, Happy, and Lody for checking agent runs, reviewing diffs, and configuring safe unattended permissions on iOS or Android.
+description: "Compare Claude Code Remote Control, ChatGPT desktop pairing, SSH + tmux over Tailscale, Happy, and Lody for remote diffs and phone approvals."
 image: /_docs-assets/mobile-remote/cover.jpg
 imageAlt: Laptop connected to a smartphone showing a code diff and a tool-approval checkmark.
 tag: Guide
@@ -265,3 +265,9 @@ Prepend `sudo` to `loginctl` if polkit asks for it, then check `lody daemon stat
 ### Open-source scope and pricing
 
 Lody's desktop, CLI, iOS, and Android apps are open source under Apache 2.0. The repo includes a local-only desktop/CLI mode with no cloud account and no Free-tier session/turn caps; remote phone sync is what requires the hosted backend today. On hosted workspaces, the Free tier gives you 2 workspaces, up to 200 existing sessions per workspace, 30 user prompts per session, and mobile access (deleting old sessions frees slots under the 200 cap). **Plus** ($8/seat/month billed yearly or $10/month) removes those limits ([Pricing](/price/)).
+
+## Related guides
+
+- [Mobile Conductor Alternative for Parallel Git Worktrees](/blog/guides/mobile-conductor-alternative/) — Compare parallel worktree workspaces across macOS, Windows, Linux, iOS, and Android.
+- [DeepSeek Harness on Desktop, Mobile & Shared Hosts](/blog/guides/deepseek-harness-desktop-mobile-remote/) — Set up DeepSeek Harness locally, pair remote devices, and compare remote access workflows.
+- [Switch Between Claude Code, Codex & Antigravity](/blog/guides/switch-claude-code-codex-antigravity/) — Keep the same conversation and repo context when you hit a usage limit or want a second model.

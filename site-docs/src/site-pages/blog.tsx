@@ -2,7 +2,7 @@ import { BlogIndexPage, BlogPostPage, blogCopy } from '@site/components/blog';
 import { isBlogGuide, type BlogEntry, type BlogLocale } from '@site/lib/blog';
 import { brandTitle, pageHead } from '@site/lib/metadata';
 import type { SiteHead } from '@site/lib/metadata';
-import { pageLastmod } from '@site/lib/page-lastmod.generated';
+import { pageLastmod, pagePublished } from '@site/lib/page-lastmod.generated';
 import { buildLocaleAlternates, localeCode, localizeSitePath, SITE_LOCALES } from './shared';
 import { absolutePageUrl, absoluteSiteUrl } from '@site/lib/site-url.mjs';
 import { articleBreadcrumbs } from '@site/lib/json-ld';
@@ -108,7 +108,7 @@ const indexCopy: Record<
       'Guides pratiques, notes d’ingénierie et annonces produit de l’équipe Lody autour de Claude Code, Codex et des agents de code IA en parallèle.',
     guideTitle: 'Guides pour Claude Code, Codex et Antigravity',
     guideDescription:
-      'Passez de Claude Code à Codex ou Antigravity dans un même espace de travail, connectez plusieurs ordinateurs ou partagez une session Claude Code avec un collègue.',
+      'Passez de Claude Code à Codex ou Antigravity dans un seul espace, connectez plusieurs machines ou partagez une session Claude Code en équipe.',
     feedTitle: 'Blog Lody',
     feedPath: '/rss-fr.xml',
     path: '/fr/blog',
@@ -119,7 +119,7 @@ const indexCopy: Record<
       'Практические руководства, инженерные заметки и анонсы команды Lody о параллельной работе с Claude Code, Codex и ACP ИИ-агентами.',
     guideTitle: 'Руководства по Claude Code, Codex и Antigravity',
     guideDescription:
-      'Переключайтесь между Claude Code, Codex и Antigravity в одном рабочем пространстве, подключайте несколько компьютеров или делитесь сессией Claude Code с коллегой.',
+      'Переключайтесь между Claude Code, Codex и Antigravity в одном пространстве, подключайте несколько компьютеров и делитесь сессиями.',
     feedTitle: 'Блог Lody',
     feedPath: '/rss-ru.xml',
     path: '/ru/blog',
@@ -146,8 +146,18 @@ function allFeedLinks(activeLocale: BlogLocale) {
   ];
 }
 
+function latestIsoDate(dates: Array<string | undefined>): string | undefined {
+  let latest: string | undefined;
+  for (const candidate of dates) {
+    if (!candidate) continue;
+    if (!latest || candidate > latest) latest = candidate;
+  }
+  return latest;
+}
+
 export function blogIndexHead(locale: BlogLocale, entries: BlogEntry[] = []): SiteHead {
   const text = indexCopy[locale];
+  const indexUrl = absolutePageUrl(text.path);
 
   return pageHead({
     title: brandTitle(text.title),
@@ -156,21 +166,36 @@ export function blogIndexHead(locale: BlogLocale, entries: BlogEntry[] = []): Si
     locale: localeCode(locale),
     alternates: blogIndexAlternates,
     links: allFeedLinks(locale),
-    jsonLd: {
-      '@context': 'https://schema.org',
-      '@type': 'Blog',
-      name: text.feedTitle,
-      description: text.description,
-      url: absolutePageUrl(text.path),
-      inLanguage: localeCode(locale),
-      blogPost: entries.map((entry) => ({
-        '@type': 'BlogPosting',
-        headline: entry.title,
-        url: absolutePageUrl(entry.url),
-        ...(entry.date ? { datePublished: entry.date } : {}),
-        ...(entry.description ? { description: entry.description } : {}),
-      })),
-    },
+    jsonLd: [
+      {
+        '@context': 'https://schema.org',
+        '@type': 'Blog',
+        name: text.feedTitle,
+        description: text.description,
+        url: indexUrl,
+        inLanguage: localeCode(locale),
+        blogPost: entries.map((entry) => ({
+          '@type': 'BlogPosting',
+          headline: entry.title,
+          url: absolutePageUrl(entry.url),
+          ...(entry.date ? { datePublished: entry.date } : {}),
+          ...(entry.description ? { description: entry.description } : {}),
+        })),
+      },
+      {
+        '@context': 'https://schema.org',
+        '@type': 'ItemList',
+        name: text.title,
+        url: indexUrl,
+        numberOfItems: entries.length,
+        itemListElement: entries.map(({ title, url }, i) => ({
+          '@type': 'ListItem',
+          position: i + 1,
+          name: title,
+          url: absolutePageUrl(url),
+        })),
+      },
+    ],
   });
 }
 
@@ -202,6 +227,7 @@ export function blogGuidesHead(locale: BlogLocale, entries: BlogEntry[] = []): S
       url: absolutePageUrl(path),
       mainEntity: {
         '@type': 'ItemList',
+        numberOfItems: entries.length,
         itemListElement: entries.map(({ title, url }, i) => ({
           '@type': 'ListItem',
           position: i + 1,
@@ -217,6 +243,67 @@ export function BlogGuidesPage({ entries, locale }: { entries: BlogEntry[]; loca
   return <BlogIndexPage locale={locale} entries={entries} guides />;
 }
 
+/** Concise <title> overrides for long blog/guide headlines so SERPs avoid truncation while visible H1 stays intact. */
+const BLOG_SEARCH_TITLES: Partial<Record<BlogLocale, Record<string, string>>> = {
+  en: {
+    '1k-stars-remotion-video': "Making Lody's 1K GitHub Stars Video with Remotion",
+    'guides/mobile-conductor-alternative': 'Mobile Conductor Alternative for Git Worktrees',
+    'guides/remote-control-claude-code-codex-from-phone':
+      'Remote Control Claude Code & Codex from Phone',
+    'guides/switch-claude-code-codex-antigravity':
+      'Claude Code Limit? Switch to Codex or Antigravity',
+    'handoff-claude-code-session': 'Share & Hand Off a Claude Code Session with Team',
+    'lody-is-now-open-source': 'Lody Is Now Open Source: Shared Coding Agent Workspace',
+  },
+  zh: {
+    'guides/mobile-conductor-alternative': '支持手机控制的 Conductor 替代方案：并行 Git Worktree',
+  },
+  'zh-hant': {
+    'guides/mobile-conductor-alternative': '支援手機控制的 Conductor 替代方案：平行 Git Worktree',
+  },
+  ja: {
+    'guides/remote-control-claude-code-codex-from-phone':
+      'Claude Code・Codex をスマホからリモート操作する 4 つの方法',
+  },
+  es: {
+    '1k-stars-remotion-video': 'Cómo hicimos el video 1K de Lody en código con Remotion',
+    'guides/deepseek-harness-desktop-mobile-remote':
+      'DeepSeek Harness en escritorio, móvil y hosts',
+    'guides/mobile-conductor-alternative': 'Alternativa móvil a Conductor para Git worktrees',
+    'guides/remote-control-claude-code-codex-from-phone':
+      'Controla Claude Code y Codex desde tu móvil',
+    'guides/switch-claude-code-codex-antigravity':
+      '¿Límite de Claude Code? Cambia a Codex o Antigravity',
+    'handoff-claude-code-session': 'Cómo compartir y traspasar una sesión de Claude Code',
+    'lody-is-now-open-source': 'Lody es open source: espacio para equipos y agentes IA',
+  },
+  fr: {
+    '1k-stars-remotion-video': 'Les coulisses de la vidéo des 1K étoiles de Lody',
+    'guides/how-to-orchestrate-any-coding-agent-in-lody':
+      'Orchestrer n’importe quel agent de code dans Lody',
+    'guides/mobile-conductor-alternative': 'Alternative mobile à Conductor pour worktrees Git',
+    'guides/remote-control-claude-code-codex-from-phone':
+      'Contrôler Claude Code et Codex depuis son téléphone',
+    'guides/switch-claude-code-codex-antigravity':
+      'Limite Claude Code ? Passez à Codex ou Antigravity',
+    'handoff-claude-code-session': 'Partager et relayer une session Claude Code en équipe',
+    'lody-is-now-open-source': 'Lody est open source : espace partagé pour agents IA',
+  },
+  ru: {
+    '1k-stars-remotion-video': 'Как мы сделали видео Lody к 1K звёзд на Remotion',
+    'guides/deepseek-harness-desktop-mobile-remote': 'DeepSeek Harness на десктопе и мобильных',
+    'guides/how-to-orchestrate-any-coding-agent-in-lody':
+      'Как оркестрировать любых кодинг-агентов в Lody',
+    'guides/mobile-conductor-alternative': 'Мобильная альтернатива Conductor для Git worktree',
+    'guides/remote-control-claude-code-codex-from-phone':
+      'Управление Claude Code и Codex с телефона',
+    'guides/switch-claude-code-codex-antigravity':
+      'Лимит Claude Code? Переходите на Codex и Antigravity',
+    'handoff-claude-code-session': 'Как передать сессию Claude Code команде',
+    'lody-is-now-open-source': 'Lody стал open source: пространство для кодинг-агентов',
+  },
+};
+
 export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
   const guide = isBlogGuide(data);
   const translations = data.translations ?? SITE_LOCALES;
@@ -225,7 +312,9 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
     path: localizeSitePath(`/blog/${data.slug}`, lang),
   }));
   const normalizedUrl = data.url.replace(/\/+$/u, '') || '/';
-  const dateModified = pageLastmod[normalizedUrl] ?? data.date;
+  const datePublished = data.date ?? pagePublished[normalizedUrl] ?? pageLastmod[normalizedUrl];
+  const dateModified = latestIsoDate([data.updatedAt, pageLastmod[normalizedUrl], datePublished]);
+  const homeUrl = absolutePageUrl('/');
   const markdownLink =
     locale === 'en'
       ? [
@@ -237,6 +326,7 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
         ]
       : [];
   const guideVideo = GUIDE_VIDEO_BY_SLUG[data.slug];
+  const resolvedImage = data.image ?? guideVideo?.thumbnailUrl ?? `/landing/og-${locale}.jpg`;
   const videoJsonLd = guideVideo
     ? [
         {
@@ -248,24 +338,28 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
           thumbnailUrl: absoluteSiteUrl(guideVideo.thumbnailUrl),
           duration: guideVideo.duration,
           inLanguage: localeCode(locale),
-          ...(data.date ? { uploadDate: data.date } : {}),
+          ...(datePublished ? { uploadDate: datePublished } : {}),
           publisher: {
             '@type': 'Organization',
+            '@id': `${homeUrl}#organization`,
             name: 'Lody',
-            url: absolutePageUrl('/'),
+            url: homeUrl,
           },
         },
       ]
     : [];
 
+  const headTitle = data.seoTitle ?? BLOG_SEARCH_TITLES[locale]?.[data.slug] ?? data.title;
+
   return pageHead({
-    title: brandTitle(data.title),
+    title: brandTitle(headTitle),
     description: data.description,
     path: data.url,
     locale: localeCode(locale),
     type: 'article',
-    publishedTime: data.date,
-    image: data.image,
+    publishedTime: datePublished,
+    modifiedTime: dateModified,
+    image: resolvedImage,
     imageAlt: data.imageAlt,
     alternates: alternates.length > 1 ? alternates : undefined,
     links: [
@@ -294,21 +388,25 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
         url: absolutePageUrl(data.url),
         mainEntityOfPage: absolutePageUrl(data.url),
         inLanguage: localeCode(locale),
-        ...(data.description ? { description: data.description } : {}),
-        ...(data.date ? { datePublished: data.date } : {}),
+        description: data.description ?? data.title,
+        ...(datePublished ? { datePublished } : {}),
         ...(dateModified ? { dateModified } : {}),
-        ...(data.image ? { image: absoluteSiteUrl(data.image) } : {}),
+        image: absoluteSiteUrl(resolvedImage),
         ...(data.tag ? { articleSection: data.tag } : {}),
         author: {
-          '@type':
-            !data.author || data.authorLink === absolutePageUrl('/') ? 'Organization' : 'Person',
+          '@type': !data.author || data.authorLink === homeUrl ? 'Organization' : 'Person',
           name: data.author ?? 'Lody',
           ...(data.authorLink ? { url: data.authorLink } : {}),
         },
         publisher: {
           '@type': 'Organization',
+          '@id': `${homeUrl}#organization`,
           name: 'Lody',
-          url: absolutePageUrl('/'),
+          url: homeUrl,
+          logo: {
+            '@type': 'ImageObject',
+            url: absoluteSiteUrl('/_docs-assets/logo-180.png'),
+          },
         },
       },
       ...videoJsonLd,
