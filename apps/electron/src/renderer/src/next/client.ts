@@ -19,6 +19,7 @@ import { draftApi } from './draft-api'
 import { blocksApi } from './blocks-api'
 import { pendingApi } from './pending-api'
 import { attachmentsApi, type AttachmentDescriptor } from './attachment-api'
+import { sanitizeQuotesForWire, type Quote } from './quotes'
 import type { ConnectionStatus } from './connection-status'
 
 export type Query =
@@ -118,8 +119,10 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
     sdk = undefined
     bridge.close()
   }
+  const revoked = new AbortController()
   function disconnect(reason?: unknown) {
     if (closed) return
+    if (reason === 'revoked') revoked.abort()
     dispose()
     if (attached) onDisconnect(reason === 'revoked' ? 'revoked' : 'lost')
   }
@@ -323,6 +326,20 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
     workspaceId,
     machineId,
     userId: access.userId,
+    proposals: <T>(data: unknown) => call<T>('nextProposals', data),
+    assets: <T>(data: unknown) => call<T>('nextAssets', data),
+    automation: <T>(data: unknown) => call<T>('nextAutomation', data),
+    relations: <T>(data: unknown) => call<T>('nextRelations', data),
+    inbox: <T>(data: unknown) => call<T>('nextInbox', data),
+    doc: <T>(data: unknown) => call<T>('nextDoc', data),
+    catalog: <T>(data: unknown) => call<T>('nextCatalog', data),
+    preferences: <T>(data: unknown) => call<T>('nextPreferences', data),
+    repository: <T>(data: unknown) => call<T>('nextRepository', data),
+    diff: <T>(data: unknown) => call<T>('nextDiff', data),
+    branch: <T>(data: unknown) => call<T>('nextBranch', data),
+    organize: <T>(data: unknown) => call<T>('nextManage', data),
+    search: <T>(data: unknown) => call<T>('nextSearch', data),
+    revoked: revoked.signal,
     dispose,
     projects: projectsApi(call),
     chooseProject: () => chooseProject(call),
@@ -437,7 +454,8 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
       inputId: string,
       text: string,
       mode: ComposeMode = { mode: 'send' },
-      attachments?: readonly AttachmentDescriptor[]
+      attachments?: readonly AttachmentDescriptor[],
+      quotes?: readonly Quote[]
     ) {
       let request: Call
       try {
@@ -454,6 +472,10 @@ export async function connect(onDisconnect: (reason: 'lost' | 'revoked') => void
             mimeType: a.mimeType,
             sizeBytes: a.sizeBytes
           }))
+        }
+        const wireQuotes = sanitizeQuotesForWire(quotes)
+        if (wireQuotes) {
+          payload.quotes = wireQuotes
         }
         request = JSON.parse(current().submit(JSON.stringify(payload))) as Call
       } catch (reason) {

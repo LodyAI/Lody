@@ -1,3 +1,5 @@
+import { MessageProposal } from './MessageProposal'
+import type { ProposalsCall } from './proposal-api'
 import { useEffect, useId, useRef, useState } from 'react'
 import {
   BLOCKS_DEFAULT_BYTES,
@@ -14,7 +16,7 @@ import type { Copy } from './i18n'
 const MAX_CURSOR_HISTORY = 32
 
 interface MessageBlocksProps {
-  client: { blocks: BlocksApi }
+  client: { blocks: BlocksApi; proposals: ProposalsCall }
   sessionId: string
   row: Row
   copy: Copy
@@ -535,6 +537,7 @@ export function MessageBlocks({ client, sessionId, row, copy }: MessageBlocksPro
               </button>
             </div>
           ) : null}
+          <MessageProposal client={client} sessionId={sessionId} row={row} copy={copy} />
         </section>
       ) : null}
     </div>

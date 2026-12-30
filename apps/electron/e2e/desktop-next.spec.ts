@@ -32,6 +32,20 @@ import { verifyNewSessionDraft } from './next-composer'
 import { verifyNextProvider } from './next-provider'
 import { exerciseDrafts } from './next-drafts'
 import { verifyNextPermission } from './next-permission'
+import { verifyNextDaily } from './next-daily'
+import { verifyNextRelations } from './next-relations'
+import { verifyNextAutomation } from './next-automation'
+import { verifyNextAssets } from './next-assets'
+import { verifyNextQuotes } from './next-quotes'
+import { verifyNextProposal } from './next-proposal'
+import { verifyNextSearch } from './next-search'
+import { verifyNextOrganize } from './next-organize'
+import { verifyNextBranch } from './next-branch'
+import { verifyNextDiff } from './next-diff'
+import { verifyNextRepository } from './next-repository'
+import { verifyNextPreferences } from './next-preferences'
+import { verifyNextCatalog } from './next-catalog'
+import { verifyNextInbox } from './next-inbox'
 import { verifyNextServices } from './next-services'
 import { verifyNextFiles } from './next-files'
 import { verifyNextProjectDialog } from './next-project-dialog'
@@ -307,6 +321,11 @@ test('desktop next: queue, refresh, reorder, withdraw, stop, steer and interrupt
   runDesktop('s3'))
 test('desktop next: real approval and stale decisions across windows', async () =>
   runDesktop('permissions'))
+test('desktop next: two windows edit a daily outline', async () => runDesktop('daily'))
+test('desktop next: bounded message search, labels and related sessions', async () =>
+  runDesktop('find'))
+test('desktop next: repository and scoped change review', async () => runDesktop('review'))
+test('desktop next: local preferences and agent extensions', async () => runDesktop('prefs'))
 test('desktop next: per-window drafts, project dialog and local files workflow', async () =>
   runDesktop('tools'))
 
@@ -332,7 +351,19 @@ async function readAcpEvents(tmpRoot: string): Promise<AcpEvent[]> {
 }
 
 async function runDesktop(
-  fixture: 'empty' | 'seeded' | 'large' | 'manage' | 's3' | 'permissions' | 'tools' | 'blank'
+  fixture:
+    | 'empty'
+    | 'seeded'
+    | 'large'
+    | 'manage'
+    | 's3'
+    | 'permissions'
+    | 'daily'
+    | 'find'
+    | 'review'
+    | 'prefs'
+    | 'tools'
+    | 'blank'
 ) {
   const tmpRoot = await mkdtemp(join(tmpdir(), 'lody-next-e2e-'))
   const dataDir = join(tmpRoot, 'data')
@@ -439,6 +470,9 @@ async function runDesktop(
     await mkdir(homeDir, { recursive: true })
     await mkdir(profileDir, { recursive: true })
 
+    const toolsFixture = ['permissions', 'prefs', 'review', 'find', 'daily', 'tools'].includes(
+      fixture
+    )
     const seedEnv = buildLocalEnv(
       homeDir,
       dataDir,
@@ -451,11 +485,7 @@ async function runDesktop(
         tsResolveHook,
         nextSeedScript,
         dataDir,
-        ...(fixture === 'seeded' ||
-        fixture === 'manage' ||
-        fixture === 's3' ||
-        fixture === 'permissions' ||
-        fixture === 'tools'
+        ...(fixture === 'seeded' || fixture === 'manage' || fixture === 's3' || toolsFixture
           ? []
           : ['--' + fixture])
       ],
@@ -609,6 +639,7 @@ async function runDesktop(
         timeout: 25000
       })
       await expect(first.getByTestId('next-message')).toHaveCount(2)
+      await verifyNextQuotes(first)
       await verifyAttachments(first, tmpRoot)
       await sampleMemory('first-conversation', [['win-0', first]])
       await first.screenshot({ path: test.info().outputPath('created.png') })
@@ -813,7 +844,7 @@ async function runDesktop(
       expect(reactErrors).toEqual([])
       return
     }
-    if (fixture === 'permissions' || fixture === 'tools') {
+    if (toolsFixture) {
       const openSessionWindow = async (sessionId: string): Promise<Page> => {
         const openingWin = app!.waitForEvent('window')
         await first.evaluate(
@@ -841,6 +872,53 @@ async function runDesktop(
         await verifyNextPermission(first, second)
         await second.close()
         await sampleMemory('permissions-done', [['win-0', first]])
+        await saveMeasurements()
+        expect(pageErrors).toEqual([])
+        expect(reactErrors).toEqual([])
+        return
+      }
+
+      if (fixture === 'daily') {
+        const other = await openSessionWindow(LARGE_SESSION_ID)
+        await verifyNextDaily(first, other)
+        await other.close()
+        await sampleMemory('daily-done', [['win-0', first]])
+        await saveMeasurements()
+        expect(pageErrors).toEqual([])
+        expect(reactErrors).toEqual([])
+        return
+      }
+
+      if (fixture === 'find') {
+        await verifyNextProposal(first)
+        await verifyNextAssets(first)
+        await verifyNextSearch(first)
+        await verifyNextOrganize(first)
+        await verifyNextBranch(first)
+        await verifyNextRelations(first)
+        await sampleMemory('find-done', [['win-0', first]])
+        await saveMeasurements()
+        expect(pageErrors).toEqual([])
+        expect(reactErrors).toEqual([])
+        return
+      }
+
+      if (fixture === 'review') {
+        await verifyNextDiff(first)
+        await verifyNextRepository(first)
+        await sampleMemory('review-done', [['win-0', first]])
+        await saveMeasurements()
+        expect(pageErrors).toEqual([])
+        expect(reactErrors).toEqual([])
+        return
+      }
+
+      if (fixture === 'prefs') {
+        await verifyNextPreferences(first)
+        await verifyNextCatalog(first)
+        await verifyNextInbox(first)
+        await verifyNextAutomation(first)
+        await sampleMemory('prefs-done', [['win-0', first]])
         await saveMeasurements()
         expect(pageErrors).toEqual([])
         expect(reactErrors).toEqual([])

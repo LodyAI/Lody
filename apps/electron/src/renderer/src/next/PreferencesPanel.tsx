@@ -1,0 +1,528 @@
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import {
+  MAX_PREF_TITLE_BYTES,
+  MAX_PREF_TITLE_CHARS,
+  buildHostSearchClear,
+  buildHostSearchSet,
+  buildSessionPinChange,
+  buildSessionTitleSet,
+  mergePreferenceEntries,
+  preferencesApi,
+  utf8Bytes,
+  validatePrefId,
+  validateSessionTitle,
+  type PreferenceEntry,
+  type PreferenceGap,
+  type PreferenceScope,
+  type PreferencesCall
+} from './preferences-api'
+import { detectLocale } from './i18n'
+import {
+  ToolPanel,
+  toolError,
+  useToolGeneration,
+  type PanelProps,
+  type ToolNotice
+} from './WorkspaceTools'
+import './preferences.css'
+
+type ScopeTab = 'host' | 'session' | 'workspace' | 'machine' | 'project'
+const TABS: readonly ScopeTab[] = ['host', 'session', 'workspace', 'machine', 'project']
+
+const labels = {
+  en: {
+    host: 'Host',
+    session: 'Session',
+    workspace: 'Workspace',
+    machine: 'Machine',
+    project: 'Project',
+    loading: 'Loading…',
+    noSession: 'Select a conversation to view session preferences.',
+    empty: 'No preferences available for this scope.',
+    more: 'Load more',
+    searchTitle: 'Conversation search index',
+    searchEnable: 'Enable search',
+    searchDisable: 'Disable search',
+    searchReset: 'Reset to default',
+    enabled: 'Enabled',
+    disabled: 'Disabled',
+    noCasNote: 'Local file write (unconditional, no version CAS).',
+    titleLabel: 'Session title',
+    titleSave: 'Save title',
+    titleRestore: 'Use current',
+    titleInvalid: 'Enter 1–200 characters (max 256 UTF-8 bytes, no control chars).',
+    pinLabel: 'Pinned',
+    pin: 'Pin',
+    unpin: 'Unpin',
+    clear: 'Reset',
+    yes: 'Yes',
+    no: 'No',
+    unset: 'Not set',
+    readOnly: 'Read only',
+    archiveHint: 'Manage archive state via session actions.',
+    titleSourceLabel: 'Title source',
+    archivedLabel: 'Archived',
+    applied: 'Saved.',
+    unchanged: 'No change needed.',
+    conflict: 'Changed elsewhere. Review the latest value before saving your draft.',
+    projectLabel: 'Project ID',
+    projectPlaceholder: 'Enter project ID to inspect',
+    projectLoad: 'Check',
+    projectEmpty: 'Enter a project ID to inspect available preferences.'
+  },
+  zh: {
+    host: '本机',
+    session: '会话',
+    workspace: '工作区',
+    machine: '机器',
+    project: '项目',
+    loading: '正在加载…',
+    noSession: '请先选择对话以查看会话偏好。',
+    empty: '当前作用域暂无可用偏好。',
+    more: '加载更多',
+    searchTitle: '对话全文搜索索引',
+    searchEnable: '启用搜索',
+    searchDisable: '停用搜索',
+    searchReset: '恢复默认',
+    enabled: '已启用',
+    disabled: '已停用',
+    noCasNote: '本地文件无条件写入（不支持版本 CAS）。',
+    titleLabel: '会话标题',
+    titleSave: '保存标题',
+    titleRestore: '恢复当前值',
+    titleInvalid: '请输入 1–200 个字符（最多 256 字节，不含控制字符）。',
+    pinLabel: '置顶',
+    pin: '置顶',
+    unpin: '取消置顶',
+    clear: '重置',
+    yes: '是',
+    no: '否',
+    unset: '未设置',
+    readOnly: '只读',
+    archiveHint: '归档状态请通过会话操作修改。',
+    titleSourceLabel: '标题来源',
+    archivedLabel: '已归档',
+    applied: '已保存。',
+    unchanged: '无变更。',
+    conflict: '该字段已被其他操作修改，已保留草稿，请核对最新值后重试。',
+    projectLabel: '项目 ID',
+    projectPlaceholder: '输入项目 ID 以检查',
+    projectLoad: '检查',
+    projectEmpty: '输入项目 ID 后检查该作用域可用偏好。'
+  }
+}
+
+type PrefClient = PanelProps['client'] & { preferences: PreferencesCall }
+
+export function PreferencesPanel({ client, sessionId, onClose, onChange }: PanelProps) {
+  const t = labels[detectLocale()]
+  const generation = useToolGeneration()
+  const titleId = useId()
+  const projectInputId = useId()
+  const api = useMemo(
+    () => preferencesApi(<T,>(data: unknown) => (client as PrefClient).preferences<T>(data)),
+    [client]
+  )
+
+  const [tab, setTab] = useState<ScopeTab>('host')
+  const [entries, setEntries] = useState<PreferenceEntry[]>([])
+  const [gaps, setGaps] = useState<PreferenceGap[]>([])
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const [busy, setBusy] = useState<'list' | 'save' | null>(null)
+  const [notice, setNotice] = useState<ToolNotice>(null)
+  const [titleDraft, setTitleDraft] = useState<string | null>(null)
+  const [projectDraft, setProjectDraft] = useState('')
+  const [projectQueryId, setProjectQueryId] = useState<string | null>(null)
+  const loadedRef = useRef(false)
+
+  function currentScope(activeTab: ScopeTab): PreferenceScope | null {
+    switch (activeTab) {
+      case 'host':
+        return { kind: 'host' }
+      case 'session':
+        return sessionId ? { kind: 'session', sessionId } : null
+      case 'workspace':
+        return { kind: 'workspace' }
+      case 'machine':
+        return { kind: 'machine' }
+      case 'project':
+        return projectQueryId ? { kind: 'project', projectId: projectQueryId } : null
+    }
+  }
+
+  async function loadScope(activeTab: ScopeTab, cursor?: string) {
+    const scope = currentScope(activeTab)
+    if (!scope) {
+      setEntries([])
+      setGaps([])
+      setNextCursor(null)
+      setBusy(null)
+      return
+    }
+    const id = ++generation.current
+    setBusy('list')
+    if (!cursor) setNotice(null)
+    try {
+      const res = await api.list(scope, { limit: 20, cursor })
+      if (generation.current !== id) return
+      loadedRef.current = true
+      setEntries((prev) => (cursor ? mergePreferenceEntries(prev, res.items) : res.items))
+      setGaps(res.gaps)
+      setNextCursor(res.nextCursor)
+    } catch (error) {
+      if (generation.current !== id) return
+      setNotice(toolError(error))
+    } finally {
+      if (generation.current === id) setBusy(null)
+    }
+  }
+
+  useEffect(() => {
+    loadedRef.current = false
+    setEntries([])
+    setGaps([])
+    setNextCursor(null)
+    setTitleDraft(null)
+    setNotice(null)
+    void loadScope(tab)
+  }, [api, sessionId, tab, projectQueryId])
+
+  async function apply(
+    scope: PreferenceScope,
+    changes: Parameters<typeof api.change>[1],
+    submittedTitle?: string
+  ) {
+    if (busy) return
+    const id = ++generation.current
+    setBusy('save')
+    setNotice(null)
+    try {
+      const res = await api.change(scope, changes)
+      if (generation.current !== id) return
+      setEntries((prev) => mergePreferenceEntries(prev, res.items))
+      if (res.status === 'conflict') {
+        setNotice({ tone: 'warn', text: t.conflict })
+        return
+      }
+      if (submittedTitle !== undefined && res.status === 'applied') {
+        setTitleDraft((cur) => (cur === submittedTitle ? null : cur))
+      }
+      setNotice({ tone: 'ok', text: res.status === 'applied' ? t.applied : t.unchanged })
+      if (res.status === 'applied') onChange()
+    } catch (error) {
+      if (generation.current !== id) return
+      setNotice(
+        submittedTitle !== undefined && error instanceof Error && error.message === 'invalidRequest'
+          ? { tone: 'error', text: t.titleInvalid }
+          : toolError(error)
+      )
+    } finally {
+      if (generation.current === id) setBusy(null)
+    }
+  }
+
+  function onTabKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
+    if (!step && event.key !== 'Home' && event.key !== 'End') return
+    event.preventDefault()
+    const index = TABS.indexOf(tab)
+    const next =
+      event.key === 'Home'
+        ? 0
+        : event.key === 'End'
+          ? TABS.length - 1
+          : (index + step + TABS.length) % TABS.length
+    const nextTab = TABS[next]
+    if (!nextTab) return
+    setTab(nextTab)
+    event.currentTarget
+      .querySelector<HTMLButtonElement>(`[data-testid="next-pref-tab-${nextTab}"]`)
+      ?.focus()
+  }
+
+  const byKey = new Map(entries.map((entry) => [entry.key, entry]))
+  const searchEntry = byKey.get('conversationSearch.enabled')
+  const titleEntry = byKey.get('session.title')
+  const pinEntry = byKey.get('session.isPinned')
+  const titleSourceEntry = byKey.get('session.titleSource')
+  const archivedEntry = byKey.get('session.isArchived')
+  const titleValue =
+    titleDraft ?? (typeof titleEntry?.effective === 'string' ? titleEntry.effective : '')
+  const trimmedTitle = titleValue.trim()
+  const scope = currentScope(tab)
+  const canRefresh = Boolean(scope) && busy === null
+
+  return (
+    <ToolPanel
+      tool="preferences"
+      onClose={onClose}
+      notice={notice}
+      refresh={canRefresh ? () => void loadScope(tab) : null}
+    >
+      <div className="nx-pref-tabs" role="tablist" aria-label={tab} onKeyDown={onTabKeyDown}>
+        {TABS.map((item) => (
+          <button
+            key={item}
+            type="button"
+            role="tab"
+            aria-selected={tab === item}
+            tabIndex={tab === item ? 0 : -1}
+            data-testid={`next-pref-tab-${item}`}
+            className="nx-pref-tab nx-focusable"
+            onClick={() => setTab(item)}
+          >
+            {t[item]}
+          </button>
+        ))}
+      </div>
+
+      <div className="nx-pref-body" role="tabpanel" aria-busy={busy !== null}>
+        {tab === 'project' && (
+          <form
+            className="nx-pref-row"
+            onSubmit={(event) => {
+              event.preventDefault()
+              try {
+                const valid = validatePrefId(projectDraft.trim())
+                setProjectQueryId(valid)
+                setNotice(null)
+              } catch {
+                setNotice({ tone: 'error', text: t.projectPlaceholder })
+              }
+            }}
+          >
+            <label htmlFor={projectInputId} className="nx-pref-meta">
+              {t.projectLabel}
+            </label>
+            <input
+              id={projectInputId}
+              className="nx-pref-input nx-focusable"
+              value={projectDraft}
+              placeholder={t.projectPlaceholder}
+              onChange={(event) => setProjectDraft(event.target.value)}
+            />
+            <button type="submit" className="nx-btn-ghost nx-focusable" disabled={busy !== null}>
+              {t.projectLoad}
+            </button>
+          </form>
+        )}
+
+        {tab === 'session' && !sessionId ? (
+          <p className="nx-pref-empty">{t.noSession}</p>
+        ) : tab === 'project' && !projectQueryId ? (
+          <p className="nx-pref-empty">{t.projectEmpty}</p>
+        ) : busy === 'list' && !loadedRef.current ? (
+          <p className="nx-pref-empty" role="status">
+            {t.loading}
+          </p>
+        ) : (
+          <>
+            {searchEntry && (
+              <div className="nx-pref-card">
+                <div className="nx-pref-row">
+                  <strong>{t.searchTitle}</strong>
+                  <span data-testid="next-pref-search-state" className="nx-pref-meta">
+                    {searchEntry.effective === true ? t.enabled : t.disabled}
+                  </span>
+                </div>
+                <p className="nx-pref-meta">{t.noCasNote}</p>
+                <div className="nx-pref-actions">
+                  <button
+                    type="button"
+                    className="nx-btn-ghost nx-focusable"
+                    data-testid="next-pref-search-toggle"
+                    disabled={busy !== null}
+                    onClick={() =>
+                      void apply({ kind: 'host' }, [
+                        buildHostSearchSet(searchEntry.effective !== true)
+                      ])
+                    }
+                  >
+                    {searchEntry.effective === true ? t.searchDisable : t.searchEnable}
+                  </button>
+                  <button
+                    type="button"
+                    className="nx-btn-ghost nx-focusable"
+                    data-testid="next-pref-search-reset"
+                    disabled={busy !== null}
+                    onClick={() => void apply({ kind: 'host' }, [buildHostSearchClear()])}
+                  >
+                    {t.searchReset}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {titleEntry && sessionId && (
+              <div className="nx-pref-card">
+                <div className="nx-pref-row">
+                  <label htmlFor={titleId}>
+                    <strong>{t.titleLabel}</strong>
+                  </label>
+                  <span className="nx-pref-meta">
+                    {Array.from(trimmedTitle).length}/{MAX_PREF_TITLE_CHARS} ·{' '}
+                    {utf8Bytes(trimmedTitle)}/{MAX_PREF_TITLE_BYTES}B
+                  </span>
+                </div>
+                <div className="nx-pref-meta" data-testid="next-pref-title-value">
+                  {typeof titleEntry.effective === 'string' ? titleEntry.effective : t.unset}
+                </div>
+                <input
+                  id={titleId}
+                  className="nx-pref-input nx-focusable"
+                  data-testid="next-pref-title-input"
+                  value={titleValue}
+                  disabled={busy !== null || !titleEntry.version}
+                  onChange={(event) => setTitleDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === 'Enter' &&
+                      !event.nativeEvent.isComposing &&
+                      titleEntry.version
+                    ) {
+                      event.preventDefault()
+                      try {
+                        const change = buildSessionTitleSet(titleValue, titleEntry.version)
+                        void apply({ kind: 'session', sessionId }, [change], titleValue)
+                      } catch {
+                        setNotice({ tone: 'error', text: t.titleInvalid })
+                      }
+                    }
+                  }}
+                />
+                <div className="nx-pref-actions">
+                  <button
+                    type="button"
+                    className="nx-btn-ghost nx-focusable"
+                    data-testid="next-pref-title-save"
+                    disabled={busy !== null || !titleEntry.version || !trimmedTitle}
+                    onClick={() => {
+                      if (!titleEntry.version) return
+                      try {
+                        validateSessionTitle(titleValue)
+                        const change = buildSessionTitleSet(titleValue, titleEntry.version)
+                        void apply({ kind: 'session', sessionId }, [change], titleValue)
+                      } catch {
+                        setNotice({ tone: 'error', text: t.titleInvalid })
+                      }
+                    }}
+                  >
+                    {t.titleSave}
+                  </button>
+                  {titleDraft !== null && (
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      data-testid="next-pref-title-restore"
+                      disabled={busy !== null}
+                      onClick={() => setTitleDraft(null)}
+                    >
+                      {t.titleRestore}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {pinEntry && sessionId && (
+              <div className="nx-pref-card">
+                <div className="nx-pref-row">
+                  <strong>{t.pinLabel}</strong>
+                  <span data-testid="next-pref-pin-state" className="nx-pref-meta">
+                    {pinEntry.effective === true ? t.yes : t.no}
+                  </span>
+                </div>
+                <div className="nx-pref-actions">
+                  <button
+                    type="button"
+                    className="nx-btn-ghost nx-focusable"
+                    data-testid="next-pref-pin-toggle"
+                    disabled={busy !== null || !pinEntry.version}
+                    onClick={() =>
+                      pinEntry.version &&
+                      void apply({ kind: 'session', sessionId }, [
+                        buildSessionPinChange(pinEntry.effective !== true, pinEntry.version)
+                      ])
+                    }
+                  >
+                    {pinEntry.effective === true ? t.unpin : t.pin}
+                  </button>
+                  <button
+                    type="button"
+                    className="nx-btn-ghost nx-focusable"
+                    data-testid="next-pref-pin-clear"
+                    disabled={busy !== null || !pinEntry.version}
+                    onClick={() =>
+                      pinEntry.version &&
+                      void apply({ kind: 'session', sessionId }, [
+                        buildSessionPinChange('clear', pinEntry.version)
+                      ])
+                    }
+                  >
+                    {t.clear}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {[titleSourceEntry, archivedEntry].map((entry) =>
+              entry ? (
+                <div
+                  key={entry.key}
+                  className="nx-pref-card nx-pref-row"
+                  data-testid={`next-pref-readonly-${entry.key}`}
+                >
+                  <div>
+                    <strong>
+                      {entry.key === 'session.titleSource' ? t.titleSourceLabel : t.archivedLabel}
+                    </strong>
+                    <span className="nx-pref-meta"> · {t.readOnly}</span>
+                    {entry.key === 'session.isArchived' && (
+                      <div className="nx-pref-meta">{t.archiveHint}</div>
+                    )}
+                  </div>
+                  <span className="nx-pref-meta">
+                    {entry.key === 'session.isArchived'
+                      ? entry.effective === true
+                        ? t.yes
+                        : t.no
+                      : typeof entry.effective === 'string'
+                        ? entry.effective
+                        : t.unset}
+                  </span>
+                </div>
+              ) : null
+            )}
+
+            {gaps.length > 0 && (
+              <div className="nx-pref-card" data-testid="next-pref-gaps">
+                {gaps.map((gap) => (
+                  <div key={gap.scope} data-testid={`next-pref-gap-${gap.scope}`}>
+                    <strong>{gap.reason}</strong>
+                    <p className="nx-pref-meta">{gap.detail}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {entries.length === 0 && gaps.length === 0 && loadedRef.current && (
+              <p className="nx-pref-empty">{t.empty}</p>
+            )}
+
+            {nextCursor && (
+              <button
+                type="button"
+                className="nx-btn-ghost nx-focusable"
+                data-testid="next-pref-more"
+                disabled={busy !== null}
+                onClick={() => void loadScope(tab, nextCursor)}
+              >
+                {t.more}
+              </button>
+            )}
+          </>
+        )}
+      </div>
+    </ToolPanel>
+  )
+}

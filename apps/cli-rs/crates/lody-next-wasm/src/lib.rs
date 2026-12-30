@@ -624,6 +624,7 @@ mod tests {
             input_id: InputId("i1".into()),
             text: "hi".into(),
             attachments: Vec::new(),
+            quotes: Vec::new(),
             mode: SendMode::Send {},
         })
         .unwrap();

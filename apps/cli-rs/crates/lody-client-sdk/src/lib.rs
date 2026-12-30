@@ -639,6 +639,7 @@ mod tests {
             mode: SendMode::Send {},
             text: "once".into(),
             attachments: alloc::vec![],
+            quotes: alloc::vec![],
         };
         let key = input.key();
         let (pending, sent) = Connection::new(CAPS).submit_tracked(SCOPE, input)?;

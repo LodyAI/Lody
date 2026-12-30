@@ -5,11 +5,13 @@ import type { ConnectionState } from './connection-status'
 import { asMessageDetail, asSessionDetail } from './helpers'
 import type { Copy } from './i18n'
 import { SettingsPanel } from './SettingsPanel'
+import { MessageAssets } from './MessageAssets'
 import { MessageBlocks } from './MessageBlocks'
 import { PendingPanel } from './PendingPanel'
 import { QueuePanel } from './QueuePanel'
 import { Attachments, type AttachmentsHandle, type AttachmentSubmitPayload } from './Attachments'
 import { extractPastedFiles } from './attachment-api'
+import { extractQuoteText, type Quote } from './quotes'
 import {
   getS3Copy,
   resolveComposeMode,
@@ -24,6 +26,7 @@ export type { ConnectionState } from './connection-status'
 export interface PendingSendState {
   inputId: string
   text: string
+  quotes?: Quote[]
   phase: 'sending' | 'unknown' | 'rejected' | 'confirmed'
   error?: string
   checking?: boolean
@@ -75,6 +78,8 @@ interface ConversationPaneProps {
   scrollRevision: number
   draft: string
   draftError: string | null
+  quotes: Quote[]
+  quoteError: string | null
   composerRef: RefObject<HTMLTextAreaElement | null>
   pendingSend: PendingSendState | null
   clearedAttachmentInput?: { sessionId: string; inputId: string; token: number } | null
@@ -89,6 +94,9 @@ interface ConversationPaneProps {
   onLoadBodyPrevSlice: (row: Row) => void
   onCollapseBody: (messageId: string) => void
   onDraftChange: (value: string) => void
+  onAddQuote: (quote: Quote) => void
+  onRemoveQuote: (id: string) => void
+  onClearQuoteError: () => void
   onSend: (mode: ComposeMode, prepared?: AttachmentSubmitPayload) => void
   onLookupAttachment?: (inputId: string) => void
   onStop: (turnId: string) => void
@@ -124,6 +132,8 @@ export function ConversationPane({
   scrollRevision,
   draft,
   draftError,
+  quotes,
+  quoteError,
   composerRef,
   pendingSend,
   clearedAttachmentInput,
@@ -138,6 +148,9 @@ export function ConversationPane({
   onLoadBodyPrevSlice,
   onCollapseBody,
   onDraftChange,
+  onAddQuote,
+  onRemoveQuote,
+  onClearQuoteError,
   onSend,
   onLookupAttachment,
   onStop,
@@ -184,7 +197,7 @@ export function ConversationPane({
   const canSend =
     connectionState === 'connected' &&
     Boolean(sessionId) &&
-    (draft.trim().length > 0 || stagedAttachmentCount > 0) &&
+    (draft.trim().length > 0 || quotes.length > 0 || stagedAttachmentCount > 0) &&
     !attachmentUploading &&
     !(stagedAttachmentCount > 0 && composeMode.mode === 'steer') &&
     pendingSend?.phase !== 'sending' &&
@@ -675,8 +688,49 @@ export function ConversationPane({
                               ? copy.copiedMessageId
                               : copy.copyMessageId}
                         </button>
+                        <button
+                          type="button"
+                          data-testid="next-quote-message"
+                          className="nx-focusable"
+                          disabled={
+                            connectionState !== 'connected' ||
+                            Boolean(sessionDetail?.archived) ||
+                            !displayBody.trim()
+                          }
+                          aria-label={copy.send === '发送' ? '引用此消息' : 'Quote message'}
+                          onClick={(event) => {
+                            const bodyEl =
+                              event.currentTarget
+                                .closest('article')
+                                ?.querySelector('.nx-message-body') ?? null
+                            const quoted = extractQuoteText(bodyEl, displayBody)
+                            if (!quoted) return
+                            onAddQuote({ id: row.id, text: quoted })
+                            composerRef.current?.focus()
+                          }}
+                          style={{
+                            border: 0,
+                            background: 'transparent',
+                            color: 'var(--nx-label-3)',
+                            fontSize: 11,
+                            lineHeight: 1.2,
+                            paddingInline: 4,
+                            paddingBlock: 1,
+                            borderRadius: 4
+                          }}
+                        >
+                          {copy.send === '发送' ? '引用' : 'Quote'}
+                        </button>
                       </div>
                       <div className="nx-message-body">{displayBody}</div>
+                      {client && sessionId && (
+                        <MessageAssets
+                          client={client}
+                          sessionId={sessionId}
+                          row={row}
+                          copy={copy}
+                        />
+                      )}
                       {client && sessionId && role === 'assistant' && (
                         <MessageBlocks
                           client={client}
@@ -869,6 +923,7 @@ export function ConversationPane({
               connected={connectionState === 'connected'}
               archived={Boolean(sessionDetail?.archived)}
               draftText={draft}
+              draftQuotes={quotes}
               composeMode={composeMode}
               pastedFiles={pastedFiles}
               onPastedConsumed={() => setPastedFiles([])}
@@ -878,6 +933,76 @@ export function ConversationPane({
               onReadySubmit={(payload) => onSend(payload.mode, payload)}
               onLookupSubmitted={onLookupAttachment}
             />
+
+            {quoteError ? (
+              <div role="status" className="nx-banner" data-tone="error">
+                <span>{quoteError}</span>
+                <button
+                  type="button"
+                  className="nx-btn-ghost nx-focusable"
+                  onClick={onClearQuoteError}
+                >
+                  {copy.dismiss}
+                </button>
+              </div>
+            ) : null}
+
+            {quotes.length > 0 ? (
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: 6,
+                  marginBlockEnd: 6
+                }}
+              >
+                {quotes.map((quote) => (
+                  <span
+                    key={quote.id}
+                    data-testid="next-quote-chip"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      maxWidth: '100%',
+                      padding: '3px 8px',
+                      borderRadius: 6,
+                      background: 'var(--nx-bg-well)',
+                      border: '1px solid var(--nx-separator)',
+                      color: 'var(--nx-label-2)',
+                      fontSize: 11.5
+                    }}
+                  >
+                    <span
+                      style={{
+                        maxWidth: 260,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap'
+                      }}
+                    >
+                      {quote.text}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="next-quote-remove"
+                      className="nx-focusable"
+                      aria-label={copy.send === '发送' ? '移除引用' : 'Remove quote'}
+                      onClick={() => onRemoveQuote(quote.id)}
+                      style={{
+                        border: 0,
+                        background: 'transparent',
+                        color: 'var(--nx-label-3)',
+                        padding: 0,
+                        lineHeight: 1
+                      }}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
 
             <div className="nx-composer">
               <textarea

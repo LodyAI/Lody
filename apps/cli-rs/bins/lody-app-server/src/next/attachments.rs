@@ -94,12 +94,13 @@ impl Original {
         if !self.config.is_object() || self.prepared.len() != self.parts.len() {
             return Err(Error::Unconfirmed);
         }
+        let composed = super::input::compose_input(&self.input.text, &self.input.quotes)?;
         let mut expected = self.config.clone();
-        expected["prompt"] = json!(self.input.text);
-        if !self.prepared.is_empty() {
+        expected["prompt"] = json!(composed.prompt);
+        if !self.prepared.is_empty() || !self.input.quotes.is_empty() {
             let mut blocks = self.prepared.clone();
-            if !self.input.text.trim().is_empty() {
-                blocks.insert(0, json!({"type":"text","text":self.input.text}));
+            if let Some(text_block) = composed.text_block {
+                blocks.insert(0, text_block);
             }
             expected["inputBlocks"] = Value::Array(blocks);
         }
@@ -124,6 +125,9 @@ impl Original {
             }
             out["text"] = json!(self.input.text);
             out["attachments"] = json!(self.input.attachments);
+            if !self.input.quotes.is_empty() {
+                out["quotes"] = json!(self.input.quotes);
+            }
         }
         wire(out)
     }
@@ -267,6 +271,7 @@ impl Sources {
             let input = &entry.input;
             if !scope.matches_input(input)
                 || input.validate(CAPS).is_err()
+                || super::input::validate_quotes(&input.quotes).is_err()
                 || input.attachments.len() != entry.parts.len()
                 || input.attachments.iter().zip(&entry.parts).any(|(a, p)| {
                     p.received > a.size_bytes
@@ -702,6 +707,7 @@ mod tests {
             target,
             input_id: InputId(uuid::Uuid::from_u128(7).to_string()),
             text: String::new(),
+            quotes: Vec::new(),
             mode: SendMode::Queue {},
             attachments: vec![Attachment {
                 kind: AttachmentKind::File,
@@ -861,5 +867,46 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    #[test]
+    fn quote_only_expected_config_and_binding_detect_quote_changes() -> Result<(), Error> {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (scope, mut input) = fixture();
+        input.input_id = InputId(uuid::Uuid::from_u128(11).to_string());
+        input.attachments.clear();
+        input.text = String::new();
+        input.quotes = vec![lody_app_protocol::next::Quote {
+            id: "msg-9".into(),
+            text: "quoted snapshot".into(),
+        }];
+        let config = json!({"modelId":"alpha"});
+        let pending = NextPendingStore::new(dir);
+
+        Sources::with(dir, &scope, 10, |store| {
+            let offer = store.freeze(&pending, &scope, &input, config.clone(), None, 10)?;
+            assert!(matches!(offer, Offer::New { .. }));
+            let expected = store.entries[0].expected_config()?;
+            let composed = super::super::input::compose_input(&input.text, &input.quotes)?;
+            assert_eq!(expected["prompt"], json!(composed.prompt));
+            assert_eq!(
+                expected["inputBlocks"],
+                json!([composed.text_block.expect("quote text block")])
+            );
+            assert_eq!(
+                expected["inputBlocks"][0]["spans"][0]["target"],
+                json!("msg-9")
+            );
+            Ok(())
+        })?;
+
+        let mut altered = input.clone();
+        altered.quotes[0].text = "tampered snapshot".into();
+        assert_eq!(
+            pending.binding(&scope, &input.input_id.0, &binding(&altered, &config)?),
+            Err(Error::InvalidRequest)
+        );
+        Ok(())
     }
 }

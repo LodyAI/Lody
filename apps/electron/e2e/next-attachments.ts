@@ -1,3 +1,4 @@
+import { verifyNextAssets } from './next-assets'
 import { randomUUID } from 'node:crypto'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -82,6 +83,10 @@ export async function verifyAttachments(page: Page, tmpRoot: string): Promise<vo
     await expect(allMessages).toHaveCount(baseTotal + 2, { timeout: WAIT_TIMEOUT_MS })
     await expect(userMessages).toHaveCount(baseUser + 1)
     await expect(assistantMessages).toHaveCount(baseAssistant + 1)
+    await verifyNextAssets(page, {
+      name: chunkedName,
+      text: makeSizedText(`attach-text-${tag}`, CHUNKED_TEXT_BYTES).toString('utf8')
+    })
 
     // 2. Pure attachment-only >32 KiB file with empty text via the same next-send button.
     await expect(input).toHaveValue('')

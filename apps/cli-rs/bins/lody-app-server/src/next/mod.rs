@@ -11,18 +11,30 @@ mod pending;
 mod reconcile;
 mod save;
 pub(crate) use self::pending::NextPendingStore;
+mod assets;
+mod automation;
+mod branch;
+mod catalog;
+mod diff;
+mod doc;
 mod files;
 mod goals;
+mod inbox;
 mod input;
 mod interaction;
 mod list;
 mod manage;
 mod message;
+mod preferences;
 mod project_dialog;
 mod projects;
+mod proposals;
 mod provider;
 mod queue;
+mod relations;
+mod repository;
 mod schedule;
+mod search;
 mod terminal;
 
 mod source;
@@ -128,6 +140,7 @@ struct Host {
     cancel: CancellationToken,
     watches: Mutex<HashMap<u32, watch::Handle>>,
     cursors: Arc<Mutex<Cursors>>,
+    documents: doc::Documents,
     drafts: drafts::DraftStore,
     saves: save::SaveSessions,
     terminals: terminal::TerminalState,
@@ -178,6 +191,7 @@ impl Connection {
                             cancel: self.cancel.child_token(),
                             watches: Mutex::default(),
                             cursors: Arc::default(),
+                            documents: doc::Documents::default(),
                             drafts: drafts::DraftStore::default(),
                             saves: save::SaveSessions::default(),
                             terminals: terminal::TerminalState::default(),
@@ -317,6 +331,7 @@ impl Host {
     }
 
     fn release_views(&self) {
+        self.documents.clear();
         self.drafts.clear_all();
         self.saves.clear_all();
         self.terminals.clear();
@@ -487,6 +502,18 @@ impl Host {
             | Action::Schedule
             | Action::Interaction
             | Action::Terminal
+            | Action::Diff
+            | Action::Branch
+            | Action::Repository
+            | Action::Preferences
+            | Action::Catalog
+            | Action::Search
+            | Action::Inbox
+            | Action::Proposals
+            | Action::Automation
+            | Action::Assets
+            | Action::Relations
+            | Action::Doc
             | Action::Files => {
                 let request: Value = data(payload)?;
                 self.verify().await?;
@@ -510,6 +537,18 @@ impl Host {
                     Action::Schedule => self.schedule(request).await,
                     Action::Interaction => self.interaction(request).await,
                     Action::Terminal => self.terminal(request).await,
+                    Action::Diff => self.diff(request).await,
+                    Action::Branch => self.branch(request).await,
+                    Action::Repository => Box::pin(self.repository(request)).await,
+                    Action::Preferences => self.preferences(request).await,
+                    Action::Catalog => self.catalog(request).await,
+                    Action::Search => self.search(request).await,
+                    Action::Relations => Box::pin(self.relations(request)).await,
+                    Action::Assets => Box::pin(self.assets(request)).await,
+                    Action::Automation => Box::pin(self.automation(request)).await,
+                    Action::Proposals => Box::pin(self.proposals(request)).await,
+                    Action::Inbox => self.inbox(request).await,
+                    Action::Doc => self.doc(request).await,
                     Action::Files => self.files(request).await,
                     _ => return Err(Error::Unsupported),
                 };

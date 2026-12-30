@@ -116,6 +116,7 @@ fn scenario() -> Result<Vec<Value>, Error> {
         input_id: InputId("i7".into()),
         text: "继续".into(),
         attachments: Vec::new(),
+        quotes: Vec::new(),
         mode: SendMode::Send {},
     })?;
     let Call {
@@ -425,6 +426,7 @@ fn submit_modes() -> Result<Value, Error> {
             input_id: InputId(input_id.into()),
             text: text.into(),
             attachments: Vec::new(),
+            quotes: Vec::new(),
             mode: mode.clone(),
         };
         let call = connection.submit(submit)?;
@@ -459,6 +461,7 @@ fn submit_modes() -> Result<Value, Error> {
         input_id: InputId("i10".into()),
         text: "空目标".into(),
         attachments: Vec::new(),
+        quotes: Vec::new(),
         mode: SendMode::InterruptAndSend {
             expected_turn_id: TurnId(String::new()),
         },

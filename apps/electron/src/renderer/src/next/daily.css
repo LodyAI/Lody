@@ -1,0 +1,86 @@
+.nxd-date input {
+  flex: 0 1 11rem;
+  min-width: 0;
+}
+
+.nxd-outline {
+  max-height: min(40vh, 380px);
+  overflow: auto;
+  border-block: 1px solid var(--nx-separator);
+  padding-block: 6px;
+}
+
+.nxd-row {
+  display: flex;
+  align-items: start;
+  gap: 4px;
+  padding: 4px;
+  min-width: 0;
+  border-radius: var(--nx-radius-sm);
+}
+
+.nxd-row[data-active='true'] {
+  background: var(--nx-selected);
+}
+
+.nxd-marker {
+  width: 1rem;
+  text-align: center;
+  color: var(--nx-label-2);
+  line-height: 1.9;
+}
+
+.nxd-row input {
+  margin-top: 6px;
+  accent-color: var(--nx-accent);
+}
+
+.nxd-text,
+.nxd-todo {
+  border: none;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-label-2);
+}
+
+.nxd-text {
+  padding: 3px;
+  flex: 1;
+  min-width: 0;
+  text-align: start;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+button.nxd-text {
+  color: var(--nx-label);
+}
+
+button.nxd-text:disabled {
+  opacity: 1;
+}
+
+.nxd-row[data-todo='done'] .nxd-text {
+  text-decoration: line-through;
+  color: var(--nx-label-2);
+}
+
+.nxd-todo {
+  width: 28px;
+  height: 26px;
+}
+
+.nxd-row button:hover:enabled {
+  background: var(--nx-hover);
+}
+
+.nxd-compose {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.nxd-compose > div {
+  justify-content: end;
+}

@@ -456,6 +456,9 @@ struct UserSyncState {
 
 /// Coordinates debounced, semantically deduplicated Live Activity summary pushes
 /// per `(workspace_id, user_id)`, mirroring TS `LiveActivitySyncCoordinator`.
+type PendingPermissionByTurn = BTreeMap<String, Option<String>>;
+type SessionPermissions = BTreeMap<String, PendingPermissionByTurn>;
+
 pub(crate) struct LiveActivitySyncCoordinator {
     engine: Arc<dyn EnginePort>,
     clock: Arc<dyn ClockPort>,
@@ -464,10 +467,11 @@ pub(crate) struct LiveActivitySyncCoordinator {
     burst_window_ms: u64,
     disposed: AtomicBool,
     running_sessions: Mutex<BTreeMap<String, BTreeSet<String>>>,
-    /// Maps `workspace_id -> session_id -> active permission request keys`.
+    /// Maps `workspace_id -> session_id -> active permission request key -> optional turn_id`.
     /// Tracking individual requests prevents resolving one approval from clearing
-    /// another still-pending approval in the same session.
-    permission_sessions: Mutex<BTreeMap<String, BTreeMap<String, BTreeSet<String>>>>,
+    /// another still-pending approval in the same session, and remembering `turn_id`
+    /// prevents a late turn outcome from clearing a newer turn's approval.
+    permission_sessions: Mutex<BTreeMap<String, SessionPermissions>>,
     states: Mutex<BTreeMap<(String, String), UserSyncState>>,
 }
 
@@ -515,6 +519,7 @@ impl LiveActivitySyncCoordinator {
             .insert(session_id.to_string());
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_session_idle(&self, workspace_id: &WorkspaceId, session_id: &str) {
         {
             let mut running = self.running_sessions.lock();
@@ -534,6 +539,40 @@ impl LiveActivitySyncCoordinator {
         }
     }
 
+    pub(crate) fn mark_turn_idle(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) {
+        let mut has_other_turn_perm = false;
+        {
+            let mut perms = self.permission_sessions.lock();
+            if let Some(sessions) = perms.get_mut(&workspace_id.0) {
+                if let Some(reqs) = sessions.get_mut(session_id) {
+                    reqs.retain(|_, req_turn| req_turn.as_deref() != Some(turn_id));
+                    has_other_turn_perm = !reqs.is_empty();
+                    if reqs.is_empty() {
+                        sessions.remove(session_id);
+                    }
+                }
+                if sessions.is_empty() {
+                    perms.remove(&workspace_id.0);
+                }
+            }
+        }
+        if !has_other_turn_perm {
+            let mut running = self.running_sessions.lock();
+            if let Some(set) = running.get_mut(&workspace_id.0) {
+                set.remove(session_id);
+                if set.is_empty() {
+                    running.remove(&workspace_id.0);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn mark_permission_request_pending(
         &self,
         workspace_id: &WorkspaceId,
@@ -546,7 +585,23 @@ impl LiveActivitySyncCoordinator {
             .or_default()
             .entry(session_id.to_string())
             .or_default()
-            .insert(request_key.to_string());
+            .insert(request_key.to_string(), None);
+    }
+
+    pub(crate) fn mark_permission_request_pending_for_turn(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+        request_key: &str,
+    ) {
+        self.permission_sessions
+            .lock()
+            .entry(workspace_id.0.clone())
+            .or_default()
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(request_key.to_string(), Some(turn_id.to_string()));
     }
 
     pub(crate) fn mark_permission_request_resolved(
@@ -1549,5 +1604,47 @@ mod tests {
         let last = port.requests.lock().pop().unwrap();
         assert_eq!(last.status_counts.permission, 0);
         assert_eq!(last.status_counts.running, 1);
+    }
+
+    #[tokio::test]
+    async fn late_turn_idle_does_not_clear_newer_turn_pending_permission() {
+        let (coord, hub, _engine, _clock, port) = make_coordinator(Some("u-1"), 0);
+        let ws = WorkspaceId("ws-late-idle".into());
+        hub.create_loro_session_meta(
+            &ws,
+            "s-1",
+            &BTreeMap::from([
+                ("id".into(), json!("s-1")),
+                ("userId".into(), json!("u-1")),
+                ("status".into(), json!({ "type": "running" })),
+                ("lastRunningSeen".into(), json!(1_700_000_000_000_i64)),
+            ]),
+        )
+        .unwrap();
+        coord.mark_session_running(&ws, "s-1");
+        coord.mark_permission_request_pending_for_turn(&ws, "s-1", "turn-2", "k-2");
+
+        // Late completion of turn-1 must not erase turn-2's active approval or running flag.
+        coord.mark_turn_idle(&ws, "s-1", "turn-1");
+        let r1 = coord.sync(&ws, "u-1", true).await;
+        assert!(r1.sent);
+        let first = port.requests.lock().pop().unwrap();
+        assert_eq!(first.status_counts.permission, 1);
+
+        // Completing turn-2 clears both its approval and running flag.
+        coord.mark_turn_idle(&ws, "s-1", "turn-2");
+        assert!(coord.permission_sessions.lock().is_empty());
+        assert!(coord.running_sessions.lock().is_empty());
+        hub.update_loro_session_meta_fields(
+            &ws,
+            "s-1",
+            &BTreeMap::from([("status".into(), json!({ "type": "idle" }))]),
+        )
+        .unwrap();
+        let r2 = coord.sync(&ws, "u-1", true).await;
+        assert!(r2.sent);
+        let second = port.requests.lock().pop().unwrap();
+        assert_eq!(second.status_counts.permission, 0);
+        assert_eq!(second.status_counts.running, 0);
     }
 }

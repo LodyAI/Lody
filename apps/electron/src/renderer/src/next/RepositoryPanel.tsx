@@ -1,0 +1,881 @@
+import { useEffect, useRef, useState } from 'react'
+import type { Client } from './client'
+import { detectLocale } from './i18n'
+import {
+  MAX_REPO_COMMIT_MSG_BYTES,
+  MAX_REPO_QUERY_BYTES,
+  MAX_REPO_REF_BYTES,
+  buildCommitPayload,
+  canStageItem,
+  canUnstageItem,
+  isValidRepoBranchName,
+  repositoryApi,
+  utf8Bytes,
+  type RepoBranchesResult,
+  type RepoCommitsResult,
+  type RepoStatusResult,
+  type RepoSummaryResult,
+  type RepoWorktreesResult,
+  type RepositoryCall
+} from './repository-api'
+import {
+  ToolPanel,
+  toolError,
+  useToolGeneration,
+  type PanelProps,
+  type ToolNotice
+} from './WorkspaceTools'
+import './repository.css'
+
+type RepoTab = 'status' | 'branches' | 'commits' | 'worktrees'
+
+const STATUS_LIMIT = 40
+const BRANCH_LIMIT = 30
+const COMMIT_LIMIT = 20
+const WORKTREE_LIMIT = 20
+
+const LABELS = {
+  en: {
+    status: 'Status',
+    branches: 'Branches',
+    commits: 'Commits',
+    worktrees: 'Worktrees',
+    loading: 'Loading…',
+    nonGit: 'This project is not a Git repository.',
+    needSession: 'Select a local-project conversation first.',
+    clean: 'Working tree is clean.',
+    noBranches: 'No branches yet.',
+    noCommits: 'No commits yet.',
+    noWorktrees: 'No worktrees reported.',
+    detached: 'DETACHED',
+    truncated: 'Truncated',
+    staged: 'Staged',
+    unstaged: 'Unstaged',
+    mixed: 'Mixed',
+    untracked: 'Untracked',
+    conflict: 'Conflict',
+    stage: 'Stage',
+    unstage: 'Unstage',
+    commitPlaceholder: 'Commit message…',
+    commit: 'Commit',
+    committing: 'Committing…',
+    committed: (oid: string) => `Committed ${oid}.`,
+    filterBranches: 'Filter branches',
+    newBranch: 'New branch name',
+    create: 'Create & switch',
+    creating: 'Creating…',
+    switch: 'Switch',
+    switching: 'Switching…',
+    current: 'Current',
+    defaultBranch: 'Default',
+    main: 'Main',
+    locked: 'Locked',
+    prunable: 'Prunable',
+    filterRef: 'Ref (default HEAD)',
+    apply: 'Apply',
+    prev: 'Previous',
+    next: 'Next',
+    invalidBranch: 'Enter a valid branch name.',
+    invalidCommit: 'Enter a commit message (max 4096 B).',
+    ahead: (n: number) => `↑${n}`,
+    behind: (n: number) => `↓${n}`
+  },
+  zh: {
+    status: '状态',
+    branches: '分支',
+    commits: '提交',
+    worktrees: '工作树',
+    loading: '加载中…',
+    nonGit: '当前项目不是 Git 仓库。',
+    needSession: '请先选择关联本机项目的对话。',
+    clean: '工作区干净。',
+    noBranches: '暂无分支。',
+    noCommits: '暂无提交。',
+    noWorktrees: '暂无工作树。',
+    detached: '游离头',
+    truncated: '已截断',
+    staged: '已暂存',
+    unstaged: '未暂存',
+    mixed: '混合',
+    untracked: '未跟踪',
+    conflict: '冲突',
+    stage: '暂存',
+    unstage: '取消暂存',
+    commitPlaceholder: '提交说明…',
+    commit: '提交',
+    committing: '提交中…',
+    committed: (oid: string) => `已提交 ${oid}。`,
+    filterBranches: '筛选分支',
+    newBranch: '新分支名',
+    create: '新建并切换',
+    creating: '创建中…',
+    switch: '切换',
+    switching: '切换中…',
+    current: '当前',
+    defaultBranch: '默认',
+    main: '主树',
+    locked: '已锁定',
+    prunable: '可清理',
+    filterRef: '引用（默认 HEAD）',
+    apply: '查询',
+    prev: '上一页',
+    next: '下一页',
+    invalidBranch: '请输入有效的分支名。',
+    invalidCommit: '请输入提交说明（最多 4096 字节）。',
+    ahead: (n: number) => `↑${n}`,
+    behind: (n: number) => `↓${n}`
+  }
+}
+
+function getRepoApi(client: Client) {
+  const fn = (client as Client & { repository?: RepositoryCall }).repository
+  return typeof fn === 'function' ? repositoryApi(fn) : null
+}
+
+function formatDate(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return ''
+  return new Date(sec * 1000).toISOString().slice(0, 10)
+}
+
+export function RepositoryPanel({ client, sessionId, onClose, onChange }: PanelProps) {
+  const t = LABELS[detectLocale()]
+  const generation = useToolGeneration()
+  const tabGenRef = useRef(0)
+  const api = getRepoApi(client)
+
+  const [tab, setTab] = useState<RepoTab>('status')
+  const [summary, setSummary] = useState<RepoSummaryResult | null>(null)
+  const [statusPage, setStatusPage] = useState<RepoStatusResult | null>(null)
+  const [statusStack, setStatusStack] = useState<(string | undefined)[]>([])
+  const [statusCursor, setStatusCursor] = useState<string | undefined>(undefined)
+
+  const [branchPage, setBranchPage] = useState<RepoBranchesResult | null>(null)
+  const [branchQuery, setBranchQuery] = useState('')
+  const [branchStack, setBranchStack] = useState<(string | undefined)[]>([])
+  const [branchCursor, setBranchCursor] = useState<string | undefined>(undefined)
+  const [newBranchName, setNewBranchName] = useState('')
+
+  const [commitPage, setCommitPage] = useState<RepoCommitsResult | null>(null)
+  const [commitRef, setCommitRef] = useState('')
+  const [commitStack, setCommitStack] = useState<(string | undefined)[]>([])
+  const [commitCursor, setCommitCursor] = useState<string | undefined>(undefined)
+
+  const [worktreePage, setWorktreePage] = useState<RepoWorktreesResult | null>(null)
+  const [worktreeStack, setWorktreeStack] = useState<(string | undefined)[]>([])
+  const [worktreeCursor, setWorktreeCursor] = useState<string | undefined>(undefined)
+
+  const [commitMessage, setCommitMessage] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [notice, setNotice] = useState<ToolNotice>(null)
+
+  const loadSummary = async (sid: string, gen: number): Promise<RepoSummaryResult | null> => {
+    if (!api) return null
+    const res = await api.summary(sid)
+    if (generation.current !== gen) return null
+    setSummary(res)
+    return res
+  }
+
+  const loadTab = async (
+    sid: string,
+    targetTab: RepoTab,
+    cursor: string | undefined,
+    stack: (string | undefined)[],
+    gen: number
+  ) => {
+    if (!api) return
+    const tGen = ++tabGenRef.current
+    setLoading(true)
+    try {
+      if (targetTab === 'status') {
+        const res = await api.status(sid, {
+          limit: STATUS_LIMIT,
+          ...(cursor !== undefined ? { cursor } : {})
+        })
+        if (generation.current !== gen || tabGenRef.current !== tGen) return
+        setStatusPage(res)
+        setStatusCursor(cursor)
+        setStatusStack(stack)
+      } else if (targetTab === 'branches') {
+        const q = branchQuery.trim()
+        const res = await api.branches(sid, {
+          limit: BRANCH_LIMIT,
+          ...(q ? { query: q } : {}),
+          ...(cursor !== undefined ? { cursor } : {})
+        })
+        if (generation.current !== gen || tabGenRef.current !== tGen) return
+        setBranchPage(res)
+        setBranchCursor(cursor)
+        setBranchStack(stack)
+      } else if (targetTab === 'commits') {
+        const r = commitRef.trim()
+        const res = await api.commits(sid, {
+          limit: COMMIT_LIMIT,
+          ...(r ? { ref: r } : {}),
+          ...(cursor !== undefined ? { cursor } : {})
+        })
+        if (generation.current !== gen || tabGenRef.current !== tGen) return
+        setCommitPage(res)
+        setCommitCursor(cursor)
+        setCommitStack(stack)
+      } else {
+        const res = await api.worktrees(sid, {
+          limit: WORKTREE_LIMIT,
+          ...(cursor !== undefined ? { cursor } : {})
+        })
+        if (generation.current !== gen || tabGenRef.current !== tGen) return
+        setWorktreePage(res)
+        setWorktreeCursor(cursor)
+        setWorktreeStack(stack)
+      }
+    } catch (error) {
+      if (generation.current !== gen || tabGenRef.current !== tGen) return
+      setNotice(toolError(error))
+    } finally {
+      if (generation.current === gen && tabGenRef.current === tGen) setLoading(false)
+    }
+  }
+
+  const refreshAll = async (targetTab = tab) => {
+    if (!api || !sessionId) {
+      setNotice(api ? null : toolError(new Error('unsupported')))
+      return
+    }
+    const gen = generation.current
+    setNotice(null)
+    try {
+      const s = await loadSummary(sessionId, gen)
+      if (!s || !s.git) return
+      const cur =
+        targetTab === 'status'
+          ? statusCursor
+          : targetTab === 'branches'
+            ? branchCursor
+            : targetTab === 'commits'
+              ? commitCursor
+              : worktreeCursor
+      const stack =
+        targetTab === 'status'
+          ? statusStack
+          : targetTab === 'branches'
+            ? branchStack
+            : targetTab === 'commits'
+              ? commitStack
+              : worktreeStack
+      await loadTab(sessionId, targetTab, cur, stack, gen)
+    } catch (error) {
+      if (generation.current === gen) setNotice(toolError(error))
+    }
+  }
+
+  useEffect(() => {
+    if (!api) {
+      setNotice(toolError(new Error('unsupported')))
+      return
+    }
+    if (!sessionId) return
+    const gen = generation.current
+    void loadSummary(sessionId, gen)
+      .then((s) => {
+        if (s?.git) return loadTab(sessionId, 'status', undefined, [], gen)
+        return undefined
+      })
+      .catch((error: unknown) => {
+        if (generation.current === gen) setNotice(toolError(error))
+      })
+  }, [client, sessionId])
+
+  const selectTab = (next: RepoTab) => {
+    setTab(next)
+    setNotice(null)
+    if (!api || !sessionId || !summary?.git) return
+    const gen = generation.current
+    const alreadyLoaded =
+      (next === 'status' && statusPage !== null) ||
+      (next === 'branches' && branchPage !== null) ||
+      (next === 'commits' && commitPage !== null) ||
+      (next === 'worktrees' && worktreePage !== null)
+    if (!alreadyLoaded) void loadTab(sessionId, next, undefined, [], gen)
+  }
+
+  const runWrite = async (key: string, work: (gen: number) => Promise<void>) => {
+    if (!api || !sessionId || busy !== null) return
+    const gen = generation.current
+    setBusy(key)
+    setNotice(null)
+    try {
+      await work(gen)
+    } catch (error) {
+      if (generation.current === gen) setNotice(toolError(error))
+    } finally {
+      if (generation.current === gen) setBusy(null)
+    }
+  }
+
+  const handleStage = (path: string, unstage: boolean) =>
+    runWrite(`${unstage ? 'unstage' : 'stage'}:${path}`, async (gen) => {
+      if (!api || !sessionId) return
+      const expected = summary?.head ?? undefined
+      if (unstage) await api.unstage(sessionId, [path], expected)
+      else await api.stage(sessionId, [path], expected)
+      if (generation.current !== gen) return
+      onChange()
+      await loadSummary(sessionId, gen)
+      await loadTab(sessionId, 'status', statusCursor, statusStack, gen)
+    })
+
+  const handleCommit = () => {
+    if (!api || !sessionId || !summary) return
+    const payload = buildCommitPayload(sessionId, commitMessage, summary.head)
+    if (!payload) {
+      setNotice({ tone: 'error', text: t.invalidCommit })
+      return
+    }
+    void runWrite('commit', async (gen) => {
+      const res = await api.commit(payload)
+      if (generation.current !== gen) return
+      setCommitMessage('')
+      setNotice({ tone: 'ok', text: t.committed(res.shortOid) })
+      onChange()
+      await loadSummary(sessionId, gen)
+      await loadTab(sessionId, 'status', undefined, [], gen)
+      if (commitPage !== null) await loadTab(sessionId, 'commits', undefined, [], gen)
+    })
+  }
+
+  const handleCheckout = (branch: string) =>
+    runWrite(`checkout:${branch}`, async (gen) => {
+      if (!api || !sessionId) return
+      const res = await api.checkoutBranch(sessionId, branch, summary?.head ?? undefined)
+      if (generation.current !== gen) return
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: res.error || t.invalidBranch })
+        return
+      }
+      onChange()
+      await loadSummary(sessionId, gen)
+      await loadTab(sessionId, 'branches', branchCursor, branchStack, gen)
+    })
+
+  const handleCreateBranch = () => {
+    if (!api || !sessionId) return
+    const name = newBranchName.trim()
+    if (!isValidRepoBranchName(name)) {
+      setNotice({ tone: 'error', text: t.invalidBranch })
+      return
+    }
+    void runWrite('createBranch', async (gen) => {
+      const res = await api.createBranch(sessionId, name, undefined, summary?.head ?? undefined)
+      if (generation.current !== gen) return
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: res.error || t.invalidBranch })
+        return
+      }
+      setNewBranchName('')
+      onChange()
+      await loadSummary(sessionId, gen)
+      await loadTab(sessionId, 'branches', undefined, [], gen)
+    })
+  }
+
+  const isGit = summary?.git === true
+
+  return (
+    <ToolPanel
+      tool="repository"
+      onClose={onClose}
+      notice={notice}
+      refresh={api && sessionId && busy === null ? () => void refreshAll() : null}
+    >
+      {!sessionId ? (
+        <div className="nx-repo-empty">{t.needSession}</div>
+      ) : !summary ? (
+        loading || api ? (
+          <div className="nx-repo-empty">{t.loading}</div>
+        ) : null
+      ) : !isGit ? (
+        <div className="nx-repo-empty" data-testid="next-repo-non-git">
+          {t.nonGit}
+        </div>
+      ) : (
+        <>
+          <div className="nx-repo-summary" data-testid="next-repo-summary">
+            <span className="nx-repo-branch">
+              {summary.detached ? t.detached : (summary.branch ?? '—')}
+            </span>
+            {summary.head && <span className="nx-repo-mono">{summary.head.slice(0, 7)}</span>}
+            {summary.githubRepoFullName && <span>{summary.githubRepoFullName}</span>}
+            {summary.ahead > 0 && <span className="nx-repo-badge">{t.ahead(summary.ahead)}</span>}
+            {summary.behind > 0 && (
+              <span className="nx-repo-badge">{t.behind(summary.behind)}</span>
+            )}
+            {summary.stagedCount > 0 && (
+              <span className="nx-repo-badge" data-tone="ok">
+                {t.staged} {summary.stagedCount}
+              </span>
+            )}
+            {summary.unstagedCount > 0 && (
+              <span className="nx-repo-badge" data-tone="warn">
+                {t.unstaged} {summary.unstagedCount}
+              </span>
+            )}
+            {summary.conflictCount > 0 && (
+              <span className="nx-repo-badge" data-tone="danger">
+                {t.conflict} {summary.conflictCount}
+              </span>
+            )}
+            {summary.truncated && (
+              <span className="nx-repo-badge" data-tone="warn">
+                {t.truncated}
+              </span>
+            )}
+          </div>
+
+          <div className="nx-repo-tabs" role="tablist">
+            {(['status', 'branches', 'commits', 'worktrees'] as const).map((key) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                data-testid={`next-repo-tab-${key}`}
+                aria-selected={tab === key}
+                className="nx-repo-tab nx-focusable"
+                onClick={() => selectTab(key)}
+              >
+                {t[key]}
+              </button>
+            ))}
+          </div>
+
+          {tab === 'status' && (
+            <>
+              {loading && !statusPage ? (
+                <div className="nx-repo-empty">{t.loading}</div>
+              ) : !statusPage || statusPage.items.length === 0 ? (
+                <div className="nx-repo-empty" data-testid="next-repo-status-empty">
+                  {t.clean}
+                </div>
+              ) : (
+                <div className="nx-repo-list" data-testid="next-repo-status-list">
+                  {statusPage.items.map((item) => (
+                    <div
+                      key={`${item.kind}:${item.path}`}
+                      className="nx-repo-row"
+                      data-testid="next-repo-status-row"
+                    >
+                      <div className="nx-repo-row-main">
+                        <span className="nx-repo-row-title nx-repo-mono">{item.path}</span>
+                        {item.origPath && (
+                          <span className="nx-repo-row-sub nx-repo-mono">← {item.origPath}</span>
+                        )}
+                      </div>
+                      <div className="nx-repo-row-actions">
+                        <span className="nx-repo-badge">{t[item.kind]}</span>
+                        {summary.capabilities.stage && canStageItem(item) && (
+                          <button
+                            type="button"
+                            className="nx-btn-ghost nx-focusable"
+                            disabled={busy !== null}
+                            onClick={() => void handleStage(item.path, false)}
+                          >
+                            {t.stage}
+                          </button>
+                        )}
+                        {summary.capabilities.unstage && canUnstageItem(item) && (
+                          <button
+                            type="button"
+                            className="nx-btn-ghost nx-focusable"
+                            disabled={busy !== null}
+                            onClick={() => void handleStage(item.path, true)}
+                          >
+                            {t.unstage}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {statusPage && (statusStack.length > 0 || statusPage.nextCursor) && (
+                <div className="nx-repo-pager">
+                  {statusStack.length > 0 && (
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      disabled={loading}
+                      onClick={() =>
+                        void loadTab(
+                          sessionId,
+                          'status',
+                          statusStack[statusStack.length - 1],
+                          statusStack.slice(0, -1),
+                          generation.current
+                        )
+                      }
+                    >
+                      {t.prev}
+                    </button>
+                  )}
+                  {statusPage.nextCursor && (
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      disabled={loading}
+                      onClick={() =>
+                        void loadTab(
+                          sessionId,
+                          'status',
+                          statusPage.nextCursor ?? undefined,
+                          [...statusStack, statusCursor],
+                          generation.current
+                        )
+                      }
+                    >
+                      {t.next}
+                    </button>
+                  )}
+                </div>
+              )}
+              {summary.capabilities.commit && (
+                <div className="nx-repo-commit">
+                  <textarea
+                    className="nx-new-input nx-focusable"
+                    data-testid="next-repo-commit-msg"
+                    maxLength={MAX_REPO_COMMIT_MSG_BYTES}
+                    placeholder={t.commitPlaceholder}
+                    aria-label={t.commitPlaceholder}
+                    value={commitMessage}
+                    disabled={busy !== null}
+                    onChange={(event) => setCommitMessage(event.target.value)}
+                  />
+                  <div className="nx-repo-pager">
+                    <button
+                      type="button"
+                      className="nx-send nx-focusable"
+                      data-testid="next-repo-commit-submit"
+                      disabled={
+                        busy !== null ||
+                        summary.stagedCount === 0 ||
+                        !commitMessage.trim() ||
+                        utf8Bytes(commitMessage.trim()) > MAX_REPO_COMMIT_MSG_BYTES
+                      }
+                      onClick={handleCommit}
+                    >
+                      {busy === 'commit' ? t.committing : t.commit}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+
+          {tab === 'branches' && (
+            <>
+              <form
+                className="nx-repo-toolbar"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void loadTab(sessionId, 'branches', undefined, [], generation.current)
+                }}
+              >
+                <input
+                  type="text"
+                  className="nx-new-input nx-focusable"
+                  maxLength={MAX_REPO_QUERY_BYTES}
+                  placeholder={t.filterBranches}
+                  aria-label={t.filterBranches}
+                  value={branchQuery}
+                  onChange={(e) => setBranchQuery(e.target.value)}
+                />
+                <button type="submit" className="nx-btn-ghost nx-focusable" disabled={loading}>
+                  {t.apply}
+                </button>
+              </form>
+              {summary.capabilities.createBranch && (
+                <form
+                  className="nx-repo-toolbar"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    handleCreateBranch()
+                  }}
+                >
+                  <input
+                    type="text"
+                    className="nx-new-input nx-focusable"
+                    data-testid="next-repo-new-branch"
+                    maxLength={MAX_REPO_REF_BYTES}
+                    placeholder={t.newBranch}
+                    aria-label={t.newBranch}
+                    value={newBranchName}
+                    disabled={busy !== null}
+                    onChange={(e) => setNewBranchName(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="nx-btn-ghost nx-focusable"
+                    disabled={busy !== null || !newBranchName.trim()}
+                  >
+                    {busy === 'createBranch' ? t.creating : t.create}
+                  </button>
+                </form>
+              )}
+              {loading && !branchPage ? (
+                <div className="nx-repo-empty">{t.loading}</div>
+              ) : !branchPage || branchPage.branches.length === 0 ? (
+                <div className="nx-repo-empty" data-testid="next-repo-branches-empty">
+                  {t.noBranches}
+                </div>
+              ) : (
+                <div className="nx-repo-list" data-testid="next-repo-branches-list">
+                  {branchPage.branches.map((branch) => {
+                    const isCurrent = branch === branchPage.currentBranch
+                    return (
+                      <div key={branch} className="nx-repo-row" data-testid="next-repo-branch-row">
+                        <span className="nx-repo-row-title nx-repo-mono">{branch}</span>
+                        <div className="nx-repo-row-actions">
+                          {isCurrent && (
+                            <span className="nx-repo-badge" data-tone="ok">
+                              {t.current}
+                            </span>
+                          )}
+                          {branch === branchPage.defaultBranch && (
+                            <span className="nx-repo-badge">{t.defaultBranch}</span>
+                          )}
+                          {summary.capabilities.checkoutBranch && !isCurrent && (
+                            <button
+                              type="button"
+                              className="nx-btn-ghost nx-focusable"
+                              disabled={busy !== null}
+                              onClick={() => void handleCheckout(branch)}
+                            >
+                              {busy === `checkout:${branch}` ? t.switching : t.switch}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+              {branchPage && (branchStack.length > 0 || branchPage.nextCursor) && (
+                <div className="nx-repo-pager">
+                  {branchStack.length > 0 && (
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      disabled={loading}
+                      onClick={() =>
+                        void loadTab(
+                          sessionId,
+                          'branches',
+                          branchStack[branchStack.length - 1],
+                          branchStack.slice(0, -1),
+                          generation.current
+                        )
+                      }
+                    >
+                      {t.prev}
+                    </button>
+                  )}
+                  {branchPage.nextCursor && (
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      disabled={loading}
+                      onClick={() =>
+                        void loadTab(
+                          sessionId,
+                          'branches',
+                          branchPage.nextCursor ?? undefined,
+                          [...branchStack, branchCursor],
+                          generation.current
+                        )
+                      }
+                    >
+                      {t.next}
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+
+          {tab === 'commits' && (
+            <>
+              <form
+                className="nx-repo-toolbar"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void loadTab(sessionId, 'commits', undefined, [], generation.current)
+                }}
+              >
+                <input
+                  type="text"
+                  className="nx-new-input nx-focusable"
+                  maxLength={MAX_REPO_REF_BYTES}
+                  placeholder={t.filterRef}
+                  aria-label={t.filterRef}
+                  value={commitRef}
+                  onChange={(e) => setCommitRef(e.target.value)}
+                />
+                <button type="submit" className="nx-btn-ghost nx-focusable" disabled={loading}>
+                  {t.apply}
+                </button>
+              </form>
+              {loading && !commitPage ? (
+                <div className="nx-repo-empty">{t.loading}</div>
+              ) : !commitPage || commitPage.items.length === 0 ? (
+                <div className="nx-repo-empty" data-testid="next-repo-commits-empty">
+                  {t.noCommits}
+                </div>
+              ) : (
+                <div className="nx-repo-list" data-testid="next-repo-commits-list">
+                  {commitPage.items.map((c) => (
+                    <div key={c.oid} className="nx-repo-row" data-testid="next-repo-commit-row">
+                      <div className="nx-repo-row-main">
+                        <span className="nx-repo-row-title">{c.subject}</span>
+                        <span className="nx-repo-row-sub">
+                          <span className="nx-repo-mono">{c.shortOid}</span> · {c.author} ·{' '}
+                          {formatDate(c.timestampSec)}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {commitPage && (commitStack.length > 0 || commitPage.nextCursor) && (
+                <div className="nx-repo-pager">
+                  {commitStack.length > 0 && (
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      disabled={loading}
+                      onClick={() =>
+                        void loadTab(
+                          sessionId,
+                          'commits',
+                          commitStack[commitStack.length - 1],
+                          commitStack.slice(0, -1),
+                          generation.current
+                        )
+                      }
+                    >
+                      {t.prev}
+                    </button>
+                  )}
+                  {commitPage.nextCursor && (
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      disabled={loading}
+                      onClick={() =>
+                        void loadTab(
+                          sessionId,
+                          'commits',
+                          commitPage.nextCursor ?? undefined,
+                          [...commitStack, commitCursor],
+                          generation.current
+                        )
+                      }
+                    >
+                      {t.next}
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+
+          {tab === 'worktrees' && (
+            <>
+              {loading && !worktreePage ? (
+                <div className="nx-repo-empty">{t.loading}</div>
+              ) : !worktreePage || worktreePage.items.length === 0 ? (
+                <div className="nx-repo-empty" data-testid="next-repo-worktrees-empty">
+                  {t.noWorktrees}
+                </div>
+              ) : (
+                <div className="nx-repo-list" data-testid="next-repo-worktrees-list">
+                  {worktreePage.items.map((wt) => (
+                    <div
+                      key={wt.worktreeId}
+                      className="nx-repo-row"
+                      data-testid="next-repo-worktree-row"
+                    >
+                      <div className="nx-repo-row-main">
+                        <span className="nx-repo-row-title">{wt.label}</span>
+                        <span className="nx-repo-row-sub nx-repo-mono">
+                          {wt.detached ? t.detached : (wt.branch ?? '—')}
+                          {wt.head ? ` · ${wt.head.slice(0, 7)}` : ''}
+                        </span>
+                      </div>
+                      <div className="nx-repo-row-actions">
+                        {wt.isMain && <span className="nx-repo-badge">{t.main}</span>}
+                        {wt.isCurrent && (
+                          <span className="nx-repo-badge" data-tone="ok">
+                            {t.current}
+                          </span>
+                        )}
+                        {wt.locked && (
+                          <span className="nx-repo-badge" data-tone="warn">
+                            {t.locked}
+                          </span>
+                        )}
+                        {wt.prunable && (
+                          <span className="nx-repo-badge" data-tone="danger">
+                            {t.prunable}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {worktreePage && (worktreeStack.length > 0 || worktreePage.nextCursor) && (
+                <div className="nx-repo-pager">
+                  {worktreeStack.length > 0 && (
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      disabled={loading}
+                      onClick={() =>
+                        void loadTab(
+                          sessionId,
+                          'worktrees',
+                          worktreeStack[worktreeStack.length - 1],
+                          worktreeStack.slice(0, -1),
+                          generation.current
+                        )
+                      }
+                    >
+                      {t.prev}
+                    </button>
+                  )}
+                  {worktreePage.nextCursor && (
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      disabled={loading}
+                      onClick={() =>
+                        void loadTab(
+                          sessionId,
+                          'worktrees',
+                          worktreePage.nextCursor ?? undefined,
+                          [...worktreeStack, worktreeCursor],
+                          generation.current
+                        )
+                      }
+                    >
+                      {t.next}
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </>
+      )}
+    </ToolPanel>
+  )
+}

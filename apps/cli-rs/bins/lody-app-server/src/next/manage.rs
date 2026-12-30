@@ -4,9 +4,13 @@
 use super::{Error, Host, SessionId, parse, port};
 use lody_app::local_roost;
 use lody_ports::{PortError, PortErrorKind};
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, sync::Arc};
+
+#[path = "organize.rs"]
+mod organize;
 
 #[derive(Deserialize)]
 #[serde(
@@ -27,9 +31,19 @@ enum Action {
     MarkRead {
         session_id: SessionId,
     },
+    MarkUnread {
+        session_id: SessionId,
+    },
     Pin {
         session_id: SessionId,
         pinned: bool,
+    },
+    Batch {
+        session_ids: Vec<SessionId>,
+        operation: organize::BatchOp,
+    },
+    Related {
+        session_id: SessionId,
     },
 }
 
@@ -45,15 +59,30 @@ impl Action {
             Self::Rename { session_id, .. }
             | Self::Archive { session_id, .. }
             | Self::MarkRead { session_id }
-            | Self::Pin { session_id, .. } => session_id,
+            | Self::MarkUnread { session_id }
+            | Self::Pin { session_id, .. }
+            | Self::Related { session_id } => session_id,
+            Self::Batch { .. } => return Err(Error::InvalidRequest),
         };
-        if id.0.is_empty() || id.0.len() > 128 || id.0.trim() != id.0 {
+        if !organize::valid_session_id(&id.0) {
             return Err(Error::InvalidRequest);
         }
         Ok(id)
     }
 
+    #[cfg(test)]
     fn patch(&self, meta: &Map<String, Value>, now_ms: u64) -> Map<String, Value> {
+        self.try_patch(meta, now_ms).expect("test patch succeeds")
+    }
+
+    fn try_patch(
+        &self,
+        meta: &Map<String, Value>,
+        now_ms: u64,
+    ) -> Result<Map<String, Value>, Error> {
+        if let Self::MarkUnread { .. } = self {
+            return organize::mark_unread_patch(meta, now_ms);
+        }
         let mut patch = Map::new();
         let mut set = |field: &str, value: Value| {
             if meta.get(field) != Some(&value) {
@@ -105,56 +134,94 @@ impl Action {
                     set("lastSeenFailedUserMsgId", json!(failed));
                 }
             }
+            Self::MarkUnread { .. } | Self::Batch { .. } | Self::Related { .. } => {
+                return Err(Error::InvalidRequest);
+            }
         }
-        patch
+        Ok(patch)
     }
 }
 
 impl Host {
     pub(super) async fn manage(&self, data: Value) -> Result<Value, Error> {
         let action: Action = parse(data)?;
-        let root = action.session_id()?;
-        self.session(root)?;
+        match action {
+            Action::Batch {
+                session_ids,
+                operation,
+            } => organize::batch(self, session_ids, operation).await,
+            Action::Related { session_id } => organize::related(self, &session_id).await,
+            other => {
+                let root = other.session_id()?;
+                self.session(root)?;
+                self.apply_session_action(root, &other).await?;
+                self.session(root)?;
+                Ok(Value::Bool(true))
+            }
+        }
+    }
+
+    async fn apply_session_action(&self, root: &SessionId, action: &Action) -> Result<(), Error> {
         let lifecycle = matches!(action, Action::Archive { .. });
         let runtime = self
             .server
             .agent_subsystem
             .active_runtime()
             .ok_or(Error::Busy)?;
-        self.window
-            .next_edit_session(&self.owner.ws, &root.0, || async {
-                let edit = runtime
-                    .prepare_local_session_edit(
-                        self.caller(),
-                        self.owner.machine.clone(),
-                        self.owner.ws.clone(),
-                        root.clone(),
-                        lifecycle,
-                    )
-                    .await?;
-                if self.cancel.is_cancelled()
-                    || !self
-                        .server
-                        .agent_subsystem
-                        .active_runtime()
-                        .is_some_and(|active| Arc::ptr_eq(&active, &runtime))
-                {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "local runtime changed",
-                    ));
+        let patch_err = Arc::new(Mutex::new(None::<Error>));
+        let edit_result = self
+            .window
+            .next_edit_session(&self.owner.ws, &root.0, || {
+                let runtime = Arc::clone(&runtime);
+                let patch_err = Arc::clone(&patch_err);
+                async move {
+                    let edit = runtime
+                        .prepare_local_session_edit(
+                            self.caller(),
+                            self.owner.machine.clone(),
+                            self.owner.ws.clone(),
+                            root.clone(),
+                            lifecycle,
+                        )
+                        .await?;
+                    if self.cancel.is_cancelled()
+                        || !self
+                            .server
+                            .agent_subsystem
+                            .active_runtime()
+                            .is_some_and(|active| Arc::ptr_eq(&active, &runtime))
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "local runtime changed",
+                        ));
+                    }
+                    let mut patches = BTreeMap::new();
+                    for (id, meta) in &edit.sessions {
+                        match action.try_patch(meta, edit.now_ms) {
+                            Ok(patch) => {
+                                patches.insert(id.clone(), patch);
+                            }
+                            Err(err) => {
+                                *patch_err.lock() = Some(err);
+                                return Err(PortError::new(
+                                    PortErrorKind::InvalidInput,
+                                    "session patch rejected",
+                                ));
+                            }
+                        }
+                    }
+                    Ok((patches, edit))
                 }
-                let patches = edit
-                    .sessions
-                    .iter()
-                    .map(|(id, meta)| (id.clone(), action.patch(meta, edit.now_ms)))
-                    .collect::<BTreeMap<_, _>>();
-                Ok((patches, edit))
             })
-            .await
-            .map_err(port)?;
-        self.session(root)?;
-        Ok(Value::Bool(true))
+            .await;
+        match edit_result {
+            Ok(()) => Ok(()),
+            Err(err) => match patch_err.lock().take() {
+                Some(exact) => Err(exact),
+                None => Err(port(err)),
+            },
+        }
     }
 }
 

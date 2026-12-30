@@ -22,6 +22,14 @@ import { SessionSidebar } from './SessionSidebar'
 import { useDraft } from './useDraft'
 import type { ComposeMode } from './send-mode'
 import type { AttachmentSubmitPayload } from './Attachments'
+import {
+  addQuote,
+  removeQuote,
+  sanitizeQuotesForWire,
+  validateQuotes,
+  type Quote,
+  type QuoteValidationError
+} from './quotes'
 
 const LIST_PAGE_ROWS = 40
 const HISTORY_PAGE_ROWS = 24
@@ -124,6 +132,10 @@ export function App() {
   const [stopping, setStopping] = useState(false)
 
   const [draftsBySession, setDraftsBySession] = useState<Record<string, string>>({})
+  const [quotesBySession, setQuotesBySession] = useState<Record<string, Quote[]>>({})
+  const quotesBySessionRef = useRef<Record<string, Quote[]>>({})
+  quotesBySessionRef.current = quotesBySession
+  const [quoteErrorBySession, setQuoteErrorBySession] = useState<Record<string, string | null>>({})
   const [pendingBySession, setPendingBySession] = useState<Record<string, PendingSendState>>({})
   const pendingBySessionRef = useRef<Record<string, PendingSendState>>({})
   pendingBySessionRef.current = pendingBySession
@@ -144,6 +156,10 @@ export function App() {
   const selectedSession = sessionHeader?.id === selectedSessionId ? sessionHeader : null
 
   const activeDraft = selectedSessionId ? (draftsBySession[selectedSessionId] ?? '') : ''
+  const activeQuotes = selectedSessionId ? (quotesBySession[selectedSessionId] ?? []) : []
+  const activeQuoteError = selectedSessionId
+    ? (quoteErrorBySession[selectedSessionId] ?? null)
+    : null
   const activePending = selectedSessionId ? (pendingBySession[selectedSessionId] ?? null) : null
   const { error: draftError, clearSent } = useDraft({
     client: clientRef.current,
@@ -280,18 +296,26 @@ export function App() {
       if (reason === 'revoked') {
         previousOwner.current = null
         pendingBySessionRef.current = {}
+        quotesBySessionRef.current = {}
         setWorkspaceId(null)
         setSelectedSessionId(null)
         setDraftsBySession({})
+        setQuotesBySession({})
+        setQuoteErrorBySession({})
         setPendingBySession({})
         return
       }
-      // Clear in-flight flags and preserve drafts so user can re-verify or start a new input after reconnecting.
+      // Clear in-flight flags and preserve drafts/quotes so user can re-verify or start a new input after reconnecting.
       const disconnectedDrafts: Array<[string, string]> = Object.entries(
         pendingBySessionRef.current
       )
         .filter(([, entry]) => entry.phase === 'sending' && Boolean(entry.text))
         .map(([sid, entry]) => [sid, entry.text])
+      const disconnectedQuotes: Array<[string, Quote[]]> = Object.entries(
+        pendingBySessionRef.current
+      )
+        .filter(([, entry]) => entry.phase === 'sending' && Boolean(entry.quotes?.length))
+        .map(([sid, entry]) => [sid, entry.quotes!])
       setPendingBySession((prev) => {
         let changed = false
         const next: Record<string, PendingSendState> = {}
@@ -326,6 +350,19 @@ export function App() {
           return changed ? next : prev
         })
       }
+      if (disconnectedQuotes.length > 0) {
+        setQuotesBySession((prev) => {
+          let changed = false
+          const next = { ...prev }
+          for (const [sid, q] of disconnectedQuotes) {
+            if (!next[sid]?.length && q.length > 0) {
+              next[sid] = q
+              changed = true
+            }
+          }
+          return changed ? next : prev
+        })
+      }
     }
 
     void connect(onDisconnect).then(
@@ -346,6 +383,8 @@ export function App() {
           previousOwner.current = owner
           setSelectedSessionId(windowSession(nextClient.workspaceId))
           setDraftsBySession({})
+          setQuotesBySession({})
+          setQuoteErrorBySession({})
           setPendingBySession({})
         }
         setWorkspaceId(nextClient.workspaceId)
@@ -898,6 +937,25 @@ export function App() {
     setExpandedBodies(next)
   }, [])
 
+  const quoteErrorText = useCallback(
+    (err: QuoteValidationError) => {
+      const zh = copy.send === '发送'
+      const map: Record<QuoteValidationError, [string, string]> = {
+        too_many: ['最多引用 8 条消息。', 'At most 8 quotes per message.'],
+        empty_id: ['引用消息无效。', 'Invalid quoted message.'],
+        id_too_long: ['引用消息 ID 过长。', 'Quoted message ID is too long.'],
+        duplicate_id: ['已引用该消息。', 'Message already quoted.'],
+        empty_text: ['无法引用空内容。', 'Cannot quote empty text.'],
+        total_too_large: [
+          '引用总长度不能超过 8192 字节。',
+          'Quotes must total 8192 UTF-8 bytes or less.'
+        ]
+      }
+      return map[err][zh ? 0 : 1]
+    },
+    [copy.send]
+  )
+
   const handleSend = useCallback(
     async (mode: ComposeMode, prepared?: AttachmentSubmitPayload) => {
       const activeClient = clientRef.current
@@ -906,7 +964,14 @@ export function App() {
       const rawDraft = prepared ? prepared.text : (draftsBySession[sid] ?? '')
       const text = rawDraft.trim()
       const attachments = prepared?.attachments
-      if (!text && !(attachments && attachments.length > 0)) return
+      const rawQuotes = prepared ? (prepared.quotes ?? []) : (quotesBySessionRef.current[sid] ?? [])
+      const quoteErr = validateQuotes(rawQuotes)
+      if (quoteErr) {
+        setQuoteErrorBySession((prev) => ({ ...prev, [sid]: quoteErrorText(quoteErr) }))
+        return
+      }
+      const wireQuotes = sanitizeQuotesForWire(rawQuotes)
+      if (!text && !(attachments && attachments.length > 0) && !wireQuotes) return
       const existing = pendingBySessionRef.current[sid]
       if (existing?.phase === 'sending') return
       if (existing?.phase === 'unknown' && !existing.allowNewInput) return
@@ -914,14 +979,37 @@ export function App() {
       if (historyDetached) backToLatest()
       const inputId = prepared ? prepared.inputId : createInputId()
       const sendMode = prepared ? prepared.mode : mode
-      const nextPending: PendingSendState = { inputId, text, phase: 'sending' }
+      const nextPending: PendingSendState = {
+        inputId,
+        text,
+        ...(wireQuotes ? { quotes: wireQuotes } : {}),
+        phase: 'sending'
+      }
       pendingBySessionRef.current = { ...pendingBySessionRef.current, [sid]: nextPending }
       setPendingBySession(pendingBySessionRef.current)
-      // Only clear composer draft when it matches what is being submitted.
+      setQuoteErrorBySession((prev) => ({ ...prev, [sid]: null }))
+      // Only clear composer draft/quotes when they match what is being submitted.
       setDraftsBySession((prev) => {
         if (!prepared) return { ...prev, [sid]: '' }
         return (prev[sid] ?? '').trim() === text ? { ...prev, [sid]: '' } : prev
       })
+      if (wireQuotes) {
+        const sentIds = JSON.stringify(wireQuotes.map((q) => [q.id, q.text]))
+        setQuotesBySession((prev) => {
+          const cur = prev[sid] ?? []
+          if (!prepared || JSON.stringify(cur.map((q) => [q.id, q.text])) === sentIds) {
+            const next = { ...prev }
+            delete next[sid]
+            return next
+          }
+          return prev
+        })
+      }
+
+      const restoreQuotesIfEmpty = () => {
+        if (!wireQuotes) return
+        setQuotesBySession((prev) => (prev[sid]?.length ? prev : { ...prev, [sid]: wireQuotes }))
+      }
 
       const isStillCurrent = () =>
         mountedRef.current &&
@@ -929,7 +1017,14 @@ export function App() {
         pendingBySessionRef.current[sid]?.inputId === inputId
 
       try {
-        const receipt = await activeClient.send(sid, inputId, text, sendMode, attachments)
+        const receipt = await activeClient.send(
+          sid,
+          inputId,
+          text,
+          sendMode,
+          attachments,
+          wireQuotes
+        )
         if (!isStillCurrent()) return
         if (isAcceptedReceipt(receipt)) {
           if (text) clearSent(sid, rawDraft)
@@ -950,6 +1045,7 @@ export function App() {
           if (rawDraft) {
             setDraftsBySession((prev) => (prev[sid] ? prev : { ...prev, [sid]: rawDraft }))
           }
+          restoreQuotesIfEmpty()
           setPendingBySession((prev) => {
             if (prev[sid]?.inputId !== inputId) return prev
             return {
@@ -957,6 +1053,7 @@ export function App() {
               [sid]: {
                 inputId,
                 text,
+                ...(wireQuotes ? { quotes: wireQuotes } : {}),
                 phase: 'rejected',
                 error: receipt === 'tooLarge' ? copy.messageTooLarge : copy.sendRejected
               }
@@ -966,11 +1063,18 @@ export function App() {
           if (rawDraft) {
             setDraftsBySession((prev) => (prev[sid] ? prev : { ...prev, [sid]: rawDraft }))
           }
+          restoreQuotesIfEmpty()
           setPendingBySession((prev) => {
             if (prev[sid]?.inputId !== inputId) return prev
             return {
               ...prev,
-              [sid]: { inputId, text, phase: 'unknown', error: copy.sendUnknown }
+              [sid]: {
+                inputId,
+                text,
+                ...(wireQuotes ? { quotes: wireQuotes } : {}),
+                phase: 'unknown',
+                error: copy.sendUnknown
+              }
             }
           })
         }
@@ -979,6 +1083,7 @@ export function App() {
         if (rawDraft) {
           setDraftsBySession((prev) => (prev[sid] ? prev : { ...prev, [sid]: rawDraft }))
         }
+        restoreQuotesIfEmpty()
         setPendingBySession((prev) => {
           if (prev[sid]?.inputId !== inputId) return prev
           return {
@@ -986,6 +1091,7 @@ export function App() {
             [sid]: {
               inputId,
               text,
+              ...(wireQuotes ? { quotes: wireQuotes } : {}),
               phase: 'unknown',
               error: `${copy.sendUnknown} (${errorMessage(err)})`
             }
@@ -1001,6 +1107,7 @@ export function App() {
       copy.sendUnknown,
       draftsBySession,
       historyDetached,
+      quoteErrorText,
       selectedSessionId
     ]
   )
@@ -1222,6 +1329,10 @@ export function App() {
   return (
     <div data-testid="next-shell" className="nx-shell">
       <SessionSidebar
+        onLocate={(sessionId, turnId) => {
+          if (turnId === undefined) selectSession(sessionId)
+          else if (selectedSessionId === sessionId) void jumpToMessage(turnId)
+        }}
         onManaged={() => {
           if (listDetached) resetListToTail()
         }}
@@ -1292,6 +1403,8 @@ export function App() {
         scrollRevision={scrollRevision}
         draft={activeDraft}
         draftError={draftError}
+        quotes={activeQuotes}
+        quoteError={activeQuoteError}
         composerRef={composerRef}
         pendingSend={activePending}
         clearedAttachmentInput={clearedAttachmentInput}
@@ -1314,6 +1427,31 @@ export function App() {
           if (!selectedSessionId) return
           setDraftsBySession((prev) => ({ ...prev, [selectedSessionId]: value }))
         }}
+        onAddQuote={(quote) => {
+          if (!selectedSessionId) return
+          const res = addQuote(quotesBySessionRef.current[selectedSessionId] ?? [], quote)
+          if (!res.ok) {
+            setQuoteErrorBySession((prev) => ({
+              ...prev,
+              [selectedSessionId]: quoteErrorText(res.error)
+            }))
+            return
+          }
+          setQuoteErrorBySession((prev) => ({ ...prev, [selectedSessionId]: null }))
+          setQuotesBySession((prev) => ({ ...prev, [selectedSessionId]: res.quotes }))
+        }}
+        onRemoveQuote={(id) => {
+          if (!selectedSessionId) return
+          setQuoteErrorBySession((prev) => ({ ...prev, [selectedSessionId]: null }))
+          setQuotesBySession((prev) => ({
+            ...prev,
+            [selectedSessionId]: removeQuote(prev[selectedSessionId] ?? [], id)
+          }))
+        }}
+        onClearQuoteError={() => {
+          if (!selectedSessionId) return
+          setQuoteErrorBySession((prev) => ({ ...prev, [selectedSessionId]: null }))
+        }}
         onSend={(mode, prepared) => void handleSend(mode, prepared)}
         onLookupAttachment={(inputId) => void handleLookupAttachment(inputId)}
         onStop={(turnId) => void handleStop(turnId)}
@@ -1324,6 +1462,12 @@ export function App() {
             ...prev,
             [selectedSessionId]: prev[selectedSessionId] || activePending.text
           }))
+          if (activePending.quotes?.length) {
+            const restored = activePending.quotes
+            setQuotesBySession((prev) =>
+              prev[selectedSessionId]?.length ? prev : { ...prev, [selectedSessionId]: restored }
+            )
+          }
         }}
         onAllowNewInput={() => {
           if (!selectedSessionId) return
@@ -1335,6 +1479,12 @@ export function App() {
             ...prev,
             [selectedSessionId]: prev[selectedSessionId] || pending.text
           }))
+          if (pending.quotes?.length) {
+            const restored = pending.quotes
+            setQuotesBySession((prev) =>
+              prev[selectedSessionId]?.length ? prev : { ...prev, [selectedSessionId]: restored }
+            )
+          }
           setPendingBySession((prev) => {
             const current = prev[selectedSessionId]
             if (!current || current.inputId !== pending.inputId || current.phase !== 'unknown') {

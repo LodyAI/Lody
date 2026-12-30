@@ -30,6 +30,70 @@ struct Session<'a> {
     config: Value,
 }
 
+fn is_text_only_quote_block(blocks: &[Value]) -> bool {
+    blocks.len() == 1
+        && blocks[0].get("type").and_then(Value::as_str) == Some("text")
+        && blocks[0].get("spans").is_some_and(Value::is_array)
+        && blocks[0].as_object().is_some_and(|obj| {
+            obj.keys()
+                .all(|k| matches!(k.as_str(), "type" | "text" | "spans"))
+        })
+}
+
+fn validate_text_spans(text: &str, raw_spans: &Value) -> PortResult<()> {
+    let Some(spans) = raw_spans.as_array() else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "spans must be an array",
+        ));
+    };
+    let max_utf16 = text.encode_utf16().count();
+    for span in spans {
+        let Some(obj) = span.as_object() else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid span entry",
+            ));
+        };
+        let (Some(start), Some(end)) = (
+            obj.get("start").and_then(Value::as_u64),
+            obj.get("end").and_then(Value::as_u64),
+        ) else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid span bounds",
+            ));
+        };
+        let (Ok(s), Ok(e)) = (usize::try_from(start), usize::try_from(end)) else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid span bounds",
+            ));
+        };
+        if e <= s || e > max_utf16 {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "span out of range",
+            ));
+        }
+        if obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+            || obj
+                .get("label")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid span metadata",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn bind(
     mut config: Value,
     frozen: Option<Value>,
@@ -44,7 +108,18 @@ pub(super) fn bind(
     }
     config["prompt"] = json!(text);
     if !blocks.is_empty() {
-        if !text.trim().is_empty() {
+        if blocks[0].get("type").and_then(Value::as_str) == Some("text") {
+            let leading = &blocks[0];
+            if leading.get("text").and_then(Value::as_str) != Some(text) {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "leading text block does not match prompt",
+                ));
+            }
+            if let Some(spans) = leading.get("spans") {
+                validate_text_spans(text, spans)?;
+            }
+        } else if !text.trim().is_empty() {
             blocks.insert(0, json!({"type":"text","text":text}));
         }
         config["inputBlocks"] = Value::Array(blocks);
@@ -380,11 +455,12 @@ impl LocalRoostSubmission<'_> {
         text: String,
         expected: TurnId,
     ) -> PortResult<bool> {
-        if !self.blocks.is_empty() {
+        if !self.blocks.is_empty() && !is_text_only_quote_block(&self.blocks) {
             return Err(PortError::capability_unavailable("steer with attachments"));
         }
         let mut submission = self;
         let frozen = submission.frozen.take();
+        let blocks = std::mem::take(&mut submission.blocks);
         let result = submission
             .write(caller, machine, move |s, _permit| {
                 let Some((target, _)) = s.runner.observed_assistant(s.ws, &s.sid.0, &expected.0)
@@ -400,6 +476,11 @@ impl LocalRoostSubmission<'_> {
                     return Err(unconfirmed());
                 }
                 s.daemon.tonbo_hold.mark_activity("user-turn");
+                let input_config = bind(s.config.clone(), frozen, &text, blocks)?;
+                let items = input_config
+                    .get("inputBlocks")
+                    .and_then(Value::as_array)
+                    .cloned();
                 let status = "pending_apply";
                 let row = LoroSessionDocMutation::AppendSignedUserTurn {
                     turn_id: input.0.clone(),
@@ -407,8 +488,8 @@ impl LocalRoostSubmission<'_> {
                     author: None,
                     status: status.to_string(),
                     text: text.clone(),
-                    items: None,
-                    input_config: bind(s.config.clone(), frozen, &text, Vec::new())?,
+                    items,
+                    input_config,
                     timestamp: s.daemon.deps.clock.now_iso_utc(),
                     e2ee_intent: None,
                     derived_from: None,
@@ -1144,5 +1225,88 @@ mod tests {
         assert!(events.try_recv().is_err());
         runtime.shutdown().await;
         Ok(())
+    }
+
+    #[test]
+    fn bind_accepts_verified_leading_text_block_with_spans_and_gates_steer() {
+        let base = json!({ "modelId": "m1" });
+        let composed = "Check:\n\n> quoted";
+        let end_u16 = composed.encode_utf16().count();
+        let text_block = json!({
+            "type": "text",
+            "text": composed,
+            "spans": [{
+                "start": 8,
+                "end": end_u16,
+                "kind": "message_quote",
+                "label": "quoted",
+                "target": "msg-1"
+            }]
+        });
+        let img = json!({ "type": "image", "fileId": "f1" });
+
+        // Quote + attachment keeps one leading text block (no duplicate prompt prepend).
+        let bound = bind(
+            base.clone(),
+            None,
+            composed,
+            vec![text_block.clone(), img.clone()],
+        )
+        .expect("quote + image bind");
+        assert_eq!(bound["prompt"], json!(composed));
+        assert_eq!(
+            bound["inputBlocks"],
+            json!([text_block.clone(), img.clone()])
+        );
+        assert!(!is_text_only_quote_block(&[
+            text_block.clone(),
+            img.clone()
+        ]));
+
+        // Single text+spans block is permitted for steer; media, legacy `textSpans`, or extra fields are blocked.
+        assert!(is_text_only_quote_block(std::slice::from_ref(&text_block)));
+        assert!(!is_text_only_quote_block(std::slice::from_ref(&img)));
+        assert!(!is_text_only_quote_block(&[json!({
+            "type": "text",
+            "text": composed,
+            "textSpans": []
+        })]));
+        assert!(!is_text_only_quote_block(&[json!({
+            "type": "text",
+            "text": composed,
+            "spans": [],
+            "extra": true
+        })]));
+
+        // Mismatched leading text or out-of-range span fails closed.
+        let wrong_text = json!({ "type": "text", "text": "other", "spans": [] });
+        assert_eq!(
+            bind(base.clone(), None, composed, vec![wrong_text])
+                .expect_err("mismatch")
+                .kind,
+            PortErrorKind::InvalidInput
+        );
+        let bad_span = json!({
+            "type": "text",
+            "text": composed,
+            "spans": [{ "start": 0, "end": end_u16 + 1, "kind": "message_quote", "label": "q" }]
+        });
+        assert_eq!(
+            bind(base.clone(), None, composed, vec![bad_span])
+                .expect_err("out of range")
+                .kind,
+            PortErrorKind::InvalidInput
+        );
+
+        // Legacy media-only path still prepends the prompt text block.
+        let legacy = bind(base.clone(), None, "hi", vec![img.clone()]).expect("legacy media");
+        assert_eq!(
+            legacy["inputBlocks"],
+            json!([{ "type": "text", "text": "hi" }, img])
+        );
+
+        // Legacy empty-blocks path omits inputBlocks (keeps steer items: None).
+        let plain = bind(base, None, "hi", Vec::new()).expect("plain");
+        assert!(plain.get("inputBlocks").is_none());
     }
 }

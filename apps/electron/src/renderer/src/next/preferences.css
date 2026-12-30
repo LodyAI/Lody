@@ -1,0 +1,73 @@
+.nx-pref-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--nx-separator);
+}
+
+.nx-pref-tab {
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-label-2);
+  font-size: 0.88rem;
+  font-weight: 500;
+}
+
+.nx-pref-tab[aria-selected='true'] {
+  color: var(--nx-label);
+  background: var(--nx-selected);
+  border-color: var(--nx-separator-strong);
+}
+
+.nx-pref-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.nx-pref-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--nx-separator);
+  border-radius: var(--nx-radius-sm);
+  background: var(--nx-bg);
+  min-width: 0;
+}
+
+.nx-pref-row,
+.nx-pref-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nx-pref-row {
+  justify-content: space-between;
+}
+
+.nx-pref-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 6px 8px;
+  color: var(--nx-label);
+  background: var(--nx-bg-raised);
+  border: 1px solid var(--nx-separator-strong);
+  border-radius: var(--nx-radius-sm);
+  font: inherit;
+}
+
+.nx-pref-meta,
+.nx-pref-empty {
+  margin: 0;
+  color: var(--nx-label-2);
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}

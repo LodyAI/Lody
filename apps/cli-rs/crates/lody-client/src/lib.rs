@@ -59,12 +59,12 @@ pub use host_bridge::{
     RemoteMachineRpcPort,
 };
 pub use lody_mobile_projection::{
-    RUNTIME_ENGINE_NAME, RUNTIME_ERROR_CODE_INVALID_PARAMS, RUNTIME_ERROR_CODE_NOT_READY,
-    RUNTIME_ERROR_CODE_UNSUPPORTED_METHOD, RUNTIME_PROTOCOL_VERSION, RuntimeCapabilitiesResult,
-    RuntimeErrorCode, RuntimeErrorPayload, RuntimeEventEnvelope, RuntimeEventTopic,
-    RuntimeHelloParams, RuntimeHelloResult, RuntimePingResult, S0_SUPPORTED_METHODS,
-    S1_SUPPORTED_METHODS, is_s0_supported_method, is_supported_method, s0_supported_methods,
-    supported_methods,
+    MessageQuoteInput, RUNTIME_ENGINE_NAME, RUNTIME_ERROR_CODE_INVALID_PARAMS,
+    RUNTIME_ERROR_CODE_NOT_READY, RUNTIME_ERROR_CODE_UNSUPPORTED_METHOD, RUNTIME_PROTOCOL_VERSION,
+    RuntimeCapabilitiesResult, RuntimeErrorCode, RuntimeErrorPayload, RuntimeEventEnvelope,
+    RuntimeEventTopic, RuntimeHelloParams, RuntimeHelloResult, RuntimePingResult,
+    S0_SUPPORTED_METHODS, S1_SUPPORTED_METHODS, append_message_quotes, is_s0_supported_method,
+    is_supported_method, s0_supported_methods, supported_methods,
 };
 pub use port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,

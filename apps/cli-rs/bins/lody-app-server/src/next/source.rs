@@ -14,7 +14,10 @@ use std::{
 /// owns these tokens. A different window, projection, direction or revision
 /// cannot accidentally resume a read.
 #[derive(Default)]
-pub(super) struct Cursors(VecDeque<Cursor>);
+pub(super) struct Cursors {
+    pages: VecDeque<Cursor>,
+    children: VecDeque<ChildCursor>,
+}
 
 struct Cursor {
     token: String,
@@ -24,6 +27,15 @@ struct Cursor {
     anchor: Anchor,
 }
 
+struct ChildCursor {
+    token: String,
+    parent_id: String,
+    revision: u64,
+    after_id: String,
+}
+
+const MAX_CHILD_CURSORS: usize = 64;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Anchor {
     List(String),
@@ -32,7 +44,8 @@ enum Anchor {
 
 impl Cursors {
     pub(super) fn clear(&mut self) {
-        self.0.clear();
+        self.pages.clear();
+        self.children.clear();
     }
     fn seek(&self, query: &Query, at: &Position) -> Result<Option<(u64, Anchor)>, Error> {
         let (token, older) = match at {
@@ -40,7 +53,7 @@ impl Cursors {
             Position::Before(s) => (s, true),
             Position::After(s) => (s, false),
         };
-        self.0
+        self.pages
             .iter()
             .rev()
             .find(|c| &c.token == token && c.older == older && c.query.as_ref() == query)
@@ -48,13 +61,46 @@ impl Cursors {
             .ok_or(Error::Stale)
     }
     fn remember(&mut self, edge: Cursor) {
-        if self.0.iter().any(|c| c.token == edge.token) {
+        if self.pages.iter().any(|c| c.token == edge.token) {
             return;
         }
-        if self.0.len() >= 256 {
-            self.0.pop_front();
+        if self.pages.len() >= 256 {
+            self.pages.pop_front();
         }
-        self.0.push_back(edge);
+        self.pages.push_back(edge);
+    }
+    pub(super) fn seek_child(&self, parent_id: &str, token: &str) -> Result<(u64, String), Error> {
+        self.children
+            .iter()
+            .rev()
+            .find(|c| c.token == token && c.parent_id == parent_id)
+            .map(|c| (c.revision, c.after_id.clone()))
+            .ok_or(Error::Stale)
+    }
+    pub(super) fn remember_child(
+        &mut self,
+        parent_id: &str,
+        revision: u64,
+        after_id: &str,
+    ) -> String {
+        if let Some(existing) =
+            self.children.iter().rev().find(|c| {
+                c.parent_id == parent_id && c.revision == revision && c.after_id == after_id
+            })
+        {
+            return existing.token.clone();
+        }
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        if self.children.len() >= MAX_CHILD_CURSORS {
+            self.children.pop_front();
+        }
+        self.children.push_back(ChildCursor {
+            token: token.clone(),
+            parent_id: parent_id.to_owned(),
+            revision,
+            after_id: after_id.to_owned(),
+        });
+        token
     }
 }
 
@@ -91,6 +137,66 @@ pub(super) struct ListIndex {
 }
 
 impl ListIndex {
+    fn sync_locked(
+        &self,
+        catalog: &mut list::Catalog,
+        meta: &NextMeta,
+        allow_rebuild: bool,
+    ) -> Result<(bool, usize, usize), Error> {
+        let project = |id: &str, m: &serde_json::Map<String, serde_json::Value>| {
+            if !list::visible(id, m, &self.owner.user.0, &self.owner.machine.0) {
+                return None;
+            }
+            list::ProjectedRow::from_meta(id, m)
+        };
+        let mut batch = Vec::new();
+        let mut visited = 0usize;
+        let delta = match catalog.through {
+            Some(cut) => meta
+                .visit_since(cut, |id, m| {
+                    visited += 1;
+                    batch.push((id.to_owned(), m.and_then(|m| project(id, m))));
+                })
+                .map_err(port)?,
+            None => None,
+        };
+        let through = match delta {
+            Some(cut) => cut,
+            None => {
+                if !allow_rebuild {
+                    return Err(Error::Stale);
+                }
+                let cut = meta
+                    .visit(|id, m| {
+                        visited += 1;
+                        if let Some(row) = project(id, m) {
+                            batch.push((id.to_owned(), Some(row)));
+                        }
+                    })
+                    .map_err(port)?;
+                // Discard missed deletions only after a successful snapshot.
+                *catalog = list::Catalog::default();
+                cut
+            }
+        };
+        let changed = catalog.advance_with_children(through, batch);
+        Ok((delta.is_none(), visited, changed))
+    }
+
+    /// Reads one bounded, incremental child page without rescanning full Meta
+    /// on cursor continuation or invalidation.
+    pub(super) fn children_page(
+        &self,
+        meta: &NextMeta,
+        parent_id: &str,
+        after: Option<(u64, &str)>,
+        limit: usize,
+    ) -> Result<(u64, Vec<list::ChildEntry>, bool), Error> {
+        let mut catalog = self.catalog.lock();
+        self.sync_locked(&mut catalog, meta, after.is_none())?;
+        catalog.children_page(parent_id, after, limit)
+    }
+
     /// Runs on a blocking worker. Serialize only readers of this owner, never
     /// hold the shared Meta lock while sorting, seeking or serializing a page.
     fn page(
@@ -110,45 +216,12 @@ impl ListIndex {
         else {
             return Err(Error::InvalidRequest);
         };
-        let project = |id: &str, m: &serde_json::Map<String, serde_json::Value>| {
-            if !list::visible(id, m, &self.owner.user.0, &self.owner.machine.0) {
-                return None;
-            }
-            list::Candidate::new(id, m)
-        };
         let mut catalog = self.catalog.lock();
-        let mut batch = Vec::new();
-        let mut visited = 0usize;
-        let delta = match catalog.through {
-            Some(cut) => meta
-                .visit_since(cut, |id, m| {
-                    visited += 1;
-                    batch.push((id.to_owned(), m.and_then(|m| project(id, m))));
-                })
-                .map_err(port)?,
-            None => None,
-        };
-        let through = match delta {
-            Some(cut) => cut,
-            None => {
-                let cut = meta
-                    .visit(|id, m| {
-                        visited += 1;
-                        if let Some(session) = project(id, m) {
-                            batch.push((id.to_owned(), Some(session)));
-                        }
-                    })
-                    .map_err(port)?;
-                // Discard missed deletions only after a successful snapshot.
-                *catalog = list::Catalog::default();
-                cut
-            }
-        };
-        let changed = catalog.advance(through, batch);
+        let (rebuild, visited, changed) = self.sync_locked(&mut catalog, meta, true)?;
         let (view, examined) = catalog.select(filter, sort, group)?;
         let revision = view.revision;
         lody_telemetry::tracing::debug!(
-            rebuild = delta.is_none(),
+            rebuild,
             visited,
             changed,
             examined,
@@ -226,7 +299,7 @@ impl LocalWindow for Source {
         let mut staged = Vec::new();
         let mut cursors = self.cursors.lock();
         let mut make = |older: bool, anchor: Anchor| {
-            if let Some(c) = cursors.0.iter().rev().find(|c| {
+            if let Some(c) = cursors.pages.iter().rev().find(|c| {
                 c.revision == revision && c.older == older && c.anchor == anchor && c.query == query
             }) {
                 return c.token.clone();
@@ -427,7 +500,7 @@ pub(super) fn anchor_source_for_test(frame: Frame, cursors: Arc<Mutex<Cursors>>)
 
 #[cfg(test)]
 pub(super) fn cursor_count(cursors: &Arc<Mutex<Cursors>>) -> usize {
-    cursors.lock().0.len()
+    cursors.lock().pages.len()
 }
 
 #[cfg(test)]

@@ -3,8 +3,9 @@
 use super::{CAPS, DEADLINE, Host, port, source::Source, wire};
 use lody_app_protocol::next::*;
 use lody_app_service::{Access, Authority, Observation, RefreshError};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -26,19 +27,49 @@ struct SlotGuard {
     instance: Arc<()>,
 }
 
-impl Drop for SlotGuard {
-    fn drop(&mut self) {
-        remove_watch_if_owner(&self.host, self.id, &self.instance);
-    }
-}
-
-fn remove_watch_if_owner(host: &Host, id: u32, instance: &Arc<()>) {
-    let mut watches = host.watches.lock();
+fn remove_watch_if_owner(watches: &Mutex<HashMap<u32, Handle>>, id: u32, instance: &Arc<()>) {
+    let mut watches = watches.lock();
     if watches
         .get(&id)
         .is_some_and(|handle| Arc::ptr_eq(&handle.instance, instance))
     {
         watches.remove(&id);
+    }
+}
+
+fn send_watch_control(
+    watches: &Mutex<HashMap<u32, Handle>>,
+    id: WatchId,
+    command: Control,
+) -> Result<(), Error> {
+    watches
+        .lock()
+        .get(&id.0)
+        .ok_or(Error::Closed)?
+        .commands
+        .try_send(command)
+        .map_err(|e| match e {
+            mpsc::error::TrySendError::Closed(_) => Error::Closed,
+            mpsc::error::TrySendError::Full(_) => Error::Busy,
+        })
+}
+
+fn refresh_outcome(send_failed: bool, err: Option<Error>) -> Result<bool, Error> {
+    if send_failed {
+        // The refresh caller timed out or disconnected before receiving the
+        // reply. Surface an error so the spawned task notifies the view sink
+        // instead of ending silently with a desynchronized observation.
+        return Err(err.unwrap_or(Error::Stale));
+    }
+    if err.is_some() {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        remove_watch_if_owner(&self.host.watches, self.id, &self.instance);
     }
 }
 
@@ -54,16 +85,7 @@ pub(super) enum Control {
 
 impl Host {
     pub(super) fn control(&self, id: WatchId, command: Control) -> Result<(), Error> {
-        self.watches
-            .lock()
-            .get(&id.0)
-            .ok_or(Error::Closed)?
-            .commands
-            .try_send(command)
-            .map_err(|e| match e {
-                mpsc::error::TrySendError::Closed(_) => Error::Closed,
-                mpsc::error::TrySendError::Full(_) => Error::Busy,
-            })
+        send_watch_control(&self.watches, id, command)
     }
 
     pub(super) async fn refresh(&self, id: u32, req: Refresh) -> Result<Value, Error> {
@@ -222,17 +244,24 @@ impl Task<'_> {
                         false
                     }
                     Some(Control::Refresh(id, req, reply)) => {
-                        let result=match self.reload().await {
-                            Ok(meta_rev) => self.observation.refresh(self.host,id,req)
-                                .inspect(|_| *revision=meta_rev)
+                        let result = match self.reload().await {
+                            Ok(meta_rev) => self
+                                .observation
+                                .refresh(self.host, id, req)
+                                .inspect(|_| *revision = meta_rev)
                                 .map_err(|e| match e {
                                     RefreshError::Failed(e) => e,
                                     RefreshError::Invalidated(_) => Error::Unauthorized,
                                 }),
                             Err(e) => Err(e),
                         };
-                        let failed=result.is_err();
-                        if reply.send(result).is_err() || failed {return Ok(());}
+                        let err = result.as_ref().err().copied();
+                        let keep_going = refresh_outcome(reply.send(result).is_err(), err)?;
+                        if !keep_going {
+                            return Ok(());
+                        }
+                        // Require a fresh Ready after the peer consumes the refresh reply.
+                        ready = false;
                         false
                     }
                 },
@@ -245,6 +274,7 @@ impl Task<'_> {
                 },
                 meta_change = self.host.meta.changed(*revision), if ready => {
                     meta_change.map_err(port)?;
+                    self.host.verify().await?;
                     let target = match &self.request.query {
                         Query::Session { session_id, .. }
                         | Query::History { session_id, .. } => Some(session_id.0.as_str()),
@@ -277,9 +307,90 @@ impl Task<'_> {
             *revision = self.reload().await?;
             self.observation.changed();
             if let Some(notice) = self.observation.poll(self.host)? {
+                if self.host.cancel.is_cancelled() {
+                    return Ok(());
+                }
                 self.host.notify(notice);
                 ready = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_handle() -> (Handle, mpsc::Receiver<Control>, CancellationToken, Arc<()>) {
+        let (commands, rx) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let instance = Arc::new(());
+        let handle = Handle {
+            commands,
+            cancel: cancel.clone(),
+            instance: Arc::clone(&instance),
+        };
+        (handle, rx, cancel, instance)
+    }
+
+    #[test]
+    fn old_slot_drop_and_duplicate_close_never_evict_replacement_handle() {
+        let watches = Mutex::new(HashMap::new());
+        let (h1, _rx1, c1, i1) = make_handle();
+        let (h2, _rx2, c2, i2) = make_handle();
+
+        watches.lock().insert(7, h1);
+        let replaced = watches.lock().insert(7, h2);
+        drop(replaced);
+        assert!(c1.is_cancelled());
+        assert!(!c2.is_cancelled());
+
+        // Late cleanup for the old instance leaves the replacement active.
+        remove_watch_if_owner(&watches, 7, &i1);
+        assert!(watches.lock().contains_key(&7));
+        assert!(!c2.is_cancelled());
+
+        // First removal cancels the replacement; duplicate removal is a safe no-op.
+        remove_watch_if_owner(&watches, 7, &i2);
+        assert!(c2.is_cancelled());
+        assert!(watches.lock().is_empty());
+        remove_watch_if_owner(&watches, 7, &i2);
+        assert!(watches.lock().is_empty());
+    }
+
+    #[test]
+    fn control_mailbox_is_bounded_and_fails_closed_when_removed() {
+        let watches = Mutex::new(HashMap::new());
+        let (h, _rx, cancel, _instance) = make_handle();
+        watches.lock().insert(3, h);
+
+        for _ in 0..4 {
+            assert_eq!(
+                send_watch_control(&watches, WatchId(3), Control::Ready),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            send_watch_control(&watches, WatchId(3), Control::Ready),
+            Err(Error::Busy)
+        );
+        // Removing the watch succeeds even when its control mailbox is full.
+        watches.lock().remove(&3);
+        assert!(cancel.is_cancelled());
+        assert_eq!(
+            send_watch_control(&watches, WatchId(3), Control::Ready),
+            Err(Error::Closed)
+        );
+    }
+
+    #[test]
+    fn refresh_outcome_surfaces_dropped_waiters_and_avoids_duplicate_errors() {
+        assert_eq!(refresh_outcome(true, None), Err(Error::Stale));
+        assert_eq!(
+            refresh_outcome(true, Some(Error::Unauthorized)),
+            Err(Error::Unauthorized)
+        );
+        assert_eq!(refresh_outcome(false, Some(Error::Busy)), Ok(false));
+        assert_eq!(refresh_outcome(false, None), Ok(true));
     }
 }

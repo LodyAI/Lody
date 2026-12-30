@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  MAX_PREF_TITLE_BYTES,
+  MAX_PREF_TITLE_CHARS,
+  buildHostSearchClear,
+  buildHostSearchSet,
+  buildSessionPinChange,
+  buildSessionTitleSet,
+  mergePreferenceEntries,
+  preferencesApi
+} from './preferences-api.ts'
+
+const VER = 'a'.repeat(64)
+
+void test('preferencesApi sends contract payloads and does not retry errors', async () => {
+  const calls = []
+  const api = preferencesApi(async (data) => {
+    calls.push(data)
+    if (data.op === 'change' && data.scope.kind === 'workspace') {
+      throw new Error('unsupported')
+    }
+    return { op: data.op, items: [] }
+  })
+
+  await api.list({ kind: 'host' }, { limit: 10 })
+  await api.change({ kind: 'host' }, [buildHostSearchSet(false)])
+  await api.change({ kind: 'host' }, [buildHostSearchClear()])
+  await api.change({ kind: 'session', sessionId: 's-1' }, [
+    buildSessionTitleSet('  New Title  ', VER),
+    buildSessionPinChange(true, VER)
+  ])
+  await api.change({ kind: 'session', sessionId: 's-1' }, [buildSessionPinChange('clear', VER)])
+  await assert.rejects(async () => api.change({ kind: 'workspace' }, []), /unsupported/)
+  await assert.rejects(async () => api.change({ kind: 'machine' }, []), /unsupported/)
+  await assert.rejects(
+    async () => api.change({ kind: 'project', projectId: 'p-1' }, []),
+    /unsupported/
+  )
+  await assert.rejects(async () => api.change({ kind: 'host' }, []), /invalidRequest/)
+
+  assert.deepEqual(calls, [
+    { op: 'list', scope: { kind: 'host' }, limit: 10 },
+    {
+      op: 'change',
+      scope: { kind: 'host' },
+      changes: [{ key: 'conversationSearch.enabled', mode: 'set', value: false }]
+    },
+    {
+      op: 'change',
+      scope: { kind: 'host' },
+      changes: [{ key: 'conversationSearch.enabled', mode: 'clear' }]
+    },
+    {
+      op: 'change',
+      scope: { kind: 'session', sessionId: 's-1' },
+      changes: [
+        { key: 'session.title', mode: 'set', value: 'New Title', expectedVersion: VER },
+        { key: 'session.isPinned', mode: 'set', value: true, expectedVersion: VER }
+      ]
+    },
+    {
+      op: 'change',
+      scope: { kind: 'session', sessionId: 's-1' },
+      changes: [{ key: 'session.isPinned', mode: 'clear', expectedVersion: VER }]
+    }
+  ])
+})
+
+void test('preferencesApi enforces scope, CAS, read-only, bounds, and merge semantics', () => {
+  const api = preferencesApi(async () => {
+    throw new Error('must not call')
+  })
+
+  for (const bad of [
+    '',
+    '   ',
+    'a'.repeat(MAX_PREF_TITLE_CHARS + 1),
+    '中'.repeat(Math.floor(MAX_PREF_TITLE_BYTES / 3) + 1),
+    'bad\ntitle'
+  ]) {
+    assert.throws(() => buildSessionTitleSet(bad, VER), /invalidRequest/)
+  }
+  assert.throws(() => buildSessionTitleSet('ok', 'short'), /invalidRequest/)
+  assert.throws(
+    () =>
+      api.change({ kind: 'host' }, [
+        { key: 'conversationSearch.enabled', mode: 'set', value: true, expectedVersion: VER }
+      ]),
+    /invalidRequest/
+  )
+  assert.throws(
+    () =>
+      api.change({ kind: 'session', sessionId: 's-1' }, [
+        { key: 'session.isArchived', mode: 'set', value: true, expectedVersion: VER }
+      ]),
+    /invalidRequest/
+  )
+  assert.throws(
+    () =>
+      api.change({ kind: 'session', sessionId: 's-1' }, [
+        { key: 'conversationSearch.enabled', mode: 'set', value: false }
+      ]),
+    /invalidRequest/
+  )
+  assert.throws(
+    () =>
+      api.change({ kind: 'session', sessionId: 's-1' }, [
+        { key: 'session.title', mode: 'clear', expectedVersion: VER }
+      ]),
+    /invalidRequest/
+  )
+  assert.throws(() => api.list({ kind: 'host' }, { limit: 0 }), /invalidRequest/)
+  assert.throws(() => api.list({ kind: 'host' }, { limit: 51 }), /invalidRequest/)
+  assert.throws(() => api.list({ kind: 'project', projectId: ' p1' }), /invalidRequest/)
+
+  const merged = mergePreferenceEntries(
+    [
+      { key: 'session.title', effective: 'Old' },
+      { key: 'session.isPinned', effective: false }
+    ],
+    [{ key: 'session.isPinned', effective: true }]
+  )
+  assert.deepEqual(merged, [
+    { key: 'session.title', effective: 'Old' },
+    { key: 'session.isPinned', effective: true }
+  ])
+})

@@ -100,6 +100,86 @@ fn extract_project(meta: &Map<String, Value>) -> (Option<&str>, Option<&str>) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChildKind {
+    Physical,
+    Logical,
+}
+
+impl ChildKind {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Physical => "physical",
+            Self::Logical => "logical",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ChildEntry {
+    pub(super) id: String,
+    pub(super) parent_id: String,
+    pub(super) kind: ChildKind,
+    pub(super) title: String,
+    pub(super) status: String,
+    pub(super) archived: bool,
+    pub(super) is_tab_closed: bool,
+    pub(super) collaboration_stopped: bool,
+}
+
+pub(super) enum ProjectedRow {
+    TopLevel(Candidate),
+    Child(ChildEntry),
+}
+
+fn child_parent_edge(id: &str, obj: &Map<String, Value>) -> Option<(ChildKind, String)> {
+    let check = |key: &str| {
+        non_empty_str(obj, key)
+            .filter(|pid| {
+                *pid != id && pid.len() <= MAX_ID_BYTES && !pid.chars().any(char::is_control)
+            })
+            .map(str::to_owned)
+    };
+    if let Some(pid) = check("parentSessionId") {
+        return Some((ChildKind::Physical, pid));
+    }
+    if let Some(pid) = check("parentConversationId") {
+        return Some((ChildKind::Logical, pid));
+    }
+    None
+}
+
+impl ProjectedRow {
+    /// Call only after owner/authority checks. Routes contained and logically
+    /// parented children into the reverse index and keeps them out of top-level.
+    pub(super) fn from_meta(id: &str, obj: &Map<String, Value>) -> Option<Self> {
+        let has_parent = non_empty_str(obj, "parentSessionId").is_some()
+            || non_empty_str(obj, "parentConversationId").is_some();
+        if !has_parent {
+            return Candidate::new(id, obj).map(Self::TopLevel);
+        }
+        let (kind, parent_id) = child_parent_edge(id, obj)?;
+        let message = header(id, obj)?;
+        let Some(RowDetail::Session {
+            status, archived, ..
+        }) = message.detail
+        else {
+            return None;
+        };
+        Some(Self::Child(ChildEntry {
+            id: id.to_owned(),
+            parent_id,
+            kind,
+            title: message.body,
+            status,
+            archived,
+            is_tab_closed: obj.get("isTabClosed").and_then(Value::as_bool) == Some(true),
+            collaboration_stopped: obj.get("collaborationStopped").and_then(Value::as_bool)
+                == Some(true),
+        }))
+    }
+}
+
 /// Keep a single bounded display row for all sorts and filters. Only rows
 /// whose labels were clipped need extra strings to preserve exact matching.
 #[derive(PartialEq, Eq)]
@@ -441,12 +521,86 @@ impl Ordered {
     }
 }
 
+#[derive(Default)]
+struct ChildIndex {
+    by_id: HashMap<String, ChildEntry>,
+    by_parent: HashMap<String, BTreeSet<String>>,
+    revs: HashMap<String, u64>,
+}
+
+impl ChildIndex {
+    fn update(&mut self, cut: u64, id: &str, next: Option<ChildEntry>) -> bool {
+        if self.by_id.get(id) == next.as_ref() {
+            return false;
+        }
+        if let Some(old) = self.by_id.remove(id) {
+            let mut empty = false;
+            if let Some(set) = self.by_parent.get_mut(&old.parent_id) {
+                set.remove(id);
+                empty = set.is_empty();
+            }
+            if empty {
+                self.by_parent.remove(&old.parent_id);
+                self.revs.remove(&old.parent_id);
+            } else {
+                self.revs.insert(old.parent_id, cut);
+            }
+        }
+        if let Some(entry) = next {
+            self.by_parent
+                .entry(entry.parent_id.clone())
+                .or_default()
+                .insert(id.to_owned());
+            self.revs.insert(entry.parent_id.clone(), cut);
+            self.by_id.insert(id.to_owned(), entry);
+        }
+        true
+    }
+
+    fn page(
+        &self,
+        parent_id: &str,
+        after: Option<(u64, &str)>,
+        limit: usize,
+    ) -> Result<(u64, Vec<ChildEntry>, bool), Error> {
+        let Some(set) = self.by_parent.get(parent_id) else {
+            if after.is_some() {
+                return Err(Error::Stale);
+            }
+            return Ok((0, Vec::new(), false));
+        };
+        let rev = self.revs.get(parent_id).copied().unwrap_or(0);
+        let edge = match after {
+            Some((cursor_rev, after_id)) => {
+                if cursor_rev != rev || !set.contains(after_id) {
+                    return Err(Error::Stale);
+                }
+                Bound::Excluded(after_id)
+            }
+            None => Bound::Unbounded,
+        };
+        let mut items = Vec::with_capacity(limit);
+        let mut has_more = false;
+        for child_id in set.range::<str, _>((edge, Bound::Unbounded)) {
+            if items.len() == limit {
+                has_more = true;
+                break;
+            }
+            if let Some(entry) = self.by_id.get(child_id) {
+                items.push(entry.clone());
+            }
+        }
+        Ok((rev, items, has_more))
+    }
+}
+
 /// A single owner projection feeds a bounded working set of sorted views.
 /// Full Meta is visited only for the first snapshot or a gap in the ID log.
 #[derive(Default)]
 pub(super) struct Catalog {
     pub(super) through: Option<u64>,
     sessions: HashMap<String, Candidate>,
+    children: ChildIndex,
     recent: VecDeque<View>,
 }
 
@@ -458,29 +612,61 @@ pub(super) struct View {
 }
 
 impl Catalog {
+    #[cfg(test)]
     pub(super) fn advance(&mut self, cut: u64, changes: Vec<(String, Option<Candidate>)>) -> usize {
+        self.advance_with_children(
+            cut,
+            changes
+                .into_iter()
+                .map(|(id, row)| (id, row.map(ProjectedRow::TopLevel)))
+                .collect(),
+        )
+    }
+
+    pub(super) fn advance_with_children(
+        &mut self,
+        cut: u64,
+        changes: Vec<(String, Option<ProjectedRow>)>,
+    ) -> usize {
         let mut changed = 0;
         for (id, next) in changes {
-            if self.sessions.get(&id) == next.as_ref() {
-                continue;
-            }
-            for view in &mut self.recent {
-                let message = next
-                    .as_ref()
-                    .and_then(|session| session.select(&view.filter));
-                if view.rows.update(&id, message) {
-                    view.revision = cut;
+            let (next_top, next_child) = match next {
+                Some(ProjectedRow::TopLevel(c)) => (Some(c), None),
+                Some(ProjectedRow::Child(e)) => (None, Some(e)),
+                None => (None, None),
+            };
+            let child_changed = self.children.update(cut, &id, next_child);
+            let top_changed = self.sessions.get(&id) != next_top.as_ref();
+            if top_changed {
+                for view in &mut self.recent {
+                    let message = next_top
+                        .as_ref()
+                        .and_then(|session| session.select(&view.filter));
+                    if view.rows.update(&id, message) {
+                        view.revision = cut;
+                    }
+                }
+                if let Some(row) = next_top {
+                    self.sessions.insert(id, row);
+                } else {
+                    self.sessions.remove(&id);
                 }
             }
-            if let Some(row) = next {
-                self.sessions.insert(id, row);
-            } else {
-                self.sessions.remove(&id);
+            if top_changed || child_changed {
+                changed += 1;
             }
-            changed += 1;
         }
         self.through = Some(cut);
         changed
+    }
+
+    pub(super) fn children_page(
+        &self,
+        parent_id: &str,
+        after: Option<(u64, &str)>,
+        limit: usize,
+    ) -> Result<(u64, Vec<ChildEntry>, bool), Error> {
+        self.children.page(parent_id, after, limit)
     }
 
     /// A new filter reads projected labels only. While typing a more specific

@@ -15,6 +15,7 @@ use std::time::Duration;
 pub enum BehaveMode {
     #[default]
     Default,
+    NextOptions,
     V1Only32022,
     CrashAfterInit,
     StringRpcId,
@@ -30,6 +31,7 @@ impl BehaveMode {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "default" => Some(Self::Default),
+            "next-options" => Some(Self::NextOptions),
             "v1-only-32022" => Some(Self::V1Only32022),
             "crash-after-init" => Some(Self::CrashAfterInit),
             "string-rpc-id" => Some(Self::StringRpcId),
@@ -115,6 +117,19 @@ pub fn parse_prompt_directive(prompt_text: &str) -> PromptDirective {
             text: format!("Echo: {}", prompt_text.lines().last().unwrap_or("").trim()),
         };
     };
+    if directive == "INSPECT_QUOTE" {
+        // Inspect only the current synthetic prompt. Prior chat in the ACP
+        // context must not satisfy a test for a missing quotation.
+        let quote = prompt_text
+            .rsplit_once("[SCRIPTED:INSPECT_QUOTE]")
+            .and_then(|(_, input)| input.split_once("<message-quote>\nQuoted message (context):\n"))
+            .and_then(|(_, body)| body.split_once("\n</message-quote>"))
+            .map(|(quoted, _)| quoted)
+            .unwrap_or("missing");
+        return PromptDirective::Reply {
+            text: format!("Received quote: {quote}"),
+        };
+    }
     if let Some(rest) = directive.strip_prefix("REPLY:") {
         return PromptDirective::Reply {
             text: rest.to_string(),
@@ -849,7 +864,7 @@ fn process_requests<W: Write + Send + 'static>(
                     stop_reason: None,
                 });
                 let mut result = json!({ "sessionId": session_id });
-                if std::env::var("LODY_SCRIPTED_NEXT_OPTIONS").as_deref() == Ok("1") {
+                if behave == BehaveMode::NextOptions {
                     result["models"] = json!({
                         "currentModelId": "scripted-standard",
                         "availableModels": [

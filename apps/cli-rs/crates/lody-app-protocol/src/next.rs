@@ -56,6 +56,18 @@ pub enum DesktopNextAction {
     Schedule,
     Interaction,
     Terminal,
+    Diff,
+    Branch,
+    Repository,
+    Preferences,
+    Catalog,
+    Search,
+    Inbox,
+    Proposals,
+    Automation,
+    Assets,
+    Relations,
+    Doc,
     Choices,
     New,
 }
@@ -162,6 +174,22 @@ pub struct Attachment {
     pub size_bytes: u64,
 }
 
+/// Maximum number of quoted snippets carried by one `Submit`.
+pub const QUOTE_MAX_COUNT: usize = 8;
+/// Maximum UTF-8 byte length of a single quote's opaque message ID.
+pub const QUOTE_MAX_ID_BYTES: usize = 256;
+/// Maximum total UTF-8 byte length across all quote texts in one `Submit`.
+pub const QUOTE_MAX_TOTAL_BYTES: usize = 8_192;
+
+/// Pure user-supplied quote snapshot referencing an already displayed message ID.
+/// Carries no authority; the server builds the final prompt and spans.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Quote {
+    pub id: String,
+    pub text: String,
+}
+
 /// Frozen intent. The authenticated caller comes from the host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -171,6 +199,8 @@ pub struct Submit {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quotes: Vec<Quote>,
     #[serde(flatten)]
     pub mode: SendMode,
 }
@@ -659,10 +689,24 @@ impl Submit {
         {
             valid_id(&expected_turn_id.0)?;
         }
-        if (self.text.trim().is_empty() && self.attachments.is_empty())
+        if (self.text.trim().is_empty() && self.attachments.is_empty() && self.quotes.is_empty())
             || self.attachments.len() > lody_ports::SESSION_FILE_MAX_COUNT
+            || self.quotes.len() > QUOTE_MAX_COUNT
         {
             return Err(Error::InvalidRequest);
+        }
+        let mut quote_bytes_left = QUOTE_MAX_TOTAL_BYTES;
+        for (idx, quote) in self.quotes.iter().enumerate() {
+            if quote.id.len() > QUOTE_MAX_ID_BYTES || quote.text.trim().is_empty() {
+                return Err(Error::InvalidRequest);
+            }
+            valid_id(&quote.id)?;
+            if self.quotes.iter().take(idx).any(|prev| prev.id == quote.id) {
+                return Err(Error::InvalidRequest);
+            }
+            quote_bytes_left = quote_bytes_left
+                .checked_sub(quote.text.len())
+                .ok_or(Error::InvalidRequest)?;
         }
         if !self.attachments.is_empty() && matches!(self.mode, SendMode::Steer { .. }) {
             return Err(Error::Unsupported);
@@ -925,6 +969,7 @@ mod tests {
             input_id: InputId("in-1".to_string()),
             text: "hello".to_string(),
             attachments: Vec::new(),
+            quotes: Vec::new(),
             mode,
         }
     }
@@ -1162,6 +1207,115 @@ mod tests {
             br#"{"target":{"workspaceId":"ws-1","sessionId":"s-1","machineId":"m-1"},"inputId":"in-1","text":"hi","mode":"interrupt_and_send","expectedTurnId":"t1"}"#.as_slice(),
         ] {
             assert_eq!(decode::<Submit>(raw, MESSAGE_BYTES), Err(Error::InvalidRequest));
+        }
+    }
+
+    #[test]
+    fn submit_quotes_default_skip_empty_combine_and_enforce_bounds() {
+        let caps = submit_caps();
+        let legacy: Submit = decode(
+            br#"{"target":{"workspaceId":"ws-1","sessionId":"s-1","machineId":"m-1"},"inputId":"in-1","text":"hi","mode":"send"}"#,
+            MESSAGE_BYTES,
+        )
+        .unwrap();
+        assert!(legacy.quotes.is_empty());
+        let encoded_legacy: serde_json::Value =
+            serde_json::from_slice(&encode(&legacy, MESSAGE_BYTES).unwrap()).unwrap();
+        assert!(encoded_legacy.get("quotes").is_none());
+
+        // Quotes alone are valid, and quotes may combine with text or attachments.
+        let mut quotes_only = sample_submit(SendMode::Send {});
+        quotes_only.text.clear();
+        quotes_only.quotes = vec![Quote {
+            id: "msg-1".to_string(),
+            text: "quoted snapshot".to_string(),
+        }];
+        assert_eq!(quotes_only.validate(caps), Ok(()));
+        let wire = encode(&quotes_only, MESSAGE_BYTES).unwrap();
+        assert_eq!(decode::<Submit>(&wire, MESSAGE_BYTES).unwrap(), quotes_only);
+
+        let mut with_attachment = quotes_only.clone();
+        with_attachment.attachments = vec![Attachment {
+            kind: AttachmentKind::File,
+            file_name: "note.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            size_bytes: 4,
+        }];
+        assert_eq!(with_attachment.validate(caps), Ok(()));
+
+        // Exact limits pass: 8 quotes totaling 8192 UTF-8 bytes and 256-byte IDs.
+        let mut at_limit = quotes_only.clone();
+        at_limit.quotes = (0..QUOTE_MAX_COUNT)
+            .map(|i| Quote {
+                id: format!("q{i:0255}"),
+                text: "a".repeat(QUOTE_MAX_TOTAL_BYTES / QUOTE_MAX_COUNT),
+            })
+            .collect();
+        assert_eq!(at_limit.validate(caps), Ok(()));
+
+        // Reject unknown fields on Quote (e.g. forged authority/scope).
+        assert_eq!(
+            decode::<Quote>(br#"{"id":"m1","text":"hi","role":"system"}"#, MESSAGE_BYTES),
+            Err(Error::InvalidRequest)
+        );
+
+        let bad_cases = [
+            // 9 quotes (> 8)
+            (0..=QUOTE_MAX_COUNT)
+                .map(|i| Quote {
+                    id: format!("q-{i}"),
+                    text: "x".to_string(),
+                })
+                .collect::<Vec<_>>(),
+            // Duplicate IDs
+            vec![
+                Quote {
+                    id: "dup".to_string(),
+                    text: "a".to_string(),
+                },
+                Quote {
+                    id: "dup".to_string(),
+                    text: "b".to_string(),
+                },
+            ],
+            // Blank ID / control char / oversized ID
+            vec![Quote {
+                id: "   ".to_string(),
+                text: "a".to_string(),
+            }],
+            vec![Quote {
+                id: "bad\nid".to_string(),
+                text: "a".to_string(),
+            }],
+            vec![Quote {
+                id: "i".repeat(QUOTE_MAX_ID_BYTES + 1),
+                text: "a".to_string(),
+            }],
+            // Blank text / total bytes > 8192
+            vec![Quote {
+                id: "q-1".to_string(),
+                text: " \t ".to_string(),
+            }],
+            vec![
+                Quote {
+                    id: "q-1".to_string(),
+                    text: "a".repeat(QUOTE_MAX_TOTAL_BYTES),
+                },
+                Quote {
+                    id: "q-2".to_string(),
+                    text: "b".to_string(),
+                },
+            ],
+            // Multi-byte UTF-8 overflow (2731 * 3 = 8193 > 8192)
+            vec![Quote {
+                id: "q-utf8".to_string(),
+                text: "中".repeat(2_731),
+            }],
+        ];
+        for quotes in bad_cases {
+            let mut bad = quotes_only.clone();
+            bad.quotes = quotes;
+            assert_eq!(bad.validate(caps), Err(Error::InvalidRequest));
         }
     }
 

@@ -108,10 +108,14 @@ async function saveScriptedAgentConfig(
     agentType: 'scripted-conformance',
     name: 'Scripted ACP',
     description: 'Local scripted ACP agent for T1 parity seeding',
-    env: process.env.LODY_SCRIPTED_NEXT_OPTIONS === '1' ? { LODY_SCRIPTED_NEXT_OPTIONS: '1' } : {},
+    env: {},
     customAcp: {
       command: scriptedBin,
-      args: ['--event-log', eventLogPath],
+      args: [
+        '--event-log',
+        eventLogPath,
+        ...(process.env.LODY_SCRIPTED_NEXT_OPTIONS === '1' ? ['--behave', 'next-options'] : []),
+      ],
     },
   };
   const operationId = crypto.randomUUID();

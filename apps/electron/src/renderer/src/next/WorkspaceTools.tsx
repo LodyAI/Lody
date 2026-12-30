@@ -13,7 +13,23 @@ import { detectLocale, type Copy } from './i18n'
 import './workspace-tools.css'
 
 const tools = ['projects', 'agents', 'files'] as const
-const moreTools = ['terminal', 'goals', 'schedule', 'interactions'] as const
+const moreTools = [
+  'terminal',
+  'goals',
+  'schedule',
+  'search',
+  'organize',
+  'branch',
+  'diff',
+  'repository',
+  'preferences',
+  'catalog',
+  'daily',
+  'inbox',
+  'relations',
+  'automation',
+  'interactions'
+] as const
 type ExtraTool = (typeof moreTools)[number]
 type Tool = (typeof tools)[number] | ExtraTool
 type Props = {
@@ -21,6 +37,7 @@ type Props = {
   sessionId: string | null
   copy: Copy
   onChange: () => void
+  onLocate?: (sessionId: string, turnId?: string) => void
 }
 type Selection = { tool: Tool; client: Client; sessionId: string | null }
 export type PanelProps = Props & { client: Client; onClose: () => void }
@@ -33,6 +50,17 @@ const load: Record<Tool, () => Promise<Panel>> = {
   terminal: async () => (await import('./TerminalPanel')).TerminalPanel,
   goals: async () => (await import('./GoalsPanel')).GoalsPanel,
   schedule: async () => (await import('./SchedulePanel')).SchedulePanel,
+  search: async () => (await import('./SearchPanel')).SearchPanel,
+  organize: async () => (await import('./OrganizePanel')).OrganizePanel,
+  branch: async () => (await import('./BranchPanel')).BranchPanel,
+  diff: async () => (await import('./DiffPanel')).DiffPanel,
+  repository: async () => (await import('./RepositoryPanel')).RepositoryPanel,
+  preferences: async () => (await import('./PreferencesPanel')).PreferencesPanel,
+  catalog: async () => (await import('./CatalogPanel')).CatalogPanel,
+  daily: async () => (await import('./DailyOutline')).default,
+  inbox: async () => (await import('./InboxPanel')).InboxPanel,
+  relations: async () => (await import('./RelationsPanel')).RelationsPanel,
+  automation: async () => (await import('./AutomationPanel')).AutomationPanel,
   interactions: async () => (await import('./InteractionsPanel')).InteractionsPanel
 }
 
@@ -46,6 +74,17 @@ const labels = {
     terminal: 'Terminal',
     goals: 'Goals and title',
     schedule: 'Schedules',
+    search: 'Search history',
+    organize: 'Organize conversations',
+    branch: 'Related conversations',
+    diff: 'Changes',
+    repository: 'Git',
+    preferences: 'Preferences',
+    catalog: 'Extensions',
+    daily: 'Today',
+    inbox: 'Inbox',
+    relations: 'Related sessions',
+    automation: 'Automation',
     interactions: 'Pending approvals',
     choose: 'Select a conversation first',
     close: 'Close',
@@ -68,6 +107,17 @@ const labels = {
     terminal: '终端',
     goals: '目标与标题',
     schedule: '定时任务',
+    search: '搜索消息',
+    organize: '整理对话',
+    branch: '关联对话',
+    diff: '变更',
+    repository: 'Git',
+    preferences: '偏好设置',
+    catalog: '扩展配置',
+    daily: '今天',
+    inbox: '收件箱',
+    relations: '相关会话',
+    automation: '自动化',
     interactions: '待审批请求',
     choose: '请先选择对话',
     close: '关闭',
@@ -185,7 +235,15 @@ export function ToolPanel({
   )
 }
 
-function ToolDialog({ tool, client, sessionId, copy, onChange, onClose }: Selection & PanelProps) {
+function ToolDialog({
+  tool,
+  client,
+  sessionId,
+  copy,
+  onChange,
+  onClose,
+  onLocate
+}: Selection & PanelProps) {
   const ref = useRef<HTMLDialogElement>(null)
   const text = labels[detectLocale()]
   const [View, setView] = useState<Panel | 'failed' | null>(null)
@@ -256,6 +314,7 @@ function ToolDialog({ tool, client, sessionId, copy, onChange, onClose }: Select
           sessionId={sessionId}
           copy={copy}
           onClose={onClose}
+          onLocate={onLocate}
           onChange={() => {
             if (ref.current?.open) onChange()
           }}
@@ -284,7 +343,7 @@ function ToolDialog({ tool, client, sessionId, copy, onChange, onClose }: Select
   )
 }
 
-export function WorkspaceTools({ client, sessionId, copy, onChange }: Props) {
+export function WorkspaceTools({ client, sessionId, copy, onChange, onLocate }: Props) {
   const text = labels[detectLocale()]
   const menuId = useId()
   const menu = useRef<HTMLDivElement>(null)
@@ -392,7 +451,8 @@ export function WorkspaceTools({ client, sessionId, copy, onChange }: Props) {
           }}
         >
           {moreTools.map((tool) => {
-            const needsSession = tool !== 'schedule' && !sessionId
+            const needsSession =
+              !['schedule', 'catalog', 'preferences', 'daily'].includes(tool) && !sessionId
             return (
               <button
                 key={tool}
@@ -418,6 +478,7 @@ export function WorkspaceTools({ client, sessionId, copy, onChange }: Props) {
       {selected && active && (
         <ToolDialog
           {...selected}
+          onLocate={onLocate}
           copy={copy}
           onChange={onChange}
           onClose={() => setSelected((current) => (current === selected ? null : current))}

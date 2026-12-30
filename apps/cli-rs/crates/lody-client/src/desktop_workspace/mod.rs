@@ -16,6 +16,7 @@ mod meta;
 #[cfg(test)]
 #[path = "meta_flock_tests.rs"]
 mod meta_flock_tests;
+pub mod next_doc;
 mod roost;
 mod rpc;
 mod search;
@@ -463,7 +464,6 @@ impl DesktopWindow {
         &self.runtime
     }
 
-    #[cfg(test)]
     fn is_closed(&self) -> bool {
         matches!(*self.lifecycle.lock(), WindowLifecycle::Closed)
     }

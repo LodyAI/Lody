@@ -11,6 +11,8 @@ mod anchor;
 mod cold;
 #[path = "roost_next.rs"]
 mod next;
+#[path = "roost_next_search.rs"]
+mod next_search;
 #[path = "roost_projection.rs"]
 mod projection;
 #[cfg(test)]
@@ -20,7 +22,7 @@ mod tests;
 pub use next::{NextPrimary, NextRoostPage};
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use lody_core::IntentKind;
@@ -276,6 +278,55 @@ struct OpenRoost<'a> {
     encrypted: bool,
 }
 
+// A long cold read can commit many event pages. Two readers racing through
+// those pages can exhaust the bounded CAS retries even without an edit. Share
+// only the local index writer slot. Each caller still checks its own access,
+// reads the committed cursor, and projects its own requested turns.
+type IndexKey = (usize, String, String);
+type IndexWriters = parking_lot::Mutex<HashMap<IndexKey, Weak<IndexWriter>>>;
+
+struct IndexWriter {
+    key: IndexKey,
+    lock: tokio::sync::Mutex<()>,
+}
+
+impl IndexWriter {
+    fn registry() -> &'static IndexWriters {
+        static WRITERS: OnceLock<IndexWriters> = OnceLock::new();
+        WRITERS.get_or_init(Default::default)
+    }
+
+    fn acquire(open: &OpenRoost<'_>) -> Arc<Self> {
+        let key = (
+            Arc::as_ptr(open.window.runtime().repo_client()) as usize,
+            open.ns.id().to_owned(),
+            open.roost.id().to_owned(),
+        );
+        let mut writers = Self::registry().lock();
+        if let Some(writer) = writers.get(&key).and_then(Weak::upgrade) {
+            return writer;
+        }
+        let writer = Arc::new(Self {
+            key: key.clone(),
+            lock: tokio::sync::Mutex::new(()),
+        });
+        writers.insert(key, Arc::downgrade(&writer));
+        writer
+    }
+}
+
+impl Drop for IndexWriter {
+    fn drop(&mut self) {
+        let mut writers = Self::registry().lock();
+        if writers
+            .get(&self.key)
+            .is_some_and(|old| std::ptr::eq(old.as_ptr(), self))
+        {
+            writers.remove(&self.key);
+        }
+    }
+}
+
 async fn open_roost<'a>(
     window: &'a DesktopWindow,
     session: &'a AuthorizedSession,
@@ -300,6 +351,21 @@ async fn open_roost<'a>(
 impl OpenRoost<'_> {
     /// Brings the index up to the local turns. Every read of entries needs this first.
     async fn catch_up(&self) -> Result<(), RoostReadError> {
+        let writer = IndexWriter::acquire(self);
+        let closed = self.window.closed_token();
+        let _index = tokio::select! {
+            biased;
+            () = closed.cancelled() => {
+                return Err(PortError::new(PortErrorKind::Unavailable, "desktop window closed").into());
+            }
+            guard = writer.lock.lock() => guard,
+        };
+        let ws = self.session.workspace_id();
+        self.window.require_attached(ws)?;
+        check_not_halted(self.window.runtime(), ws)?;
+        if workspace_encrypted(self.window.runtime(), ws)? != self.encrypted {
+            return Err(PortError::new(PortErrorKind::Forbidden, "workspace mode changed").into());
+        }
         lody_telemetry::tracing::debug!("Desktop Roost index catch-up");
         ensure_client_roost_index_caught_up(&self.roost, self.encrypted).await?;
         Ok(())

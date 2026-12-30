@@ -15,6 +15,7 @@ import {
 } from './attachment-api'
 import { createInputId, errorMessage } from './helpers'
 import type { Copy } from './i18n'
+import { sanitizeQuotesForWire, type Quote } from './quotes'
 import type { ComposeMode } from './send-mode'
 import './attachments.css'
 
@@ -23,6 +24,7 @@ export interface AttachmentSubmitPayload {
   text: string
   mode: ComposeMode
   attachments: AttachmentDescriptor[]
+  quotes?: Quote[]
 }
 
 export interface AttachmentsHandle {
@@ -39,6 +41,7 @@ export interface AttachmentsProps {
   archived: boolean
   /** Current composer text and mode used when beginning a new attachment upload. */
   draftText: string
+  draftQuotes?: readonly Quote[]
   composeMode: ComposeMode
   /** Optional files appended from a textarea paste event; caller resets via `onPastedConsumed`. */
   pastedFiles?: File[]
@@ -59,6 +62,7 @@ interface ActiveDraft {
   mode: AttachmentMode
   expectedTurnId?: string
   descriptors: AttachmentDescriptor[]
+  quotes?: Quote[]
   files: Array<File | null>
   state: AttachmentUploadState | null
   uploading: boolean
@@ -100,6 +104,7 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
     connected,
     archived,
     draftText,
+    draftQuotes,
     composeMode,
     pastedFiles,
     onPastedConsumed,
@@ -276,6 +281,7 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
     const inputId = createInputId()
     const descriptors = items.map((s) => s.descriptor)
     const files = items.map((s) => s.file)
+    const quotes = sanitizeQuotesForWire(draftQuotes)
     const reqApi = api
     const reqSession = sessionId
     const reqEpoch = ++epochRef.current
@@ -292,6 +298,7 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
       mode: resolved.mode,
       expectedTurnId: resolved.expectedTurnId,
       descriptors,
+      ...(quotes ? { quotes } : {}),
       files,
       state: null,
       uploading: true,
@@ -307,7 +314,8 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
         text: active.text,
         mode: active.mode,
         expectedTurnId: active.expectedTurnId,
-        attachments: descriptors
+        attachments: descriptors,
+        ...(active.quotes ? { quotes: active.quotes } : {})
       })
       if (isCancelled()) return null
       if (state.submitted) {
@@ -323,7 +331,8 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
         inputId,
         text: active.text,
         mode: toComposeMode(active.mode, active.expectedTurnId),
-        attachments: descriptors
+        attachments: descriptors,
+        ...(active.quotes ? { quotes: active.quotes } : {})
       }
     } catch (err) {
       if (isCancelled()) return null
@@ -449,12 +458,14 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
       const st = await reqApi.status(reqSession, inputId)
       if (isCancelled()) return
       setStaged([])
+      const restoredQuotes = sanitizeQuotesForWire(orig.quotes)
       setDraft({
         inputId,
         text: orig.text,
         mode: orig.mode,
         expectedTurnId: orig.expectedTurnId,
         descriptors: orig.attachments,
+        ...(restoredQuotes ? { quotes: restoredQuotes } : {}),
         files: orig.attachments.map(() => null),
         state: st,
         uploading: false,
@@ -660,7 +671,8 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
                         inputId: draft.inputId,
                         text: draft.text,
                         mode: toComposeMode(draft.mode, draft.expectedTurnId),
-                        attachments: draft.descriptors
+                        attachments: draft.descriptors,
+                        ...(draft.quotes ? { quotes: draft.quotes } : {})
                       })
                     }
                   >

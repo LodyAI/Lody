@@ -34,6 +34,7 @@ interface SessionSidebarProps {
   onSortChange: (sort: SessionSort) => void
   onGroupChange: (group: SessionGroup) => void
   onStatusFilterChange: (status: string) => void
+  onLocate: (sessionId: string, turnId?: string) => void
   onSelectSession: (sessionId: string) => void
   onStepList: (direction: 'prev' | 'next') => void
   onNavigateList: (delta: -1 | 1) => void
@@ -61,6 +62,7 @@ export function SessionSidebar({
   onSortChange,
   onGroupChange,
   onStatusFilterChange,
+  onLocate,
   onSelectSession,
   onStepList,
   onNavigateList,
@@ -373,6 +375,7 @@ export function SessionSidebar({
       ) : null}
 
       <WorkspaceTools
+        onLocate={onLocate}
         client={client}
         sessionId={selectedSessionId}
         copy={copy}

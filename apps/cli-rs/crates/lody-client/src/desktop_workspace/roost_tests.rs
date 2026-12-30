@@ -76,6 +76,11 @@ struct TestRoostStore {
     turns_oldest_first: Vec<Value>,
     events: Vec<(u64, Value)>, // (cursor, change)
     index_tables: BTreeMap<(String, Vec<u8>), Vec<u8>>,
+    index_conflicts: usize,
+    hold_index_header: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     once_keys: HashMap<String, String>, // key_b64 -> turn_id_hex
     next_turn_seq: usize,
     next_tx: u64,
@@ -92,6 +97,8 @@ impl TestRoostStore {
             turns_oldest_first: Vec::new(),
             events: Vec::new(),
             index_tables: BTreeMap::new(),
+            index_conflicts: 0,
+            hold_index_header: None,
             once_keys: HashMap::new(),
             next_turn_seq: 1,
             next_tx: 1,
@@ -199,6 +206,8 @@ fn spawn_test_roost_engine(
                     }
                 }
                 ClientRequest::RoostRead { query, .. } => {
+                    let header = matches!(&query, RoostQuery::IndexRead { keys }
+                        if keys.iter().any(|key| key.table == crate::roost_index_client::MC_IDX_META_TABLE));
                     let data_json = match query {
                         RoostQuery::Headers {
                             before,
@@ -275,6 +284,7 @@ fn spawn_test_roost_engine(
                                 "data": {
                                     "events": events,
                                     "next_cursor": next_cursor.to_string(),
+                                    "has_more": next_cursor < st.max_cursor(),
                                 }
                             })
                         }
@@ -338,14 +348,21 @@ fn spawn_test_roost_engine(
                         }
                         _ => json!({ "data": {} }),
                     };
-                    Some(ServerMessage::Ok {
+                    let reply = ServerMessage::Ok {
                         req_id: env.req_id,
                         data: RpcResult::DocSnapshot {
                             tx_id: TxId(st.next_tx),
                             room_tx_id: TxId(st.next_tx),
                             value: wire_value_from_json(&data_json).expect("wire"),
                         },
-                    })
+                    };
+                    if header && let Some((started, gate)) = st.hold_index_header.take() {
+                        started.send(()).expect("announce held index read");
+                        delayed_reply = Some((gate, reply));
+                        None
+                    } else {
+                        Some(reply)
+                    }
                 }
                 ClientRequest::RoostCompareAndWriteIndex {
                     expected, changes, ..
@@ -358,6 +375,9 @@ fn spawn_test_roost_engine(
                             .map(|b| STANDARD.decode(b).unwrap_or_default());
                         st.index_tables.get(&(e.table.clone(), k)) == exp_v.as_ref()
                     });
+                    if !matched {
+                        st.index_conflicts += 1;
+                    }
                     if matched {
                         for ch in changes {
                             let k = STANDARD.decode(&ch.key_b64).unwrap_or_default();
@@ -653,6 +673,115 @@ fn fake_signed_intent(kind: IntentKind) -> String {
     }
     .encode_base64url()
     .expect("encode intent")
+}
+
+#[tokio::test]
+async fn queued_turn_read_closes_without_stalling_another_room() {
+    let ws = WorkspaceId("ws-waiting-turns".to_owned());
+    let (runtime, store, _, server) = setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
+    let (leader, _, _) = make_window(&runtime, "busy");
+    let (waiting, _, _) = make_window(&runtime, "busy");
+    let (independent, _, _) = make_window(&runtime, "other");
+    let request = |sid: &str| {
+        json!({
+            "workspaceId": ws.0, "sessionId": sid, "turnIds": ["not-created"],
+        })
+    };
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (resume, gate) = tokio::sync::oneshot::channel();
+    store.lock().hold_index_header = Some((started, gate));
+    let first = request("busy");
+    let blocked = tokio::spawn(async move { leader.execute("roostReadTurns", first).await });
+    entered.await.unwrap();
+
+    tokio::time::pause();
+    let second = waiting.execute("roostReadTurns", request("busy"));
+    tokio::pin!(second);
+    let unrelated = independent.execute("roostReadTurns", request("other"));
+    tokio::select! {
+        biased;
+        result = &mut second => panic!("same-room read bypassed held index: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(1), unrelated) => {
+            assert_eq!(result.unwrap().unwrap()[0]["state"], "missing");
+        }
+    }
+    waiting.close();
+    let canceled = tokio::time::timeout(Duration::from_secs(1), second)
+        .await
+        .unwrap()
+        .expect_err("retired window cannot resume a queued read");
+    assert_eq!(canceled.kind, PortErrorKind::Unavailable);
+    resume.send(()).unwrap();
+    assert_eq!(blocked.await.unwrap().unwrap()[0]["state"], "missing");
+    server.abort();
+}
+
+#[tokio::test]
+async fn concurrent_cold_turn_reads_share_only_the_room_index_catch_up() {
+    let ws = WorkspaceId("ws-concurrent-turns".to_owned());
+    let sid = "s-cold-turns";
+    let (runtime, store, owner, server) =
+        setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
+    let (window, _, _) = make_window(&runtime, sid);
+    let target = "msg-0999";
+    {
+        let mut st = store.lock();
+        // More event pages than the CAS conflict budget, as in the desktop
+        // detail panel's concurrent blocks and proposals point reads.
+        for i in 0..1_200 {
+            let id = format!("msg-{i:04}");
+            let turn = if id == target {
+                assistant_turn_with_permissions(&id, "msg-0998", &["proposal"])
+            } else {
+                user_turn(&id, "synthetic", "handled")
+            };
+            st.push_turn(&owner, &build_lody_message_envelope(&id, "primary", &turn));
+        }
+    }
+    let request = json!({ "workspaceId": ws.0, "sessionId": sid, "turnIds": [target] });
+    let (blocks, proposals) = tokio::join!(
+        window.execute("roostReadTurns", request.clone()),
+        window.execute("roostReadTurns", request.clone()),
+    );
+    for result in [blocks, proposals] {
+        let rows = result.expect("independently authorized point read");
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["state"], "ready");
+        assert_eq!(rows[0]["turn"]["id"], target);
+        assert_eq!(rows[0]["turn"]["role"], "assistant");
+    }
+    {
+        let st = store.lock();
+        assert_eq!(st.index_conflicts, 0);
+        let meta: crate::roost_index_client::McIndexMeta = serde_json::from_slice(
+            &st.index_tables[&(
+                crate::roost_index_client::MC_IDX_META_TABLE.into(),
+                b"state".to_vec(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(meta.event_cursor, st.max_cursor());
+    }
+
+    // No content or negative lookup may be cached by the gate. A new event
+    // must be incorporated before the next read, even on a different window.
+    let (other, _, _) = make_window(&runtime, sid);
+    let new = "msg-new";
+    let turn = user_turn(new, "arrived later", "handled");
+    store
+        .lock()
+        .push_turn(&owner, &build_lody_message_envelope(new, "primary", &turn));
+    let new_rows = other
+        .execute(
+            "roostReadTurns",
+            json!({
+                "workspaceId": ws.0, "sessionId": sid, "turnIds": [new],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_rows[0]["turn"]["id"], new);
+    server.abort();
 }
 
 #[tokio::test]

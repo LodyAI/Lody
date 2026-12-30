@@ -1,3 +1,4 @@
+import { sanitizeQuotesForWire, type Quote } from './quotes'
 import type { ComposeMode } from './send-mode'
 
 export const MAX_ATTACHMENTS = 8
@@ -36,6 +37,7 @@ export interface AttachmentOriginal {
   mode: AttachmentMode
   expectedTurnId?: string
   attachments: AttachmentDescriptor[]
+  quotes?: Quote[]
   received: number[]
   ready: boolean
   submitted: boolean
@@ -49,6 +51,7 @@ export interface AttachmentApi {
     mode: AttachmentMode
     expectedTurnId?: string
     attachments: AttachmentDescriptor[]
+    quotes?: readonly Quote[]
   }) => Promise<AttachmentUploadState>
   chunk: (params: {
     sessionId: string
@@ -68,7 +71,7 @@ export type HostCall = <T>(action: string, data: unknown) => Promise<T>
 /** Client factory matching `client.ts`: `attachments: attachmentsApi(call)`. */
 export function attachmentsApi(call: HostCall): AttachmentApi {
   return {
-    begin: ({ sessionId, inputId, text, mode, expectedTurnId, attachments }) => {
+    begin: ({ sessionId, inputId, text, mode, expectedTurnId, attachments, quotes }) => {
       if (mode === 'interruptAndSend' && !expectedTurnId?.trim()) {
         return Promise.reject(new Error('expectedTurnId required for interruptAndSend'))
       }
@@ -87,6 +90,10 @@ export function attachmentsApi(call: HostCall): AttachmentApi {
       }
       if (mode === 'interruptAndSend') {
         data.expectedTurnId = expectedTurnId!.trim()
+      }
+      const wireQuotes = sanitizeQuotesForWire(quotes)
+      if (wireQuotes) {
+        data.quotes = wireQuotes
       }
       return call<AttachmentUploadState>('nextAttachments', data)
     },
