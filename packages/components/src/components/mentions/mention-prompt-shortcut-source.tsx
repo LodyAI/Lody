@@ -36,7 +36,8 @@ export type ShortcutDependencyContext = {
 /**
  * Resolves live dependency availability for a composer. Scope compatibility for
  * files, skills, issues and PRs is already verified by `resolveShortcutAvailability`;
- * lazy sources (files, issues/PRs, unloaded skills) are not forced to load here.
+ * lazy sources (files, issues/PRs) are not forced to load here, and a skills
+ * catalog still preloading is assumed available.
  */
 export function createShortcutDependencyResolver(
   context: ShortcutDependencyContext

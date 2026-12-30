@@ -1178,7 +1178,6 @@ export function ChatComposer({
   const { getRewrites: getMentionPromptRewrites } = useMentionPromptExpansion({
     source: mentionSource,
     skillAgent,
-    promptValue,
     currentSessionId,
     botMentionScope,
     excludeBotId,
