@@ -152,6 +152,7 @@ import {
   type SessionId,
   type SessionHistoryBackendKind,
   type MachineId,
+  type AgentConfigMeta,
   type MachineStatusResponse,
   type MachinePingResponse,
   type MachineRestartResponse,
@@ -251,7 +252,12 @@ import { adoptEagerSyncCheckpoint } from './eager-sync-checkpoint';
 import { isRemoteCursorDebugEnabled } from '@/lib/remote-cursor-debug';
 import { META_REMOTE_CURSOR_BYPASS_STORAGE_KEY_PREFIX } from '@/lib/clear-local-cache';
 import { runStartupAcpCapabilitiesRefresh } from './startup-acp-capabilities-refresh';
-import { getCanonicalWorkspaceTransportProvider } from './canonical-app-server-registry';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
+  type CanonicalDataWatchHandle,
+  type CanonicalMachineFlockRow,
+} from './canonical-app-server-registry';
 import { createLocalLoroDataPlaneConnection } from './local-loro-data-plane-connection';
 import { createWorkspaceMachineRpcFacade } from './workspace-machine-rpc-facade';
 import {
@@ -764,6 +770,120 @@ export function isNativeRoostLocalTarget(
   targetRouter: Pick<WorkspaceTargetRouter, 'getPlaneForMachine'>
 ): boolean {
   return sendLocalMachineId === machineId || targetRouter.getPlaneForMachine(machineId) === 'local';
+}
+
+function projectCanonicalAgentConfigRow(
+  row: Extract<CanonicalMachineFlockRow, { kind: 'agentConfig' }>
+): AgentConfigMeta {
+  const sessionDefaults =
+    row.modelId !== undefined || row.modeId !== undefined
+      ? {
+          ...(row.modelId !== undefined ? { modelId: row.modelId } : {}),
+          ...(row.modeId !== undefined ? { modeId: row.modeId } : {}),
+          configOptionValues: {},
+        }
+      : undefined;
+  return {
+    id: row.id as AgentConfigMeta['id'],
+    machineId: row.machineId as MachineId,
+    name: row.name,
+    description: undefined,
+    agentType: row.agentType as AgentConfigMeta['agentType'],
+    cliType: row.cliType as AgentConfigMeta['cliType'],
+    env: {},
+    ...(sessionDefaults ? { sessionDefaults } : {}),
+  };
+}
+
+/**
+ * Reads `agentConfig` rows for startup ACP refresh via one-shot canonical
+ * `watchMachineFlock` when supported, falling back to `fallbackToFlock` only
+ * when the canonical transport is absent or explicitly reports unsupported.
+ */
+export async function listStartupAgentConfigsForRuntime(args: {
+  workspaceId: WorkspaceId;
+  machineId: MachineId;
+  signal: AbortSignal;
+  fallbackToFlock: () => Promise<AgentConfigMeta[]>;
+}): Promise<AgentConfigMeta[]> {
+  if (args.signal.aborted) {
+    return [];
+  }
+  const dataTransport = getCanonicalWorkspaceTransportProvider()?.createWorkspaceDataTransport?.(
+    args.workspaceId
+  );
+  if (dataTransport?.watchMachineFlock) {
+    try {
+      let settled = false;
+      let resolveFirst!: (configs: AgentConfigMeta[]) => void;
+      let rejectFirst!: (error: unknown) => void;
+      const firstEvent = new Promise<AgentConfigMeta[]>((resolve, reject) => {
+        resolveFirst = resolve;
+        rejectFirst = reject;
+      });
+      const settleResolve = (configs: AgentConfigMeta[]) => {
+        if (settled) return;
+        settled = true;
+        resolveFirst(configs);
+      };
+      const settleReject = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        rejectFirst(error);
+      };
+      const onAbort = () => settleResolve([]);
+      args.signal.addEventListener('abort', onAbort, { once: true });
+      let watchHandle: CanonicalDataWatchHandle | null = null;
+      try {
+        watchHandle = await dataTransport.watchMachineFlock(
+          args.machineId,
+          ['agentConfig'],
+          (event) => {
+            if (event.kind === 'snapshot' || event.kind === 'replace') {
+              const configs = event.items
+                .filter(
+                  (item): item is Extract<CanonicalMachineFlockRow, { kind: 'agentConfig' }> =>
+                    item.kind === 'agentConfig'
+                )
+                .map(projectCanonicalAgentConfigRow);
+              settleResolve(configs);
+            } else if (event.kind === 'closed' || event.kind === 'invalidated') {
+              if (args.signal.aborted) {
+                settleResolve([]);
+              } else {
+                settleReject(
+                  new Error(
+                    event.reason ??
+                      `Machine flock watch ${event.kind} before initial agentConfig snapshot`
+                  )
+                );
+              }
+            }
+          }
+        );
+        if (args.signal.aborted) {
+          return [];
+        }
+        return await firstEvent;
+      } finally {
+        args.signal.removeEventListener('abort', onAbort);
+        if (watchHandle) {
+          await Promise.resolve(watchHandle.close()).catch(() => {});
+        }
+      }
+    } catch (error) {
+      if (args.signal.aborted) {
+        return [];
+      }
+      if (!isCanonicalUnsupportedError(error)) {
+        throw error;
+      }
+    }
+  }
+  if (args.signal.aborted) {
+    return [];
+  }
+  return args.fallbackToFlock();
 }
 
 export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<WorkspaceRuntime> {
@@ -4359,35 +4479,43 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             collectOnlineMachineIdsFromPresence(latestPresenceStates, getServerNow()).has(
               machineId
             ),
-          listAgentConfigs: async (machineId) => {
-            const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
-            const liveSynced = await waitForActiveMachineFlockRoomSync(
-              machineFlockRuntime,
+          listAgentConfigs: async (machineId) =>
+            listStartupAgentConfigsForRuntime({
+              workspaceId,
               machineId,
-              {
-                timeoutMs: STARTUP_FLOCK_ROOM_SYNC_DEADLINE_MS,
-                signal: abortController.signal,
-              }
-            );
-            if (!liveSynced && !abortController.signal.aborted) {
-              recordStreamsHttpFallback('forced-sync');
-              await handle.syncOnce().catch((error: unknown) => {
-                console.warn(
-                  'createWorkspaceRuntime: startup ACP config sync failed; using local rows',
+              signal: abortController.signal,
+              fallbackToFlock: async () => {
+                const handle = await repo.openFlockDoc(
+                  getMachineFlockDocId(workspaceId, machineId)
+                );
+                const liveSynced = await waitForActiveMachineFlockRoomSync(
+                  machineFlockRuntime,
+                  machineId,
                   {
-                    workspaceId,
-                    machineId,
-                    error,
+                    timeoutMs: STARTUP_FLOCK_ROOM_SYNC_DEADLINE_MS,
+                    signal: abortController.signal,
                   }
                 );
-              });
-            }
-            return Object.values(
-              getMachineFlockAgentConfigs(
-                readMachineFlockRowsFromFlock(handle.flock, { families: ['agentConfig'] })
-              )
-            );
-          },
+                if (!liveSynced && !abortController.signal.aborted) {
+                  recordStreamsHttpFallback('forced-sync');
+                  await handle.syncOnce().catch((error: unknown) => {
+                    console.warn(
+                      'createWorkspaceRuntime: startup ACP config sync failed; using local rows',
+                      {
+                        workspaceId,
+                        machineId,
+                        error,
+                      }
+                    );
+                  });
+                }
+                return Object.values(
+                  getMachineFlockAgentConfigs(
+                    readMachineFlockRowsFromFlock(handle.flock, { families: ['agentConfig'] })
+                  )
+                );
+              },
+            }),
           refreshAgentConfig: async (machineId, config, signal = abortController.signal) => {
             if (disposePromise || signal.aborted) {
               return;

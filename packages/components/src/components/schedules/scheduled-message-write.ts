@@ -14,6 +14,10 @@ import type { WorkspaceRuntime } from '@/atoms/runtime';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { prepareDraftAttachments } from '@/lib/session-attachment-preparation';
 import { assertProtectedAttachmentReferences } from '@/lib/encrypted-session-attachment';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
+} from '../../providers/canonical-app-server-registry';
 
 /** One-time message reservations share delivery policy across the composer and quota continue. */
 export const SCHEDULED_MESSAGE_POLICY = {
@@ -121,6 +125,36 @@ export function repeatingMessageDraft(args: {
   };
 }
 
+function isCanonicalLosslessScheduleDraft(draft: ScheduleDraft): boolean {
+  if (draft.message !== undefined) return false;
+  if (!draft.title.trim() || !draft.prompt.trim()) return false;
+  if (
+    draft.project &&
+    ((draft.project.kind !== 'local' && draft.project.kind !== 'github') ||
+      (draft.project.kind === 'local' &&
+        (Object.keys(draft.project).length !== 2 || !draft.project.localProjectId?.trim())))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function buildCanonicalScheduleDraft(draft: ScheduleDraft): Readonly<Record<string, unknown>> {
+  return {
+    title: draft.title,
+    machineId: draft.machineId,
+    trigger: draft.trigger,
+    misfirePolicy: draft.misfirePolicy,
+    overlapPolicy: draft.overlapPolicy,
+    retryPolicy: draft.retryPolicy,
+    agent: draft.agent,
+    ...(draft.project !== undefined ? { project: draft.project } : {}),
+    ...(draft.mcpServerIds !== undefined ? { mcpServerIds: draft.mcpServerIds } : {}),
+    destination: draft.destination ?? { kind: 'new_session' },
+    prompt: draft.prompt,
+  };
+}
+
 /** Stable identity is supplied by the draft, including after an uncertain save. */
 export async function saveScheduledMessage(args: {
   runtime: WorkspaceRuntime;
@@ -137,6 +171,31 @@ export async function saveScheduledMessage(args: {
   const firstSend =
     trigger.kind === 'once' ? trigger.at : trigger.kind === 'interval' ? trigger.anchorAt : '';
   if (!(Date.parse(firstSend) > now)) throw new Error('SCHEDULE_TIME_PASSED');
+
+  // Rust `schedule/save` only carries plaintext, prompt-only creates without
+  // losing fields (no `message` payload, no E2EE declaration signing, and
+  // edits require an explicit expected revision/activation version token).
+  const commandTransport =
+    args.create &&
+    args.runtime.contentMode !== 'e2ee' &&
+    isCanonicalLosslessScheduleDraft(args.draft)
+      ? getCanonicalWorkspaceTransportProvider()?.createWorkspaceCommandTransport?.(
+          args.runtime.workspaceId
+        )
+      : null;
+  if (commandTransport?.saveSchedule) {
+    try {
+      return await commandTransport.saveSchedule({
+        scheduleId: args.scheduleId,
+        requestId: args.activityId,
+        draft: buildCanonicalScheduleDraft(args.draft),
+      });
+    } catch (error) {
+      if (!isCanonicalUnsupportedError(error)) {
+        throw error;
+      }
+    }
+  }
 
   // Boot-path module: keep `loro-mirror`/`loro-crdt` out of the initial
   // chunk; the repository loads on first use.

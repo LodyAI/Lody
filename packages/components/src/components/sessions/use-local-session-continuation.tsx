@@ -6,6 +6,10 @@ import { MACHINE_PROTOCOL_CAPABILITIES, machineSupportsProtocolCapability } from
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { useDocumentVisible } from '@/hooks/use-document-visible';
 import { getIpcServices } from '@/lib/electron-ipc-client';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
+} from '../../providers/canonical-app-server-registry';
 import type { SessionContinuationView } from './session-continuation';
 import type { SessionContinuationTweaksValue } from './session-continuation-tweaks';
 import {
@@ -130,6 +134,44 @@ export function useLocalSessionContinuation(
           command
         );
       }
+      const commandTransport =
+        getCanonicalWorkspaceTransportProvider()?.createWorkspaceCommandTransport?.(workspaceId);
+      if (command.type === 'cancel' && commandTransport?.cancelAutomation) {
+        try {
+          await commandTransport.cancelAutomation({ waitId: command.id, sessionId });
+          return { type: 'cancel' as const };
+        } catch (error) {
+          if (!isCanonicalUnsupportedError(error)) {
+            throw error;
+          }
+        }
+      } else if (command.type === 'configure' && commandTransport?.configureAutomation) {
+        const entries = Object.entries(command.settings);
+        const [only] = entries;
+        if (
+          entries.length === 1 &&
+          only &&
+          (only[0] === 'recoverCapacity' || only[0] === 'archiveAfterMerge') &&
+          typeof only[1] === 'boolean'
+        ) {
+          const [optionKey, optionValue] = only;
+          try {
+            await commandTransport.configureAutomation({
+              sessionId,
+              optionKey,
+              value: optionValue,
+            });
+            return {
+              type: 'settingsPatch' as const,
+              settings: { [optionKey]: optionValue } as AutomationSettings,
+            };
+          } catch (error) {
+            if (!isCanonicalUnsupportedError(error)) {
+              throw error;
+            }
+          }
+        }
+      }
       const service = getIpcServices()?.sessionControl;
       if (!service) throw new Error('Local automation unavailable');
       return service.automation({ workspaceId, machineId, sessionId, command });
@@ -247,20 +289,25 @@ export function useLocalSessionContinuation(
         let ok = false;
         try {
           const result = await execute(command);
-          if (result.type !== (command.type === 'cancel' ? 'cancel' : 'settings')) {
+          const expectedSettings = result.type === 'settings' || result.type === 'settingsPatch';
+          if (command.type === 'cancel' ? result.type !== 'cancel' : !expectedSettings) {
             throw new Error('Invalid automation response');
           }
           ok = true;
           if (command.type === 'configure' && currentKey.current === targetKey) {
             confirmedConfiguresRef.current += 1;
           }
-          if (currentKey.current === targetKey && result.type === 'settings') {
+          if (currentKey.current === targetKey && expectedSettings) {
             setSnapshot((previous) => {
               const sameTarget = previous?.key === targetKey ? previous : null;
+              const nextSettings: AutomationSettingsSnapshot =
+                result.type === 'settingsPatch'
+                  ? { ...(sameTarget?.settings ?? {}), ...result.settings }
+                  : result.settings;
               return {
                 key: targetKey,
                 views: sameTarget?.views ?? [],
-                settings: result.settings,
+                settings: nextSettings,
                 listError: sameTarget?.listError ?? false,
                 settingsUnavailable: false,
               };
