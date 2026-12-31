@@ -34,6 +34,35 @@ import type { PrObservation } from './pr-poll-provider';
 
 const isTerminal = (status: PrStatus): boolean => status === 'merged' || status === 'closed';
 
+/**
+ * True when a discovery candidate looks like another repository's branch-sync
+ * or historical PR instead of this session's work. Branch discovery queries a
+ * bare `headRefName`, so a default-branch checkout matches every fork sharing
+ * that branch name (issue #2957): a cross-repository fork head that is
+ * already terminal is historical noise, and a head branch equal to the PR's
+ * own base branch is a sync/propagation PR, open or merged, never feature
+ * work. Absent provider evidence (GitLab observations carry neither field)
+ * never rejects.
+ */
+function isForkSyncNoise(
+  pr: PrObservation,
+  knownInstances: readonly GitHostInstanceDescriptor[] = []
+): boolean {
+  const isSyncBranch = pr.baseRefName !== undefined && pr.baseRefName === pr.headRefName;
+  if (isSyncBranch) {
+    return true;
+  }
+  if (!isTerminal(pr.status) || pr.headRepository === undefined) {
+    return false;
+  }
+  const parsed = parsePullRequestUrl(pr.url, knownInstances);
+  if (parsed === null) {
+    return false;
+  }
+  // `headRepository` is lowercased by the provider mapping.
+  return parsed.repoFullName.toLowerCase() !== pr.headRepository;
+}
+
 function matchesRepoScope(
   url: string,
   remoteRepo?: RemoteRepoRef,
@@ -131,6 +160,12 @@ export type PrAssociationPlan = {
  * discovery alike): an already-associated PR needs its own branch/updatedAt
  * evidence in the ranking, or an older terminal candidate on the same branch
  * could outrank it and trigger a pointless association.
+ *
+ * Branch discovery queries a bare `headRefName` and therefore matches every
+ * fork sharing the branch name (issue #2957). Discovered candidates that are
+ * fork-sync noise — cross-repository fork heads already terminal, or heads
+ * whose branch equals the PR's own base branch — never become a NEW
+ * association; already-associated URLs are exempt and keep refreshing.
  */
 export function planAssociation(args: {
   meta: SessionPullRequestSource | undefined;
@@ -164,6 +199,10 @@ export function planAssociation(args: {
   for (const pr of args.discovered) {
     // An unlinked PR stays unlinked: branch discovery never adds it back.
     if (isPullRequestUnlinked(args.meta, pr.url)) continue;
+    // The fork-sync guard applies to NEW associations only: an already
+    // associated PR keeps refreshing (and retrying webhook linkage) exactly
+    // as before, whatever its repository or state.
+    if (!associatedUrls.has(pr.url) && isForkSyncNoise(pr, args.knownInstances)) continue;
     if (
       (associatedUrls.has(pr.url) &&
         (args.confirmedAssociationUrls ?? associatedUrls).has(pr.url)) ||

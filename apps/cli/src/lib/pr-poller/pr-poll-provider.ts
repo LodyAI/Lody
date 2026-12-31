@@ -23,6 +23,8 @@ export type PrObservation = {
   url: string;
   status: PrStatus;
   headRefName: string;
+  /** The PR's base (target) branch, when the provider reports it. Absent for GitLab. */
+  baseRefName?: string;
   headSha?: string;
   headRepository?: string;
   updatedAt: string;
