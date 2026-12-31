@@ -1,8 +1,17 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
+import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { MachineId, ScheduleDraft, WorkspaceId } from '@lody/shared';
+import {
+  getSessionRoomId,
+  type MachineId,
+  type ScheduleDraft,
+  type SessionId,
+  type SessionMeta,
+  type WorkspaceId,
+} from '@lody/shared';
+import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import type { WorkspaceRuntime } from '../src/atoms/runtime';
 import {
   setCanonicalWorkspaceTransportProvider,
@@ -499,6 +508,21 @@ describe('Phase 3H: useLocalSessionContinuation canonical cutover', () => {
   const target = { workspaceId: WORKSPACE_ID, machineId: MACHINE_ID, sessionId: 'sess-1' };
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
+  let store: ReturnType<typeof createStore>;
+
+  const renderWithSessionBackend = async (
+    View: () => ReturnType<typeof createElement> | null,
+    historyBackend: SessionMeta['historyBackend'] = 'roost'
+  ) => {
+    store = createStore();
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(target.sessionId as SessionId)]: {
+        id: target.sessionId as SessionId,
+        ...(historyBackend !== undefined ? { historyBackend } : {}),
+      } as SessionMeta,
+    });
+    await act(async () => root.render(createElement(Provider, { store }, createElement(View))));
+  };
 
   beforeEach(() => {
     container = document.createElement('div');
@@ -549,7 +573,7 @@ describe('Phase 3H: useLocalSessionContinuation canonical cutover', () => {
       latest = useLocalSessionContinuation(target, true);
       return createElement('output', null, JSON.stringify(latest.value));
     }
-    await act(async () => root.render(createElement(View)));
+    await renderWithSessionBackend(View, 'roost');
 
     let ok1 = false;
     let ok2 = false;
@@ -601,7 +625,7 @@ describe('Phase 3H: useLocalSessionContinuation canonical cutover', () => {
       latest = useLocalSessionContinuation(target, true);
       return null;
     }
-    await act(async () => root.render(createElement(View)));
+    await renderWithSessionBackend(View, 'roost');
 
     await act(async () => {
       expect(await latest.setAutoDeliver(false)).toBe(true);
@@ -624,7 +648,7 @@ describe('Phase 3H: useLocalSessionContinuation canonical cutover', () => {
       latest = useLocalSessionContinuation(target, true);
       return null;
     }
-    await act(async () => root.render(createElement(View)));
+    await renderWithSessionBackend(View, 'roost');
 
     let ok = true;
     await act(async () => {
@@ -658,7 +682,7 @@ describe('Phase 3H: useLocalSessionContinuation canonical cutover', () => {
       latest = useLocalSessionContinuation(target, true);
       return null;
     }
-    await act(async () => root.render(createElement(View)));
+    await renderWithSessionBackend(View, 'roost');
 
     await act(async () => {
       expect(await latest.setTweak('recoverCapacity', true)).toBe(true);
@@ -666,6 +690,36 @@ describe('Phase 3H: useLocalSessionContinuation canonical cutover', () => {
     });
     expect(configureAutomation).toHaveBeenCalledTimes(1);
     expect(cancelAutomation).toHaveBeenCalledTimes(1);
+    expect(
+      ipcAutomation.mock.calls.filter(([req]) => req.command.type === 'configure')
+    ).toHaveLength(1);
+    expect(ipcAutomation.mock.calls.filter(([req]) => req.command.type === 'cancel')).toHaveLength(
+      1
+    );
+  });
+
+  it('bypasses Roost-only canonical automation commands for legacy loro sessions', async () => {
+    const configureAutomation = vi.fn(async () => {
+      throw { code: -32002, message: 'Unauthorized' };
+    });
+    const cancelAutomation = vi.fn(async () => {
+      throw { code: -32002, message: 'Unauthorized' };
+    });
+    setCommandTransport({ configureAutomation, cancelAutomation });
+
+    let latest!: ReturnType<typeof useLocalSessionContinuation>;
+    function View() {
+      latest = useLocalSessionContinuation(target, true);
+      return null;
+    }
+    await renderWithSessionBackend(View, 'loro');
+
+    await act(async () => {
+      expect(await latest.setTweak('recoverCapacity', true)).toBe(true);
+      latest.cancel('wait-1');
+    });
+    expect(configureAutomation).not.toHaveBeenCalled();
+    expect(cancelAutomation).not.toHaveBeenCalled();
     expect(
       ipcAutomation.mock.calls.filter(([req]) => req.command.type === 'configure')
     ).toHaveLength(1);

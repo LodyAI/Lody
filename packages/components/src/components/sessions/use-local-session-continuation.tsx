@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useAtomValue } from 'jotai';
+import { useAtomValue, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
-import { MACHINE_PROTOCOL_CAPABILITIES, machineSupportsProtocolCapability } from '@lody/shared';
+import {
+  getSessionRoomId,
+  MACHINE_PROTOCOL_CAPABILITIES,
+  machineSupportsProtocolCapability,
+} from '@lody/shared';
+import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { useDocumentVisible } from '@/hooks/use-document-visible';
 import { getIpcServices } from '@/lib/electron-ipc-client';
@@ -85,6 +90,7 @@ export function useLocalSessionContinuation(
   sessionTitle?: string
 ) {
   const { t } = useTranslation();
+  const store = useStore();
   const documentVisible = useDocumentVisible();
   const effectiveVisible = visible && documentVisible;
   const machine = useAtomValue(
@@ -134,8 +140,11 @@ export function useLocalSessionContinuation(
           command
         );
       }
+      const sessionMeta = store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId as SessionId)];
       const commandTransport =
-        getCanonicalWorkspaceTransportProvider()?.createWorkspaceCommandTransport?.(workspaceId);
+        sessionMeta?.historyBackend === 'roost'
+          ? getCanonicalWorkspaceTransportProvider()?.createWorkspaceCommandTransport?.(workspaceId)
+          : null;
       if (command.type === 'cancel' && commandTransport?.cancelAutomation) {
         try {
           await commandTransport.cancelAutomation({ waitId: command.id, sessionId });
@@ -176,7 +185,7 @@ export function useLocalSessionContinuation(
       if (!service) throw new Error('Local automation unavailable');
       return service.automation({ workspaceId, machineId, sessionId, command });
     },
-    [workspaceId, machineId, sessionId, remoteRuntime, requesterUserId]
+    [workspaceId, machineId, sessionId, remoteRuntime, requesterUserId, store]
   );
 
   useEffect(() => {

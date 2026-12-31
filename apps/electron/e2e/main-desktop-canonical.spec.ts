@@ -44,6 +44,7 @@ const scriptedAcpBin =
 
 const LARGE_SESSION_ID = 'next-large'
 const LIFECYCLE_SESSION_ID = 'next-session-58'
+const LEGACY_LORO_SESSION_ID = 'next-legacy-loro'
 const OLDEST_LARGE_MARKER = 'history-0000'
 const NEWEST_LARGE_MARKER = 'history-9999'
 const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
@@ -1359,6 +1360,156 @@ test('main desktop canonical: 10,000-session workspace cold open paginates sideb
   } catch (error) {
     failed = true
     await saveFailureArtifacts(ctx, 'failure-many-sessions')
+    throw error
+  } finally {
+    await teardownContext(ctx, failed)
+  }
+})
+
+test('main desktop canonical: legacy historyBackend=loro session opens, sends, replies, renames, and persists across cold restart', async () => {
+  const ctx = await createSeededContext(['--legacy-loro'])
+  let failed = false
+  try {
+    const page = await launchMainDesktop(ctx)
+    await startAmbientMemorySampler(ctx, page, 500)
+    await sampleMemory(ctx, 'open', page)
+
+    const workspaceSlug = await readWorkspaceSlug(page, ctx.seedStdout)
+
+    // Verify canonical sidebar navigation shows BOTH legacy Loro and companion Roost sessions.
+    await expect(page.locator('[data-sidebar-empty-state]')).toHaveCount(0)
+    const sampleRepoGroup = page
+      .locator('[data-local-project-sortable-id]')
+      .filter({ hasText: 'sample-repo' })
+      .first()
+    await expect(sampleRepoGroup).toBeVisible({ timeout: 20000 })
+    const legacyRow = sampleRepoGroup.getByText('Legacy Loro history').first()
+    await expect(legacyRow).toBeVisible({ timeout: 20000 })
+    await expect(sampleRepoGroup.getByText('Companion Roost').first()).toBeVisible({
+      timeout: 20000
+    })
+
+    // Open the legacy Loro session and assert its pre-existing Loro history renders.
+    await navigateToSession(page, workspaceSlug, LEGACY_LORO_SESSION_ID)
+    const viewport = page.locator('[data-conversation-scroll-engine]')
+    await expect(
+      viewport.getByText('legacy-loro-seed-prompt', { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+    await expect(
+      viewport.getByText('legacy-loro-seed-reply', { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+
+    // Send a real follow-up message on the legacy Loro session and assert real ACP execution + live reply.
+    const composer = page.locator(COMPOSER_SELECTOR).first()
+    const sendButton = page.getByTestId('composer-send')
+    const token = `legacy-loro-send-${randomUUID()}`
+    const eventsBeforeSend = (await readAcpEvents(ctx.tmpRoot)).length
+
+    await composer.fill(`[MARK:${token}]`)
+    await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    await sendButton.click()
+
+    await expect(viewport.getByText(`Echo: [MARK:${token}]`, { exact: false }).first()).toBeVisible(
+      { timeout: 30000 }
+    )
+    await expect
+      .poll(
+        async () => {
+          const events = (await readAcpEvents(ctx.tmpRoot)).slice(eventsBeforeSend)
+          return (
+            events.some((row) => row.event === 'prompt-start' && row.marker === token) &&
+            events.some((row) => row.event === 'prompt-end' && row.marker === token)
+          )
+        },
+        { timeout: 20000 }
+      )
+      .toBe(true)
+
+    // Rename the legacy Loro session via real sidebar context menu (must bypass Roost-only session/rename without Unauthorized).
+    const renamedTitle = `Renamed Legacy Loro ${token.slice(-6)}`
+    await legacyRow.click({ button: 'right' })
+    const renameMenuItem = page.getByRole('menuitem', { name: /^(Rename|重命名)$/u }).first()
+    await expect(renameMenuItem).toBeVisible({ timeout: 10000 })
+    await renameMenuItem.click()
+    const renameDialog = page.getByRole('dialog').last()
+    await expect(renameDialog).toBeVisible({ timeout: 10000 })
+    const renameInput = renameDialog.locator('textarea, input').first()
+    await renameInput.fill(renamedTitle)
+    const saveButton = renameDialog.getByRole('button', { name: /^(Save|保存)$/u }).first()
+    await expect(saveButton).toBeEnabled({ timeout: 10000 })
+    await saveButton.click()
+    await expect(renameDialog).toBeHidden({ timeout: 15000 })
+    await expect(sampleRepoGroup.getByText(renamedTitle).first()).toBeVisible({ timeout: 20000 })
+
+    // Verify canonical attach/navigation ran and zero Roost/next legacy bypass RPCs were invoked.
+    const beforeRestartLines = await readDaemonTrace(ctx.dataDir)
+    const beforeRestartMethods = parseRpcCompleted(beforeRestartLines).map((e) => e.method)
+    expect(beforeRestartMethods).toContain('workspace/attach')
+    expect(beforeRestartMethods).toContain('view/watch')
+    expect(findForbiddenLegacyRpcs(beforeRestartLines)).toEqual([])
+    expect(findForbiddenScanLines(beforeRestartLines)).toEqual([])
+
+    stopAmbientMemorySampler(ctx)
+    await sampleMemory(ctx, 'before-cold-restart-post-gc', page, { collectGc: true })
+    await detachCdpSessions(ctx)
+    await closeDesktopApp(ctx.app!)
+    ctx.app = undefined
+
+    // Cold restart Electron + lody-app-server against the exact same dataDir/profileDir.
+    const restartedPage = await launchMainDesktop(ctx)
+    await startAmbientMemorySampler(ctx, restartedPage, 500)
+    await sampleMemory(ctx, 'after-cold-restart-open', restartedPage)
+
+    const restartedRepoGroup = restartedPage
+      .locator('[data-local-project-sortable-id]')
+      .filter({ hasText: 'sample-repo' })
+      .first()
+    await expect(restartedRepoGroup.getByText(renamedTitle).first()).toBeVisible({ timeout: 30000 })
+
+    await navigateToSession(restartedPage, workspaceSlug, LEGACY_LORO_SESSION_ID)
+    const restartedViewport = restartedPage.locator('[data-conversation-scroll-engine]')
+    await expect(
+      restartedViewport.getByText('legacy-loro-seed-prompt', { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+    await expect(
+      restartedViewport.getByText('legacy-loro-seed-reply', { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+    await expect(
+      restartedViewport.getByText(`[MARK:${token}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+    await expect(
+      restartedViewport.getByText(`Echo: [MARK:${token}]`, { exact: false }).first()
+    ).toBeVisible({ timeout: 30000 })
+
+    const allLines = await readDaemonTrace(ctx.dataDir)
+    const allRpcMethods = parseRpcCompleted(allLines).map((e) => e.method)
+    expect(findForbiddenLegacyRpcs(allLines)).toEqual([])
+    expect(findForbiddenScanLines(allLines)).toEqual([])
+
+    stopAmbientMemorySampler(ctx)
+    await sampleMemory(ctx, 'after-cold-restart-final-post-gc', restartedPage, { collectGc: true })
+    await restartedPage.screenshot({
+      path: test.info().outputPath('main-desktop-canonical-legacy-loro.png')
+    })
+
+    await finalizeReport(
+      ctx,
+      'legacy-loro-open-send-reply-rename-restart',
+      allRpcMethods,
+      extractClientExecuteOps(allLines),
+      {
+        sessionId: LEGACY_LORO_SESSION_ID,
+        token,
+        renamedTitle
+      },
+      { enforceAmbientBudget: false, enforcePostGcBudget: false }
+    )
+    expect(ctx.pageErrors).toEqual([])
+    expect(ctx.reactErrors).toEqual([])
+    expect(ctx.canonicalBusyErrors).toEqual([])
+  } catch (error) {
+    failed = true
+    await saveFailureArtifacts(ctx, 'failure-legacy-loro')
     throw error
   } finally {
     await teardownContext(ctx, failed)

@@ -2,7 +2,7 @@
 // Usage:
 //   LODY_PARITY_RUST_BIN=/path/to/lody \
 //   LODY_SCRIPTED_ACP_BIN=/path/to/lody-scripted-acp \
-//   node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--many-sessions|--prefs|--find]
+//   node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--many-sessions|--prefs|--find|--legacy-loro]
 //
 // Starts the real Rust daemon in local-only mode, seeds:
 // - one local git project
@@ -17,6 +17,10 @@ import path from 'node:path';
 import {
   type DaemonHandle,
   Flock,
+  LoroDoc,
+  LoroList,
+  LoroMap,
+  LoroText,
   createGitFixtureRepo,
   startDaemon,
   waitUntil,
@@ -32,6 +36,8 @@ import {
 } from './next-seed-helpers.mts';
 
 const LARGE_SESSION_ID = 'next-large';
+const LEGACY_LORO_SESSION_ID = 'next-legacy-loro';
+const COMPANION_ROOST_SESSION_ID = 'next-roost-companion';
 const IS_MANY_SESSIONS = process.argv[3] === '--many-sessions';
 const LARGE_MESSAGE_COUNT = process.argv[3] === '--large' ? 10_000 : IS_MANY_SESSIONS ? 24 : 1_000;
 const EXTRA_SESSION_COUNT = IS_MANY_SESSIONS ? 10_000 : 60;
@@ -99,7 +105,7 @@ async function main(): Promise<void> {
   const rawDataDir = process.argv[2]?.trim();
   if (!rawDataDir) {
     throw new Error(
-      'Usage: node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--many-sessions|--prefs|--find]'
+      'Usage: node --experimental-strip-types apps/cli-rs/parity-e2e/next-seed.mts <empty-data-dir> [--empty|--blank|--large|--many-sessions|--prefs|--find|--legacy-loro]'
     );
   }
   const rustBin = requireExecutableEnv('LODY_PARITY_RUST_BIN');
@@ -179,6 +185,190 @@ async function main(): Promise<void> {
       await scoped.stop({ preserveTmp: true });
       cleanStop = true;
       console.log(JSON.stringify({ workspaceId: scoped.workspaceId, projectId, agentConfigId }));
+      return;
+    }
+
+    if (mode === '--legacy-loro') {
+      const dp = await scoped.connectDataPlane();
+      const peer = 'next-seed-legacy-loro';
+      const loroRoom = { scope: 'doc' as const, docId: `session-${LEGACY_LORO_SESSION_ID}` };
+      const loroUserAt = BASE_TIME_MS + 10_000;
+      const loroAssistantAt = BASE_TIME_MS + 20_000;
+      const companionAt = BASE_TIME_MS + 5_000;
+      try {
+        await dp.join(scoped.workspaceId, peer, loroRoom);
+        const doc = new LoroDoc();
+        const sessionMap = doc.getMap('session');
+        sessionMap.set('id', LEGACY_LORO_SESSION_ID);
+        const historyList = doc.getList('history');
+
+        const userTurn = historyList.pushContainer(new LoroMap());
+        userTurn.set('id', 'loro-msg-0000');
+        userTurn.set('role', 'user');
+        userTurn.set('userId', scoped.userId);
+        userTurn.set('timestamp', isoAt(loroUserAt));
+        userTurn.set('status', 'handled');
+        userTurn.set('finished', true);
+        const userItems = userTurn.setContainer('items', new LoroList());
+        const userTextItem = userItems.pushContainer(new LoroMap());
+        userTextItem.set('type', 'text');
+        const userText = userTextItem.setContainer('text', new LoroText());
+        userText.insert(0, 'legacy-loro-seed-prompt');
+        const userInputCfg = userTurn.setContainer('inputConfig', new LoroMap());
+        userInputCfg.set('prompt', 'legacy-loro-seed-prompt');
+        userInputCfg.set('cliType', 'custom');
+        userInputCfg.set('agentType', 'scripted-conformance');
+
+        const assistantTurn = historyList.pushContainer(new LoroMap());
+        assistantTurn.set('id', 'loro-msg-0001');
+        assistantTurn.set('role', 'assistant');
+        assistantTurn.set('userTurnId', 'loro-msg-0000');
+        assistantTurn.set('timestamp', isoAt(loroAssistantAt));
+        assistantTurn.set('finished', true);
+        const assistantItems = assistantTurn.setContainer('items', new LoroList());
+        const assistantTextItem = assistantItems.pushContainer(new LoroMap());
+        assistantTextItem.set('type', 'text');
+        const assistantText = assistantTextItem.setContainer('text', new LoroText());
+        assistantText.insert(0, 'legacy-loro-seed-reply');
+
+        doc.commit();
+        dp.sendUpdate(scoped.workspaceId, peer, loroRoom, {
+          kind: 'doc-update',
+          dataBase64: Buffer.from(doc.export({ mode: 'snapshot' })).toString('base64'),
+        });
+
+        await waitUntil(async () => {
+          const reader = await scoped.connectDataPlane();
+          try {
+            const joined = await reader.join(
+              scoped.workspaceId,
+              `next-seed-loro-reader-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+              loroRoom
+            );
+            if (!joined.payload?.dataBase64) return false;
+            const checkDoc = new LoroDoc();
+            checkDoc.import(Buffer.from(joined.payload.dataBase64, 'base64'));
+            const rows = (
+              checkDoc.toJSON() as { history?: Array<{ items?: Array<{ text?: string }> }> }
+            ).history;
+            return (
+              Array.isArray(rows) &&
+              rows.length === 2 &&
+              rows[0]?.items?.[0]?.text === 'legacy-loro-seed-prompt' &&
+              rows[1]?.items?.[0]?.text === 'legacy-loro-seed-reply'
+            );
+          } finally {
+            reader.close();
+          }
+        }, 'seeded legacy loro session doc visible on data plane');
+
+        await dp.join(scoped.workspaceId, peer, { scope: 'meta' });
+        const meta = new Flock(peer);
+        writeSessionMeta(meta, LEGACY_LORO_SESSION_ID, {
+          id: LEGACY_LORO_SESSION_ID,
+          machineId: scoped.machineId,
+          userId: scoped.userId,
+          cliType: 'custom',
+          agentType: 'scripted-conformance',
+          agentConfigId,
+          title: 'Legacy Loro history',
+          titleSource: 'user',
+          isArchived: false,
+          createdAt: isoAt(loroUserAt),
+          updatedAt: isoAt(loroAssistantAt),
+          lastMessageAt: loroAssistantAt,
+          lastActivityAt: loroAssistantAt,
+          status: { type: 'idle' },
+          historyBackend: 'loro',
+          latestUserMsgId: 'loro-msg-0000',
+          lastHandledUserMsgId: 'loro-msg-0000',
+          project: projectMeta,
+        });
+        writeSessionMeta(meta, COMPANION_ROOST_SESSION_ID, {
+          id: COMPANION_ROOST_SESSION_ID,
+          machineId: scoped.machineId,
+          userId: scoped.userId,
+          cliType: 'custom',
+          agentType: 'scripted-conformance',
+          agentConfigId,
+          title: 'Companion Roost',
+          titleSource: 'user',
+          isArchived: false,
+          createdAt: isoAt(companionAt),
+          updatedAt: isoAt(companionAt),
+          lastMessageAt: companionAt,
+          lastActivityAt: companionAt,
+          status: { type: 'idle' },
+          historyBackend: 'roost',
+          latestUserMsgId: 'msg-0000',
+          lastHandledUserMsgId: 'msg-0000',
+          project: projectMeta,
+        });
+        dp.sendUpdate(
+          scoped.workspaceId,
+          peer,
+          { scope: 'meta' },
+          { kind: 'flock-json', bundle: meta.exportJson() }
+        );
+
+        await waitUntil(async () => {
+          const reader = await scoped.connectDataPlane();
+          try {
+            const joined = await reader.join(
+              scoped.workspaceId,
+              `next-seed-loro-meta-reader-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+              { scope: 'meta' }
+            );
+            const check = new Flock('next-seed-loro-meta-reader');
+            if (joined.payload?.bundle) check.importJson(joined.payload.bundle);
+            return (
+              check.get(['e', `session-${LEGACY_LORO_SESSION_ID}`]) === true &&
+              check.get(['m', `session-${LEGACY_LORO_SESSION_ID}`, 'historyBackend']) === 'loro' &&
+              check.get(['e', `session-${COMPANION_ROOST_SESSION_ID}`]) === true &&
+              check.get(['m', `session-${COMPANION_ROOST_SESSION_ID}`, 'historyBackend']) ===
+                'roost'
+            );
+          } finally {
+            reader.close();
+          }
+        }, 'seeded legacy loro and companion roost metadata visible in meta flock');
+      } finally {
+        dp.close();
+      }
+
+      await copyHistoryBatch(scoped, COMPANION_ROOST_SESSION_ID, [
+        buildTextEntry(
+          'msg-0000',
+          'user',
+          'companion-roost-seed-prompt',
+          isoAt(companionAt),
+          scoped.userId
+        ),
+      ]);
+
+      await scoped.stop({ preserveTmp: true });
+      cleanStop = true;
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            dataDir,
+            auxDir,
+            homeDir,
+            repoDir,
+            acpEventLog,
+            workspaceId: scoped.workspaceId,
+            machineId: scoped.machineId,
+            userId: scoped.userId,
+            projectId,
+            agentConfigId,
+            legacyLoroSessionId: LEGACY_LORO_SESSION_ID,
+            companionRoostSessionId: COMPANION_ROOST_SESSION_ID,
+          },
+          null,
+          2
+        )
+      );
       return;
     }
     const dp = await scoped.connectDataPlane();

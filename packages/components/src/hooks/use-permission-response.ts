@@ -1,6 +1,13 @@
 import { useCallback } from 'react';
-import { useAtomValue } from 'jotai';
-import type { SessionId, PermissionOutcome, PermissionResponsePromptBinding } from '@lody/shared';
+import { useAtomValue, useStore } from 'jotai';
+import {
+  getSessionRoomId,
+  type SessionId,
+  type SessionMeta,
+  type PermissionOutcome,
+  type PermissionResponsePromptBinding,
+} from '@lody/shared';
+import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import {
   getCanonicalWorkspaceTransportProvider,
@@ -87,6 +94,7 @@ async function resolveCanonicalBindingToken(
  */
 export function usePermissionResponse() {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const store = useStore();
 
   const respondToPermission = useCallback(
     async (
@@ -103,7 +111,12 @@ export function usePermissionResponse() {
         throw new Error('Runtime not ready');
       }
 
-      const provider = getCanonicalWorkspaceTransportProvider();
+      const roomId = getSessionRoomId(sessionId);
+      const cachedMeta = store.get(sessionMetaCacheAtom)[roomId];
+      const meta =
+        cachedMeta ?? ((await runtime.repo?.getDocMeta?.(roomId))?.meta as SessionMeta | undefined);
+      const provider =
+        meta?.historyBackend === 'roost' ? getCanonicalWorkspaceTransportProvider() : null;
       const inputTransport = provider?.createInputTransport?.(runtime.workspaceId);
       const dataTransport = provider?.createWorkspaceDataTransport?.(runtime.workspaceId);
 
@@ -134,7 +147,7 @@ export function usePermissionResponse() {
       // write is durable, so there's no need to block on remote sync.
       await runtime.writer.respondSessionPermission(sessionId, requestId, outcome, options);
     },
-    [runtime]
+    [runtime, store]
   );
 
   return { respondToPermission, isReady: !!runtime };

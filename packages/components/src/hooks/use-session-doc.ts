@@ -453,6 +453,14 @@ export function useSessionDoc(
     [postHog, runtime, sessionId, store]
   );
 
+  const isRoostSession = useCallback(async (): Promise<boolean> => {
+    const cached = store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId)];
+    if (cached) return cached.historyBackend === 'roost';
+    if (!runtime?.repo?.getDocMeta) return false;
+    const doc = await runtime.repo.getDocMeta(getSessionRoomId(sessionId));
+    return (doc?.meta as SessionMeta | undefined)?.historyBackend === 'roost';
+  }, [runtime, sessionId, store]);
+
   const saveMessageQueueEdit = useCallback<UseSessionDocResult['saveMessageQueueEdit']>(
     async (cid, patch, saveOptions) => {
       if (!runtime) throw new Error('Runtime not ready');
@@ -462,9 +470,10 @@ export function useSessionDoc(
       const userTurnId = current.userTurnId;
       const attachments = saveOptions?.attachments;
       const inputConfig = normalizeSessionTurnInputConfig(patch.acpSessionConfig);
-      const canonicalInput =
-        getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId) ??
-        null;
+      const canonicalInput = (await isRoostSession())
+        ? (getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId) ??
+          null)
+        : null;
       const canonicalLease = saveOptions?.canonicalLease;
 
       if (canonicalLease && canonicalInput?.editQueuedItem) {
@@ -586,7 +595,7 @@ export function useSessionDoc(
         { cid }
       );
     },
-    [runtime, sessionId, withStore]
+    [isRoostSession, runtime, sessionId, withStore]
   );
 
   const removeMessageQueueItem = useCallback(
@@ -594,7 +603,7 @@ export function useSessionDoc(
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
-      if (reason !== 'after-send') {
+      if (reason !== 'after-send' && (await isRoostSession())) {
         const canonicalInput =
           getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId) ??
           null;
@@ -627,7 +636,7 @@ export function useSessionDoc(
       }
       await runtime.writer.removeSessionMessage(sessionId, cid, reason);
     },
-    [runtime, sessionId, withStore]
+    [isRoostSession, runtime, sessionId, withStore]
   );
 
   const updateMessageQueueItem = useCallback(
@@ -672,9 +681,10 @@ export function useSessionDoc(
       // Full-order is idempotent and robust across the intent wire; compute the
       // resulting `$cid` order renderer-side.
       const nextOrder = arrayMove(mq, fromIndex, toIndex);
-      const canonicalInput =
-        getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId) ??
-        null;
+      const canonicalInput = (await isRoostSession())
+        ? (getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId) ??
+          null)
+        : null;
       const activeItem = mq[fromIndex] as MessageQueueItem;
       if (canonicalInput?.moveQueuedItem && activeItem.userTurnId) {
         const nextIndex = nextOrder.findIndex((item) => item.$cid === activeCid);
@@ -693,7 +703,7 @@ export function useSessionDoc(
       const orderedItemIds = nextOrder.map((item) => item.$cid);
       await runtime.writer.reorderSessionMessages(sessionId, orderedItemIds);
     },
-    [withStore, runtime, sessionId]
+    [isRoostSession, withStore, runtime, sessionId]
   );
 
   const updateHistoryEntry = useCallback(

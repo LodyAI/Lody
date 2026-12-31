@@ -7791,9 +7791,12 @@ export const SessionChatInterface = memo(
             if (!current) return;
             item = current as MessageQueueItem;
           }
-          const canonicalInput = runtime
-            ? getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId)
-            : null;
+          const canonicalInput =
+            runtime && session.historyBackend === 'roost'
+              ? getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(
+                  runtime.workspaceId
+                )
+              : null;
           if (!guide && canonicalInput?.promoteQueuedItem && item.userTurnId) {
             await canonicalInput.promoteQueuedItem({
               sessionId: session.id,
@@ -7918,6 +7921,7 @@ export const SessionChatInterface = memo(
         requestSessionCancel,
         requestSessionDispatch,
         runtime,
+        session.historyBackend,
         session.id,
         session.machineId,
         session.userId,
@@ -7958,9 +7962,12 @@ export const SessionChatInterface = memo(
     const tryRemoveQueueItem = useCallback(
       async (itemId: string) => {
         try {
-          const canonicalInput = runtime
-            ? getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(runtime.workspaceId)
-            : null;
+          const canonicalInput =
+            runtime && session.historyBackend === 'roost'
+              ? getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(
+                  runtime.workspaceId
+                )
+              : null;
           if (canonicalInput?.withdrawQueuedItem) {
             await removeMessageQueueItem(itemId);
           } else if (runtime?.writer?.withdrawSessionMessage) {
@@ -7985,7 +7992,15 @@ export const SessionChatInterface = memo(
           return false;
         }
       },
-      [captureSessionEvent, removeMessageQueueItem, runtime, session.machineId, session.id, t]
+      [
+        captureSessionEvent,
+        removeMessageQueueItem,
+        runtime,
+        session.historyBackend,
+        session.machineId,
+        session.id,
+        t,
+      ]
     );
 
     const handleRemoveQueueItem = useCallback(

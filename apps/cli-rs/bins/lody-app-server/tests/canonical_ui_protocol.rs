@@ -1395,3 +1395,136 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
     state.agent_subsystem.shutdown().await;
     state.shutdown_storage().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_data_dir_rejects_workspace_attach_with_explicit_and_omitted_workspace_id() {
+    for explicit_env_path in [false, true] {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let default_dir = tmp
+            .path()
+            .join(lody_env::InstallationPlatform::Local.data_directory_name());
+        fs::create_dir_all(&default_dir).expect("create default data dir");
+        let env = HostEnv::from_lookup(|key| match key {
+            keys::HOME => Some(tmp.path().to_string_lossy().into_owned()),
+            keys::LODY_DATA_DIR if explicit_env_path => {
+                Some(default_dir.to_string_lossy().into_owned())
+            }
+            keys::LODY_PLATFORM => Some("local".to_owned()),
+            keys::LODY_MCP_HTTP_DISABLED => Some("1".to_owned()),
+            keys::USER => Some("tester".to_owned()),
+            _ => None,
+        })
+        .expect("env");
+        assert_eq!(env.data_dir, default_dir);
+
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let ids = Arc::new(SequentialIdGenerator::new(1));
+        let machine_id = LocalMachineIdentityStore::new(MachineIdentityConfig {
+            data_dir: default_dir.clone(),
+            is_default_data_dir: !explicit_env_path,
+            namespace: env.platform.namespace().to_string(),
+            user_identity: env.user_identity.clone(),
+            state_anchor_dir: env.state_anchor_dir.clone(),
+            platform: HostEnv::os_platform_tag(),
+        })
+        .with_clock(Arc::clone(&clock) as Arc<dyn ClockPort>)
+        .get_or_create_machine_id()
+        .expect("machine id");
+        {
+            let ws = WorkspaceId("lw_default".to_owned());
+            let hub = LoroEngineHub::open_dir(&default_dir, machine_id.clone()).expect("open hub");
+            let machine_key = format!("machine-{}", machine_id.0);
+            hub.flock_put_batch(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &[(&["m", &machine_key, "ownerUserId"], &json!("local:owner"))],
+            )
+            .expect("seed machine owner");
+            hub.suspend_storage().await.expect("suspend seed hub");
+        }
+
+        let mut cfg = AppServerAssemblyConfig::new(
+            default_dir.clone(),
+            "host-default-dir-gate".to_owned(),
+            None,
+            clock,
+            ids,
+        );
+        cfg.desktop_host_managed = true;
+        cfg.daemon_config.desktop_host_managed = true;
+        cfg.daemon_config.host_env = Some(env);
+        cfg.daemon_config.enable_local_ipc = false;
+        let state = Box::pin(build_assembled_server_state(cfg))
+            .await
+            .expect("assemble");
+        fs::write(
+            default_dir.join("local-identity.json"),
+            br#"{"userId":"local:owner"}"#,
+        )
+        .expect("write identity");
+        fs::write(
+            default_dir.join("workspace-catalog.json"),
+            br#"{"workspaces":[{"workspaceId":"lw_default","role":"owner","state":"active","slug":"local"}]}"#,
+        )
+        .expect("write catalog");
+        state
+            .ports
+            .host_control
+            .start_daemon(DaemonStartParams::default(), 1)
+            .await
+            .expect("start daemon");
+
+        let socket = tmp.path().join("default-gate.sock");
+        let server = start_uds_server(&socket, Arc::clone(&state)).expect("uds server");
+        let (token, _) = state.tokens.mint_ui_token(
+            state.ports.ids.as_ref(),
+            state.ports.clock.as_ref(),
+            None,
+            None,
+        );
+        let mut ui = Pipe::connect(&socket).await;
+        handshake(&mut ui, &token).await;
+
+        let omitted = ui
+            .request(RequestId::Number(10), METHOD_WORKSPACE_ATTACH, json!({}))
+            .await;
+        assert!(omitted.get("result").is_none(), "{omitted}");
+        assert_eq!(omitted["error"]["code"], error_codes::UNAUTHORIZED);
+        assert_eq!(omitted["error"]["data"]["code"], "unauthorized");
+
+        let explicit = ui
+            .request(
+                RequestId::Number(11),
+                METHOD_WORKSPACE_ATTACH,
+                json!({ "workspaceId": "lw_default" }),
+            )
+            .await;
+        assert!(explicit.get("result").is_none(), "{explicit}");
+        assert_eq!(explicit["error"]["code"], error_codes::UNAUTHORIZED);
+        assert_eq!(explicit["error"]["data"]["code"], "unauthorized");
+
+        let read_after_reject = ui
+            .request(
+                RequestId::Number(12),
+                METHOD_VIEW_READ,
+                json!({
+                    "query": { "kind": "badge", "workspaceId": "lw_default" },
+                    "window": { "at": "tail", "rows": 1, "bytes": 4096 }
+                }),
+            )
+            .await;
+        assert!(
+            read_after_reject.get("result").is_none(),
+            "{read_after_reject}"
+        );
+        assert_eq!(
+            read_after_reject["error"]["data"]["code"], "closed",
+            "{read_after_reject}"
+        );
+
+        ui.close().await;
+        server.shutdown().await;
+        state.agent_subsystem.shutdown().await;
+        state.shutdown_storage().await;
+    }
+}

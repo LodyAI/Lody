@@ -171,14 +171,12 @@ impl Owner {
     async fn resolve_for_workspace(
         server: &AppServerState,
         requested: Option<&WorkspaceId>,
-        allow_implicit_local: bool,
     ) -> Result<(Self, bool), Error> {
+        if !server.desktop_next_allowed {
+            return Err(Error::Unauthorized);
+        }
         let Some(ws) = requested else {
-            return if allow_implicit_local {
-                Ok((Self::resolve(server).await?, false))
-            } else {
-                Err(Error::Unauthorized)
-            };
+            return Ok((Self::resolve(server).await?, false));
         };
         validate_workspace_id(ws)?;
         let machine = server
@@ -274,7 +272,7 @@ impl Connection {
             return Ok(existing);
         }
         let (owner, explicit_workspace) =
-            Owner::resolve_for_workspace(server, requested_ws, server.desktop_next_allowed).await?;
+            Owner::resolve_for_workspace(server, requested_ws).await?;
         window
             .execute("available", json!({"workspaceId": owner.ws}))
             .await
@@ -480,7 +478,6 @@ impl Host {
         let resolved = Owner::resolve_for_workspace(
             &self.server,
             self.explicit_workspace.then_some(&self.owner.ws),
-            !self.explicit_workspace,
         )
         .await
         .map(|(owner, _)| owner);

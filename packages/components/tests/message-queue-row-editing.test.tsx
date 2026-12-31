@@ -3,10 +3,17 @@ import { act, createElement, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
-import type { MessageQueueItem, SessionId, WorkspaceId } from '@lody/shared';
+import {
+  getSessionRoomId,
+  type MessageQueueItem,
+  type SessionId,
+  type SessionMeta,
+  type WorkspaceId,
+} from '@lody/shared';
 
 import { MessageQueueDisplay } from '../src/components/sessions/message-queue';
 import { currentWorkspaceIdAtom } from '../src/atoms';
+import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import { authTokenAtom, runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { setCanonicalWorkspaceTransportProvider } from '../src/providers/canonical-app-server-registry';
 import type { PendingSessionSend } from '../src/lib/session-pending-sends';
@@ -1461,6 +1468,12 @@ describe('composer edit of a queued message', () => {
 
     const store = createStore();
     store.set(currentWorkspaceIdAtom, 'ws-canon' as WorkspaceId);
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId('session-canon' as SessionId)]: {
+        id: 'session-canon' as SessionId,
+        historyBackend: 'roost',
+      } as SessionMeta,
+    });
     const saves: Array<{ cid: string; options?: unknown }> = [];
     const legacyUpdates: string[] = [];
     let shouldFailSave = true;
@@ -1563,6 +1576,20 @@ describe('composer edit of a queued message', () => {
         editToken: 'tok-lease-1',
       });
       expect(legacyUpdates).toEqual([]);
+
+      // Switching session metadata to legacy 'loro' bypasses Roost-only canonical queue/edit.
+      const callsBeforeLoro = editCalls.length;
+      store.set(sessionMetaCacheAtom, {
+        [getSessionRoomId('session-canon' as SessionId)]: {
+          id: 'session-canon' as SessionId,
+          historyBackend: 'loro',
+        } as SessionMeta,
+      });
+      await act(async () => {
+        await current.start(item);
+      });
+      expect(editCalls.length).toBe(callsBeforeLoro);
+      expect(legacyUpdates).toEqual([item.$cid]);
     } finally {
       setCanonicalWorkspaceTransportProvider(null);
       await act(async () => root.unmount());

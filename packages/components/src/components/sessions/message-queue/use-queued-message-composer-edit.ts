@@ -3,11 +3,13 @@ import { useAtom, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import {
   getServerNow,
+  getSessionRoomId,
   type AgentRoleId,
   type MessageQueueItem,
   type SessionId,
   type SessionInputBlock,
 } from '@lody/shared';
+import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
 import {
   sessionAgentRoleDurableSnapshotAtomFamily,
   sessionAgentRoleSelectionAtomFamily,
@@ -117,9 +119,11 @@ export function useQueuedMessageComposerEdit({
   const getCanonicalEditTransport = useCallback(() => {
     const wsId = store.get(currentWorkspaceIdAtom);
     if (!wsId) return null;
+    const meta = store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId)];
+    if (meta?.historyBackend !== 'roost') return null;
     const transport = getCanonicalWorkspaceTransportProvider()?.createInputTransport?.(wsId);
     return transport?.editQueuedItem ? transport : null;
-  }, [store]);
+  }, [sessionId, store]);
 
   /** Forget the edit's local state: its run-config draft and Role choice. */
   const retire = useCallback(

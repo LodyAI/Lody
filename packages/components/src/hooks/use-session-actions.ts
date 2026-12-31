@@ -775,6 +775,18 @@ export function useSessionActions(): SessionActions {
     ]
   );
 
+  const isRoostSession = useCallback(
+    async (sessionId: SessionId): Promise<boolean> => {
+      const roomId = getSessionRoomId(sessionId);
+      const cached = store.get(sessionMetaCacheAtom)[roomId];
+      if (cached) return cached.historyBackend === 'roost';
+      if (!runtime) return false;
+      const existing = await runtime.repo.getDocMeta(roomId);
+      return (existing?.meta as SessionMeta | undefined)?.historyBackend === 'roost';
+    },
+    [runtime, store]
+  );
+
   const updateSessionMetadata = useCallback(
     async (sessionId: SessionId, patch: Record<string, unknown>) => {
       if (!runtime) throw new Error('Runtime not ready');
@@ -787,7 +799,7 @@ export function useSessionActions(): SessionActions {
         typeof patch.title === 'string' &&
         patch.title.trim().length > 0 &&
         (patch.titleSource === undefined || patch.titleSource === 'user');
-      if (isPlainTitleRename) {
+      if (isPlainTitleRename && (await isRoostSession(sessionId))) {
         const commandTransport = getCanonicalCommandTransport(runtime.workspaceId);
         if (commandTransport) {
           try {
@@ -805,7 +817,7 @@ export function useSessionActions(): SessionActions {
       }
       await runtime.writer.upsertDocMeta(getSessionRoomId(sessionId), patch);
     },
-    [runtime, assertCanManageSessions]
+    [runtime, assertCanManageSessions, isRoostSession]
   );
 
   const assertReadablePreferences = useCallback(
@@ -1455,7 +1467,10 @@ export function useSessionActions(): SessionActions {
         });
       let wroteLegacy = false;
       try {
-        const commandTransport = getCanonicalCommandTransport(runtime.workspaceId);
+        const allRoostTargets = archiveTargets.every((target) => target.historyBackend === 'roost');
+        const commandTransport = allRoostTargets
+          ? getCanonicalCommandTransport(runtime.workspaceId)
+          : null;
         let usedCanonical = false;
         if (commandTransport) {
           let batchResult: Awaited<ReturnType<typeof commandTransport.batchSessions>> | null = null;
@@ -1800,7 +1815,12 @@ export function useSessionActions(): SessionActions {
                 const writeResults = new Map<SessionId, boolean>();
                 let wroteLegacy = false;
                 try {
-                  const commandTransport = getCanonicalCommandTransport(runtime.workspaceId);
+                  const allRoostTargets = authorizedGroups.every((group) =>
+                    group.targets.every((target) => target.historyBackend === 'roost')
+                  );
+                  const commandTransport = allRoostTargets
+                    ? getCanonicalCommandTransport(runtime.workspaceId)
+                    : null;
                   let usedCanonical = false;
                   if (commandTransport) {
                     let batchResult: Awaited<
@@ -1963,7 +1983,10 @@ export function useSessionActions(): SessionActions {
       }
       // Restore is a lifecycle change only; every tab keeps its close flag.
       const restoreTargetIds = restoreTargets.map((session) => session.id);
-      const commandTransport = getCanonicalCommandTransport(runtime.workspaceId);
+      const allRoostTargets = restoreTargets.every((target) => target.historyBackend === 'roost');
+      const commandTransport = allRoostTargets
+        ? getCanonicalCommandTransport(runtime.workspaceId)
+        : null;
       let usedCanonical = false;
       if (commandTransport) {
         let batchResult: Awaited<ReturnType<typeof commandTransport.batchSessions>> | null = null;
@@ -2183,6 +2206,7 @@ export function useSessionActions(): SessionActions {
           : emptyStatusViewState());
       const listed = new Set(base.sessions.map((session) => session.id));
       let reached: SessionMeta[] = [];
+      let setPinnedTargetIsRoost = false;
       switch (command.type) {
         case 'snooze':
         case 'settle':
@@ -2212,6 +2236,7 @@ export function useSessionActions(): SessionActions {
           const pinnedId = command.sessionId;
           const target = await readSessionMetas(pinnedId as SessionId, false);
           if (target.length === 0) return [];
+          setPinnedTargetIsRoost = target[0]?.historyBackend === 'roost';
           // The new pin's key is planned against every pin in the default section.
           reached = [
             ...Object.values(store.get(sessionMetaCacheAtom)).filter(
@@ -2243,6 +2268,7 @@ export function useSessionActions(): SessionActions {
       );
       if (
         command.type === 'setPinned' &&
+        setPinnedTargetIsRoost &&
         writes.length === 1 &&
         writes[0]?.type === 'session' &&
         writes[0].patch.pinSectionId == null &&

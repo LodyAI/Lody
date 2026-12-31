@@ -5,10 +5,12 @@ import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   formatMessageQuote,
+  getSessionRoomId,
   type SessionHistory,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
+import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import type { RoomSyncState } from '../src/lib/room-sync-state';
 import {
   runtimeAtom,
@@ -415,6 +417,12 @@ describe('useSessionDoc opening', () => {
 
     let hook!: ReturnType<typeof useSessionDoc>;
     const jotaiStore = createStore();
+    jotaiStore.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(FIXTURE_SESSION_ID)]: {
+        id: FIXTURE_SESSION_ID,
+        historyBackend: 'roost',
+      } as SessionMeta,
+    });
     jotaiStore.set(runtimeAtom, {
       workspaceId: 'ws-queue',
       workspaceSlug: 'ws-queue',
@@ -595,6 +603,22 @@ describe('useSessionDoc opening', () => {
           agentRoleRevision: 5,
         },
       });
+
+      // Legacy loro sessions bypass Roost-only canonical queue withdraw & reorder.
+      jotaiStore.set(sessionMetaCacheAtom, {
+        [getSessionRoomId(FIXTURE_SESSION_ID)]: {
+          id: FIXTURE_SESSION_ID,
+          historyBackend: 'loro',
+        } as SessionMeta,
+      });
+      const withdrawCountBeforeLoro = withdrawQueuedItem.mock.calls.length;
+      const moveCountBeforeLoro = moveQueuedItem.mock.calls.length;
+      await hook.removeMessageQueueItem('cid-b');
+      await hook.reorderMessageQueueItem('cid-c', 'cid-a');
+      expect(withdrawQueuedItem).toHaveBeenCalledTimes(withdrawCountBeforeLoro);
+      expect(moveQueuedItem).toHaveBeenCalledTimes(moveCountBeforeLoro);
+      expect(legacyRemove).toHaveBeenCalledWith(FIXTURE_SESSION_ID, 'cid-b', undefined);
+      expect(legacyReorder).toHaveBeenCalledWith(FIXTURE_SESSION_ID, ['cid-c', 'cid-a', 'cid-b']);
     } finally {
       setCanonicalWorkspaceTransportProvider(null);
     }

@@ -202,16 +202,13 @@ describe('useSessionActions canonical workspace command cutover', () => {
     store.set(currentWorkspaceIdAtom, workspaceId);
     store.set(currentWorkspaceSlugAtom, 'lw-canon-1');
     store.set(runtimeAtom, runtime);
-    store.set(
-      machineMetaCacheAtom,
-      {
-        [getMachineRoomId('m-1' as MachineId)]: {
-          id: 'm-1' as MachineId,
-          userId: 'user-1',
-          name: 'Local Machine',
-        } as never,
-      }
-    );
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId('m-1' as MachineId)]: {
+        id: 'm-1' as MachineId,
+        userId: 'user-1',
+        name: 'Local Machine',
+      } as never,
+    });
     store.set(
       sessionMetaCacheAtom,
       Object.fromEntries(sessions.map((session) => [getSessionRoomId(session.id), session]))
@@ -253,6 +250,7 @@ describe('useSessionActions canonical workspace command cutover', () => {
       title: `Session ${id}`,
       isArchived: false,
       createdAt: '2026-12-01T00:00:00.000Z',
+      historyBackend: 'roost',
       ...extra,
     }) as SessionMeta;
 
@@ -397,6 +395,53 @@ describe('useSessionActions canonical workspace command cutover', () => {
     await actions.setSessionPinned(s1.id, true);
     expect(repoHandle.getSession(s1.id)?.isPinned).toBe(true);
 
+    expect(upsertDocMeta).toHaveBeenCalled();
+  });
+
+  it('bypasses Roost-only canonical commands for legacy loro sessions and mixed batches', async () => {
+    const loro1 = baseSession('s-loro-1', { historyBackend: 'loro' });
+    const loro2 = baseSession('s-loro-2', { historyBackend: 'loro', isArchived: true });
+    const roost1 = baseSession('s-roost-1', { historyBackend: 'roost' });
+    const unauthorizedError = Object.assign(new Error('unauthorized'), { code: 'unauthorized' });
+    const commandTransport = createFakeCommandTransport({
+      setSessionArchived: vi.fn(async () => {
+        throw unauthorizedError;
+      }),
+      batchSessions: vi.fn(async () => {
+        throw unauthorizedError;
+      }),
+      renameSession: vi.fn(async () => {
+        throw unauthorizedError;
+      }),
+      setSessionPinned: vi.fn(async () => {
+        throw unauthorizedError;
+      }),
+    });
+    installCommandTransport(commandTransport);
+
+    const { actions, upsertDocMeta, repoHandle } = await mountActions([loro1, loro2, roost1]);
+
+    await act(async () => {
+      await actions.updateSessionTitle(loro1.id, 'Renamed Legacy Loro');
+      await actions.setSessionPinned(loro1.id, true);
+      await actions.archiveSession(loro1.id);
+      await actions.restoreSession(loro2.id);
+    });
+    expect(repoHandle.getSession(loro1.id)?.title).toBe('Renamed Legacy Loro');
+    expect(repoHandle.getSession(loro1.id)?.isPinned).toBe(true);
+    expect(repoHandle.getSession(loro1.id)?.isArchived).toBe(true);
+    expect(repoHandle.getSession(loro2.id)?.isArchived).toBe(false);
+
+    const mixedBatch = await actions.archiveSessions([loro2.id, roost1.id]);
+    expect([...mixedBatch.archived].sort()).toEqual(['s-loro-2', 's-roost-1']);
+    expect(mixedBatch.firstError).toBeUndefined();
+    expect(repoHandle.getSession(loro2.id)?.isArchived).toBe(true);
+    expect(repoHandle.getSession(roost1.id)?.isArchived).toBe(true);
+
+    expect(commandTransport.renameSession).not.toHaveBeenCalled();
+    expect(commandTransport.setSessionPinned).not.toHaveBeenCalled();
+    expect(commandTransport.setSessionArchived).not.toHaveBeenCalled();
+    expect(commandTransport.batchSessions).not.toHaveBeenCalled();
     expect(upsertDocMeta).toHaveBeenCalled();
   });
 });

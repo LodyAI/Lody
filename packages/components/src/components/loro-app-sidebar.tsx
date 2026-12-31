@@ -70,6 +70,7 @@ import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
   DEFAULT_GITHUB_BASE_URL,
+  getSessionRoomId,
   isAttachedConversation,
   isBotSession,
   machineSupportsLocalProjectRemovalProtocol,
@@ -402,7 +403,11 @@ import {
 } from '@/atoms';
 import { openAnnualReviewAtom } from '@/atoms/annual-review';
 import { isAnnualReviewSeason } from '@/lib/annual-review';
-import { archivedSessionListAtom, docMetaCacheScopeAtom } from '@/atoms/doc-meta';
+import {
+  archivedSessionListAtom,
+  docMetaCacheScopeAtom,
+  sessionMetaCacheAtom,
+} from '@/atoms/doc-meta';
 import { SidebarSpecialistBotsSection } from '@/components/bot/sidebar-specialist-bots-section';
 import { BotNavigationList } from '@/components/bot/bot-navigation-list';
 import { useOpenBotConversation } from '@/components/bot/bot-hosted-session';
@@ -4033,8 +4038,10 @@ export function LoroAppSidebar({
     return {
       onDropItem: (itemId, sectionId, toIndex) => {
         const beforeId = pinnedDropBeforeId(statusLayoutRef.current, sectionId, itemId, toIndex);
+        const itemMeta = store.get(sessionMetaCacheAtom)[getSessionRoomId(itemId as SessionId)];
+        const isRoostItem = itemMeta?.historyBackend === 'roost';
         void runSidebarPinActionWithFallback({
-          useCanonical: Boolean(navTransport),
+          useCanonical: Boolean(navTransport) && isRoostItem,
           runCanonical: () =>
             navigationViewRef.current.moveSession(itemId, { area: 'pinned', sectionId }, beforeId),
           runFallback: () =>
@@ -4117,6 +4124,7 @@ export function LoroAppSidebar({
     runStatusViewCommand,
     runtime,
     statusViewWritable,
+    store,
   ]);
   const [pinSectionsCollapsed, setPinSectionsCollapsed] = useAtom(pinSectionsCollapsedAtom);
   const handleTogglePinSection = useCallback(
