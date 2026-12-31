@@ -108,12 +108,16 @@ describe('durable Operation inbox', () => {
   it('automation cannot clear Stop or outrun a newly accepted human input', () => {
     const f = fixture();
     f.start();
+    expect(f.sql.isPaused(f.input.workspaceId, f.input.sessionId)).toBe(false);
     expect(f.sql.pause(f.input, 'execution-1')).toBe(true);
+    expect(f.sql.isPaused(f.input.workspaceId, f.input.sessionId)).toBe(true);
     const automated: InboxInput = { ...f.input, inputId: 'event-1', kind: 'automation' };
     expect(f.sql.accept(automated)).toBe(false);
+    expect(f.sql.isPaused(f.input.workspaceId, f.input.sessionId)).toBe(true);
     f.release('user_stop');
     const human = { ...f.input, inputId: 'user-2' };
     expect(f.sql.accept(human)).toBe(true);
+    expect(f.sql.isPaused(f.input.workspaceId, f.input.sessionId)).toBe(false);
     expect(f.sql.accept(automated)).toBe(true);
     expect(f.sql.begin(automated, 'event-execution')).toBe(false);
     expect(f.sql.begin(human, 'human-execution')).toBe(true);

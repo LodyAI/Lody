@@ -39,6 +39,7 @@ import {
   getSessionCancelRequestMarker,
   getPendingUserTurnActivationId,
   hasPendingUserTurnActivation,
+  LODY_MAX_CHAIN_DEPTH,
   type MessageContent,
   type MessageQueueItem,
   type MessageQueueItemInput,
@@ -6177,6 +6178,45 @@ describe('SessionDispatchWatcher', () => {
     } finally {
       randomSpy.mockRestore();
       vi.useRealTimers();
+    }
+  });
+
+  it('preserves chainDepth and replyTo on dispatched create and continuation turns', async () => {
+    const replyTo = {
+      target: { kind: 'bot_bubble' as const, turnId: 'b1', bubbleId: 'bb1' },
+      threadRootId: 'bubble:b1:bb1',
+      author: 'bot' as const,
+      previewText: 'Confirm',
+    };
+    const contEntry: SessionHistoryInput = {
+      ...createPendingUserTurn('lody-continue-turn-1', 'continue'),
+      inputConfig: {
+        prompt: 'continue',
+        cliType: 'builtin',
+        agentType: 'codex',
+        chainDepth: LODY_MAX_CHAIN_DEPTH,
+        replyTo,
+      },
+    };
+    const expected = expect.objectContaining({
+      userTurnId: contEntry.id,
+      acpSessionConfig: expect.objectContaining({ chainDepth: LODY_MAX_CHAIN_DEPTH, replyTo }),
+    });
+    for (const [id, meta, pick] of [
+      ['s-create-depth', { latestUserMsgId: contEntry.id }, 'startSession'] as const,
+      [
+        's-cont-depth',
+        { acpSessionId: 'acp-1', latestUserMsgId: contEntry.id },
+        'continueSession',
+      ] as const,
+    ]) {
+      const h = createSettleHarness(id as SessionId, meta, [contEntry]);
+      try {
+        await runMaybeHandleSession(h.watcher, id as SessionId);
+        expect(h[pick]).toHaveBeenCalledWith(expected, expect.anything());
+      } finally {
+        h.watcher.stop();
+      }
     }
   });
 });

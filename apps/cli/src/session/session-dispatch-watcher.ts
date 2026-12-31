@@ -1539,6 +1539,10 @@ export class SessionDispatchWatcher {
         outcome = 'stale-lifecycle';
         return;
       }
+      if (nextUserTurn === 'deferred') {
+        outcome = 'deferred-continuation';
+        return;
+      }
       if (!nextUserTurn) {
         if (hasPendingUserTurnActivation(meta)) {
           outcome = 'missing-history';
@@ -2366,7 +2370,11 @@ export class SessionDispatchWatcher {
       agentRoleRevision: entry.inputConfig?.agentRoleRevision,
       agentRoleSnapshot: entry.inputConfig?.agentRoleSnapshot,
       issuePRMentions: entry.inputConfig?.issuePRMentions,
+      ...(entry.inputConfig?.replyTo ? { replyTo: entry.inputConfig.replyTo } : {}),
       resume,
+      ...(entry.inputConfig?.chainDepth !== undefined
+        ? { chainDepth: entry.inputConfig.chainDepth }
+        : {}),
     };
   }
 
@@ -2908,8 +2916,17 @@ export class SessionDispatchWatcher {
     sessionDoc: Awaited<ReturnType<LoroDocumentManager['getOrCreateSessionDoc']>>,
     meta: SessionMeta,
     lifecycleGeneration?: number
-  ): Promise<SessionHistoryInput | null> {
+  ): Promise<SessionHistoryInput | 'deferred' | null> {
     const isActive = () => this.isLifecycleActive(lifecycleGeneration);
+    const wakeWhenDeferred = () => {
+      const deferred = this.deps.executionService.waitForDeferredContinuationWork?.(sessionId);
+      if (!deferred) return false;
+      void deferred.then(() => {
+        if (isActive()) void this.enqueueSessionCheck(sessionId);
+      });
+      return true;
+    };
+    if (wakeWhenDeferred()) return 'deferred';
     // Phase 1: check immediately with whatever data we have locally
     // (history → queue → RPC stash).
     const { turn, history } = await this.checkHistoryAndQueue(sessionDoc, meta, isActive);
@@ -2919,6 +2936,7 @@ export class SessionDispatchWatcher {
     if (turn) {
       return turn;
     }
+    if (wakeWhenDeferred()) return 'deferred';
 
     const pendingUserTurnId = getPendingUserTurnActivationId(meta);
     if (!pendingUserTurnId) {
@@ -3006,7 +3024,7 @@ export class SessionDispatchWatcher {
     sessionDoc: SessionDocumentHandle,
     meta: SessionMeta,
     lifecycleGeneration?: number
-  ): Promise<SessionHistoryInput | null> {
+  ): Promise<SessionHistoryInput | 'deferred' | null> {
     const isActive = () => this.isLifecycleActive(lifecycleGeneration);
     if (!isActive()) {
       return null;
@@ -3020,7 +3038,7 @@ export class SessionDispatchWatcher {
       }s for history CRDT sync`
     );
 
-    return await new Promise<SessionHistoryInput | null>((resolve) => {
+    return await new Promise<SessionHistoryInput | 'deferred' | null>((resolve) => {
       let settled = false;
       let currentMeta = meta;
       let checkRunning = false;
@@ -3038,7 +3056,7 @@ export class SessionDispatchWatcher {
       const roostCatchUpAbort = new AbortController();
       const waitStartedAt = Date.now();
 
-      const finish = (turn: SessionHistoryInput | null) => {
+      const finish = (turn: SessionHistoryInput | 'deferred' | null) => {
         if (settled) {
           return;
         }
@@ -3094,6 +3112,15 @@ export class SessionDispatchWatcher {
                   `[${sessionId}] Found dispatchable turn while waiting for history CRDT sync`
                 );
                 finish(turn);
+                return;
+              }
+              const deferred =
+                this.deps.executionService.waitForDeferredContinuationWork?.(sessionId);
+              if (deferred) {
+                void deferred.then(() => {
+                  if (isActive()) void this.enqueueSessionCheck(sessionId);
+                });
+                finish('deferred');
                 return;
               }
             }
@@ -3344,6 +3371,7 @@ export class SessionDispatchWatcher {
     }
 
     if (
+      this.deps.executionService.waitForDeferredContinuationWork?.(sessionId) ||
       meta.machineId !== this.deps.machineId ||
       meta.isArchived ||
       !hasPendingUserTurnActivation(meta) ||
@@ -3421,6 +3449,9 @@ export class SessionDispatchWatcher {
     const repairedTurnIds = new Set<string>();
     let changedReads = 0;
     while (true) {
+      if (this.deps.executionService.waitForDeferredContinuationWork?.(meta.id)) {
+        return { turn: null, history: [] };
+      }
       await this.deps.executionService.reconcileSteerHistory(meta.id, sessionDoc);
       const backend = await createSessionBackend(sessionDoc, meta);
       await this.recoverIncompleteQueuePromotions(sessionDoc, meta);
@@ -3559,6 +3590,9 @@ export class SessionDispatchWatcher {
               entry.id
             )) ?? false;
           if (continued) {
+            if (this.deps.executionService.waitForDeferredContinuationWork?.(meta.id)) {
+              return { turn: null, history };
+            }
             entry.status = 'canceled';
             settledInput = true;
             if (meta.processingUserMsgId === entry.id) {
