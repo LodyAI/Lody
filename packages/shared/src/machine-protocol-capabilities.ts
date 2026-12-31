@@ -115,6 +115,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   managedDaemonUpdates: 'managedDaemonUpdates',
   sessionInputWithdraw: 'sessionInputWithdraw',
   botSessions: 'botSessions',
+  botTriggersControl: 'botTriggersControl',
   localProjectFileSearch: 'localProjectFileSearch',
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   rpcSecretV2: 'rpcSecretV2',
@@ -277,6 +278,8 @@ export const SESSION_INPUT_DISPATCH_PROTOCOL_VERSION = 1;
 export const BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION = 1;
 /** Daemon honors `SessionMeta.bot`, Bot MCP tools, structured replies, and thread roots. */
 const BOT_SESSIONS_PROTOCOL_VERSION = 1;
+/** Daemon serves `machine/bot-triggers` (local IPC, owner-verified E2EE, and sealed `rpc-secret` v2 remote control). */
+export const BOT_TRIGGERS_CONTROL_PROTOCOL_VERSION = 1;
 /**
  * `local-project/search-files` exists. An older daemon's strict request schema
  * drops the unknown type without replying, so a caller must check before sending.
@@ -520,6 +523,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.sessionInputDispatch]: SESSION_INPUT_DISPATCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.bugReportClientLog]: BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.botSessions]: BOT_SESSIONS_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.botTriggersControl]: BOT_TRIGGERS_CONTROL_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectFileSearch]:
     LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint]:
@@ -543,6 +547,17 @@ export function machineSupportsBotSessions(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.botSessions,
     BOT_SESSIONS_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon serves `machine/bot-triggers` for remote Bot trigger and connector control. */
+export function machineSupportsBotTriggersControl(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.botTriggersControl,
+    BOT_TRIGGERS_CONTROL_PROTOCOL_VERSION
   );
 }
 

@@ -1,5 +1,5 @@
 import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
-import { BotTriggerService } from '@/automations/connectors/service';
+import { BotTriggerService, dispatchBotTriggersAction } from '@/automations/connectors/service';
 import { BotCollabRequestService } from '@/bot/bot-collab-request-service';
 import { SessionUserResolver } from '@/session/session-user-resolver';
 import { projectConfigStore } from '../plugins/project-config-store';
@@ -2691,14 +2691,19 @@ export class LodyFleet {
     }
 
     if (message.type === 'session/bot-triggers') {
-      const response: LocalSessionControlResponse = runtime.botTriggers
-        ? await runtime.botTriggers.handleAction(message.sessionId, message.action)
-        : {
-            type: 'session/bot-triggers_response',
-            sessionId: message.sessionId,
-            ok: false,
-            error: 'Coordinator trigger service unavailable',
-          };
+      const response: LocalSessionControlResponse =
+        message.machineId !== this.machineId
+          ? {
+              type: 'session/bot-triggers_response',
+              sessionId: message.sessionId,
+              ok: false,
+              error: 'Bot is hosted on another machine',
+            }
+          : await dispatchBotTriggersAction(
+              runtime.botTriggers,
+              { sessionId: message.sessionId, action: message.action },
+              { actorUserId: this.userId }
+            );
       options.onResponse?.(response);
       return [response];
     }

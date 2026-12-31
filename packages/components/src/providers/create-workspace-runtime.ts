@@ -109,6 +109,7 @@ import { createStreamsCrdt } from '@lody/shared/streams-crdt-factory';
 import { recordStreamsHttpFallback } from '@lody/shared/streams-transport-diagnostics';
 import type { PlatformSyncMode } from '@lody/platform';
 import {
+  createBotTriggersOwnerProofSigner,
   createLoroStreamsJsonStreamClient,
   LoroStreamsLiveModePolicy,
   LoroStreamsMachineRpcClient,
@@ -255,6 +256,7 @@ import { createLocalLoroDataPlaneConnection } from './local-loro-data-plane-conn
 import { createWorkspaceMachineRpcFacade } from './workspace-machine-rpc-facade';
 import {
   createStreamsCodeCollabV3ReadAdapter,
+  issueStreamsRpcIdentity,
   type StreamsReadAccess,
 } from './streams-code-collab-v3-adapter';
 import { createE2eeCodeCollabV3Adapter } from './e2ee-code-collab-v3-adapter';
@@ -2947,6 +2949,27 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     });
   }
 
+  const signBotTriggersOwnerProof =
+    cloudPlaneEnabled &&
+    deps.content.mode === 'plaintext' &&
+    import.meta.env.VITE_CONVEX_SITE_URL?.startsWith('https://') &&
+    globalThis.crypto?.subtle &&
+    typeof globalThis.crypto.randomUUID === 'function'
+      ? createBotTriggersOwnerProofSigner({
+          workspaceId,
+          signal: egressAbort.signal,
+          getLoginToken: () => authToken,
+          issueIdentity: (input, loginToken, signal) =>
+            issueStreamsRpcIdentity(
+              buildLoroStreamsTokenEndpoint(import.meta.env.VITE_CONVEX_SITE_URL),
+              loginToken,
+              input,
+              signal
+            ),
+          now: getServerNow,
+        })
+      : undefined;
+
   const {
     requestSessionAutomationControl,
     requestSessionInteractions,
@@ -3010,12 +3033,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestMemoryProvider,
     requestMemoryRepo,
     requestMachineGitHostControl,
+    requestMachineBotTriggers,
     requestMachineAgentConfig,
     requestMachinePiExtensions,
     requestPlugin,
   } = createWorkspaceMachineRpcFacade({
     waitForContentAdmission,
     getSessionToken: () => authToken,
+    ...(signBotTriggersOwnerProof ? { signBotTriggersOwnerProof } : {}),
     desktopSessionControl:
       !protectedContent && syncMode !== 'local' && isElectronRenderer()
         ? getIpcServices()?.sessionControl.remote
@@ -8348,6 +8373,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestMemoryProvider,
     requestMemoryRepo,
     requestMachineGitHostControl,
+    requestMachineBotTriggers,
     requestMachineAgentConfig,
     requestMachinePiExtensions,
     requestMachineListForkConflicts,
