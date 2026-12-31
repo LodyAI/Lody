@@ -19,12 +19,14 @@ import {
   loadMcpSetting,
   loadShareManagementSetting,
   loadWorkspaceDataSetting,
+  peekSettingsPanel,
   preloadSettingsPanel,
 } from './settings-code';
 import {
   lazy,
   Suspense,
   useCallback,
+  useDeferredValue,
   useEffect,
   useId,
   useLayoutEffect,
@@ -39,6 +41,7 @@ import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
+import { Spinner } from '@lody/ui/spinner';
 import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
 import { useTranslation } from 'react-i18next';
@@ -114,6 +117,10 @@ const NARROW = '@container desktop-settings (max-width: 720px)';
 
 /** The close button's inset, equal from the top and the end of the right pane. */
 const CLOSE_INSET = space[2];
+
+/** A page that loads faster than this changes with no pending state in between. */
+const PENDING_DELAY = '300ms';
+const appear = stylex.keyframes({ from: { opacity: 0 }, to: { opacity: 1 } });
 
 const styles = stylex.create({
   srOnly: {
@@ -245,6 +252,22 @@ const styles = stylex.create({
     paddingBottom: space[6],
   },
   paneColumn: { marginInline: 'auto', maxWidth: '1024px' },
+  /** The previous page, kept in place while the selected one is still loading. */
+  paneStale: {
+    opacity: 0.5,
+    transitionProperty: 'opacity',
+    transitionDuration: '150ms',
+    transitionDelay: PENDING_DELAY,
+  },
+  panePending: {
+    display: 'flex',
+    justifyContent: 'center',
+    paddingBlock: space[6],
+    animationName: appear,
+    animationDuration: '150ms',
+    animationDelay: PENDING_DELAY,
+    animationFillMode: 'backwards',
+  },
 });
 /**
  * Desktop-only settings overlay. Mounted once at the app level (like the bug-report
@@ -311,6 +334,14 @@ function SettingsModalBody() {
 
   const activeTabConfig = visibleTabs.find((tab) => tab.id === activeTab) ?? visibleTabs[0];
   const resolvedActiveTab = activeTabConfig.id;
+  // A committed Suspense fallback blanks the pane for at least 300ms (React throttles the
+  // reveal), so a page whose code is not here yet renders in the deferred pass: until it is
+  // ready the pane keeps the previous page, or `null` when the dialog has just opened.
+  const deferredTab = useDeferredValue<SettingsTabId | null>(resolvedActiveTab, null);
+  const shownTab = peekSettingsPanel(resolvedActiveTab) ? resolvedActiveTab : deferredTab;
+  const shownTabConfig = visibleTabs.find((tab) => tab.id === shownTab) ?? activeTabConfig;
+  /** The previous page is standing in for one that is still loading. */
+  const stale = shownTab !== null && shownTab !== resolvedActiveTab;
   const selectTab = useCallback(
     (tabId: SettingsTabId) => {
       resetPlugin(null);
@@ -343,18 +374,18 @@ function SettingsModalBody() {
     if (paneViewportRef.current) {
       paneViewportRef.current.scrollTop = 0;
     }
-  }, [resolvedActiveTab, breadcrumbActive]);
-  const activeTabLabel = t(activeTabConfig.labelKey);
+  }, [shownTab, breadcrumbActive]);
+  const shownTabLabel = t(shownTabConfig.labelKey);
   const headerSlots = useMemo(
     () => ({
       actions: actionsSlot,
       lead: leadSlot,
       pane,
       breadcrumb: breadcrumbSlot,
-      parentLabel: activeTabLabel,
+      parentLabel: shownTabLabel,
       setBreadcrumbActive,
     }),
-    [actionsSlot, activeTabLabel, breadcrumbSlot, leadSlot, pane]
+    [actionsSlot, breadcrumbSlot, leadSlot, pane, shownTabLabel]
   );
 
   return (
@@ -420,7 +451,11 @@ function SettingsModalBody() {
                   <div {...stylex.props(styles.paneBody)}>
                     <ScrollArea viewportRef={paneViewportRef} {...stylex.props(styles.fill)}>
                       <div {...stylex.props(styles.paneInset)}>
-                        <div {...stylex.props(styles.paneColumn)}>
+                        <div
+                          {...stylex.props(styles.paneColumn, stale && styles.paneStale)}
+                          aria-busy={stale}
+                          inert={stale}
+                        >
                           <header {...stylex.props(styles.header)}>
                             <div {...stylex.props(styles.headerColumn)}>
                               <div {...stylex.props(styles.headerRow)}>
@@ -432,7 +467,7 @@ function SettingsModalBody() {
                                   />
                                   {!breadcrumbActive ? (
                                     <SettingsPaneTitle
-                                      tab={activeTabConfig}
+                                      tab={shownTabConfig}
                                       tabs={visibleTabs}
                                       onSelect={selectTab}
                                     />
@@ -444,7 +479,13 @@ function SettingsModalBody() {
                             </div>
                           </header>
                           <Suspense fallback={null}>
-                            <SettingsTabContent tabId={resolvedActiveTab} />
+                            {shownTab !== null ? (
+                              <SettingsTabContent tabId={shownTab} />
+                            ) : (
+                              <div {...stylex.props(styles.panePending)}>
+                                <Spinner size="small" />
+                              </div>
+                            )}
                           </Suspense>
                         </div>
                       </div>
@@ -635,57 +676,66 @@ export function SettingsModalNav({
   );
 }
 
+const SIMPLE_LAZY_PANELS = {
+  preferences: GeneralSettingsComponent,
+  workspace: WorkspaceSettings,
+  billing: BillingSettingsComponent,
+  'ai-usage': StatsSettingsComponent,
+  projects: ProjectSettingsComponent,
+  'lody-agent': Harness,
+  bot: BotSetting,
+  memory: MemorySetting,
+  'agent-roles': AgentRolesSetting,
+  'prompt-shortcuts': PromptShortcutsSetting,
+  mcp: McpSetting,
+  shares: ShareManagementSetting,
+  data: WorkspaceDataSetting,
+  github: IntegrationsSettingsComponent,
+  'keyboard-shortcuts': KeyboardShortcutsSetting,
+  plugins: PluginsSettings,
+  feedback: FeedbackSettingsComponent,
+  about: AboutSettingsComponent,
+} as const;
+
 function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
   // Mobile routes keep the machine in URL search. The modal uses a shared atom
   // so Account shortcuts can select a machine before switching tabs.
   const [selectedMachineId, setSelectedMachineId] = useAtom(settingsSelectedMachineIdAtom);
   const [machineOwnerFilter, setMachineOwnerFilter] = useAtom(settingsMachineOwnerFilterAtom);
   const encryptionSection = useAtomValue(settingsEncryptionSectionAtom);
+  // Latch readiness on tab entry so preloaded panels bypass `<Suspense>` without
+  // swapping React element types mid-visit if an unpreloaded panel resolves later.
+  const usePrepared = useMemo(() => peekSettingsPanel(tabId) !== undefined, [tabId]);
+  const panel = <T extends SettingsTabId, L>(tab: T, fallback: L) =>
+    (usePrepared ? peekSettingsPanel(tab) : undefined) ?? fallback;
 
   switch (tabId) {
-    case 'preferences':
-      return <GeneralSettingsComponent />;
-    case 'account':
-      return <AccountSettingsComponent surface="account" />;
-    case 'workspace':
-      return <WorkspaceSettings />;
-    case 'people':
-      return <WorkspaceSettings surface="members" />;
-    case 'encryption':
-      return <WorkspaceSettings surface="encryption" section={encryptionSection} />;
-    case 'billing':
-      return <BillingSettingsComponent />;
-    case 'ai-usage':
-      return <StatsSettingsComponent />;
-    case 'projects':
-      return <ProjectSettingsComponent />;
-    case 'agents':
+    case 'account': {
+      const Panel = panel('account', AccountSettingsComponent);
+      return <Panel surface="account" />;
+    }
+    case 'people': {
+      const Panel = panel('people', WorkspaceSettings);
+      return <Panel surface="members" />;
+    }
+    case 'encryption': {
+      const Panel = panel('encryption', WorkspaceSettings);
+      return <Panel surface="encryption" section={encryptionSection} />;
+    }
+    case 'agents': {
+      const Panel = panel('agents', MachineAgentSettings);
       return (
-        <MachineAgentSettings
+        <Panel
           mode="agents"
           selectedMachineId={selectedMachineId}
           onSelectedMachineChange={setSelectedMachineId}
         />
       );
-    case 'lody-agent':
-      return <Harness />;
-    case 'bot':
-      return <BotSetting />;
-    case 'memory':
-      return <MemorySetting />;
-    case 'agent-roles':
-      return <AgentRolesSetting />;
-    case 'prompt-shortcuts':
-      return <PromptShortcutsSetting />;
-    case 'mcp':
-      return <McpSetting />;
-    case 'shares':
-      return <ShareManagementSetting />;
-    case 'data':
-      return <WorkspaceDataSetting />;
-    case 'machines':
+    }
+    case 'machines': {
+      const Panel = panel('machines', MachineAgentSettings);
       return (
-        <MachineAgentSettings
+        <Panel
           mode="machines"
           selectedMachineId={selectedMachineId}
           onSelectedMachineChange={setSelectedMachineId}
@@ -693,18 +743,10 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
           onOwnerFilterClear={() => setMachineOwnerFilter(null)}
         />
       );
-    case 'github':
-      return <IntegrationsSettingsComponent />;
-    case 'keyboard-shortcuts':
-      return <KeyboardShortcutsSetting />;
-    case 'plugins':
-      return <PluginsSettings />;
-    case 'feedback':
-      return <FeedbackSettingsComponent />;
-    case 'about':
-      return <AboutSettingsComponent />;
+    }
+    default: {
+      const Panel = panel(tabId, SIMPLE_LAZY_PANELS[tabId]);
+      return <Panel />;
+    }
   }
-
-  const exhaustive: never = tabId;
-  return exhaustive;
 }

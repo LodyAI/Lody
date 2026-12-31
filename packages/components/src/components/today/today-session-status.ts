@@ -1,5 +1,10 @@
 import type { SessionMeta, SessionStatus } from '@lody/shared';
-import { formatSnoozeCountdown, statusViewTier, type StatusViewTier } from '@lody/shared';
+import {
+  isAttachedConversation,
+  formatSnoozeCountdown,
+  statusViewTier,
+  type StatusViewTier,
+} from '@lody/shared';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 
 /** The one leading icon a mention shows, in priority order. */
@@ -16,6 +21,7 @@ export type TodaySessionDisplay =
       group: StatusViewTier;
       /** Has unread output (agent-managed sessions never do): the menu offers Mark as read. */
       unread: boolean;
+      canToggleUnread: boolean;
       lastMessageAt: number | null;
       /** The sidebar's wake-up countdown while Later, e.g. `2h`. */
       snoozeCountdown: string | null;
@@ -75,6 +81,7 @@ export function todaySessionDisplay(input: {
     status,
     group,
     unread,
+    canToggleUnread: !isAttachedConversation(meta),
     lastMessageAt,
     snoozeCountdown:
       status === 'later' && snoozedUntil !== null

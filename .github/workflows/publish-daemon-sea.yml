@@ -75,8 +75,6 @@ jobs:
         include:
           - platform: darwin-arm64
             os: macos-15
-          - platform: darwin-x64
-            os: macos-15-intel
           - platform: linux-x64
             os: ubuntu-latest
           - platform: linux-arm64
@@ -171,8 +169,7 @@ jobs:
         if: steps.cached.outputs.id == '0'
         env:
           CSC_NAME: ${{ (startsWith(matrix.platform, 'darwin-')) && secrets.MACOS_CERTIFICATE_NAME || '' }}
-          MACOS_CERTIFICATE_P12_BASE64:
-            ${{ (matrix.platform == 'darwin-arm64' || matrix.platform == 'darwin-x64') &&
+          MACOS_CERTIFICATE_P12_BASE64: ${{ startsWith(matrix.platform, 'darwin-') &&
             secrets.MACOS_CERTIFICATE_P12_BASE64 || '' }}
           MACOS_CERTIFICATE_PASSWORD: ${{ startsWith(matrix.platform, 'darwin-') && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
           APPLE_API_KEY_P8: ${{ startsWith(matrix.platform, 'darwin-') && secrets.APPLE_API_KEY_P8 || '' }}

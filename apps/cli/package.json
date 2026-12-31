@@ -118,6 +118,7 @@
     "eventemitter3": "^5.0.1",
     "globby": "^16.1.0",
     "https-proxy-agent": "^7.0.6",
+    "huihua": "^0.7.0",
     "iconv-lite": "^0.6.3",
     "inquirer": "^10.2.2",
     "isbinaryfile": "^6.0.0",

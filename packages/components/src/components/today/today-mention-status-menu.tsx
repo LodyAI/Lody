@@ -195,7 +195,7 @@ function TodayMentionStatusMenuContent(props: {
         render={<span hidden />}
       />
       <Menu.Content anchor={props.anchor} align="start" finalFocus={false}>
-        {display.unread ? (
+        {!display.canToggleUnread ? null : display.unread ? (
           <Menu.Item
             icon={MailOpen}
             onClick={() => run(actions.markRead(sessionId, display.lastMessageAt))}

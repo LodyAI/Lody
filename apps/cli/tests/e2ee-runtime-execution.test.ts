@@ -109,6 +109,7 @@ import {
 } from './session-execution-service-helpers';
 import { MachineRuntime } from '../src/lib/machine-runtime';
 import { MessageHandler } from '../src/lib/message-handler';
+import type { ACPUpdateTarget, BufferedACPUpdate } from '../src/lib/session-transient-store';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -9540,7 +9541,6 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
         resolveSessionExecutionScope: async () => ['proj-1'],
         getSessionBackend: async () => backend,
         persistLateCodeCollabTurnDiffs: async () => {},
-        markACPNotificationsUnread: async () => {},
         workspaceDocument: {
           isEncryptedWorkspace: () => true,
           getOrCreateSessionDoc: async () => doc,
@@ -9793,24 +9793,31 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       });
 
       doc.setLastMessageAt = originalSetLastMessageAt;
-      const appendUpdates = (
-        handler as unknown as {
-          appendACPUpdatesToAssistantEntry: (args: {
-            sessionId: SessionId;
-            sessionDoc: unknown;
-            updates: Array<{ operationId: string; notification: unknown }>;
-            assistantEntryId: string;
-            turnId: string;
-            targetSource: 'active_turn' | 'finalized_turn';
-          }) => Promise<void>;
-        }
-      ).appendACPUpdatesToAssistantEntry.bind(handler);
+      const appendUpdates = ({
+        turnId,
+        source,
+        updates,
+      }: {
+        turnId: string;
+        source: ACPUpdateTarget['source'];
+        updates: Pick<BufferedACPUpdate, 'operationId' | 'notification'>[];
+      }) => {
+        const target: ACPUpdateTarget = {
+          kind: 'assistant_entry',
+          assistantEntryId: turnId,
+          turnId,
+          turnEpoch: 1,
+          source,
+        };
+        return handler['appendACPUpdatesToAssistantEntry'](doc, {
+          target,
+          updates: updates.map((update) => ({ ...update, target })),
+          consumed: 0,
+        });
+      };
       await appendUpdates({
-        sessionId,
-        sessionDoc: doc,
-        assistantEntryId: 'loro-asst-1',
         turnId: 'loro-asst-1',
-        targetSource: 'active_turn',
+        source: 'active_turn',
         updates: [
           {
             operationId: 'op-kimi-1',
@@ -9846,11 +9853,8 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
         ],
       });
       await appendUpdates({
-        sessionId,
-        sessionDoc: doc,
-        assistantEntryId: 'loro-finalized-old',
         turnId: 'loro-finalized-old',
-        targetSource: 'finalized_turn',
+        source: 'finalized_turn',
         updates: [
           {
             operationId: 'op-late-finalized',
@@ -9892,11 +9896,8 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       ]);
 
       await appendUpdates({
-        sessionId,
-        sessionDoc: doc,
-        assistantEntryId: 'loro-asst-1',
         turnId: 'loro-asst-1',
-        targetSource: 'active_turn',
+        source: 'active_turn',
         updates: [
           {
             operationId: 'op-kimi-update-mid-wait',
@@ -9924,11 +9925,8 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       expect(persistedKimiPrompt?.content).toBeUndefined();
 
       await appendUpdates({
-        sessionId,
-        sessionDoc: doc,
-        assistantEntryId: 'loro-asst-1',
         turnId: 'loro-asst-1',
-        targetSource: 'active_turn',
+        source: 'active_turn',
         updates: [
           {
             operationId: 'op-kimi-update-mid-wait-2',

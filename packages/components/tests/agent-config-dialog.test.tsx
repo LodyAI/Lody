@@ -279,7 +279,6 @@ describe('AgentConfigDialog', () => {
       agentType: 'codex',
       success: true,
     }),
-    onManagedRuntimeSelected?: ComponentProps<typeof AgentConfigDialog>['onManagedRuntimeSelected'],
     onScanPiExtensions?: ComponentProps<typeof AgentConfigDialog>['onScanPiExtensions'],
     onOpenChange = vi.fn(),
     existingConfigs?: AgentConfigMeta[],
@@ -299,7 +298,6 @@ describe('AgentConfigDialog', () => {
               onReopen={onReopen}
               onRefreshCapabilities={onRefreshCapabilities}
               {...(typeof binary === 'function' ? { onCheckBinaryStatus: binary } : binary)}
-              onManagedRuntimeSelected={onManagedRuntimeSelected}
               onScanPiExtensions={onScanPiExtensions}
             />
           </Tooltip.Provider>
@@ -388,7 +386,6 @@ describe('AgentConfigDialog', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
       (open: boolean) => {
         transitions.push(open);
       }
@@ -464,7 +461,6 @@ describe('AgentConfigDialog', () => {
               setup: backgroundSetup,
               edit,
             }),
-          undefined,
           undefined,
           undefined,
           undefined,
@@ -635,7 +631,6 @@ describe('AgentConfigDialog', () => {
           mode,
           testedMachine(),
           onSubmit,
-          undefined,
           undefined,
           undefined,
           undefined,
@@ -859,7 +854,6 @@ describe('AgentConfigDialog', () => {
       }),
       undefined,
       undefined,
-      undefined,
       scan
     );
     const button = (text: string) =>
@@ -931,7 +925,6 @@ describe('AgentConfigDialog', () => {
               }),
           });
         }),
-      undefined,
       undefined,
       (open) => closed.push(open)
     );
@@ -1016,7 +1009,6 @@ describe('AgentConfigDialog', () => {
         agentType: 'pi',
         success: true,
       }),
-      undefined,
       scan
     );
     const button = (text: string) =>
@@ -1069,7 +1061,6 @@ describe('AgentConfigDialog', () => {
       { kind: 'edit', config },
       machine,
       submit,
-      undefined,
       undefined,
       undefined,
       () => pending
@@ -1564,7 +1555,6 @@ describe('AgentConfigDialog', () => {
 
   const renderDeepSeekCreate = (
     onSubmit = vi.fn(async (_payload: AgentConfigSubmitPayload) => {}),
-    onManagedRuntimeSelected = vi.fn(),
     onCheckBinaryStatus = vi.fn(async () => ({ status: 'not-installed' as const }))
   ) =>
     renderDialog(
@@ -1578,9 +1568,7 @@ describe('AgentConfigDialog', () => {
       },
       createMachine('Workstation'),
       onSubmit,
-      onCheckBinaryStatus,
-      undefined,
-      onManagedRuntimeSelected
+      onCheckBinaryStatus
     );
 
   const renderDeepSeekEdit = (
@@ -1605,16 +1593,14 @@ describe('AgentConfigDialog', () => {
     );
 
   it('defaults DeepSeek Harness to the official endpoint and keeps it out of managed runtime setup', async () => {
-    const onManagedRuntimeSelected = vi.fn();
     const onCheckBinaryStatus = vi.fn(async () => ({ status: 'not-installed' as const }));
     const onSubmit = vi.fn(async (_payload: AgentConfigSubmitPayload) => {});
-    await renderDeepSeekCreate(onSubmit, onManagedRuntimeSelected, onCheckBinaryStatus);
+    await renderDeepSeekCreate(onSubmit, onCheckBinaryStatus);
     const displayedConfigId = document
       .querySelector('[data-testid="agent-config-dialog"]')
       ?.getAttribute('data-agent-config-id');
     expect(displayedConfigId).toMatch(/^[0-9a-f-]{36}$/u);
 
-    expect(onManagedRuntimeSelected).not.toHaveBeenCalled();
     expect(onCheckBinaryStatus).not.toHaveBeenCalled();
     expect(getTabByName('DeepSeek official').getAttribute('aria-selected')).toBe('true');
     expect(getTabByName('Custom endpoint').getAttribute('aria-selected')).toBe('false');
@@ -2690,7 +2676,6 @@ describe('AgentConfigDialog', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
       []
     );
 
@@ -2736,7 +2721,6 @@ describe('AgentConfigDialog', () => {
       async (payload) => {
         secondSaved.push(payload);
       },
-      undefined,
       undefined,
       undefined,
       undefined,

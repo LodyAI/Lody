@@ -200,7 +200,7 @@ lody workspace import ./backup.lody-bundle --workspace my-team --dry-run
 
 | 명령어 | 사용법 및 주요 플래그 |
 | --- | --- |
-| **`lody doctor`** | 런타임 상태 진단 또는 동기화 로그 분석·내보내기: `lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
+| **`lody doctor`** | 런타임 상태 진단 또는 동기화 로그 분석·내보내기: `lody doctor --daemon [--json]` / `lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
 | **`lody sync`** | 워크스페이스 데이터를 로컬 캐시로 동기화: `lody sync [--workspace <id> \| --all-workspace] [--json \| --jsonl]` |
 | **`lody export`** | 사용자용 세션 대화 기록 및 Today 노트를 Markdown/파일로 내보내기: `lody export [outputDir] [--workspace <id> \| --all-workspace] [--no-images] [--no-today] [--offline]` |
 | **`lody migrate`** | 동결된 로컬 OSS 스냅샷을 기존 클라우드 워크스페이스로 가져오기 *(클라우드 CLI 전용)*: `lody migrate --from-oss [--source ~/.lody-oss] --workspace <id> [--yes]` |

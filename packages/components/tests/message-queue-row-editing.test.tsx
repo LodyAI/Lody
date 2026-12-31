@@ -45,6 +45,17 @@ function makeItem(): MessageQueueItem {
   } as unknown as MessageQueueItem;
 }
 
+/** Open a row's More menu and return its items by label. */
+async function openRowMenu(row: ParentNode): Promise<Map<string, HTMLElement>> {
+  await act(async () => row.querySelector<HTMLButtonElement>('[aria-label="More"]')!.click());
+  return new Map(
+    [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((item) => [
+      item.textContent!.trim(),
+      item,
+    ])
+  );
+}
+
 describe('queued message editing commits', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
@@ -127,14 +138,36 @@ describe('queued message editing commits', () => {
     ]);
     await act(async () => actions[1]!.click());
     expect(steered).toEqual(['cid-1']);
-    const interrupts = view.querySelectorAll<HTMLButtonElement>(
-      '[aria-label="Interrupt the active response and send this message"]'
-    );
-    expect(interrupts).toHaveLength(1);
-    expect(interrupts[0]!.textContent).toBe('Send now');
-    expect(interrupts[0]!.getAttribute('data-variant')).toBe('ghost');
-    await act(async () => interrupts[0]!.click());
-    expect(steered).toEqual(['cid-1', 'interrupt:cid-0']);
+  });
+
+  it('keeps only the primary action and More on a wide desktop row', async () => {
+    const second = { ...makeItem(), $cid: 'cid-1', userTurnId: 'turn-1', task: 'Second' };
+    const calls: string[] = [];
+    const view = await renderQueue({
+      items: [makeItem(), second],
+      nativeSteerAvailable: true,
+      sendWhileIdle: false,
+      onSteer: (item, force) => void calls.push(`${force ? 'interrupt' : 'steer'}:${item.$cid}`),
+      onRemove: (cid) => void calls.push(`remove:${cid}`),
+      onReorder: (from, to) => void calls.push(`move:${from}:${to}`),
+    });
+    const [first, later] = view.querySelectorAll<HTMLElement>('[data-message-queue-row]');
+    for (const row of [first!, later!]) {
+      expect(
+        [...row.querySelectorAll('button')].map((button) => button.getAttribute('aria-label'))
+      ).toEqual(['Drag to reorder', 'Steer the active response with this message', 'More']);
+    }
+
+    // Steer stays outside, so the menu never repeats it; only the head can interrupt.
+    const firstMenu = await openRowMenu(first!);
+    expect([...firstMenu.keys()]).toEqual(['Send now', 'Message details', 'Edit', 'Delete']);
+    await act(async () => firstMenu.get('Send now')!.click());
+    const laterMenu = await openRowMenu(later!);
+    expect([...laterMenu.keys()]).toEqual(['Move to top', 'Message details', 'Edit', 'Delete']);
+    await act(async () => laterMenu.get('Move to top')!.click());
+    const again = await openRowMenu(later!);
+    await act(async () => again.get('Delete')!.click());
+    expect(calls).toEqual(['interrupt:cid-0', 'move:cid-1:cid-0', 'remove:cid-1']);
   });
 
   it('labels the interrupt-and-send fallback when native steering is unavailable', async () => {
@@ -364,24 +397,29 @@ describe('queued message editing commits', () => {
     const view = await renderQueue({ items: [drop, keep], onRemove });
     const buttons = () =>
       view.querySelectorAll<HTMLButtonElement>('[aria-label="Remove from queue"]');
-    await act(async () => buttons()[0]!.click());
+    const mores = () => view.querySelectorAll<HTMLButtonElement>('[aria-label="More"]');
+    expect(mores()).toHaveLength(2);
+    const menu = await openRowMenu(view);
+    await act(async () => menu.get('Delete')!.click());
     expect(buttons()[0]!.disabled).toBe(true);
     await renderQueue({ items: [makeItem(), keep], onRemove });
     expect(buttons()[0]!.getAttribute('aria-busy')).toBe('true');
     expect(buttons()[0]!.disabled).toBe(true);
-    expect(buttons()[1]!.disabled).toBe(false);
+    // The removing row shows its progress in place of More; its sibling stays usable.
+    expect(buttons()).toHaveLength(1);
+    expect(mores()).toHaveLength(1);
     expect(view.textContent).toContain(ORIGINAL_TASK);
     expect(view.textContent).toContain('Keep');
     // The session error handler reports failure and returns with the row intact.
     await act(async () => removal.resolve());
-    expect(buttons()[0]!.disabled).toBe(false);
+    expect(buttons()).toHaveLength(0);
+    expect(mores()).toHaveLength(2);
   });
 
   it('starts a composer edit from the row without opening an inline editor', async () => {
     const view = await renderQueue();
-    await act(async () => {
-      view.querySelector<HTMLButtonElement>('[aria-label="Edit queued message"]')!.click();
-    });
+    const menu = await openRowMenu(view);
+    await act(async () => menu.get('Edit')!.click());
     expect(started).toEqual(['cid-0']);
     expect(view.querySelector('textarea')).toBeNull();
   });
@@ -398,16 +436,16 @@ describe('queued message editing commits', () => {
     expect(held!.dataset.queueRowState).toBe('editing');
     expect(held!.textContent).toContain(ORIGINAL_TASK);
     expect(held!.querySelector('[aria-label="Drag to reorder"]')).toBeNull();
-    expect(held!.querySelector('[aria-label="Remove from queue"]')).toBeNull();
+    expect(held!.querySelector('[aria-label="More"]')).toBeNull();
     expect(held!.querySelector('[aria-label*="Steer"]')).toBeNull();
     await act(async () => {
       held!.querySelector<HTMLButtonElement>('[aria-label="Editing in the composer"]')!.click();
     });
     expect(focused).toEqual(['cid-0']);
     // One edit at a time: the other row cannot start a second one.
-    const otherEdit = other!.querySelector<HTMLButtonElement>('[aria-label="Edit queued message"]');
-    expect(otherEdit!.disabled).toBe(true);
-    expect(other!.querySelector('[aria-label="Remove from queue"]')).toBeTruthy();
+    const otherMenu = await openRowMenu(other!);
+    expect(otherMenu.get('Edit')!.getAttribute('aria-disabled')).toBe('true');
+    expect(otherMenu.get('Delete')!.getAttribute('aria-disabled')).not.toBe('true');
   });
 
   it('fits the held state into the single touch action box', async () => {
@@ -457,9 +495,8 @@ describe('queued message editing commits', () => {
         reasoningLabel: 'High',
       }),
     });
-    await act(async () => {
-      view.querySelector<HTMLButtonElement>('[aria-label="Message details"]')!.click();
-    });
+    const viewMenu = await openRowMenu(view);
+    await act(async () => viewMenu.get('Message details')!.click());
     const details = document.querySelector<HTMLElement>('[data-queued-message-details]');
     expect(details).toBeTruthy();
     expect(details!.querySelector('[data-text-selectable]')!.textContent).toBe(long);
@@ -485,9 +522,8 @@ describe('queued message editing commits', () => {
     } as unknown as MessageQueueItem;
     const unlabeledView = await renderQueue({ items: [unlabeledExternalItem] });
     expect(unlabeledView.textContent).toContain('[External message]');
-    await act(async () => {
-      unlabeledView.querySelector<HTMLButtonElement>('[aria-label="Message details"]')!.click();
-    });
+    const unlabeledViewMenu = await openRowMenu(unlabeledView);
+    await act(async () => unlabeledViewMenu.get('Message details')!.click());
     const unlabeledDetails = document.querySelector<HTMLElement>('[data-queued-message-details]');
     expect(unlabeledDetails?.textContent).toContain('External message · document/spec');
     expect(unlabeledDetails?.textContent).not.toContain('Ada');
@@ -506,9 +542,8 @@ describe('queued message editing commits', () => {
     } as unknown as MessageQueueItem;
     const labeledView = await renderQueue({ items: [labeledExternalItem] });
     expect(labeledView.textContent).toContain('[From Artideck]');
-    await act(async () => {
-      labeledView.querySelector<HTMLButtonElement>('[aria-label="Message details"]')!.click();
-    });
+    const labeledViewMenu = await openRowMenu(labeledView);
+    await act(async () => labeledViewMenu.get('Message details')!.click());
     const labeledDetails = document.querySelector<HTMLElement>('[data-queued-message-details]');
     expect(labeledDetails?.textContent).toContain('Artideck · document/spec');
     expect(labeledDetails?.textContent).not.toContain('Ada');
@@ -834,8 +869,6 @@ describe('queued message images', () => {
         ];
         expect(moreButtons).toHaveLength(3);
         expect(container!.querySelector('[aria-label="Drag to reorder"]')).toBeNull();
-        expect(container!.querySelector('[aria-label="Edit queued message"]')).toBeNull();
-        expect(container!.querySelector('[aria-label="Remove from queue"]')).toBeNull();
 
         // Previews stay single-line ellipsis in touch rows.
         const preview = [...container!.querySelectorAll('div')].find(
@@ -897,7 +930,6 @@ describe('queued message images', () => {
 
       expect(container!.querySelectorAll('[aria-label="More"]')).toHaveLength(2);
       expect(container!.querySelector('[aria-label="Drag to reorder"]')).toBeNull();
-      expect(container!.querySelector('[aria-label="Edit queued message"]')).toBeNull();
     } finally {
       window.matchMedia = previousMatchMedia;
     }
@@ -1317,5 +1349,63 @@ describe('composer edit of a queued message', () => {
         }),
       ],
     });
+  });
+
+  it('marks paused queue drafts visually and renders Sending state for rows in pendingSendCids', async () => {
+    const pausedItem = { ...makeItem(), $cid: 'cid-paused', paused: true };
+    const secondItem = { ...makeItem(), $cid: 'cid-second', userTurnId: 'turn-1', task: 'Second' };
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await initI18n('en');
+      // All-paused queue switches header to Paused drafts and tags each paused row.
+      await act(async () => {
+        root.render(
+          createElement(MessageQueueDisplay, {
+            sessionId: 'session-test' as SessionId,
+            items: [pausedItem],
+            showSteerAction: true,
+            sendWhileIdle: true,
+            onRemove: () => undefined,
+            onReorder: () => undefined,
+            onEditStart: () => undefined,
+            onSteer: () => undefined,
+          })
+        );
+      });
+      expect(container.textContent).toContain('Paused drafts');
+      expect(container.textContent).toContain('1 paused');
+      expect(container.querySelector('[data-queue-paused-tag]')?.textContent).toBe('Paused');
+
+      // Mixed queue keeps Up next header, tags paused row, and shows Sending for pendingSendCids.
+      await act(async () => {
+        root.render(
+          createElement(MessageQueueDisplay, {
+            sessionId: 'session-test' as SessionId,
+            items: [pausedItem, secondItem],
+            showSteerAction: true,
+            nativeSteerAvailable: true,
+            sendWhileIdle: false,
+            pendingSendCids: new Set(['cid-second']),
+            onRemove: () => undefined,
+            onReorder: () => undefined,
+            onEditStart: () => undefined,
+            onSteer: () => undefined,
+          })
+        );
+      });
+      expect(container.textContent).toContain('Up next');
+      expect(container.querySelectorAll('[data-queue-paused-tag]')).toHaveLength(1);
+      const sendingButton = container.querySelector<HTMLButtonElement>(
+        '[data-message-queue-sending]'
+      );
+      expect(sendingButton).not.toBeNull();
+      expect(sendingButton?.disabled).toBe(true);
+      expect(sendingButton?.textContent).toContain('Sending…');
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
   });
 });

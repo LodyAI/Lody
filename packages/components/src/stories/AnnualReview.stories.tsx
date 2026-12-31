@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import type { Meta, StoryObj } from '@storybook/react';
@@ -13,6 +13,10 @@ import {
 import { AnnualReviewInvitationCard } from '@/components/annual-review/annual-review-prompt';
 import { BlankPaper, EmptyPaper, SinceYouCame } from '@/components/annual-review/since-you-came';
 import { EndingSection } from '@/components/annual-review/ending/ending-section';
+import {
+  KeepsakeCard,
+  type KeepsakeInHand,
+} from '@/components/annual-review/keepsake/keepsake-card';
 import { AnnualReviewSheet } from '@/components/annual-review/annual-review-dialog';
 import { buildDayFrames } from '@/components/annual-review/film/day-frames';
 import { atNight } from '@/components/annual-review/dusk';
@@ -47,6 +51,27 @@ const styles = stylex.create({
     backgroundColor: paper.ground,
     color: paper.ink,
     fontSize: '17px',
+  },
+  breathStage: {
+    display: 'grid',
+    gridTemplateRows: '1fr auto',
+    placeItems: 'center',
+    gap: '16px',
+    width: '100vw',
+    height: '100vh',
+    padding: '24px',
+    boxSizing: 'border-box',
+    backgroundColor: paper.ground,
+    color: paper.ink,
+  },
+  breathCard: {
+    height: 'min(78vh, 720px)',
+    aspectRatio: '1.36 / 1.78',
+  },
+  breathControls: {
+    display: 'flex',
+    gap: '10px',
+    alignItems: 'center',
   },
 });
 
@@ -221,4 +246,50 @@ export const EndingInALongName: StoryObj = {
 };
 export const EndingOnTheFirstDay: StoryObj = {
   render: () => <EndingPage build={firstDayStory} />,
+};
+
+/** Close-up of the keepsake card for testing step-by-step breath condensation and wiping. */
+function KeepsakeBreathPage() {
+  const { t, i18n } = useTranslation();
+  const [story] = useState(yearStory);
+  const [card, setCard] = useState<KeepsakeInHand | null>(null);
+  const handleReady = useCallback((next: KeepsakeInHand | null) => setCard(next), []);
+  const copy = buildStoryCopy({
+    story,
+    identity: IDENTITY,
+    frames: buildDayFrames(story),
+    quotes: {},
+    tokens: tokensFor(story),
+    hidden: false,
+    locale: i18n.language.replace('_', '-'),
+    t,
+  });
+  return (
+    <div {...atNight(styles.breathStage)}>
+      <div {...stylex.props(styles.breathCard)}>
+        <KeepsakeCard
+          story={story}
+          copy={copy.keepsake}
+          still={false}
+          glare
+          onReady={handleReady}
+        />
+      </div>
+      <div {...stylex.props(styles.breathControls)}>
+        <Button variant="primary" size="small" onClick={() => card?.fog?.breathe()}>
+          Breathe once
+        </Button>
+        <Button variant="secondary" size="small" onClick={() => card?.fog?.reset(true)}>
+          Replay auto breaths
+        </Button>
+        <Button variant="secondary" size="small" onClick={() => card?.fog?.reset(false)}>
+          Clear card
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export const KeepsakeBreath: StoryObj = {
+  render: () => <KeepsakeBreathPage />,
 };

@@ -66,14 +66,15 @@ const MemoryWriteInputSchema = z
       .max(MEMORY_MAX_PATH_LENGTH)
       .describe('Relative file path within the bound memory repository.'),
     content: z.string().describe('UTF-8 file content to write.'),
-    mode: MemoryRepoWriteModeSchema.optional().describe('Write mode: replace, create, or append.'),
+    mode: MemoryRepoWriteModeSchema.exclude(['create'])
+      .optional()
+      .describe('Replace (default) or append to an existing file.'),
     expectedRevision: z
       .number()
       .int()
-      .min(-1)
-      .optional()
+      .nonnegative()
       .describe(
-        'Expected file revision (-1 or omitted for unconditional, 0 for creation only, positive integer for compare-and-swap).'
+        'Use 0 for a new file or the revision read from the existing file. Stale writes conflict.'
       ),
     tags: z
       .array(z.string().min(1).max(64))
@@ -84,7 +85,7 @@ const MemoryWriteInputSchema = z
       .string()
       .max(280)
       .optional()
-      .describe('Optional short file description (up to 280 characters).'),
+      .describe('When this file is useful to read (up to 280 characters).'),
   })
   .strict();
 
@@ -100,16 +101,7 @@ const MemoryMoveInputSchema = z
       .min(1)
       .max(MEMORY_MAX_PATH_LENGTH)
       .describe('Destination relative file path within the bound memory repository.'),
-    overwrite: z
-      .boolean()
-      .optional()
-      .describe('Whether to overwrite an existing destination file.'),
-    expectedRevision: z
-      .number()
-      .int()
-      .min(-1)
-      .optional()
-      .describe('Expected source file revision for compare-and-swap.'),
+    expectedRevision: z.number().int().positive().describe('Revision read from the source file.'),
   })
   .strict();
 
@@ -123,9 +115,8 @@ const MemoryDeleteInputSchema = z
     expectedRevision: z
       .number()
       .int()
-      .min(-1)
-      .optional()
-      .describe('Expected file revision for compare-and-swap.'),
+      .positive()
+      .describe('Revision read from the file to delete.'),
   })
   .strict();
 
@@ -321,28 +312,14 @@ export function registerMemoryTools(deps: MemoryToolsDeps): void {
       inputSchema: MemoryWriteInputSchema,
       exemptFromHelp: true,
     },
-    (args, extra) =>
+    ({ path, content, ...options }, extra) =>
       runMemoryTool(MEMORY_WRITE_TOOL_NAME, async ({ memoryRepos, memoryId, requesterUserId }) => {
-        const hasOptions =
-          args.mode !== undefined ||
-          args.expectedRevision !== undefined ||
-          args.tags !== undefined ||
-          args.description !== undefined;
         const result = await memoryRepos.writeFile(
           memoryId,
           requesterUserId,
-          args.path,
-          args.content,
-          hasOptions
-            ? {
-                ...(args.mode === undefined ? {} : { mode: args.mode }),
-                ...(args.expectedRevision === undefined
-                  ? {}
-                  : { expectedRevision: args.expectedRevision }),
-                ...(args.tags === undefined ? {} : { tags: args.tags }),
-                ...(args.description === undefined ? {} : { description: args.description }),
-              }
-            : undefined,
+          path,
+          content,
+          options,
           extra?.mcpReq.signal
         );
         return { memoryId, result };
@@ -354,26 +331,18 @@ export function registerMemoryTools(deps: MemoryToolsDeps): void {
     {
       summary: 'Move or rename a file in the bound Lody Memory repository.',
       title: 'Move memory file',
-      description: 'Move or rename a file within the session-bound Lody Memory repository.',
+      description: 'Move or rename a memory file to an unused destination path.',
       inputSchema: MemoryMoveInputSchema,
       exemptFromHelp: true,
     },
     (args, extra) =>
       runMemoryTool(MEMORY_MOVE_TOOL_NAME, async ({ memoryRepos, memoryId, requesterUserId }) => {
-        const hasOptions = args.overwrite !== undefined || args.expectedRevision !== undefined;
         const result = await memoryRepos.moveFile(
           memoryId,
           requesterUserId,
           args.fromPath,
           args.toPath,
-          hasOptions
-            ? {
-                ...(args.overwrite === undefined ? {} : { overwrite: args.overwrite }),
-                ...(args.expectedRevision === undefined
-                  ? {}
-                  : { expectedRevision: args.expectedRevision }),
-              }
-            : undefined,
+          { expectedRevision: args.expectedRevision },
           extra?.mcpReq.signal
         );
         return { memoryId, result };
@@ -395,9 +364,7 @@ export function registerMemoryTools(deps: MemoryToolsDeps): void {
           memoryId,
           requesterUserId,
           args.path,
-          args.expectedRevision === undefined
-            ? undefined
-            : { expectedRevision: args.expectedRevision },
+          { expectedRevision: args.expectedRevision },
           extra?.mcpReq.signal
         );
         return { memoryId, deleted };

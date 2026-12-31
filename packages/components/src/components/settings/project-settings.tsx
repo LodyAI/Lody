@@ -123,6 +123,7 @@ import {
   useAddLocalProjectMachines,
 } from '@/components/local-projects/add-local-project-dialog-container';
 import { canAddProjectsToPickerMachine } from '@/components/local-projects/use-remote-directory-picker';
+import { LocalProjectNameField } from '@/components/local-projects/local-project-name-field';
 import { ProjectSkillsTab } from './project-skills-tab';
 import { ProjectDefaultMcpTab } from './project-default-mcp-tab';
 import type {
@@ -246,6 +247,7 @@ export type ProjectSettingsViewProps = {
   initialMachineId?: MachineId | null;
   initialProjectKey?: string | null;
   initialProjectPage?: ProjectWindowPage;
+  onRename?: (row: ProjectSettingsRow, name: string) => Promise<void>;
   onSharedWithTeamChange?: (row: ProjectSettingsRow, sharedWithTeam: boolean) => Promise<void>;
   onSyncHistory?: (row: ProjectSettingsRow, provider: LocalProjectHistoryProvider) => Promise<void>;
   onImportHistory?: (
@@ -1033,6 +1035,7 @@ export function ProjectSettingsComponent({
   const {
     sections,
     isLoading,
+    onRename,
     onSharedWithTeamChange,
     onSyncHistory,
     onImportHistory,
@@ -1186,6 +1189,7 @@ export function ProjectSettingsComponent({
         initialMachineId={resolvedInitialMachineId}
         initialProjectKey={resolvedInitialProjectKey}
         initialProjectPage={requestedProjectPage}
+        onRename={onRename}
         onSharedWithTeamChange={onSharedWithTeamChange}
         onSyncHistory={onSyncHistory}
         onImportHistory={onImportHistory}
@@ -1238,6 +1242,7 @@ function ProjectSettingsDesktop({
   githubSections,
   isLoading,
   githubProjectsLoading,
+  onRename,
   onSharedWithTeamChange,
   onSyncHistory,
   onImportHistory,
@@ -1344,6 +1349,7 @@ function ProjectSettingsDesktop({
   }, [initialMachineId]);
 
   const detailHandlers = {
+    onRename,
     onSharedWithTeamChange,
     onSyncHistory,
     onImportHistory,
@@ -1789,6 +1795,7 @@ function ProjectAddMenu({
 function ProjectWindow({
   selection,
   onBack,
+  onRename,
   onSharedWithTeamChange,
   onSyncHistory,
   onImportHistory,
@@ -2090,6 +2097,17 @@ function ProjectWindow({
                 <>
                   {offlineNote}
                   <CompactSection>
+                    {onRename ? (
+                      <CompactRow label={t('workspace.projects.name', 'Name')}>
+                        <div {...stylex.props(win.nameInput)}>
+                          <LocalProjectNameField
+                            project={localRow.project}
+                            disabled={removalState != null}
+                            onRename={(name) => onRename(localRow, name)}
+                          />
+                        </div>
+                      </CompactRow>
+                    ) : null}
                     <CompactRow
                       label={t('workspace.projects.window.folder', 'Folder')}
                       helper={<span {...stylex.props(win.mono)}>{localRow.project.rootPath}</span>}
@@ -2720,6 +2738,7 @@ function ConversationsPage({
 
 /** In-pane project detail layout: breadcrumb/header, line tabs, and active page. */
 const win = stylex.create({
+  nameInput: { width: 'min(280px, 100%)' },
   window: {
     display: 'flex',
     flexDirection: 'column',
@@ -3078,6 +3097,7 @@ export function ProjectShareControl({
 
 export type ProjectRowProps = {
   row: ProjectSettingsRow;
+  onRename?: (row: ProjectSettingsRow, name: string) => Promise<void>;
   onSharedWithTeamChange?: (row: ProjectSettingsRow, sharedWithTeam: boolean) => Promise<void>;
   onSyncHistory?: (row: ProjectSettingsRow, provider: LocalProjectHistoryProvider) => Promise<void>;
   onImportHistory?: (

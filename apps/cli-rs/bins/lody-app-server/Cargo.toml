@@ -10,6 +10,10 @@ license.workspace = true
 name = "lody-app-server"
 path = "src/main.rs"
 
+[[bench]]
+name = "roost_decrypt"
+harness = false
+
 [features]
 default = []
 connected = ["dep:lody-backend", "dep:lody", "dep:reqwest", "dep:url", "lody/connected"]
@@ -56,6 +60,7 @@ zeroize.workspace = true
 [dev-dependencies]
 flock-rs.workspace = true
 loro-repo-engine.workspace = true
+loro-roost.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

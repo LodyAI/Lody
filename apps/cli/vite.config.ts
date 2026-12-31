@@ -1,10 +1,10 @@
+import fs from 'node:fs';
 import { builtinModules } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import wasm from 'vite-plugin-wasm';
-import { validateNightlyBuildIdentity } from '../electron/nightly-candidate.mjs';
-import { validateNightlyVersion } from '../electron/nightly-version.mjs';
+import { resolveNightlyBuildProfile } from '../electron/nightly-version.mjs';
 import { isLoroStreamsWebSocketEnabled } from '../../packages/shared/src/loro-streams-websocket';
 import { devinRuntimeContractPlugin } from './scripts/devin-runtime-contract.mjs';
 import { minimaxRuntimeContractPlugin } from './scripts/minimax-runtime-contract.mjs';
@@ -28,25 +28,10 @@ if (
   throw new Error('Nightly CLI provenance requires the production desktop bundle');
 }
 // Keep CLI-only installs independent of Electron's packaging dependencies.
-function nightlyDesktopBuild() {
-  const identity = {
-    buildNumber: process.env.LODY_NIGHTLY_BUILD_NUMBER,
-    sourceSha: process.env.LODY_SOURCE_SHA,
-    builtAt: process.env.LODY_BUILD_TIMESTAMP,
-    runId: process.env.LODY_BUILD_RUN_ID,
-  };
-  validateNightlyBuildIdentity(identity);
-  const number = Number(identity.buildNumber);
-  return {
-    channel: 'nightly',
-    version: validateNightlyVersion(process.env.LODY_NIGHTLY_VERSION),
-    ...identity,
-    nativeVersion: `${1 + Math.floor(number / 10000)}.${Math.floor(number / 100) % 100}.${number % 100}`,
-  };
-}
 const desktopBuild =
-  cloud && process.env.LODY_RELEASE_CHANNEL === 'nightly' ? nightlyDesktopBuild() : null;
+  cloud && process.env.LODY_RELEASE_CHANNEL === 'nightly' ? resolveNightlyBuildProfile() : null;
 const desktopBuildJson = desktopBuild ? JSON.stringify(desktopBuild) : null;
+const cliPackagePath = path.resolve(__dirname, 'package.json');
 
 const inlineEnv = {
   // Public production builds cannot opt into the E2E clock at runtime.
@@ -128,6 +113,7 @@ const runtimeEntries = {
     __dirname,
     'src/lib/code-collab/workspace-watch-worker.ts'
   ),
+  'wrapped-worker': path.resolve(__dirname, 'src/commands/wrapped/worker.ts'),
 };
 const adapterEntries = {
   'codex-acp': path.resolve(__dirname, 'src/codex-acp-entry.ts'),
@@ -148,23 +134,31 @@ export default defineConfig(({ mode }) => ({
     inlinePackageManifestPlugin(),
     devinRuntimeContractPlugin(),
     minimaxRuntimeContractPlugin(),
-    {
-      name: 'lody-cli-desktop-provenance',
-      generateBundle() {
-        if (desktopBuildJson !== null)
-          this.emitFile({
-            type: 'asset',
-            fileName: 'lody-desktop-build.json',
-            source: `${desktopBuildJson}\n`,
-          });
-      },
-    },
+    ...(desktopBuild !== null
+      ? [
+          {
+            name: 'lody-cli-desktop-provenance',
+            load(id: string) {
+              if (path.resolve(id.split('?')[0] ?? id) !== cliPackagePath) return null;
+              const manifest = JSON.parse(fs.readFileSync(cliPackagePath, 'utf8'));
+              return JSON.stringify({ ...manifest, version: desktopBuild.version });
+            },
+            generateBundle() {
+              this.emitFile({
+                type: 'asset',
+                fileName: 'lody-desktop-build.json',
+                source: `${desktopBuildJson}\n`,
+              });
+            },
+          },
+        ]
+      : []),
   ],
 
   define: inlineEnv,
   resolve: {
     alias: [
-      { find: '@/pkg', replacement: path.resolve(__dirname, 'package.json') },
+      { find: '@/pkg', replacement: cliPackagePath },
       { find: '@', replacement: path.resolve(__dirname, 'src') },
       { find: 'src', replacement: path.resolve(__dirname, 'src') },
     ],

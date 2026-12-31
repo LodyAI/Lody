@@ -14,19 +14,21 @@ this page is the full text of the rules summarised there.
   All macOS traffic-light insets (sidebar header, this bar's `topBarMacInset`,
   `reserveMacTrafficLightInset`, the landing expand button, and the
   root drag strip) are gated on `!useElectronFullscreen()` — the main process
-  pushes `lody:window-fullscreen-changed` and the lights auto-hide in native
-  fullscreen, so no inset is reserved there. The traffic-light CENTERLINE is
-  y=23px (`trafficLightPosition {x:16, y:16}` in `apps/electron/src/main/window-theme.ts`
-  - 7px button radius); every h-7 chrome button beside the lights centers on it
-    (`useMacTrafficLightRowPadStyle` in `ui/window-drag-region.tsx`, landing expand
-    `sidebarToggleMac` in `web-chat-landing-screen.tsx`, both allowing for the
-    4px workspace frame) — re-derive those offsets if the Electron
-    position or the 44px top row changes. The equal macOS `x=16, y=16` frame
-    insets place the first light's optical centre at x=23, over the sidebar icons'
-    +23px centreline; their 16px boxes start at +15px. The sidebar's navigation,
-    project and repository icons share that line, while
-    navigation, project, repository and flat session labels share a +37px text
-    column (see the [baseline correction](../notes/implemented/bug-fix/2026-09-30-macos-traffic-light-baseline.md)).
+  pushes `app.fullscreen` and the lights auto-hide in native fullscreen.
+  With the 66px rail visible, three 14pt native buttons have 4pt gaps and
+  8pt side insets. The buttons start 10pt below the window top and centre at y=17.
+  The first navigation action starts at y=40. The secondary list, conversation
+  and panel controls centre at y=22 in a 34px row below the 5px frame inset.
+  Bot and Session use `useDesktopConversationHeaderStyle` for this borderless row.
+  The shared frame hosts Back and Forward above the sliding list. The list toggle
+  stays visible beside them on Bot and Sessions, alongside the creation menu.
+  The toolbar host follows the panes in DOM order so Electron processes the
+  buttons’ no-drag regions after the window drag strips. Full-page destinations
+  keep the arrows and use the same 34px row with a 4px gap below it.
+  `SidebarHistoryControls` reserves space in the leading page or pinned Today
+  when the shared frame already owns navigation.
+  Without the rail, the first light starts at (16, 16) and centres at (23, 23),
+  aligned with the sidebar icons (see the [baseline correction](../notes/implemented/bug-fix/2026-09-30-macos-traffic-light-baseline.md)).
     On Windows the native title bar is
     hidden (`titleBarStyle: 'hidden'` + transparent `titleBarOverlay` with
     theme-tinted glyphs, see `apps/electron/src/main/window-theme.ts`). The

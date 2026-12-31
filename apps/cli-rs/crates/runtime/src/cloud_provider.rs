@@ -62,6 +62,30 @@ fn required<'a>(p: &'a Value, k: &str) -> PortResult<&'a str> {
         .ok_or_else(invalid)
 }
 impl DaemonRuntime {
+    /// Whether launching this Agent would first download the runtime Lody manages for it.
+    fn launch_needs_download(&self, cfg: &AgentConfigRecord) -> PortResult<bool> {
+        if cfg.cli_type != "builtin" {
+            return Ok(false);
+        }
+        let Some(spec) = lody_agent::launch::builtin::find_builtin_spec(&cfg.agent_type) else {
+            return Ok(false);
+        };
+        // Pi's own path is the CLI behind Lody's downloaded adapter, not a replacement for it.
+        let uses_own_binary = spec.kind != "managed-adapter-node"
+            && spec.override_key.as_deref().is_some_and(|key| {
+                cfg.runtime_overrides
+                    .as_ref()
+                    .and_then(|o| o.get(key))
+                    .and_then(Value::as_str)
+                    .is_some_and(|path| !path.trim().is_empty())
+            });
+        if spec.runtime_name.is_none() || uses_own_binary {
+            return Ok(false);
+        }
+        let status = self.deps.artifacts.acp_binary_status(&cfg.agent_type)?;
+        Ok(status.status == "not-installed" && status.error.is_none())
+    }
+
     pub(super) fn probe_config(
         &self,
         request: &AcpCapabilityRefreshRequest,
@@ -70,6 +94,14 @@ impl DaemonRuntime {
         saved: Option<AgentConfigRecord>,
         profile: Option<&crate::managed_profile::ResolvedManagedProfile>,
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        // Only `force` is a person asking. An automatic refresh must not be what downloads a
+        // runtime the user has not run yet.
+        if !request.force && self.launch_needs_download(&cfg)? {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "The agent runtime is not downloaded yet; it downloads on first use",
+            ));
+        }
         let broker = self.start_codex_broker_if_api_key(profile, &mut cfg)?;
         let _lease = if let Some(p) = profile
             && p.uses_lease()
@@ -312,6 +344,17 @@ impl DaemonRuntime {
             "machine/acp-capabilities-refresh" => {
                 let id = required(p, "configId")?;
                 let (cfg, saved, profile) = self.checked_provider(ws, id, host)?;
+                // Adding an Agent never downloads its runtime: the first real run does. A
+                // runtime that is not here yet cannot be probed, so setup publishes unverified.
+                if p["providerSetup"] == true && self.launch_needs_download(&cfg)? {
+                    let signed_in = match profile.as_ref() {
+                        Some(profile) => self.is_agent_profile_ready(profile)?,
+                        None => true,
+                    };
+                    return Ok(
+                        json!({"type":"machine/acp-capabilities-refresh_response","machineId":mid,"configId":id,"cliType":"builtin","agentType":cfg.agent_type,"success":signed_in,"authRequired":!signed_in}),
+                    );
+                }
                 let req = AcpCapabilityRefreshRequest {
                     workspace_id: ws.clone(),
                     config_id: id.to_owned(),

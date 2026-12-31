@@ -1,6 +1,6 @@
 ---
 title: Automations
-description: Let Lody sessions react automatically to any real-world state change — HTTP services, local commands, long-running builds, session groups, quota recovery, and built-in PR/MR Auto Delivery.
+description: "Let Lody sessions react automatically to HTTP services, local commands, long builds, session groups, quota recovery, and built-in PR/MR Auto Delivery."
 ---
 
 # Automations
@@ -136,7 +136,7 @@ Open **Automation settings** from the session menu (or run `lody automation conf
 | --- | --- |
 | **Recover from capacity limits** (`recoverCapacity`) | Automatically resumes a turn interrupted by provider quota exhaustion or structured Codex overload (up to 3 bounded retries). Quota reset times trigger a recheck; only a fresh available observation wakes the session. |
 | **Archive after merge** (`archiveAfterMerge`) | Watches the linked PR/MR and automatically archives the session (and reclaims its worktree) once merged and the full session group settles. |
-| **Compact when idle** (`compactWhenIdle`) | Automatically triggers context compaction while the session sits idle once context size crosses your threshold or approaches prompt-cache expiry. |
+| **Compact when idle** (`compactWhenIdle`) | Automatically triggers context compaction while the session sits idle once context size crosses your threshold or approaches prompt-cache expiry. Enabling it matches the initial threshold to the detected context window (80%, capped at 300k) and a reported prompt-cache TTL; hover the info button in the setting row to see the matched config, detected context usage, cache source, and native `/compact` availability. |
 | **Auto Delivery** (`autoDeliver`) | Built-in PR/MR delivery workflow (detailed below). |
 
 ### Built-in example: PR / MR Auto Delivery
@@ -147,11 +147,11 @@ Open **Automation settings** from the session menu (or run `lody automation conf
 
 Choose which steps Lody may request (all three default on):
 
-- **Fix CI:** asks the agent to inspect failing checks and push a fix (up to **3 attempts** per enablement; waits 5 minutes before treating zero reported checks as a repo without CI).
+- **Fix CI:** asks the agent to inspect failing checks and push a fix (up to **3 attempts** per enablement; waits 1 minute before treating zero reported checks as a repo without CI).
 - **Fix conflicts:** asks the agent to resolve branch merge conflicts (up to **3 attempts** per enablement).
-- **Merge:** asks the agent to merge once checks pass (`Default`, `Squash`, `Merge`, or `Rebase`; at most **1 merge request** per head commit).
+- **Merge:** asks the agent to merge once checks pass or no CI is reported (`Default`, `Squash`, `Merge`, or `Rebase`; at most **1 merge request** per head commit).
 
-Auto Delivery also marks draft PRs/MRs ready for review (once per enablement), waits properly on **GitHub Merge Queue** (and repairs failing queue checks or conflicts), supports delivering multiple PRs/MRs in one session sequentially, and pauses visibly with a clear reason whenever human approval or intervention is required. The daemon never mutates GitHub or GitLab directly — it observes state and sends requests to the idle agent.
+Auto Delivery also marks draft PRs/MRs ready for review (once per enablement), waits properly on **GitHub Merge Queue** and **GitLab Merge Trains** (and repairs failing queue/train checks, timeouts, merge errors, or conflicts), supports delivering multiple PRs/MRs in one session sequentially, and pauses visibly with a clear reason whenever human approval or intervention is required. The daemon never mutates GitHub or GitLab directly — it observes state and sends requests to the idle agent.
 
 <Callout type="info" title="Auto Delivery scope">
   Auto Delivery targets single-repository [GitHub](/docs/github) pull request and [GitLab](/docs/gitlab) merge request sessions.

@@ -372,6 +372,7 @@ pub(crate) fn parse_meta_session_info(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let project_branch = non_empty_trimmed_str(project_obj.and_then(|p| p.get("branch")));
+    let project_new_branch = non_empty_trimmed_str(project_obj.and_then(|p| p.get("newBranch")));
     let base_branch = non_empty_trimmed_str(fields.get("baseBranch"));
     let branch_name = non_empty_trimmed_str(fields.get("branchName"));
     let parent_session_id = non_empty_trimmed_str(fields.get("parentSessionId"));
@@ -423,6 +424,7 @@ pub(crate) fn parse_meta_session_info(
         use_worktree,
         is_worktree,
         project_branch,
+        project_new_branch,
         base_branch,
         branch_name,
         parent_session_id,
@@ -2781,5 +2783,7 @@ fn apply_clear_thread_goal_entries(
 
 #[cfg(test)]
 mod goal_tests;
+#[cfg(test)]
+mod peer_id_tests;
 #[cfg(test)]
 mod tests;

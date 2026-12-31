@@ -6,20 +6,16 @@ import {
   isMissingHistoryUserTurn,
   mergeThreadRootsScalar,
   readSessionBotContextKind,
-  readSessionBotId,
   resolveProjectFromSessionMeta,
-  verifyWorkspaceBotOwnership,
-  type MemoryBinding,
 } from '@lody/shared';
 import {
   assertBotSessionExecutionAccess,
-  readWorkspaceBotByIdFromRepo,
-  readWorkspaceBotForSession,
   resolveBotSessionBootstrap,
   resolveEffectiveTurnMemoryBinding,
   type BotConnectedChannelsReader,
   type MemoryBootstrapReader,
 } from '@/bot/bot-catalog';
+import { resolveBotToolsExposureForSession } from '@/bot/bot-tools-policy';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import {
   providerBindingFingerprint,
@@ -66,6 +62,7 @@ import { ProviderQuotaRefreshCache } from './provider-quota-refresh-cache';
 import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 import type { TurnOutcome, TurnOutcomeFact, TurnResultAudience } from '@lody/shared/notifications';
 import {
+  isQuietBotWatchdogReply,
   isStandaloneCreateInputConfig,
   resolveEffectiveTurnAudience,
 } from '@/lib/notifications/turn-notification-audience';
@@ -167,6 +164,7 @@ import {
   hasEmptyModelSelectOption,
   hasUsableAcpModelCatalog,
   hasManagedAccountProfile,
+  usesManagedBuiltinRuntime,
   hasRecentResumeNotice,
   isAgentIdentityDifferent,
   isReplayEntryExcluded,
@@ -253,6 +251,7 @@ import {
   isAcpResumeError,
   isAgentDisconnectedError,
   isAuthenticationRequiredACPError,
+  isNonSessionResourceNotFoundACPError,
   mapACPErrorToFailureReason,
   parseACPError,
   shouldRecoverStaleACPConnectionPrompt,
@@ -508,6 +507,8 @@ type TurnInvocation = {
   notificationAudience?: TurnResultAudience;
   /** True when the persisted turn carries `_lodyStandaloneCreate: true`. */
   standaloneCreate?: boolean;
+  /** Bound to this promoted Bot wake only. A steer replaces the invocation. */
+  botWatchdog?: boolean;
 };
 
 type SessionStopFailurePhase = 'cancel' | 'timeout' | 'terminate';
@@ -2514,6 +2515,20 @@ export class SessionExecutionService {
         preparedDoc ??
         (await wait(this.deps.workspaceDocument.getOrCreateSessionDoc(options.sessionId)));
       preparedDoc = sessionDoc;
+      const currentExposeBotTools = runtime.session.getExposeBotTools?.() ?? 'none';
+      if (
+        currentExposeBotTools !== 'none' &&
+        runtime.invocation?.requesterUserId &&
+        runtime.invocation.requesterUserId !== options.userId
+      ) {
+        return (
+          (await rejectBeforeProviderSubmission()) ??
+          (await rejectAndPromote(
+            'unsupported',
+            'A different user is speaking on a Bot session, so this message needs a new turn.'
+          ))
+        );
+      }
       if (
         isAgentIdentityDifferent({
           base: runtime.session.getAgentIdentity?.(),
@@ -3377,35 +3392,6 @@ export class SessionExecutionService {
     } finally {
       span.end({ outcome });
     }
-  }
-
-  private async readEffectiveSessionMemory(
-    workspaceId: WorkspaceId,
-    meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined,
-    explicitMemory: MemoryBinding | undefined
-  ): Promise<MemoryBinding | undefined> {
-    const isBot = isBotSession(meta);
-    const isCollabRequest = readSessionBotContextKind(meta) === 'collab_request';
-    if (!isBot || (!isCollabRequest && explicitMemory !== undefined)) {
-      return resolveEffectiveTurnMemoryBinding({
-        isBot,
-        isCollabRequest: false,
-        explicitMemory,
-        defaultMemory: undefined,
-      });
-    }
-    const botId = readSessionBotId(meta);
-    const bot = botId
-      ? await readWorkspaceBotByIdFromRepo(this.deps.workspaceDocument.repo, workspaceId, botId)
-      : await readWorkspaceBotForSession(this.deps.workspaceDocument.repo, workspaceId, meta);
-    const defaultMemory =
-      bot && verifyWorkspaceBotOwnership(bot, workspaceId) ? bot.memory : undefined;
-    return resolveEffectiveTurnMemoryBinding({
-      isBot: true,
-      isCollabRequest,
-      explicitMemory,
-      defaultMemory,
-    });
   }
 
   /**
@@ -5378,10 +5364,49 @@ export class SessionExecutionService {
   private async prepareLocalProjectBranch(options: {
     project: Extract<ProjectRef, { kind: 'local' }>;
     workdir: string;
-    branch: string;
+    branch?: string;
+    newBranch?: string;
     onBaseRefResolved?: (baseRef: string) => Promise<void>;
-  }): Promise<{ executionBranch: string; baseRef: string }> {
-    const { project, workdir, branch } = options;
+  }): Promise<{ executionBranch: string; baseRef?: string }> {
+    const { project, workdir, branch, newBranch } = options;
+
+    if (newBranch && project.useWorktree !== true) {
+      let resolvedBaseRef: string | undefined;
+      if (branch) {
+        try {
+          resolvedBaseRef = (
+            await localProjectsLegacy.resolveLocalProjectBranchAtRootPath(workdir, branch, {
+              preferLocalOnCollision: true,
+            })
+          ).refName;
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            (error.name === 'LocalProjectNotGitRepositoryError' ||
+              error.message.includes('not a git repository'))
+          ) {
+            throw new Error(`Local project is not a git repository: ${project.localProjectId}`, {
+              cause: error,
+            });
+          }
+          throw error;
+        }
+        await options.onBaseRefResolved?.(resolvedBaseRef);
+      }
+      const created = await localProjectsLegacy.createAndCheckoutLocalProjectBranchAtRootPath(
+        workdir,
+        newBranch,
+        resolvedBaseRef
+      );
+      return {
+        executionBranch: created.currentBranch,
+        baseRef: resolvedBaseRef ?? created.baseRef,
+      };
+    }
+
+    if (!branch) {
+      throw new Error('Branch is required for local project branch preparation');
+    }
 
     // Resolve the target branch directly instead of calling
     // `getLocalProjectGitStateAtRootPath`, which enumerates every branch in the
@@ -5581,31 +5606,32 @@ export class SessionExecutionService {
       }
     }
 
-    await options?.afterNoticeRecorded?.();
-
     try {
-      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId, 'error');
-    } catch (finalizationError) {
-      // The normal path fails on unfinished history. Error settlement must still
-      // run independent status, failure attention and release bookkeeping.
-      this.deps.logger.warn(
-        `[${sessionId}] Failed to finalize error history: ${formatErrorMessage(finalizationError)}`
-      );
-    }
-    await this.runWorkspaceFinalization(sessionId, turnId ?? '', (signal) =>
-      this.persistTurnDiffsAndFlushUsage(sessionId, turnId, signal)
-    );
-
-    if (terminateAfterFinalize) {
-      this.deps.logger.debug(
-        `[${sessionId}] Terminating session due to ${terminateAfterFinalize.label} (force=${terminateAfterFinalize.force})`
-      );
+      await options?.afterNoticeRecorded?.();
       try {
-        await this.deps.sessionManager.terminateSession(sessionId, terminateAfterFinalize.force);
-      } catch (terminateError) {
-        this.deps.logger.debug(
-          `[${sessionId}] Failed to terminate session after ${terminateAfterFinalize.label}: ${formatErrorMessage(terminateError)}`
+        await this.deps.turnFinalization.finalizeACPState(sessionId, turnId, 'error');
+      } catch (finalizationError) {
+        // The normal path fails on unfinished history. Error settlement must still
+        // run independent status, failure attention and release bookkeeping.
+        this.deps.logger.warn(
+          `[${sessionId}] Failed to finalize error history: ${formatErrorMessage(finalizationError)}`
         );
+      }
+      await this.runWorkspaceFinalization(sessionId, turnId ?? '', (signal) =>
+        this.persistTurnDiffsAndFlushUsage(sessionId, turnId, signal)
+      );
+    } finally {
+      if (terminateAfterFinalize) {
+        this.deps.logger.debug(
+          `[${sessionId}] Terminating session due to ${terminateAfterFinalize.label} (force=${terminateAfterFinalize.force})`
+        );
+        try {
+          await this.deps.sessionManager.terminateSession(sessionId, terminateAfterFinalize.force);
+        } catch (terminateError) {
+          this.deps.logger.debug(
+            `[${sessionId}] Failed to terminate session after ${terminateAfterFinalize.label}: ${formatErrorMessage(terminateError)}`
+          );
+        }
       }
     }
 
@@ -7231,6 +7257,13 @@ export class SessionExecutionService {
     } finally {
       // Freeze the outcome before waking a successor; delivery owns no prompt slot.
       const fact = this.resolveTurnOutcomeFact(runtime, !!inboxInput);
+      const alertUser = (fact?.audience ?? this.effectiveTurnAudience(runtime)).kind !== 'agent';
+      const watchdogReplyId =
+        this.isWatchdogOnlyTurn(runtime) &&
+        runtime.notificationOutcome?.kind === 'succeeded' &&
+        !runtime.cancelRequested
+          ? runtime.turnId
+          : undefined;
       const completedAt = getServerNow();
       // Register before freeTurnSlot so an MCP `settle` arriving during `await inbox.wake()`
       // never falls into a gap between `turnControl` and `pendingCompletionSettles`.
@@ -7303,11 +7336,8 @@ export class SessionExecutionService {
           });
         };
         const notify = async () => {
-          if (fact) {
-            await this.publishTurnOutcomeFact(fact);
-          } else {
-            syncTurnExitLiveActivityFallback();
-          }
+          if (fact) await this.publishTurnOutcomeFact(fact);
+          else syncTurnExitLiveActivityFallback();
         };
         const own = (work: Promise<unknown>) => {
           const owned = Promise.allSettled([work]);
@@ -7318,28 +7348,34 @@ export class SessionExecutionService {
           });
         };
         // Failure attention is independent of successful delivery. Never delay it on sync.
-        const effectiveAudience = this.effectiveTurnAudience(runtime);
-        const alertUser = effectiveAudience.kind !== 'agent';
         const publishCompletion = (settlement: 'settled' | 'interrupted', at: number) => {
           void this.wakeDelegatedRequesterCloudMachine(sessionId, sessionDoc, runtime);
           return publishTurnCompletionLegacy({
             signal: this.completionPublicationAbort.signal,
             completedAt: at,
             alertUser,
+            quietWhen:
+              watchdogReplyId && settlement === 'settled'
+                ? {
+                    turnId: watchdogReplyId,
+                    matches: isQuietBotWatchdogReply,
+                    onQuiet: syncTurnExitLiveActivityFallback,
+                  }
+                : undefined,
             shouldSettleOnCompletion: () =>
               runtime.handle.settleOnCompletion || pendingSettle.settleOnCompletion,
             sessionDoc,
             workspaceDocument: this.deps.workspaceDocument,
-            notify:
-              fact && fact.outcome.kind !== 'succeeded'
-                ? async () => {}
-                : fact && settlement === 'interrupted'
-                  ? () =>
-                      this.publishTurnOutcomeFact({
-                        ...fact,
-                        outcome: { kind: 'unknown', code: 'native_work_interrupted' },
-                      })
-                  : notify,
+            notify: async () => {
+              if (fact && fact.outcome.kind !== 'succeeded') return;
+              if (fact && settlement === 'interrupted') {
+                return this.publishTurnOutcomeFact({
+                  ...fact,
+                  outcome: { kind: 'unknown', code: 'native_work_interrupted' },
+                });
+              }
+              return notify();
+            },
           })
             .catch((error: unknown) => {
               this.deps.logger.warn(
@@ -7535,7 +7571,20 @@ export class SessionExecutionService {
   shouldAlertUserForActiveTurn(sessionId: SessionId): boolean {
     const runtime = this.turnControl.get(sessionId)?.data;
     if (!runtime) return true;
-    return this.effectiveTurnAudience(runtime).kind !== 'agent';
+    // Explicit Bot bubbles mark their own unread. Defer other upload activity to settlement.
+    return (
+      !this.isWatchdogOnlyTurn(runtime) && this.effectiveTurnAudience(runtime).kind !== 'agent'
+    );
+  }
+
+  private isWatchdogOnlyTurn(runtime: TurnRuntimeState): boolean {
+    const invocation = runtime.invocation;
+    return (
+      invocation?.botWatchdog === true &&
+      !runtime.inboxOwner?.batch &&
+      !invocation.standaloneCreate &&
+      !isStandaloneCreateInputConfig(invocation.inputConfig)
+    );
   }
 
   /** Freeze causal sender provenance once the exact input is available; never changes authorization. */
@@ -8947,6 +8996,7 @@ export class SessionExecutionService {
               isAuthenticationRequiredACPError(error);
             const shouldFallbackToReplay =
               !needsAuthentication &&
+              !isNonSessionResourceNotFoundACPError(error) &&
               ((restorePlan.kind === 'resume' && isAcpResumeError(error)) ||
                 (restorePlan.kind === 'materialize-fork' && isAcpForkError(error)));
 
@@ -9540,35 +9590,40 @@ export class SessionExecutionService {
             });
           });
           if (authorizedIds) authorized = { ids: authorizedIds, meta: scopedMeta };
+          const verifyBotTurnAccess = (meta: SessionMeta | undefined) =>
+            self
+              .tryPromise(() =>
+                assertBotSessionExecutionAccess(
+                  self.deps.workspaceDocument.repo,
+                  message.workspaceId,
+                  meta,
+                  userId,
+                  {
+                    cliType: acpSessionConfig.cliType ?? meta?.cliType,
+                    agentType: acpSessionConfig.agentType ?? meta?.agentType,
+                  }
+                )
+              )
+              .pipe(
+                Effect.map((bot) => ({ ok: true as const, bot })),
+                Effect.catch((error) =>
+                  Effect.succeed({ ok: false as const, error: formatErrorMessage(error) })
+                )
+              );
           const botAccessMeta =
             scopedMeta ?? (yield* self.tryPromise(() => sessionDoc.getMetaState()));
-          const botAccessFailure = yield* self
-            .tryPromise(() =>
-              assertBotSessionExecutionAccess(
-                self.deps.workspaceDocument.repo,
-                message.workspaceId,
-                botAccessMeta,
-                userId,
-                {
-                  cliType: acpSessionConfig.cliType ?? botAccessMeta?.cliType,
-                  agentType: acpSessionConfig.agentType ?? botAccessMeta?.agentType,
-                }
-              )
-            )
-            .pipe(
-              Effect.as<string | null>(null),
-              Effect.catch((error) => Effect.succeed(formatErrorMessage(error)))
-            );
-          if (botAccessFailure) {
-            self.deps.logger.warn(`[${sessionId}] ${botAccessFailure}`);
+          const botAccessResult = yield* verifyBotTurnAccess(botAccessMeta);
+          if (!botAccessResult.ok) {
+            self.deps.logger.warn(`[${sessionId}] ${botAccessResult.error}`);
             return yield* self.recordKnownChatFailureAndHaltEffect({
               sessionId,
               sessionDoc,
               userTurnId: executionUserTurnId,
               reason: 'machine_access_denied',
-              message: botAccessFailure,
+              message: botAccessResult.error,
             });
           }
+          let verifiedTurnBot = botAccessResult.bot;
           yield* self.tryPromise(() => self.acquireParentAdmission(ctx.runtime, sessionDoc));
           const memoryPressureResult = yield* self.tryPromise(() =>
             self.evictForTurnStart(sessionId)
@@ -9608,6 +9663,21 @@ export class SessionExecutionService {
               const currentMeta =
                 (!refreshMeta ? scopedMeta : undefined) ??
                 (yield* self.tryPromise(() => sessionDoc.getMetaState()));
+              const isBot = isBotSession(currentMeta);
+              if (refreshMeta && isBot) {
+                const recheck = yield* verifyBotTurnAccess(currentMeta);
+                if (!recheck.ok) {
+                  self.deps.logger.warn(`[${sessionId}] ${recheck.error}`);
+                  return yield* self.recordKnownChatFailureAndHaltEffect({
+                    sessionId,
+                    sessionDoc,
+                    userTurnId: executionUserTurnId,
+                    reason: 'machine_access_denied',
+                    message: recheck.error,
+                  });
+                }
+                verifiedTurnBot = recheck.bot;
+              }
               const identityMismatch = shouldRetireMountedSessionForAgentIdentity({
                 mountedIdentity: mounted.getAgentIdentity?.(),
                 mountedAcpSessionId: mounted.acpSessionId,
@@ -9619,20 +9689,27 @@ export class SessionExecutionService {
                 resolvePendingAgentSwitchHandover(currentMeta)
               );
               const mountedMemory = mounted.getMemoryBinding?.() ?? null;
-              const effectiveMemory = yield* self.tryPromise(() =>
-                self.readEffectiveSessionMemory(
-                  message.workspaceId,
-                  currentMeta,
-                  acpSessionConfig.memory
-                )
-              );
+              const effectiveMemory = resolveEffectiveTurnMemoryBinding({
+                isBot,
+                isCollabRequest:
+                  isBot && readSessionBotContextKind(currentMeta) === 'collab_request',
+                explicitMemory: acpSessionConfig.memory,
+                defaultMemory: isBot ? verifiedTurnBot?.memory : undefined,
+              });
               const memoryChanged =
                 (mountedMemory?.providerId ?? null) !== (effectiveMemory?.providerId ?? null) ||
                 (mountedMemory?.memoryId ?? null) !== (effectiveMemory?.memoryId ?? null);
+              const botToolsChanged = Boolean(
+                isBot &&
+                typeof mounted.getExposeBotTools === 'function' &&
+                mounted.getExposeBotTools() !==
+                  resolveBotToolsExposureForSession(currentMeta, verifiedTurnBot, userId)
+              );
               const nonIdentityReconfigure = Boolean(
                 self.quarantinedSessions.has(mounted) ||
                 self.deps.sessionManager.pluginToolMountExpired?.(mounted) ||
                 memoryChanged ||
+                botToolsChanged ||
                 (yield* self.tryPromise(() =>
                   self.hasMcpConfigurationChanged(mounted, acpSessionConfig, userId)
                 ))
@@ -9882,7 +9959,7 @@ export class SessionExecutionService {
       existingMeta?.project?.kind === 'local' &&
       hasPriorAcpSession
     ) {
-      const { branch: _legacyBranch, ...directProject } = project;
+      const { branch: _legacyBranch, newBranch: _legacyNewBranch, ...directProject } = project;
       project = directProject;
     }
     const githubRepoFullName = resolveProjectGitHubRepo(project);
@@ -9897,6 +9974,10 @@ export class SessionExecutionService {
       !hasPriorAcpSession &&
       !acpSessionConfig.resume;
     let branch = project?.branch?.trim() || undefined;
+    const requestedNewBranch =
+      !message.parentSessionId && !hasPriorAcpSession && !acpSessionConfig.resume
+        ? project?.newBranch?.trim() || undefined
+        : undefined;
     const fromFeedbackPostId =
       message.meta?.fromFeedbackPostId?.trim() ||
       existingMeta?.fromFeedbackPostId?.trim() ||
@@ -9918,6 +9999,7 @@ export class SessionExecutionService {
       env: summarizeEnvForLog(env),
       githubRepo: githubRepoFullName,
       branch,
+      ...(requestedNewBranch ? { newBranch: requestedNewBranch } : {}),
       project,
       projectRun: existingMeta?.projectRun ?? message.projectRun,
       worktreeSetup: message.worktreeSetup,
@@ -9977,6 +10059,7 @@ export class SessionExecutionService {
       env,
       githubRepo: githubRepoFullName,
       branch,
+      ...(requestedNewBranch ? { newBranch: requestedNewBranch } : {}),
       project,
       projectRun: existingMeta?.projectRun ?? message.projectRun,
       worktreeSetup: message.worktreeSetup,
@@ -10146,13 +10229,14 @@ export class SessionExecutionService {
               );
               return undefined;
             }
-            if (branch) {
+            if (branch || (requestedNewBranch && project.useWorktree !== true)) {
               const requestedBranch = branch;
               const preparedBranch = yield* self.tryPromise(() =>
                 self.prepareLocalProjectBranch({
                   project,
                   workdir,
                   branch: requestedBranch,
+                  newBranch: requestedNewBranch,
                   onBaseRefResolved: async (baseRef) => {
                     // Worktree creation records the start ref it actually used; a retried
                     // start must not reset it to the selection.
@@ -11418,6 +11502,22 @@ export class SessionExecutionService {
       if (cached) {
         options.signal?.throwIfAborted();
         return buildAcpCapabilitiesRefreshResponseFromCache(this.deps.machineId, message, cached);
+      }
+      // Only `force` is a person asking. An automatic refresh must not be what downloads a
+      // runtime the user has not run yet.
+      if (usesManagedBuiltinRuntime(message)) {
+        const runtime = await this.getMachineAcpBinaryStatus({
+          type: 'machine/acp-binary-status',
+          machineId: this.deps.machineId,
+          workspaceId: this.deps.workspaceId,
+          agentType: message.agentType,
+        });
+        if (runtime.success && runtime.status === 'not-installed') {
+          return this.buildFailedAcpRefreshResponse(
+            message,
+            new Error('The agent runtime is not downloaded yet; it downloads on first use')
+          );
+        }
       }
     }
     if (options.signal?.aborted) {

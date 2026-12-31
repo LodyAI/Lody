@@ -14,6 +14,7 @@ import {
   setFieldTo,
   type LoroSessionData,
   type SessionDataChangeListener,
+  type SessionDirectoryRow,
   type SessionHistoryReader,
   type SessionTurn,
 } from '@lody/shared/session-data';
@@ -2039,8 +2040,14 @@ it('runs ID/cursor-addressed Roost paging without startPosition, totalCount, sen
     expect(readTurnsBatches.some((batch) => batch.includes(tailId))).toBe(true);
 
     const prevTailBody = view.turn(5);
+    const newest = { ...tailTurns[0]!, id: 'peer-turn' };
+    tailTurns.push(newest);
+    harness.notify({ kind: 'structure', ids: [newest.id] });
+    await flushReaderChanges();
+    expect(view.turn(5)).toBe(prevTailBody);
+    expect(view.turn(6)?.id).toBe(newest.id);
     expect(await view.loadOlder?.()).toBe(true);
-    expect(view.turnCount).toBe(10);
+    expect(view.turnCount).toBe(11);
     expect(view.hasMoreOlder).toBe(false);
     expect(view.index(0)?.id).toBe(olderTurns[0]!.id);
     expect(view.indexOf(tailId)).toBe(9);
@@ -2055,7 +2062,9 @@ it('runs ID/cursor-addressed Roost paging without startPosition, totalCount, sen
     };
     const removedId = tailTurns[2]!.id;
     tailTurns = [tailTurns[0]!, lateOffline, tailTurns[1]!, ...tailTurns.slice(3)];
-    harness.notify({ kind: 'structure' });
+    // This id is new, but it arrived in the middle. A suffix read alone
+    // cannot apply it or discover the removed turn.
+    harness.notify({ kind: 'structure', ids: [lateOffline.id] });
     await flushReaderChanges();
     expect(view.indexOf('late-offline-u')).toBeGreaterThanOrEqual(0);
     expect(view.indexOf(removedId)).toBe(-1);
@@ -2206,7 +2215,7 @@ it('preserves oldest retained turn on cursor-addressed live append, keeps loadOl
 
 it('cursor-addressed rebase emits structure on same IDs and same-ID refresh includes evicted turn IDs in changed', async () => {
   vi.useFakeTimers();
-  const allTurns: SessionHistoryEntry[] = Array.from({ length: 44 }, (_, idx) => ({
+  const allTurns: SessionHistory[] = Array.from({ length: 44 }, (_, idx) => ({
     id: `ev-${String(idx).padStart(2, '0')}`,
     role: idx % 2 === 0 ? 'user' : 'assistant',
     timestamp: `2026-01-01T00:00:${String(idx).padStart(2, '0')}.000Z`,
@@ -2305,22 +2314,88 @@ it('cursor-addressed rebase emits structure on same IDs and same-ID refresh incl
   }
 });
 
-it('batches initial hydration through reader.readTurns when available', async () => {
-  const allTurns: SessionHistoryEntry[] = Array.from({ length: 12 }, (_, idx) => ({
+it('shares overlapping Roost body reads until an edit, even if the first range is released', async () => {
+  const turns = buildFixtureHistory(2);
+  const initialPage = async () => ({
+    rows: turns.map((t, i) => toCursorRow(t, hexCursor(i))),
+    hasMoreOlder: false,
+    cursor: null,
+  });
+  const batches: string[][] = [];
+  const harness = createCursorTestReader({
+    getAllTurns: () => turns,
+    initialPage,
+    readLatestDirectoryPage: initialPage,
+    readOlderDirectoryPage: initialPage,
+    onReadTurns: (ids) => batches.push([...ids]),
+  });
+  const release = new Deferred();
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(
+    {
+      ...harness.reader,
+      async readTurns(ids) {
+        const answer = harness.reader.readTurns!(ids);
+        if (ids.includes(turns[0]!.id)) await release.promise;
+        return answer;
+      },
+    },
+    {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 0,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: () => Promise.resolve(),
+    }
+  );
+  try {
+    await flushReaderChanges();
+    idle.runAll();
+    await view.ready;
+    const first = view.acquireRange(0, 2);
+    const second = view.acquireRange(1, 3);
+    first.release();
+    expect(batches).toEqual([turns.slice(0, 2).map((t) => t.id), [turns[2]!.id]]);
+
+    const edited = { ...turns[1]!, items: [{ type: 'text' as const, text: 'updated by peer' }] };
+    turns[1] = edited;
+    harness.notify({ kind: 'changed', ids: [edited.id] });
+    const latest = view.acquireRange(1, 2);
+    await latest.ready;
+    expect(view.turn(1)?.items).toEqual(edited.items);
+    release.resolve();
+    await Promise.all([first.ready, second.ready]);
+    expect(view.turn(0)).toBeUndefined();
+    expect(view.turn(1)?.items).toEqual(edited.items);
+    expect(view.turn(2)?.id).toBe(turns[2]!.id);
+    second.release();
+    latest.release();
+  } finally {
+    release.resolve();
+    view.dispose();
+  }
+});
+
+it('hydrates a Roost append without rereading old bodies and batches an ambiguous refresh', async () => {
+  const allTurns: SessionHistory[] = Array.from({ length: 12 }, (_, idx) => ({
     id: `batch-${String(idx).padStart(2, '0')}`,
     role: idx % 2 === 0 ? 'user' : 'assistant',
     timestamp: `2026-01-01T00:00:${String(idx).padStart(2, '0')}.000Z`,
     items: [{ type: 'text', text: `turn-${idx}` }],
     fileDiff: [],
   }));
-  const latestWindow = async () => ({
-    rows: allTurns.map((t, idx) => toCursorRow(t, hexCursor(100 + idx))),
-    hasMoreOlder: false,
-    cursor: null,
+  const latestWindow = async (limit = allTurns.length) => ({
+    rows: allTurns.slice(-limit).map((t, idx) => toCursorRow(t, hexCursor(100 + idx))),
+    hasMoreOlder: limit < allTurns.length,
+    cursor: limit < allTurns.length ? hexCursor(100) : null,
   });
+  let beforePageReturns: (() => void) | undefined;
   const harness = createCursorTestReader({
     getAllTurns: () => allTurns,
-    readLatestDirectoryPage: latestWindow,
+    readLatestDirectoryPage: async (limit) => {
+      const page = await latestWindow(limit);
+      beforePageReturns?.();
+      return page;
+    },
     initialPage: latestWindow,
     readOlderDirectoryPage: async () => ({
       rows: [],
@@ -2330,19 +2405,25 @@ it('batches initial hydration through reader.readTurns when available', async ()
   });
   const batchCalls: string[][] = [];
   const singleCalls: string[] = [];
-  const byId = new Map(allTurns.map((turn) => [turn.id, turn]));
+  let truncateNextRefresh = false;
   const reader: SessionHistoryReader = {
     ...harness.reader,
+    async readAppend(id) {
+      const turn = allTurns.at(id === 'wrong-body' ? -2 : -1) as SessionTurn;
+      const page = await harness.reader.readLatestDirectoryPage!(2);
+      return id === 'peer' ? { page } : { page, turn };
+    },
     readTurn: async (id) => {
       singleCalls.push(id);
       return harness.reader.readTurn(id);
     },
     readTurns: async (ids) => {
       batchCalls.push([...ids]);
-      return ids.map((id) => {
-        const turn = byId.get(id);
-        return turn ? { state: 'ready' as const, turn } : { state: 'missing' as const };
-      });
+      if (truncateNextRefresh && ids.includes('batch-00')) {
+        truncateNextRefresh = false;
+        return harness.reader.readTurns!(ids.slice(1));
+      }
+      return harness.reader.readTurns!(ids);
     },
   };
 
@@ -2353,7 +2434,9 @@ it('batches initial hydration through reader.readTurns when available', async ()
     yieldToEventLoop: () => Promise.resolve(),
   });
   try {
-    await settle(idle, view);
+    await flushReaderChanges();
+    idle.runAll();
+    await view.ready;
     const range = view.acquireRange(0, 12);
     try {
       await range.ready;
@@ -2361,10 +2444,130 @@ it('batches initial hydration through reader.readTurns when available', async ()
       expect(singleCalls).toEqual([]);
       expect(view.turnCount).toBe(12);
       expect(view.turn(11)?.items).toEqual([{ type: 'text', text: 'turn-11' }]);
+
+      const append = async (id: string, affected?: string[], expected = id) => {
+        const applied = new Deferred();
+        const from = view.turnCount;
+        const unsubscribe = view.subscribe((change) => {
+          if (change.kind === 'structure' && change.from === from) applied.resolve();
+        });
+        batchCalls.length = 0;
+        allTurns.push({ ...allTurns[0]!, id, items: [{ type: 'text', text: id }] });
+        harness.notify({ kind: 'structure', ids: affected });
+        await applied.promise;
+        unsubscribe();
+        expect(view.turn(from)?.items).toEqual([{ type: 'text', text: expected }]);
+        expect(singleCalls).toEqual([]);
+      };
+      const oldIndex = view.index(0);
+      await append('peer', ['peer']);
+      expect(view.index(0)).toBe(oldIndex);
+      expect(batchCalls).toEqual([['peer']]);
+
+      await append('inline', ['inline']);
+      expect(batchCalls).toEqual([]);
+      await append('wrong-body', ['wrong-body']);
+      expect(batchCalls).toEqual([['wrong-body']]);
+
+      // A body edit may arrive after the page was projected, before even
+      // the first structural notification reaches the view's subscribers.
+      beforePageReturns = () => {
+        beforePageReturns = undefined;
+        allTurns[allTurns.length - 1] = {
+          ...allTurns.at(-1)!,
+          items: [{ type: 'text', text: 'latest edit' }],
+        };
+        harness.notify({ kind: 'changed', ids: ['edited-during-read'] });
+      };
+      await append('edited-during-read', ['edited-during-read'], 'latest edit');
+      await flushReaderChanges();
+
+      // Metadata cannot distinguish an edit with the same number of items.
+      allTurns[0] = { ...allTurns[0]!, items: [{ type: 'text', text: 'edited' }] };
+      await append('mixed', ['batch-00', 'mixed']);
+      expect(view.turn(0)?.items).toEqual(allTurns[0].items);
+      expect(batchCalls).toEqual([['mixed'], allTurns.slice(0, -1).map((t) => t.id)]);
+
+      // An unknown interval while the tail is in flight invalidates even an
+      // otherwise matching suffix. A requeued append cannot erase that gap.
+      beforePageReturns = () => {
+        beforePageReturns = undefined;
+        allTurns[1] = { ...allTurns[1]!, items: [{ type: 'text', text: 'concurrent' }] };
+        harness.notify({ kind: 'structure' });
+      };
+      await append('racing', ['racing']);
+      expect(view.turn(1)?.items).toEqual(allTurns[1].items);
+
+      // Never associate a truncated reply with the wrong turn. The new row
+      // still appears, and a quiet backend can recover without another event.
+      vi.useFakeTimers();
+      try {
+        const previous = view.turn(0);
+        allTurns[0] = { ...allTurns[0]!, items: [{ type: 'text', text: 'recovered' }] };
+        truncateNextRefresh = true;
+        await append('ambiguous');
+        expect(view.turn(0)).toBe(previous);
+        await vi.advanceTimersByTimeAsync(50);
+        expect(view.turn(0)?.items).toEqual(allTurns[0].items);
+        expect(view.turn(1)?.id).toBe('batch-01');
+      } finally {
+        vi.useRealTimers();
+      }
     } finally {
       range.release();
     }
   } finally {
     view.dispose();
+  }
+});
+
+it('defers the initial structure notification until eager tail hydration finishes', async () => {
+  const doc = buildSessionDoc(buildFixtureHistory(4));
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const readForDisplay = data.history.readTurnForDisplay!.bind(data.history);
+  let gated = true;
+  data.history.readTurnForDisplay = async (turnId) => {
+    if (turnId === 'a-3' && gated) {
+      gated = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return readForDisplay(turnId);
+  };
+  const idle = createManualIdle();
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 2,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => Promise.resolve(),
+  });
+  const notifications: Array<{ kind: string; lastHydrated: boolean }> = [];
+  const unsubscribe = view.subscribe((change) => {
+    notifications.push({
+      kind: change.kind,
+      lastHydrated: view.turnCount > 0 && view.isHydrated(view.turnCount - 1),
+    });
+  });
+  try {
+    await entered.promise;
+    // Directory is built, but no structure event has notified subscribers while
+    // the eager tail is still unhydrated (avoiding a placeholder-row flash).
+    expect(view.turnCount).toBe(8);
+    expect(notifications).toEqual([]);
+
+    release.resolve();
+    for (let i = 0; i < 200 && !notifications.some((n) => n.kind === 'structure'); i += 1) {
+      await Promise.resolve();
+    }
+    expect(notifications.some((n) => n.kind === 'structure')).toBe(true);
+    expect(notifications.every((n) => n.lastHydrated)).toBe(true);
+  } finally {
+    release.resolve();
+    unsubscribe();
+    view.dispose();
+    data.dispose();
+    doc.free();
   }
 });

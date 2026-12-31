@@ -118,6 +118,7 @@ impl DataPlaneSyncPort for MetaCaptureDataPlane {
             use_worktree: false,
             is_worktree: false,
             project_branch: None,
+            project_new_branch: None,
             base_branch: None,
             branch_name: None,
             parent_session_id: None,
@@ -509,6 +510,7 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
         use_worktree: true,
         is_worktree: true,
         project_branch: Some("main".to_string()),
+        project_new_branch: None,
         base_branch: Some("main".to_string()),
         branch_name: Some(format!("session/{sid}")),
         parent_session_id: None,
@@ -2159,6 +2161,7 @@ async fn notify_room_changed_meta_coalesces_bursts_and_runs_single_pass_lifecycl
                     use_worktree: true,
                     is_worktree: true,
                     project_branch: None,
+                    project_new_branch: None,
                     base_branch: None,
                     branch_name: Some("lody/s_tomb_late".to_string()),
                     parent_session_id: None,
@@ -2806,6 +2809,7 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
         slot.lock().pending_perm_meta.insert(
             req_id.to_string(),
             PendingPermMeta {
+                interaction: Default::default(),
                 owner: PermissionOwner {
                     generation: Generation(1),
                     user_turn_id: "t_grok_1".to_string(),
@@ -2898,6 +2902,7 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
         slot.lock().pending_perm_meta.insert(
             "req-late".to_string(),
             PendingPermMeta {
+                interaction: Default::default(),
                 owner: PermissionOwner {
                     generation: Generation(1),
                     user_turn_id: "t_grok_1".to_string(),

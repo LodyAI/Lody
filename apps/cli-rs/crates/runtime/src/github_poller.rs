@@ -20,6 +20,7 @@ const PR_GRAPHQL_FIELDS: &str = r#"number
       headRepository { nameWithOwner }
       mergeable
       mergeStateStatus
+      isMergeQueueEnabled
       isInMergeQueue
       mergeQueueEntry {
         id
@@ -537,7 +538,10 @@ fn parse_rest_pull_request_item(
         head_repository,
         updated_at_ms,
         ci_state: None,
+        ci_state_unknown: true,
+        head_ci_state: None,
         merge_state,
+        merge_queue_enabled: false,
         queued_for_merge: false,
         merge_queue_failure: None,
     }
@@ -603,17 +607,25 @@ enum MergeQueueRemovalClass {
 fn classify_merge_queue_removal(
     reason: Option<&str>,
     before_commit_rollup: Option<&str>,
+    base_merge_state: Option<&str>,
 ) -> Option<MergeQueueRemovalClass> {
     let normalized = reason.unwrap_or("").trim().to_ascii_lowercase();
     if matches!(
         normalized.as_str(),
         "merged"
+            | "already_merged"
             | "manual"
             | "dequeued"
             | "removed_by_user"
             | "closed"
             | "converted_to_draft"
             | "head_ref_updated"
+            | "head_ref_deleted"
+            | "base_ref_changed"
+            | "reviews_changed"
+            | "review_required"
+            | "missing_approvals"
+            | "branch_protection"
             | "stack_out_of_order"
             | "stack_invalidated"
     ) {
@@ -622,11 +634,23 @@ fn classify_merge_queue_removal(
     if normalized == "invalid_merge_commit" || normalized.contains("conflict") {
         return Some(MergeQueueRemovalClass::Conflicts);
     }
+    if normalized == "unmergeable" {
+        return (!matches!(base_merge_state, Some("b" | "h")))
+            .then_some(MergeQueueRemovalClass::FailedChecks);
+    }
     if normalized == "ci_failed"
+        || normalized.contains("ci_fail")
+        || normalized.contains("ci_error")
         || normalized.contains("failed_check")
         || normalized.contains("check_fail")
-        || normalized.contains("checks_timed_out")
+        || normalized.contains("checks_fail")
+        || normalized.contains("required_status_checks")
         || normalized.contains("build_fail")
+        || normalized == "timeout"
+        || normalized.contains("timed_out")
+        || normalized.contains("timeout")
+        || normalized == "failed_to_merge"
+        || normalized == "merge_failed"
         || matches!(before_commit_rollup, Some("f" | "e"))
     {
         return Some(MergeQueueRemovalClass::FailedChecks);
@@ -674,12 +698,17 @@ pub(crate) fn parse_graphql_pull_request_node(
     let rollup_state = node
         .pointer("/commits/nodes/0/commit/statusCheckRollup/state")
         .and_then(Value::as_str);
-    let mut ci_state = map_status_check_rollup_state(rollup_state).map(ToOwned::to_owned);
+    let base_ci_state = map_status_check_rollup_state(rollup_state).map(ToOwned::to_owned);
+    let mut ci_state = base_ci_state.clone();
     let mut merge_state = map_merge_state(
         node.get("mergeStateStatus").and_then(Value::as_str),
         node.get("mergeable").and_then(Value::as_str),
     )
     .map(ToOwned::to_owned);
+    let merge_queue_enabled = node
+        .get("isMergeQueueEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut queued_for_merge = false;
     let mut merge_queue_failure = None;
 
@@ -711,6 +740,7 @@ pub(crate) fn parse_graphql_pull_request_node(
                     ci_state = Some(if mq_rollup == Some("e") { "e" } else { "f" }.to_string());
                     merge_queue_failure = Some(GithubMergeQueueFailure {
                         commit_sha: mq_head_oid,
+                        reason: None,
                     });
                 }
             }
@@ -727,18 +757,24 @@ pub(crate) fn parse_graphql_pull_request_node(
                     .and_then(Value::as_str),
             );
             let reason = latest_event.get("reason").and_then(Value::as_str);
-            match classify_merge_queue_removal(reason, before_rollup) {
+            let normalized_reason = reason.unwrap_or("").trim().to_ascii_lowercase();
+            match classify_merge_queue_removal(reason, before_rollup, merge_state.as_deref()) {
                 Some(MergeQueueRemovalClass::Conflicts) => {
                     merge_state = Some("d".to_string());
                 }
                 Some(MergeQueueRemovalClass::FailedChecks) => {
                     ci_state = Some(if before_rollup == Some("e") { "e" } else { "f" }.to_string());
+                    let mq_reason = (!normalized_reason.is_empty()
+                        && normalized_reason != "failed_checks"
+                        && normalized_reason != "ci_failed")
+                        .then_some(normalized_reason);
                     merge_queue_failure = Some(GithubMergeQueueFailure {
                         commit_sha: latest_event
                             .pointer("/beforeCommit/oid")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                             .map(ToOwned::to_owned),
+                        reason: mq_reason,
                     });
                 }
                 None => {}
@@ -746,6 +782,10 @@ pub(crate) fn parse_graphql_pull_request_node(
         }
     }
 
+    let head_ci_state = merge_queue_failure
+        .is_some()
+        .then_some(base_ci_state)
+        .flatten();
     Ok(GithubPullRequestSnapshot {
         url,
         repository: repository.to_string(),
@@ -761,7 +801,10 @@ pub(crate) fn parse_graphql_pull_request_node(
         head_repository,
         updated_at_ms,
         ci_state,
+        ci_state_unknown: false,
+        head_ci_state,
         merge_state,
+        merge_queue_enabled,
         queued_for_merge,
         merge_queue_failure,
     })
@@ -1042,5 +1085,72 @@ mod tests {
         let snap_c = parse_graphql_pull_request_node("owner/repo", 42, &conflict).expect("parse");
         assert_eq!(snap_c.merge_state.as_deref(), Some("d"));
         assert!(snap_c.merge_queue_failure.is_none());
+    }
+
+    #[test]
+    fn classifies_timeout_preserves_policy_blocks_and_tracks_merge_queue_enabled() {
+        let mut timeout = base_pr_node();
+        timeout["isMergeQueueEnabled"] = json!(true);
+        timeout["mergeStateStatus"] = json!("BEHIND");
+        timeout["timelineItems"] = json!({
+            "nodes": [{
+                "__typename": "RemovedFromMergeQueueEvent",
+                "reason": "timeout",
+                "beforeCommit": { "oid": "5555", "statusCheckRollup": { "state": "PENDING" } }
+            }]
+        });
+        let snap = parse_graphql_pull_request_node("owner/repo", 42, &timeout).expect("parse");
+        assert!(snap.merge_queue_enabled);
+        assert_eq!(snap.merge_state.as_deref(), Some("h"));
+        assert_eq!(snap.ci_state.as_deref(), Some("f"));
+        assert_eq!(snap.head_ci_state.as_deref(), Some("s"));
+        assert_eq!(
+            snap.merge_queue_failure,
+            Some(GithubMergeQueueFailure {
+                commit_sha: Some("5555".to_string()),
+                reason: Some("timeout".to_string()),
+            })
+        );
+
+        let mut blocked = base_pr_node();
+        blocked["mergeStateStatus"] = json!("BLOCKED");
+        blocked["timelineItems"] = json!({
+            "nodes": [{
+                "__typename": "RemovedFromMergeQueueEvent",
+                "reason": "unmergeable",
+                "beforeCommit": { "oid": "6666", "statusCheckRollup": { "state": "SUCCESS" } }
+            }]
+        });
+        let snap_b = parse_graphql_pull_request_node("owner/repo", 42, &blocked).expect("parse");
+        assert_eq!(snap_b.ci_state.as_deref(), Some("s"));
+        assert!(!snap_b.ci_state_unknown);
+        assert_eq!(snap_b.merge_state.as_deref(), Some("b"));
+        assert!(snap_b.merge_queue_failure.is_none());
+
+        let rest_snap = parse_rest_pull_request_item(
+            "owner/repo",
+            42,
+            &json!({
+                "html_url": "https://github.com/owner/repo/pull/42",
+                "state": "open",
+                "draft": false,
+                "merged": false,
+                "updated_at": "2026-12-19T17:10:22Z",
+                "head": { "sha": "abc", "ref": "feat/x", "repo": { "full_name": "owner/repo" } },
+                "mergeable_state": "clean"
+            }),
+        );
+        assert!(rest_snap.ci_state_unknown);
+        assert!(rest_snap.ci_state.is_none());
+        let rest_cp = crate::pr_poller_runner::build_github_pr_checkpoint(&rest_snap, 1_000);
+        assert_eq!(rest_cp["data"]["checks"], "pending");
+
+        let mut no_ci_node = base_pr_node();
+        no_ci_node["commits"] = json!({ "nodes": [{ "commit": { "statusCheckRollup": null } }] });
+        let no_ci_snap =
+            parse_graphql_pull_request_node("owner/repo", 42, &no_ci_node).expect("parse");
+        assert!(!no_ci_snap.ci_state_unknown);
+        let no_ci_cp = crate::pr_poller_runner::build_github_pr_checkpoint(&no_ci_snap, 1_000);
+        assert_eq!(no_ci_cp["data"]["checks"], "none");
     }
 }

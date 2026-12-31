@@ -1,6 +1,6 @@
 ---
 title: AI Providers
-description: Configure all 11 built-in AI Providers, 3 Claude-compatible presets, isolated multi-account profiles, ACP Registry runtimes, and custom ACP launch commands on each machine.
+description: "Configure 11 built-in AI Providers, 3 Claude-compatible presets, isolated multi-account profiles, ACP Registry runtimes, and custom ACP commands."
 ---
 
 # AI Providers
@@ -15,22 +15,26 @@ Lody ships first-class support for 11 built-in providers across two runtime mode
 
 | Provider | Runtime Management | Notes |
 | --- | --- | --- |
-| **Codex** | Lody-managed | Auto-downloaded and updated by Lody; supports isolated multi-account profiles |
-| **Claude Code** | Lody-managed | Auto-downloaded and updated by Lody; supports isolated multi-account profiles |
-| **Antigravity** | Lody-managed | Auto-downloaded and updated by Lody; machine-default login only |
-| **Grok** | Lody-managed | Auto-downloaded and updated by Lody; supports isolated multi-account profiles |
-| **Pi** | Lody-managed | Auto-downloaded and updated by Lody |
-| **Kimi Code** | Lody-managed | Auto-downloaded and updated by Lody; machine-default login only |
-| **Devin** | Lody-managed | Auto-downloaded and updated by Lody |
-| **DeepSeek Harness** | Bundled / local (`lody dsh`) | Runs via `lody dsh`; manage plugins with [`lody dsh plugin`](/docs/cli-automation#lody-dsh) |
+| **Codex** | Lody-managed | Downloaded on first use and updated by Lody; supports isolated multi-account profiles |
+| **Claude Code** | Lody-managed | Downloaded on first use and updated by Lody; supports isolated multi-account profiles |
+| **Antigravity** | Lody-managed | Downloaded on first use and updated by Lody; local setup auto-detected; machine-default login only |
+| **Grok** | Lody-managed | Downloaded on first use and updated by Lody; supports isolated multi-account profiles |
+| **Pi** | Lody-managed | Downloaded on first use and updated by Lody; local setup auto-detected |
+| **Kimi Code** | Lody-managed | Downloaded on first use and updated by Lody; machine-default login only |
+| **Devin** | Lody-managed | Downloaded on first use and updated by Lody; local setup auto-detected |
+| **DeepSeek Harness** | Bundled / local (`lody dsh`) | Runs via `lody dsh`; auto-registered when `DEEPSEEK_API_KEY` or `($DSH_HOME \|\| ~/.dsh)/settings.yaml` is detected (also supports `lody start --cli-types deepseek`); manage plugins with [`lody dsh plugin`](/docs/cli-automation/#lody-dsh) |
 | **Bub** | Local CLI (`bub acp`) | Uses the `bub` CLI and ACP plugin installed on the host machine |
 | **Dimcode** | Local CLI (`dimcode acp`) | Uses the `dimcode` binary installed on the host machine |
 | **MiniMax Code** | Local CLI (`mcode`) | Uses the user-installed `mcode` CLI behind Lody's compatibility proxy; supports isolated profiles |
+
+For DeepSeek Harness desktop installation, Tailscale QR pairing with `dsh web`, Liveshare comparison, and team sharing, see [DeepSeek Harness on Desktop, Mobile, and Shared Hosts](/blog/guides/deepseek-harness-desktop-mobile-remote/).
 
 ### Updating Lody-managed runtimes
 
 For the 7 Lody-managed providers, **Settings → AI Providers** displays the installed version alongside each entry:
 
+- **On-demand first download:** Onboarding, adding an Agent, and automatic capability refreshes no longer pre-download managed runtimes. Lody downloads a managed runtime on first run—or when you explicitly click **Download**, **Test**, **Refresh**, or sign in. Already-installed runtimes continue updating in the background.
+- **Automatic local detection:** On machine connect, both daemons automatically detect and register local **Antigravity**, **Devin**, **Pi**, and **DeepSeek Harness** (via `DEEPSEEK_API_KEY` or `($DSH_HOME || ~/.dsh)/settings.yaml`, and via `lody start --cli-types deepseek`) setups.
 - Click **Download** for a first install, **Update to** when a newer supported version is available, or **Retry download** after a network error.
 - Multiple configurations using the same managed runtime on the same machine share one verified download.
 - Already-running sessions keep their current runtime version; the next launch switches to the updated version automatically.
@@ -131,5 +135,11 @@ Lody parses **Launch command** into a binary and argument list and spawns it dir
   </Card>
   <Card href="/docs/mcp" title="MCP Servers">
     Connect official one-click MCP integrations or custom stdio / Streamable HTTP servers.
+  </Card>
+  <Card href="/blog/guides/switch-claude-code-codex-antigravity/" title="Switch Between Claude Code, Codex & Antigravity">
+    Keep the same conversation and repo context when you hit a usage limit or want a second model.
+  </Card>
+  <Card href="/blog/guides/deepseek-harness-desktop-mobile-remote/" title="DeepSeek Harness on Desktop, Mobile & Shared Hosts">
+    Set up DeepSeek Harness locally, pair remote devices, and compare remote access workflows.
   </Card>
 </Cards>

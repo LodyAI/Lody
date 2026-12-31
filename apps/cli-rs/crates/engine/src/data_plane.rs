@@ -398,6 +398,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "codeCollabAllChangesScope": 1,
         "codeCollabDiffBlobs": 1,
         "sessionLiveActivity": 1,
+        "pendingInteractions": 1,
         "machineDiskStatus": 1,
         "sessionInputWithdraw": 1,
         "verifiedSessionControl": 1,
@@ -2162,6 +2163,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
 
     fn republish_machine_agents(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
         LoroEngineHub::republish_machine_agents(self, workspace_id)
+    }
+
+    fn republish_machine_agents_scheduled(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<lody_ports::AgentRepublishStep> {
+        LoroEngineHub::republish_machine_agents_scheduled(self, workspace_id)
     }
 
     fn delete_machine_flock_session_launch_config(

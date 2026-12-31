@@ -381,13 +381,12 @@ process.exit(result.status ?? 1);
       const manager = await newManager();
       const sessionId = `startup-${mode}` as SessionId;
       const brokerAuth = await fixture.auth('requester-a');
-      const info = await manager.createWorktree(
-        sessionId,
-        undefined,
-        mode === 'restore-cache' ? 'fixture-base' : undefined,
-        undefined,
-        brokerAuth
-      );
+      const info = await manager.createWorktree(sessionId, {
+        ...(mode === 'restore-cache'
+          ? { target: { kind: 'restore', branchName: 'fixture-base' } }
+          : {}),
+        auth: brokerAuth,
+      });
       expect(readFileSync(path.join(info.hostPath, 'README.md'), 'utf8')).toBe('fixture content');
       expect(info.headSha).toBe(fixture.head);
       expect(fixture.calls()).toBe(1);
@@ -407,13 +406,10 @@ process.exit(result.status ?? 1);
       vi.stubEnv('GITHUB_TOKEN', 'machine-owner-secondary-secret');
       fixture.seed();
       const manager = await newManager();
-      const info = await manager.createWorktree(
-        'checkout-auth' as SessionId,
-        undefined,
-        mode === 'restore' ? 'fixture-base' : undefined,
-        undefined,
-        await fixture.auth('requester-a')
-      );
+      const info = await manager.createWorktree('checkout-auth' as SessionId, {
+        ...(mode === 'restore' ? { target: { kind: 'restore', branchName: 'fixture-base' } } : {}),
+        auth: await fixture.auth('requester-a'),
+      });
       expect(readFileSync(path.join(info.hostPath, 'README.md'), 'utf8')).toBe('fixture content');
       expect(fixture.contexts()).toEqual(['requester-a', 'requester-a']);
     }
@@ -445,13 +441,9 @@ process.exit(result.status ?? 1);
     vi.stubEnv('LODY_GIT_CRED_CONTEXT_TOKEN', 'wrong-context');
     vi.stubEnv('LODY_GIT_CRED_BROKER_TOKEN', 'wrong-broker');
     for (const requester of ['requester-a', 'requester-b']) {
-      const info = await manager.createWorktree(
-        requester as SessionId,
-        undefined,
-        undefined,
-        undefined,
-        await fixture.auth(requester)
-      );
+      const info = await manager.createWorktree(requester as SessionId, {
+        auth: await fixture.auth(requester),
+      });
       expect(info.headSha).toBe(fixture.head);
     }
     expect(fixture.contexts()).toEqual(['requester-a', 'requester-b']);
@@ -463,13 +455,9 @@ process.exit(result.status ?? 1);
     const manager = await newManager();
     const sessionId = 'denied-startup' as SessionId;
     await expect(
-      manager.createWorktree(
-        sessionId,
-        undefined,
-        undefined,
-        undefined,
-        await fixture.auth('revoked')
-      )
+      manager.createWorktree(sessionId, {
+        auth: await fixture.auth('revoked'),
+      })
     ).rejects.toThrow('invalid_context');
     expect(manager.hasWorktree(sessionId)).toBe(false);
     expect(fixture.contexts()).toEqual([]);
@@ -645,13 +633,9 @@ process.exit(result.status ?? 1);
     // Create an ancestor branch `session` that blocks `session/<shortId>` via Git D/F conflict.
     fixture.nativeGit(['--git-dir', bareDir, 'branch', 'session', fixture.head]);
     const manager = await newManager();
-    const ancestorWorktree = await manager.createWorktree(
-      'df-ancestor-1234' as SessionId,
-      undefined,
-      undefined,
-      undefined,
-      await fixture.auth('requester-a')
-    );
+    const ancestorWorktree = await manager.createWorktree('df-ancestor-1234' as SessionId, {
+      auth: await fixture.auth('requester-a'),
+    });
     expect(ancestorWorktree.branch).toBe('session-2/df-ances');
     expect(readFileSync(path.join(ancestorWorktree.hostPath, 'README.md'), 'utf8')).toBe(
       'fixture content'
@@ -660,13 +644,9 @@ process.exit(result.status ?? 1);
     // Also verify descendant ref `session/<shortId>/nested` is detected before `worktree add`.
     fixture.nativeGit(['--git-dir', bareDir, 'branch', '-D', 'session']);
     fixture.nativeGit(['--git-dir', bareDir, 'branch', 'session/df-desce/nested', fixture.head]);
-    const descendantWorktree = await manager.createWorktree(
-      'df-descendant-56' as SessionId,
-      undefined,
-      undefined,
-      undefined,
-      await fixture.auth('requester-a')
-    );
+    const descendantWorktree = await manager.createWorktree('df-descendant-56' as SessionId, {
+      auth: await fixture.auth('requester-a'),
+    });
     expect(descendantWorktree.branch).toBe('session/df-desce-2');
   });
 
@@ -684,13 +664,9 @@ process.exit(result.status ?? 1);
     };
 
     const manager = await newManager();
-    const info = await manager.createWorktree(
-      'mirror-fallback' as SessionId,
-      undefined,
-      undefined,
-      undefined,
-      await fixture.auth('requester-a')
-    );
+    const info = await manager.createWorktree('mirror-fallback' as SessionId, {
+      auth: await fixture.auth('requester-a'),
+    });
     expect(readFileSync(path.join(info.hostPath, 'README.md'), 'utf8')).toBe('fixture content');
     // Both clone and fallback fetch ran so refs/remotes/origin/* are populated.
     expect(fixture.calls()).toBe(2);
@@ -718,13 +694,9 @@ process.exit(result.status ?? 1);
       return normal(command, args, options);
     };
     await expect(
-      manager.createWorktree(
-        'mirror-infra-fail' as SessionId,
-        undefined,
-        undefined,
-        undefined,
-        await fixture.auth('requester-a')
-      )
+      manager.createWorktree('mirror-infra-fail' as SessionId, {
+        auth: await fixture.auth('requester-a'),
+      })
     ).rejects.toMatchObject({
       _tag: 'WorktreeGitExecutionFailed',
       cause: { _tag: 'SpawnFailed' },

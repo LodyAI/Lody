@@ -12,7 +12,7 @@
 use super::mcp_session_orchestration_media::{McpExtraCallMeta, resolve_run_config_for_agent};
 use super::mcp_session_role::{
     ResolvedMcpRole, apply_role_work_context_inheritance, compose_agent_turn_prompt,
-    resolve_gitlab_project, resolve_mcp_session_create_role,
+    parse_gitlab_work_context, resolve_mcp_session_create_role,
 };
 use super::{
     canonicalize_json, derive_session_title, err_struct, normalize_mcp_server_ids,
@@ -231,20 +231,27 @@ fn work_context_kind(work_context: &Map<String, Value>) -> Option<&str> {
 }
 
 fn names_project_worktree_or_branch(work_context: &Map<String, Value>) -> bool {
-    ["projectId", "localProjectId", "worktree", "branch"]
-        .iter()
-        .any(|key| work_context.get(*key).is_some_and(|v| !v.is_null()))
+    [
+        "projectId",
+        "localProjectId",
+        "worktree",
+        "branch",
+        "newBranch",
+    ]
+    .iter()
+    .any(|key| work_context.get(*key).is_some_and(|v| !v.is_null()))
 }
 
 /// The `project` meta of a `local` work context, still without the project's name and path.
-struct LocalProjectRequest<'a> {
-    project_id: &'a str,
-    use_worktree: bool,
-    branch: Option<String>,
+pub(crate) struct LocalProjectRequest<'a> {
+    pub(crate) project_id: &'a str,
+    pub(crate) use_worktree: bool,
+    pub(crate) branch: Option<String>,
+    pub(crate) new_branch: Option<lody_ports::GitBranchName>,
 }
 
 impl<'a> LocalProjectRequest<'a> {
-    fn parse(work_context: &'a Map<String, Value>) -> Result<Self, McpStructuredError> {
+    pub(crate) fn parse(work_context: &'a Map<String, Value>) -> Result<Self, McpStructuredError> {
         let project_id = work_context
             .get("projectId")
             .or_else(|| work_context.get("localProjectId"))
@@ -265,10 +272,25 @@ impl<'a> LocalProjectRequest<'a> {
             ),
             Some(_) => return Err(invalid_input("workContext.branch must be a string")),
         };
+        let new_branch = match work_context.get("newBranch") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(nb)) => {
+                let trimmed = non_empty_trimmed_owned(Some(nb))
+                    .ok_or_else(|| invalid_input("workContext.newBranch cannot be empty"))?;
+                let parsed = lody_ports::GitBranchName::parse(&trimmed).map_err(|_| {
+                    invalid_input(&format!(
+                        "Invalid workContext.newBranch \"{trimmed}\": must be a valid git branch name."
+                    ))
+                })?;
+                Some(parsed)
+            }
+            Some(_) => return Err(invalid_input("workContext.newBranch must be a string")),
+        };
         Ok(Self {
             project_id,
             use_worktree,
             branch,
+            new_branch,
         })
     }
 }
@@ -554,9 +576,21 @@ impl DaemonRuntime {
                 )
                 .await?,
             )),
-            Some("gitlab") => Ok(Some(
-                resolve_gitlab_project(work_context).map_err(malformed)?,
-            )),
+            Some("gitlab") => {
+                let resolved = parse_gitlab_work_context(work_context).map_err(malformed)?;
+                Box::pin(crate::session_branch_preflight::preflight_gitlab_branches(
+                    self,
+                    &resolved.base_url,
+                    &resolved.repo_path,
+                    resolved.explicit_branch.as_deref(),
+                    resolved
+                        .new_branch
+                        .as_ref()
+                        .map(lody_ports::GitBranchName::as_str),
+                ))
+                .await?;
+                Ok(Some(resolved.project))
+            }
             _ => Err(malformed(invalid_input(
                 "workContext.kind must be 'chat', 'local', 'github' or 'gitlab'",
             ))),
@@ -603,11 +637,38 @@ impl DaemonRuntime {
                 "rootPath": stored.root_path,
             })
         };
+        let root_path_str = project
+            .get("rootPath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(root_str) = root_path_str {
+            self.deps
+                .worktree
+                .validate_local_branch_request(
+                    std::path::Path::new(root_str),
+                    request.branch.as_deref(),
+                    request.new_branch.as_ref(),
+                    request.use_worktree,
+                )
+                .map_err(|err| match err.kind {
+                    lody_ports::PortErrorKind::NotFound => {
+                        McpStructuredError::new("BRANCH_NOT_FOUND", err.message, false)
+                    }
+                    lody_ports::PortErrorKind::Conflict => {
+                        McpStructuredError::new("BRANCH_ALREADY_EXISTS", err.message, false)
+                    }
+                    _ => crate::mcp_session_orchestration::map_port_err(err),
+                })?;
+        }
         if request.use_worktree {
             project["useWorktree"] = json!(true);
         }
         if let Some(branch) = &request.branch {
             project["branch"] = json!(branch);
+        }
+        if let Some(new_branch) = &request.new_branch {
+            project["newBranch"] = json!(new_branch.as_str());
         }
         Ok(project)
     }

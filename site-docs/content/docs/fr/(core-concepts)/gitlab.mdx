@@ -1,6 +1,6 @@
 ---
 title: Intégration GitLab
-description: Connectez gitlab.com et des instances GitLab auto-hébergées par machine pour le suivi automatique des Merge Requests, la revue de MR intégrée, les worktrees gérés, GitLab Auto Delivery et des identifiants strictement locaux.
+description: "Connectez gitlab.com et GitLab auto-hébergé par machine : suivi et revue de MR, worktrees gérés, Auto Delivery et identifiants locaux."
 ---
 
 # Intégration GitLab
@@ -122,7 +122,7 @@ Une fois un hôte GitLab configuré sur une machine, les [Projets locaux](/fr/do
 - **Actions de revue et de fusion :** commentez, répondez, résolvez ou rouvrez des fils, **Approuvez / Retirez l'approbation**, marquez **Prêt pour revue**, exécutez **Merge / Squash / Rebase**, **Fermez / Rouvrez** et supprimez la branche source depuis l'onglet MR ou la barre de session.
 - **Worktrees gérés sans clonage manuel :** sélectionnez un dépôt GitLab activé et une branche de base directement dans Nouvelle discussion. Lody gère un dépôt nu partagé et des [worktrees](/fr/docs/worktrees) isolés par session, en fournissant les identifiants dédiés à l'hôte et les certificats CA privés à chaque opération Git sans jamais écrire de jetons dans `.git/config`.
 - **Badges MR automatiques et compatibilité serveur :** les badges Ouverte, Brouillon, Fusionnée et Fermée restent synchronisés dans la barre latérale et l'en-tête de session, avec une compatibilité automatique pour les serveurs GitLab auto-hébergés anciens ou restreints.
-- **GitLab Auto Delivery :** activez [Auto Delivery](/fr/docs/automations) par session sur les sessions MR GitLab afin que Lody crée ou passe en prêt les MR brouillons, répare les pipelines CI en échec, résolve les conflits et mène automatiquement la MR jusqu'à la fusion.
+- **GitLab Auto Delivery :** activez [Auto Delivery](/fr/docs/automations/) par session sur les sessions MR GitLab afin que Lody crée ou passe en prêt les MR brouillons, répare les pipelines CI en échec, résolve les conflits, suive les **GitLab Merge Trains** (y compris la réparation des échecs de train, délais dépassés, erreurs de fusion ou conflits) et mène automatiquement la MR jusqu'à la fusion — y compris pour les dépôts sans CI configurée (après une vérification de 60 secondes lorsqu'aucun contrôle n'est remonté).
 
 ## Questions fréquentes
 

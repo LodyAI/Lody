@@ -3,6 +3,7 @@ import {
   createBotReplyRef,
   DEFAULT_BOT_NAME,
   formatBotAnchorId,
+  hasBotBubbleBody,
   isHumanOrLegacyMessageAuthor,
   parseBotTriggerWakePrompt,
   type AgentRoleProposalMeta,
@@ -71,6 +72,7 @@ import {
   ScheduleEditProposalNotice,
   ScheduleProposalNotice,
 } from '@/components/schedules/schedule-proposal-notice';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
 import { conversationSurface } from '@/components/ai-gui/surface';
 import {
   estimatePlaceholderHeight,
@@ -275,6 +277,18 @@ const triggerWakeStyles = stylex.create({
   },
 });
 
+// Both senders use the same desktop bubble geometry. The bubble itself
+// supplies the prose inset, including the first paragraph of a Bot reply.
+const desktopBubbleTheme = stylex.createTheme(conversation, {
+  bubblePaddingInline: space[3],
+  bubblePaddingBlock: space[2],
+  bubbleRadius: radius.small,
+  railInset: '0px',
+  paragraphGap: space[2],
+});
+
+const NARROW_REPLY = '@container bot-reply (width < 440px)';
+
 const styles = stylex.create({
   streamRoot: {
     position: 'relative',
@@ -344,6 +358,11 @@ const styles = stylex.create({
     width: '100%',
     minWidth: 0,
   },
+  userCopySlot: {
+    flexShrink: 0,
+    paddingInlineEnd: space[1],
+    paddingTop: space[1.5],
+  },
   userBubbleStack: {
     display: 'flex',
     minWidth: 0,
@@ -363,7 +382,7 @@ const styles = stylex.create({
     opacity: {
       default: 0,
       ':focus-visible': 1,
-      [stylex.when.ancestor(':hover')]: 1,
+      [stylex.when.ancestor(':is([data-bot-user-message]):hover')]: 1,
     },
     transitionProperty: 'opacity',
     transitionDuration: themeDuration[150],
@@ -428,6 +447,7 @@ const styles = stylex.create({
   systemStripPad: {
     paddingBlock: 6,
   },
+  consecutiveBubbleGap: { paddingTop: space[1], paddingBottom: 0 },
   siblingGap: {
     paddingTop: 6,
     paddingBottom: 0,
@@ -446,7 +466,7 @@ const styles = stylex.create({
   lastRow: {
     paddingBottom: space[2],
   },
-  roundLastRow: {
+  mobileRoundLastRow: {
     paddingBottom: 20,
   },
   readGroupRail: {
@@ -481,6 +501,7 @@ const styles = stylex.create({
     transitionDuration: themeDuration[150],
     transitionTimingFunction: themeEasing.pro,
   },
+  desktopReply: { containerType: 'inline-size', containerName: 'bot-reply' },
   column: {
     display: 'flex',
     flexDirection: 'column',
@@ -527,6 +548,7 @@ const styles = stylex.create({
   },
   bubbleRow: {
     display: 'flex',
+    flexDirection: { default: 'row', [NARROW_REPLY]: 'column' },
     alignItems: 'flex-start',
     justifyContent: 'flex-start',
     width: '100%',
@@ -544,6 +566,15 @@ const styles = stylex.create({
     gap: 8,
     backgroundColor: colors.elevatedBackground,
     boxShadow: shadow.card,
+  },
+  // Outer lists share the bubble's padding. Nested list spacing stays intact.
+  bubbleProse: {
+    ':is(*) [data-text-selectable] > :is(ul, ol):first-child': { marginTop: 0 },
+    ':is(*) [data-text-selectable] > :is(ul, ol):last-child': { marginBottom: 0 },
+  },
+  desktopBubble: {
+    backgroundColor: colors.trayBackground,
+    boxShadow: 'none',
   },
   bubbleRead: {
     backgroundColor: colors.wellBackground,
@@ -564,7 +595,7 @@ const styles = stylex.create({
       default: 0,
       '@media (min-width: 640px)': 101,
     },
-    paddingInlineStart: space[2],
+    paddingInlineStart: { default: space[2], [NARROW_REPLY]: 0 },
   },
   replyPillRow: {
     display: 'flex',
@@ -814,9 +845,9 @@ export function BotReplyBubble({
   };
   const handleInteractiveLeave = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.pointerType === 'touch') return;
-    const nextTarget = event.relatedTarget as Node | null;
+    const nextTarget = event.relatedTarget;
     if (
-      nextTarget &&
+      nextTarget instanceof Node &&
       (bubbleRef.current?.contains(nextTarget) || sideActionsRef.current?.contains(nextTarget))
     ) {
       return;
@@ -831,7 +862,11 @@ export function BotReplyBubble({
 
   return (
     <div
-      {...stylex.props(styles.column)}
+      {...stylex.props(
+        styles.column,
+        !isMobile && styles.desktopReply,
+        !isMobile && [desktopBubbleTheme, styles.bubbleProse]
+      )}
       data-coordinator-reply-bubble=""
       data-coordinator-anchor-id={anchorId}
       onClick={
@@ -874,8 +909,9 @@ export function BotReplyBubble({
               {...stylex.props(
                 conversationSurface.bubble,
                 styles.bubble,
+                !isMobile && styles.desktopBubble,
                 isRead && styles.bubbleRead,
-                isRunStart && styles.bubbleRunStart,
+                isMobile && isRunStart && styles.bubbleRunStart,
                 hasCardPayload && styles.bubbleWithOptions
               )}
             >
@@ -973,16 +1009,11 @@ function BotProactiveCardRow({
 
   if (!resolvedCard) return null;
 
-  const hasBubbleBody =
-    entry.body.trim().length > 0 ||
-    (entry.images?.length ?? 0) > 0 ||
-    (entry.files?.length ?? 0) > 0;
-
   return (
     <div {...stylex.props(styles.avatarAlignedSlot)}>
       <BotProactiveCard
         card={resolvedCard}
-        hasBubbleBody={hasBubbleBody}
+        hasBubbleBody={hasBotBubbleBody(entry)}
         superseded={isSuperseded}
         onCustomReply={
           coordinator?.onReplyToBubble
@@ -1173,9 +1204,55 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
     }, 1500);
   };
 
+  const replyCountPill =
+    userReplyCount > 0 && coordinator?.onOpenThread ? (
+      <BotThreadReplyCountPill
+        count={userReplyCount}
+        onClick={() =>
+          coordinator.onOpenThread!(
+            userAnchorId,
+            getCopyTextFromMessageItems(message.items, copyWorkspaceId)
+          )
+        }
+      />
+    ) : null;
+  const copyButton = (
+    <Tooltip.Provider>
+      <Tooltip.Root>
+        <Tooltip.Trigger
+          delay={500}
+          render={
+            <Button
+              type="button"
+              variant="ghost"
+              icon
+              height="calc(var(--spacing) * 7)"
+              width="calc(var(--spacing) * 7)"
+              className={stylex.props(messageActionButtonTheme, messageActionInkTheme).className}
+              xstyle={!isMobile ? styles.userActionDesktop : undefined}
+              onClick={() => void handleCopy()}
+              aria-label="Copy message"
+            >
+              {didCopy ? (
+                <Check {...stylex.props(styles.iconSm)} />
+              ) : (
+                <Copy {...stylex.props(styles.iconSm)} />
+              )}
+            </Button>
+          }
+        />
+        <Tooltip.Content>{didCopy ? t('common.copied', 'Copied') : 'Copy message'}</Tooltip.Content>
+      </Tooltip.Root>
+    </Tooltip.Provider>
+  );
+
   return (
     <div
-      {...stylex.props(conversationSurface.userRow, isMobile && conversationSurface.mobileUserRow)}
+      {...stylex.props(
+        conversationSurface.userRow,
+        isMobile && conversationSurface.mobileUserRow,
+        !isMobile && [desktopBubbleTheme, styles.bubbleProse]
+      )}
       data-coordinator-anchor-id={userAnchorId}
     >
       <UserMessageAuthorSlot
@@ -1186,13 +1263,11 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
         onNavigateSession={onNavigateSession}
       />
       <div
-        {...withClassName(
-          stylex.props(
-            stylex.defaultMarker(),
-            conversationSurface.userStack,
-            isMobile && conversationSurface.mobileUserStack
-          ),
-          'group/usermsg'
+        data-bot-user-message=""
+        {...stylex.props(
+          stylex.defaultMarker(),
+          conversationSurface.userStack,
+          isMobile && conversationSurface.mobileUserStack
         )}
       >
         <div {...stylex.props(conversationSurface.metadata)} data-testid="user-message-metadata">
@@ -1223,6 +1298,7 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
         </div>
 
         <div {...stylex.props(styles.userRowEnd)}>
+          {!isMobile ? <div {...stylex.props(styles.userCopySlot)}>{copyButton}</div> : null}
           <div {...stylex.props(styles.userBubbleStack)}>
             {showUserInlineQuote && userReplyTo ? (
               <BotInlineQuoteChip
@@ -1276,50 +1352,12 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
           </div>
         </div>
 
-        <div {...stylex.props(styles.userActionsRow)}>
-          {userReplyCount > 0 && coordinator?.onOpenThread ? (
-            <BotThreadReplyCountPill
-              count={userReplyCount}
-              onClick={() =>
-                coordinator.onOpenThread!(
-                  userAnchorId,
-                  getCopyTextFromMessageItems(message.items, copyWorkspaceId)
-                )
-              }
-            />
-          ) : null}
-          <Tooltip.Provider>
-            <Tooltip.Root>
-              <Tooltip.Trigger
-                delay={500}
-                render={
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    icon
-                    height="calc(var(--spacing) * 7)"
-                    width="calc(var(--spacing) * 7)"
-                    className={
-                      stylex.props(messageActionButtonTheme, messageActionInkTheme).className
-                    }
-                    xstyle={!isMobile ? styles.userActionDesktop : undefined}
-                    onClick={() => void handleCopy()}
-                    aria-label="Copy message"
-                  >
-                    {didCopy ? (
-                      <Check {...stylex.props(styles.iconSm)} />
-                    ) : (
-                      <Copy {...stylex.props(styles.iconSm)} />
-                    )}
-                  </Button>
-                }
-              />
-              <Tooltip.Content>
-                {didCopy ? t('common.copied', 'Copied') : 'Copy message'}
-              </Tooltip.Content>
-            </Tooltip.Root>
-          </Tooltip.Provider>
-        </div>
+        {isMobile || replyCountPill ? (
+          <div {...stylex.props(styles.userActionsRow)}>
+            {replyCountPill}
+            {isMobile ? copyButton : null}
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -2080,12 +2118,15 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
               ? styles.cardGap
               : row.isFirstRowForMessage
                 ? styles.firstRow
-                : styles.siblingGap;
-        const endStyle = row.endsRound
-          ? styles.roundLastRow
-          : row.isLastRowForMessage
-            ? styles.lastRow
-            : undefined;
+                : !isMobile && content.kind === 'bot_bubble' && !content.isRunStart
+                  ? styles.consecutiveBubbleGap
+                  : styles.siblingGap;
+        const endStyle =
+          isMobile && row.endsRound
+            ? styles.mobileRoundLastRow
+            : row.isLastRowForMessage
+              ? styles.lastRow
+              : undefined;
 
         return (
           <ConversationColumn key={row.key} className={stylex.props(gapStyle, endStyle).className}>

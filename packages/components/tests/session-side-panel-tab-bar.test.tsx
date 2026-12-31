@@ -175,6 +175,48 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
     ]);
   });
 
+  it('keeps pinned tabs beside the scrolling ones and names them when only their icon fits', async () => {
+    const pinned: SessionSidePanelTabItem[] = [
+      { id: 'board', label: 'Tasks', kind: 'board', pinned: true },
+      { id: 'connectors', label: 'Connectors', kind: 'connectors', pinned: true },
+    ];
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const onTabSelect = vi.fn();
+    const renderBar = (tabs: SessionSidePanelTabItem[]) =>
+      act(() =>
+        root?.render(
+          createElement(SessionSidePanelTabBar, {
+            scopeKey: 'bot',
+            tabs,
+            activeTabId: 'board',
+            onTabSelect,
+            onTabClose: () => undefined,
+            closeTabLabel: (label: string) => `Close ${label}`,
+          })
+        )
+      );
+    const labels = () =>
+      Array.from(container!.querySelectorAll('[role="tab"]'), (tab) => tab.textContent);
+
+    await renderBar(pinned);
+    expect(labels()).toEqual(['Tasks', 'Connectors']);
+
+    await renderBar([
+      ...pinned,
+      { id: 'session:child', label: 'Child audit', kind: 'session', closeable: true },
+    ]);
+    expect(labels()).toEqual(['', '', 'Child audit']);
+    const connectors = container.querySelector<HTMLElement>(
+      '[role="tab"][aria-label="Connectors"]'
+    );
+    const child = container.querySelectorAll('[role="tab"]')[2]!;
+    expect(connectors?.closest('[role="tablist"]')).not.toBe(child.closest('[role="tablist"]'));
+    await act(async () => connectors?.click());
+    expect(onTabSelect).toHaveBeenCalledWith('connectors');
+  });
+
   it('detaches Framer Motion layout projections when scopeKey changes across sessions', async () => {
     const tabsA: SessionSidePanelTabItem[] = [
       { id: 'changes', label: 'All Changes', kind: 'changes', closeable: true },

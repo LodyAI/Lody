@@ -1,7 +1,42 @@
 import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveElectronReleaseProfile } from '../release-profile.mjs'
+import { resolveCloudElectronUpdateConfig } from '../sparkle-packaging.mjs'
 
 const electronDir = fileURLToPath(new URL('../', import.meta.url))
+
+// Fail fast before spending ~90s building CLI bundles if Cloud Electron packaging env vars are incomplete.
+if (process.env.VITE_LODY_PLATFORM === 'cloud') {
+  const environment = process.env.LODY_ENV?.trim()
+  if (!['production', 'staging'].includes(environment ?? '')) {
+    throw new Error('Cloud Electron requires LODY_ENV=production or LODY_ENV=staging')
+  }
+  for (const key of [
+    'VITE_CONVEX_DEPLOY_URL',
+    'VITE_CONVEX_SITE_URL',
+    'VITE_SERVER_URL',
+    'VITE_SITE_URL'
+  ]) {
+    if (!process.env[key]?.trim()) {
+      throw new Error(`Cloud Electron requires ${key}`)
+    }
+  }
+  const pkg = JSON.parse(fs.readFileSync(path.join(electronDir, 'package.json'), 'utf8'))
+  const releaseProfile = resolveElectronReleaseProfile({
+    environment,
+    baseVersion: pkg.version,
+    env: process.env
+  })
+  resolveCloudElectronUpdateConfig({
+    environment,
+    releaseChannel: releaseProfile.channel,
+    updateBaseUrl: process.env.VITE_ELECTRON_UPDATE_URL,
+    configuredChannel: process.env.VITE_ELECTRON_UPDATE_CHANNEL
+  })
+}
+
 const childEnv = {
   ...process.env,
   LODY_PLATFORM: process.env.VITE_LODY_PLATFORM === 'cloud' ? 'cloud' : 'local',

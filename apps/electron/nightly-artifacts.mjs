@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { cp, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parse as parseYaml } from 'yaml'
-import { mergeMacUpdaterYaml } from '../../.github/scripts/merge-mac-updater-metadata.mjs'
 import { nightlyCandidateEnvironment } from './nightly-candidate.mjs'
 import { resolveElectronReleaseProfile } from './release-profile.mjs'
 import { resolveCloudElectronUpdateConfig } from './sparkle-packaging.mjs'
@@ -29,10 +27,7 @@ function updateBase(url) {
 }
 
 function macArchitectures(target) {
-  if (target === 'mac') return ['arm64', 'x64']
-  if (target === 'mac-arm64') return ['arm64']
-  if (target === 'mac-x64') return ['x64']
-  return []
+  return target === 'mac-arm64' ? ['arm64'] : []
 }
 
 function targetFiles(target, version) {
@@ -266,49 +261,6 @@ export async function verifyNightlyArtifacts({
     )
   }
   return manifest
-}
-
-/** Merge verified arm64/x64 updater manifests into one validated `nightly-mac.yml`. */
-export function mergeNightlyMacUpdaterMetadata({ arm64Yaml, x64Yaml, version, files }) {
-  const mergedText = mergeMacUpdaterYaml(arm64Yaml, x64Yaml)
-  const metadata = parseYaml(mergedText)
-  assert.equal(metadata?.version, version, 'Merged mac updater version mismatch')
-  if (!Array.isArray(metadata.files) || metadata.files.length === 0) {
-    throw new Error('Merged mac updater metadata has no files')
-  }
-  const referenced = new Set()
-  for (const file of metadata.files) {
-    safeNightlyKey(file.url)
-    if (file.url.includes('/') || !Object.hasOwn(files, file.url)) {
-      throw new Error(`Merged mac updater references an unverified file: ${file.url}`)
-    }
-    assert.equal(file.size, files[file.url].size, `Merged mac updater size mismatch: ${file.url}`)
-    assert.equal(
-      file.sha512,
-      files[file.url].sha512,
-      `Merged mac updater sha512 mismatch: ${file.url}`
-    )
-    if (referenced.has(file.url)) {
-      throw new Error(`Duplicate merged mac updater file: ${file.url}`)
-    }
-    referenced.add(file.url)
-  }
-  for (const architecture of ['arm64', 'x64']) {
-    const expectedZip = `Lody-${version}-${architecture}-nightly.zip`
-    assert.ok(referenced.has(expectedZip), `Merged mac updater is missing ${expectedZip}`)
-  }
-  assert.ok(referenced.has(metadata.path), 'Merged mac updater path is not a verified asset')
-  assert.equal(
-    metadata.sha512,
-    files[metadata.path].sha512,
-    'Merged mac updater legacy sha512 mismatch'
-  )
-  const bytes = Buffer.from(mergedText, 'utf8')
-  return {
-    bytes,
-    size: bytes.length,
-    sha256: createHash('sha256').update(bytes).digest('hex')
-  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

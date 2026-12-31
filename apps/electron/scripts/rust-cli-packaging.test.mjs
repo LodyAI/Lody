@@ -44,24 +44,17 @@ function writeBinaryFile(filePath, content = 'synthetic-rust-cli-binary', mode =
 }
 
 void test('resolveRustBuildTargets maps all CI Electron matrix targets and fails closed on unknown ones', () => {
-  assert.deepEqual(resolveRustBuildTargets({ target: 'mac', buildScript: 'build:mac:release' }), [
-    { platform: 'darwin', arch: 'arm64', triple: 'aarch64-apple-darwin' },
-    { platform: 'darwin', arch: 'x64', triple: 'x86_64-apple-darwin' }
-  ])
-  assert.deepEqual(
-    resolveRustBuildTargets({
-      target: 'mac',
-      buildScript: 'build:mac:staging',
-      hostArch: 'x64'
-    }),
-    [{ platform: 'darwin', arch: 'x64', triple: 'x86_64-apple-darwin' }]
-  )
+  for (const buildScript of ['build:mac:arm64:release', 'build:mac:staging'])
+    assert.deepEqual(resolveRustBuildTargets({ target: 'mac', buildScript }), [
+      { platform: 'darwin', arch: 'arm64', triple: 'aarch64-apple-darwin' }
+    ])
   assert.deepEqual(resolveRustBuildTargets({ target: 'mac-arm64' }), [
     { platform: 'darwin', arch: 'arm64', triple: 'aarch64-apple-darwin' }
   ])
-  assert.deepEqual(resolveRustBuildTargets({ target: 'mac-x64' }), [
-    { platform: 'darwin', arch: 'x64', triple: 'x86_64-apple-darwin' }
-  ])
+  assert.throws(
+    () => resolveRustBuildTargets({ target: 'mac-x64', buildScript: 'build:mac:x64:release' }),
+    /Unsupported Electron build target/
+  )
   assert.deepEqual(resolveRustBuildTargets({ target: 'win', buildScript: 'build:win:release' }), [
     { platform: 'win32', arch: 'x64', triple: 'x86_64-pc-windows-msvc' }
   ])
@@ -246,11 +239,48 @@ void test('syncCliDist stages Node CLI and optional host Rust lody with executab
     assert.equal(existsSync(path.join(destDir, 'index.js')), true)
     assert.equal(existsSync(path.join(destDir, 'index.js.map')), false)
     assert.equal(existsSync(path.join(destDir, 'package.json')), true)
+    assert.equal(
+      JSON.parse(readFileSync(path.join(destDir, 'package.json'), 'utf8')).version,
+      '1.2.3'
+    )
     assert.equal(result.rustResult.staged, true)
     assert.equal(existsSync(path.join(destDir, rustBinName)), true)
     if (process.platform !== 'win32') {
       assert.equal(statSync(path.join(destDir, rustBinName)).mode & 0o777, 0o755)
     }
+
+    // Nightly desktop provenance overrides the fallback apps/cli/package.json version.
+    writeFileSync(
+      path.join(sourceDir, 'lody-desktop-build.json'),
+      JSON.stringify({ channel: 'nightly', version: '0.125.0-nightly.9' })
+    )
+    await syncCliDist({
+      sourceDir,
+      destDir,
+      cliPackagePath,
+      env: {},
+      skipNativeDeps: true
+    })
+    assert.equal(
+      JSON.parse(readFileSync(path.join(destDir, 'package.json'), 'utf8')).version,
+      '0.125.0-nightly.9'
+    )
+
+    writeFileSync(
+      path.join(sourceDir, 'lody-desktop-build.json'),
+      JSON.stringify({ channel: 'nightly' })
+    )
+    await assert.rejects(
+      () =>
+        syncCliDist({
+          sourceDir,
+          destDir,
+          cliPackagePath,
+          env: {},
+          skipNativeDeps: true
+        }),
+      /Invalid lody-desktop-build\.json.*missing version/
+    )
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

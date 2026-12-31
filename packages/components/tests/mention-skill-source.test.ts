@@ -79,10 +79,15 @@ describe('mergeMentionSkillState', () => {
 });
 
 describe('getAllowedSkillMentionDirs', () => {
-  it('offers and expands the Magpie router only for the bound builtin Codex', () => {
+  it('offers native Codex skills and selects the Magpie router from the bound profile', () => {
     const dir = '~/.codex/skills/magpie-skills';
     const absolutePath = '/home/test/.magpie/router/SKILL.md';
     const items = buildSkillMentionItems([
+      {
+        scope: 'global',
+        dir: '~/.codex/skills',
+        skills: [skill({ name: 'personal', relativePath: '~/.codex/skills/personal/SKILL.md' })],
+      },
       {
         scope: 'global',
         dir,
@@ -91,11 +96,20 @@ describe('getAllowedSkillMentionDirs', () => {
     ]);
     const agent = { cliType: 'builtin', agentType: 'codex' } as const;
     const magpie = { ...agent, magpieGatewayUrl: 'http://127.0.0.1:3425' };
-    const allowed = getAllowedSkillMentionDirs(magpie);
-    expect(selectSkillMentionCandidates(items, 'magpie', allowed)).toHaveLength(1);
-    expect(expandInText('$magpie-skills', items, allowed)).toBe(
-      `use /magpie-skills [Skill Path](${absolutePath})`
-    );
+    const ordinary = getAllowedSkillMentionDirs(agent);
+    expect(selectSkillMentionCandidates(items, '', ordinary).map((item) => item.token)).toEqual([
+      'personal',
+    ]);
+    for (const binding of [magpie, { ...agent, accountKind: 'gateway' as const }]) {
+      const allowed = getAllowedSkillMentionDirs(binding);
+      expect(selectSkillMentionCandidates(items, '', allowed).map((item) => item.token)).toEqual([
+        'magpie-skills',
+        'personal',
+      ]);
+      expect(expandInText('$magpie-skills', items, allowed)).toBe(
+        `use /magpie-skills [Skill Path](${absolutePath})`
+      );
+    }
     for (const other of [agent, { ...magpie, agentType: 'pi' }]) {
       const dirs = getAllowedSkillMentionDirs(other);
       expect(selectSkillMentionCandidates(items, 'magpie', dirs)).toEqual([]);

@@ -471,6 +471,7 @@ export const NativeRoostObserveSchema = RoostSessionTarget.extend({
 export const NativeRoostReadPageSchema = RoostSessionTarget.extend({
   direction: z.enum(['latest', 'older', 'oldest', 'newer']),
   cursor: z.string().min(1).max(256).optional(),
+  appendTurnId: z.string().min(1).max(256).optional(),
   limit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE),
 }).strict();
 export const NativeRoostReadTurnsSchema = RoostSessionTarget.extend({

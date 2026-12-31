@@ -1,7 +1,7 @@
 ---
 title: "A mobile Conductor alternative for parallel Git worktrees"
 date: 2026-12-28
-description: "Compare Conductor, T3 Code, Orca, Claude Squad, Paradev, and Lody for running parallel Git worktrees across macOS, Windows, and Linux with iOS/Android control and local-first exit paths."
+description: "Compare Conductor, T3 Code, Orca, Claude Squad, Paradev, and Lody for parallel Git worktrees on macOS, Windows, Linux, iOS, and Android."
 image: /_docs-assets/conductor-alternative/cover.jpg
 imageAlt: "Parallel Git worktree branches linked by dotted lines to a smartphone."
 tag: Guide
@@ -35,7 +35,7 @@ For setups that include iOS or Android:
 | **Worktrees** | Per workspace | Per task | Per thread or in-place | Auto on GitHub/GitLab; opt-in on local folders |
 | **Agents** | Claude Code, Codex, Antigravity, Cursor, OpenCode | Claude Code, Codex, OpenCode, Grok, Gemini CLI | Claude Code, Codex, Cursor, Copilot, Antigravity | Claude Code, Codex, Antigravity, [ACP agents](/docs/ai-providers/) |
 | **Relay / privacy** | Meta / Conductor Cloud | Direct / self-managed | Direct LAN/Tailscale; T3 Connect uses Cloudflare Tunnels (non-E2EE) | Hosted TLS relay (server-readable; no model training) |
-| **Pricing** | Local Mac free; ~$50/mo Cloud & iOS | Free (BYOK) | Free (BYOK) | Free (200 sessions, 30 user prompts/session) or [Plus](/price/) ($8–10/mo) |
+| **Pricing** | Local Mac free; ~$50/mo Cloud & iOS | Free (BYOK) | Free (BYOK) | Free (2 workspaces, 200 sessions/workspace, unlimited turns) or [Plus](/price/) ($8–10/mo) |
 
 ### Picking between T3 Code, Orca, Conductor, and Lody
 
@@ -55,7 +55,7 @@ If you want to cut the cloud out completely, the public Apache 2.0 repo ([LodyAI
 
 On hosted workspaces, your source tree, API keys, and OAuth tokens stay on your machine. Synced transcripts and diffs you open on mobile transit over TLS and sit server-readable on Lody's servers so the phone app can load history anytime. We don't train models on your data, and you can delete workspaces or account data whenever you want ([Privacy Policy](/privacy/)). If your company forbids any server-readable relay, pick T3 Code over Tailscale or Orca.
 
-Hosted Free workspaces include 2 workspaces, up to 200 existing sessions per workspace, and 30 user prompts per session, with mobile included. Archiving cleans up a session's worktree folder and hides it from the sidebar while keeping history. You have to **delete** old sessions to free slots under the 200 cap. Plus ($8/seat/month yearly or $10/month) removes both limits.
+Hosted Free workspaces include 2 workspaces, up to 200 existing sessions per workspace, unlimited turns per session, up to 3 team members, and mobile access. Archiving cleans up a session's worktree folder and hides it from the sidebar while keeping history. You have to **delete** old sessions to free slots under the 200 cap. Plus ($8/seat/month yearly or $10/month) removes the workspace, session, and member caps.
 
 ## Unblocking parallel worktrees from iOS and Android
 
@@ -78,6 +78,8 @@ On iOS, active worktrees stay pinned in Dynamic Island and Lock Screen Live Acti
 When an agent stops for tool approval, tapping the push alert opens the exact command and diff so you can confirm or reject it from your phone. If your phone loses signal on a train, local runs keep going on the host daemon and queued replies flush once service returns. If the host goes offline mid-turn, the run pauses until the daemon reconnects.
 
 You can also tap **+ New** on mobile to spin up a worktree on any online Mac, Windows, or Linux host, leave inline comments in the [diff viewer](/docs/diff-viewer/), or [hand a stalled thread from Claude Code to Codex](/blog/guides/switch-claude-code-codex-antigravity/) on the same machine. Handoffs pass a summary of your request and recent turns while leaving uncommitted files on disk, which works well for finishing a failing test even if it won't carry deep context through a messy multi-file refactor.
+
+For a deeper comparison of phone remote-control setups—including Claude Code `/rc`, ChatGPT desktop pairing, SSH + `tmux` over Tailscale, Happy, and safe unattended permission configs—see [Remote control Claude Code and Codex from your phone](/blog/guides/remote-control-claude-code-codex-from-phone/).
 
 <div className="guide-media-grid">
   <figure className="guide-media">
@@ -139,3 +141,9 @@ Moving an existing project over takes a few minutes:
 - On headless Linux boxes, run `loginctl enable-linger "$USER"` so `lody daemon` stays alive after SSH disconnects ([Machines & Connections](/docs/machines/)).
 
 Desktop, mobile, and CLI builds are on the [download page](/download/), and the source is on [GitHub](https://github.com/LodyAI/Lody).
+
+## Related guides
+
+- [Remote Control Claude Code & Codex from Your Phone](/blog/guides/remote-control-claude-code-codex-from-phone/) — Compare official remote apps, SSH + tmux, Happy, and Lody for mobile diffs and approvals.
+- [How to Orchestrate Any Coding Agent in Lody](/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — Coordinate multiple coding agents or parallel worktree workers from a single chat.
+- [Switch Between Claude Code, Codex & Antigravity](/blog/guides/switch-claude-code-codex-antigravity/) — Keep the same conversation and repo context when you hit a usage limit or want a second model.

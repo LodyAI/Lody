@@ -1,5 +1,7 @@
+import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
+import { Popover } from '@lody/ui/popover';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { SessionPullRequestView } from '@lody/shared';
@@ -24,6 +26,7 @@ import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import { Menu } from '@/ui/menu';
+import { StaticWorkingMark } from '@/ui/working-status-mark';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { botSurface } from './bot-surface';
 import {
@@ -43,9 +46,10 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: 4,
     minWidth: 0,
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
   },
   glyph: { flexShrink: 0 },
+  handedOver: { flexShrink: 0, color: colors.tertiaryLabel },
   truncate: {
     minWidth: 0,
     overflow: 'hidden',
@@ -61,7 +65,9 @@ const styles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
     color: colors.tertiaryLabel,
   },
+  detailActions: { display: 'flex', justifyContent: 'flex-end', gap: space[1] },
   fullUpdate: {
+    whiteSpace: 'pre-wrap',
     margin: 0,
     fontSize: text.footnoteSize,
     lineHeight: text.subheadlineLeading,
@@ -239,125 +245,112 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
         })
       : undefined;
 
-  let actions: ReactNode = null;
-  if (isIgnored) {
-    actions = onRestoreTask ? (
-      <Button
-        size="mini"
-        variant="ghost"
-        data-bot-task-board-restore={row.workItemId}
-        onClick={() => onRestoreTask(row)}
-      >
-        <RotateCcw size={11} aria-hidden="true" />
-        {t('bot.board.restore', 'Restore')}
-      </Button>
-    ) : null;
-  } else if (row.stage === 'proposed' && onSendCoordinatorPrompt) {
-    const canIgnore = needsYou && onIgnoreTask;
-    actions = (
-      <>
-        <Button
-          size="mini"
-          variant="primary"
-          onClick={() =>
-            onSendCoordinatorPrompt(
-              t('bot.board.confirmStartPrompt', 'Confirm and start {{task}}.', { task: taskRef })
-            )
+  const proposed = !isIgnored && row.stage === 'proposed';
+  const canAdjust = proposed && onPrefillCoordinatorPrompt;
+  const canIgnore = needsYou && onIgnoreTask;
+  const more =
+    canAdjust || canIgnore ? (
+      <Menu.Root>
+        <Menu.Trigger
+          render={
+            <Button
+              icon
+              size="mini"
+              variant="ghost"
+              aria-label={t('common.more', 'More')}
+              data-bot-task-board-more={row.workItemId}
+            />
           }
         >
-          <Play size={10} aria-hidden="true" />
-          {t('bot.board.confirmStart', 'Confirm & start')}
-        </Button>
-        {onPrefillCoordinatorPrompt || canIgnore ? (
-          <Menu.Root>
-            <Menu.Trigger
-              render={
-                <Button
-                  icon
-                  size="mini"
-                  variant="ghost"
-                  aria-label={t('common.more', 'More')}
-                  data-bot-task-board-more={row.workItemId}
-                />
+          <Ellipsis size={14} aria-hidden="true" />
+        </Menu.Trigger>
+        <Menu.Content align="end">
+          {canAdjust ? (
+            <Menu.Item
+              icon={Pencil}
+              onClick={() =>
+                onPrefillCoordinatorPrompt(
+                  t('bot.board.adjustPromptPrefix', 'About {{task}}: ', { task: taskRef })
+                )
               }
             >
-              <Ellipsis size={14} aria-hidden="true" />
-            </Menu.Trigger>
-            <Menu.Content align="end">
-              {onPrefillCoordinatorPrompt ? (
-                <Menu.Item
-                  icon={Pencil}
-                  onClick={() =>
-                    onPrefillCoordinatorPrompt(
-                      t('bot.board.adjustPromptPrefix', 'About {{task}}: ', { task: taskRef })
-                    )
-                  }
-                >
-                  {t('bot.board.adjustTask', 'Adjust')}
-                </Menu.Item>
-              ) : null}
-              {canIgnore ? (
-                <Menu.Item
-                  icon={EyeOff}
-                  data-bot-task-board-ignore={row.workItemId}
-                  onClick={() => onIgnoreTask(row)}
-                >
-                  {t('bot.board.ignore', 'Ignore')}
-                </Menu.Item>
-              ) : null}
-            </Menu.Content>
-          </Menu.Root>
-        ) : null}
-      </>
-    );
-  } else if (needsYou && onIgnoreTask) {
-    actions = (
-      <Button
-        size="mini"
-        variant="ghost"
-        data-bot-task-board-ignore={row.workItemId}
-        onClick={() => onIgnoreTask(row)}
+              {t('bot.board.adjustTask', 'Adjust')}
+            </Menu.Item>
+          ) : null}
+          {canIgnore ? (
+            <Menu.Item
+              icon={EyeOff}
+              data-bot-task-board-ignore={row.workItemId}
+              onClick={() => onIgnoreTask(row)}
+            >
+              {t('bot.board.ignore', 'Ignore')}
+            </Menu.Item>
+          ) : null}
+        </Menu.Content>
+      </Menu.Root>
+    ) : null;
+
+  // Starting sends a prompt immediately. Accepting also archives every linked
+  // conversation. Show the full task and affected conversations before either.
+  let decision: ReactNode = null;
+  if (proposed && onSendCoordinatorPrompt) {
+    decision = (
+      <Popover.Close
+        render={<Button size="small" variant="secondary" />}
+        onClick={() =>
+          onSendCoordinatorPrompt(
+            t('bot.board.confirmStartPrompt', 'Confirm and start {{task}}.', { task: taskRef })
+          )
+        }
       >
-        {t('bot.board.ignore', 'Ignore')}
-      </Button>
+        <Play size={14} aria-hidden="true" />
+        {t('bot.board.confirmStart', 'Confirm & start')}
+      </Popover.Close>
     );
-  } else if (row.bucket === 'review' && row.stage !== 'proposed') {
+  } else if (!isIgnored && row.bucket === 'review') {
     if (row.members.length > 0 && onAcceptTasks) {
-      actions = (
-        <Button
-          size="mini"
-          variant="secondary"
+      decision = (
+        <Popover.Close
+          render={<Button size="small" variant="secondary" />}
           onClick={() => onAcceptTasks(row.members.map((member) => member.session.id))}
         >
-          <Check size={11} aria-hidden="true" />
-          {t('bot.board.accept', 'Accept')}
-        </Button>
+          <Check size={14} aria-hidden="true" />
+          {t('bot.board.acceptAndArchive', 'Accept & archive chats')}
+        </Popover.Close>
       );
     } else if (row.isStandalone && onCompleteStandalone) {
-      actions = (
-        <Button
-          size="mini"
-          variant="secondary"
+      decision = (
+        <Popover.Close
+          render={<Button size="small" variant="secondary" />}
           onClick={() => onCompleteStandalone(row.workItemId)}
         >
-          <Check size={11} aria-hidden="true" />
+          <Check size={14} aria-hidden="true" />
           {t('bot.board.markDone', 'Done')}
-        </Button>
+        </Popover.Close>
       );
     }
   }
 
+  const notes = [
+    ...new Set([row.summary?.trim(), row.progressNote?.trim(), update].filter(Boolean)),
+  ];
   const isDirect = row.collaborationMode === 'direct';
   const hasRefs = isDirect || row.externalRefs.length > 0;
   const hasConversations = row.members.length > 0 || Boolean(row.contextSessionId);
   const details =
-    update || hasRefs || hasConversations ? (
+    notes.length || hasRefs || hasConversations || decision ? (
       <>
-        {update ? (
-          <p data-text-selectable="" {...stylex.props(styles.fullUpdate)}>
-            {update}
-          </p>
+        {origin && OriginIcon ? (
+          <span {...stylex.props(styles.origin)} title={originTooltip}>
+            <OriginIcon size={13} aria-hidden="true" {...stylex.props(styles.glyph)} />
+            <span {...stylex.props(styles.truncate)}>{originTooltip}</span>
+          </span>
         ) : null}
+        {notes.map((note) => (
+          <p key={note} data-text-selectable="" {...stylex.props(styles.fullUpdate)}>
+            {note}
+          </p>
+        ))}
         {hasRefs ? (
           <div {...stylex.props(styles.refs)}>
             {isDirect ? (
@@ -420,6 +413,7 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
             ) : null}
           </div>
         ) : null}
+        {decision ? <div {...stylex.props(styles.detailActions)}>{decision}</div> : null}
       </>
     ) : null;
 
@@ -431,6 +425,7 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
       title={title}
       titleTooltip={update ? `${title}\n${update}` : title}
       quiet={isQuiet}
+      mention={primarySessionId ? { sessionId: primarySessionId, title } : undefined}
       onOpen={primarySessionId ? () => onOpenSession(primarySessionId) : undefined}
       onLocate={jumpTurnId && onJumpToMessage ? () => onJumpToMessage(jumpTurnId) : undefined}
       locateTurnId={jumpTurnId ?? undefined}
@@ -438,12 +433,10 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
         <>
           {isQuiet ? null : (
             <SessionRowStatusIndicator
-              isWorking={row.isWorking}
               isWaitingPermission={row.isWaitingPermission}
-              needsAttention={needsYou && !row.hasFailedTurn}
-              hasUnreadMessages={row.hasUnreadMessages}
+              hasUnreadMessages={!row.isWorking && row.hasUnreadMessages}
               hasFailedTurn={row.hasFailedTurn}
-              sendState={row.sendState}
+              sendState={row.sendState === 'failed' ? 'failed' : undefined}
             />
           )}
           {row.latestMessageAt > 0 ? (
@@ -452,7 +445,7 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
         </>
       }
       context={
-        origin && OriginIcon ? (
+        !update && origin && OriginIcon ? (
           <span
             {...stylex.props(styles.origin)}
             title={originTooltip}
@@ -460,6 +453,13 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
           >
             <OriginIcon size={11} aria-hidden="true" {...stylex.props(styles.glyph)} />
             <span {...stylex.props(styles.truncate)}>{origin.label}</span>
+          </span>
+        ) : null
+      }
+      badge={
+        row.isHandedOver ? (
+          <span {...stylex.props(styles.handedOver)} data-bot-task-handed-over="">
+            {t('bot.board.createdByYou', 'Created by you')}
           </span>
         ) : null
       }
@@ -480,9 +480,22 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
           </>
         ) : null
       }
-      actions={actions}
+      more={more}
+      actions={
+        isIgnored && onRestoreTask ? (
+          <Button
+            size="mini"
+            variant="ghost"
+            data-bot-task-board-restore={row.workItemId}
+            onClick={() => onRestoreTask(row)}
+          >
+            <RotateCcw size={12} aria-hidden="true" />
+            {t('bot.board.restore', 'Restore')}
+          </Button>
+        ) : null
+      }
       details={details}
-      detailsLabel={linkedLabel}
+      detailsLabel={decision ? t('bot.board.reviewAction', 'Review') : undefined}
     />
   );
 });
@@ -511,12 +524,20 @@ function ConversationLink({
     onOpen(sessionId);
   };
   return (
-    <a
-      {...rest}
-      href={href}
-      title={title}
-      onClick={handleClick}
-      {...stylex.props(styles.conversation, botSurface.subtleHover)}
+    <Popover.Close
+      nativeButton={false}
+      render={
+        <a
+          {...rest}
+          href={href}
+          title={title}
+          onClick={handleClick}
+          onDragStart={(event) =>
+            startSessionMentionDrag(event, { sessionId, title, placeable: false })
+          }
+          {...stylex.props(styles.conversation, botSurface.subtleHover)}
+        />
+      }
     >
       {children}
       <ChevronRight
@@ -525,7 +546,7 @@ function ConversationLink({
         color={colors.tertiaryLabel}
         {...stylex.props(styles.glyph)}
       />
-    </a>
+    </Popover.Close>
   );
 }
 
@@ -560,13 +581,16 @@ function MemberConversationLink({
       onOpen={onOpen}
       data-bot-task-board-member-id={member.session.id}
     >
-      <SessionRowStatusIndicator
-        isWorking={member.isWorking}
-        isWaitingPermission={member.isWaitingPermission}
-        hasUnreadMessages={member.hasUnreadMessages}
-        hasFailedTurn={member.hasFailedTurn}
-        sendState={member.sendState}
-      />
+      {member.isWorking && !member.isWaitingPermission && member.sendState !== 'failed' ? (
+        <StaticWorkingMark label={t('sessions.working', 'Working')} />
+      ) : (
+        <SessionRowStatusIndicator
+          isWaitingPermission={member.isWaitingPermission}
+          hasUnreadMessages={member.hasUnreadMessages}
+          hasFailedTurn={member.hasFailedTurn}
+          sendState={member.sendState}
+        />
+      )}
       {member.role ? (
         <span {...stylex.props(styles.truncate, styles.role)}>{member.role}</span>
       ) : null}

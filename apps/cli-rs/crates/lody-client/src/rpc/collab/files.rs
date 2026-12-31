@@ -11,8 +11,8 @@ use lody_ports::{
     code_collab::is_valid_v3_opaque_token,
     code_collab_v3_files::{
         CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES, CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES as WINDOW,
-        CODE_COLLAB_V3_MAX_TEXT_BYTES, CodeCollabV3FileDescriptor as File,
-        CodeCollabV3FileKind as Kind,
+        CODE_COLLAB_V3_MAX_FILE_READ_BYTES, CODE_COLLAB_V3_MAX_TEXT_BYTES,
+        CodeCollabV3FileDescriptor as File, CodeCollabV3FileKind as Kind,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -207,10 +207,14 @@ impl Request<'_> {
         }
         forward_file_rpc(self.runtime, self.target, method, params).await
     }
-    async fn query(&self, offset: u64) -> PortResult<Value> {
-        self.call("code-collab/v3-query",json!({
+    async fn query(&self, offset: u64, require_digest: Option<bool>) -> PortResult<Value> {
+        let mut params = json!({
             "kind":"file","inlineBudgetBytes":98304,"inlineRange":{"offset":offset,"length":WINDOW}
-        })).await
+        });
+        if let Some(flag) = require_digest {
+            params["requireDigest"] = json!(flag);
+        }
+        self.call("code-collab/v3-query", params).await
     }
     async fn read(&self, file: &File, offset: u64, inline: Option<&Value>) -> PortResult<Vec<u8>> {
         let end = offset
@@ -245,9 +249,10 @@ impl Request<'_> {
     }
 }
 
-fn descriptor(raw: &Value) -> PortResult<File> {
+fn descriptor(raw: &Value, allow_chunked_large_file: bool) -> PortResult<File> {
     let file: File = serde_json::from_value(raw["file"].clone()).map_err(|_| invalid())?;
     let max = match file.kind {
+        Kind::Binary if allow_chunked_large_file => CODE_COLLAB_V3_MAX_FILE_READ_BYTES,
         Kind::Binary => CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
         Kind::Text => CODE_COLLAB_V3_MAX_TEXT_BYTES,
     };
@@ -297,12 +302,12 @@ pub(super) async fn preview(
         path,
         ctx,
     };
-    let raw = req.query(0).await?;
+    let raw = req.query(0, None).await?;
     if raw["status"] == "error" && raw["code"] == "too_large" {
         return Ok(too_large(path));
     }
     check_response(&raw)?;
-    let file = descriptor(&raw)?;
+    let file = descriptor(&raw, false)?;
     // A successful readFile always represents the complete file. The native
     // downloader recognizes too_large and switches to explicit chunk requests.
     if file.raw_bytes > WINDOW as u64 {
@@ -344,12 +349,12 @@ pub(super) async fn chunk(
             decode_cursor(&binding.open(token.strip_prefix("cc3.").ok_or_else(stale)?)?)?;
         (descriptor, token.clone(), None)
     } else {
-        let raw = req.query(p.offset).await?;
+        let raw = req.query(p.offset, Some(false)).await?;
         if raw["status"] == "error" && raw["code"] == "too_large" {
             return Ok(too_large(path));
         }
         check_response(&raw)?;
-        let file = descriptor(&raw)?;
+        let file = descriptor(&raw, true)?;
         let revision = format!("cc3.{}", binding.seal(&encode_cursor(&file)?)?);
         (file, revision, Some(raw))
     };
@@ -397,7 +402,11 @@ mod tests {
 
     #[test]
     fn file_window_rejects_spliced_versions_corrupt_bytes_and_concatenated_gzip() {
-        let file=descriptor(&json!({"file":{"version":"v1","handle":"ref","rawBytes":10,"blockBytes":65536,"kind":"text"}})).unwrap();
+        let file = descriptor(
+            &json!({"file":{"version":"v1","handle":"ref","rawBytes":10,"blockBytes":65536,"kind":"text"}}),
+            false,
+        )
+        .unwrap();
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz.write_all(b"abc").unwrap();
         let bytes = gz.finish().unwrap();
@@ -423,5 +432,27 @@ mod tests {
         data["blocks"][0]["data"] = json!(STANDARD.encode(bytes.repeat(2)));
         data["blocks"][0]["encodedLength"] = json!(bytes.len() * 2);
         assert!(window(&data, "blocks", &file, 4, 7).is_err());
+    }
+
+    #[test]
+    fn descriptor_splits_5_mib_preview_ceiling_from_100_mib_chunked_read_ceiling() {
+        let bin_8m = json!({"file":{"version":"v1","handle":"ref","rawBytes":8 * 1024 * 1024,"blockBytes":65536,"kind":"binary"}});
+        assert!(descriptor(&bin_8m, false).is_err());
+        assert_eq!(
+            descriptor(&bin_8m, true).unwrap().raw_bytes,
+            8 * 1024 * 1024
+        );
+
+        let bin_100m = json!({"file":{"version":"v1","handle":"ref","rawBytes":CODE_COLLAB_V3_MAX_FILE_READ_BYTES,"blockBytes":65536,"kind":"binary"}});
+        assert_eq!(
+            descriptor(&bin_100m, true).unwrap().raw_bytes,
+            CODE_COLLAB_V3_MAX_FILE_READ_BYTES
+        );
+
+        let bin_over_100m = json!({"file":{"version":"v1","handle":"ref","rawBytes":CODE_COLLAB_V3_MAX_FILE_READ_BYTES + 1,"blockBytes":65536,"kind":"binary"}});
+        assert!(descriptor(&bin_over_100m, true).is_err());
+
+        let text_over_10m = json!({"file":{"version":"v1","handle":"ref","rawBytes":CODE_COLLAB_V3_MAX_TEXT_BYTES + 1,"blockBytes":65536,"kind":"text"}});
+        assert!(descriptor(&text_over_10m, true).is_err());
     }
 }

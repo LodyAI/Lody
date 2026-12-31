@@ -35,6 +35,15 @@ export function isSettingsRoute(pathname: string): boolean {
 }
 
 /**
+ * Full-page destinations reached from the navigation rail (or the rail's
+ * workspace menu): they cover the entire pane to the right of the rail with no
+ * secondary Bot or Session list beside them.
+ */
+export function isRailFullPageRoute(pathname: string): boolean {
+  return /^\/[^/]+\/(today|prs|schedules|archive|annual-review|p)(\/|$)/.test(pathname);
+}
+
+/**
  * Styles that shift a layout root above the native soft keyboard.
  *
  * `--native-keyboard-height` defaults to `0px` (style/index.css `:root`) and
@@ -89,11 +98,11 @@ export const LAYOUT_SAFE_AREA_INSET_CLASS = stylex.props(styles.safeAreaInset).c
 export function getWebWorkspaceLayoutRootClassName({
   settingsRoute,
   surface = 'page',
-}: { settingsRoute?: boolean; surface?: 'page' | 'sidebar' } = {}): string {
+}: { settingsRoute?: boolean; surface?: 'page' | 'sidebar' | 'rail' } = {}): string {
   return [
     stylex.props(
       styles.root,
-      surface === 'sidebar' ? styles.sidebarSurface : styles.webSurface,
+      surface === 'sidebar' ? styles.sidebarSurface : surface === 'page' && styles.webSurface,
       settingsRoute && styles.positioned
     ).className,
     // Native viewport fallbacks and Electron's devbar select this integration hook.

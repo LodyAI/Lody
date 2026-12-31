@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { useContext, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { QueryClientContext } from '@tanstack/react-query';
 import * as ConvexReact from 'convex/react';
 import { getFunctionName, type FunctionReference } from 'convex/server';
 import { convexToJson, type Value } from 'convex/values';
@@ -17,6 +18,25 @@ type QuerySnapshot = {
 
 const QUERY_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
 const QUERY_HEALTHY_RESET_MS = 30_000;
+
+const RETAINABLE_QUERY_NAMES = new Set([
+  'feedback:listMine',
+  'referrals:getOverview',
+  'referrals:listLedger',
+  'github:getWorkspaceRepositories',
+  'github:listWorkspaceReposWithStatus',
+  'github:getPrCacheVersions',
+  'inbox:listMine',
+  'usage:getWorkspaceUsageCalendar',
+  'usage:getWorkspaceUsageDay',
+  'usage:getWorkspaceUsageSummary',
+  'usage:getWorkspaceUsageTimeline',
+]);
+
+/** Fail-closed allowlist of non-sensitive UI read queries safe for remount SWR retention. */
+export function isRetainableAcrossRemount(queryName: string): boolean {
+  return RETAINABLE_QUERY_NAMES.has(queryName);
+}
 
 type QuerySource = {
   subscribe: (listener: () => void) => () => void;
@@ -246,6 +266,7 @@ export function useOptionalRecoverableConvexQuery<Query extends FunctionReferenc
   const { authSessionId, confirmedUnauthenticated, isAuthenticated, requestAuthRecovery } =
     useAuthenticatedConvex();
   const client = ConvexReact.useConvex();
+  const queryClient = useContext(QueryClientContext);
   const callerSkipped = args[0] === 'skip';
   const skip = callerSkipped || !isAuthenticated;
   const argsObject = (args[0] === undefined || callerSkipped ? {} : args[0]) as Record<
@@ -255,6 +276,12 @@ export function useOptionalRecoverableConvexQuery<Query extends FunctionReferenc
   const queryName = getFunctionName(query);
   const serializedArgs = JSON.stringify(convexToJson(argsObject));
   const queryKey = `${queryName}:${serializedArgs}`;
+  const retainable = isRetainableAcrossRemount(queryName);
+  const swrKey = useMemo(
+    () =>
+      authSessionId ? (['convex-swr', authSessionId, queryName, serializedArgs] as const) : null,
+    [authSessionId, queryName, serializedArgs]
+  );
   const source = useMemo(
     () =>
       getQuerySource(
@@ -283,13 +310,35 @@ export function useOptionalRecoverableConvexQuery<Query extends FunctionReferenc
   }, [authError, confirmedUnauthenticated, requestAuthRecovery]);
 
   useEffect(() => {
+    if (
+      queryClient &&
+      swrKey &&
+      ((result instanceof Error && !authError) || confirmedUnauthenticated)
+    ) {
+      queryClient.removeQueries({ queryKey: swrKey, exact: true });
+      return;
+    }
     if (skip || result === undefined || result instanceof Error) return;
     snapshotRef.current = {
       authSessionId,
       queryKey,
       value: result,
     };
-  }, [authSessionId, queryKey, queryName, result, skip]);
+    if (retainable && queryClient && swrKey) {
+      // Envelope distinguishes an explicit `null` query result from a cache miss.
+      queryClient.setQueryData<{ value: unknown }>(swrKey, { value: result });
+    }
+  }, [
+    authError,
+    authSessionId,
+    confirmedUnauthenticated,
+    queryClient,
+    queryKey,
+    result,
+    retainable,
+    skip,
+    swrKey,
+  ]);
 
   if (result instanceof Error) {
     if (!authError) return { data: undefined, error: result, retry: source.retry };
@@ -317,6 +366,22 @@ export function useOptionalRecoverableConvexQuery<Query extends FunctionReferenc
     const snapshot = snapshotRef.current;
     if (source.canRetainSnapshot() && matchesSnapshot(snapshot, authSessionId, queryKey)) {
       return { data: snapshot.value as Query['_returnType'], error: null, retry: source.retry };
+    }
+  }
+
+  if (
+    result === undefined &&
+    !callerSkipped &&
+    isAuthenticated &&
+    !confirmedUnauthenticated &&
+    retainable &&
+    source.canRetainSnapshot() &&
+    queryClient &&
+    swrKey
+  ) {
+    const cached = queryClient.getQueryData<{ value: Query['_returnType'] }>(swrKey);
+    if (cached !== undefined) {
+      return { data: cached.value, error: null, retry: source.retry };
     }
   }
 

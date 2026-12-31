@@ -129,13 +129,9 @@ pub(crate) fn classify_prompt_rpc_error(
     data: Option<Value>,
 ) -> AcpFailure {
     match AcpFailure::from_rpc_error("session/prompt", code, message, data) {
-        AcpFailure::AgentRpc {
-            code: -32001,
-            message,
-            ..
-        } => AcpFailure::SessionNotFound {
+        AcpFailure::SessionNotFound { detail, .. } => AcpFailure::SessionNotFound {
             session_id: session_id.unwrap_or("").to_string(),
-            detail: message,
+            detail,
         },
         AcpFailure::AgentRpc { code: -32800, .. } => AcpFailure::TurnCancelled,
         other => other,
@@ -565,6 +561,7 @@ impl ConnState {
                         ..
                     } if *prompt_rpc_id == rpc_id => {
                         *v2_prompt_accepted = true;
+                        effects.push(ConnEffect::EmitEvent(AcpInboundEvent::PromptAccepted));
                     }
                     _ => {}
                 }

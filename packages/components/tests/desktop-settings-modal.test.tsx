@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Provider, createStore, type Store } from 'jotai';
 
 import {
@@ -17,7 +17,7 @@ import {
   SettingsModalNav,
   SettingsPaneTitle,
 } from '../src/components/settings/desktop-settings-modal';
-import { preloadSettingsPanel } from '../src/components/settings/settings-code';
+import { peekSettingsPanel, preloadSettingsPanel } from '../src/components/settings/settings-code';
 import { SettingsPaneHeaderProvider } from '../src/components/settings/settings-page-header';
 import { SettingsSubpageRow } from '../src/components/settings/settings-subpage-row';
 import {
@@ -37,6 +37,17 @@ import { initI18n } from '../src/i18n';
 import { PlatformContext } from '@lody/platform/react';
 import { LOCAL_PLATFORM_CAPABILITIES, type PlatformProvider } from '@lody/platform';
 import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
+
+const promptsCode = vi.hoisted(() => Promise.withResolvers<void>());
+const feedbackCode = vi.hoisted(() => Promise.withResolvers<void>());
+vi.mock('../src/components/settings/prompt-shortcuts-setting', async () => {
+  await promptsCode.promise;
+  return { PromptShortcutsSetting: () => <p>Prompts page</p> };
+});
+vi.mock('../src/components/settings/feedback-setting', async () => {
+  await feedbackCode.promise;
+  return { FeedbackSettingsComponent: () => <p>Feedback page</p> };
+});
 
 vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => vi.fn(),
@@ -65,6 +76,10 @@ describe('desktop settings navigation', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
   let store: Store;
+
+  beforeAll(async () => {
+    await Promise.all([preloadSettingsPanel('preferences'), preloadSettingsPanel('about')]);
+  }, 15_000);
 
   beforeEach(async () => {
     await initI18n('en');
@@ -416,9 +431,7 @@ describe('desktop settings navigation', () => {
     expect(container!.querySelector('h2')?.textContent).toBe('Projects');
   });
 
-  it('closes DesktopSettingsModal on browser popstate while staying open across initial mount', async () => {
-    store.set(settingsDialogOpenAtom, true);
-    store.set(settingsPluginTargetAtom, { pluginId: 'demo-plugin' });
+  async function renderModal() {
     const unexpectedCloudCommand = async () => {
       throw new Error('Navigating settings must not run a cloud command');
     };
@@ -467,6 +480,53 @@ describe('desktop settings navigation', () => {
         </PlatformContext.Provider>
       );
     });
+  }
+
+  it('opens on a page whose code is still loading without an empty reveal', async () => {
+    store.set(settingsActiveTabAtom, 'prompt-shortcuts');
+    store.set(settingsDialogOpenAtom, true);
+    await renderModal();
+    const surface = document.body.querySelector<HTMLElement>('[data-settings-surface]')!;
+    expect(surface.querySelector('h2')?.textContent).toBe('Prompts');
+    const status = surface.querySelector('[role="status"]');
+    expect(status).not.toBeNull();
+    expect(status!.closest('[inert]')).toBeNull();
+
+    await act(async () => promptsCode.resolve());
+    await act(async () => preloadSettingsPanel('prompt-shortcuts'));
+    expect(surface.textContent).toContain('Prompts page');
+    expect(surface.querySelector('[role="status"]')).toBeNull();
+  });
+
+  it('keeps the current page in place until the selected page has loaded', async () => {
+    store.set(settingsActiveTabAtom, 'about');
+    store.set(settingsDialogOpenAtom, true);
+    await renderModal();
+    const surface = document.body.querySelector<HTMLElement>('[data-settings-surface]')!;
+    const aboutPage = () =>
+      surface.querySelector<HTMLElement>('[aria-label="Share app usage data"]');
+    const feedbackTab = document.body.querySelector<HTMLElement>(
+      '[data-settings-tab-id="feedback"]'
+    )!;
+
+    await act(async () => feedbackTab.click());
+    expect(feedbackTab.getAttribute('aria-current')).toBe('page');
+    expect(surface.querySelector('h2')?.textContent).toBe('About');
+    expect(aboutPage()?.closest<HTMLElement>('[style*="display: none"]')).toBeNull();
+    expect(aboutPage()?.closest('[inert]')).not.toBeNull();
+
+    await act(async () => feedbackCode.resolve());
+    await act(async () => preloadSettingsPanel('feedback'));
+    expect(surface.querySelector('h2')?.textContent).toBe('Feedback');
+    expect(surface.textContent).toContain('Feedback page');
+    expect(aboutPage()).toBeNull();
+    expect(surface.querySelector('[inert]')).toBeNull();
+  });
+
+  it('closes DesktopSettingsModal on browser popstate while staying open across initial mount', async () => {
+    store.set(settingsDialogOpenAtom, true);
+    store.set(settingsPluginTargetAtom, { pluginId: 'demo-plugin' });
+    await renderModal();
 
     expect(store.get(settingsDialogOpenAtom)).toBe(true);
     expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
@@ -481,8 +541,9 @@ describe('desktop settings navigation', () => {
 
     await act(async () => {
       store.set(settingsActiveTabAtom, 'about');
-      await preloadSettingsPanel('about');
     });
+    // `about` was preloaded in beforeAll, so peekSettingsPanel resolves synchronously without suspending.
+    expect(peekSettingsPanel('about')).toBeTypeOf('function');
     expect(viewport!.querySelector('[aria-label="Share app usage data"]')).not.toBeNull();
     expect(viewport!.scrollTop).toBe(0);
 

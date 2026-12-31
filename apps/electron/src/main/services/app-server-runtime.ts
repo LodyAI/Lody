@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { app, safeStorage, type IpcMainEvent } from 'electron'
+import { app, ipcMain, safeStorage, type IpcMainEvent } from 'electron'
 import type { CliOutputEvent, CliRuntimeState, ElectronCliState } from '@lody/shared'
 import type { LocalE2eeResetRequest } from '@lody/shared/e2ee-local-pairing'
 import {
@@ -18,6 +18,7 @@ import {
   type IncompatibleE2eeWorkspace
 } from '../../shared/rust-e2ee-incompatibility'
 import {
+  APP_SERVER_BRIDGE_ACQUIRE_CHANNEL,
   LOCAL_WORKSPACES_SCOPE,
   type AppServerWindowScope,
   type InitializeResult
@@ -35,7 +36,9 @@ import {
   registerBridgePortBroker,
   type AppServerBridgeConfig,
   type AppServerBridgeManagerOptions,
+  type BridgeAcquireEventLike,
   type BridgeRecoveryEvent,
+  type BridgeSenderFrameLike,
   type BridgeSenderLike
 } from './app-server-bridge-manager'
 import {
@@ -104,6 +107,12 @@ export interface BridgeManagerLike {
   start(): Promise<void>
   reconfigure?(): Promise<void>
   retryRecovery?(): Promise<void>
+  acquireWindowPort?(
+    event: BridgeAcquireEventLike,
+    nonce: unknown,
+    scope: AppServerWindowScope,
+    resolveLatestScope?: () => Promise<AppServerWindowScope> | AppServerWindowScope
+  ): Promise<{ ok: true; windowId: number } | { ok: false; reason: string }>
   updateAccessFence(
     accountEpoch: number,
     workspaceEpoch: number,
@@ -147,6 +156,7 @@ export interface HostControlLike {
 export interface AuthIdentitySource {
   getCachedSessionIdentity(): { userId: string | null; generation: number }
   getVerifiedSessionAccountId?(): string | null
+  getCachedBootstrapSession?(): { token: string; userId: string | null } | null
   subscribeCachedSessionIdentity?(listener: () => void): () => void
   getSessionToken?(options?: unknown, signal?: AbortSignal): Promise<string | null>
   getBootstrapSession?(
@@ -196,6 +206,9 @@ export interface AppServerRuntimeOptions {
   readonly registerPortBroker?: (
     manager: BridgeManagerLike,
     resolveScope: (event: IpcMainEvent) => Promise<AppServerWindowScope> | AppServerWindowScope
+  ) => () => void
+  readonly subscribePortAcquire?: (
+    listener: (event: IpcMainEvent, nonce: unknown) => void
   ) => () => void
   readonly subscribeNativeEpoch?: (
     listener: (event: {
@@ -496,6 +509,9 @@ export class AppServerRuntime {
     manager: BridgeManagerLike,
     resolveScope: (event: IpcMainEvent) => Promise<AppServerWindowScope> | AppServerWindowScope
   ) => () => void
+  private readonly subscribePortAcquire: (
+    listener: (event: IpcMainEvent, nonce: unknown) => void
+  ) => () => void
   private readonly subscribeNativeEpoch: (
     listener: (event: {
       kind: 'account' | 'workspace'
@@ -521,6 +537,17 @@ export class AppServerRuntime {
   private agentControlQueue: Promise<void> = Promise.resolve()
   private readonly daemonCredentialStore = createDesktopDaemonCredentialStore()
   private readonly serverCrashTracker: BridgeCrashTracker
+  private unsubscribeEarlyPortAcquire: (() => void) | null = null
+  private readonly pendingPortAcquires = new Map<
+    number,
+    {
+      readonly sender: BridgeSenderLike
+      readonly senderFrame: BridgeSenderFrameLike | null
+      readonly initialUrl: string | undefined
+      readonly nonce: unknown
+      readonly detach: () => void
+    }
+  >()
 
   constructor(options: AppServerRuntimeOptions = {}) {
     this.getCutoverSwitch = options.getCutoverSwitch ?? (() => initAppServerCutoverSwitch())
@@ -545,7 +572,10 @@ export class AppServerRuntime {
           'LODY_SERVER_URL',
           'SITE_URL',
           'LODY_LORO_STREAMS_BASE_URL',
-          'LODY_DESKTOP_SELFHOST_ORIGIN'
+          'LODY_DESKTOP_SELFHOST_ORIGIN',
+          // Only this desktop may lend its Host lease, and only through the overrides below.
+          'LODY_HOST_LEASE_INSTANCE_ID',
+          'LODY_HOST_LEASE_PID'
         ]) {
           delete spawnEnv[key]
         }
@@ -646,6 +676,14 @@ export class AppServerRuntime {
     this.registerPortBroker =
       options.registerPortBroker ??
       ((mgr, resolveScope) => registerBridgePortBroker(mgr as AppServerBridgeManager, resolveScope))
+    this.subscribePortAcquire =
+      options.subscribePortAcquire ??
+      ((listener) => {
+        ipcMain.on(APP_SERVER_BRIDGE_ACQUIRE_CHANNEL, listener)
+        return () => {
+          ipcMain.removeListener(APP_SERVER_BRIDGE_ACQUIRE_CHANNEL, listener)
+        }
+      })
     this.subscribeNativeEpoch = options.subscribeNativeEpoch ?? onNativeBridgeEpochEvent
     this.devRendererUrl = options.devRendererUrl ?? process.env['ELECTRON_RENDERER_URL']
     this.daemonRunFilePath = options.daemonRunFilePath
@@ -1329,6 +1367,92 @@ export class AppServerRuntime {
       const message = error instanceof Error ? error.message : String(error)
       this.logWarn('[app-server-runtime] manual bridge recovery failed', error)
       return { ok: false, error: message }
+    }
+  }
+
+  /**
+   * Arms an early IPC listener before the initial window loads so port requests
+   * arriving while `lody-app-server` is still starting are buffered and fulfilled
+   * as soon as the bridge manager activates, instead of timing out after 15s.
+   */
+  preparePortBroker(): void {
+    if (!this.getCutoverSwitch().enabled) return
+    if (this.state.kind === 'active' || this.unsubscribeEarlyPortAcquire) return
+    this.unsubscribeEarlyPortAcquire = this.subscribePortAcquire((event, nonce) => {
+      if (this.state.kind === 'active') return
+      const sender = event.sender as unknown as BridgeSenderLike
+      if (!sender || sender.isDestroyed()) return
+      const senderFrame = event.senderFrame as unknown as BridgeSenderFrameLike | null
+      const windowId = sender.id
+      const previous = this.pendingPortAcquires.get(windowId)
+      if (previous) {
+        previous.detach()
+        this.pendingPortAcquires.delete(windowId)
+      }
+      const drop = (): void => {
+        const current = this.pendingPortAcquires.get(windowId)
+        if (current && current.nonce === nonce) {
+          current.detach()
+          this.pendingPortAcquires.delete(windowId)
+        }
+      }
+      sender.on('destroyed', drop)
+      sender.on('did-navigate', drop)
+      sender.on('render-process-gone', drop)
+      const detach = (): void => {
+        sender.removeListener?.('destroyed', drop)
+        sender.removeListener?.('did-navigate', drop)
+        sender.removeListener?.('render-process-gone', drop)
+      }
+      this.pendingPortAcquires.set(windowId, {
+        sender,
+        senderFrame,
+        initialUrl: senderFrame?.url,
+        nonce,
+        detach
+      })
+    })
+  }
+
+  private disarmEarlyPortBroker(): void {
+    if (this.unsubscribeEarlyPortAcquire) {
+      try {
+        this.unsubscribeEarlyPortAcquire()
+      } catch {}
+      this.unsubscribeEarlyPortAcquire = null
+    }
+  }
+
+  private clearEarlyPortBroker(): void {
+    this.disarmEarlyPortBroker()
+    for (const pending of this.pendingPortAcquires.values()) {
+      pending.detach()
+    }
+    this.pendingPortAcquires.clear()
+  }
+
+  private flushPendingPortAcquires(manager: BridgeManagerLike): void {
+    if (this.pendingPortAcquires.size === 0) return
+    const queued = [...this.pendingPortAcquires.values()]
+    this.pendingPortAcquires.clear()
+    for (const pending of queued) {
+      pending.detach()
+      if (pending.sender.isDestroyed()) continue
+      if (pending.senderFrame?.url !== pending.initialUrl) continue
+      if (typeof manager.acquireWindowPort !== 'function') continue
+      void Promise.resolve(this.resolveWindowScope())
+        .then((scope) =>
+          manager.acquireWindowPort!(
+            {
+              sender: pending.sender,
+              senderFrame: pending.senderFrame
+            },
+            pending.nonce,
+            scope,
+            () => this.resolveWindowScope()
+          )
+        )
+        .catch(() => {})
     }
   }
 
@@ -2051,8 +2175,10 @@ export class AppServerRuntime {
     if (previousRecovery !== null) {
       this.onRecoveryStateChanged?.(null)
     }
+    this.disarmEarlyPortBroker()
     activeState.unregisterBroker = this.registerPortBroker(manager, () => this.resolveWindowScope())
     this.installFenceSubscriptions(activeState)
+    this.flushPendingPortAcquires(manager)
 
     try {
       await manager.start()
@@ -2503,6 +2629,7 @@ export class AppServerRuntime {
     if (active) {
       this.clearRecoveryTimer(active)
     }
+    this.clearEarlyPortBroker()
     this.serverCrashTracker.reset()
     this.state = { kind: 'shutting_down', generation: gen }
 

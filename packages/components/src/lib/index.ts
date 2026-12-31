@@ -1,3 +1,5 @@
+import { isLeadingSlashCommandPrompt } from './leading-slash-command';
+
 export * from './utils';
 export * from './auth';
 export * from './app-location';
@@ -34,6 +36,6 @@ export const API_BASE_URL = resolveApiBaseUrl();
 export const buildAgentPrompt = (prompt: string, agentPrompt = '') => {
   // An authored slash command is dispatched to the agent verbatim — it must
   // keep its leading `/` for command parsing, so instructions never precede it.
-  if (prompt.trimStart().startsWith('/')) return prompt;
+  if (isLeadingSlashCommandPrompt(prompt)) return prompt;
   return [agentPrompt, prompt].filter((part) => part?.trim()).join('\n\n');
 };

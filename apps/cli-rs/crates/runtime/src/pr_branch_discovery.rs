@@ -13,22 +13,23 @@ use crate::app_service::git_hosts::types::{
 };
 use crate::gitlab_mr_poller::{
     CREDENTIAL_RETRY_MS, GitLabDiscoveryOutcome, GitLabMrObservation, MAX_HOST_CONCURRENCY,
-    gitlab_lane_key, gitlab_scope_key, known_gitlab_instances, parse_gitlab_mr_url,
-    resolve_gitlab_instance,
+    build_gitlab_pr_checkpoint, gitlab_lane_key, gitlab_scope_key, known_gitlab_instances,
+    parse_gitlab_mr_url, resolve_gitlab_instance,
 };
 use crate::pr_poller_runner::{
-    DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED, PrPollPassSummary, canonical_github_pr_key,
-    canonical_github_pr_url, effective_pr_status, is_pr_unlinked_in_raw_meta,
-    lifecycle_status_rank, record_poll_failure_cooldown, resolve_ambient_github_token,
+    DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED, PrPollPassSummary, build_github_pr_checkpoint,
+    canonical_github_pr_key, canonical_github_pr_url, effective_pr_status,
+    is_pr_unlinked_in_raw_meta, lifecycle_status_rank, record_poll_failure_cooldown,
+    resolve_ambient_github_token,
 };
 use crate::project_ops;
 use crate::text::non_empty_str;
 use futures_util::stream::{self, StreamExt};
 use lody_app::{PortError, PortErrorKind, PortResult, SessionId, StorageLeaseMode, WorkspaceId};
 use lody_kernel::{
-    PollTargetCandidate, PrCheckStatus, PrMergeability, TokenBucketConfig, TokenBucketState,
-    TokenConsumeOutcome, parse_github_pr_url, pull_request_checkpoint_id,
-    select_due_targets_fairly, target_due_at_ms, try_consume_scope_token,
+    PollTargetCandidate, TokenBucketConfig, TokenBucketState, TokenConsumeOutcome,
+    parse_github_pr_url, pull_request_checkpoint_id, select_due_targets_fairly, target_due_at_ms,
+    try_consume_scope_token,
 };
 use lody_ports::{
     AutomationWorkspaceScope, GithubPollError, GithubPullRequestSnapshot, MachinePrDiscoveryRepo,
@@ -322,7 +323,7 @@ fn is_explicitly_linked(raw_fields: &serde_json::Map<String, Value>, key: &str) 
         == Some("l")
 }
 
-fn local_project_remote_map(
+pub(crate) fn local_project_remote_map(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
 ) -> HashMap<String, (String, String, String)> {
@@ -794,6 +795,25 @@ fn gitlab_obs_to_discovered(
     }
 }
 
+fn checkpoint_has_newer_provider_update(
+    runtime: &DaemonRuntime,
+    scope: &AutomationWorkspaceScope,
+    cp_id: &str,
+    provider_updated_at_ms: i64,
+) -> bool {
+    runtime
+        .deps
+        .automation_store
+        .read_source_checkpoint(scope, cp_id)
+        .ok()
+        .flatten()
+        .and_then(|raw| {
+            raw.pointer("/data/providerUpdatedAt")
+                .and_then(Value::as_i64)
+        })
+        .is_some_and(|prior| prior > provider_updated_at_ms)
+}
+
 fn write_github_discovery_checkpoint(
     runtime: &DaemonRuntime,
     target: &DiscoveryTarget,
@@ -804,42 +824,11 @@ fn write_github_discovery_checkpoint(
         machine_id: runtime.deps.machine_id.clone(),
         workspace_id: target.workspace_id.clone(),
     };
-    let effective_status = effective_pr_status(snap);
-    let checks = if snap.merge_queue_failure.is_some() {
-        PrCheckStatus::Failed
-    } else {
-        PrCheckStatus::from_compact_ci_state(snap.ci_state.as_deref())
-    }
-    .as_str();
-    let mergeability = PrMergeability::from_compact_merge_state(
-        snap.queued_for_merge,
-        snap.merge_state.as_deref(),
-    )
-    .as_str();
-    let mut data = serde_json::Map::new();
-    data.insert("provider".to_owned(), json!("github"));
-    data.insert("url".to_owned(), json!(snap.url));
-    data.insert("prUrl".to_owned(), json!(snap.url));
-    data.insert("repository".to_owned(), json!(snap.repository));
-    data.insert("repoFullName".to_owned(), json!(snap.repository));
-    data.insert("prNumber".to_owned(), json!(snap.pr_number));
-    data.insert("state".to_owned(), json!(snap.state));
-    data.insert("status".to_owned(), json!(effective_status));
-    data.insert("draft".to_owned(), json!(snap.draft));
-    data.insert("merged".to_owned(), json!(snap.merged));
-    data.insert("headSha".to_owned(), json!(snap.head_sha));
-    data.insert("branch".to_owned(), json!(snap.branch));
-    data.insert("headRepository".to_owned(), json!(snap.head_repository));
-    data.insert("updatedAt".to_owned(), json!(snap.updated_at_ms));
-    data.insert("providerUpdatedAt".to_owned(), json!(snap.updated_at_ms));
-    data.insert("checks".to_owned(), json!(checks));
-    data.insert("mergeability".to_owned(), json!(mergeability));
     let cp_id = pull_request_checkpoint_id(&target.session_id.0, &snap.url);
-    let cp = json!({
-        "revision": format!("{effective_status}:{}:{}:{}:{checks}:{mergeability}", snap.merged, snap.head_sha, snap.updated_at_ms),
-        "observedAt": now_ms,
-        "data": Value::Object(data),
-    });
+    if checkpoint_has_newer_provider_update(runtime, &auto_scope, &cp_id, snap.updated_at_ms) {
+        return;
+    }
+    let cp = build_github_pr_checkpoint(snap, now_ms);
     runtime
         .deps
         .automation_store
@@ -857,34 +846,11 @@ fn write_gitlab_discovery_checkpoint(
         machine_id: runtime.deps.machine_id.clone(),
         workspace_id: target.workspace_id.clone(),
     };
-    let checks = PrCheckStatus::from_compact_ci_state(obs.ci_state.as_deref()).as_str();
-    let mergeability =
-        PrMergeability::from_compact_merge_state(obs.queued_for_merge, obs.merge_state.as_deref())
-            .as_str();
-    let mut data = serde_json::Map::new();
-    data.insert("provider".to_owned(), json!("gitlab"));
-    data.insert("url".to_owned(), json!(obs.url));
-    data.insert("prUrl".to_owned(), json!(obs.url));
-    data.insert("repository".to_owned(), json!(target.repo_path));
-    data.insert("repoFullName".to_owned(), json!(target.repo_path));
-    data.insert("prNumber".to_owned(), json!(obs.iid));
-    data.insert("state".to_owned(), json!(obs.state));
-    data.insert("status".to_owned(), json!(obs.status));
-    data.insert("draft".to_owned(), json!(obs.draft));
-    data.insert("merged".to_owned(), json!(obs.merged));
-    data.insert("headSha".to_owned(), json!(obs.head_sha));
-    data.insert("branch".to_owned(), json!(obs.head_ref_name));
-    data.insert("headRepository".to_owned(), json!(obs.head_repository));
-    data.insert("updatedAt".to_owned(), json!(obs.updated_at_ms));
-    data.insert("providerUpdatedAt".to_owned(), json!(obs.updated_at_ms));
-    data.insert("checks".to_owned(), json!(checks));
-    data.insert("mergeability".to_owned(), json!(mergeability));
     let cp_id = pull_request_checkpoint_id(&target.session_id.0, &obs.url);
-    let cp = json!({
-        "revision": format!("{}:{}:{}:{}:{checks}:{mergeability}", obs.status, obs.merged, obs.head_sha, obs.updated_at_ms),
-        "observedAt": now_ms,
-        "data": Value::Object(data),
-    });
+    if checkpoint_has_newer_provider_update(runtime, &auto_scope, &cp_id, obs.updated_at_ms) {
+        return;
+    }
+    let cp = build_gitlab_pr_checkpoint(&target.repo_path, obs, now_ms);
     runtime
         .deps
         .automation_store
@@ -1304,9 +1270,6 @@ pub async fn discover_gitlab_branches(
         return Ok(PrPollPassSummary::default());
     };
     let instances = known_gitlab_instances(runtime);
-    if instances.is_empty() {
-        return Ok(PrPollPassSummary::default());
-    }
     let targets = collect_discovery_targets(runtime, workspace_id, "gitlab", now_ms).await;
     if targets.is_empty() {
         return Ok(PrPollPassSummary::default());

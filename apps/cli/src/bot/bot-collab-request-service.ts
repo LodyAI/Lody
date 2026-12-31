@@ -47,8 +47,10 @@ import {
   readAllBotCollabRequestsFromRepo,
   readBotCollabRequestByIdFromRepo,
   readBotWorkItemsFromRepo,
+  readVerifiedWorkspaceBotsFromRepo,
   readWorkspaceBotByIdFromRepo,
   readWorkspaceBotByIdStrict,
+  syncBotRequestsFlock,
   watchFlockKeyPrefix,
   writeBotCollabRequestInRepo,
   type FlockPrefixWatcher,
@@ -144,8 +146,10 @@ export class BotCollabRequestService {
   private startRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private startRetryAttempts = 0;
   private activeScanPromise: Promise<void> | null = null;
+  private activeReconcilePromise: Promise<void> | null = null;
   private disposePromise: Promise<void> | null = null;
   private scanPending = false;
+  private reconcilePending = false;
   private started = false;
   private disposed = false;
 
@@ -293,6 +297,7 @@ export class BotCollabRequestService {
     this.disposed = true;
     this.started = false;
     this.scanPending = false;
+    this.reconcilePending = false;
     if (this.startRetryTimer) {
       clearTimeout(this.startRetryTimer);
       this.startRetryTimer = null;
@@ -303,6 +308,7 @@ export class BotCollabRequestService {
     this.workspaceBotsWatcher = null;
     const pending: Promise<unknown>[] = [...this.inFlightOperations];
     if (this.startPromise) pending.push(this.startPromise);
+    if (this.activeReconcilePromise) pending.push(this.activeReconcilePromise);
     if (this.activeScanPromise) pending.push(this.activeScanPromise);
     this.disposePromise = Promise.allSettled(pending).then(() => {
       this.startPromise = null;
@@ -387,12 +393,41 @@ export class BotCollabRequestService {
         });
       }
 
-      const existing = await readBotCollabRequestByIdFromRepo(
+      if (this.started && !this.requestsWatcher && !this.disposed) {
+        void this.reconcileRequestsWatcher();
+      }
+
+      let existing = await readBotCollabRequestByIdFromRepo(
         this.deps.manager.repo,
         this.deps.workspaceId,
         toBotId,
         requestId
       );
+      if (!existing) {
+        try {
+          await syncBotRequestsFlock(
+            this.deps.manager,
+            this.deps.workspaceId,
+            'bot-collab-request-action'
+          );
+        } catch (syncError) {
+          reportIfWasmFault(syncError);
+          this.deps.logger.debug(
+            `[bot-collab-request] On-demand sync of {workspaceId}:br failed for ${requestId}: ${formatErrorMessage(syncError)}`
+          );
+          return this.reply(sessionId, {
+            ok: false,
+            requestId,
+            error: 'Unable to sync collaboration request right now. Please try again.',
+          });
+        }
+        existing = await readBotCollabRequestByIdFromRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          toBotId,
+          requestId
+        );
+      }
       if (!existing || existing.toOwnerUserId !== this.deps.userId) {
         return this.reply(sessionId, {
           ok: false,
@@ -949,36 +984,92 @@ export class BotCollabRequestService {
   private async attachFlockWatcher(): Promise<void> {
     const repo = this.deps.manager.repo;
     if (typeof repo?.openFlockDoc !== 'function') return;
-    const onChange = () => {
-      void this.scanSettledOutgoingRequests();
-    };
-    const [requestsWatcher, workspaceBotsWatcher] = await Promise.all([
-      watchFlockKeyPrefix({
-        repo,
-        docId: getBotRequestsFlockDocId(this.deps.workspaceId),
-        keyPrefix: 'request',
-        isDisposed: () => this.disposed,
-        onChange,
-      }),
-      watchFlockKeyPrefix({
-        repo,
-        docId: getWorkspaceFlockDocId(this.deps.workspaceId),
-        keyPrefix: 'bot',
-        isDisposed: () => this.disposed,
-        onChange,
-      }),
-    ]);
+    const workspaceBotsWatcher = await watchFlockKeyPrefix({
+      repo,
+      docId: getWorkspaceFlockDocId(this.deps.workspaceId),
+      keyPrefix: 'bot',
+      isDisposed: () => this.disposed,
+      onChange: () => {
+        void this.reconcileRequestsWatcher();
+        void this.scanSettledOutgoingRequests();
+      },
+      logger: this.deps.logger,
+    });
     if (this.disposed) {
-      requestsWatcher.dispose();
       workspaceBotsWatcher.dispose();
       return;
     }
-    this.requestsWatcher?.dispose();
-    this.requestsWatcher = requestsWatcher;
     this.workspaceBotsWatcher?.dispose();
     this.workspaceBotsWatcher = workspaceBotsWatcher;
 
+    await this.reconcileRequestsWatcher();
     await this.scanSettledOutgoingRequests();
+  }
+
+  /**
+   * Keeps `{workspaceId}:br` joined and live-synced only while this user owns at
+   * least one active Bot in the workspace so non-Bot workspaces open zero `:br`
+   * sync rooms, while Bot owners receive incoming requests and `wakeOnSettle`
+   * outcomes in real time.
+   */
+  private reconcileRequestsWatcher(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    if (this.activeReconcilePromise) {
+      this.reconcilePending = true;
+      return this.activeReconcilePromise;
+    }
+    const run = (async () => {
+      try {
+        do {
+          this.reconcilePending = false;
+          await this.reconcileRequestsWatcherOnce();
+        } while (this.reconcilePending && !this.disposed);
+      } catch (error) {
+        reportIfWasmFault(error);
+        this.deps.logger.debug(
+          `[bot-collab-request] Reconciling {workspaceId}:br watcher failed: ${formatErrorMessage(error)}`
+        );
+      } finally {
+        this.activeReconcilePromise = null;
+      }
+    })();
+    this.activeReconcilePromise = run;
+    return run;
+  }
+
+  private async reconcileRequestsWatcherOnce(): Promise<void> {
+    if (this.disposed) return;
+    const repo = this.deps.manager.repo;
+    if (typeof repo?.openFlockDoc !== 'function') return;
+    const bots = await readVerifiedWorkspaceBotsFromRepo(repo, this.deps.workspaceId);
+    if (this.disposed) return;
+    const hasOwnedActiveBot = bots.some(
+      (bot) => !bot.isArchived && bot.ownerUserId === this.deps.userId
+    );
+    if (!hasOwnedActiveBot) {
+      this.requestsWatcher?.dispose();
+      this.requestsWatcher = null;
+      return;
+    }
+    if (this.requestsWatcher) return;
+    const onRequestUpdate = () => {
+      void this.scanSettledOutgoingRequests();
+    };
+    const watcher = await watchFlockKeyPrefix({
+      repo,
+      docId: getBotRequestsFlockDocId(this.deps.workspaceId),
+      keyPrefix: 'request',
+      joinRoom: true,
+      isDisposed: () => this.disposed,
+      onChange: onRequestUpdate,
+      onSynced: onRequestUpdate,
+      logger: this.deps.logger,
+    });
+    if (this.disposed) {
+      watcher.dispose();
+      return;
+    }
+    this.requestsWatcher = watcher;
   }
 
   private rememberWokenResult(requestId: string): void {
@@ -992,6 +1083,26 @@ export class BotCollabRequestService {
 
   private async runSettledOutgoingScanOnce(): Promise<void> {
     if (this.disposed) return;
+    // Single-row O(1) lookup of this user's deterministic Primary Bot BEFORE opening
+    // `{workspaceId}:br`, so workspaces without a hosted Primary Bot never open `:br`.
+    const primaryBotId = derivePrimaryBotId(this.deps.workspaceId, this.deps.userId);
+    const read = await readWorkspaceBotByIdStrict(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      primaryBotId
+    );
+    if (this.disposed || !read.ok) return;
+    const callerBot = verifyWorkspaceBot(read.bot, this.deps.workspaceId);
+    if (
+      !callerBot ||
+      callerBot.isArchived ||
+      callerBot.kind !== 'primary' ||
+      callerBot.ownerUserId !== this.deps.userId ||
+      callerBot.machineId !== this.deps.machineId
+    ) {
+      return;
+    }
+
     const allRequests = await readAllBotCollabRequestsFromRepo(
       this.deps.manager.repo,
       this.deps.workspaceId
@@ -1012,25 +1123,6 @@ export class BotCollabRequestService {
       return true;
     });
     if (candidates.length === 0) return;
-
-    // Single-row O(1) lookup of this user's deterministic Primary Bot (never scan every Flock row).
-    const primaryBotId = derivePrimaryBotId(this.deps.workspaceId, this.deps.userId);
-    const read = await readWorkspaceBotByIdStrict(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      primaryBotId
-    );
-    if (this.disposed || !read.ok) return;
-    const callerBot = verifyWorkspaceBot(read.bot, this.deps.workspaceId);
-    if (
-      !callerBot ||
-      callerBot.isArchived ||
-      callerBot.kind !== 'primary' ||
-      callerBot.ownerUserId !== this.deps.userId ||
-      callerBot.machineId !== this.deps.machineId
-    ) {
-      return;
-    }
 
     candidates.sort(
       (a, b) =>

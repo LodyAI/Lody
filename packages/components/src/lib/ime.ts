@@ -1,38 +1,128 @@
 interface ImeAwareKeyboardEvent {
   key: string;
+  target?: EventTarget | null;
+  currentTarget?: EventTarget | null;
   nativeEvent: Omit<NativeImeAwareKeyboardEvent, 'key'>;
 }
 
 interface NativeImeAwareKeyboardEvent {
   key: string;
+  target?: EventTarget | null;
+  currentTarget?: EventTarget | null;
   isComposing?: boolean;
   keyCode?: number;
   which?: number;
+}
+
+export const POST_COMPOSITION_ENTER_GUARD_MS = 50;
+
+type CompositionEndRecord = {
+  endedAt: number;
+  consumedEvent: object | null;
+};
+
+const recentCompositionEndByTarget = new WeakMap<EventTarget, CompositionEndRecord>();
+
+function nowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+/**
+ * Record when an element finished an IME composition so a confirming `Enter`
+ * keydown that WebKit/Safari dispatches immediately after `compositionend`
+ * (with `isComposing: false` and `keyCode: 13`) is still recognized as part of
+ * the composition commit rather than a send or menu selection.
+ */
+export function recordImeCompositionEnd(
+  target: EventTarget | null | undefined,
+  timestamp: number = nowMs()
+): void {
+  if (!target) return;
+  recentCompositionEndByTarget.set(target, { endedAt: timestamp, consumedEvent: null });
+}
+
+/** Clear any pending post-composition Enter guard for `target`. */
+export function clearImeCompositionEnd(target: EventTarget | null | undefined): void {
+  if (!target) return;
+  recentCompositionEndByTarget.delete(target);
+}
+
+function resolveGuardRecord(
+  currentTarget: EventTarget | null | undefined,
+  target: EventTarget | null | undefined
+): { owner: EventTarget; record: CompositionEndRecord } | null {
+  if (currentTarget) {
+    const record = recentCompositionEndByTarget.get(currentTarget);
+    if (record) return { owner: currentTarget, record };
+  }
+  if (target) {
+    const record = recentCompositionEndByTarget.get(target);
+    if (record) return { owner: target, record };
+  }
+  return null;
+}
+
+function isPostCompositionConfirmingEnter(
+  eventKey: string,
+  eventIdentity: object,
+  currentTarget: EventTarget | null | undefined,
+  target: EventTarget | null | undefined
+): boolean {
+  if (eventKey !== 'Enter') return false;
+  const resolved = resolveGuardRecord(currentTarget, target);
+  if (!resolved) return false;
+  const { owner, record } = resolved;
+  if (record.consumedEvent === eventIdentity) return true;
+  if (record.consumedEvent !== null) return false;
+  if (nowMs() - record.endedAt <= POST_COMPOSITION_ENTER_GUARD_MS) {
+    record.consumedEvent = eventIdentity;
+    return true;
+  }
+  recentCompositionEndByTarget.delete(owner);
+  return false;
+}
+
+function isDirectImeComposingEvent(event: NativeImeAwareKeyboardEvent): boolean {
+  if (event.isComposing) return true;
+  if (event.key === 'Process') return true;
+  return event.keyCode === 229 || event.which === 229;
 }
 
 /**
  * IME composition detection for keydown handlers.
  *
  * `nativeEvent.isComposing` is the primary signal, but some browsers/IMEs
- * only expose composition via key=Process or keyCode/which=229.
+ * only expose composition via key=Process or keyCode/which=229, and WebKit
+ * fires `compositionend` right before the confirming `Enter` keydown.
  */
 export function isImeComposingKeyboardEvent(event: ImeAwareKeyboardEvent): boolean {
-  return isImeComposingNativeKeyboardEvent({
-    key: event.key,
-    isComposing: event.nativeEvent.isComposing,
-    keyCode: event.nativeEvent.keyCode,
-    which: event.nativeEvent.which,
-  });
+  if (
+    isDirectImeComposingEvent({
+      key: event.key,
+      isComposing: event.nativeEvent.isComposing,
+      keyCode: event.nativeEvent.keyCode,
+      which: event.nativeEvent.which,
+    })
+  ) {
+    return true;
+  }
+  return isPostCompositionConfirmingEnter(
+    event.key,
+    event.nativeEvent,
+    event.currentTarget ?? event.nativeEvent.currentTarget,
+    event.target ?? event.nativeEvent.target
+  );
 }
 
 /**
  * Native-event variant for window/document listeners and Radix dismiss layers.
  */
 export function isImeComposingNativeKeyboardEvent(event: NativeImeAwareKeyboardEvent): boolean {
-  if (event.isComposing) return true;
-  if (event.key === 'Process') return true;
+  if (isDirectImeComposingEvent(event)) return true;
 
-  return event.keyCode === 229 || event.which === 229;
+  return isPostCompositionConfirmingEnter(event.key, event, event.currentTarget, event.target);
 }
 
 interface DuplicatedImeCommitEchoInput {

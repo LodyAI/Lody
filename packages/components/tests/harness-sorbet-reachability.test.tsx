@@ -716,9 +716,15 @@ describe('an unreadable machine store', () => {
     }
   });
 
-  it.each([true, false])(
-    'opens the configured chat without losing an existing chat address (already on chat: %s)',
-    async (alreadyOnChat) => {
+  it.each([
+    { alreadyOnChat: true, step: 4 },
+    { alreadyOnChat: false, step: 4 },
+    // One connected provider is enough: the remaining steps only tune defaults.
+    { alreadyOnChat: true, step: 0 },
+    { alreadyOnChat: false, step: 0 },
+  ])(
+    'opens the configured chat without losing an existing chat address (already on chat: $alreadyOnChat, from step $step)',
+    async ({ alreadyOnChat, step }) => {
       vi.useFakeTimers();
       try {
         mounted.availableModels = [{ id: 'fixture' }];
@@ -751,6 +757,8 @@ describe('an unreadable machine store', () => {
         });
         await router.load();
         await render(<RouterProvider router={router} />);
+        // The wizard stays open once started, back on the providers step too.
+        await act(async () => harness.step(step));
         for (let i = 0; i < 5; i++)
           await act(async () => {
             await vi.advanceTimersByTimeAsync(300);
@@ -1244,8 +1252,8 @@ describe('original provider onboarding', () => {
       )
     );
     expect(container.textContent).toContain('Lody Agent on MyMac');
-    expect(container.textContent).toContain('bubblewrap');
-    expect(container.textContent?.split('bubblewrap').length).toBe(2);
+    expect(container.textContent).toContain('Update Lody on MyMac');
+    expect(container.textContent?.split('Update Lody on MyMac').length).toBe(2);
     expect(container.textContent).toContain('Failure code: runtime-unavailable');
     expect(container.textContent).toContain('Retry after fixing MyMac');
     const remove = Array.from(container.querySelectorAll('button')).find(
@@ -1254,7 +1262,69 @@ describe('original provider onboarding', () => {
     expect(remove).toBeDefined();
     await act(async () => remove?.click());
     expect(removed).toEqual([pending.id]);
-    expect(container.textContent).not.toContain('bubblewrap');
+    expect(container.textContent).not.toContain('Update Lody on MyMac');
+  });
+
+  it('pins failed setup notice, shows failureDetail, keeps setup warning visible in AddEndpointForm, and surfaces createEndpoint errors', async () => {
+    const pending: ProviderSetupTask = {
+      v: 1,
+      id: lodyAgent.id,
+      machineId,
+      config: lodyAgent,
+      status: 'failed',
+      attempt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      failureCode: 'verification-failed',
+      failureDetail: 'ACP handshake timed out after 30s',
+    };
+    store.set(setupsAtom, [pending]);
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'local-endpoint-error-visibility',
+      requestLocalSorbetProviders: async (
+        _id: string,
+        request: { method: string; params?: Record<string, unknown> }
+      ) => {
+        if (request.method === 'sorbet/providers-create') {
+          throw new Error('Sorbet custom provider management unavailable');
+        }
+        return { type: 'sorbet/providers-list', providers: [] };
+      },
+    } as never);
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.getAttribute('data-sticky')).toBe('true');
+    expect(alert?.textContent).toContain('ACP handshake timed out after 30s');
+
+    const add = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Add endpoint'
+    );
+    await act(async () => add?.click());
+    const form = container.querySelector('form')!;
+    // Even though pendingSetup.config makes managementTarget non-null, the form
+    // still shows the failed setup warning and detail right where the user is.
+    expect(form.textContent).toContain('ACP handshake timed out after 30s');
+    expect(form.textContent).toContain('Lody Agent setup on this machine needs attention');
+
+    const inputs = form.querySelectorAll('input:not([type=hidden])');
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(inputs[0], 'Magpie');
+      inputs[0]!.dispatchEvent(new Event('input', { bubbles: true }));
+      setter.call(inputs[inputs.length - 1], 'https://magpie.example.test/v1');
+      inputs[inputs.length - 1]!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => form.requestSubmit());
+    expect(form.textContent).toContain('Could not confirm whether the endpoint was added');
+    expect(form.textContent).toContain('Sorbet custom provider management unavailable');
+    expect(form.querySelector<HTMLButtonElement>('button[type=submit]')?.disabled).toBe(true);
   });
 
   it('lets rows retarget while setup is queued instead of spinning every row', async () => {

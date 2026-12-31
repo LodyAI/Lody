@@ -188,6 +188,9 @@ function resolveStatus(
 
   return statusViewUnread(
     {
+      parentSessionId: session.parentSessionId,
+      parentConversationId: session.parentConversationId,
+      openedBySessionId: session.openedBySessionId,
       lastMessageAt: parseTimestamp(session.lastMessageAt),
       unreadMessageAt:
         session.unreadMessageAt === null

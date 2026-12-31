@@ -268,6 +268,8 @@ pub struct LoroEngineHub {
     workspace_e2ee: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeState>>,
     workspace_e2ee_lifecycle: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeLifecycleRecord>>>,
     pub(crate) agents: Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentStore>>,
+    pub(crate) agent_publish_breakers:
+        Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentPublishBreaker>>,
     session_doc_locks: SessionDocLockMap,
     push_sink_slot: RwLock<Option<Arc<dyn DataPlanePushSink>>>,
     pub(crate) lifecycle_scans: crate::session_loro::LifecycleScans,
@@ -303,14 +305,13 @@ fn archive_machine_restore(root: &Path, ws: &WorkspaceId, bytes: &[u8]) -> std::
     Ok(())
 }
 
-fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
-    let mut hasher = Sha256::new();
-    hasher.update(b"lody/loro-session-peer/v1\0");
-    hasher.update(machine_id.0.as_bytes());
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&digest[..8]);
-    u64::from_le_bytes(bytes).max(1)
+/// Loro peer ID for the session operations this hub writes.
+///
+/// A peer is one append-only operation sequence, so two writers must never share one. Copying a
+/// data directory also copies its machine ID, and a peer derived from that ID made both copies
+/// issue different operations under the same ID, which Loro can never merge.
+fn fresh_session_peer_id() -> u64 {
+    loro::LoroDoc::new().peer_id()
 }
 
 /// This machine's public Roost owner ID (base64, 32 bytes).
@@ -453,7 +454,7 @@ impl LoroEngineHub {
         let local_workspaces = crate::local_workspaces::attach_registered(&engine, data_dir)?;
         engine.set_max_idle_loaded_bytes(8 << 20);
         engine.set_max_loaded_bytes(16 << 20);
-        let session_peer_id = derive_session_peer_id(&machine_id);
+        let session_peer_id = fresh_session_peer_id();
         let roost_owner_b64 = derive_roost_owner_b64(&machine_id);
         let hub = Arc::new(Self {
             engine,
@@ -476,6 +477,7 @@ impl LoroEngineHub {
             workspace_e2ee_lifecycle,
             active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
+            agent_publish_breakers: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
             lifecycle_scans: Default::default(),
@@ -505,7 +507,7 @@ impl LoroEngineHub {
             Arc::clone(&protector) as Arc<dyn ContentProtector>
         ));
         protector.bind_engine(&engine);
-        let session_peer_id = derive_session_peer_id(&machine_id);
+        let session_peer_id = fresh_session_peer_id();
         let roost_owner_b64 = derive_roost_owner_b64(&machine_id);
         Arc::new(Self {
             engine,
@@ -528,6 +530,7 @@ impl LoroEngineHub {
             workspace_e2ee_lifecycle,
             active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
+            agent_publish_breakers: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
             lifecycle_scans: Default::default(),
@@ -1672,6 +1675,33 @@ impl LoroEngineHub {
             },
         )?;
         Ok(out)
+    }
+
+    pub(crate) fn now_epoch_ms(&self) -> u64 {
+        self.clock
+            .read()
+            .as_ref()
+            .map_or(0, |c| c.now_epoch_ms().as_u64())
+    }
+
+    pub(crate) fn flock_apply_ops(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        ops: Vec<FlockOp>,
+    ) -> PortResult<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.ensure_room(workspace_id, room, BTreeMap::new())?;
+        drop(self.execute(ClientRequest::FlockBatch {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+            ops,
+            precondition: None,
+            writer: None,
+        })?);
+        Ok(())
     }
 
     pub fn flock_put(

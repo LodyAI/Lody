@@ -14,15 +14,16 @@ vi.mock('react-i18next', () => ({
 
 const DIAGRAM_WIDTH = 1200;
 const DIAGRAM_HEIGHT = 800;
+const MOCK_MERMAID_RESULT = {
+  svg: `<svg xmlns="http://www.w3.org/2000/svg" width="${DIAGRAM_WIDTH}" height="${DIAGRAM_HEIGHT}" style="color:var(--_fg)" data-diagram="sequence"><text>Launch game</text><script>window.diagramInjected = true</script><foreignObject><iframe src="https://example.com"></iframe></foreignObject><path onload="alert(1)" d="M0 0L10 10"/></svg>`,
+  width: DIAGRAM_WIDTH,
+  height: DIAGRAM_HEIGHT,
+  links: [],
+  type: 'sequence',
+};
 
 vi.mock('pele', () => ({
-  render: () => ({
-    svg: `<svg xmlns="http://www.w3.org/2000/svg" width="${DIAGRAM_WIDTH}" height="${DIAGRAM_HEIGHT}" style="color:var(--_fg)" data-diagram="sequence"><text>Launch game</text><script>window.diagramInjected = true</script><foreignObject><iframe src="https://example.com"></iframe></foreignObject><path onload="alert(1)" d="M0 0L10 10"/></svg>`,
-    width: DIAGRAM_WIDTH,
-    height: DIAGRAM_HEIGHT,
-    links: [],
-    type: 'sequence',
-  }),
+  render: () => MOCK_MERMAID_RESULT,
 }));
 
 const { MarkdownRenderer } = await import('../src/components/ai-gui/markdown-renderer');
@@ -551,4 +552,53 @@ it('strips executable SVG markup before the diagram reaches any display surface'
   expect(host.querySelector('script, foreignObject, iframe, [onload]')).toBeNull();
   expect(host.querySelector('svg text')?.textContent).toBe('Launch game');
   expect(host.querySelector('svg path')).not.toBeNull();
+});
+
+it('reserves a non-zero placeholder height before an uncached Mermaid SVG resolves', async () => {
+  const markdownMermaid = await import('../src/components/ai-gui/markdown-mermaid');
+  const originalRender = markdownMermaid.renderMarkdownMermaidSvg;
+  const pendingContainer = document.createElement('div');
+  document.body.appendChild(pendingContainer);
+  const pendingRoot = createRoot(pendingContainer);
+  const gate = Promise.withResolvers<void>();
+  const spy = vi
+    .spyOn(markdownMermaid, 'renderMarkdownMermaidSvg')
+    .mockImplementationOnce(async (code) => {
+      await gate.promise;
+      return originalRender(code);
+    });
+  try {
+    const freshMarkdown = [
+      '```mermaid',
+      'graph TD',
+      '  A[Alpha] --> B[Beta]',
+      '  B --> C[Gamma]',
+      '```',
+    ].join('\n');
+    await act(async () => {
+      pendingRoot.render(createElement(MarkdownRenderer, { text: freshMarkdown }));
+    });
+    const placeholder = pendingContainer.querySelector<HTMLElement>(
+      '[data-streamdown="mermaid-pending"]'
+    );
+    expect(placeholder).not.toBeNull();
+    expect(parseInt(placeholder!.style.minHeight, 10)).toBeGreaterThanOrEqual(120);
+    expect(pendingContainer.querySelector('[data-streamdown="mermaid-svg"]')).toBeNull();
+
+    gate.resolve();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pendingContainer.querySelector('[data-streamdown="mermaid-svg"] svg')).not.toBeNull();
+    expect(pendingContainer.querySelector('[data-streamdown="mermaid-pending"]')).toBeNull();
+  } finally {
+    gate.resolve();
+    spy.mockRestore();
+    await act(async () => {
+      pendingRoot.unmount();
+    });
+    pendingContainer.remove();
+  }
 });

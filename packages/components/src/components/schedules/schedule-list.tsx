@@ -38,9 +38,9 @@ import { Skeleton } from '@lody/ui/skeleton';
 import { Tooltip } from '@lody/ui/tooltip';
 import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
-import { isNativeAppShell } from '@/lib/native-platform';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import { cn } from '@lody/views/lib/cn';
+import { useRailPageHeader } from '../workspace-frame';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
@@ -972,7 +972,7 @@ export function ScheduleListView({
   // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
-  const isElectronFullscreen = useElectronFullscreen();
+  const railHeader = useRailPageHeader();
   const windowDragStyle = useWindowDragRegionStyle();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
@@ -980,8 +980,7 @@ export function ScheduleListView({
     includeDesktopWeb: !isMobile,
   });
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
-  const hasMacOSTitlebarInset =
-    !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
+  const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
   const showSidebarToggle = !isMobile && isLeftSidebarHidden;
   const besideTrafficLights = showSidebarToggle && hasMacOSTitlebarInset;
   const [localQuery, setLocalQuery] = useState('');
@@ -1161,7 +1160,8 @@ export function ScheduleListView({
               windowDragStyle,
               windowsCaptionPadStyle,
               windowsCaptionRowPadStyle,
-              macTrafficLightRowPadStyle
+              macTrafficLightRowPadStyle,
+              railHeader?.header
             )}
             data-safe-area-inset={insetSafeArea ? '' : undefined}
             data-beside-traffic-lights={besideTrafficLights ? '' : undefined}
@@ -1175,7 +1175,9 @@ export function ScheduleListView({
                 )}
               />
             ) : null}
-            <h1 {...stylex.props(styles.pageTitle)}>{t('schedules.title', 'Schedules')}</h1>
+            <h1 {...stylex.props(styles.pageTitle, railHeader?.title)}>
+              {t('schedules.title', 'Schedules')}
+            </h1>
             {!empty ? (
               <Input
                 size="small"
@@ -1254,7 +1256,7 @@ export function ScheduleListView({
           ) : (
             <>
               <div
-                {...stylex.props(styles.filters)}
+                {...stylex.props(styles.filters, !hideHeader && railHeader?.firstRow)}
                 role="toolbar"
                 aria-label={t('schedules.filter.label', 'Filter and sort')}
               >

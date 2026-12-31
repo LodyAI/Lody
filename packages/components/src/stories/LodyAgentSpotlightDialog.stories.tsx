@@ -229,3 +229,8 @@ export const DarkChinese: Story = {
 export const LightChinese: Story = {
   globals: { theme: 'light', locale: 'zh_CN' },
 };
+
+/** The longest copy of the eight languages, in the narrow column. */
+export const LongCopy: Story = {
+  globals: { theme: 'light', locale: 'ru' },
+};

@@ -2,11 +2,14 @@ import {
   deriveBotWorkItemState,
   extractLinkedSessionIdsFromText,
   hasFailedLatestTurn,
+  isBotSession,
+  isChildSessionInBotScope,
   isSessionOwnedByBotWorkItems,
   normalizeBotWorkItemsMap,
   resolveEffectiveWorkItemId,
   resolveSessionPrimaryPullRequest,
   resolveSessionPullRequestViews,
+  type BotChildSessionScope,
   type BotId,
   type BotCollaborationMode,
   type BotExternalRef,
@@ -27,7 +30,6 @@ import {
   sessionHasUnreadMessages,
 } from '@/lib/session-read-receipt';
 import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
-import { isSessionInMyScope } from '@/lib/session-visibility';
 
 /**
  * Where a Bot-dispatched task runs: a local project folder on a machine, a
@@ -50,12 +52,10 @@ export function resolveBotTaskOrigin(
   const project = session.project;
   if (project?.kind === 'local') {
     const key = `${session.machineId}:${project.localProjectId}`;
-    const projectName = options?.localProjectNamesByKey?.get(key)?.trim() || project.localProjectId;
-    return {
-      kind: 'local',
-      label: projectName,
-      detail: machineName,
-    };
+    const projectName = options?.localProjectNamesByKey?.get(key)?.trim();
+    if (projectName) return { kind: 'local', label: projectName, detail: machineName };
+    // An opaque local project ID is not a useful substitute for a folder name.
+    return machineName ? { kind: 'machine', label: machineName } : null;
   }
   const rawRepo =
     project?.kind === 'github' ? project.repoFullName : (session.repoFullName ?? undefined);
@@ -76,14 +76,42 @@ export function resolveBotTaskOrigin(
   return null;
 }
 
+function isBotTaskSessionOwned(
+  session: SessionMeta,
+  options: {
+    botSessionId: string | null;
+    botId?: BotId | null;
+    hostedSessionIds?: ReadonlySet<string>;
+    workItems?: Readonly<Record<string, BotWorkItemDoc>> | null;
+  }
+): boolean {
+  return (
+    (Boolean(options.hostedSessionIds?.has(session.id)) && !isBotSession(session)) ||
+    isSessionOwnedByBotWorkItems(session, options.botSessionId, options.workItems, options.botId)
+  );
+}
+
+function isBotTaskSessionNeedsYou(
+  session: Pick<SessionMeta, 'awaitingUserSince'>,
+  activity: { isWaitingPermission: boolean },
+  sendState: SessionSendState | null
+): boolean {
+  return (
+    sendState === 'failed' ||
+    activity.isWaitingPermission ||
+    typeof session.awaitingUserSince === 'number'
+  );
+}
+
 /** Count of active Bot child tasks currently waiting on the user's attention. */
 export function countBotNeedsYouTasks(options: {
   sessions: readonly SessionMeta[];
   childSessionsByParent: Map<string, SessionMeta[]>;
   botSessionId: string | null;
   botId?: BotId | null;
+  hostedSessionIds?: ReadonlySet<string>;
   workItems?: Readonly<Record<string, BotWorkItemDoc>> | null;
-  currentUserId: string | null | undefined;
+  sessionScope: BotChildSessionScope;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
 }): number {
@@ -93,8 +121,17 @@ export function countBotNeedsYouTasks(options: {
   let count = 0;
   for (const session of options.sessions) {
     if (session.isArchived) continue;
-    if (!isSessionInMyScope(session, options.currentUserId)) continue;
-    if (!isSessionOwnedByBotWorkItems(session, botSessionId, normalizedWorkItems, botId)) continue;
+    if (!isChildSessionInBotScope(session, options.sessionScope)) continue;
+    if (
+      !isBotTaskSessionOwned(session, {
+        botSessionId,
+        botId,
+        hostedSessionIds: options.hostedSessionIds,
+        workItems: normalizedWorkItems,
+      })
+    ) {
+      continue;
+    }
     const activity = getEffectiveSessionActivitySummary(
       session,
       options.childSessionsByParent,
@@ -107,11 +144,7 @@ export function countBotNeedsYouTasks(options: {
       continue;
     }
     const sendState = options.sendStates[session.id] ?? null;
-    if (
-      sendState === 'failed' ||
-      activity.isWaitingPermission ||
-      typeof session.awaitingUserSince === 'number'
-    ) {
+    if (isBotTaskSessionNeedsYou(session, activity, sendState)) {
       count += 1;
     }
   }
@@ -325,6 +358,8 @@ export type BotTaskBoardSessionMember = {
 
 export type BotTaskBoardRow = {
   workItemId: string;
+  /** The user's own conversation that this Bot follows; it also stays in the Session list. */
+  isHandedOver?: boolean;
   workItemTitle: string | null;
   stage: BotWorkItemStage;
   summary: string | null;
@@ -622,7 +657,9 @@ export function buildBotTaskBoard(options: {
   childSessionsByParent: Map<string, SessionMeta[]>;
   coordinatorSessionId: string | null;
   botId?: BotId | null;
-  currentUserId: string | null | undefined;
+  /** Conversations placed with `botId` by `resolveBotHostedSessions`: also lists what its tasks opened. */
+  hostedSessionIds?: ReadonlySet<string>;
+  sessionScope: BotChildSessionScope;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
   workItems?: Readonly<Record<string, BotWorkItemDoc>> | null;
@@ -639,8 +676,15 @@ export function buildBotTaskBoard(options: {
   const membersByWorkItem = new Map<string, BotTaskBoardSessionMember[]>();
 
   for (const session of options.sessions) {
-    if (!isSessionInMyScope(session, options.currentUserId)) continue;
-    if (!isSessionOwnedByBotWorkItems(session, coordinatorSessionId, normalizedWorkItems, botId)) {
+    if (!isChildSessionInBotScope(session, options.sessionScope)) continue;
+    if (
+      !isBotTaskSessionOwned(session, {
+        botSessionId: coordinatorSessionId,
+        botId,
+        hostedSessionIds: options.hostedSessionIds,
+        workItems: normalizedWorkItems,
+      })
+    ) {
       continue;
     }
     const workItemId = resolveEffectiveWorkItemId(session);
@@ -656,10 +700,7 @@ export function buildBotTaskBoard(options: {
       options.liveSessionStatuses
     );
     const sendState = options.sendStates[session.id] ?? null;
-    const needsYou =
-      sendState === 'failed' ||
-      activity.isWaitingPermission ||
-      typeof session.awaitingUserSince === 'number';
+    const needsYou = isBotTaskSessionNeedsYou(session, activity, sendState);
     const memberBucket: BotTaskBoardBucket = session.isArchived
       ? 'accepted'
       : needsYou
@@ -734,12 +775,15 @@ export function buildBotTaskBoard(options: {
     }
 
     const workItemTitle = workItemDoc?.title?.trim() || lead.session.title?.trim() || null;
+    const isHandedOver =
+      options.hostedSessionIds !== undefined && !options.hostedSessionIds.has(lead.session.id);
     const isIgnored =
       bucket === 'needsYou' && isSessionBackedWorkItemIgnored(workItemDoc, latestMessageAt);
     const targetList = isIgnored ? board.ignored : board[bucket];
 
     targetList.push({
       workItemId,
+      ...(isHandedOver ? { isHandedOver } : {}),
       workItemTitle,
       stage,
       summary: workItemDoc?.summary?.trim() || null,

@@ -75,6 +75,7 @@ const DEFAULT_OFFERED_MESSAGE_WAIT: Duration = Duration::from_secs(60);
 mod accessors;
 mod cancel;
 mod github_cred;
+mod interactions;
 mod pending_evidence;
 mod room_sync;
 mod roost_steer;
@@ -156,6 +157,8 @@ pub(crate) struct LoroSessionRunner {
     cleaned_deleted_session_rows: Arc<Mutex<BTreeSet<(String, String)>>>,
     meta_lifecycle: Arc<WorkspaceMetaLifecycleState>,
     local_project_delete: Arc<LocalProjectDeleteCoordinator>,
+    pub(crate) agent_republish_workers:
+        Arc<Mutex<BTreeMap<String, Arc<room_sync::AgentRepublishWorkerSignal>>>>,
     archived_sessions: Arc<RwLock<Option<ArchiveTombstoneMap>>>,
     provider_quota_updates: crate::rate_limits::ProviderQuotaRevisions,
     warm_agent_seq: Arc<AtomicU64>,
@@ -258,6 +261,7 @@ impl LoroSessionRunner {
             cleaned_deleted_session_rows: Arc::new(Mutex::new(BTreeSet::new())),
             meta_lifecycle: Arc::new(WorkspaceMetaLifecycleState::default()),
             local_project_delete: Arc::new(LocalProjectDeleteCoordinator::default()),
+            agent_republish_workers: Arc::new(Mutex::new(BTreeMap::new())),
             archived_sessions: Arc::new(RwLock::new(None)),
             provider_quota_updates: Arc::new(Mutex::new(BTreeMap::new())),
             local_e2ee_control: Arc::new(RwLock::new(None)),
@@ -1981,6 +1985,12 @@ impl LoroSessionRunner {
                                     .map(|r| r.replay_prompt_text.as_str())
                             });
                         let goal_control = self.take_goal_prompt_control(&turn.turn_id);
+                        if (handover.is_some() || goal_control.is_some())
+                            && let SessionPhase::Running(r) = &mut slot.lock().state.phase
+                            && r.generation == generation
+                        {
+                            r.single_submission_only = true;
+                        }
                         let e2ee_ctrl = self.local_e2ee_control.read().clone();
                         let materialized = crate::attachments::materialize_turn_async(
                             self.deps.clone(),
@@ -2045,6 +2055,11 @@ impl LoroSessionRunner {
                             }
                             DispatchPromptOutcome::FailedDropWarm(stage, events) => {
                                 self.drop_warm_agent(slot).await;
+                                for ke in events {
+                                    actions.extend(self.step_slot(slot, session_id, ke, stage));
+                                }
+                            }
+                            DispatchPromptOutcome::FailedKeepWarm(stage, events) => {
                                 for ke in events {
                                     actions.extend(self.step_slot(slot, session_id, ke, stage));
                                 }
@@ -2336,6 +2351,16 @@ impl LoroSessionRunner {
                         {
                             continue;
                         }
+                        if matches!(
+                            ev,
+                            lody_ports::AcpInboundEvent::ImageGenerationBegin { .. }
+                                | lody_ports::AcpInboundEvent::ImageGenerationEnd { .. }
+                                | lody_ports::AcpInboundEvent::InlineImageChunk { .. }
+                        ) && let SessionPhase::Running(r) = &mut slot.lock().state.phase
+                            && r.generation == generation
+                        {
+                            r.any_events_observed = true;
+                        }
                         match ev {
                             lody_ports::AcpInboundEvent::ImageGenerationBegin { call_id } => {
                                 image_gen.handle_begin(slot, sink, &call_id).await;
@@ -2445,6 +2470,7 @@ impl LoroSessionRunner {
                             let stage = match &ke {
                                 KernelEvent::AgentPromptFinished { .. } => "prompt_finished",
                                 KernelEvent::AgentCrashed { .. } => "agent_crashed",
+                                KernelEvent::AgentTurnFailed { .. } => "agent_turn_failed",
                                 KernelEvent::AgentDisconnectedBeforeEvents { .. } => {
                                     "disconnected_pre_event"
                                 }

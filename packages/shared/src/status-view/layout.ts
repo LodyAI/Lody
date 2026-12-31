@@ -331,7 +331,7 @@ function toRows(
       tier,
       children: [],
       activityAt: rowActivity(session, nowMs),
-      unread: statusViewUnread(session, nowMs),
+      unread: !session.openedById && statusViewUnread(session, nowMs),
       snoozedUntil: tier === 'later' ? owner.snoozedUntil : null,
       woken: tier === 'focus' && isWoken(session, placements, nowMs),
       idle:

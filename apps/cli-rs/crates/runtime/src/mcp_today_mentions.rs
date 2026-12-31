@@ -767,7 +767,7 @@ struct TodaySessionMeta {
     snoozed_until: Option<f64>,
     settled_at: Option<f64>,
     focus_restored_at: Option<f64>,
-    opened_by_session_id: Option<String>,
+    is_attached: bool,
     import_fence_workspace_id: Option<String>,
 }
 
@@ -817,7 +817,7 @@ fn derive_persistent_session_status(meta: &TodaySessionMeta, now_ms: f64) -> Opt
     {
         return Some("done");
     }
-    if meta.opened_by_session_id.is_none() {
+    if !meta.is_attached {
         let message = match meta.unread_message_at {
             Some(None) => None,
             Some(Some(ms)) if ms.is_finite() => Some(ms),
@@ -940,8 +940,7 @@ impl TodayMentionResolver {
                 snoozed_until: finite_f64(fields.get("snoozedUntil")),
                 settled_at: finite_f64(fields.get("settledAt")),
                 focus_restored_at: finite_f64(fields.get("focusRestoredAt")),
-                opened_by_session_id: non_empty_str(fields.get("openedBySessionId"))
-                    .map(ToOwned::to_owned),
+                is_attached: crate::live_activity::is_attached_conversation(&fields),
                 import_fence_workspace_id: fence_ws,
             };
             sessions_by_id.insert(id, meta);

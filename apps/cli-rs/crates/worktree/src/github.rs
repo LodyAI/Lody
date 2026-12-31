@@ -1,6 +1,9 @@
 use super::{GitWorktreeManager, current_worktree_branch_name, resolve_common_git_repo_root};
 use lody_ports::backend::GithubRepository;
-use lody_ports::{LocalProjectId, PortError, PortErrorKind, PortResult, SessionId, WorktreeLease};
+use lody_ports::{
+    BranchProvider, LocalProjectId, PortError, PortErrorKind, PortResult, SessionId,
+    WorktreeBranchMode, WorktreeLease,
+};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -19,6 +22,13 @@ impl OriginProvider {
         match self {
             Self::GitHub => "GitHub",
             Self::GitLab => "GitLab",
+        }
+    }
+
+    fn branch_provider(self) -> BranchProvider {
+        match self {
+            Self::GitHub => BranchProvider::GitHub,
+            Self::GitLab => BranchProvider::GitLab,
         }
     }
 
@@ -231,15 +241,18 @@ impl GitWorktreeManager {
         session: &SessionId,
         branch: Option<&str>,
     ) -> PortResult<WorktreeLease> {
-        self.prepare_or_restore_github_worktree(repo, session, branch, None)
+        self.prepare_github_worktree_with_mode(
+            repo,
+            session,
+            WorktreeBranchMode::Auto { base: branch },
+        )
     }
 
-    pub(super) fn prepare_or_restore_github_worktree(
+    pub(super) fn prepare_github_worktree_with_mode(
         &self,
         repo: &str,
         session: &SessionId,
-        branch: Option<&str>,
-        restore: Option<&str>,
+        mode: WorktreeBranchMode<'_>,
     ) -> PortResult<WorktreeLease> {
         if !GithubRepository::valid_full_name(repo) {
             return Err(PortError::new(
@@ -259,8 +272,7 @@ impl GitWorktreeManager {
                 worktree_path: None,
             },
             session,
-            branch,
-            restore,
+            mode,
         )
     }
 
@@ -268,8 +280,7 @@ impl GitWorktreeManager {
         &self,
         checkout: lody_ports::execution::GithubCheckout,
         session: &SessionId,
-        branch: Option<&str>,
-        restore: Option<&str>,
+        mode: WorktreeBranchMode<'_>,
     ) -> PortResult<WorktreeLease> {
         let repo = checkout.repository;
         if !GithubRepository::valid_full_name(&repo) {
@@ -290,8 +301,7 @@ impl GitWorktreeManager {
                 worktree_path: None,
             },
             session,
-            branch,
-            restore,
+            mode,
         )
     }
 
@@ -321,8 +331,7 @@ impl GitWorktreeManager {
                 worktree_path: Some(path),
             },
             session,
-            branch,
-            restore,
+            WorktreeBranchMode::from_parts(branch, restore, None),
         )
     }
 
@@ -330,8 +339,7 @@ impl GitWorktreeManager {
         &self,
         checkout: lody_ports::execution::GitLabCheckout,
         session: &SessionId,
-        branch: Option<&str>,
-        restore: Option<&str>,
+        mode: WorktreeBranchMode<'_>,
     ) -> PortResult<WorktreeLease> {
         self.prepare_from_origin(
             OriginCheckout {
@@ -343,8 +351,7 @@ impl GitWorktreeManager {
                 worktree_path: None,
             },
             session,
-            branch,
-            restore,
+            mode,
         )
     }
 
@@ -352,9 +359,11 @@ impl GitWorktreeManager {
         &self,
         checkout: OriginCheckout<'_>,
         session: &SessionId,
-        branch: Option<&str>,
-        restore: Option<&str>,
+        mode: WorktreeBranchMode<'_>,
     ) -> PortResult<WorktreeLease> {
+        let branch = mode.base();
+        let restore = mode.restore_branch();
+        let new_branch = mode.new_branch();
         let provider = checkout.provider;
         let label = provider.label();
         let local_git = |dir: &Path, args: &[&str]| run_git(dir, args, None, provider);
@@ -378,9 +387,14 @@ impl GitWorktreeManager {
                 "Invalid GitLab clone URL",
             ));
         }
-        for name in branch.into_iter().chain(restore) {
+        for name in branch
+            .into_iter()
+            .chain(restore)
+            .chain(new_branch.map(lody_ports::GitBranchName::as_str))
+        {
             if name.starts_with('-')
                 || name == "HEAD"
+                || !lody_ports::is_valid_git_branch_name(name)
                 || local_git(
                     Path::new("."),
                     &["check-ref-format", &format!("refs/heads/{name}")],
@@ -573,10 +587,20 @@ impl GitWorktreeManager {
         .ok_or_else(|| {
             PortError::new(
                 PortErrorKind::NotFound,
-                format!("BRANCH_NOT_FOUND: {label} branch missing on origin"),
+                lody_ports::format_branch_not_found_error(provider.branch_provider(), &base),
             )
         })?;
-        let name = allocate_branch(&bare, sid, provider)?;
+        let name = if let Some(requested) = new_branch {
+            crate::project_fs::ensure_branch_available(
+                &bare,
+                requested,
+                provider.branch_provider(),
+                true,
+            )?;
+            requested.as_str().to_owned()
+        } else {
+            allocate_branch(&bare, sid, provider)?
+        };
         let path = wt
             .to_str()
             .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "Invalid worktree path"))?;
@@ -637,8 +661,7 @@ mod tests {
                     worktree_path: None,
                 },
                 &SessionId(sid.into()),
-                branch,
-                None,
+                WorktreeBranchMode::Auto { base: branch },
             )
         };
         let first = prepare("12345678-a", None).unwrap();
@@ -675,8 +698,10 @@ mod tests {
                     worktree_path: None,
                 },
                 &second.session_id,
-                Some("feature/test"),
-                Some(&second.branch_name),
+                WorktreeBranchMode::Restore {
+                    branch: &second.branch_name,
+                    base: Some("feature/test"),
+                },
             )
             .unwrap();
         assert_eq!(restored, second);
@@ -719,8 +744,9 @@ mod tests {
                     worktree_path: None,
                 },
                 &SessionId("forked-gh".into()),
-                Some(&first.branch_name),
-                None,
+                WorktreeBranchMode::Auto {
+                    base: Some(&first.branch_name),
+                },
             )
             .unwrap();
         assert_eq!(
@@ -728,6 +754,129 @@ mod tests {
             "dirty"
         );
         assert_ne!(forked.branch_name, first.branch_name);
+    }
+
+    #[test]
+    fn explicit_new_branch_creates_named_branch_and_rejects_conflicts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let run = |dir: &Path, args: &[&str]| git(dir, args).unwrap();
+        run(&root, &["init", "-b", "main", "seed"]);
+        let seed = root.join("seed");
+        fs::write(seed.join("state"), "v1").unwrap();
+        run(&seed, &["add", "state"]);
+        run(
+            &seed,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        run(&seed, &["checkout", "-b", "release/1.0"]);
+        fs::write(seed.join("state"), "release").unwrap();
+        run(&seed, &["add", "state"]);
+        run(
+            &seed,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "release",
+            ],
+        );
+        run(&seed, &["checkout", "main"]);
+        run(&root, &["clone", "--bare", "seed", "origin.git"]);
+        let origin = root.join("origin.git");
+        let manager = GitWorktreeManager::new(root.join("repos"));
+
+        let custom_name = lody_ports::GitBranchName::parse("fix/custom-branch").unwrap();
+        let origin_checkout = || OriginCheckout {
+            provider: OriginProvider::GitHub,
+            repo_id: "github---org---repo",
+            origin: origin.to_str().unwrap(),
+            environment: None,
+            local_fork_source: None,
+            worktree_path: None,
+        };
+        let created = manager
+            .prepare_from_origin(
+                origin_checkout(),
+                &SessionId("sid-custom-1".into()),
+                WorktreeBranchMode::NewBranch {
+                    name: &custom_name,
+                    base: Some("release/1.0"),
+                },
+            )
+            .unwrap();
+        assert_eq!(created.branch_name, "fix/custom-branch");
+        assert_eq!(created.base_branch.as_deref(), Some("release/1.0"));
+        assert_eq!(
+            fs::read_to_string(created.worktree_path.join("state")).unwrap(),
+            "release"
+        );
+
+        // Exact duplicate, ref-namespace prefix collision, and remote-only origin branch
+        // collision must all fail closed with BRANCH_ALREADY_EXISTS instead of attaching.
+        for colliding in ["fix/custom-branch", "fix/custom-branch/sub", "release/1.0"] {
+            let candidate = lody_ports::GitBranchName::parse(colliding).unwrap();
+            let dup = manager
+                .prepare_from_origin(
+                    origin_checkout(),
+                    &SessionId("sid-custom-2".into()),
+                    WorktreeBranchMode::NewBranch {
+                        name: &candidate,
+                        base: Some("release/1.0"),
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(dup.kind(), PortErrorKind::Conflict, "candidate={colliding}");
+            assert!(
+                dup.message().starts_with("BRANCH_ALREADY_EXISTS:"),
+                "candidate={colliding} msg={}",
+                dup.message()
+            );
+        }
+
+        // Missing base branch includes branch name and next-step guidance.
+        let missing = manager
+            .prepare_from_origin(
+                origin_checkout(),
+                &SessionId("sid-missing".into()),
+                WorktreeBranchMode::Auto {
+                    base: Some("fix/does-not-exist"),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(missing.kind(), PortErrorKind::NotFound);
+        assert!(missing.message().contains("BRANCH_NOT_FOUND:"));
+        assert!(missing.message().contains("fix/does-not-exist"));
+        assert!(missing.message().contains("--new-branch"));
+
+        // Restoring after removing the worktree preserves the session branch.
+        fs::remove_dir_all(&created.worktree_path).unwrap();
+        let reopened = manager
+            .prepare_from_origin(
+                origin_checkout(),
+                &SessionId("sid-custom-1".into()),
+                WorktreeBranchMode::Restore {
+                    branch: "fix/custom-branch",
+                    base: Some("release/1.0"),
+                },
+            )
+            .unwrap();
+        assert_eq!(reopened.branch_name, "fix/custom-branch");
     }
 
     #[test]
@@ -745,7 +894,11 @@ mod tests {
             ("org/repo", "sid", Some("topic~1")),
         ] {
             let err = manager
-                .prepare_or_restore_github_worktree(repo, &SessionId(sid.into()), branch, None)
+                .prepare_github_worktree_with_mode(
+                    repo,
+                    &SessionId(sid.into()),
+                    WorktreeBranchMode::Auto { base: branch },
+                )
                 .unwrap_err();
             assert_eq!(err.kind(), PortErrorKind::InvalidInput);
         }
@@ -763,8 +916,7 @@ mod tests {
                     local_fork_source: None,
                 },
                 &SessionId("sid-1".into()),
-                None,
-                None,
+                WorktreeBranchMode::Auto { base: None },
             )
             .unwrap_err();
         assert_eq!(bad_url.kind(), PortErrorKind::InvalidInput);

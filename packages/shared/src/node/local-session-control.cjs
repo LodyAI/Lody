@@ -135,6 +135,7 @@ function isAcpAuthenticationFormField(value) {
     typeof value.label === 'string' &&
     value.label.trim().length > 0 &&
     isOptionalString(value.description) &&
+    isOptionalString(value.placeholder) &&
     typeof value.required === 'boolean' &&
     isOptionalString(value.defaultValue) &&
     (value.type !== 'secret' || typeof value.defaultValue === 'undefined') &&

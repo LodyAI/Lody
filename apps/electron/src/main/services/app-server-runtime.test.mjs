@@ -1527,11 +1527,14 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
           ...process.env,
           PATH: '/opt/homebrew/bin:/usr/bin',
           HTTPS_PROXY: 'http://127.0.0.1:7890',
-          LODY_AUTH_URL: 'https://evil-shell.example'
+          LODY_AUTH_URL: 'https://evil-shell.example',
+          LODY_HOST_LEASE_INSTANCE_ID: 'inherited-lender',
+          LODY_HOST_LEASE_PID: '1'
         }
       },
       spawnEnvOverrides: {
         LODY_PLATFORM: 'cloud',
+        LODY_HOST_LEASE_INSTANCE_ID: 'desktop-lender',
         LODY_AUTH_URL: 'https://trusted-convex.example',
         LODY_AUTH_SITE_URL: 'https://trusted-site.example',
         LODY_SERVER_URL: 'https://trusted-server.example'
@@ -1606,6 +1609,9 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
     assert.equal(spawned[0].options.env.LODY_AUTH_URL, 'https://trusted-convex.example')
     assert.equal(spawned[0].options.env.LODY_AUTH_SITE_URL, 'https://trusted-site.example')
     assert.equal(spawned[0].options.env.LODY_SERVER_URL, 'https://trusted-server.example')
+    // Only this desktop lends its Host lease; a lender named by the shell is dropped.
+    assert.equal(spawned[0].options.env.LODY_HOST_LEASE_INSTANCE_ID, 'desktop-lender')
+    assert.equal(spawned[0].options.env.LODY_HOST_LEASE_PID, undefined)
     // Agents and tools started by app-server must be found when the app is opened from Finder.
     assert.equal(userEnvReads, 1)
     assert.equal(spawned[0].options.env.PATH, '/opt/homebrew/bin:/usr/bin')
@@ -2324,6 +2330,8 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
   }
 
   function createAuthHarness(dir) {
+    let now = Date.now()
+    let expiresAt
     const conf = new Conf({ cwd: dir, projectName: 'lody-bug020-test' })
     const offlineAuthIdentity = makeOfflineAuthIdentityCache({
       get: (key) => conf.get(key, null),
@@ -2423,7 +2431,7 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
           return Response.json(null, { status: 200 })
         }
         return Response.json(
-          { user: sessionUser, session: { token: activeToken, userId: sessionUser.id } },
+          { user: sessionUser, session: { token: activeToken, userId: sessionUser.id, expiresAt } },
           { status: 200 }
         )
       }
@@ -2550,7 +2558,14 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
           isDevEmailPasswordLoginEnabled: () => true
         }
       },
-      { console: { ...console, warn: () => {} } }
+      {
+        console: { ...console, warn: () => {} },
+        Date: class extends Date {
+          static now() {
+            return now
+          }
+        }
+      }
     )
     const authService = new AuthService()
     const handlers = createHostRequestHandlers({
@@ -2568,6 +2583,15 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
       authService,
       handlers,
       requests,
+      advance(ms) {
+        now += ms
+      },
+      expireIn(ms) {
+        expiresAt = new Date(now + ms).toISOString()
+      },
+      setCookie(value) {
+        writeCookieJar(value ? { 'better-auth.session_token': { value } } : {})
+      },
       setActiveToken: (token) => {
         activeToken = token
       },
@@ -2623,6 +2647,33 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
   assert.equal(getSessionReq.hasBetterAuthCookie, true)
   assert.equal(observed.length, 1)
   assert.equal(observed[0].userId, fresh.sessionUser.id)
+
+  const hostSession = (harness, forceRefresh = false) =>
+    harness.handlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://convex.lody.example',
+      forceRefresh
+    })
+  // Sequential workspace, directory and body reads share one cookie verification.
+  const signedIn = { token: 'tok-bug020-live', userId: fresh.sessionUser.id }
+  fresh.requests.length = 0
+  for (let i = 0; i < 20; i++) assert.deepEqual(await hostSession(fresh), signedIn)
+  assert.equal(fresh.requests.length, 0)
+  fresh.advance(4_999)
+  assert.deepEqual(await hostSession(fresh), signedIn)
+  assert.equal(fresh.requests.length, 0)
+  fresh.advance(1)
+  assert.deepEqual(await hostSession(fresh), signedIn)
+  assert.deepEqual(
+    fresh.requests.map((r) => r.pathname),
+    ['/api/auth/get-session']
+  )
+  fresh.requests.length = 0
+  assert.deepEqual(await hostSession(fresh, true), signedIn)
+  assert.deepEqual(
+    fresh.requests.map((r) => r.pathname),
+    ['/api/auth/get-session']
+  )
 
   const updateRes = await fresh.authService.updateUser({ name: 'Bug020 Updated' })
   assert.equal(updateRes.error, null)
@@ -2700,6 +2751,37 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
   assert.equal(typeof rawConfig['better-auth']?.cookie, 'string')
   assert.equal(rawConfig[LEGACY_CROSS_DOMAIN_COOKIE_KEY], undefined)
   assert.equal(rawConfig[LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY], undefined)
+
+  // A signed cookie may differ from the session token. Only the exact verified
+  // cookie can reuse that answer, including its user id and expiration.
+  upgraded.setCookie('rotated-other.signature')
+  upgraded.setActiveToken('rotated')
+  const rotated = { token: 'rotated', userId: upgraded.sessionUser.id }
+  // Simulate a response for a different session. The next host lookup must
+  // check again, even if the cookie jar has not changed in the meantime.
+  assert.deepEqual(await hostSession(upgraded), rotated)
+  upgraded.setActiveToken(null)
+  assert.deepEqual(await hostSession(upgraded), { token: 'rotated-other.signature' })
+
+  upgraded.setActiveToken('rotated')
+  upgraded.setCookie('rotated.signature')
+  upgraded.expireIn(100)
+  assert.deepEqual(await hostSession(upgraded), rotated)
+  upgraded.requests.length = 0
+  assert.deepEqual(await hostSession(upgraded), rotated)
+  assert.equal(upgraded.requests.length, 0)
+  upgraded.advance(100)
+  upgraded.setActiveToken(null)
+  assert.deepEqual(await hostSession(upgraded), { token: 'rotated.signature' })
+  assert.equal(upgraded.authService.getCachedSessionIdentity().userId, null)
+  upgraded.setActiveToken('rotated')
+  upgraded.expireIn(60_000)
+  assert.deepEqual(await hostSession(upgraded), rotated)
+  upgraded.setActiveToken(null)
+  assert.deepEqual(await hostSession(upgraded, true), { token: 'rotated.signature' })
+  assert.deepEqual(await hostSession(upgraded), { token: 'rotated.signature' })
+  upgraded.setCookie(null)
+  assert.deepEqual(await hostSession(upgraded), {})
 })
 
 void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently of local-agent auto-start on cold start, sign-out/sign-in, and account switch', async () => {
@@ -5009,4 +5091,128 @@ void test('workspace-scoped native epoch event passes workspaceId without global
   } finally {
     await rt.shutdown('test_done')
   }
+})
+
+void test('preparePortBroker buffers early window port requests until bridge manager activates and drops destroyed/navigated windows', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let earlyListener = null
+  let unsubscribedEarly = false
+  const acquired = []
+
+  const makeSender = (id, url) => {
+    const listeners = new Map()
+    let destroyed = false
+    const frame = { url, parent: null }
+    const sender = {
+      id,
+      isDestroyed: () => destroyed,
+      on: (event, fn) => {
+        const set = listeners.get(event) ?? new Set()
+        set.add(fn)
+        listeners.set(event, set)
+      },
+      removeListener: (event, fn) => {
+        listeners.get(event)?.delete(fn)
+      },
+      emit: (event) => {
+        for (const fn of [...(listeners.get(event) ?? [])]) {
+          fn()
+        }
+      },
+      destroy: () => {
+        destroyed = true
+        sender.emit('destroyed')
+      }
+    }
+    return { sender, senderFrame: frame }
+  }
+
+  let releaseDiscovery
+  const discoveryGate = new Promise((resolve) => {
+    releaseDiscovery = resolve
+  })
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'setting' }),
+    resolveAppServerBinary: () => null,
+    discoverEndpoint: () => ({
+      status: 'ready',
+      source: 'env',
+      dataDir: '/tmp/lody-early-port',
+      endpoint: 'unix:///tmp/lody-early-port/app-server.sock',
+      ipcPath: '/tmp/lody-early-port/app-server.sock',
+      uiToken: 'tok-early-port'
+    }),
+    subscribePortAcquire: (listener) => {
+      earlyListener = listener
+      return () => {
+        unsubscribedEarly = true
+        earlyListener = null
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {
+        await discoveryGate
+      },
+      acquireWindowPort: async (event, nonce, scope) => {
+        acquired.push({ windowId: event.sender.id, nonce, accountEpoch: scope.accountEpoch })
+        return { ok: true, windowId: event.sender.id }
+      },
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    rt.preparePortBroker()
+    assert.ok(earlyListener, 'preparePortBroker must arm the early acquire listener')
+
+    const liveWin = makeSender(101, 'file:///app/index.html')
+    const destroyedWin = makeSender(102, 'file:///app/index.html')
+    const navigatedWin = makeSender(103, 'file:///app/index.html')
+
+    earlyListener({ sender: liveWin.sender, senderFrame: liveWin.senderFrame }, 'nonce-old')
+    earlyListener({ sender: liveWin.sender, senderFrame: liveWin.senderFrame }, 'nonce-latest')
+    earlyListener(
+      { sender: destroyedWin.sender, senderFrame: destroyedWin.senderFrame },
+      'nonce-destroyed'
+    )
+    earlyListener(
+      { sender: navigatedWin.sender, senderFrame: navigatedWin.senderFrame },
+      'nonce-navigated'
+    )
+
+    destroyedWin.sender.destroy()
+    navigatedWin.sender.emit('did-navigate')
+
+    const startPromise = rt.start()
+    releaseDiscovery()
+    assert.equal(await startPromise, true)
+    assert.equal(
+      unsubscribedEarly,
+      true,
+      'early listener must disarm before normal broker takes over'
+    )
+
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(acquired, [{ windowId: 101, nonce: 'nonce-latest', accountEpoch: 1 }])
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
+
+void test('preparePortBroker is a no-op when Rust engine cutover is disabled', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let subscribed = false
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: false, source: 'default' }),
+    subscribePortAcquire: () => {
+      subscribed = true
+      return () => {}
+    }
+  })
+  rt.preparePortBroker()
+  assert.equal(subscribed, false)
 })

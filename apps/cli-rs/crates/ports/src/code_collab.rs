@@ -879,11 +879,16 @@ pub trait CodeCollabFilesPort: Send + Sync {
 
     /// Inspects a workspace file for `v3-query(kind:file)` with bounded prefix sniffing or
     /// streaming SHA-256 verification when `require_digest` is true.
+    ///
+    /// `max_binary_bytes` bounds binary/chunked handles (up to 5 MiB for single-preview or
+    /// `require_digest: true`, and up to 100 MiB for authorized chunked reads with
+    /// `require_digest: false`).
     fn v3_inspect_file(
         &self,
         _root: &Path,
         _rel_path: &str,
         _require_digest: bool,
+        _max_binary_bytes: u64,
     ) -> Result<
         crate::code_collab_v3_files::CodeCollabV3FileInspection,
         crate::code_collab_v3::CodeCollabV3ErrorCode,

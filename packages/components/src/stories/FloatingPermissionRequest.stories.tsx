@@ -6,6 +6,8 @@ import {
   FloatingPermissionRequest,
   type FloatingPermissionRequestProps,
 } from '@/components/sessions/floating-permission-request';
+import { usePendingInteractions } from '@/components/sessions/use-pending-interactions';
+import type { MachineId, PendingInteraction } from '@lody/shared';
 import { runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import {
@@ -644,4 +646,108 @@ export const ParallelQuestions: Story = {
 export const MixedRequests: Story = {
   args: questionJourneyArgs,
   render: () => <QuestionJourney includePermission />,
+};
+
+function UnhydratedApproval() {
+  const [answered, setAnswered] = useState(false);
+  const [owner] = useState(() => {
+    const workspaceId = 'permission-workspace' as WorkspaceId;
+    const store = createStore();
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(currentWorkspaceSlugAtom, workspaceId);
+    let connected = false;
+    let pending: PendingInteraction[] = [
+      {
+        interactionId: crypto.randomUUID(),
+        turnId: 'turn-1',
+        createdAt: getServerNow(),
+        toolCall: {
+          type: 'tool_call',
+          toolCallId: 'tc-1',
+          title: 'Write to file: src/index.ts',
+          status: 'pending',
+          kind: 'edit',
+          permissionRequest: {
+            requestId: 'req-1',
+            options: [
+              { optionId: 'yes', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'no', name: 'Decline', kind: 'reject_once' },
+            ],
+          },
+        },
+      },
+    ];
+    const send: NonNullable<WorkspaceRuntime['requestSessionInteractions']> = async (
+      _,
+      sessionId,
+      _userId,
+      command
+    ) => {
+      if (!connected) {
+        throw new Error('Simulated disconnect before hydration');
+      }
+      if (command.action === 'list')
+        return { type: 'session/list-interactions_response', sessionId, pending };
+      const { reply } = command;
+      if (
+        reply.interactionId !== pending[0]?.interactionId ||
+        reply.requestId !== 'req-1' ||
+        reply.outcome.outcome !== 'selected' ||
+        reply.outcome.optionId !== 'yes'
+      )
+        throw new Error('Unexpected approval');
+      pending = [];
+      setAnswered(true);
+      return {
+        type: 'session/respond-interaction_response',
+        sessionId,
+        responseId: reply.responseId,
+        disposition: 'accepted',
+      };
+    };
+    const runtime = {
+      workspaceId,
+      workspaceSlug: workspaceId,
+      requestSessionInteractions: send,
+    } as unknown as WorkspaceRuntime;
+    store.set(runtimeAtom, runtime);
+    return {
+      store,
+      runtime,
+      connect: () => {
+        connected = true;
+      },
+    };
+  });
+  const interactions = usePendingInteractions({
+    runtime: owner.runtime,
+    machineId: 'owner' as MachineId,
+    sessionId: SESSION_ID,
+    visible: true,
+    supported: true,
+    connection: 'online',
+    status: answered ? 'running' : 'requestPermission',
+  });
+  return (
+    <Provider store={owner.store}>
+      {answered ? (
+        <div role="status">Approval delivered</div>
+      ) : (
+        <button onClick={owner.connect}>Reconnect owner</button>
+      )}
+      <FloatingPermissionRequest
+        sessionId={SESSION_ID}
+        interactions={interactions}
+        sessionStatus={{ type: answered ? 'running' : 'requestPermission' }}
+        sessionHistory={answered ? makeHistory(ALLOW_DENY_OPTIONS) : undefined}
+        onStop={() => setAnswered(true)}
+      />
+    </Provider>
+  );
+}
+
+/** Late replication of the original request cannot resurrect a resolved action. */
+export const OwnerRecovery: Story = {
+  args: { ...questionJourneyArgs, sessionHistory: undefined },
+  render: () => <UnhydratedApproval />,
 };

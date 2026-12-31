@@ -118,7 +118,7 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
   const [dir, setDir] = useState(1);
   const checks = useSetupChecks();
   const [reviewRevealed, setReviewRevealed] = useState(false);
-  const checked = reviewRevealed && checks.every((check) => check.required === false || check.ok);
+  const ready = checks.every((check) => check.required === false || check.ok);
   const current = steps[step]!;
   const foot = useFootShape();
 
@@ -130,8 +130,12 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
     current.id === 'providers'
       ? !!publishedTarget && connected && answered
       : current.id === 'review'
-        ? checked && !!publishedTarget
+        ? reviewRevealed && ready && !!publishedTarget
         : true;
+  // The later steps only tune defaults, so a machine that can already answer a
+  // message goes straight to one.
+  const canSkipAhead = current.id === 'providers' && canContinue && ready;
+  const opensChat = current.id === 'review' || canSkipAhead;
 
   const go = (next: number) => {
     setDir(next > step ? 1 : -1);
@@ -142,7 +146,7 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
   const [openError, setOpenError] = useState(false);
   const advance = async () => {
     if (!canContinue || opening.current) return;
-    if (current.id === 'review' && publishedTarget) {
+    if (opensChat && publishedTarget) {
       opening.current = true;
       setOpenError(false);
       try {
@@ -298,16 +302,23 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
                         )}
               </span>
             )}
-            <Button variant="primary" onClick={() => void advance()} disabled={!canContinue}>
-              {current.id === 'review'
-                ? t('lodyAgentSetting.openChat', 'Open chat')
-                : t('harness.setup.continue', 'Continue')}
-              {current.id === 'review' || isTouchPrimaryDevice() ? (
-                <ArrowRight size={14} />
-              ) : (
-                <Kbd>{isAppleDesktopPlatform() ? '⌘↵' : 'Ctrl+↵'}</Kbd>
-              )}
-            </Button>
+            <span {...stylex.props(s.footActions)}>
+              {canSkipAhead ? (
+                <Button variant="ghost" onClick={() => go(step + 1)}>
+                  {t('harness.setup.customize', 'Adjust defaults')}
+                </Button>
+              ) : null}
+              <Button variant="primary" onClick={() => void advance()} disabled={!canContinue}>
+                {opensChat
+                  ? t('lodyAgentSetting.openChat', 'Open chat')
+                  : t('harness.setup.continue', 'Continue')}
+                {opensChat || isTouchPrimaryDevice() ? (
+                  <ArrowRight size={14} />
+                ) : (
+                  <Kbd>{isAppleDesktopPlatform() ? '⌘↵' : 'Ctrl+↵'}</Kbd>
+                )}
+              </Button>
+            </span>
           </footer>
         </div>
       </main>

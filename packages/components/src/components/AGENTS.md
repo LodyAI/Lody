@@ -14,7 +14,7 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   so the next section pushes it out; project folders and repos pin below it through
   `SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS` ([Spec](../../../../specs/sidebar-section-scrolling.md)).
   A pinned header box is exactly `sidebar.sectionHeaderHeight` tall; spacing is margin. Project, repo and conversation rows
-  are 1em. A machine is identified by its Offline pill and hover card
+  are 1em. A machine is identified by its Offline pill and menu card
   (`sidebar-machine-card.tsx`); never show "offline" while its status is unknown.
 
 - Sidebar rows represent Sessions, never Tasks.
@@ -22,7 +22,7 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 - Desktop project grouping applies `selectVisibleLocalProjectSections`; its
   "Hide Empty Projects" switch is documented in the [README](README.md).
 - Desktop Workspace, Local Project, Updated and Pinned rows support mention drag
-  and Mark as unread (hidden when unread). Use `lib/session-mention-drag.ts` for
+  and Mark as unread (read roots only). Use `lib/session-mention-drag.ts` for
   conversation/landing drops; parent tabs and unpinned rows use HTML5 drag, child
   tabs and Pinned rows use dnd-kit via `dropSessionMentionAtPoint`.
   `startSessionMentionDrag` / `armSessionMentionDrag` must light
@@ -53,7 +53,7 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 - Opener and unrelated top-level rows retain flat-list alignment. In the leading slot,
   an opener shows disclosure, a child │/└, nothing else — the ⋯ menu reveals in the
   end slot before Archive, in reserved columns with no fill of its own.
-  Draw nesting regardless of hover or working/unread/waiting status. Children alone widen the slot 14px→26px, a 12px title indent that never
+  Draw nesting regardless of hover or working/waiting status. Children alone widen the slot 14px→26px, a 12px title indent that never
   shifts the background. Keep geometry in `session-row-leading-slot.tsx`; context-menu
   expand/collapse uses the same toggle.
 - Conversation titles stay `font-normal`; pin with the glyph, never weight.

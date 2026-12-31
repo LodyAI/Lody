@@ -21,7 +21,7 @@ import {
 } from '@lody/shared';
 import * as processCommands from '@lody/shared/node/process';
 import { getDefaultLogger } from '../../utils/logger';
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, open, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -1638,6 +1638,171 @@ describe('Code Collab v3 Node Host', () => {
         ).toMatchObject({ code: 'stale' });
         expect(await reader.run('code-collab/v3-save', {}, 'local', target)).toMatchObject({
           code: 'permission_denied',
+        });
+      } finally {
+        reader.dispose();
+      }
+    });
+  });
+
+  it('supports chunked > 5 MiB binary reads up to 100 MiB with entitlement gating, handles non-UTF-8 PDFs as binary, and marks skipped diff entries limited', async () => {
+    await withWorkspace(async (root) => {
+      await initGitRepoWithCommit(root);
+      await writeFile(path.join(root, 'base.txt'), 'hello\n');
+      await gitCommitAll(root, 'init');
+
+      // 6 MiB binary file (> 5 MiB preview limit, <= 100 MiB chunked limit).
+      const sixMiB = 6 * 1024 * 1024;
+      const mp4Fd = await open(path.join(root, 'clip.mp4'), 'w');
+      try {
+        await mp4Fd.write(Buffer.from('\x00\x00\x00\x18ftypisom'), 0, 12, 0);
+        await mp4Fd.write(Buffer.from('TAIL_MP4'), 0, 8, sixMiB - 8);
+      } finally {
+        await mp4Fd.close();
+      }
+
+      // Sparse 100 MiB + 1 byte file (> 100 MiB ceiling).
+      const over100MiB = 100 * 1024 * 1024 + 1;
+      const hugeFd = await open(path.join(root, 'huge.bin'), 'w');
+      try {
+        await hugeFd.truncate(over100MiB);
+      } finally {
+        await hugeFd.close();
+      }
+
+      // PDF-like file with non-UTF-8 bytes and no NUL bytes.
+      const pdfBytes = Buffer.from([
+        0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a, 0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a,
+      ]);
+      await writeFile(path.join(root, 'doc.pdf'), pdfBytes);
+
+      let paid = false;
+      const reader = new CodeCollabV3Reader({
+        now: () => 1000,
+        resolveWorkspace: makeResolver(root),
+        canDownloadLargeFiles: async () => paid,
+      });
+      const target = { ownerSessionId: SESSION_ID, workspaceRoot: root };
+      const route = {
+        sessionId: SESSION_ID,
+        rootId: 'main',
+        hostInstance: reader.local.hostInstance,
+        capabilityGeneration: 1,
+      };
+      try {
+        // PDF without NUL classifies as binary (not invalid_encoding).
+        const pdf = await reader.run(
+          'code-collab/v3-query',
+          { ...route, kind: 'file', path: 'doc.pdf' },
+          'local',
+          target,
+          { remote: false }
+        );
+        expect(pdf).toMatchObject({
+          status: 'ok',
+          file: { kind: 'binary', rawBytes: pdfBytes.length },
+        });
+
+        // 6 MiB binary rejected without requireDigest: false.
+        expect(
+          await reader.run(
+            'code-collab/v3-query',
+            { ...route, kind: 'file', path: 'clip.mp4' },
+            'local',
+            target,
+            { remote: false }
+          )
+        ).toMatchObject({ status: 'error', code: 'too_large' });
+
+        // Local requireDigest: false issues read-only handle without digest and serves tail range.
+        const localLarge = await reader.run(
+          'code-collab/v3-query',
+          { ...route, kind: 'file', path: 'clip.mp4', requireDigest: false },
+          'local',
+          target,
+          { remote: false }
+        );
+        if (localLarge.status !== 'ok' || !('file' in localLarge)) {
+          throw new Error('expected file handle ' + JSON.stringify(localLarge));
+        }
+        expect(localLarge.file.kind).toBe('binary');
+        expect(localLarge.file.rawBytes).toBe(sixMiB);
+        expect(localLarge.file.digest).toBeUndefined();
+        const tailRead = await reader.run(
+          'code-collab/v3-read',
+          { ...route, handle: localLarge.file.handle, offset: sixMiB - 8, length: 8 },
+          'local',
+          target,
+          { remote: false }
+        );
+        if (tailRead.status !== 'ok' || !('blocks' in tailRead)) {
+          throw new Error('expected read ok ' + JSON.stringify(tailRead));
+        }
+        expect(Buffer.from(tailRead.blocks[0]!.data, 'base64').toString()).toBe('TAIL_MP4');
+
+        // Remote unpaid fails closed with too_large; remote paid succeeds.
+        expect(
+          await reader.run(
+            'code-collab/v3-query',
+            { ...route, kind: 'file', path: 'clip.mp4', requireDigest: false },
+            'remote-principal',
+            target,
+            { remote: true }
+          )
+        ).toMatchObject({ status: 'error', code: 'too_large' });
+
+        paid = true;
+        const remoteLarge = await reader.run(
+          'code-collab/v3-query',
+          { ...route, kind: 'file', path: 'clip.mp4', requireDigest: false },
+          'remote-principal',
+          target,
+          { remote: true }
+        );
+        expect(remoteLarge).toMatchObject({
+          status: 'ok',
+          file: { kind: 'binary', rawBytes: sixMiB },
+        });
+
+        // > 100 MiB rejected even when paid and requireDigest: false.
+        expect(
+          await reader.run(
+            'code-collab/v3-query',
+            { ...route, kind: 'file', path: 'huge.bin', requireDigest: false },
+            'remote-principal',
+            target,
+            { remote: true }
+          )
+        ).toMatchObject({ status: 'error', code: 'too_large' });
+
+        // Diff with clean modified file reports coverage: complete.
+        await writeFile(path.join(root, 'base.txt'), 'changed\n');
+        await rm(path.join(root, 'clip.mp4'));
+        await rm(path.join(root, 'huge.bin'));
+        await rm(path.join(root, 'doc.pdf'));
+        const cleanDiff = await reader.run(
+          'code-collab/v3-diff',
+          { ...route, source: { kind: 'current', scope: 'uncommitted' } },
+          'local',
+          target,
+          { remote: false }
+        );
+        expect(cleanDiff).toMatchObject({ status: 'ok', coverage: 'complete' });
+        expect('limitedReason' in cleanDiff ? cleanDiff.limitedReason : undefined).toBeUndefined();
+
+        // Diff with a symlink entry that fails diffStamp marks coverage: limited with limitedReason.
+        await symlink('base.txt', path.join(root, 'bad-link.txt'));
+        const limitedDiff = await reader.run(
+          'code-collab/v3-diff',
+          { ...route, source: { kind: 'current', scope: 'uncommitted' } },
+          'local',
+          target,
+          { remote: false }
+        );
+        expect(limitedDiff).toMatchObject({
+          status: 'ok',
+          coverage: 'limited',
+          limitedReason: 'entry_read_failed',
         });
       } finally {
         reader.dispose();

@@ -12,9 +12,11 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
+import { Provider as JotaiProvider, createStore } from 'jotai';
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { createGenuiCapabilities } from '@/components/ai-gui/genui/genui-capabilities';
 import { GenuiCapabilitiesContext } from '@/components/ai-gui/genui/genui-capabilities-context';
 import { GenuiSurface } from '@/components/ai-gui/genui/genui-surface';
@@ -24,6 +26,7 @@ import {
   type ConnectorSetupCompletedEvent,
 } from '@/components/bot/connector-setup-dialog';
 import { setElectronIpcBridgeOverride } from '@/lib/electron-ipc-client';
+import { createWorkspaceMachineRpcFacade } from '@/providers/workspace-machine-rpc-facade';
 import en from '../../../locales/en.json';
 import zh from '../../../locales/zh_CN.json';
 import { createTestI18n, withTestI18n } from './test-i18n';
@@ -66,6 +69,30 @@ async function mount(ui: ReactNode): Promise<Mounted> {
       container.remove();
     },
   };
+}
+
+function createLocalFacadeStore(workspaceId = 'ws-1' as WorkspaceId) {
+  const facade = createWorkspaceMachineRpcFacade({
+    workspaceId,
+    targetRouter: {
+      getPlaneForMachine: () => 'local',
+      resolvePlaneForMachine: async () => 'local',
+    },
+    getMachineProtocolCapabilities: async () => ({}),
+    getMachineRpcClient: async () => {
+      throw new Error('Local test must not open remote RPC client');
+    },
+  });
+  const store = createStore();
+  store.set(runtimeAtom, {
+    workspaceId,
+    requestMachineBotTriggers: facade.requestMachineBotTriggers,
+  } as WorkspaceRuntime);
+  return store;
+}
+
+async function mountWithLocalRuntime(ui: ReactNode, i18n: ReturnType<typeof createTestI18n>) {
+  return await mount(<JotaiProvider store={createLocalFacadeStore()}>{withTestI18n(ui, i18n)}</JotaiProvider>);
 }
 
 async function click(element: HTMLElement): Promise<void> {
@@ -551,22 +578,20 @@ describe('ConnectorSetupDialog (real IPC boundary)', () => {
 
     const completed: ConnectorSetupCompletedEvent[] = [];
     let closeCalls = 0;
-    mounted = await mount(
-      withTestI18n(
-        <ConnectorSetupDialog
-          request={{ pluginId: 'discord', mode: 'credentials' }}
-          coordinatorSessionId={'bot-1' as SessionId}
-          machineId={'m1' as MachineId}
-          workspaceId={'ws-1' as WorkspaceId}
-          botName="Zelda"
-          machineName="MacBook"
-          onClose={() => {
-            closeCalls += 1;
-          }}
-          onSetupCompleted={(ev) => completed.push(ev)}
-        />,
-        i18n
-      )
+    mounted = await mountWithLocalRuntime(
+      <ConnectorSetupDialog
+        request={{ pluginId: 'discord', mode: 'credentials' }}
+        coordinatorSessionId={'bot-1' as SessionId}
+        machineId={'m1' as MachineId}
+        workspaceId={'ws-1' as WorkspaceId}
+        botName="Zelda"
+        machineName="MacBook"
+        onClose={() => {
+          closeCalls += 1;
+        }}
+        onSetupCompleted={(ev) => completed.push(ev)}
+      />,
+      i18n
     );
 
     // Exactly one Close button (Dialog.Content closeButton={false} avoids duplicate overlapping X).
@@ -605,21 +630,19 @@ describe('ConnectorSetupDialog (real IPC boundary)', () => {
 
     // Clicking the single Close button invokes onClose exactly once.
     closeCalls = 0;
-    mounted = await mount(
-      withTestI18n(
-        <ConnectorSetupDialog
-          request={{ pluginId: 'discord', mode: 'credentials' }}
-          coordinatorSessionId={'bot-1' as SessionId}
-          machineId={'m1' as MachineId}
-          workspaceId={'ws-1' as WorkspaceId}
-          botName="Zelda"
-          machineName="MacBook"
-          onClose={() => {
-            closeCalls += 1;
-          }}
-        />,
-        i18n
-      )
+    mounted = await mountWithLocalRuntime(
+      <ConnectorSetupDialog
+        request={{ pluginId: 'discord', mode: 'credentials' }}
+        coordinatorSessionId={'bot-1' as SessionId}
+        machineId={'m1' as MachineId}
+        workspaceId={'ws-1' as WorkspaceId}
+        botName="Zelda"
+        machineName="MacBook"
+        onClose={() => {
+          closeCalls += 1;
+        }}
+      />,
+      i18n
     );
     await click(document.body.querySelector('button[aria-label="Close"]') as HTMLButtonElement);
     expect(closeCalls).toBe(1);
@@ -667,26 +690,24 @@ describe('ConnectorSetupDialog (real IPC boundary)', () => {
 
     const completed: ConnectorSetupCompletedEvent[] = [];
     let closeCalls = 0;
-    mounted = await mount(
-      withTestI18n(
-        <ConnectorSetupDialog
-          request={{
-            pluginId: 'discord',
-            mode: 'pairing',
-            connectionId: SAMPLE_DISCORD_CONNECTION.id,
-          }}
-          coordinatorSessionId={'bot-1' as SessionId}
-          machineId={'m1' as MachineId}
-          workspaceId={'ws-1' as WorkspaceId}
-          botName="Zelda"
-          machineName="MacBook"
-          onClose={() => {
-            closeCalls += 1;
-          }}
-          onSetupCompleted={(ev) => completed.push(ev)}
-        />,
-        i18n
-      )
+    mounted = await mountWithLocalRuntime(
+      <ConnectorSetupDialog
+        request={{
+          pluginId: 'discord',
+          mode: 'pairing',
+          connectionId: SAMPLE_DISCORD_CONNECTION.id,
+        }}
+        coordinatorSessionId={'bot-1' as SessionId}
+        machineId={'m1' as MachineId}
+        workspaceId={'ws-1' as WorkspaceId}
+        botName="Zelda"
+        machineName="MacBook"
+        onClose={() => {
+          closeCalls += 1;
+        }}
+        onSetupCompleted={(ev) => completed.push(ev)}
+      />,
+      i18n
     );
 
     // While initial status is pending, loading state renders and credentials form does NOT flash.
@@ -764,21 +785,19 @@ describe('ConnectorSetupDialog (real IPC boundary)', () => {
     });
 
     let closeCalls = 0;
-    mounted = await mount(
-      withTestI18n(
-        <ConnectorSetupDialog
-          request={{ pluginId: 'discord', mode: 'manage', connectionId: SAMPLE_DISCORD_CONNECTION.id }}
-          coordinatorSessionId={'bot-1' as SessionId}
-          machineId={'m1' as MachineId}
-          workspaceId={'ws-1' as WorkspaceId}
-          botName="Zelda"
-          machineName="MacBook"
-          onClose={() => {
-            closeCalls += 1;
-          }}
-        />,
-        i18n
-      )
+    mounted = await mountWithLocalRuntime(
+      <ConnectorSetupDialog
+        request={{ pluginId: 'discord', mode: 'manage', connectionId: SAMPLE_DISCORD_CONNECTION.id }}
+        coordinatorSessionId={'bot-1' as SessionId}
+        machineId={'m1' as MachineId}
+        workspaceId={'ws-1' as WorkspaceId}
+        botName="Zelda"
+        machineName="MacBook"
+        onClose={() => {
+          closeCalls += 1;
+        }}
+      />,
+      i18n
     );
 
     expect(document.body.querySelector('[data-testid="channel-connection-detail"]')).not.toBeNull();
@@ -793,21 +812,19 @@ describe('ConnectorSetupDialog (real IPC boundary)', () => {
     mounted = null;
 
     // Non-channel plugin (github) renders unsupported state cleanly.
-    mounted = await mount(
-      withTestI18n(
-        <ConnectorSetupDialog
-          request={{ pluginId: 'github', mode: 'credentials' }}
-          coordinatorSessionId={'bot-1' as SessionId}
-          machineId={'m1' as MachineId}
-          workspaceId={'ws-1' as WorkspaceId}
-          botName="Zelda"
-          machineName="MacBook"
-          onClose={() => {
-            closeCalls += 1;
-          }}
-        />,
-        i18n
-      )
+    mounted = await mountWithLocalRuntime(
+      <ConnectorSetupDialog
+        request={{ pluginId: 'github', mode: 'credentials' }}
+        coordinatorSessionId={'bot-1' as SessionId}
+        machineId={'m1' as MachineId}
+        workspaceId={'ws-1' as WorkspaceId}
+        botName="Zelda"
+        machineName="MacBook"
+        onClose={() => {
+          closeCalls += 1;
+        }}
+      />,
+      i18n
     );
     expect(document.body.textContent).toContain('github');
     expect(document.body.querySelector('[data-testid="channel-connect-submit"]')).toBeNull();

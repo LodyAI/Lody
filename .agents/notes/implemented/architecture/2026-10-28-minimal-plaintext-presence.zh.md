@@ -17,7 +17,7 @@ PR: [#1999](https://github.com/LodyAI/Lody/pull/1999)
 
 - 保留现有 Loro EphemeralStore adaptor、稳定 key、房间路由、队列、心跳和 TTL。使用加密工作区已授权的 bucket 和现有 token owner；能力缺失时不能改用普通 bucket。
 - 共享最小 schema 独立列出 ID、`kind`、状态 `type`/`activity`/`phase`/`stage` 枚举以及 `since`/`updatedAt` 时间戳。忽略额外字段，包括 `detail`、未来文本字段和格式错误的多余内容。已知字段不合法时只丢弃该条状态。
-- ID 的类型标记不代替校验：session 必须使用 UUID；只有内部生成的 instance 还允许有界的旧版浏览器时间戳/base36 格式；machine 使用 UUID 或 64 位小写十六进制；user 使用 32 位字母数字、UUID，或 `local:` 加 32 位小写十六进制。无效查看参数会先清除旧查看状态，不保留参数或继续心跳。CLI 在登记 producer key 前拒绝无效 ID，因为 Loro 删除不存在的 key 也会发送该 key。校验失败不抛错；格式通过不证明会话实际存在，也不授予身份权限。最小模式不发布非 UUID 会话 ID；时间戳前缀不能证明来源。若以后支持真实历史 fallback，必须由可信本地会话记录确认，不允许仅凭路由值例外放行。
+- ID 的类型标记不代替校验：session 必须使用 UUID；只有内部生成的 instance 还允许有界的旧版浏览器时间戳/base36 格式；machine 使用 UUID 或 32 位、64 位小写十六进制字符串；user 使用 32 位字母数字、UUID，或 `local:` 加 32 位小写十六进制。无效查看参数会先清除旧查看状态，不保留参数或继续心跳。CLI 在登记 producer key 前拒绝无效 ID，因为 Loro 删除不存在的 key 也会发送该 key。校验失败不抛错；格式通过不证明会话实际存在，也不授予身份权限。最小模式不发布非 UUID 会话 ID；时间戳前缀不能证明来源。若以后支持真实历史 fallback，必须由可信本地会话记录确认，不允许仅凭路由值例外放行。
 - CLI 在创建时选择最小模式，早于本地来源和工作区 store 的任何写入。心跳重发不能找回已去掉的详情。云端和本地 renderer 快照都经过最小接收解析；查看状态的发布也显式经过白名单。
 - 普通 presence 的既有正文、解析和 90 秒 TTL 不变。启用 presence 不会启用任何带内容的侧通道。presence 只是不可信的在线提示，不是成员、身份或执行授权。
 - 房间不可用或未加入时仍为 unknown，不能仅据此阻断发送。presence 连接失败不会撤销受保护的文档连接；既有 presence owner 继续负责清理和恢复，并输出有界警告。不增加队列、计时器、重试 owner、密钥操作或同步屏障。

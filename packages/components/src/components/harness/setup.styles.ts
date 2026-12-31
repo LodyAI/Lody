@@ -95,7 +95,7 @@ export const setupStyles = stylex.create({
   cornerBottomStart: { bottom: '-3.5px', insetInlineStart: '-3.5px' },
   cornerBottomEnd: { bottom: '-3.5px', insetInlineEnd: '-3.5px' },
 
-  body: { overflow: 'hidden', borderRadius: `${hx.rLg} ${hx.rLg} 0 0` },
+  body: { overflow: 'clip', borderRadius: `${hx.rLg} ${hx.rLg} 0 0` },
   bodyInner: {
     position: 'relative',
     padding: {
@@ -161,5 +161,6 @@ export const setupStyles = stylex.create({
   footFillAway: { opacity: 0 },
   /** The `<clipPath>` the landed layer points at: present, never painted. */
   footClipDefs: { position: 'absolute', width: 0, height: 0 },
+  footActions: { display: 'flex', alignItems: 'center', gap: '4px', marginInlineStart: 'auto' },
   footHint: { fontSize: text.footnoteSize, color: hx.faint },
 });

@@ -1007,6 +1007,7 @@ export type CloudApi = {
       { invoices: BillingInvoiceRecord[]; upcoming: UpcomingInvoicePreview | null }
     >;
     purchaseWorkspaceMemberSeat: Action<{ workspaceId: string }, { status: 'ready' }>;
+    refreshWorkspaceSeatInvitePreview: Action<{ workspaceId: string }, { refreshed: boolean }>;
     getBillingInvoice: Action<{ workspaceId: string; invoiceId: string }, BillingInvoiceDetail>;
     cancelBillingInvoice: Action<
       { workspaceId: string; invoiceId: string; confirmCancelSubscription?: boolean },

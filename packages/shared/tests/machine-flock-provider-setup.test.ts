@@ -267,4 +267,41 @@ describe('machine flock provider setup rows', () => {
       })
     ).toThrow();
   });
+
+  it('sanitizes failureDetail and drops invalid non-string values on provider setup rows', () => {
+    const parsed = parseMachineFlockRow(machineFlockKeys.providerSetup(setupId), {
+      ...setup,
+      status: 'failed',
+      failureCode: 'verification-failed',
+      failureDetail:
+        'ACP handshake\nfailed at https://auth.example.test/oauth?code=secret Bearer tok_123456 api_key=sk-1234567890abcdef',
+    });
+    expect(parsed?.value).toMatchObject({
+      status: 'failed',
+      failureCode: 'verification-failed',
+    });
+    const detail = (parsed?.value as ProviderSetupTask).failureDetail;
+    expect(detail).toBeDefined();
+    expect(detail).not.toContain('\n');
+    expect(detail).not.toContain('https://');
+    expect(detail).not.toContain('tok_123456');
+    expect(detail).not.toContain('sk-1234567890abcdef');
+
+    const longDetail = parseMachineFlockRow(machineFlockKeys.providerSetup(setupId), {
+      ...setup,
+      status: 'failed',
+      failureCode: 'verification-failed',
+      failureDetail: 'x'.repeat(400),
+    });
+    expect((longDetail?.value as ProviderSetupTask).failureDetail?.length).toBeLessThanOrEqual(240);
+
+    expect(
+      parseMachineFlockRow(machineFlockKeys.providerSetup(setupId), {
+        ...setup,
+        status: 'failed',
+        failureCode: 'verification-failed',
+        failureDetail: { raw: 'object' },
+      })
+    ).toBeUndefined();
+  });
 });

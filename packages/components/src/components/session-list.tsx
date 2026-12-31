@@ -61,6 +61,7 @@ import { Spinner } from '@lody/ui/spinner';
 import {
   memo,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -68,7 +69,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react';
-import { useAtom, useAtomValue, useSetAtom } from 'jotai';
+import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import {
@@ -100,6 +101,7 @@ import {
   pinnedFirstRootRank,
   resolveSidebarRowOpenerRootId,
   resolveSidebarRowParentId,
+  sidebarRowHasUnreadMessages,
   type OpenedBySessionTreeNode,
 } from '@/lib/session-opened-by-tree';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
@@ -153,6 +155,8 @@ import {
   detachSessionParentWithToast,
   useOpenParentConversationPicker,
 } from '@/components/sessions/parent-conversation-picker-dialog';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { preloadSessionDetail } from '@/components/session-detail-code';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { sidebarRowPropsEqual } from '@/lib/sidebar-row-identity';
 
@@ -164,7 +168,22 @@ export type { PrDisplayStatus, PrStatus };
  */
 const GROUP_HOVER = ':is(:where(.group):hover *)';
 const rowStyles = stylex.create({
-  treeGroup: { display: 'flex', minWidth: 0, flexDirection: 'column', gap: '1px' },
+  treeGroup: {
+    display: 'flex',
+    minWidth: 0,
+    flexDirection: 'column',
+    gap: '1px',
+    contentVisibility: 'auto',
+    containIntrinsicBlockSize: 'auto 56px',
+  },
+  rowContentVisibilitySnug: {
+    contentVisibility: 'auto',
+    containIntrinsicBlockSize: 'auto 28px',
+  },
+  rowContentVisibilityTall: {
+    contentVisibility: 'auto',
+    containIntrinsicBlockSize: 'auto 46px',
+  },
   treeGroupGutter: { position: 'relative', paddingBottom: '1px', marginBottom: '-1px' },
   swipeRoot: { borderRadius: 'var(--radius-md)' },
   swipeContent: { backgroundColor: 'hsl(var(--sidebar) / 1)' },
@@ -778,7 +797,7 @@ export type SessionRowGroup = {
 };
 
 export function unreadSessionRowIds(rows: readonly SessionListRow[]) {
-  return rows.filter((row) => row.hasUnreadMessages).map((row) => row.sessionId);
+  return rows.filter(sidebarRowHasUnreadMessages).map((row) => row.sessionId);
 }
 
 export const MAX_VISIBLE_SESSIONS = 5;
@@ -1142,6 +1161,8 @@ type SessionGroupSectionProps = {
   /** Opener session ids whose opened Sessions are hidden. */
   collapsedOpenedBySessionIds: Record<string, boolean>;
   onToggleOpenedBySessions?: (openerSessionId: string) => void;
+  onPrefetchSession?: (sessionId: string) => void;
+  onCancelPrefetchSession?: () => void;
   getSessionHref?: (sessionId: string) => string | undefined;
   dragHandle?: ReactNode;
   archiveTooltipLabel: string;
@@ -1191,6 +1212,8 @@ type SessionGroupRowProps = Pick<
   | 'onShareSessionWithTeam'
   | 'onOpenPullRequest'
   | 'onToggleOpenedBySessions'
+  | 'onPrefetchSession'
+  | 'onCancelPrefetchSession'
   | 'getSessionHref'
   | 'archiveTooltipLabel'
   | 'archiveActionLabel'
@@ -1288,6 +1311,8 @@ const SessionGroupRow = memo(function SessionGroupRow({
   onShareSessionWithTeam,
   onOpenPullRequest,
   onToggleOpenedBySessions,
+  onPrefetchSession,
+  onCancelPrefetchSession,
   getSessionHref,
   archiveTooltipLabel,
   archiveActionLabel,
@@ -1338,7 +1363,8 @@ const SessionGroupRow = memo(function SessionGroupRow({
   const canSettle = !readOnly && typeof onSettleSession === 'function';
   const canRename = !readOnly && typeof onRenameSession === 'function';
   const canSetParent = !readOnly && typeof onSetSessionParentConversation === 'function';
-  const canMarkUnread = typeof onMarkSessionUnread === 'function' && !session.hasUnreadMessages;
+  const canMarkUnread =
+    !currentParentId && typeof onMarkSessionUnread === 'function' && !session.hasUnreadMessages;
   const showInlineArchive = canArchive && !isMobile;
   const isChatSession = groupKind === 'chat';
   // Copy URL stays available for private sessions (the link still
@@ -1407,6 +1433,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
           return;
         }
         event.preventDefault();
+        onCancelPrefetchSession?.();
         onSelectSession?.(session.sessionId);
       }
     : undefined;
@@ -1506,6 +1533,11 @@ const SessionGroupRow = memo(function SessionGroupRow({
           sidebarSurface.row,
           rowStyles.rowBox,
           showMetaLine ? sidebarSurface.tall : sidebarSurface.snug,
+          !openedByTreeSlot &&
+            !isMobile &&
+            (showMetaLine
+              ? rowStyles.rowContentVisibilityTall
+              : rowStyles.rowContentVisibilitySnug),
           showSelectedState
             ? sidebarSurface.selected
             : isSelectable && !isMobile && sidebarSurface.hover,
@@ -1518,6 +1550,13 @@ const SessionGroupRow = memo(function SessionGroupRow({
         // as a misplaced border.
         useAnchor && stylex.props(rowStyles.anchorFocus).className
       )}
+      onPointerEnter={(event) => {
+        if (event.pointerType === 'touch' || isSelected || !isSelectable) return;
+        onPrefetchSession?.(session.sessionId);
+      }}
+      onPointerLeave={() => {
+        onCancelPrefetchSession?.();
+      }}
       onMouseOver={(event) => {
         if (!event.currentTarget.hasAttribute('data-sidebar-title-measured')) {
           event.currentTarget.setAttribute('data-sidebar-title-measured', 'true');
@@ -1665,8 +1704,12 @@ const SessionGroupRow = memo(function SessionGroupRow({
       onFocus={(event) => {
         event.currentTarget.setAttribute('data-sidebar-title-measured', 'true');
         measureSidebarSessionTitle(event.currentTarget, isMobile);
+        if (!isSelected && isSelectable) {
+          onPrefetchSession?.(session.sessionId);
+        }
       }}
       onBlur={(event) => {
+        onCancelPrefetchSession?.();
         if (!event.currentTarget.matches(':hover')) {
           event.currentTarget.removeAttribute('data-sidebar-title-measured');
           event.currentTarget.removeAttribute('data-sidebar-title-overflow');
@@ -1677,6 +1720,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
           ? undefined
           : (event) => {
               if (!isSelectable) return;
+              onCancelPrefetchSession?.();
               if (openSessionOnModifiedClick(event, session.sessionId)) return;
               onSelectSession?.(session.sessionId);
             }
@@ -1763,7 +1807,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
             isWaitingPermission={session.isWaitingPermission}
             isWorking={session.isWorking}
             hasFailedTurn={session.hasFailedTurn}
-            hasUnreadMessages={session.hasUnreadMessages}
+            hasUnreadMessages={!currentParentId && session.hasUnreadMessages}
             foldedChildrenActivity={foldedChildrenActivity}
             prStatus={hasPr ? prStatus : null}
             restIcon={
@@ -2389,6 +2433,8 @@ const SessionGroupSection = memo(function SessionGroupSection({
   onShowLess,
   collapsedOpenedBySessionIds,
   onToggleOpenedBySessions,
+  onPrefetchSession,
+  onCancelPrefetchSession,
   getSessionHref,
   dragHandle,
   archiveTooltipLabel,
@@ -2833,6 +2879,8 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 onShareSessionWithTeam={onShareSessionWithTeam}
                 onOpenPullRequest={onOpenPullRequest}
                 onToggleOpenedBySessions={onToggleOpenedBySessions}
+                onPrefetchSession={onPrefetchSession}
+                onCancelPrefetchSession={onCancelPrefetchSession}
                 getSessionHref={getSessionHref}
                 archiveTooltipLabel={archiveTooltipLabel}
                 archiveActionLabel={archiveActionLabel}
@@ -3025,6 +3073,8 @@ const SortableRepoGroupSection = memo(function SortableRepoGroupSection({
 export const getSidebarGroupSpacingClass = (collapsed: boolean | undefined) =>
   stylex.props(collapsed ? rowStyles.groupSpacingCollapsed : rowStyles.groupSpacing).className;
 
+const SESSION_HOVER_PREFETCH_DEBOUNCE_MS = 100;
+
 export const SessionList = memo(function SessionList({
   sessions,
   repos,
@@ -3069,6 +3119,26 @@ export const SessionList = memo(function SessionList({
   sectionHeader,
 }: SessionListProps) {
   const { t } = useTranslation();
+  const store = useStore();
+  const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelSessionPrefetch = useCallback(() => {
+    if (prefetchTimerRef.current !== null) {
+      clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  }, []);
+  const scheduleSessionPrefetch = useCallback(
+    (sessionId: string) => {
+      cancelSessionPrefetch();
+      prefetchTimerRef.current = setTimeout(() => {
+        prefetchTimerRef.current = null;
+        void preloadSessionDetail().catch(() => {});
+        store.get(activeWorkspaceRuntimeAtom)?.requestSessionPrefetch?.(sessionId as SessionId);
+      }, SESSION_HOVER_PREFETCH_DEBOUNCE_MS);
+    },
+    [cancelSessionPrefetch, store]
+  );
+  useEffect(() => cancelSessionPrefetch, [cancelSessionPrefetch]);
   const archiveTooltipLabel = t('sessions.archive', 'Archive session');
   const archiveActionLabel = t('archive.title', 'Archive');
   const archiveConfirmLabel = t('common.confirm', 'Confirm');
@@ -3273,6 +3343,8 @@ export const SessionList = memo(function SessionList({
                     onShowLess={handleShowLess}
                     collapsedOpenedBySessionIds={collapsedOpenedBySessionIds}
                     onToggleOpenedBySessions={handleToggleOpenedBySessions}
+                    onPrefetchSession={scheduleSessionPrefetch}
+                    onCancelPrefetchSession={cancelSessionPrefetch}
                     getSessionHref={getSessionHref}
                     archiveTooltipLabel={archiveTooltipLabel}
                     archiveActionLabel={archiveActionLabel}
@@ -3323,6 +3395,8 @@ export const SessionList = memo(function SessionList({
                   onShowLess={handleShowLess}
                   collapsedOpenedBySessionIds={collapsedOpenedBySessionIds}
                   onToggleOpenedBySessions={handleToggleOpenedBySessions}
+                  onPrefetchSession={scheduleSessionPrefetch}
+                  onCancelPrefetchSession={cancelSessionPrefetch}
                   getSessionHref={getSessionHref}
                   archiveTooltipLabel={archiveTooltipLabel}
                   archiveActionLabel={archiveActionLabel}

@@ -1,5 +1,5 @@
 import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
-import { BotTriggerService } from '@/automations/connectors/service';
+import { BotTriggerService, dispatchBotTriggersAction } from '@/automations/connectors/service';
 import { BotCollabRequestService } from '@/bot/bot-collab-request-service';
 import { SessionUserResolver } from '@/session/session-user-resolver';
 import { projectConfigStore } from '../plugins/project-config-store';
@@ -30,6 +30,7 @@ import { listAliveSessionMetas, sendDesktopSessionControl } from '@/lib/command-
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
 import { TonboHoldManager } from '@/lib/tonbo-hold';
 import { retireSorbetAcpService } from '@/lib/sorbet-service-retire';
+import { migrateLegacySorbetDataDirectory } from '@/lib/sorbet-legacy-migration';
 import { watchTonboResume } from '@/lib/tonbo-resume';
 import type { CliE2eeRemoteActivation, CliE2eeWorkspaceLegacy } from '@/lib/e2ee/workspace-legacy';
 import {
@@ -54,6 +55,7 @@ import {
   resolveWorkspaceLocalProjectRootPath,
   resolveWorkspaceLocalProjectRootPathWithRetry,
   resolveWorkspaceLocalProjectWithSyncOnMiss,
+  renameMachineLocalProject,
   upsertMachineLocalProject,
   readLocalProjectRootResolveSyncTimeoutMs,
 } from '@/lib/local-project-meta';
@@ -109,6 +111,7 @@ import { Logger } from '@/utils/logger';
 import { traceAsync } from '@/utils/trace-span';
 import type { CloudAccessSnapshot, CloudPort } from '@lody/platform';
 import {
+  DUPLICATE_MACHINE_ID_ISSUE_CODE,
   type AutoRegisteredBuiltinAgentType,
   MachineId,
   WorkspaceId,
@@ -410,6 +413,16 @@ export class LodyFleet {
 
   async start(): Promise<void> {
     this.tonboHold.markActivity('daemon-start');
+    // MIGRATION: remove with sorbet-legacy-migration.ts in the next release.
+    try {
+      if (await migrateLegacySorbetDataDirectory()) {
+        this.logger.info('[sorbet] Moved the legacy Sorbet store to Sorbet data directory');
+      }
+    } catch (error) {
+      this.logger.warn(
+        `[sorbet] Legacy Sorbet store migration failed: ${formatErrorMessage(error)}`
+      );
+    }
     if (process.platform === 'linux' && process.env.LODY_MACHINE_HOST_TYPE === 'cloud') {
       this.stopTonboResumeWatch ??= watchTonboResume(getLodyDataDir(), () => {
         if (this.stopped || this.invalidTokenReported) return;
@@ -1635,6 +1648,17 @@ export class LodyFleet {
             else this.runtimeStateReporter.clearIssue(code);
           },
           onStorageWriteFailure: () => this.runtimeStateReporter.reportStorageWriteFailure(),
+          onDuplicateMachineChange: (duplicate) => {
+            const code = `${DUPLICATE_MACHINE_ID_ISSUE_CODE}:${workspace.id}`;
+            if (duplicate)
+              this.runtimeStateReporter.upsertIssue({
+                code,
+                severity: 'warning',
+                recoverable: true,
+                message: `Another computer is running Lody with this machine's ID in ${workspaceLabel}. Both may run the same tasks; quit Lody on one of them.`,
+              });
+            else this.runtimeStateReporter.clearIssue(code);
+          },
           onInboxAvailabilityChange: (message) => {
             const code = `inbox_unavailable:${workspace.id}`;
             if (message)
@@ -2679,14 +2703,19 @@ export class LodyFleet {
     }
 
     if (message.type === 'session/bot-triggers') {
-      const response: LocalSessionControlResponse = runtime.botTriggers
-        ? await runtime.botTriggers.handleAction(message.sessionId, message.action)
-        : {
-            type: 'session/bot-triggers_response',
-            sessionId: message.sessionId,
-            ok: false,
-            error: 'Coordinator trigger service unavailable',
-          };
+      const response: LocalSessionControlResponse =
+        message.machineId !== this.machineId
+          ? {
+              type: 'session/bot-triggers_response',
+              sessionId: message.sessionId,
+              ok: false,
+              error: 'Bot is hosted on another machine',
+            }
+          : await dispatchBotTriggersAction(
+              runtime.botTriggers,
+              { sessionId: message.sessionId, action: message.action },
+              { actorUserId: this.userId }
+            );
       options.onResponse?.(response);
       return [response];
     }
@@ -3063,22 +3092,23 @@ export class LodyFleet {
 
   private async upsertProjectMetaInWorkspace(
     runtime: WorkspaceRuntimeState,
-    entry: { localProjectId: LocalProjectId; name: string; rootPath: string }
-  ): Promise<void> {
+    entry: { localProjectId: LocalProjectId; name: string; rootPath: string },
+    requestedName?: string
+  ): Promise<{ name: string }> {
     const repo = runtime.lody.documentManager.repo;
     const workspaceId = runtime.workspace.id as WorkspaceId;
     const existing = await readMachineLocalProjects(repo, workspaceId, this.machineId);
     const previous = existing[entry.localProjectId];
     const nowMs = getServerNow();
 
-    await upsertMachineLocalProject(
+    return await upsertMachineLocalProject(
       repo,
       workspaceId,
       this.machineId,
       {
         ...(previous ?? {}),
         id: entry.localProjectId,
-        name: entry.name,
+        name: previous?.name ?? entry.name,
         rootPath: entry.rootPath,
         createdAtMs: previous?.createdAtMs ?? nowMs,
         lastOpenedAtMs: nowMs,
@@ -3089,6 +3119,7 @@ export class LodyFleet {
         reason: 'local-project-add',
         refreshGitHubRemote: true,
         standaloneVisible: true,
+        name: requestedName,
       }
     );
   }
@@ -3519,12 +3550,18 @@ export class LodyFleet {
         }
 
         const addedProject = this.localProjectControlService.prepareProject(message.rootPath);
+        let name: string | undefined;
         for (const runtime of workspaceResolution.runtimes) {
-          await this.upsertProjectMetaInWorkspace(runtime, {
-            localProjectId: addedProject.localProjectId,
-            name: addedProject.name,
-            rootPath: addedProject.rootPath,
-          });
+          const stored = await this.upsertProjectMetaInWorkspace(
+            runtime,
+            {
+              localProjectId: addedProject.localProjectId,
+              name: addedProject.name,
+              rootPath: addedProject.rootPath,
+            },
+            message.name
+          );
+          name ??= stored.name;
         }
 
         return {
@@ -3532,7 +3569,7 @@ export class LodyFleet {
           type: 'local-project/add',
           result: {
             localProjectId: addedProject.localProjectId,
-            name: addedProject.name,
+            name: name ?? addedProject.name,
             rootPath: addedProject.rootPath,
             workspaceIds: workspaceResolution.runtimes.map(
               (runtime) => runtime.workspace.id as WorkspaceId
@@ -3562,6 +3599,31 @@ export class LodyFleet {
             localProjectId: message.localProjectId,
             name: existingProject.name,
             rootPath: existingProject.rootPath,
+            workspaceIds: [message.workspaceId],
+          },
+        };
+      }
+
+      if (message.type === 'local-project/rename') {
+        const runtime = await this.resolveWorkspaceRuntime(message.workspaceId);
+        const renamed = await renameMachineLocalProject(
+          runtime.lody.documentManager.repo,
+          runtime.workspace.id as WorkspaceId,
+          this.machineId,
+          message.localProjectId,
+          message.name,
+          runtime.lody.documentManager
+        );
+        if (!renamed) {
+          throw new Error(`Local project not found in workspace: ${message.localProjectId}`);
+        }
+        return {
+          ok: true,
+          type: 'local-project/rename',
+          result: {
+            localProjectId: message.localProjectId,
+            name: renamed.name,
+            rootPath: renamed.rootPath,
             workspaceIds: [message.workspaceId],
           },
         };

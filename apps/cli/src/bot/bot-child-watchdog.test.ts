@@ -68,7 +68,12 @@ function createWatchdogPorts(overrides: Partial<BotChildWatchdogPorts> = {}): {
     logger: { debug: vi.fn(), warn: vi.fn() },
     listSessionMetas: async () => [],
     readSessionMeta: async () => undefined,
-    readBotWorkItems: async () => ({}),
+    readCoordinatorWorkContext: async (coordinator) => ({
+      workItems: {},
+      childScope: coordinator.userId
+        ? { kind: 'owner_only', ownerUserId: coordinator.userId }
+        : null,
+    }),
     hasLocalActiveTurn: () => false,
     readMachinePresence: () => 'online',
     isOwnerViewingSession: () => false,
@@ -368,9 +373,12 @@ describe('BotChildWatchdog', () => {
             return [coordinator, child];
           },
           readSessionMeta: async () => child,
-          readBotWorkItems: async () => {
+          readCoordinatorWorkContext: async (coord) => {
             if (failWorkItems) throw new Error('transient work-item read failure');
-            return {};
+            return {
+              workItems: {},
+              childScope: coord.userId ? { kind: 'owner_only', ownerUserId: coord.userId } : null,
+            };
           },
           hasLocalActiveTurn: () => activeLocalTurn,
           readChildTurnSnapshot: async (_sid, _tid, meta) => {
@@ -476,4 +484,48 @@ describe('BotChildWatchdog', () => {
         expect(facadeWakes).toHaveLength(0);
       })
   );
+
+  it('tracks teammate-opened children under team_shared scope and excludes them under owner_only scope', async () => {
+    let now = 1_000_000;
+    const coordinator = makeMeta({
+      id: COORD_ID,
+      userId: 'user-owner',
+      bot: { version: 1 },
+    });
+    const teammateChild = makeMeta({
+      id: CHILD_ID,
+      userId: 'user-teammate',
+      openedBySessionId: COORD_ID,
+      processingUserMsgId: 'turn-team-1',
+    });
+
+    const ownerOnly = createWatchdog({
+      now: () => now,
+      listSessionMetas: async () => [coordinator, teammateChild],
+      readSessionMeta: async () => teammateChild,
+      readCoordinatorWorkContext: async () => ({
+        workItems: {},
+        childScope: { kind: 'owner_only', ownerUserId: 'user-owner' },
+      }),
+    });
+    await ownerOnly.watchdog.scanOnce();
+    now += 95_000;
+    await ownerOnly.watchdog.scanOnce();
+    expect(ownerOnly.wakes).toHaveLength(0);
+
+    const teamShared = createWatchdog({
+      now: () => now,
+      listSessionMetas: async () => [coordinator, teammateChild],
+      readSessionMeta: async () => teammateChild,
+      readCoordinatorWorkContext: async () => ({
+        workItems: {},
+        childScope: { kind: 'team_shared' },
+      }),
+    });
+    await teamShared.watchdog.scanOnce();
+    now += 95_000;
+    await teamShared.watchdog.scanOnce();
+    expect(teamShared.wakes).toHaveLength(1);
+    expect(teamShared.wakes[0]?.payload.childSessionId).toBe(CHILD_ID);
+  });
 });

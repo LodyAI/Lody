@@ -1,60 +1,145 @@
 ---
-title: "DeepSeek Harness 데스크톱·모바일 원격 접속 및 팀 세션 공유 가이드"
+title: "데스크톱, 모바일, 공유 호스트에서 DeepSeek Harness 쓰기"
 date: 2026-12-28
-description: "공식 데스크톱·모바일 앱 없이 CLI와 로컬 웹 UI(127.0.0.1:3080)로 제공되는 DeepSeek Harness(dsh)의 원격 접속 방법을 비교합니다. SSH·Tailscale, 커뮤니티 dsh 도구, 실험적 Liveshare, ACP 기반 Lody까지 정리했습니다."
+description: "공식 DeepSeek Harness 데스크톱 앱을 설치하고, Tailscale과 QR 페어링으로 스마트폰을 dsh web에 연결하거나, ds-harness-remote·Liveshare·Lody를 비교해 보세요."
 image: /_docs-assets/deepseek-harness-remote/cover.jpg
-imageAlt: "코드 diff가 실행 중인 노트북이 점선 호를 통해 승인 체크 표시가 뜬 스마트폰, 두 번째 워크스테이션, 공유 세션을 함께 보는 팀원 두 명과 연결된 일러스트."
+imageAlt: "DeepSeek Harness를 실행 중인 워크스테이션이 스마트폰, 두 번째 컴퓨터, 팀원과 연결된 다이어그램."
 tag: '가이드'
 ---
 
-*안내: 저희가 직접 Lody를 만들고 있습니다.*
+*마지막 확인: 2026년 12월. 안내: 저희가 직접 Lody를 만들고 있습니다.*
 
-DeepSeek Harness(`@deepseek-ai/dsh`)에는 공식 데스크톱 앱이나 모바일 앱이 없습니다. 기본 제공되는 구성은 CLI, `127.0.0.1:3080`에 바인딩되는 로컬 웹 UI(`npx @deepseek-ai/dsh web`), 그리고 선택적으로 켜는 실험적 Liveshare 플러그인뿐입니다. 개발 서버 한 대의 `dsh web`에 노트북에서만 원격 접속하면 된다면, 섹션 1의 SSH 포트 포워딩(`ssh -N -L 3080:127.0.0.1:3080 user@host`)이나 Tailscale 설정만 보고 나머지는 건너뛰어도 충분합니다.
+컴퓨터 한 대에서 DeepSeek Harness(`@deepseek-ai/dsh`)를 로컬로만 쓸 계획이라면 [DeepSeek 다운로드 페이지](https://www.deepseek.com/en/download/)의 **공식 데스크톱 앱**을 설치하세요(macOS, Windows, Linux x64 AppImage 제공; 같은 페이지의 iOS·Android 링크는 Harness 원격 클라이언트가 아니라 일반 DeepSeek 채팅 앱입니다).
 
-모바일 오버레이, 서드파티 모바일 앱, 공유 가능한 스냅샷, 단일 사용자용 원격 래퍼, 단일 호스트 라이브 공유가 필요하다면 섹션 2에서 `ericleoo/dsh-mobile`, `zljr/dsh-share`, `ds-harness-remote` 같은 커뮤니티 도구와 DeepSeek의 Liveshare 플러그인을 확인하세요. 승인 푸시 알림이 있는 네이티브 iOS·Android 앱, 다중 호스트 사이드바, 팀 세션 공유가 필요하다면 섹션 3에서 Lody로 `dsh`를 운영하는 방법을 다룹니다. 아래에 소개하는 모든 방식은 `dsh`가 사용자 본인의 하드웨어에서 실행되므로 호스트 머신이 온라인 상태를 유지해야 합니다.
+단일 로컬 데스크톱을 넘어 원격 접속이나 협업이 필요하다면 상황에 맞는 섹션으로 바로 넘어가면 됩니다.
 
-## 1. SSH 또는 Tailscale로 `dsh web` 원격 접속하기
+- **노트북이나 스마트폰에서 내 개발 머신에 접속하기:** 1장의 SSH, Tailscale Serve 및 공식 QR 페어링
+- **대화 기록 공유 또는 커뮤니티 원격 플러그인 써 보기:** 2장의 커뮤니티 도구, 플러그인, 실험적 Liveshare
+- **스마트폰 승인 푸시 알림, 다중 호스트 워크스페이스, 팀 핸드오프 추가하기:** 3장의 Lody에서 DeepSeek Harness 실행하기
 
-원격 Linux 서버나 워크스테이션에서 호스트 쪽 브라우저를 열지 않도록 `--no-open` 옵션을 붙여 `dsh web`을 실행합니다.
+어떤 방식을 쓰든 실시간 세션은 호스트 머신(노트북, 워크스테이션, 클라우드 Linux 서버 등)에서 `dsh`를 실행하므로, 작업이 진행되는 동안 해당 호스트가 온라인 상태를 유지해야 합니다. 정적 PNG 이미지와 ZIP 내보내기 파일만 오프라인 열람이 가능합니다.
+
+## 1. SSH 또는 Tailscale로 `dsh web` 접속하기
+
+**사전 요구 사항 및 검증 범위:** 1장의 `dsh web` 명령은 **Node `v26.15.1`** 환경에서 **`@deepseek-ai/dsh@0.3.0-rc.4`**로 직접 실행해 검증했습니다(업스트림에는 `v0.4.0-rc.1` 태그도 올라와 있으며, Lody의 `acp-extension-dsh` 어댑터가 `0.3.0-rc.4`를 고정하고 있어 이 버전으로 테스트했습니다). 업스트림의 `package.json`에는 **Node `^24.22.3 || >=26.13.1`**이 선언되어 있습니다(Node 22에서는 `npm warn EBADENGINE` 경고가 출력됩니다).
+
+### SSH로 접속하기 (단일 호스트, 노트북 브라우저)
+
+원격 호스트의 `tmux` 세션이나 `systemd --user` 서비스 안에서 `dsh web`을 실행합니다.
 
 ```bash
-# 원격 호스트에서 실행 (tmux 세션 또는 systemd 사용자 유닛 내부)
-npx @deepseek-ai/dsh web --no-open
+npx -y @deepseek-ai/dsh@0.3.0-rc.4 web --no-open
 ```
 
-노트북에서 루프백 포트를 포워딩합니다.
+`dsh`가 세션 토큰이 포함된 루프백 URL을 출력합니다.
+
+```text
+dsh web: http://127.0.0.1:3080/?token=<printed-token>
+```
+
+노트북에서 `3080` 포트를 포워딩합니다.
 
 ```bash
 ssh -N -L 3080:127.0.0.1:3080 user@your-dev-box
 ```
 
-이제 로컬 브라우저에서 `http://127.0.0.1:3080`을 열면 됩니다. 별도 계정이나 중계 서버 없이 모든 트래픽이 SSH 터널 안에서만 오갑니다. 두 머신이 이미 같은 Tailscale tailnet에 묶여 있다면 `tailscale serve --bg http://127.0.0.1:3080`을 실행해 수동 터널 관리 없이 tailnet 내부에만 루프백 UI를 노출할 수 있습니다. 외부에서 도달 가능한 인터페이스의 `0.0.0.0`에 `dsh web`을 직접 바인딩하지는 마세요. `dsh`는 호스트 OS 사용자 권한으로 셸 명령과 파일 도구를 실행하며, 앞단에 별도 인증 계층을 두지 않는 한 루프백 신뢰 모델을 전제로 동작합니다.
+로컬 브라우저에서 **`?token=...`까지 포함된 전체 URL**을 엽니다. 세션 쿠키가 없는 새 브라우저에서 토큰 없이 `http://127.0.0.1:3080/`만 열면 로그인 화면과 함께 `HTTP 401`이 반환됩니다. `3081` 같은 다른 로컬 포트로 포워딩했다면 `?token=...`은 그대로 두고 포트 번호만 바꾸세요. 토큰이 살아 있는 URL은 스크린샷이나 공유 로그에 붙여 넣지 마세요.
 
-이 방식의 한계는 주로 UX와 공유 기능에서 드러납니다. `dsh web`은 데스크톱 브라우저 기준으로 설계되어 있어, SSH나 Tailscale Serve에 모바일 CSS 플러그인을 따로 조합하지 않으면 스마트폰에서 diff를 읽거나 명령을 승인할 때마다 화면을 계속 확대·축소해야 합니다. 실행 도중 입력 대기 상태에 걸려도 푸시 알림이 오지 않습니다. SSH 환경에서는 호스트가 늘어날 때마다 포워딩 포트(`3080`, `3081`, `3082`)와 브라우저 탭을 따로 관리해야 하고, Tailscale Serve를 쓰면 호스트별 MagicDNS URL이 생기지만 여전히 탭을 오가야 합니다. 또한 SSH 접근 권한을 통째로 넘기거나 `3080` 포트 앞단에 리버스 프록시와 인증 계층을 직접 세우지 않는 한, 팀원이 실행 중인 세션에 합류해 작업을 이어받을 기본 수단이 없습니다.
+처음 설치한 상태라면 **Settings → Models**에서 모델을 추가하고 워크스페이스 디렉터리를 고른 뒤, 읽기 전용 프롬프트를 한 번 보내 터널이 정상 동작하는지 확인하세요. SSH가 암호화하는 구간은 브라우저와 `dsh web` 사이뿐이며, 모델 API 요청은 여전히 원격 호스트에서 직접 외부로 나갑니다. `0.3.0-rc.4`는 자체적으로 Host/Origin 검사와 토큰 인증을 강제하며 `--host 0.0.0.0`을 거부합니다.
 
-## 2. 커뮤니티 `dsh` 도구, 플러그인, DeepSeek 실험적 Liveshare
+### Tailscale Serve + 공식 QR 페어링 (노트북·스마트폰)
 
-`dsh`는 대부분의 기능을 Cordis 플러그인 구조로 불러오기 때문에, 커뮤니티 개발자들이 대화 기록 공유와 원격 접속을 위한 네이티브 `dsh` 플러그인과 독립 컴패니언 앱을 여럿 만들어 두고 있습니다. 아래 도구들을 전부 프로덕션 환경에서 직접 돌려본 것은 아니며 각 저장소와 문서를 확인해 정리한 내용이므로, 실제 설치 전에 최신 플래그와 요구 사항을 확인하세요.
+Tailscale 관리 콘솔에서 HTTPS를 활성화한 뒤, **개발 호스트**의 별도 터미널 두 곳에서 아래 명령을 실행합니다(`dsh web`이 포그라운드에 머물기 때문입니다).
 
-Cordis 기반 `dsh` 플러그인(`zljr/dsh-share`, `quicksandznzn/dsh-session-share`, `ericleoo/dsh-mobile` 등)은 단독 `dsh`에서 프로필 단위로 설치하며, `dsh web`을 재시작하면 반영됩니다.
+터미널 A (개발 호스트) — `/api`가 `HTTP 403`을 반환하지 않도록 MagicDNS 호스트명을 허용합니다.
 
 ```bash
-dsh plugin --profile web add <npm-package-or-github-url>
+npx -y @deepseek-ai/dsh@0.3.0-rc.4 web --no-open \
+  --trusted-host your-box.your-tailnet.ts.net \
+  --public-url https://your-box.your-tailnet.ts.net
 ```
 
-반면 독립 컴패니언 앱이나 멀티 에이전트 원격 래퍼(`ds-harness-remote`, `pavel-logachev/dsh-mobile`, `SimonMedy/DSH-Mobile` 등)는 `dsh plugin`이 아니라 각 저장소의 설치 안내에 따라 별도로 구성합니다.
+터미널 B (개발 호스트) — tailnet HTTPS 트래픽을 루프백 `3080`으로 프록시합니다.
 
-### 읽기 전용 스냅샷과 오프라인 아카이브
+```bash
+tailscale serve --bg http://127.0.0.1:3080
+```
 
-- [`zljr/dsh-share`](https://github.com/zljr/dsh-share) (Cordis 플러그인): `dsh` 세션 헤더에 **Share** 버튼을 추가해 대화를 독립 HTML 스냅샷으로 고정하고, 토큰 인증과 선택적 만료 시간을 걸어 LAN에서 서빙합니다.
-- [`omdsh-dev/dsh-conversation-share`](https://github.com/omdsh-dev/dsh-conversation-share) (Cordis 플러그인): 선택한 턴을 세로로 긴 PNG 이미지로 렌더링합니다.
-- [`quicksandznzn/dsh-session-share`](https://github.com/quicksandznzn/dsh-session-share) (Cordis 플러그인): `dsh` 세션 트리 전체, 서브에이전트 이력, 첨부 파일을 오프라인 `.zip` 아카이브 하나로 내보내고 가져옵니다. 네트워크 릴레이 없이 다른 머신이나 폐쇄망 장비로 이력을 옮길 때 유용합니다.
+`--trusted-host`는 반드시 지정해야 합니다(`--public-url`은 표시용 주소만 설정할 뿐 신뢰 권한을 부여하지 않습니다). 먼저 컴퓨터에서 출력된 `?token=...` URL로 `dsh web`에 로그인한 뒤, **Settings → Remote connection**을 엽니다(이 패널은 공식 데스크톱 앱 창이 아니라 `dsh web`에서만 볼 수 있으며, 접속 주소가 `127.0.0.1`이면 QR 로그인이 숨겨지므로 `--public-url` 지정이 중요합니다).
 
-다만 이 도구들은 모두 정적 내보내기 방식이라 팀원이 실행 중인 세션이나 워킹 트리에 실시간으로 접근할 수는 없습니다.
+- **Create QR code**를 눌러 120초 동안 유효한 일회용 로그인 QR 코드를 생성하고, 같은 tailnet에 연결된 스마트폰으로 스캔합니다.
+- 또는 스마트폰에서 Tailscale URL을 열어 **페어링 요청(pairing request)**을 보낸 뒤, 확인 코드를 대조하고 컴퓨터에서 승인합니다.
+- 나중에 접근 권한을 회수할 때는 **Device management**에서 해당 브라우저를 제거하면 됩니다.
+
+QR 페어링이 네트워크 도달성을 대신해 주지는 않으므로 스마트폰이 여전히 Tailscale 또는 LAN 주소에 연결될 수 있어야 합니다. 페어링된 브라우저는 모두 **전체 소유자 권한(full owner access)**을 얻게 되므로 반드시 본인 기기만 페어링하세요. 또한 DeepSeek 계정 로그인은 브라우저 페어링과 별개이며, 비로컬(non-local) 리버스 프록시 뒤에서는 제한됩니다.
+
+<div className="guide-media-grid">
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/dsh-web-remote-connection.webp"
+      width="824"
+      height="752"
+      alt="가려진 접속 주소, Create QR code 버튼, Pairing requests, Device management가 표시된 DeepSeek Harness dsh web의 Settings → Remote connection 패널."
+    />
+    <figcaption>
+      <code>--public-url</code>과 <code>--trusted-host</code>를 지정한 공식 <code>dsh web</code>(<code>0.3.0-rc.4</code>)의 <strong>Settings → Remote connection</strong> 패널.
+    </figcaption>
+  </figure>
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/dsh-web-mobile.webp"
+      width="390"
+      height="844"
+      alt="390px 모바일 브라우저에서 그대로 렌더링된 공식 DeepSeek Harness dsh web 화면. 드로어 사이드바 버튼, 워크스페이스 선택기, Standard 모드 선택기, 프롬프트 입력창이 표시되어 있습니다."
+    />
+    <figcaption>
+      390px 모바일 브라우저에서 별도 수정 없이 연 공식 <code>dsh web</code>(반응형 드로어 레이아웃).
+    </figcaption>
+  </figure>
+</div>
+
+활성 매핑은 `tailscale serve status`로 확인하고, 사용이 끝나면 종료합니다.
+
+```bash
+tailscale serve --https=443 off
+```
+
+공식 `dsh web`은 이미 드로어 사이드바를 통해 좁은 모바일 화면에 대응합니다. 다만 SSH나 Tailscale Serve만으로는 실행이 승인 대기로 멈췄을 때 오는 OS 푸시 알림, 여러 머신을 한곳에 모으는 단일 사이드바, 사용자 단위 팀 핸드오프를 얻을 수 없습니다.
+
+## 2. 커뮤니티 도구, 플러그인, 실험적 Liveshare
+
+1장과 달리 아래 서드파티 프로젝트는 직접 설치해 끝까지 실행하지 않았으며, 2026년 12월 기준 각 저장소의 README와 소스를 확인해 정리했습니다.
+
+**공유 원칙:** 무슨 일이 있었는지 상대가 읽기만 하면 된다면 정적 스냅샷(`@zljr/dsh-share`, PNG/ZIP, 또는 Lody의 **Public link…**)을 보내세요. 실시간 공유(Liveshare 또는 Lody 팀 공유)는 셸 접근 권한을 맡길 수 있는 사람에게만 켜야 합니다.
+
+### LAN에서 읽기 전용 대화 기록 공유하기 (`@zljr/dsh-share`)
+
+[`zljr/dsh-share`](https://github.com/zljr/dsh-share)(Cordis 플러그인)를 `web` 프로필에 설치하고 `dsh web`을 재시작합니다.
+
+```bash
+# dsh가 전역 설치된 경우:
+dsh plugin --profile web add @zljr/dsh-share
+
+# 전역 설치 없이 바로 실행하는 경우:
+npx -y @deepseek-ai/dsh@0.3.0-rc.4 plugin --profile web add @zljr/dsh-share
+```
+
+세션 헤더에서 **Share**를 클릭해 만료 시간을 고르고, 다른 LAN 기기에서 토큰이 붙은 링크를 연 뒤, 사용이 끝나면 링크를 회수하세요(이미 저장된 사본은 회수해도 되돌릴 수 없습니다). `@zljr/dsh-share`는 스냅샷 서빙을 위해 `0.0.0.0:3081`에 별도의 평문 HTTP 서버를 띄웁니다. Harness 명령 실행 경로와는 격리되어 있지만 LAN에서 암호화되지 않으며, 대화 기록에 나타난 코드·경로·도구 출력이 그대로 포함됩니다.
+
+다른 정적 공유 플러그인:
+- [`omdsh-dev/dsh-conversation-share`](https://github.com/omdsh-dev/dsh-conversation-share) (`dsh plugin --profile web add github:omdsh-dev/dsh-conversation-share`): 선택한 턴을 세로로 긴 PNG로 내보냅니다.
+- [`quicksandznzn/dsh-session-share`](https://github.com/quicksandznzn/dsh-session-share): 전체 세션 트리, 서브에이전트 이력, 첨부 파일을 오프라인 `.zip`으로 내보내고 가져옵니다.
+
+### 커뮤니티 원격 플러그인 및 모바일 클라이언트
+
+- [`liguobao/ds-harness-remote`](https://github.com/liguobao/ds-harness-remote): 공식 DeepSeek Harness 데스크톱 앱용 커뮤니티 플러그인(또는 독립 설치). 공식 데스크톱 앱에서 **Extensions / Plugin management → Install from npm → `ds-harness-remote` → Restart** 순서로 설치합니다. README에 따르면 단일 호스트 다중 클라이언트 접속, 개인 다중 호스트 전환, Android 네이티브 Git diff 및 원격 터미널(및 iOS TestFlight 베타), 최소 구성 자체 호스팅 서버 옵션을 포함한 LAN/P2P/TURN/암호화 WebSocket 릴레이를 지원하며, `dsh`, Claude Code, Codex, Cursor에 더해 실험적으로 Kimi, Antigravity, Pi, OpenCode도 지원합니다(E2EE를 표방하지만 별도 감사는 하지 않았습니다). **공식 데스크톱 앱을 이미 사용 중이고 스마트폰에서 개인 다중 호스트 접속만 필요하다면 플랫폼을 옮기기 전에 먼저 `ds-harness-remote`를 써 보세요.**
+- [`ericleoo/dsh-mobile`](https://github.com/ericleoo/dsh-mobile) (Cordis 플러그인): `dsh web`용 대체 모바일 CSS·드로어 레이아웃(로컬 프로필 링크 방식으로 설치하므로 저장소 안내를 확인하세요).
+- [`pavel-logachev/dsh-mobile`](https://github.com/pavel-logachev/dsh-mobile) (음성 받아쓰기 지원 독립 Android 클라이언트) 및 [`SimonMedy/DSH-Mobile`](https://github.com/SimonMedy/DSH-Mobile) (독립 모바일 WebView 래퍼).
+- [`lixun910/dsh-share`](https://github.com/lixun910/dsh-share) (독립 도구): 임시 `trycloudflare` 터널로 로컬 `dsh` 워크스페이스를 외부에 노출합니다(자격 증명은 직접 재발급할 때까지 로컬에 유지됩니다). 읽기 전용 공유 링크가 **아니라** 개인 원격 접속 용도로만 사용하세요.
 
 ### 공식 실험적 Liveshare (`@deepseek-ai/dsh-experimental-liveshare`)
 
-DeepSeek은 [`deepseek-ai/deepseek-harness`](https://github.com/deepseek-ai/deepseek-harness) 저장소에서 선택적으로 활성화하는 Liveshare 플러그인을 유지하고 있습니다([`docs/subsystems/liveshare.md`](https://github.com/deepseek-ai/deepseek-harness/blob/main/docs/subsystems/liveshare.md)). 기본 프로필에는 포함되어 있지 않으므로 `~/.dsh/profiles/<name>/cordis.patch.yml`에 직접 마운트해야 합니다.
+`~/.dsh/profiles/<name>/cordis.patch.yml`에 DeepSeek의 선택적 플러그인([`dsh-v0.3.0-rc.4` Liveshare README](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/liveshare/README.md))을 마운트하면 호스트 측만 활성화됩니다.
 
 ```yaml
 - insert:
@@ -62,14 +147,9 @@ DeepSeek은 [`deepseek-ai/deepseek-harness`](https://github.com/deepseek-ai/deep
       name: '@deepseek-ai/dsh-experimental-liveshare'
 ```
 
-이 플러그인은 호스트 쪽 역할만 담당합니다. 소유자 로그인, 읽기 전용 vs. 제한적 쓰기 권한(bounded write), 세션 포크를 쓰려면 별도의 Liveshare 릴레이 서버를 직접 띄우거나 연결해야 합니다.
-
-### 모바일 오버레이, 컴패니언 앱, 원격 터널
-
-- [`ericleoo/dsh-mobile`](https://github.com/ericleoo/dsh-mobile) (Cordis 플러그인): `dsh web`에 모바일 CSS와 드로어 UI를 얹어 주는 오버레이입니다(SSH 터널이나 Tailscale Serve 위에서 동작).
-- [`lixun910/dsh-share`](https://github.com/lixun910/dsh-share) (독립 도구): 로컬 `dsh` 워크스페이스를 임시 `trycloudflare` 터널로 외부에 노출합니다.
-- [`pavel-logachev/dsh-mobile`](https://github.com/pavel-logachev/dsh-mobile) (음성 받아쓰기를 지원하는 독립 Android 앱) 및 [`SimonMedy/DSH-Mobile`](https://github.com/SimonMedy/DSH-Mobile) (독립 모바일 WebView 래퍼).
-- [`liguobao/ds-harness-remote`](https://github.com/liguobao/ds-harness-remote) (독립 멀티 에이전트 래퍼): `dsh`, Claude Code, Codex, Cursor를 웹·데스크톱·모바일에서 단일 사용자용 E2EE P2P로 원격 접속할 수 있습니다. 공인 IP나 중앙 대화 서버가 필요 없고(직접 P2P 연결이 실패할 때만 TURN 릴레이로 폴백하며 페이로드는 E2EE 유지), 대신 팀 세션 공유보다는 개인 사용에 초점을 맞추고 있습니다.
+`0.3.0-rc.4` README에서 반드시 짚고 넘어가야 할 주의 사항이 두 가지 있습니다.
+1. **릴레이 서버는 별도입니다.** 호환되는 릴레이 서비스와 소유자 신원 설정이 따로 필요하며, 위 세 줄만으로는 공유가 완성되지 않습니다.
+2. **`view` 권한은 안전한 읽기 전용 샌드박스가 아닙니다.** `view` 참여자도 프롬프트를 보내고 진행 중인 턴을 중지할 수 있습니다. 일반 파일 도구는 읽기 전용으로 유지되지만, **공유된 PTC 프로그램은 소유자의 정책을 따르며 공유 범위에 샌드박스 격리되지 않으므로** 공유 디렉터리 바깥의 파일을 읽거나 쓸 수 있습니다. 업스트림에서도 신뢰하는 사람에게만 공유하라고 명시적으로 경고합니다.
 
 ### 한눈에 비교하기
 
@@ -78,103 +158,99 @@ DeepSeek은 [`deepseek-ai/deepseek-harness`](https://github.com/deepseek-ai/deep
     <tr>
       <th>선택지</th>
       <th>클라이언트</th>
-      <th>다중 호스트 및 공유</th>
-      <th>트래픽 및 비용</th>
+      <th>접근 범위 및 공유</th>
+      <th>네트워크 및 비용</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <td><code>dsh web</code> + SSH / Tailscale</td>
-      <td data-label="클라이언트">데스크톱 브라우저 (<code>ericleoo/dsh-mobile</code> 없이는 모바일에서 불편)</td>
-      <td data-label="다중 호스트 및 공유">호스트마다 별도 터널/탭 필요; 실시간 공유 불가; <code>dsh</code> 전용</td>
-      <td data-label="트래픽 및 비용">직접 SSH 또는 WireGuard; 무료</td>
+      <td><a href="https://www.deepseek.com/en/download/">공식 데스크톱 앱</a></td>
+      <td data-label="클라이언트">macOS, Windows, Linux x64 AppImage</td>
+      <td data-label="접근 범위 및 공유">로컬 머신 전용; 원격 접속 및 팀 핸드오프 없음</td>
+      <td data-label="네트워크 및 비용">로컬 전용; 무료 (BYOK API)</td>
     </tr>
     <tr>
-      <td><code>zljr/dsh-share</code> / <code>dsh-session-share</code></td>
+      <td><code>dsh web</code> + SSH / Tailscale</td>
+      <td data-label="클라이언트">데스크톱·모바일 브라우저 + 내장 QR 페어링</td>
+      <td data-label="접근 범위 및 공유">호스트당 소유자 전체 권한; 머신별 포트/탭 분리; 팀 핸드오프 없음</td>
+      <td data-label="네트워크 및 비용">SSH 또는 Tailscale (직접/DERP); 개인 무료 티어</td>
+    </tr>
+    <tr>
+      <td><code>@zljr/dsh-share</code> / <code>dsh-session-share</code></td>
       <td data-label="클라이언트">브라우저 또는 오프라인 ZIP</td>
-      <td data-label="다중 호스트 및 공유">정적 HTML 스냅샷 또는 ZIP 내보내기/가져오기; <code>dsh</code> 전용</td>
-      <td data-label="트래픽 및 비용">LAN 또는 로컬 파일; 무료</td>
+      <td data-label="접근 범위 및 공유">읽기 전용 스냅샷 또는 아카이브; 실시간 프롬프트·파일 접근 불가</td>
+      <td data-label="네트워크 및 비용">LAN 평문 HTTP (<code>0.0.0.0:3081</code>) 또는 로컬 파일; 무료</td>
     </tr>
     <tr>
       <td><code>ds-harness-remote</code></td>
-      <td data-label="클라이언트">웹, 데스크톱, 모바일</td>
-      <td data-label="다중 호스트 및 공유"><code>dsh</code>, Claude Code, Codex, Cursor 대상 단일 사용자 원격 접속; 기본 팀 핸드오프 없음</td>
-      <td data-label="트래픽 및 비용">E2EE P2P (+ TURN 폴백); 무료</td>
+      <td data-label="클라이언트">웹, 데스크톱 (커뮤니티 플러그인), Android, iOS TestFlight</td>
+      <td data-label="접근 범위 및 공유">개인 다중 호스트 + 단일 호스트 다중 클라이언트; Lody 스타일 팀 핸드오프는 문서화되지 않음</td>
+      <td data-label="네트워크 및 비용">LAN/P2P/TURN/WS 릴레이 + 기본 또는 최소 자체 호스팅 서버 (E2EE 표방); 오픈소스</td>
     </tr>
     <tr>
       <td>실험적 Liveshare</td>
-      <td data-label="클라이언트">브라우저 (Liveshare 릴레이 경유)</td>
-      <td data-label="다중 호스트 및 공유">단일 호스트; 실시간 보기, 제한적 쓰기(bounded write), 포크 지원; <code>dsh</code> 전용</td>
-      <td data-label="트래픽 및 비용">자체 호스팅 릴레이; 무료 (+ 릴레이 호스팅 비용)</td>
+      <td data-label="클라이언트">브라우저 (별도 릴레이 경유)</td>
+      <td data-label="접근 범위 및 공유">단일 호스트; <code>view</code>도 프롬프트/중지 가능하며 PTC 프로그램은 공유 범위에 샌드박스 격리되지 않음</td>
+      <td data-label="네트워크 및 비용">별도 릴레이 서버 및 호스팅 필요</td>
     </tr>
     <tr>
       <td>Lody</td>
-      <td data-label="클라이언트">로컬 Electron + CLI (소스 빌드); 사전 빌드 데스크톱, 모바일 웹, <a href="/ko/docs/mobile/">iOS/Android</a> (호스팅)</td>
-      <td data-label="다중 호스트 및 공유">다중 호스트 사이드바 및 실시간 팀 세션 공유 (호스팅); <code>dsh</code>, Claude Code, Codex, Kimi Code, Antigravity 간 전환</td>
-      <td data-label="트래픽 및 비용">로컬 전용(동기화 백엔드 없음) 또는 TLS 기반 호스팅 동기화 백엔드(서버 판독 가능); Apache 2.0 클라이언트, 호스팅 Free 또는 <a href="/ko/price/">Plus</a></td>
+      <td data-label="클라이언트">데스크톱, CLI, 모바일 웹, <a href="/ko/docs/mobile/">iOS/Android</a></td>
+      <td data-label="접근 범위 및 공유">다중 호스트 사이드바 및 실시간 팀 핸드오프 (호스팅); 팀원은 호스트 OS 사용자 권한으로 실행</td>
+      <td data-label="네트워크 및 비용">로컬 전용 빌드 또는 호스팅 TLS 동기화 (표준 워크스페이스는 서버 판독 가능); Free 또는 <a href="/ko/price/">Plus</a></td>
     </tr>
   </tbody>
 </table>
 
 ## 3. Lody에서 DeepSeek Harness 실행하기
 
-Lody는 번들된 Cordis 어댑터([`acp-extension-dsh`](https://github.com/LodyAI/acp-extension-dsh))를 거쳐 [Agent Client Protocol (ACP)](/ko/docs/acp-feature-support/)로 `dsh`와 통신합니다. 사용자가 `cordis.patch.yml`을 직접 수정할 필요는 없습니다. Lody가 고정된 `@deepseek-ai/dsh` 버전에 맞춰 프로바이더별 격리 프로필(`lody-acp`)을 자동 생성하고, 세션 시작 시 사용 가능한 모델과 모드를 조회합니다.
+Lody는 `cordis.patch.yml`을 수정하지 않고 [`acp-extension-dsh`](https://github.com/LodyAI/acp-extension-dsh)를 통해 [Agent Client Protocol (ACP)](/ko/docs/acp-feature-support/)로 `dsh`에 연결합니다.
 
-이 격리 프로필이 기존 `~/.dsh` 환경과 어떻게 맞물려 동작하는지 실무적으로 짚고 넘어갈 부분은 다음과 같습니다.
-- Lody는 `~/.dsh/settings.yaml`을 덮어쓰거나 마이그레이션하지 않으며, `dsh`의 텔레메트리 플러그인(`session-telemetry-otel`, `plugin-package-inventory-deepseek`, `session-log-deepseek`)을 비활성화합니다.
-- 호스트에서 `$DSH_HOME/settings.yaml`(없으면 `~/.dsh/settings.yaml`)의 `llm-deepseek`, `llm-pi-ai`, `agent-presets.default` 설정을 읽고, 로컬 저장소 및 `DEEPSEEK_API_KEY`와 함께 `$DSH_HOME/.agent-presets`의 커스텀 프리셋도 불러옵니다.
-- 프로젝트 지침(`AGENTS.md`)과 워크스페이스 스킬은 **Standard mode**(`standard`), **PTC mode**(`ptc`), **Creator mode**(`cordis`)에서 로드됩니다. 다만 `~/.dsh`에 등록해 둔 MCP 서버는 자동으로 이어지지 않습니다. `lody-acp`가 세션마다 Lody 워크스페이스의 **Settings → MCP**(`stdio` 및 Streamable HTTP) 설정을 마운트하기 때문입니다.
-- 기본 `dsh` 프로필에 설치한 커스텀 Cordis 플러그인은 `lody-acp`로 상속되지 않으므로, 해당 프로필에 별도로 추가해야 합니다(섹션 5 참고).
-- 세션 로그는 그대로 `$DSH_HOME/sessions` 아래에 저장됩니다. **Settings → Projects**에서 수동 동기화를 실행하면 쓰기 락을 잡거나 `~/.dsh`를 수정하지 않고 기존 로컬 `dsh` 대화 기록만 읽어 옵니다. 이후 Lody에서 새 턴을 보내면 Lody 관리형 프로필 아래에서 해당 세션 ID를 이어서 실행하므로, 진행 중인 스레드는 두 클라이언트를 번갈아 오가기보다 한쪽에서 계속 이어가는 편이 안전합니다.
-- Harness는 세션 단위로 락을 걸고 Lody는 프로필 디렉터리를 격리하므로, 서로 다른 세션이라면 단독 `dsh`와 Lody를 동시에 실행해도 문제없습니다. 다만 Lody가 실행 중일 때 외부에서 Lody 프로필을 대상으로 `dsh plugin` 수정 명령을 실행하는 것은 피하세요.
-- Lody는 릴리스마다 검증된 `@deepseek-ai/dsh` 버전을 고정(pin)해 두고 실행 시 패키지 매니페스트를 검증합니다. 사용자가 이를 강제로 덮어쓰는 플래그는 없으므로 `dsh` 버전 업그레이드는 Lody 릴리스 주기에 맞춰 반영됩니다.
+### 데스크톱 워크스페이스와 diff 뷰어
 
-### 데스크톱 UI와 diff 뷰어
-
-머신에 DeepSeek Harness를 추가한 뒤 입력창(composer)에서 호스트, 프로젝트 폴더(또는 Git 워크트리), 그리고 **DeepSeek Harness**를 선택하면 됩니다.
-
-아래 스크린샷은 작은 Node.js 레이트 리미터(`acme-api`) 저장소에서 `@deepseek-ai/dsh@0.3.0-rc.4`(`DeepSeek-V4.1-Flash`)를 짧게 테스트한 화면입니다. `cost > capacity`일 때 음수 토큰 드리프트가 생기는 버그를 고치고 `retryAfterMs`를 반환하도록 요청했습니다. 기본 **Workspace write** 프리셋에서는 워크스페이스 내부 파일 수정과 로컬 테스트 실행이 별도 확인 없이 바로 진행되고, 워크스페이스 외부 접근만 일회성 승인을 요청합니다.
+머신에 DeepSeek Harness를 추가하면 입력창(composer)에서 호스트, 프로젝트 폴더(또는 Git 워크트리), **DeepSeek Harness**를 선택해 바로 작업을 시작할 수 있습니다.
 
 <figure className="guide-media">
   <img
     src="/_docs-assets/deepseek-harness-remote/desktop-dsh-session.webp"
     width="1440"
     height="900"
-    alt="dev-macbook의 샘플 프로젝트 acme-api에서 Alex Chen이 DeepSeek-V4.1-Flash 세션을 실행 중인 Lody 데스크톱 워크스페이스 화면. 수정된 파일 목록, 통과한 npm test 출력, 오른쪽의 src/rate-limiter.mjs Conversation Diff 패널이 표시되어 있습니다."
+    alt="dev-macbook의 샘플 저장소 acme-api에서 Alex Chen이 DeepSeek-V4.1-Flash 세션을 실행 중인 Lody 데스크톱 UI. 왼쪽에 변경 요약이, 오른쪽에 src/rate-limiter.mjs의 Conversation Diff가 열려 있습니다."
   />
   <figcaption>
-    <code>dev-macbook</code>의 샘플 Node.js 저장소에서 DeepSeek Harness(<code>DeepSeek-V4.1-Flash</code>)를 실행한 화면. 파일 수정 내역과 오른쪽의 <strong>Conversation Diff</strong> 뷰어가 열려 있습니다.
+    <code>dev-macbook</code>에서 <code>DeepSeek-V4.1-Flash</code>(<code>@deepseek-ai/dsh@0.3.0-rc.4</code>)를 실행 중인 Lody 데스크톱 UI. 오른쪽에 <code>src/rate-limiter.mjs</code>의 <strong>Conversation Diff</strong>가 열려 있습니다.
   </figcaption>
 </figure>
 
-### 다중 호스트 관리와 팀 세션 공유
+### 팀 핸드오프와 공유 호스트
 
-**Settings → Machines**에 페어링한 머신은 기본적으로 비공개 상태입니다([팀 기능](/ko/docs/team/)). 노트북과 Linux 서버를 모두 페어링해 두면 호스트마다 SSH 터널을 따로 띄울 필요 없이 같은 워크스페이스 선택기에서 바로 전환할 수 있습니다.
+**공유하기 전에 꼭 확인하세요:**
+1. **SSH 접근 권한을 맡겨도 되는 팀원에게만 호스트를 공유하세요.** Lody는 UI에서 `DEEPSEEK_API_KEY`와 환경 변수를 숨기지만, 셸 도구는 호스트 OS 사용자 권한으로 실행됩니다. 공유 세션의 팀원이 승인 프롬프트를 직접 승인할 수 있으므로, **Read-only**를 포함한 어떤 권한 프리셋도 다중 사용자 격리 경계가 되지 못합니다. 실질적인 격리가 필요하면 컨테이너나 전용 OS 계정을 사용하세요.
+2. **함께 노출되는 범위를 확인하세요.** 비공개 머신이나 프로젝트의 공유를 켜면 **같은 머신이나 프로젝트의 다른 세션까지** 워크스페이스 멤버에게 보일 수 있습니다([세션 공유 및 핸드오프](/ko/docs/session-handoff/)). 일회성 읽기 전용 대화 기록만 전달하려면 세션 `⋯` 메뉴의 **Public link…** 또는 **Copy as Markdown**을 사용하세요.
 
-실행 중인 DeepSeek Harness 세션을 같은 워킹 트리에서 팀원이 이어서 작업하게 하려면([세션 공유 및 핸드오프](/ko/docs/session-handoff/)):
-
-1. **Settings → Machines**에서 해당 호스트의 **Share machine**을 켜고, **Settings → Projects**에서 해당 로컬 폴더의 **Share project with team**을 활성화합니다.
-2. 팀원이 **Chats**(**All Tasks** 필터)에서 해당 세션을 열어 오른쪽 diff 패널의 **Conversation Diff** 또는 **All Changes**를 검토하고, 같은 스레드에서 다음 프롬프트를 보내면 됩니다.
-
-Lody는 UI에 `DEEPSEEK_API_KEY`나 환경 변수를 노출하지 않지만, 에이전트에 셸 도구가 붙어 있는 이상 이것만으로는 실질적인 시크릿 경계가 되지 않습니다. 공유 세션에 참여한 팀원도 도구 실행 승인 프롬프트에 직접 응답할 수 있기 때문에, **Read-only**를 포함한 어떤 권한 프리셋도 상태 변경 명령이나 호스트 OS 사용자의 파일·환경 변수 접근을 막는 멀티유저 보안 경계로 작동하지 않습니다. **Read-only**는 쓰기 작업과 변경성 명령에 승인 프롬프트를 한 번 더 띄울 뿐이며, 컨테이너나 제한된 OS 계정으로 격리하지 않은 한 호스트 OS 사용자가 읽을 수 있는 파일은 그대로 읽을 수 있습니다. 따라서 공유 호스트는 전용 OS 사용자나 컨테이너 안에서 운영하거나, SSH 접근 권한을 맡겨도 괜찮은 팀원과만 공유하세요.
+실행 중인 세션을 핸드오프하는 방법:
+1. 팀원을 워크스페이스에 초대합니다.
+2. 세션 `⋯` 메뉴 → **Share with team…**을 선택합니다(또는 **Settings → Machines**와 **Settings → Projects**에서 공유를 켭니다).
+3. 팀원이 **Chats**에서 **All Tasks** 필터(모바일에서는 **Team Tasks**)로 스레드를 열고 **Conversation Diff** 또는 **All Changes**를 확인한 뒤 다음 프롬프트를 보냅니다.
+4. 언제든 **Settings → Machines** / **Settings → Projects**(공개 스냅샷은 **Settings → Shared links**)에서 접근 권한을 회수할 수 있습니다.
 
 <figure className="guide-media">
   <img
     src="/_docs-assets/deepseek-harness-remote/team-shared-session.webp"
     width="1440"
     height="900"
-    alt="Maya Patel의 Lody 워크스페이스에서 dev-macbook의 공유 DeepSeek Harness 세션을 열어 본 화면. Alex Chen의 이전 턴에 이어 Maya Patel이 createLimiter를 추가한 턴과 오른쪽의 Conversation Diff가 표시되어 있습니다."
+    alt="Maya Patel의 Lody 워크스페이스에서 dev-macbook의 공유 DeepSeek Harness 세션을 보고 있는 화면. Alex Chen의 이전 턴 아래에 Maya Patel의 턴이 이어지고 오른쪽에 Conversation Diff 패널이 열려 있습니다."
   />
   <figcaption>
-    공유 호스트 <code>dev-macbook</code>에서 실행 중인 Alex Chen의 DeepSeek Harness 세션을 팀원 Maya Patel이 이어받아 작업하는 모습. 오른쪽에 실시간 diff가 열려 있습니다.
+    공유 워크스페이스 화면: <code>dev-macbook</code>에서 Alex Chen의 실시간 DeepSeek Harness 스레드를 이어서 진행하는 Maya Patel.
   </figcaption>
 </figure>
 
-### 모바일에서 diff 확인 및 후속 지시하기
+### 스마트폰 승인 처리 및 diff 확인
 
-모바일 접속은 호스팅 워크스페이스를 통해 동작합니다(직접 LAN 연결이나 Tailscale 페어링은 아직 지원하지 않습니다). 모바일 웹에서도 스레드 확인, diff 검토, 프롬프트 입력이 모두 가능하며, 네이티브 [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) 및 [Android](https://play.google.com/store/apps/details?id=ai.lody.android) 앱을 쓰면 승인 푸시 알림과 잠금 화면 실시간 상태 표시가 추가됩니다([모바일 접속](/ko/docs/mobile/)). `dsh` 프로세스는 스마트폰이 아니라 호스트 데몬에서 돌기 때문에 이동 중 셀룰러 신호가 끊겨도 현재 턴이 죽지 않습니다. 다시 연결되면 놓친 이벤트가 재생되고, 대기 중이던 승인 요청은 응답하거나 취소할 때까지 호스트에서 그대로 기다립니다.
+스마트폰 접속은 호스팅 워크스페이스를 사용합니다(직접 LAN 연결이나 Tailscale 페어링은 아직 지원하지 않습니다). 모바일 웹에서 스레드, diff 뷰어, 입력창을 이용할 수 있으며, [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528)와 [Android](https://play.google.com/store/apps/details?id=ai.lody.android) 앱은 승인 푸시 알림과 잠금 화면 상태 표시(**iOS에서는 iOS Live Activities**, **Android에서는 Android 16 Live Updates** — [모바일 접속](/ko/docs/mobile/) 참고)를 추가합니다.
 
-아래는 `dev-macbook`에서 실행 중인 같은 공유 세션에 모바일 웹으로 접속해 diff 뷰어와 Maya의 후속 턴을 확인한 화면입니다.
+`dsh`가 호스트 데몬에서 실행되므로 스마트폰 신호가 끊겨도 진행 중인 턴은 죽지 않습니다. 다시 연결되면 놓친 이벤트가 재생되고, 타임아웃되거나 다른 멤버가 응답하지 않는 한 데몬이 돌고 있는 동안 대기 중인 승인 요청도 열려 있습니다. 승인 푸시가 오지 않는다면 모바일 **Settings → Preferences**를 확인하고, 데스크톱에서 활동 중일 때 스마트폰 알림을 음소거하는 데스크톱 알림 일시 중지 설정이 켜져 있지 않은지 점검하세요([알림](/ko/docs/notification/)).
 
 <div className="guide-media-grid">
   <figure className="guide-media">
@@ -182,118 +258,78 @@ Lody는 UI에 `DEEPSEEK_API_KEY`나 환경 변수를 노출하지 않지만, 에
       src="/_docs-assets/deepseek-harness-remote/mobile-dsh-diff.webp"
       width="780"
       height="1688"
-      alt="src/rate-limiter.mjs의 추가·삭제 라인이 표시된 DeepSeek Harness 실시간 Conversation Diff의 Lody 모바일 웹 화면."
+      alt="src/rate-limiter.mjs의 추가·삭제 라인을 보여 주는 Lody 모바일 웹 Conversation Diff 화면."
     />
-    <figcaption><code>src/rate-limiter.mjs</code>의 실시간 변경 사항을 보여 주는 모바일 웹 diff 뷰어.</figcaption>
+    <figcaption><code>src/rate-limiter.mjs</code>의 모바일 웹 diff 뷰어.</figcaption>
   </figure>
   <figure className="guide-media">
     <img
       src="/_docs-assets/deepseek-harness-remote/mobile-dsh-chat.webp"
       width="780"
       height="1688"
-      alt="같은 DeepSeek Harness 세션의 Lody 모바일 웹 화면으로 Maya Patel의 후속 턴, 수정된 파일 목록, 통과한 npm test 출력, 모바일 입력창이 표시되어 있습니다."
+      alt="Maya Patel의 턴, 수정된 파일 목록, 모바일 입력창이 표시된 공유 DeepSeek Harness 스레드의 Lody 모바일 웹 화면."
     />
-    <figcaption><code>dev-macbook</code>에서 실행 중인 같은 라이브 세션의 스레드와 Maya의 후속 턴을 모바일 웹에서 확인하는 모습.</figcaption>
+    <figcaption><code>dev-macbook</code>에 연결된 모바일 웹 스레드 화면.</figcaption>
   </figure>
 </div>
 
-## 4. DeepSeek Harness ACP 제어 항목 vs. Claude Code·Codex
+## 4. 에이전트 전환과 ACP 차이점
 
-Lody는 `dsh`, Claude Code, Codex, Kimi Code, Antigravity를 모두 같은 ACP 계층 위에서 실행하므로, 같은 워킹 트리에서 세션 도중 에이전트를 바꿀 수 있습니다([세션 도중 에이전트 전환 동작 방식](/ko/blog/guides/switch-claude-code-codex-antigravity/)).
+Lody는 `dsh`, Claude Code, Codex, Kimi Code, Antigravity를 모두 같은 ACP 계층 위에서 실행하므로, 같은 워킹 트리에서 **턴 사이에** 에이전트를 전환할 수 있습니다([세션 도중 에이전트 전환](/ko/blog/guides/switch-claude-code-codex-antigravity/)). **Agent preset**(**Standard**, **PTC**, **Minimal**, **Creator**)은 첫 번째 턴 이후 고정되지만, **Agent**, **Model**, **Reasoning**은 계속 바꿀 수 있습니다.
 
 <figure className="guide-media">
   <img
     src="/_docs-assets/deepseek-harness-remote/desktop-dsh-switcher.webp"
     width="1440"
     height="900"
-    alt="활성 DeepSeek Harness 세션 안에서 연 Lody 데스크톱 실행 설정 팝오버. 세션 도중 잠긴 Agent preset(Standard mode), Model(DeepSeek-V4.1-Flash), Reasoning(Max)과 함께 Claude Code, Kimi Code, Codex, DeepSeek Harness가 나열된 Agent 하위 메뉴가 보입니다."
+    alt="활성 DeepSeek Harness 세션 안에서 연 Lody 데스크톱 실행 설정 팝오버. 세션 도중 고정된 Agent preset(Standard mode), Model(DeepSeek-V4.1-Flash), Reasoning(Max)과 Agent 하위 메뉴가 표시되어 있습니다."
   />
   <figcaption>
-    DeepSeek Harness 제어 항목과 세션 도중 에이전트 전환 메뉴. <strong>Agent preset</strong>(<strong>Standard mode</strong>)은 세션이 시작되면 고정되지만, <strong>Agent</strong>, <strong>Model</strong>, <strong>Reasoning</strong>은 턴 사이에 변경할 수 있습니다.
+    <strong>Agent preset</strong>(<strong>Standard mode</strong>)은 첫 턴 이후 고정되지만, <strong>Agent</strong>, <strong>Model</strong>, <strong>Reasoning</strong>은 턴 사이에 변경할 수 있습니다.
   </figcaption>
 </figure>
 
-Lody 안에서 DeepSeek Harness는 네 가지 네이티브 선택 그룹을 노출합니다.
-- **Models:** Harness에서 실시간으로 조회합니다(공식 경로에서는 `DeepSeek-V4.1-Flash` / `deepseek-flash` 및 `DeepSeek-V4-Pro` / `deepseek-v4-pro`, 그 외 `DEEPSEEK_BASE_URL`과 `~/.dsh/settings.yaml`의 커스텀 경로 지원).
-- **Agent presets:** **Standard mode**(`standard`, 전체 코딩 에이전트), **PTC mode**(`ptc`, TypeScript PTC SDK를 통해 도구 노출), **Minimal mode**(`minimal`, 단일 영구 셸), **Creator mode**(`cordis`, 런타임 검사 및 플러그인 제작). 프리셋은 첫 프롬프트를 보내기 전에 선택해야 합니다. 세션이 시작되면 Harness 쪽에서 해당 프리셋을 고정합니다.
-- **Permission presets:** **Read-only**(로컬 파일 읽기는 허용하되 파일 수정과 변경성 명령은 일회성 승인 없이 차단), **Workspace write**(기본값; 워크스페이스 내부 읽기·쓰기는 허용하고 외부 접근 시 확인 요청), **Full access**(승인 프롬프트 없음).
-- **Reasoning effort:** **Off**, **Low**, **High**, **Max**.
+ACP 기준 Claude Code·Codex 대비 주요 차이점(전체 표는 [ACP 기능 지원](/ko/docs/acp-feature-support/) 참고):
+- **서브에이전트 제어:** `dsh`는 전체 제어(생명주기, 목록, 취소, 출력)를 노출하며, Claude Code와 Codex는 생명주기만 보고합니다.
+- **AskUserQuestion 및 이미지 입력:** AskUserQuestion은 `dsh`의 **Standard**, **PTC**, **Creator**에서 동작합니다(**Minimal** 제외). 이미지 입력은 `DeepSeek-V4.1-Flash` 같은 비전 모델에서만 활성화됩니다.
+- **MCP 전송 방식:** `dsh`와 Codex는 `stdio` + Streamable HTTP를 지원하며, Claude Code는 레거시 SSE도 지원합니다.
+- **`dsh`가 ACP로 노출하지 않는 항목:** 5시간/7일 할당량 창(API 키 종량제 과금), 추가 디렉터리, 임베디드 컨텍스트. `acp-extension-dsh`의 USD 예상 비용은 인식된 공식 DeepSeek 모델과 엔드포인트에 대해서만 계산됩니다.
 
-세션 재개(resume), 턴 도중 방향 수정(steering), 이전 턴에서 포크, 백그라운드 작업, 토큰·비용 추적은 `dsh`, Claude Code, Codex 모두 동일하게 동작합니다. 실제로 `dsh`가 차이를 보이는 항목은 아래와 같습니다(전체 표는 [ACP 기능 지원](/ko/docs/acp-feature-support/) 참고).
+## 5. 빠른 설정, 알려진 문제, 요금
 
-| 기능 | DSH | Claude | Codex |
-| --- | --- | --- | --- |
-| **서브에이전트 제어** | **전체 지원** (생명주기 + 목록 조회, 취소, 출력) | 부분 지원 (생명주기만) | 부분 지원 (생명주기만) |
-| **AskUserQuestion** | Standard, PTC, Creator (Minimal 제외) | 지원 | 지원 |
-| **MCP 전송 방식** | `stdio` + Streamable HTTP | `stdio` + Streamable HTTP + SSE | `stdio` + Streamable HTTP |
-| **이미지 입력** | 비전 모델 전용 (`DeepSeek-V4.1-Flash`) | 지원 | 지원 |
-| **5시간/7일 할당량 창** | 미지원 (종량제 API 키) | 지원 | 지원 |
-| **추가 디렉터리** | 미지원 | 지원 | 지원 |
-| **임베디드 컨텍스트** | 미지원 | 지원 | 지원 |
-| **예약 작업** | Lody [예약 작업](/ko/docs/scheduled-tasks/) 사용 (`dsh` 내장 스케줄은 ACP로 미노출) | Lody 예약 작업 사용 | Lody 예약 작업 사용 |
+### 설정
 
-## 5. 설치 방법과 주의할 점
-
-### 사전 요구 사항
-
-`dsh`를 실행할 호스트에는 Node-API 10+를 지원하는 독립 Node.js `v22.23.4+`, `v24.22.1+`, 또는 `v26.12.1+`가 필요합니다. Lody Desktop은 Electron 내장 런타임 대신 호스트에 설치된 `node` 바이너리를 직접 호출합니다. 네이티브 Windows에서는 `cmd.exe`의 8,191자 명령줄 길이 제한에 걸리지 않도록 호스트 `node`를 통해 `npx-cli.js`를 실행합니다. WSL2 환경에서 작업한다면 네이티브 Windows용 Lody Desktop을 설치하거나 WSL2를 헤드리스 Linux 호스트로 페어링하세요(`/etc/wsl.conf`에 `systemd=true` 설정 필요).
-
-macOS에서 무인 실행을 돌릴 때는 외부 모니터를 연결한 클램셸 모드로 전원을 꽂아 두거나, 덮개를 열어 둔 상태에서 `caffeinate -i`를 실행해야 합니다. 배터리 상태에서 MacBook 덮개를 닫으면 macOS가 잠자기에 들어가 진행 중인 턴이 멈춥니다. 야간 배치 작업이라면 상시 켜 둔 헤드리스 Linux 머신이 훨씬 덜 번거롭습니다.
-
-`DEEPSEEK_API_KEY`는 호스트 셸에 export해 두거나, Lody 프로바이더 설정의 쓰기 전용 **Environment Variables**에 입력하거나, `~/.dsh/settings.yaml`에 보관하면 됩니다.
-
-### 커스텀 프록시와 OpenAI 호환 게이트웨이
-
-OpenRouter, 사내 프록시, 로컬 Ollama/vLLM 서버를 경유하려면 `DEEPSEEK_BASE_URL`을 설정하거나(`GET /models`도 함께 제공하는 Anthropic Messages 호환 엔드포인트인 경우), `~/.dsh/settings.yaml`에 `llm-pi-ai` 프로바이더 블록을 추가한 뒤 기능 목록(capabilities)을 새로고침합니다.
-
-```yaml
-llm-pi-ai:
-  providers:
-    local-gateway:
-      displayName: Local Gateway
-      apiKeyEnv: LOCAL_GATEWAY_API_KEY
-      api: openai-completions
-      baseURL: https://gateway.example/v1
-      models:
-        - id: deepseek-v4-flash
-          name: DeepSeek V4 Flash
-          contextWindow: 131072
-          maxTokens: 8192
-```
-
-### 데스크톱 또는 헤드리스 호스트 연결하기
-
-1. macOS, Windows, Linux에 [Lody Desktop](/ko/download/)을 설치합니다. 헤드리스 Linux 서버라면 **Settings → Machines → Add machine**에서 한 줄 페어링 명령을 복사해 실행하고 `loginctl enable-linger "$USER"`로 linger를 활성화합니다. 스크립트는 단기 페어링 토큰을 사용해 브라우저 없이 인증하며 `lody`를 `systemd --user` 서비스로 등록합니다.
-2. **Settings → AI Providers**에서 머신을 선택하고 **Add → DeepSeek Harness**를 클릭합니다. 호스트 환경 변수에 아직 없다면 `DEEPSEEK_API_KEY`를 입력한 뒤 **Test**를 누릅니다. CLI로 구성하려면 아래 명령을 실행하세요.
+1. 호스트에 독립 Node.js가 설치되어 있는지 확인하세요(`24.22.3+` 또는 `26.13.1+`가 업스트림 `0.3.0-rc.4`와 일치하며, Lody 런처는 Node-API 10+를 확인하고 호스트의 `node` 바이너리를 직접 실행합니다). 헤드리스 Linux에서는 **Settings → Machines → Add machine**으로 [Lody](/ko/download/)를 설치한 뒤, 로그아웃 후에도 `systemd --user`가 유지되도록 `loginctl enable-linger "$USER"`를 실행합니다. macOS 노트북에서 야간 작업을 돌릴 때는 전원을 연결해 외부 모니터와 클램셸 모드로 두거나 `caffeinate -i`를 실행하세요.
+2. **Settings → AI Providers → Add → DeepSeek Harness**에서 프로바이더를 추가하고, 쓰기 전용 **Environment Variables** 패널에 `DEEPSEEK_API_KEY`를 입력한 뒤(대화형 셸의 `export`보다 안정적이며 `$DSH_HOME/.credentials.yaml`과 자격 증명을 분리해 둡니다) **Test**를 클릭합니다. CLI에서는 `agent-config create`가 원격 머신용 `--machine <machineId>`를 지원하는 반면, `refresh-capabilities`는 **대상 머신에서 직접** 실행해야 합니다(다중 머신 워크스페이스에서 중복 이름 오류를 피하려면 `create`가 반환한 `<configId>`를 넘기세요).
 
    ```bash
+   # 프로바이더 생성 (다른 머신을 지정할 때는 --machine <machineId> 추가)
    lody agent-config create \
      --workspace my-team \
      --agent-type deepseek \
      --name "DeepSeek Harness" \
      --env "DEEPSEEK_API_KEY=$DEEPSEEK_API_KEY"
 
-   lody agent-config refresh-capabilities "DeepSeek Harness" --workspace my-team
+   # 반환된 <configId>를 사용해 대상 머신에서 직접 실행
+   lody agent-config refresh-capabilities <configId> --workspace my-team
    ```
 
-3. Lody가 관리하는 프로바이더 전용 프로필 안에 추가 Cordis 플러그인을 설치하려면 [`lody dsh`](/ko/docs/cli-automation/#lody-dsh)를 대화형으로 실행하거나 `lody agent-config list`로 확인한 설정 ID를 넘깁니다. `--profile`은 Lody가 프로바이더에 자동 바인딩하므로 생략합니다.
+3. 커스텀 게이트웨이(`DEEPSEEK_BASE_URL` / `llm-pi-ai`), `~/.dsh` 프로필 격리, `lody dsh plugin add <package>`를 통한 추가 Cordis 플러그인 설치 방법은 [AI 프로바이더](/ko/docs/ai-providers/)와 [CLI 자동화](/ko/docs/cli-automation/#lody-dsh)를 참고하세요.
 
-   ```bash
-   lody dsh plugin add <package> --agent-config <configId>
-   ```
+### `~/.dsh` 공존 방식과 알려진 문제
 
-4. iOS나 Android 앱에서 같은 워크스페이스에 로그인하고 **Settings → Preferences**에서 푸시 알림을 켭니다.
+- **격리된 프로필, 공유 로그:** Lody는 `~/.dsh/settings.yaml`을 덮어쓰지 않고 프로바이더마다 격리된 `lody-acp` 프로필을 만들며, 릴리스마다 검증된 `@deepseek-ai/dsh` 버전을 고정합니다. **Settings → Projects**의 수동 동기화는 기존 `$DSH_HOME/sessions` 이력을 읽어 오며, Lody에서 새 턴을 보낸 뒤에는 두 클라이언트를 번갈아 쓰지 말고 한 클라이언트에서 활성 스레드를 이어 가세요.
+- **첫 탐색 타임아웃 또는 수동 프로바이더 설정:** 빈 `npm-cache`에서 30초 타임아웃(`Local CLI daemon did not answer in time`)이 발생하면 `npx`가 Harness 다운로드를 마칠 때까지 기다린 뒤 **Test**를 다시 누르세요. DeepSeek Harness 자동 등록(`#5488`)과 콜드 `npx` 타임아웃·진행률 처리(`#5489`)는 GitHub Release [`lody-cli-v0.126.1`](https://github.com/LodyAI/Lody/releases/tag/lody-cli-v0.126.1)에 포함되어 있지만, `npm`과 안정(stable) 설치 채널은 GitHub 태그보다 잠시 뒤처질 수 있으므로 `lody --version`으로 현재 설치된 빌드를 확인하세요.
+- **혼합 압축 오류:** Harness는 세션 루트당 하나의 형식(`zstd` 또는 `.jsonl`)만 허용합니다. `~/.dsh/sessions` 아래에 두 형식이 섞여 있으면 디렉터리를 분리하거나 마이그레이션할 때까지 `DSH_MIXED_SESSION_COMPRESSION` 오류로 실패합니다.
 
-### 겪기 쉬운 함정들
+### 로컬 vs. 호스팅 범위와 요금
 
-- 새 머신을 페어링할 때 Lody는 설치된 Claude Code, Codex, Kimi Code CLI는 자동으로 등록하지만 DeepSeek Harness 프로바이더는 자동 생성하지 않습니다. 머신마다 최초 1회는 **Settings → AI Providers**에서 수동으로 추가하거나 `lody agent-config create --agent-type deepseek`을 실행해야 합니다.
-- Lody 데이터 디렉터리가 비어 있는 상태에서 처음 기능 조회(capability probe)를 실행하면 고정된 `@deepseek-ai/dsh`와 Cordis 패키지를 Lody의 격리된 `npm-cache`로 내려받습니다. npm 레지스트리 연결이 느리거나 불안정하면 백그라운드에서 `npx`가 다운로드를 마무리하는 사이 `lody agent-config refresh-capabilities`가 30초 RPC 타임아웃(`Local CLI daemon did not answer in time`)에 걸릴 수 있습니다. 1분 정도 기다렸다가 **Test**나 `refresh-capabilities`를 다시 실행하면 되고, 한 번 캐시된 이후에는 몇 초 안에 끝납니다.
-- Harness 세션 루트 디렉터리는 단일 저장 인코딩만 허용합니다(기본값 `zstd`, 구버전 루트는 원본 `.jsonl`). `~/.dsh/sessions` 안에 `.jsonl`과 `.jsonl.zstd` 파일이 섞여 있으면 기록을 임의로 재작성하지 않고 `DSH_MIXED_SESSION_COMPRESSION` 오류를 내며 시작을 중단합니다. 디렉터리를 분리하거나 먼저 마이그레이션한 뒤 실행하세요.
+- **클라이언트 및 로컬 전용 모드:** 데스크톱, CLI, iOS, Android 클라이언트는 Apache 2.0입니다. 사전 빌드된 데스크톱 설치 파일은 호스팅 워크스페이스를 사용하며, [LodyAI/Lody](https://github.com/LodyAI/Lody)에서 `local` 타깃을 빌드하면 클라우드 계정이나 세션 제한 없이 로컬로만 실행할 수 있습니다.
+- **호스팅 동기화 개인정보 보호:** 다중 호스트 페어링, 모바일 접속, 실시간 팀 공유는 호스팅 워크스페이스를 사용합니다. 이 가이드에서 사용한 **표준 호스팅 워크스페이스**에서는 동기화된 대화 기록과 diff가 TLS로 전송되어 Lody 서버에 서버 판독 가능한 상태로 보관됩니다([개인정보 처리방침](/ko/privacy/)). 암호화 워크스페이스는 별도 기능이며 Plus에서 자동으로 켜지지 않습니다([요금제](/ko/price/)). 동기화 백엔드는 아직 자체 호스팅할 수 없습니다.
+- **요금:** 모델 API 토큰은 제공업체에 직접 과금됩니다(BYOK). 호스팅 **Free** 플랜에는 워크스페이스 2개, 워크스페이스당 200개 세션, 무제한 턴, 모바일 접속, 최대 3명의 멤버가 포함됩니다. **Plus**는 연간 결제 시 시트당 월 $8(월간 결제 시 시트당 월 $10)이며 세션 및 멤버 수 제한이 해제됩니다. Plus에서 추가 팀원은 시트당 과금됩니다([요금제](/ko/price/)).
 
-### 로컬 구성 vs. 호스팅 구성, 그리고 비용
+## 관련 가이드
 
-Lody의 데스크톱, CLI, iOS, Android 클라이언트는 모두 Apache 2.0 라이선스입니다. 사전 빌드된 데스크톱 설치 파일은 호스팅 워크스페이스에 연결되며, 계정 없이 세션 제한 없는 순수 로컬 전용 데스크톱·CLI 구성이 필요하다면 [LodyAI/Lody](https://github.com/LodyAI/Lody)에서 `local` 타깃을 직접 빌드하거나 실행할 수 있습니다.
-
-다중 호스트 페어링, 모바일 접속, 실시간 팀 세션 공유는 호스팅 워크스페이스를 거칩니다. 이때 동기화된 대화 기록과 조회된 diff는 TLS로 전송되어 Lody 서버에 서버 판독 가능한 상태로 저장됩니다([개인정보 처리방침](/ko/privacy/)). 동기화 백엔드는 아직 고객 자체 호스팅용 패키지로 제공되지 않습니다.
-
-Lody는 DeepSeek API 토큰에 별도 마진을 붙이지 않습니다(마크업 0%). 호스팅 **Free** 플랜에는 워크스페이스 2개, 워크스페이스당 최대 200개 세션, 세션당 무제한 턴, 모바일 접속, 최대 3명의 팀원이 포함되므로 유료 시트 없이도 팀원이 공유 세션에 참여할 수 있고 1인 개발자도 시트 하나로 여러 머신을 연결해 쓸 수 있습니다. **Plus**(연간 결제 시 시트당 월 $8, 월간 결제 시 시트당 월 $10)에서는 세션 수와 팀원 수 제한이 해제됩니다([요금제](/ko/price/)).
+- [휴대폰으로 Claude Code와 Codex 원격 제어하기](/ko/blog/guides/remote-control-claude-code-codex-from-phone/) — 공식 앱, SSH + tmux, Happy, Lody의 모바일 Diff 리뷰와 권한 승인 방식을 비교합니다.
+- [Claude Code, Codex, Antigravity 전환하기](/ko/blog/guides/switch-claude-code-codex-antigravity/) — 사용량 한도에 도달했을 때 같은 대화와 작업 트리에서 다른 에이전트로 바로 전환하세요.
+- [Lody에서 모든 코딩 에이전트 오케스트레이션하기](/ko/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — 하나의 채팅에서 여러 에이전트나 병렬 워크트리 작업 세션을 조율하는 방법을 알아보세요.

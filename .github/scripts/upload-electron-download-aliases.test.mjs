@@ -107,7 +107,6 @@ void test('uploads binary installer aliases with edge-cacheable TTL before publi
 
   const versionedAssets = [
     ['Lody-0.124.0-arm64.dmg', 'Lody-latest-arm64.dmg'],
-    ['Lody-0.124.0-x64.dmg', 'Lody-latest-x64.dmg'],
     ['Lody-0.124.0-x64-setup.exe', 'Lody-latest-x64-setup.exe'],
     ['Lody-0.124.0-x86_64.AppImage', 'Lody-latest-x86_64.AppImage'],
     ['Lody-0.124.0-arm64.AppImage', 'Lody-latest-arm64.AppImage'],

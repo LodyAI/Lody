@@ -1322,4 +1322,40 @@ describe('local-project helpers', () => {
     },
     GIT_HELPER_TEST_TIMEOUT_MS
   );
+
+  it(
+    'creates and checks out a new local branch while rejecting collisions, dirty trees, and non-git roots',
+    async () => {
+      tempDir = makeTempDir();
+      const nonGitDir = path.join(tempDir, 'plain');
+      fs.mkdirSync(nonGitDir, { recursive: true });
+      await expect(
+        localProjectsLegacy.createAndCheckoutLocalProjectBranchAtRootPath(nonGitDir, 'feat/x')
+      ).rejects.toThrow(/not a git repository/);
+
+      const { projectDir } = createProjectWithTeammate(tempDir);
+      const created = await localProjectsLegacy.createAndCheckoutLocalProjectBranchAtRootPath(
+        projectDir,
+        'feat/direct',
+        'main'
+      );
+      expect(created).toEqual({ currentBranch: 'feat/direct', baseRef: 'refs/heads/main' });
+      expect(runGit(projectDir, ['branch', '--show-current'])).toBe('feat/direct');
+
+      // Exact and ref-namespace prefix collisions fail closed with BRANCH_ALREADY_EXISTS.
+      for (const colliding of ['feat/direct', 'feat/direct/sub']) {
+        await expect(
+          localProjectsLegacy.createAndCheckoutLocalProjectBranchAtRootPath(projectDir, colliding)
+        ).rejects.toThrow(/BRANCH_ALREADY_EXISTS:/);
+      }
+
+      // Dirty working tree rejects creation without changing HEAD.
+      fs.writeFileSync(path.join(projectDir, 'dirty.txt'), 'uncommitted\n');
+      await expect(
+        localProjectsLegacy.createAndCheckoutLocalProjectBranchAtRootPath(projectDir, 'feat/clean')
+      ).rejects.toThrow(/Cannot switch branches with local changes/);
+      expect(runGit(projectDir, ['branch', '--show-current'])).toBe('feat/direct');
+    },
+    GIT_HELPER_TEST_TIMEOUT_MS
+  );
 });
