@@ -94,6 +94,10 @@
       "types": "./src/app-server-wire.ts",
       "import": "./src/app-server-wire.ts"
     },
+    "./canonical-display-client": {
+      "types": "./src/canonical-display-client.ts",
+      "import": "./src/canonical-display-client.ts"
+    },
     "./visual-annotation-inspector": {
       "types": "./src/visual-annotation-inspector.ts",
       "import": "./src/visual-annotation-inspector.ts"
