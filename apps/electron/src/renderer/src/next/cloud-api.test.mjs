@@ -13,7 +13,7 @@ import {
   parseCloudEncryptedOpenPage,
   parseCloudEncryptedReceiveResult,
   parseCloudEncryptedStatus,
-  parseCloudEncryptedWaitResult,
+  parseCloudListWaitResult,
   parseCloudHistoryPage,
   parseCloudHistoryWaitResult,
   parseCloudScopePage,
@@ -314,6 +314,7 @@ test('cloudApi forwards only typed nextCloud payloads', async () => {
         nextCursor: 'sn-1'
       }
     }
+    if (payload.op === 'sessionsWait') return { changed: true }
     if (payload.op === 'sessions') {
       return {
         workspaceId: 'w1',
@@ -337,6 +338,7 @@ test('cloudApi forwards only typed nextCloud payloads', async () => {
   assert.equal(opened.scopeId, 'sc1')
   await api.sessions('w1', opened.scopeId, { after: 'sn-1' }, 10)
   await api.sessions('w1', opened.scopeId, { before: 'sp-2' }, 10)
+  assert.deepEqual(await api.sessionsWait('w1', opened.scopeId), { changed: true })
   await api.close(opened.scopeId)
   assert.deepEqual(seen, [
     { op: 'status' },
@@ -345,6 +347,7 @@ test('cloudApi forwards only typed nextCloud payloads', async () => {
     { op: 'open', workspaceId: 'w1', limit: 25 },
     { op: 'sessions', workspaceId: 'w1', scopeId: 'sc1', after: 'sn-1', limit: 10 },
     { op: 'sessions', workspaceId: 'w1', scopeId: 'sc1', before: 'sp-2', limit: 10 },
+    { op: 'sessionsWait', workspaceId: 'w1', scopeId: 'sc1' },
     { op: 'close', scopeId: 'sc1' }
   ])
 })
@@ -720,9 +723,9 @@ test('encrypted status/open/wait validate E3 contract and strip sensitive fields
     ),
     null
   )
-  assert.deepEqual(parseCloudEncryptedWaitResult({ changed: false }), { changed: false })
-  assert.deepEqual(parseCloudEncryptedWaitResult({ changed: true }), { changed: true })
-  assert.equal(parseCloudEncryptedWaitResult({ changed: 1 }), null)
+  assert.deepEqual(parseCloudListWaitResult({ changed: false }), { changed: false })
+  assert.deepEqual(parseCloudListWaitResult({ changed: true }), { changed: true })
+  assert.equal(parseCloudListWaitResult({ changed: 1 }), null)
 
   const seen = []
   const api = cloudApi(async (payload) => {

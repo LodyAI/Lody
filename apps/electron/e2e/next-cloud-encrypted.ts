@@ -547,7 +547,7 @@ async function encryptedJourney(options: Options, fresh: boolean) {
     await openHistory(page, seed)
     let latest = seed
     if (!fresh) {
-      const sent = await verifyNextCloudSend(page, fixture, seed)
+      const sent = await verifyNextCloudSend(page, fixture, seed, current.app)
       latest = await verifyNextCloudStop(page, fixture, sent)
       hidden.push(...latest.messages.slice(seed.messages.length).map((m) => m.text))
     }

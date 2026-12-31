@@ -1,7 +1,7 @@
 import { verifyNextCloudAccount } from './next-cloud-account'
 import { verifyNextCloudEncrypted, verifyNextCloudPairing } from './next-cloud-encrypted'
 import { verifyNextCloudLogin } from './next-cloud-login'
-import { appendFile, readFile } from 'node:fs/promises'
+import { appendFile, readdir, readFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -14,6 +14,8 @@ import {
 import { createNextCloudFixture, type NextCloudFixture } from './next-cloud-fixture'
 import {
   seedNextCloudHistory,
+  verifyHiddenRevocation,
+  verifyPagedRevocation,
   verifyNextCloudHistory,
   verifyNextCloudSend,
   verifyNextCloudStop,
@@ -51,6 +53,39 @@ interface LaunchedDesktop {
   consoleLines: string[]
   pageErrors: string[]
   reactErrors: string[]
+  describeQuit?: () => Promise<string>
+}
+
+// Inspect only this synthetic process after a failed quit and before the
+// fixture removes its profile. Never attach logs, paths, IDs or error text.
+async function describeQuit(
+  mode: 'standard' | 'next',
+  profileDir: string,
+  dataDir: string,
+  pid: number | undefined
+) {
+  const marker = existsSync(join(profileDir, 'quit-unconfirmed'))
+  const resources = new Map<string, string>()
+  if (dataDir && pid) {
+    const logs = join(dataDir, 'logs')
+    for (const name of await readdir(logs).catch(() => [])) {
+      if (!/^\d{4}-\d\d-\d\d\.log(?:\.\d+)?$/.test(name)) continue
+      const lines = await readFile(join(logs, name), 'utf8').catch(() => '')
+      for (const line of lines.split('\n')) {
+        const entry = line.split(`[desktop:${pid}] [Electron] Quit `)[1]
+        if (!entry) continue
+        const step =
+          /^resource \{ resource: '(app-server-bridge|e2ee|error-reporting|devbar)', state: '(closing|closed|failed|timeout)' \}$/.exec(
+            entry
+          )
+        if (step) resources.set(step[1]!, step[2]!)
+        if (entry.startsWith('persistence unconfirmed') && entry.includes("'renderer'")) {
+          resources.set('renderer', 'unconfirmed')
+        }
+      }
+    }
+  }
+  return `Desktop ${mode} quit marker=${marker} resources=${JSON.stringify(Object.fromEntries(resources))}`
 }
 
 async function assertCloudBuildStamp(): Promise<void> {
@@ -111,7 +146,20 @@ async function launchElectron(opts: {
     const action = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
     void action.catch(() => undefined)
   })
-  return { app, page, consoleLines, pageErrors, reactErrors }
+  const mode = opts.mainEntry === standardCloudMain ? 'standard' : 'next'
+  const pid = app.process().pid
+  const {
+    profileDir,
+    env: { LODY_DATA_DIR: dataDir }
+  } = opts
+  return {
+    app,
+    page,
+    consoleLines,
+    pageErrors,
+    reactErrors,
+    describeQuit: () => describeQuit(mode, profileDir, dataDir, pid)
+  }
 }
 
 async function closeLaunched(
@@ -122,14 +170,24 @@ async function closeLaunched(
   const pid = desktop.app.process().pid
   try {
     const child = desktop.app.process()
-    const timer = setTimeout(() => child.kill('SIGKILL'), 20000)
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      await desktop.app.close()
+      await Promise.race([
+        desktop.app.close(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+            reject(new Error('Desktop shutdown did not release the application transport'))
+          }, 20000)
+        })
+      ])
     } finally {
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
     }
-    expect(child.signalCode).toBeNull()
-    expect(child.exitCode).toBe(0)
+    const detail =
+      child.signalCode !== null || child.exitCode !== 0 ? await desktop.describeQuit?.() : undefined
+    expect(child.signalCode, detail).toBeNull()
+    expect(child.exitCode, detail).toBe(0)
   } finally {
     if (pid) await expect(async () => assertProcessGone(pid)).toPass({ timeout: 15000 })
   }
@@ -209,7 +267,10 @@ async function createSelfhostEnv(startDaemon = false) {
  * standard cloud Electron, reopens the same profile/data dirs in Next cloud,
  * loads the directory, verifies ownership access, and opens View sessions.
  */
-async function signInAndOpenNextSessions(ctx: NextCloudFixture): Promise<LaunchedDesktop> {
+async function signInAndOpenNextSessions(
+  ctx: NextCloudFixture,
+  paged = false
+): Promise<LaunchedDesktop> {
   const {
     workspaceId,
     testAccount: { email, password, userId }
@@ -235,6 +296,20 @@ async function signInAndOpenNextSessions(ctx: NextCloudFixture): Promise<Launche
     )
     await closeLaunched(standard, ctx.assertProcessGone)
     standard = undefined
+    // The sign-in window may close before its app-server finishes discovery.
+    // A stale descriptor is harmless only when its synthetic owner has exited.
+    const metadata = join(ctx.box.dataDir, 'run', 'app-server.json')
+    if (existsSync(metadata)) {
+      let previousPid: unknown
+      try {
+        previousPid = JSON.parse(await readFile(metadata, 'utf8')).pid
+      } catch {
+        if (existsSync(metadata)) throw new Error('Cannot verify previous app-server release')
+      }
+      if (typeof previousPid === 'number' && Number.isSafeInteger(previousPid) && previousPid > 0) {
+        await ctx.assertProcessGone(previousPid)
+      }
+    }
 
     next = await launchElectron({
       mainEntry: nextCloudMain,
@@ -251,6 +326,13 @@ async function signInAndOpenNextSessions(ctx: NextCloudFixture): Promise<Launche
     const workspaceRow = next.page.locator(
       `[data-testid="next-cloud-workspace"][data-workspace-id="${workspaceId}"]`
     )
+    if (paged) {
+      const pager = next.page.getByTestId('next-cloud-dir-pager')
+      await expect(pager).toHaveAttribute('data-page', '1', { timeout: 25000 })
+      await expect(workspaceRow).toHaveCount(0)
+      await pager.getByRole('button', { name: 'Load more' }).click()
+      await expect(pager).toHaveAttribute('data-page', '2', { timeout: 25000 })
+    }
     await expect(workspaceRow).toBeVisible({ timeout: 25000 })
     await workspaceRow.click()
     const verifyButton = next.page.getByRole('button', { name: 'Verify access' })
@@ -418,7 +500,7 @@ test('desktop next cloud: T2 seeded session history paging and live ownership re
       consoleLines: next.consoleLines
     })
     await verifyNextCloudHistory(next.page, seed)
-    const sent = await verifyNextCloudSend(next.page, ctx, seed)
+    const sent = await verifyNextCloudSend(next.page, ctx, seed, next.app)
     const stopped = await verifyNextCloudStop(next.page, ctx, sent)
     const created = await verifyNextCloudCreate(next.page, ctx, stopped)
     await verifyNextCloudRevocation(next.page, ctx, created)
@@ -433,6 +515,50 @@ test('desktop next cloud: T2 seeded session history paging and live ownership re
     }
   }
 })
+
+for (const view of [
+  'hidden conversation',
+  'idle sessions list',
+  'another directory page'
+] as const) {
+  test(`desktop next cloud: T2 ownership revoked in ${view}`, async () => {
+    await assertCloudBuildStamp()
+    const ctx = await createSelfhostEnv(true)
+    let next: LaunchedDesktop | undefined
+    try {
+      const seed = await seedNextCloudHistory(ctx)
+      const paged = view === 'another directory page'
+      if (paged) expect(await ctx.seedDirectory()).toBe(true)
+      next = await signInAndOpenNextSessions(ctx, paged)
+      if (view === 'hidden conversation') {
+        await verifyHiddenRevocation(next.app, next.page, ctx, seed)
+      } else if (paged) {
+        await verifyPagedRevocation(next.page, ctx, seed)
+      } else {
+        const sessions = next.page.getByTestId('next-cloud-session')
+        await expect(sessions.filter({ hasText: seed.title })).toBeVisible({ timeout: 25000 })
+        await expect(next.page.getByTestId('next-cloud-history')).toHaveCount(0)
+        await ctx.revoke()
+        await expect(next.page.getByTestId('next-cloud-status')).toHaveAttribute(
+          'data-link',
+          'revoked',
+          { timeout: 25000 }
+        )
+        await expect(sessions).toHaveCount(0)
+        await expect(next.page.getByTestId('next-cloud-workspace')).toHaveCount(0)
+      }
+      await assertNoSecretLeak(next.page, [ctx.readyInfo.testAccount.password], next.consoleLines)
+      expect(next.pageErrors).toEqual([])
+      expect(next.reactErrors).toEqual([])
+    } finally {
+      try {
+        await closeLaunched(next, ctx.assertProcessGone)
+      } finally {
+        await ctx.close()
+      }
+    }
+  })
+}
 
 test('desktop next cloud: J4 encrypted T3, read, send, check receipt, stop, revoke', async () => {
   await assertCloudBuildStamp()

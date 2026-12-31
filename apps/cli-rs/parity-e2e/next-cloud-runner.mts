@@ -8,7 +8,7 @@ if (!process.send || !process.connected) throw new Error('Expected a fixture IPC
 
 type Command = {
   id: number;
-  op: 'start' | 'seed' | 'observe' | 'observeCreation' | 'revoke' | 'close'
+  op: 'start' | 'seed' | 'seedDirectory' | 'observe' | 'observeCreation' | 'revoke' | 'close'
     | 'encryptedStart' | 'encryptedAudit' | 'pairingStart' | 'pairingSocket';
   startDaemon?: boolean;
   phase?: 'sent' | 'stopped';
@@ -20,6 +20,7 @@ const abort = new AbortController();
 let server: Promise<MobileSelfhostServer> | undefined;
 let encrypted: ReturnType<typeof import('./next-cloud-encrypted.mts').createEncryptedJourney> | undefined;
 let seed: Promise<NextCloudHistorySeed> | undefined;
+let directory: Promise<void> | undefined;
 let acpBaselineAfterSeed: number | undefined;
 let transfer: Promise<void> | undefined;
 let closing: Promise<void> | undefined;
@@ -83,6 +84,11 @@ async function execute(command: Command) {
     }
     return created;
   }
+  if (command.op === 'seedDirectory' && seed && !transfer) {
+    await seed;
+    await (directory ??= helpers.seedNextCloudDirectory(current));
+    return true;
+  }
   if (command.op === 'observeCreation' && !transfer && typeof command.sessionId === 'string') {
     return helpers.observeNextCloudCreation(current, command.sessionId, acpBaselineAfterSeed ?? 0);
   }
@@ -142,7 +148,7 @@ process.on('message', (message: unknown) => {
   if (!Number.isSafeInteger(id)) return;
   if (op === 'close') return void shutdown(id);
   if (busy || ![
-    'start', 'seed', 'observe', 'observeCreation', 'revoke',
+    'start', 'seed', 'seedDirectory', 'observe', 'observeCreation', 'revoke',
     'encryptedStart', 'encryptedAudit', 'pairingStart', 'pairingSocket',
   ].includes(op)) {
     return void reply({ id, ok: false, error: busy ? 'busy' : 'invalid' });

@@ -69,6 +69,7 @@ export type CloudRequest =
   | { op: 'encryptedOpen'; workspaceId: string; limit?: number }
   | { op: 'encryptedReceive'; workspaceId: string }
   | { op: 'encryptedWait'; workspaceId: string; scopeId: string }
+  | { op: 'sessionsWait'; workspaceId: string; scopeId: string }
   | { op: 'pairStart'; workspaceId: string }
   | { op: 'pairCheck'; workspaceId: string; attemptId: string }
   | { op: 'pairCancel'; workspaceId: string; attemptId: string }
@@ -242,7 +243,7 @@ export type CloudEncryptedScopePage = {
   nextCursor: string | null
 }
 
-export type CloudEncryptedWaitResult = {
+export type CloudListWaitResult = {
   changed: boolean
 }
 
@@ -784,7 +785,7 @@ export function parseCloudEncryptedOpenPage(
   }
 }
 
-export function parseCloudEncryptedWaitResult(raw: unknown): CloudEncryptedWaitResult | null {
+export function parseCloudListWaitResult(raw: unknown): CloudListWaitResult | null {
   if (!isRecord(raw) || typeof raw.changed !== 'boolean') return null
   return { changed: raw.changed }
 }
@@ -882,6 +883,13 @@ export function createCloudRequestGuard() {
 }
 
 export function cloudApi(call: CloudCall) {
+  const listWait =
+    (op: 'encryptedWait' | 'sessionsWait') =>
+    async (workspaceId: string, scopeId: string): Promise<CloudListWaitResult> => {
+      const result = parseCloudListWaitResult(await call<unknown>({ op, workspaceId, scopeId }))
+      if (!result) throw new Error('unconfirmed')
+      return result
+    }
   return {
     async status(): Promise<CloudAccountStatus> {
       return parseCloudAccountStatus(await call<unknown>({ op: 'status' }))
@@ -1018,13 +1026,8 @@ export function cloudApi(call: CloudCall) {
       if (!page) throw new Error('unconfirmed')
       return page
     },
-    async encryptedWait(workspaceId: string, scopeId: string): Promise<CloudEncryptedWaitResult> {
-      const res = parseCloudEncryptedWaitResult(
-        await call<unknown>({ op: 'encryptedWait', workspaceId, scopeId })
-      )
-      if (!res) throw new Error('unconfirmed')
-      return res
-    },
+    encryptedWait: listWait('encryptedWait'),
+    sessionsWait: listWait('sessionsWait'),
     async encryptedReceive(workspaceId: string): Promise<CloudEncryptedReceiveResult> {
       const res = parseCloudEncryptedReceiveResult(
         await call<unknown>({ op: 'encryptedReceive', workspaceId }),

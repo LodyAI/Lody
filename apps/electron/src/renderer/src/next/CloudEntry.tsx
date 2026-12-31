@@ -1,4 +1,13 @@
-import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  StrictMode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react'
+import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { METHOD_CLIENT_EXECUTE } from '@lody/shared/app-server-wire'
 import { AppServerBridgeClient, BridgePortClosedError } from '../app-server-bridge-client'
@@ -40,6 +49,7 @@ import { CloudAccountDetails } from './CloudAccountDetails'
 import { CloudComposer } from './CloudComposer'
 import { CloudCreate } from './CloudCreate'
 import { CloudPairing } from './CloudPairing'
+import { subscribeWindowVisibility } from './window-visibility'
 import {
   CLOUD_PAIR_CANCEL_TIMEOUT_MS,
   CLOUD_PAIR_CHECK_TIMEOUT_MS,
@@ -398,7 +408,7 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
   const busyRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const encryptedScopeRef = useRef<{ workspaceId: string; scopeId: string } | null>(null)
   const waitInFlightRef = useRef<Set<string>>(new Set())
-  const encryptedWaitInFlightRef = useRef<Set<string>>(new Set())
+  const scopeWaitInFlightRef = useRef(new Map<string, Promise<unknown>>())
   // In-memory only: drafts and pending tickets are NEVER written to disk.
   const identityEpochRef = useRef(0)
   const draftsRef = useRef<Map<string, string>>(new Map())
@@ -423,12 +433,13 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
   const [account, setAccount] = useState<CloudAccountStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [scopePaused, setScopePaused] = useState(false)
 
   const dirPageRef = useRef<BoundedListPage<CloudWorkspaceItem>>(emptyBoundedListPage())
   const [dirPage, setDirPage] = useState<BoundedListPage<CloudWorkspaceItem>>(dirPageRef.current)
   const dirLoadingRef = useRef(false)
   const [dirLoading, setDirLoading] = useState(false)
-  const workspaces = dirPage.items
+  const workspaces = scopePaused ? [] : dirPage.items
   const dirCursor = dirPage.nextCursor
   const dirPrevCursor = dirPage.previousCursor
 
@@ -597,6 +608,7 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
   )
 
   const clearScopeState = useCallback(() => {
+    setScopePaused(false)
     scopeIdRef.current = null
     encryptedScopeRef.current = null
     setScopeId(null)
@@ -717,11 +729,19 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
       code: CloudErrorCode,
       opts: { workspaceId: string | null; encrypted: boolean; clearDir?: boolean }
     ) => {
-      if (code !== 'stale') {
+      // A role check can close this scope before the idle wait returns.
+      // The live bridge can still distinguish revocation from a lost port.
+      const closedList =
+        code === 'closed' &&
+        !opts.encrypted &&
+        scopeIdRef.current !== null &&
+        connRef.current !== null
+      if (code !== 'stale' && !closedList) {
         clearAllInMemoryDrafts()
         revokeAndClear(code === 'unauthorized' ? 'revoked' : 'disconnected', code)
         return
       }
+      if (closedList) clearAllInMemoryDrafts()
       const conn = connRef.current
       const prevScope = scopeIdRef.current
       const prevHistory = historyRef.current
@@ -802,18 +822,17 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
         if (!consumed.cursor) return
         requestedCursor = consumed.cursor
         basePage = consumed.page
-        updateDirPage(consumed.page)
       } else {
         basePage = emptyBoundedListPage()
       }
       const token = guardRef.current.nextDirectory()
       setError(null)
       setNotice(null)
-      if (!isEdgeStep) {
-        const activeScope = scopeIdRef.current
-        closeActiveScopeBestEffort(conn.api, activeScope)
-        clearProjection()
-      }
+      // Every directory generation invalidates the previous authority watch.
+      // Returning to its page must never restore that unwatched projection.
+      closeActiveHistoryBestEffort(conn.api, historyRef.current)
+      closeActiveScopeBestEffort(conn.api, scopeIdRef.current)
+      clearProjection()
       setDirLoadingState(true)
       try {
         const page = await conn.api.list({
@@ -855,6 +874,7 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
     },
     [
       clearProjection,
+      closeActiveHistoryBestEffort,
       closeActiveScopeBestEffort,
       handleScopedRevocationOrStale,
       setDirLoadingState,
@@ -939,7 +959,7 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
       historyTokenRef.current = null
       encryptedScopeRef.current = null
       waitInFlightRef.current.clear()
-      encryptedWaitInFlightRef.current.clear()
+      scopeWaitInFlightRef.current.clear()
       closeActiveHistoryBestEffort(active?.api, activeHistory)
       closeActiveScopeBestEffort(active?.api, activeScope)
       active?.dispose()
@@ -1311,6 +1331,7 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
             (item) => item.sessionId
           )
         )
+        return true
       } catch (reason) {
         if (!guardRef.current.isScopeCurrent(token)) return
         const code = normalizeCloudError(reason)
@@ -1528,6 +1549,67 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
     loadHistoryRef.current = loadHistory
   }, [loadHistory])
 
+  // A hidden window cannot keep a rendered page after its last wait stops.
+  // Keep only the scope handle and drafts. Re-read the list, then ask Rust
+  // for a newly authorized tail, never an old edge or a pending mutation.
+  useLayoutEffect(() => {
+    if (!selectedId || !scopeId) return
+    const conn = connRef.current
+    if (!conn) return
+    const guard = guardRef.current
+    let paused: ReturnType<typeof guard.scopeToken> | undefined
+    const suspend = () => {
+      if (scopeIdRef.current !== scopeId || connRef.current !== conn) return
+      paused = guard.nextScope()
+      const previous = historyRef.current
+      cancelBusyRetry()
+      clearHistoryState()
+      closeActiveHistoryBestEffort(conn.api, previous)
+      updateSessionPage(emptyBoundedListPage())
+      setSessionsLoadingState(false)
+      setScopePaused(true)
+    }
+    const resume = async () => {
+      const token = paused
+      paused = undefined
+      if (!token || !guard.isScopeCurrent(token)) return
+      const loaded = await loadSessionsPage('first')
+      if (!guard.isScopeCurrent(token)) return
+      if (!loaded) {
+        guard.nextScope()
+        clearScopeState()
+        closeActiveScopeBestEffort(conn.api, scopeId)
+        return
+      }
+      setScopePaused(false)
+      if (selectedSessionId && historyAvailable) {
+        await loadHistory(selectedId, scopeId, selectedSessionId, 'tail')
+      }
+    }
+    let initial = true
+    const unsubscribe = subscribeWindowVisibility((visible) => {
+      if (visible) void resume()
+      else if (initial) suspend()
+      else flushSync(suspend)
+    })
+    initial = false
+    return unsubscribe
+  }, [
+    cancelBusyRetry,
+    clearHistoryState,
+    clearScopeState,
+    closeActiveHistoryBestEffort,
+    closeActiveScopeBestEffort,
+    historyAvailable,
+    loadHistory,
+    loadSessionsPage,
+    scopeId,
+    selectedId,
+    selectedSessionId,
+    setSessionsLoadingState,
+    updateSessionPage
+  ])
+
   // Keep exactly one outstanding `historyWait` for the currently visible history.
   // Never clear the in-flight key synchronously on React StrictMode cleanup, or a
   // duplicate request hits Rust `try_lock` (`busy`) and kills the observation.
@@ -1651,75 +1733,71 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
     selectedSessionId
   ])
 
-  // Keep a single outstanding `encryptedWait` while the encrypted list is visible.
-  // Repeat only on `changed: false`; on change/stale/error release scope & clear UI.
+  // A plaintext history already renews owner and machine access while it is
+  // visible. The encrypted lease also covers the device, even with a history.
+  // A retired history may still be verifying the scope after a closed or
+  // stale reply. Let that check finish before the list renews the same lease.
+  const watchList =
+    scopeEncrypted ||
+    (!historyId &&
+      !historyLoading &&
+      !sessionsLoading &&
+      (!selectedSessionId || historyError !== null))
   useEffect(() => {
-    if (!selectedId || !scopeId || !scopeEncrypted || linkPhase !== 'connected') {
+    if (!selectedId || !scopeId || !watchList || scopePaused || linkPhase !== 'connected') {
       return
     }
     const conn = connRef.current
     const watchKey = `${selectedId}\0${scopeId}`
-    if (!conn || encryptedWaitInFlightRef.current.has(watchKey)) return
+    if (!conn) return
     let cancelled = false
     const watchWorkspaceId = selectedId
     const watchScopeId = scopeId
     const watchToken = guardRef.current.scopeToken()
-    encryptedWaitInFlightRef.current.add(watchKey)
+    const waits = scopeWaitInFlightRef.current
+
+    const current = () => {
+      if (
+        cancelled ||
+        scopeIdRef.current !== watchScopeId ||
+        !guardRef.current.isScopeCurrent(watchToken)
+      )
+        return false
+      if (!scopeEncrypted) {
+        return !historyRef.current && !historyLoadingRef.current && !sessionsLoadingRef.current
+      }
+      const active = encryptedScopeRef.current
+      return active?.workspaceId === watchWorkspaceId && active.scopeId === watchScopeId
+    }
 
     const observe = async () => {
-      try {
-        while (!cancelled) {
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-            break
+      // Rapid hide/show or a StrictMode remount may leave one bounded wait
+      // for the same scope. Let that call drain without using its result.
+      const previous = waits.get(watchKey)
+      if (previous) await previous.catch(() => undefined)
+      while (current()) {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          break
+        }
+        try {
+          const pending = scopeEncrypted
+            ? conn.api.encryptedWait(watchWorkspaceId, watchScopeId)
+            : conn.api.sessionsWait(watchWorkspaceId, watchScopeId)
+          waits.set(watchKey, pending)
+          const res = await pending.finally(() => {
+            if (waits.get(watchKey) === pending) waits.delete(watchKey)
+          })
+          if (!current()) return
+          if (res.changed && !scopeEncrypted) {
+            // A binding may no longer be visible. Retire old rows before
+            // requesting an authorized first page. Never replay an input.
+            updateSessionPage(emptyBoundedListPage())
+            await loadSessionsPage('first')
+            return
           }
-          const active = encryptedScopeRef.current
-          if (
-            !active ||
-            active.workspaceId !== watchWorkspaceId ||
-            active.scopeId !== watchScopeId ||
-            !guardRef.current.isScopeCurrent(watchToken)
-          ) {
-            break
-          }
-          try {
-            const res = await conn.api.encryptedWait(watchWorkspaceId, watchScopeId)
-            if (cancelled) return
-            const stillActive = encryptedScopeRef.current
-            if (
-              !stillActive ||
-              stillActive.workspaceId !== watchWorkspaceId ||
-              stillActive.scopeId !== watchScopeId ||
-              !guardRef.current.isScopeCurrent(watchToken)
-            ) {
-              return
-            }
-            if (res.changed) {
-              // Unlike `historyWait.changed`, `encryptedWait.changed` may signal
-              // revocation: wipe all drafts/tickets and close the encrypted scope.
-              const activeHistory = historyRef.current
-              guardRef.current.nextScope()
-              clearAllInMemoryDrafts()
-              setEncryptedStatus(null)
-              clearScopeState()
-              closeActiveHistoryBestEffort(conn.api, activeHistory)
-              closeActiveScopeBestEffort(conn.api, watchScopeId)
-              if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
-                await refreshEncryptedStatus(watchWorkspaceId, watchToken, true)
-              }
-              return
-            }
-          } catch (reason) {
-            if (cancelled) return
-            const stillActive = encryptedScopeRef.current
-            if (
-              !stillActive ||
-              stillActive.workspaceId !== watchWorkspaceId ||
-              stillActive.scopeId !== watchScopeId ||
-              !guardRef.current.isScopeCurrent(watchToken)
-            ) {
-              return
-            }
-            const code = normalizeCloudError(reason)
+          if (res.changed) {
+            // Unlike `historyWait.changed`, `encryptedWait.changed` may signal
+            // revocation: wipe all drafts/tickets and close the encrypted scope.
             const activeHistory = historyRef.current
             guardRef.current.nextScope()
             clearAllInMemoryDrafts()
@@ -1727,22 +1805,50 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
             clearScopeState()
             closeActiveHistoryBestEffort(conn.api, activeHistory)
             closeActiveScopeBestEffort(conn.api, watchScopeId)
-            if (code === 'unauthorized') {
-              revokeAndClear('revoked', code)
-            } else {
-              // Keep the original non-unauthorized error (`stale`/`closed`/etc.) and
-              // query `encryptedStatus` so device revocation surfaces `accessLost`/
-              // `missingBinding` instead of hiding behind `disconnected` with null status.
-              setError(code)
-              if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
-                await refreshEncryptedStatus(watchWorkspaceId, watchToken, true)
-              }
+            if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+              await refreshEncryptedStatus(watchWorkspaceId, watchToken, true)
             }
             return
           }
+        } catch (reason) {
+          if (!current()) return
+          const code = normalizeCloudError(reason)
+          if (!scopeEncrypted) {
+            if (isRevocationError(code)) {
+              await handleScopedRevocationOrStale(code, {
+                workspaceId: watchWorkspaceId,
+                encrypted: false
+              })
+            } else {
+              // No proof of continued access. Release the view and keep
+              // unresolved drafts only in memory for a verified reopen.
+              guardRef.current.nextScope()
+              clearScopeState()
+              closeActiveScopeBestEffort(conn.api, watchScopeId)
+              setError(code)
+            }
+            return
+          }
+          const activeHistory = historyRef.current
+          guardRef.current.nextScope()
+          clearAllInMemoryDrafts()
+          setEncryptedStatus(null)
+          clearScopeState()
+          closeActiveHistoryBestEffort(conn.api, activeHistory)
+          closeActiveScopeBestEffort(conn.api, watchScopeId)
+          if (code === 'unauthorized') {
+            revokeAndClear('revoked', code)
+          } else {
+            // Keep the original non-unauthorized error (`stale`/`closed`/etc.) and
+            // query `encryptedStatus` so device revocation surfaces `accessLost`/
+            // `missingBinding` instead of hiding behind `disconnected` with null status.
+            setError(code)
+            if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+              await refreshEncryptedStatus(watchWorkspaceId, watchToken, true)
+            }
+          }
+          return
         }
-      } finally {
-        encryptedWaitInFlightRef.current.delete(watchKey)
       }
     }
 
@@ -1755,12 +1861,17 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
     clearScopeState,
     closeActiveHistoryBestEffort,
     closeActiveScopeBestEffort,
+    handleScopedRevocationOrStale,
     linkPhase,
+    loadSessionsPage,
     refreshEncryptedStatus,
     revokeAndClear,
     scopeEncrypted,
+    scopePaused,
     scopeId,
-    selectedId
+    selectedId,
+    updateSessionPage,
+    watchList
   ])
 
   const handleCloseHistory = useCallback(() => {
@@ -1883,7 +1994,7 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
               void establishConnection(true)
             }}
           />
-          {isVerified && connRef.current?.send ? (
+          {isVerified && !scopePaused && connRef.current?.send ? (
             <CloudAccountDetails
               key={`${identityEpochRef.current}\0${selectedWorkspace?.workspaceId ?? ''}`}
               workspaceId={selectedWorkspace?.workspaceId ?? null}

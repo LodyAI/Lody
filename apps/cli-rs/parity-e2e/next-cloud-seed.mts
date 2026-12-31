@@ -460,12 +460,11 @@ export async function observeNextCloudTurn(
   });
 }
 
-/** Transfer only this disposable ordinary workspace. Keep the original session
- * signed in, so the reader must notice the loss of its owner role itself. */
-export async function transferNextCloudOwnership(server: Server, seed: NextCloudHistorySeed) {
+type Login = { token: string; user: { id: string } };
+
+async function authenticatedOwner(server: Server) {
   const origin = fixtureOrigin(server);
   const { workspaceId, testAccount } = server.readyInfo;
-  assert.equal(seed.workspaceId, workspaceId);
   async function request<T>(path: string, body?: object, token?: string): Promise<T> {
     const response = await fetch(origin + '/api/' + path, {
       method: body ? 'POST' : 'GET',
@@ -480,7 +479,6 @@ export async function transferNextCloudOwnership(server: Server, seed: NextCloud
     assert.equal(response.status, 200, 'Self-host request failed at ' + path);
     return (await response.json()) as T;
   }
-  type Login = { token: string; user: { id: string } };
   const owner = await request<Login>('auth/sign-in/email', {
     email: testAccount.email, password: testAccount.password
   });
@@ -490,6 +488,27 @@ export async function transferNextCloudOwnership(server: Server, seed: NextCloud
     undefined, token
   );
   assert.equal((await role(owner.token)).role, 'owner');
+  return { request, owner, role };
+}
+
+/** These real organizations sort ahead of ws-selfhost- in the directory.
+ * Their creator uses a separate session from the desktop under test. */
+export async function seedNextCloudDirectory(server: Server) {
+  const { request, owner } = await authenticatedOwner(server);
+  for (let i = 0; i < 25; i++) {
+    const item = await request<{ id: string }>('auth/organization/create', {
+      name: 'Directory fixture ' + i, slug: 'directory-fixture-' + i
+    }, owner.token);
+    assert.match(item.id, /^ws-[0-9a-f]{8}$/);
+  }
+}
+
+/** Transfer only this disposable ordinary workspace. Keep the original session
+ * signed in, so the reader must notice the loss of its owner role itself. */
+export async function transferNextCloudOwnership(server: Server, seed: NextCloudHistorySeed) {
+  const { workspaceId } = server.readyInfo;
+  assert.equal(seed.workspaceId, workspaceId);
+  const { request, owner, role } = await authenticatedOwner(server);
   const email = 'second-' + randomUUID() + '@example.invalid';
   const member = await request<Login>('auth/sign-up/email', {
     email, name: 'Synthetic new owner', password: randomUUID()

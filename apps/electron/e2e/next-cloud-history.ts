@@ -1,6 +1,10 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { expect, type Page } from '../../../e2e/node_modules/@playwright/test'
+import {
+  expect,
+  type ElectronApplication,
+  type Page
+} from '../../../e2e/node_modules/@playwright/test'
 import type { NextCloudFixture, NextCloudHistorySeed } from './next-cloud-fixture'
 
 const wait = { timeout: 25000 }
@@ -47,6 +51,39 @@ async function openHistory(page: Page, seed: NextCloudHistorySeed) {
   await expectMessages(page, seed.messages.slice(-pageSize))
   await expect(history).toHaveAttribute('data-history-id', /.+/)
   return history
+}
+
+// Playwright can keep document.visibilityState visible even while the
+// BrowserWindow is hidden. Exercise the actual native events.
+async function whileHidden(app: ElectronApplication, page: Page, run?: () => Promise<void>) {
+  const win = await app.browserWindow(page)
+  try {
+    await win.evaluate((w) => w.hide())
+    await expect.poll(() => win.evaluate((w) => w.isVisible()), wait).toBe(false)
+    await expect(page.getByTestId('next-cloud-message')).toHaveCount(0, wait)
+    await expect(page.getByTestId('next-cloud-session')).toHaveCount(0, wait)
+    await expect(page.getByTestId('next-cloud-composer')).toHaveCount(0, wait)
+    await run?.()
+  } finally {
+    await win.evaluate((w) => w.show()).finally(() => win.dispose())
+  }
+}
+
+export async function verifyHiddenRevocation(
+  app: ElectronApplication,
+  page: Page,
+  fixture: Pick<NextCloudFixture, 'revoke'>,
+  seed: NextCloudHistorySeed
+) {
+  await openHistory(page, seed)
+  const input = page.getByTestId('next-cloud-composer-input')
+  await input.fill('unsubmitted draft')
+  await whileHidden(app, page, () => fixture.revoke())
+  await expect(page.getByTestId('next-cloud-status')).toHaveAttribute('data-link', 'revoked', wait)
+  await expect(page.getByTestId('next-cloud-workspace')).toHaveCount(0)
+  await expect(page.getByTestId('next-cloud-session')).toHaveCount(0)
+  await expect(page.getByTestId('next-cloud-history')).toHaveCount(0)
+  await expect(input).toHaveCount(0)
 }
 
 /** Enter from the real View sessions list. Leave the history open so callers
@@ -165,7 +202,8 @@ async function verifyDelivery(
   before: NextCloudHistorySeed,
   phase: 'sent' | 'stopped',
   prompt: string,
-  response: string
+  response: string,
+  app?: ElectronApplication
 ) {
   // Only the executor knows the actual message IDs. It independently checks
   // one ACP execution and the final Roost state, without replaying the input.
@@ -184,6 +222,14 @@ async function verifyDelivery(
   if (phase === 'sent') {
     await expect(page.locator('html')).toHaveAttribute('data-cloud-reply-dropped', 'true', wait)
     await expect(check).toBeVisible(wait)
+    if (app) {
+      const history = page.getByTestId('next-cloud-history')
+      const beforeHide = await history.getAttribute('data-history-id')
+      await whileHidden(app, page)
+      await expectMessages(page, observed.messages.slice(-pageSize))
+      await expect(history).not.toHaveAttribute('data-history-id', beforeHide!, wait)
+      await expect(check).toBeVisible(wait)
+    }
   } else {
     await expect
       .poll(async () => (await check.isVisible()) || (await input.inputValue()) === '', wait)
@@ -216,13 +262,14 @@ async function verifyDelivery(
 export async function verifyNextCloudSend(
   page: Page,
   fixture: Pick<NextCloudFixture, 'observe'>,
-  seed: NextCloudHistorySeed
+  seed: NextCloudHistorySeed,
+  app: ElectronApplication
 ) {
   const reply = 'Delivered once ' + seed.sessionId.slice(0, 8)
   const prompt = `Cloud message [MARK:cloud-sent-${seed.sessionId}] [SCRIPTED:REPLY:${reply}]`
   await loseSubmitReply(page, seed.sessionId)
   await submitOnce(page, seed, prompt)
-  return verifyDelivery(page, fixture, seed, 'sent', prompt, reply)
+  return verifyDelivery(page, fixture, seed, 'sent', prompt, reply, app)
 }
 
 /** Start a distinct active turn and cancel through the real remote machine
@@ -237,7 +284,26 @@ export async function verifyNextCloudStop(
   await submitOnce(page, sent, prompt)
   await expect.poll(() => existsSync(join(barrier, 'entered')), wait).toBe(true)
   const stop = page.getByTestId('next-cloud-stop')
-  await expect(stop).toBeEnabled(wait)
+  await expect(stop)
+    .toBeEnabled(wait)
+    .catch(async (cause) => {
+      // Keep only UI flags. Even this synthetic page may contain signed-in data.
+      const flags = await page
+        .evaluate(() => {
+          const find = (id: string) => document.querySelector(`[data-testid="next-cloud-${id}"]`)
+          return {
+            connected: find('status')?.getAttribute('data-link') === 'connected',
+            history: !!find('history'),
+            composer: !!find('composer'),
+            pending: !!find('composer')?.hasAttribute('data-pending-state'),
+            refresh: !!find('state-refresh'),
+            stop: !!find('stop'),
+            alert: !!document.querySelector('[role="alert"]')
+          }
+        })
+        .catch(() => null)
+      throw new Error('Active turn stop unavailable ' + JSON.stringify(flags), { cause })
+    })
   await stop.click()
   const stopped = await verifyDelivery(page, fixture, sent, 'stopped', prompt, 'Hold started.')
   expect(existsSync(join(barrier, 'release'))).toBe(false)
@@ -370,10 +436,38 @@ export async function verifyNextCloudRevocation(
   await expect(status).toHaveAttribute('data-account', 'verified', wait)
   await expect(page.getByTestId('next-cloud-workspace')).toHaveCount(0)
   await button('Load workspaces').click()
+  await verifyMemberCannotOpen(page, seed.workspaceId)
+}
+
+/** Return through the old directory cursor after the active owner view lost access. */
+export async function verifyPagedRevocation(
+  page: Page,
+  fixture: Pick<NextCloudFixture, 'revoke'>,
+  seed: NextCloudHistorySeed
+) {
+  const sessions = page.getByTestId('next-cloud-session')
+  await expect(sessions.filter({ hasText: seed.title })).toBeVisible(wait)
+  const pager = page.getByTestId('next-cloud-dir-pager')
+  await pager.getByRole('button', { name: 'Previous' }).click()
+  await expect(pager).toHaveAttribute('data-page', '1', wait)
+  await expect(sessions).toHaveCount(0)
+  await fixture.revoke()
+  await pager.getByRole('button', { name: 'Load more' }).click()
+  await expect(pager).toHaveAttribute('data-page', '2', wait)
+  await expect(sessions).toHaveCount(0)
+  await expect(page.getByText(seed.title, { exact: true })).toHaveCount(0)
+  await expect(page.getByTestId('next-cloud-create-toggle')).toHaveCount(0)
+  await verifyMemberCannotOpen(page, seed.workspaceId)
+}
+
+async function verifyMemberCannotOpen(page: Page, workspaceId: string) {
+  const status = page.getByTestId('next-cloud-status')
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
   const workspace = page.locator(
-    `[data-testid="next-cloud-workspace"][data-workspace-id="${seed.workspaceId}"]`
+    `[data-testid="next-cloud-workspace"][data-workspace-id="${workspaceId}"]`
   )
   await expect(workspace).toBeVisible(wait)
+  await expect(workspace).not.toHaveAttribute('aria-current', 'true')
   await workspace.click()
   await button('Verify access').click()
   await expect(button('Verify access')).toBeEnabled(wait)

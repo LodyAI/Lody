@@ -226,6 +226,7 @@ export async function createNextCloudFixture(options: NextCloudFixtureOptions) {
           },
           options.encrypted ? 90000 : 60000
         ),
+      seedDirectory: () => rpc<boolean>({ op: 'seedDirectory' }, 30000),
       pairingSocket: () => rpc<string>({ op: 'pairingSocket' }, 10000),
       auditEncrypted: async () => {
         const ok = await rpc<boolean>({ op: 'encryptedAudit' }, 30000)
