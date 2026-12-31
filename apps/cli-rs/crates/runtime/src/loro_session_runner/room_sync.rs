@@ -223,6 +223,127 @@ impl LoroSessionRunner {
             .retain(|(ws, sid, _)| !(ws == workspace_id && sid == session_id));
     }
 
+    fn schedule_coalesced_machine_agent_republish(
+        &self,
+        workspace_id: WorkspaceId,
+        expected_mf: String,
+    ) {
+        if self.shutdown_token.is_cancelled() {
+            return;
+        }
+        let ws_key = workspace_id.0.clone();
+        // Fixed 1s coalesce window from the first event; subsequent events do not reset the timer.
+        if !self
+            .agent_republish_coalescing
+            .lock()
+            .insert(ws_key.clone())
+        {
+            return;
+        }
+        let runner = self.clone();
+        let cancel = self.shutdown_token.clone();
+        drop(tokio::spawn(async move {
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    runner.agent_republish_coalescing.lock().remove(&ws_key);
+                    return;
+                }
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            runner.agent_republish_coalescing.lock().remove(&ws_key);
+            if cancel.is_cancelled() {
+                return;
+            }
+            runner
+                .run_machine_agent_republish_step(workspace_id, expected_mf)
+                .await;
+        }));
+    }
+
+    async fn run_machine_agent_republish_step(
+        &self,
+        workspace_id: WorkspaceId,
+        expected_mf: String,
+    ) {
+        if self.shutdown_token.is_cancelled() {
+            return;
+        }
+        let Some(next_delay_ms) = self
+            .execute_single_machine_agent_republish(&workspace_id, &expected_mf)
+            .await
+        else {
+            if let Some(prev) = self
+                .agent_republish_probe_timers
+                .lock()
+                .remove(&workspace_id.0)
+            {
+                prev.abort();
+            }
+            return;
+        };
+        let ws_key = workspace_id.0.clone();
+        let runner = self.clone();
+        let cancel = self.shutdown_token.clone();
+        let ws_key_task = ws_key.clone();
+        let handle = tokio::spawn(async move {
+            let mut delay_ms = next_delay_ms;
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                }
+                if cancel.is_cancelled() {
+                    break;
+                }
+                match runner
+                    .execute_single_machine_agent_republish(&workspace_id, &expected_mf)
+                    .await
+                {
+                    Some(next_ms) => delay_ms = next_ms,
+                    None => break,
+                }
+            }
+            runner
+                .agent_republish_probe_timers
+                .lock()
+                .remove(&ws_key_task);
+        });
+        if let Some(prev) = self
+            .agent_republish_probe_timers
+            .lock()
+            .insert(ws_key, handle.abort_handle())
+        {
+            prev.abort();
+        }
+    }
+
+    async fn execute_single_machine_agent_republish(
+        &self,
+        workspace_id: &WorkspaceId,
+        expected_mf: &str,
+    ) -> Option<u64> {
+        if self.shutdown_token.is_cancelled() {
+            return None;
+        }
+        let dp_a = Arc::clone(&self.data_plane);
+        let ws_a = workspace_id.clone();
+        let Ok(Ok(step)) =
+            tokio::task::spawn_blocking(move || dp_a.republish_machine_agents_scheduled(&ws_a))
+                .await
+        else {
+            return None;
+        };
+        if step.published {
+            self.notify_room(
+                &workspace_id.0,
+                DataPlaneRoom::FlockDoc {
+                    flock_doc_id: expected_mf.to_string(),
+                },
+            );
+        }
+        step.next_timer_ms
+    }
+
     pub(crate) async fn handle_room_changed(&self, workspace_id: WorkspaceId, room: DataPlaneRoom) {
         if self.shutdown_token.is_cancelled() {
             return;
@@ -247,22 +368,10 @@ impl LoroSessionRunner {
                             },
                         );
                     }
-                    {
-                        let dp_a = Arc::clone(&self.data_plane);
-                        let ws_a = workspace_id.clone();
-                        if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
-                            dp_a.republish_machine_agents(&ws_a)
-                        })
-                        .await
-                        {
-                            self.notify_room(
-                                &workspace_id.0,
-                                DataPlaneRoom::FlockDoc {
-                                    flock_doc_id: expected_mf,
-                                },
-                            );
-                        }
-                    }
+                    self.schedule_coalesced_machine_agent_republish(
+                        workspace_id.clone(),
+                        expected_mf,
+                    );
                     process_delete_local_project_commands(self, &workspace_id).await;
                     {
                         let deps_p = Arc::clone(&self.deps);

@@ -19,8 +19,7 @@ is changed, because the invariants below bind those modules and their callers.
   1. Valid V3 `credentials.json` (`machine.machineId`)
   2. Persisted `machine-id` file (empty/whitespace files are treated as corrupt and repaired)
   3. Host-fingerprint-verified backup anchor
-  4. Deterministic HMAC-SHA256 UUIDv5 (`namespace` + OS user + raw hardware ID)
-  5. Random `crypto.randomUUID()` fallback
+  4. Random `crypto.randomUUID()` (UUIDv4) fallback
 - Electron main's local file and HTML preview gate (`readLocalMachineId` in
   `apps/electron/src/main/services/local-machine-identity.ts`) reads steps 1–2 read-only and
   never creates either file. Local-only profiles have no `credentials.json`, so step 2 is
@@ -28,10 +27,12 @@ is changed, because the invariants below bind those modules and their callers.
 
 ## Host anchor isolation and migration safety
 
-- Host anchor reads/writes and hardware-backed deterministic derivation apply ONLY to the
-  default installation data directory (`LODY_DATA_DIR` unset and resolved directory equals
-  `getLodyDataDir()`). Custom `LODY_DATA_DIR` invocations never read or modify the user's
-  host anchor.
+- Host anchor reads/writes apply ONLY to the default installation data directory
+  (`LODY_DATA_DIR` unset and resolved directory equals `getLodyDataDir()`). Custom
+  `LODY_DATA_DIR` invocations never read or modify the user's host anchor.
+- When no matching host anchor exists (including fresh installations, full state wipes, or
+  cloned images/containers sharing `/etc/machine-id` and OS username), the CLI generates a
+  fresh random UUIDv4 instead of deriving a deterministic ID from hardware/OS fields.
 - The anchor stores `sha256(platform + rawHardwareId)` as `hostFingerprintHash`, never the
   raw hardware ID. When an anchor's fingerprint does not match the current host (for example,
   a copied home directory or Migration Assistant restore), the anchor is rejected so cloned

@@ -234,7 +234,7 @@ import {
   getBoundMachineAgentStore,
   openMachineAgentRows,
 } from '@/lib/machine-agent-rows';
-import type { MachineAgentStore } from '@/lib/machine-agent-store';
+import { MachineAgentPublishBreaker, type MachineAgentStore } from '@/lib/machine-agent-store';
 import { installCliHttpGlobalDispatcher } from '@/utils/http-transport';
 import { DocumentReadDeadline } from '@/utils/document-read';
 import { createCliStreamsTransport } from './streams-transport';
@@ -4726,8 +4726,19 @@ export class LoroDocumentManager {
     return agentConfigId;
   }
 
+  private machineAgentPublishBreaker: MachineAgentPublishBreaker | null = null;
+
   /** Daemon only: this process alone owns the machine's Agents and publishes them. */
   attachMachineAgentStore(store: MachineAgentStore): void {
+    this.machineAgentPublishBreaker?.cleanUp();
+    this.machineAgentPublishBreaker = new MachineAgentPublishBreaker({
+      workspaceId: this.workspaceId,
+      machineId: store.machineId,
+      logger: this.logger,
+      onScheduledCheck: () => {
+        void this.publishMachineAgents({ fromTimer: true });
+      },
+    });
     bindMachineAgentStore(this.repo, store);
     store.onChange(() => {
       void this.publishMachineAgents();
@@ -4739,14 +4750,20 @@ export class LoroDocumentManager {
   }
 
   /** Runs after every store change and whenever someone else changed the published rows. */
-  async publishMachineAgents(): Promise<void> {
+  async publishMachineAgents(options: { readonly fromTimer?: boolean } = {}): Promise<void> {
     const store = this.getMachineAgentStore();
     if (!store || this.cleaningUp) return;
     try {
       const handle = await this.repo.openFlockDoc(
         getMachineFlockDocId(this.workspaceId, store.machineId)
       );
-      if (this.cleaningUp || !store.publish(handle.flock)) return;
+      if (this.cleaningUp) return;
+      const breaker = this.machineAgentPublishBreaker;
+      // Plan + breaker decision + write run synchronously with no `await` in between.
+      const changed = breaker
+        ? breaker.runPlan(store, handle.flock, store.planPublish(handle.flock), options)
+        : store.publish(handle.flock);
+      if (!changed) return;
       await this.repo.flush();
       this.markMachineFlockDocDirty(store.machineId, { reason: 'machine-agents-publish' });
     } catch (error) {
@@ -5171,6 +5188,8 @@ export class LoroDocumentManager {
     }
     this.detachMachineFlockMetaRoomSyncedListener?.();
     this.detachMachineFlockMetaRoomSyncedListener = null;
+    this.machineAgentPublishBreaker?.cleanUp();
+    this.machineAgentPublishBreaker = null;
     await this.sqliteRepoMaintenance?.close();
     await this.machineFlockSync.cleanUp();
     await this.connectionRecovery.cleanUp();
