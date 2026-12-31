@@ -70,6 +70,28 @@ pub trait AgentSessionHandle: Send + Sync {
     /// Attempts to inject live steering guidance into an in-flight turn.
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict>;
 
+    /// Attempts to inject structured steering content blocks into an in-flight turn.
+    fn steer_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<SteerVerdict> {
+        if blocks.is_empty() {
+            return self.steer("");
+        }
+        if blocks
+            .iter()
+            .all(|b| matches!(b, AcpPromptBlock::Text { .. }))
+        {
+            let joined = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    AcpPromptBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return self.steer(&joined);
+        }
+        Ok(SteerVerdict::NotApplied)
+    }
+
     /// Steering configuration policy advertised by this session, if steering is supported.
     fn steer_config_policy(&self) -> Option<SteerConfigPolicy> {
         Some(SteerConfigPolicy::Apply)
@@ -141,6 +163,10 @@ impl AgentSessionHandle for StdioAcpSession {
 
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict> {
         <Self as AcpSessionPort>::steer(self, prompt_text)
+    }
+
+    fn steer_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<SteerVerdict> {
+        <Self as AcpSessionPort>::steer_blocks(self, blocks)
     }
 
     fn steer_config_policy(&self) -> Option<SteerConfigPolicy> {

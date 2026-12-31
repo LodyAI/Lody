@@ -924,6 +924,28 @@ pub trait AcpSessionPort: Send + Sync {
         self.send_prompt_blocks(blocks)
     }
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict>;
+    fn steer_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<SteerVerdict> {
+        if blocks.is_empty() {
+            return self.steer("");
+        }
+        if blocks
+            .iter()
+            .all(|b| matches!(b, AcpPromptBlock::Text { .. }))
+        {
+            let joined = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    AcpPromptBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return self.steer(&joined);
+        }
+        // Fail closed so non-block-capable stubs promote the turn (with attachments intact)
+        // instead of silently dropping image/resource_link blocks.
+        Ok(SteerVerdict::NotApplied)
+    }
     /// Steering configuration policy for this session, or `None` when acknowledged steer is
     /// unsupported.
     ///

@@ -1284,7 +1284,77 @@ impl StdioAcpSession {
         }
     }
 
+    fn encode_prompt_blocks(&self, blocks: &[AcpPromptBlock]) -> Vec<Value> {
+        let prompt_items: Vec<Value> = if blocks.is_empty() {
+            vec![json!({ "type": "text", "text": "" })]
+        } else {
+            blocks
+                .iter()
+                .map(|block| match block {
+                    AcpPromptBlock::Text { text } => json!({
+                        "type": "text",
+                        "text": text,
+                    }),
+                    AcpPromptBlock::Image { data, mime_type } => json!({
+                        "type": "image",
+                        "data": data,
+                        // Self-heal legacy/external image blocks before crossing the ACP wire.
+                        "mimeType": lody_ports::SessionImageMime::heal_from_base64(
+                            data,
+                            Some(mime_type.as_str()),
+                        ),
+                    }),
+                    AcpPromptBlock::ResourceLink {
+                        uri,
+                        name,
+                        mime_type,
+                        size,
+                        title,
+                        description,
+                    } => {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("type".to_string(), json!("resource_link"));
+                        obj.insert("uri".to_string(), json!(uri));
+                        obj.insert("name".to_string(), json!(name));
+                        if let Some(mime_type) = mime_type {
+                            obj.insert("mimeType".to_string(), json!(mime_type));
+                        }
+                        if let Some(size) = size {
+                            obj.insert("size".to_string(), json!(size));
+                        }
+                        if let Some(title) = title {
+                            obj.insert("title".to_string(), json!(title));
+                        }
+                        if let Some(description) = description {
+                            obj.insert("description".to_string(), json!(description));
+                        }
+                        Value::Object(obj)
+                    }
+                })
+                .collect()
+        };
+        let st = self.rpc.state.lock();
+        if st.protocol_version() == Some(AcpProtocolVersion::V2) && st.prompt_skill_block {
+            router::expand_leading_slash_skill_blocks(
+                &prompt_items,
+                &st.router_obs.available_commands,
+            )
+        } else {
+            prompt_items
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn steer_internal(&self, prompt_text: &str) -> Result<SteerVerdict, AcpFailure> {
+        self.steer_blocks_internal(&[AcpPromptBlock::Text {
+            text: prompt_text.to_string(),
+        }])
+    }
+
+    pub(crate) fn steer_blocks_internal(
+        &self,
+        blocks: &[AcpPromptBlock],
+    ) -> Result<SteerVerdict, AcpFailure> {
         if self.protocol_version == AcpProtocolVersion::V2 {
             let is_in_turn = {
                 let mut st = self.rpc.state.lock();
@@ -1297,6 +1367,7 @@ impl StdioAcpSession {
             if !is_in_turn {
                 return Ok(SteerVerdict::NotApplied);
             }
+            let prompt_items = self.encode_prompt_blocks(blocks);
             let req_id = self.rpc.allocate_id();
             let idempotency_key = format!("v2-steer-{}-{req_id}", self.rpc.supervisor.pid());
             let mut res = self.rpc.call_blocking_with_phase(
@@ -1304,7 +1375,7 @@ impl StdioAcpSession {
                 "session/prompt",
                 json!({
                     "sessionId": self.acp_session_id,
-                    "prompt": [{ "type": "text", "text": prompt_text }],
+                    "prompt": prompt_items,
                     "idempotencyKey": idempotency_key,
                     "steer": true,
                 }),
@@ -1320,7 +1391,7 @@ impl StdioAcpSession {
                     "session/prompt",
                     json!({
                         "sessionId": self.acp_session_id,
-                        "prompt": [{ "type": "text", "text": prompt_text }],
+                        "prompt": prompt_items,
                         "steer": true,
                     }),
                     STEER_WAIT_TIMEOUT,
@@ -1344,6 +1415,7 @@ impl StdioAcpSession {
             return Ok(SteerVerdict::NotApplied);
         };
 
+        let prompt_items = self.encode_prompt_blocks(blocks);
         let req_id = self.rpc.allocate_id();
         let steer_id = format!("steer-{}-{req_id}", self.rpc.supervisor.pid());
         let (verdict_tx, verdict_rx) = mpsc::channel();
@@ -1356,7 +1428,7 @@ impl StdioAcpSession {
                 "method": method,
                 "params": {
                     "sessionId": self.acp_session_id,
-                    "prompt": [{ "type": "text", "text": prompt_text }],
+                    "prompt": prompt_items,
                     "steerId": steer_id,
                 }
             }),
@@ -1372,7 +1444,7 @@ impl StdioAcpSession {
                     "method": "session/prompt",
                     "params": {
                         "sessionId": self.acp_session_id,
-                        "prompt": [{ "type": "text", "text": prompt_text }],
+                        "prompt": prompt_items,
                         "_meta": Value::Object(meta),
                     }
                 })
@@ -1808,65 +1880,7 @@ impl AcpSessionPort for StdioAcpSession {
         meta: Option<&Value>,
     ) -> PortResult<()> {
         let req_id = self.rpc.allocate_id();
-        let prompt_items: Vec<Value> = if blocks.is_empty() {
-            vec![json!({ "type": "text", "text": "" })]
-        } else {
-            blocks
-                .iter()
-                .map(|block| match block {
-                    AcpPromptBlock::Text { text } => json!({
-                        "type": "text",
-                        "text": text,
-                    }),
-                    AcpPromptBlock::Image { data, mime_type } => json!({
-                        "type": "image",
-                        "data": data,
-                        // Self-heal legacy/external image blocks before crossing the ACP wire.
-                        "mimeType": lody_ports::SessionImageMime::heal_from_base64(
-                            data,
-                            Some(mime_type.as_str()),
-                        ),
-                    }),
-                    AcpPromptBlock::ResourceLink {
-                        uri,
-                        name,
-                        mime_type,
-                        size,
-                        title,
-                        description,
-                    } => {
-                        let mut obj = serde_json::Map::new();
-                        obj.insert("type".to_string(), json!("resource_link"));
-                        obj.insert("uri".to_string(), json!(uri));
-                        obj.insert("name".to_string(), json!(name));
-                        if let Some(mime_type) = mime_type {
-                            obj.insert("mimeType".to_string(), json!(mime_type));
-                        }
-                        if let Some(size) = size {
-                            obj.insert("size".to_string(), json!(size));
-                        }
-                        if let Some(title) = title {
-                            obj.insert("title".to_string(), json!(title));
-                        }
-                        if let Some(description) = description {
-                            obj.insert("description".to_string(), json!(description));
-                        }
-                        Value::Object(obj)
-                    }
-                })
-                .collect()
-        };
-        let prompt_items = {
-            let st = self.rpc.state.lock();
-            if st.protocol_version() == Some(AcpProtocolVersion::V2) && st.prompt_skill_block {
-                router::expand_leading_slash_skill_blocks(
-                    &prompt_items,
-                    &st.router_obs.available_commands,
-                )
-            } else {
-                prompt_items
-            }
-        };
+        let prompt_items = self.encode_prompt_blocks(blocks);
         let mut params = serde_json::Map::new();
         params.insert("sessionId".to_string(), json!(self.acp_session_id));
         params.insert("prompt".to_string(), json!(prompt_items));
@@ -1923,7 +1937,13 @@ impl AcpSessionPort for StdioAcpSession {
     }
 
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict> {
-        match self.steer_internal(prompt_text) {
+        self.steer_blocks(&[AcpPromptBlock::Text {
+            text: prompt_text.to_string(),
+        }])
+    }
+
+    fn steer_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<SteerVerdict> {
+        match self.steer_blocks_internal(blocks) {
             Ok(verdict) => Ok(verdict),
             Err(
                 AcpFailure::ProcessCrashed { .. }
@@ -2034,3 +2054,165 @@ impl AcpSessionPort for StdioAcpSession {
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod steer_blocks_wire_tests {
+    use super::*;
+
+    struct NoopSink;
+    impl AcpEventSink for NoopSink {
+        fn on_acp_event(&self, _: AcpInboundEvent) {}
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn steer_blocks_serializes_image_and_text_onto_v1_and_v2_wire_payloads() {
+        for is_v2 in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let log_file = dir.path().join("steer.json");
+            let script_path = dir.path().join("fake-steer-peer.mjs");
+            let init_result = if is_v2 {
+                r#"{
+                    protocolVersion: 2,
+                    info: { name: "fake-steer-v2", version: "1.0" },
+                    capabilities: { session: {} }
+                }"#
+            } else {
+                r#"{
+                    protocolVersion: 1,
+                    agentCapabilities: {
+                        _meta: {
+                            lody: {
+                                steering: {
+                                    version: 1,
+                                    upstreamTurn: "same",
+                                    configPolicy: "active",
+                                    transport: "request"
+                                }
+                            }
+                        }
+                    }
+                }"#
+            };
+            let script = format!(
+                r#"
+import fs from "node:fs";
+import readline from "node:readline";
+const logFile = {log_file};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {init_result}
+    }}) + "\n");
+  }} else if (msg.method === "session/new") {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{ sessionId: "sess-steer-blocks" }}
+    }}) + "\n");
+  }} else if (msg.method === "session/prompt" && msg.params?.steer === true) {{
+    fs.writeFileSync(logFile, JSON.stringify(msg));
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{ messageId: "steer-msg-1" }}
+    }}) + "\n");
+  }} else if (msg.method === "session/prompt") {{
+    // Hold initial prompt open while steer arrives.
+  }} else if (msg.method === "_lody/session/steer" || msg.method === "ai.lody/steer" || msg.method === "session/steer") {{
+    fs.writeFileSync(logFile, JSON.stringify(msg));
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{ outcome: "injected" }}
+    }}) + "\n");
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: "2.0",
+      method: "_lody/session/steer_applied",
+      params: {{
+        sessionId: msg.params.sessionId,
+        steerId: msg.params.steerId
+      }}
+    }}) + "\n");
+  }}
+}});
+"#,
+                log_file = serde_json::to_string(&log_file.to_string_lossy().to_string())
+                    .expect("serialize log path"),
+                init_result = init_result,
+            );
+            std::fs::write(&script_path, script).expect("write script");
+
+            let session = StdioAcpSession::spawn(
+                &AcpSpawnSpec {
+                    adapter_id: "fake-steer".to_string(),
+                    command: std::path::PathBuf::from("node"),
+                    args: vec![script_path.to_string_lossy().to_string()],
+                    cwd: dir.path().to_path_buf(),
+                    env: std::collections::BTreeMap::new(),
+                    mcp_mounts: Vec::new(),
+                    resume_session_id: None,
+                    session_config: None,
+                },
+                Arc::new(NoopSink),
+                Duration::from_secs(10),
+            )
+            .expect("spawn fake steer peer");
+
+            AcpSessionPort::send_prompt(&session, "initial").expect("start prompt");
+            let png_b64 = "iVBORw0KGgo=";
+            let verdict = AcpSessionPort::steer_blocks(
+                &session,
+                &[
+                    AcpPromptBlock::Image {
+                        data: png_b64.to_string(),
+                        mime_type: "image/jpeg".to_string(),
+                    },
+                    AcpPromptBlock::Text {
+                        text: "look at this screenshot".to_string(),
+                    },
+                    AcpPromptBlock::ResourceLink {
+                        uri: "file:///tmp/report.txt".to_string(),
+                        name: "report.txt".to_string(),
+                        mime_type: Some("text/plain".to_string()),
+                        size: Some(42),
+                        title: None,
+                        description: None,
+                    },
+                ],
+            )
+            .expect("steer_blocks");
+            assert_eq!(verdict, SteerVerdict::Applied, "is_v2={is_v2}");
+            drop(session.terminate());
+
+            let wire: Value =
+                serde_json::from_str(&std::fs::read_to_string(&log_file).expect("read log"))
+                    .expect("parse wire json");
+            if is_v2 {
+                assert_eq!(wire["method"], "session/prompt");
+                assert_eq!(wire["params"]["steer"], true);
+            } else {
+                assert_eq!(wire["method"], "_lody/session/steer");
+            }
+            assert_eq!(wire["params"]["sessionId"], "sess-steer-blocks");
+            let prompt = wire["params"]["prompt"].as_array().expect("prompt array");
+            assert_eq!(prompt.len(), 3, "wire={wire}");
+            assert_eq!(prompt[0]["type"], "image");
+            assert_eq!(prompt[0]["data"], png_b64);
+            // Image MIME must be healed from PNG magic bytes.
+            assert_eq!(prompt[0]["mimeType"], "image/png");
+            assert_eq!(prompt[1]["type"], "text");
+            assert_eq!(prompt[1]["text"], "look at this screenshot");
+            assert_eq!(prompt[2]["type"], "resource_link");
+            assert_eq!(prompt[2]["uri"], "file:///tmp/report.txt");
+            assert_eq!(prompt[2]["name"], "report.txt");
+            assert_eq!(prompt[2]["mimeType"], "text/plain");
+            assert_eq!(prompt[2]["size"], 42);
+        }
+    }
+}

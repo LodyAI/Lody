@@ -32,16 +32,6 @@ struct Session<'a> {
     config: Value,
 }
 
-fn is_text_only_quote_block(blocks: &[Value]) -> bool {
-    blocks.len() == 1
-        && blocks[0].get("type").and_then(Value::as_str) == Some("text")
-        && blocks[0].get("spans").is_some_and(Value::is_array)
-        && blocks[0].as_object().is_some_and(|obj| {
-            obj.keys()
-                .all(|k| matches!(k.as_str(), "type" | "text" | "spans"))
-        })
-}
-
 fn validate_text_spans(text: &str, raw_spans: &Value) -> PortResult<()> {
     let Some(spans) = raw_spans.as_array() else {
         return Err(PortError::new(
@@ -471,9 +461,6 @@ impl LocalRoostSubmission<'_> {
         text: String,
         expected: TurnId,
     ) -> PortResult<bool> {
-        if !self.blocks.is_empty() && !is_text_only_quote_block(&self.blocks) {
-            return Err(PortError::capability_unavailable("steer with attachments"));
-        }
         let mut submission = self;
         let frozen = submission.frozen.take();
         let blocks = std::mem::take(&mut submission.blocks);
@@ -483,7 +470,10 @@ impl LocalRoostSubmission<'_> {
                 else {
                     return Ok(None);
                 };
-                if text.trim().is_empty() || input.0.trim().is_empty() || input.0 == expected.0 {
+                if (text.trim().is_empty() && blocks.is_empty())
+                    || input.0.trim().is_empty()
+                    || input.0 == expected.0
+                {
                     return Err(PortError::new(PortErrorKind::InvalidInput, "invalid steer"));
                 }
                 if s.op(&input.0, LocalQueueOp::Lookup { expected: None })?
@@ -719,6 +709,7 @@ mod tests {
             Arc<dyn AcpEventSink>,
         ),
         Steer(String),
+        SteerBlocks(Vec<AcpPromptBlock>),
         Cancel,
     }
 
@@ -788,6 +779,33 @@ mod tests {
                 "uncertain" => SteerVerdict::Unknown,
                 "follow up" => SteerVerdict::NotApplied,
                 _ => SteerVerdict::Applied,
+            })
+        }
+        fn steer_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<SteerVerdict> {
+            if blocks
+                .iter()
+                .all(|b| matches!(b, AcpPromptBlock::Text { .. }))
+            {
+                let joined = blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        AcpPromptBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return self.steer(&joined);
+            }
+            self.0
+                .send(Event::SteerBlocks(blocks.to_vec()))
+                .map_err(|_| unconfirmed())?;
+            let promote = blocks
+                .iter()
+                .any(|b| matches!(b, AcpPromptBlock::Text { text } if text.contains("promote")));
+            Ok(if promote {
+                SteerVerdict::NotApplied
+            } else {
+                SteerVerdict::Applied
             })
         }
         fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
@@ -1228,20 +1246,6 @@ mod tests {
         assert!(
             offer()
                 .await
-                .bind_local_input(config.clone(), blocks.clone())
-                .steer(
-                    &caller,
-                    &machine,
-                    TurnId("not-steer".into()),
-                    "please".into(),
-                    first
-                )
-                .await
-                .is_err()
-        );
-        assert!(
-            offer()
-                .await
                 .bind_local_input(config.clone(), blocks)
                 .enqueue(
                     &caller,
@@ -1306,8 +1310,234 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_roost_steer_with_attachments_and_attachment_only_deliver_and_promote_intact()
+    -> PortResult<()> {
+        use lody_ports::{
+            LocalImageSource, PrepareAttachmentRequest, PrepareLocalImageRequest,
+            SessionAttachmentPort,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let Setup {
+            runtime,
+            ws,
+            machine,
+            sid,
+            caller,
+            hub,
+            mut events,
+        } = setup(&dir)?;
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[(
+                &["m", "machine-machine", "ownerUserId"],
+                &json!("local:owner"),
+            )],
+        )?;
+        let config = runtime.local_roost_input_config(&caller, &machine, &ws, &sid, true)?;
+        let image = runtime
+            .attachments
+            .prepare_local_image(&PrepareLocalImageRequest {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                image_id: "steer-img".into(),
+                source: LocalImageSource::Base64 {
+                    base64: "iVBORw0KGgo=".into(),
+                },
+                file_name: "steer.png".into(),
+                mime_type: "image/png".into(),
+            })?;
+        let mut image = json!(image);
+        image["type"] = json!("image");
+        let original = dir.path().join("notes.txt");
+        std::fs::write(&original, b"steer bytes").unwrap();
+        let file = json!(
+            runtime
+                .attachments
+                .prepare_attachment(&PrepareAttachmentRequest {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    path: original.clone(),
+                    kind: "file".into(),
+                    file_name: "notes.txt".into(),
+                    mime_type: "text/plain".into(),
+                })?
+        );
+        std::fs::remove_file(original).unwrap();
+        let blocks = vec![image.clone(), file.clone()];
+        let offer = || runtime.local_roost_submission(&ws, &sid);
+        let first = TurnId("turn-steer-base".into());
+        offer()
+            .await
+            .send(&caller, &machine, &first, "start")
+            .await?;
+        let Event::Prompt(text, sink) = next(&mut events).await else {
+            panic!("initial prompt must run")
+        };
+        assert!(text.contains("start"));
+
+        // 1) Text + image + file attachment steer delivers all blocks and persists items + inputBlocks.
+        assert!(
+            offer()
+                .await
+                .bind_local_input(config.clone(), blocks.clone())
+                .steer(
+                    &caller,
+                    &machine,
+                    TurnId("steer-mixed".into()),
+                    "check this image".into(),
+                    first.clone(),
+                )
+                .await?
+        );
+        let Event::SteerBlocks(delivered) = next(&mut events).await else {
+            panic!("mixed attachment steer must call steer_blocks");
+        };
+        assert!(
+            delivered
+                .iter()
+                .any(|b| matches!(b, AcpPromptBlock::Image { data, .. } if data == "iVBORw0KGgo="))
+        );
+        assert!(
+            delivered
+                .iter()
+                .any(|b| matches!(b, AcpPromptBlock::ResourceLink { name, .. } if name == "notes.txt"))
+        );
+        assert!(
+            delivered
+                .iter()
+                .any(|b| matches!(b, AcpPromptBlock::Text { text } if text.contains("check this image")))
+        );
+
+        // 2) Attachment-only steer (empty text, non-empty blocks) also succeeds.
+        assert!(
+            offer()
+                .await
+                .bind_local_input(config.clone(), blocks.clone())
+                .steer(
+                    &caller,
+                    &machine,
+                    TurnId("steer-media-only".into()),
+                    String::new(),
+                    first.clone(),
+                )
+                .await?
+        );
+        let Event::SteerBlocks(delivered) = next(&mut events).await else {
+            panic!("attachment-only steer must call steer_blocks");
+        };
+        assert!(
+            delivered
+                .iter()
+                .any(|b| matches!(b, AcpPromptBlock::Image { data, .. } if data == "iVBORw0KGgo="))
+        );
+        assert!(
+            delivered
+                .iter()
+                .any(|b| matches!(b, AcpPromptBlock::ResourceLink { name, .. } if name == "notes.txt"))
+        );
+
+        // 3) Empty text AND empty blocks is still rejected as InvalidInput.
+        let empty_err = offer()
+            .await
+            .steer(
+                &caller,
+                &machine,
+                TurnId("steer-empty".into()),
+                "   ".into(),
+                first.clone(),
+            )
+            .await
+            .expect_err("empty text and empty blocks must fail");
+        assert_eq!(empty_err.kind, PortErrorKind::InvalidInput);
+
+        // 4) NotApplied attachment steer promotes with attachments intact.
+        assert!(
+            offer()
+                .await
+                .bind_local_input(config, blocks.clone())
+                .steer(
+                    &caller,
+                    &machine,
+                    TurnId("steer-promote".into()),
+                    "please promote".into(),
+                    first,
+                )
+                .await?
+        );
+        assert!(matches!(next(&mut events).await, Event::SteerBlocks(_)));
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        let Event::Media(promoted, _, sink) = next(&mut events).await else {
+            panic!("NotApplied attachment steer must promote with attachments intact");
+        };
+        assert!(
+            promoted
+                .iter()
+                .any(|b| matches!(b, AcpPromptBlock::Image { data, .. } if data == "iVBORw0KGgo="))
+        );
+        assert!(
+            promoted
+                .iter()
+                .any(|b| matches!(b, AcpPromptBlock::ResourceLink { name, .. } if name == "notes.txt"))
+        );
+        let mut active = runtime
+            .loro_runner
+            .as_ref()
+            .unwrap()
+            .slot_for(&ws, &sid.0)
+            .lock()
+            .drain_active_tx
+            .subscribe();
+        sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "promoted reply".into(),
+        });
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        timeout(
+            Duration::from_secs(10),
+            active.wait_for(|running| !*running),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let history = hub.roost_read_raw_entries(&ws, &sid.0)?;
+        let mixed = history
+            .iter()
+            .find(|e| e["id"] == "steer-mixed")
+            .expect("persisted mixed steer");
+        assert_eq!(mixed["inputConfig"]["_lodyDeliveryKind"], "steer");
+        assert_eq!(mixed["items"][1], image);
+        assert_eq!(mixed["items"][2], file);
+        assert_eq!(mixed["inputConfig"]["inputBlocks"][1], image);
+        assert_eq!(mixed["inputConfig"]["inputBlocks"][2], file);
+
+        let media_only = history
+            .iter()
+            .find(|e| e["id"] == "steer-media-only")
+            .expect("persisted attachment-only steer");
+        assert_eq!(media_only["inputConfig"]["_lodyDeliveryKind"], "steer");
+        assert_eq!(media_only["items"], json!([image, file]));
+        assert_eq!(media_only["inputConfig"]["inputBlocks"], json!([image, file]));
+
+        let promoted_row = history
+            .iter()
+            .find(|e| e["id"] == "steer-promote")
+            .expect("persisted promoted steer");
+        assert_eq!(promoted_row["status"], "handled");
+        assert_eq!(promoted_row["items"][1], image);
+        assert_eq!(promoted_row["items"][2], file);
+
+        runtime.shutdown().await;
+        Ok(())
+    }
+
     #[test]
-    fn bind_accepts_verified_leading_text_block_with_spans_and_gates_steer() {
+    fn bind_accepts_verified_leading_text_block_with_spans() {
         let base = json!({ "modelId": "m1" });
         let composed = "Check:\n\n> quoted";
         let end_u16 = composed.encode_utf16().count();
@@ -1337,25 +1567,6 @@ mod tests {
             bound["inputBlocks"],
             json!([text_block.clone(), img.clone()])
         );
-        assert!(!is_text_only_quote_block(&[
-            text_block.clone(),
-            img.clone()
-        ]));
-
-        // Single text+spans block is permitted for steer; media, legacy `textSpans`, or extra fields are blocked.
-        assert!(is_text_only_quote_block(std::slice::from_ref(&text_block)));
-        assert!(!is_text_only_quote_block(std::slice::from_ref(&img)));
-        assert!(!is_text_only_quote_block(&[json!({
-            "type": "text",
-            "text": composed,
-            "textSpans": []
-        })]));
-        assert!(!is_text_only_quote_block(&[json!({
-            "type": "text",
-            "text": composed,
-            "spans": [],
-            "extra": true
-        })]));
 
         // Mismatched leading text or out-of-range span fails closed.
         let wrong_text = json!({ "type": "text", "text": "other", "spans": [] });

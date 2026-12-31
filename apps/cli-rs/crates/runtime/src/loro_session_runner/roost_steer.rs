@@ -6,8 +6,8 @@ use lody_kernel::{
     turn_id_matches_target,
 };
 use lody_ports::{
-    DataPlaneRoom, LoroMetaSessionInfo, LoroPendingUserTurn, PortError, PortErrorKind, PortResult,
-    SteerVerdict, WorkspaceId,
+    AcpPromptBlock, DataPlaneRoom, LoroMetaSessionInfo, LoroPendingUserTurn, PortError,
+    PortErrorKind, PortResult, SteerVerdict, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Map, Value, json};
@@ -45,15 +45,118 @@ impl LoroSessionRunner {
         session_id: &str,
         invocation: FrozenTurnInvocation,
     ) -> PortResult<SteerVerdict> {
-        self.steer_session_targeted(workspace_id, session_id, invocation, None)
+        self.steer_session_targeted(workspace_id, session_id, invocation, None, None)
             .await
     }
+
+    async fn resolve_steer_prompt_blocks(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        meta: Option<&LoroMetaSessionInfo>,
+        turn: &LoroPendingUserTurn,
+    ) -> PortResult<Option<Vec<AcpPromptBlock>>> {
+        if turn.input_blocks.is_empty() {
+            return Ok(None);
+        }
+        let workspace_encrypted = self.is_workspace_encrypted(workspace_id);
+        let cwd = self
+            .existing_targets(workspace_id, session_id)
+            .into_iter()
+            .next()
+            .and_then(|(_, slot)| slot.lock().warm.as_ref().map(|w| w.cwd.clone()))
+            .unwrap_or_else(|| self.deps.default_cwd.clone());
+        let e2ee_ctrl = self.local_e2ee_control.read().clone();
+        let materialized = crate::attachments::materialize_turn_async(
+            self.deps.clone(),
+            self.attachments.clone(),
+            e2ee_ctrl,
+            workspace_id,
+            session_id,
+            &cwd,
+            turn,
+            workspace_encrypted,
+        )
+        .await;
+        let effective_turn = &materialized.turn;
+        let machine_owner_user_id = if workspace_encrypted
+            || !effective_turn
+                .input_blocks
+                .iter()
+                .any(|b| matches!(b["type"].as_str(), Some("local_attachment" | "image")))
+        {
+            None
+        } else if let Some(meta_info) = meta {
+            let dp = Arc::clone(&self.data_plane);
+            let ws = workspace_id.clone();
+            let key = format!("machine-{}", meta_info.machine_id);
+            tokio::task::spawn_blocking(move || {
+                dp.flock_get_value(&ws, &DataPlaneRoom::Meta, &["m", &key, "ownerUserId"])
+            })
+            .await
+            .warn_on_err("loro_runner.steer_attachment_owner_join")
+            .and_then(|r| r.warn_on_err("loro_runner.steer_attachment_owner"))
+            .flatten()
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+        } else {
+            None
+        };
+        let trust_port = self
+            .e2ee_gateway
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|gateway| gateway.trust_port());
+        let prompt_owner_id: Option<String> = self
+            .deps
+            .backend
+            .as_ref()
+            .filter(|_| !lody_ports::is_local_workspace_id(&workspace_id.0))
+            .and_then(|b| b.control_plane().cached_authenticated_user_id())
+            .map(|u| u.0);
+        let decorations = crate::prompt_provenance::resolve_turn_prompt_decorations(
+            &self.data_plane,
+            &self.deps.engine,
+            &self.human_speakers,
+            trust_port.as_ref(),
+            workspace_id,
+            session_id,
+            &effective_turn.turn_id,
+            &self.deps.machine_id.0,
+            prompt_owner_id.as_deref(),
+            workspace_encrypted,
+        );
+        let blocks = crate::loro_prompt_blocks::build_loro_prompt_blocks_with_decorations(
+            &self.attachments,
+            workspace_id,
+            session_id,
+            effective_turn,
+            workspace_encrypted,
+            machine_owner_user_id.as_deref(),
+            &materialized.trusted_local_paths,
+            &decorations,
+        )
+        .await?;
+        let has_non_text = blocks
+            .iter()
+            .any(|b| !matches!(b, AcpPromptBlock::Text { .. }));
+        let plain_same_text = matches!(
+            blocks.as_slice(),
+            [AcpPromptBlock::Text { text }] if text.trim() == turn.prompt.trim()
+        );
+        if has_non_text || !plain_same_text {
+            Ok(Some(blocks))
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn steer_session_targeted(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
         invocation: FrozenTurnInvocation,
         expected: Option<&str>,
+        prompt_blocks: Option<Vec<AcpPromptBlock>>,
     ) -> PortResult<SteerVerdict> {
         let targets = self.existing_targets(workspace_id, session_id);
         let Some((_, slot)) = targets.into_iter().next() else {
@@ -89,6 +192,7 @@ impl LoroSessionRunner {
         };
         let is_roost = slot.lock().is_roost;
         let sink = self.history_sink_for(workspace_id, session_id, is_roost);
+        let mut pending_prompt_blocks = prompt_blocks;
         let mut verdict = SteerVerdict::NotApplied;
         for action in actions {
             match execute_or_classify_loro_action(&sink, &self.deps.clock, None, false, action)
@@ -118,11 +222,13 @@ impl LoroSessionRunner {
                             }
                             let p_clone = Arc::clone(p);
                             let prompt = prompt_text.clone();
-                            let out = tokio::task::spawn_blocking(move || p_clone.steer(&prompt))
-                                .await
-                                .map_err(|e| {
-                                    PortError::new(PortErrorKind::Internal, e.to_string())
-                                })?;
+                            let blocks = pending_prompt_blocks.take();
+                            let out = tokio::task::spawn_blocking(move || match blocks {
+                                Some(blocks) => p_clone.steer_blocks(&blocks),
+                                None => p_clone.steer(&prompt),
+                            })
+                            .await
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                             if is_roost && matches!(out, Ok(SteerVerdict::NotApplied)) {
                                 self.clear_dispatched_roost_steer_attempt(
                                     workspace_id,
@@ -222,6 +328,20 @@ impl LoroSessionRunner {
             {
                 return Ok(steer_rpc_outcome(false, false, "unsupported", Some(reason)));
             }
+            let prompt_blocks = match self
+                .resolve_steer_prompt_blocks(&resolved_ws, session_id, meta.as_ref(), &turn)
+                .await
+            {
+                Ok(blocks) => blocks,
+                Err(err) => {
+                    return Ok(steer_rpc_outcome(
+                        false,
+                        false,
+                        "unsupported",
+                        Some(err.to_string()),
+                    ));
+                }
+            };
             let turn_for_config = turn.clone();
             let invocation = FrozenTurnInvocation {
                 turn_id: turn.turn_id,
@@ -234,7 +354,13 @@ impl LoroSessionRunner {
                 from_inbox: false,
             };
             let res = self
-                .steer_session_targeted(&resolved_ws, session_id, invocation, expected_turn_id)
+                .steer_session_targeted(
+                    &resolved_ws,
+                    session_id,
+                    invocation,
+                    expected_turn_id,
+                    prompt_blocks,
+                )
                 .await;
             if matches!(res, Ok(SteerVerdict::Applied)) {
                 self.record_applied_steer_config(&resolved_ws, session_id, &turn_for_config);
@@ -396,6 +522,33 @@ impl LoroSessionRunner {
                     return Ok(outcome);
                 }
 
+                let prompt_blocks = match self
+                    .resolve_steer_prompt_blocks(
+                        &resolved_ws,
+                        session_id,
+                        Some(&meta_info),
+                        &turn,
+                    )
+                    .await
+                {
+                    Ok(blocks) => blocks,
+                    Err(err) => {
+                        let mut outcome = self
+                            .requeue_roost_undelivered_steer(
+                                &resolved_ws,
+                                session_id,
+                                expected_turn_id,
+                                &turn,
+                                "no-active-turn",
+                                authority,
+                            )
+                            .await?;
+                        if outcome.error.is_none() {
+                            outcome.error = Some(err.to_string());
+                        }
+                        return Ok(outcome);
+                    }
+                };
                 let invocation = FrozenTurnInvocation {
                     turn_id: turn.turn_id.clone(),
                     requester_user_id: turn
@@ -410,7 +563,13 @@ impl LoroSessionRunner {
                     from_inbox: false,
                 };
                 match self
-                    .steer_session_targeted(&resolved_ws, session_id, invocation, expected_turn_id)
+                    .steer_session_targeted(
+                        &resolved_ws,
+                        session_id,
+                        invocation,
+                        expected_turn_id,
+                        prompt_blocks,
+                    )
                     .await
                 {
                     Ok(SteerVerdict::Applied) => {

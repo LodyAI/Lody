@@ -717,6 +717,12 @@ impl lody_ports::AcpSessionPort for LeasedAcpSessionPort {
     fn steer(&self, prompt_text: &str) -> PortResult<lody_ports::SteerVerdict> {
         self.inner.steer(prompt_text)
     }
+    fn steer_blocks(
+        &self,
+        blocks: &[lody_ports::AcpPromptBlock],
+    ) -> PortResult<lody_ports::SteerVerdict> {
+        self.inner.steer_blocks(blocks)
+    }
     fn steer_config_policy(&self) -> Option<lody_ports::SteerConfigPolicy> {
         self.inner.steer_config_policy()
     }
