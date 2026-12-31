@@ -27,10 +27,13 @@ The current corrected baseline checks:
 - Two-client history/RPC/receipt/activation delivery, permanent first-input partition, per-ID negative acknowledgements, and eventual explicit outcome under the declared fairness assumptions.
 - Output waiting with a hung pre-open callback: the original deadline or disposal releases waiters, and cooperative late callbacks do not issue stale writes. Progress does not assume the user eventually presses Stop.
 - Real Effect/SQLite source traces, two batch-local SQL faults (trigger and native capacity limit), independent retry categories, prepare/report/launch failures, 336 Stop/new-input/epoch timelines, 140 cancellation snapshots and 30 arrival-order snapshots.
-- [Turn settlement](TurnSettlement.tla) checks Stop, durable decisions and existing terminal inputs with a permanently unavailable projection. The 108 source cases exercise live completion and recovery with native SQLite, a busy lease, a failed write and a reopen. Negative controls restore index waits, drop a retry, replace a decision or terminal input, or clear a successor claim.
+- [Turn handoff](TurnHandoff.tla) checks two transfers, delayed and repeated Stop, interruption during local publication, delivery evidence and final answer selection. Three source schedules stop an execution across the second publication with both queue policies and reopen SQLite.
+- [Turn settlement](TurnSettlement.tla) checks Stop, late records, primary conflicts, claim and idle retirement, failure pointers, Steer and notices with a permanently unavailable projection. The 108 source schedules exercise live completion or recovery with native SQLite, a busy lease, a failed write and a reopen.
 - Broken model/source variants that restore scan blocking, drop receipts, bypass start/owner fences, forget negative acknowledgements or strand output waiters.
 
 `expanded.py --source-only` runs the additional source witnesses. `--safety-only` uses exhaustive DFID safety checks and explicitly omits temporal properties. It requires TLC's completion message, not merely reaching its depth budget. Neither option is a replacement for the default full check.
+
+The independent [Lean proof](TurnHandoff.lean) checks ownership, edge uniqueness and stale target isolation for arbitrary finite sequences of fresh pairs. Run it separately with `elan run leanprover/lean4:v4.37.0-rc1 lean .agents/skills/verify-session-execution/TurnHandoff.lean`. The default checker reports only TLC and source evidence.
 
 ## Preserve the boundary
 

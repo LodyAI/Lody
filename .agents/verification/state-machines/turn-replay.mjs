@@ -12,24 +12,30 @@ const Database = require('better-sqlite3');
 const { Effect } = await import(pathToFileURL(require.resolve('effect')).href);
 const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-turn-settlement-'));
 const outfile = path.join(scratch, 'subject.mjs');
-const source = await fs.readFile(
+let source = await fs.readFile(
   path.join(root, 'apps/cli/src/session/session-execution-service.ts'),
   'utf8'
 );
 
 // Keep the execution service's complete method bodies. Only the provider,
 // notification, history and rewrite-lease ports are synthetic in this replay.
-function span(start, end) {
-  assert.equal(source.split(start).length, 2, 'Unique method start: ' + start);
-  const from = source.indexOf(start);
-  const to = source.indexOf(end, from + start.length);
+function span(start, end, sourceText = source) {
+  assert.equal(sourceText.split(start).length, 2, 'Unique method start: ' + start);
+  const from = sourceText.indexOf(start);
+  const to = sourceText.indexOf(end, from + start.length);
   assert.ok(to > from, 'Method moved: ' + start);
-  return source.slice(from, to);
+  return sourceText.slice(from, to);
 }
 function mutate(text, before, after) {
   assert.equal(text.split(before).length, 2, 'Mutation target moved: ' + before);
   return text.replace(before, after);
 }
+if (variant === 'ignore-retained')
+  source = mutate(
+    source,
+    "return typeof result === 'object' ? result.retained : status;",
+    'return status;'
+  );
 let methods = [
   span('  private stopInputs(', '  async acceptInboxHumanInput('),
   span('  getInboxInputCancellationReason(', '  isInboxInputCanceled('),
@@ -53,10 +59,18 @@ if (variant === 'index-stop') {
 if (variant === 'index-repair') {
   methods = mutate(
     methods,
-    'let noticePending = false;',
-    'let noticePending = false; await (await createSessionBackend(doc)).readDispatchHistory([]);'
+    'let projectionPending = false;',
+    'let projectionPending = false; await (await createSessionBackend(doc)).readDispatchHistory([]);'
   );
 }
+if (variant === 'recheck-reply')
+  methods = mutate(methods, 'owner ? undefined : targetTurnId', 'targetTurnId');
+if (variant === 'ack-failure')
+  methods = mutate(
+    methods,
+    'this.recordTerminalUserTurnStatusWithoutEntry(sessionId, decision.inputId, decision.status);',
+    'inbox.acknowledgeTurn(decision);'
+  );
 if (variant === 'drop-busy') {
   methods = mutate(methods, "if (!release) return 'retry';", "if (!release) return 'unchanged';");
 }
@@ -71,7 +85,7 @@ await build({
       "import { getServerNow } from './packages/shared/src/time-sync';",
       "import { SessionStatusFactory } from './packages/shared/src/session-status-machine';",
       "import { formatErrorMessage } from './apps/cli/src/utils/format-error';",
-      "import { dispatchAuthority, terminalDispatchPatch } from './apps/cli/src/session/turn-settlement';",
+      "import { dispatchAuthority, pendingDispatchPatch, terminalDispatchPatch } from './apps/cli/src/session/turn-settlement';",
       "export { planInputSettlement } from './apps/cli/src/session/turn-settlement';",
       "import { machineTurnInterruptionReason } from './apps/cli/src/session/machine-turn-admission';",
       "import { cancelTurnWorkflow } from './apps/cli/src/session/turn-control';",
@@ -79,6 +93,11 @@ await build({
       "export { InboxSqlite } from './apps/cli/src/orchestration/inbox/sqlite';",
       "export { operationInboxLegacy } from './apps/cli/src/orchestration/inbox/legacy';",
       'const createSessionBackend = async doc => doc.backend;',
+      span(
+        'export const getSteerOperationId =',
+        'export const queuedInputId =',
+        await fs.readFile(path.join(root, 'apps/cli/src/session/session-backend.ts'), 'utf8')
+      ),
       span('export function buildChatFailureNotice(', 'const describeReleaseFailure ='),
       'export class SessionExecutionService {',
       methods,
@@ -93,6 +112,16 @@ await build({
         builder.onResolve({ filter: /^@\/session\/turn-budgets$/ }, () => ({
           path: path.join(root, 'apps/cli/src/session/turn-budgets.ts'),
         }));
+        if (variant === 'lose-interrupt') {
+          builder.onLoad({ filter: /\/turn-control\.ts$/ }, async ({ path }) => ({
+            contents: mutate(
+              await fs.readFile(path, 'utf8'),
+              'return yield* signal(initialHandle, undefined);',
+              'return yield* signal(initialHandle, turnId);'
+            ),
+            loader: 'ts',
+          }));
+        }
         if (variant === 'overwrite-terminal' || variant === 'clear-successor') {
           builder.onLoad({ filter: /\/turn-settlement\.ts$/ }, async ({ path }) => {
             const rules = await fs.readFile(path, 'utf8');
@@ -109,13 +138,14 @@ await build({
             };
           });
         }
-        if (variant === 'replace-outcome') {
+        const changes = {
+          'replace-outcome': ['status=COALESCE(status,@status)', 'status=@status'],
+          'no-binding': ['if (binding) this.bindTurn(next.workspaceId, owner, binding, true);', ''],
+          'no-edge': ['continued_by=?', 'continued_by=CASE WHEN ? IS NULL THEN NULL END'],
+        }[variant];
+        if (changes) {
           builder.onLoad({ filter: /\/inbox\/sqlite\.ts$/ }, async ({ path }) => ({
-            contents: mutate(
-              await fs.readFile(path, 'utf8'),
-              'status=COALESCE(status,@status)',
-              'status=@status'
-            ),
+            contents: mutate(await fs.readFile(path, 'utf8'), ...changes),
             loader: 'ts',
           }));
         }
@@ -149,8 +179,9 @@ const logger = {
   },
 };
 let cases = 0;
+let handoffs = 0;
 async function replay(status, order, newer, prior) {
-  const filename = path.join(scratch, String(cases) + '.sqlite');
+  const filename = path.join(scratch, String(cases + handoffs) + '.sqlite');
   let db, sql, inbox;
   const reports = [];
   function open(owner) {
@@ -262,6 +293,64 @@ async function replay(status, order, newer, prior) {
       assert.equal(inbox.inputCanceled('w', 's', 'draft'), true);
       assert.equal(inbox.stopBoundary('s').cancelId, 'exact');
     };
+    if (order === 'handoff' || order === 'interrupt') {
+      // A and B are different from the stable execution id. An acknowledged
+      // transfer changes the input under admission before output can drain.
+      for (const id of ['B', 'C']) {
+        const binding = { ...runtime.settlement.binding, inputId: id, assistantId: 'reply-' + id };
+        await owner.adopt({ ...input, inputId: id }, () => {}, binding);
+        assert.equal(
+          sql.pauseTarget('w', 's', binding.assistantId)?.executionId,
+          owner.id,
+          'DurableTransfer: adopted reply has no binding'
+        );
+        const publish = async () => {
+          await Effect.runPromise(handle.advanceTurn(binding.assistantId));
+          runtime.turnId = binding.assistantId;
+          runtime.userTurnId = id;
+          runtime.settlement = { binding, port: doc.backend.turnSettlement };
+        };
+        if (id === 'B' || newer) await publish();
+        else if (order === 'interrupt') {
+          const cancel = inbox.cancelExecution;
+          inbox.cancelExecution = async (...args) => {
+            const result = await cancel(...args);
+            await publish();
+            return result;
+          };
+        }
+      }
+      const request = {
+        sessionId: 's',
+        turnId: runtime.turnId,
+        cancelId: 'during',
+        pauseInbox: order !== 'interrupt',
+      };
+      const result = await independent(service.cancelSession(request));
+      assert.equal(result.success, true, 'VisibleStop: exposed reply rejected');
+      assert.equal(handle.stopSignal.aborted, true, 'VisibleStop: no signal after ' + order);
+      const decisions = () =>
+        inbox.pendingTurns('s').map((d) => [d.inputId, d.status, d.continuedBy]);
+      assert.deepEqual(
+        decisions(),
+        [
+          ['A', 'handled', 'B'],
+          ['B', 'handled', 'C'],
+          ['C', 'canceled', undefined],
+        ],
+        'DurableTransfer: incomplete binding or verdict'
+      );
+      await owner.finish('user_stop');
+      await Effect.runPromise(handle.release());
+      const before = decisions();
+      await inbox.close();
+      db.close();
+      open('recovery');
+      assert.deepEqual(decisions(), before, 'DurableTransfer: lost committed handoff');
+      assert.equal(sql.begin({ ...input, inputId: 'C' }, 'again', 'recovery'), false);
+      handoffs++;
+      return;
+    }
     if (order === 'before') await stop();
     const expected = order === 'before' ? 'canceled' : status;
     const decision = service.decideTurnHistory(runtime, status);
@@ -281,7 +370,11 @@ async function replay(status, order, newer, prior) {
         'PreserveSuccessor: settled an unrelated input'
       );
       assert.equal(meta.lastHandledUserMsgId, newer ? undefined : 'A');
-      assert.equal(meta.lastFailedUserMsgId, !newer && effective === 'failed' ? 'A' : undefined);
+      assert.equal(
+        meta.lastFailedUserMsgId,
+        !newer && effective === 'failed' ? 'A' : undefined,
+        'PointerFollowsPrimary: verdict disagrees with retained primary'
+      );
     };
     // Without a live write the original recovery-only schedules still have
     // to produce the terminal primary and retire the matching running claim.
@@ -349,8 +442,11 @@ try {
           'delivery_unknown',
         ])
           await replay(status, order, newer, prior);
+  for (const published of [false, true]) await replay('canceled', 'handoff', published);
+  await replay('canceled', 'interrupt', false);
   console.log(
     JSON.stringify({
+      handoffs: { result: 'PASS', cases: handoffs },
       turnSettlement: { result: 'PASS', cases },
       limits:
         'Production Stop, input and pointer rules, live and recovery methods, TurnControl and native SQLite. The history, provider, metadata and lease ports are synthetic. No Agent or Roost daemon runs.',

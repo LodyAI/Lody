@@ -46,7 +46,7 @@ Inbox 不在每个客户端各执行一份。其他设备通过正文同步、�
 
 [回复等待器](../../apps/cli/src/session/turn-history-gate.ts) 在写入前回调等待期间保留原始截止时间。到期立即放行等待者，但让存活中的回调继续补齐作者和模型。只有结束这一轮时才给回调发送取消信号，即使超时已放行也要取消。[MessageHandler](../../apps/cli/src/lib/message-handler.ts) 在异步读取后、实际写入前检查该信号，防止迟到回调重新打开已结束的回复条目。finalization 在写入结束标记之前就取消本次捕获的 gate，不等到清理轮次状态，避免结束后的迟到回调重新打开条目。已经发出的写入不被当作已取消；结果继续被观察。[回复状态图](../skills/verify-session-execution/gate-chart.mmd) 由 pstack 生成。
 
-[Roost 索引故障下的收尾](../notes/implemented/architecture/2026-12-30-roost-turn-control-isolation.zh.md)从已经绑定的输入和助手回复开始。Stop 和 Agent 回调都可以先到。如果 Stop 先到，Inbox 会在同一笔事务里暂停队列并把结果记为取消，随后通知正在执行的句柄。如果回调先到，Stop 会保留已确定的结果。执行端释放后按 ID 补写历史，只清理仍指向原输入的处理标记。模型允许一次写入失败，不要求可选索引恢复，也不要求 Agent 最终返回。进展依赖本地控制库可用、收到取消信号后能限时释放、同代原始记录存在且最终可写。
+[Roost 索引故障下的收尾](../notes/implemented/architecture/2026-12-30-roost-turn-control-isolation.zh.md)分两步验证。交接时，Inbox 在一次事务内记录前一条回复的后继并绑定新回复。切换可见目标前接受的 Stop 仍然发给同一次执行，切换后才到的旧请求不能影响下一轮。收尾时，Stop 和 Agent 回调都可以先到。如果 Stop 先到，Inbox 会在同一笔事务里暂停队列并把结果记为取消，随后通知正在执行的句柄。如果回调先到，Stop 会保留已确定的结果。执行端按 ID 补写历史，清理匹配的处理标记并设置空闲。晚到的终态只能修正仍归本轮的失败标记。模型允许一次写入失败，不要求可选索引恢复，也不要求 Agent 最终返回。进展依赖本地控制库可用、收到取消信号后能限时释放、同代原始记录存在且最终可写。
 
 ## 如何验证
 
@@ -56,7 +56,8 @@ Inbox 不在每个客户端各执行一份。其他设备通过正文同步、�
 - 投递模型拆分两客户端的正文、RPC、凭据与激活到达，检查失败身份不复活，以及另一输入在永久分区下的进展。
 - 回复模型检查回调不返回时的限时放行、存活回调补齐元数据、结束后取消迟到写入；进展不假定用户最终按 Stop。
 - 真实 Effect/SQLite 回放包含局部写入失败、336 种 Stop/新输入/安全 epoch 交错、取消与投递选择。助手条目回放执行完整 MessageHandler 方法，检查超时后的作者、模型、关联输入和时间戳，以及结束后不重新打开条目。
-- [收尾模型](../skills/verify-session-execution/TurnSettlement.tla)分别检查 Inbox 首次决定、历史已有终态和新一轮处理权。108 组源码回放中，18 组只做恢复，90 组还先执行实时收尾，覆盖输入处理中和四种已有终态。每组都让重写锁暂时被占用，首次补写失败后重开 SQLite，核对最终结果、会话指针和旧输入不会再次执行。回放使用模拟历史端口，[原生回归测试](../../apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts)另行覆盖真实 Roost 索引阻塞。
+- [交接模型](../skills/verify-session-execution/TurnHandoff.tla)检查 A→B→C、延迟 Stop、交接期间的中断、后续独立执行 D 和委派结果。三组源码回放分别在 C 公开前后停止，或在中断提交与发信号之间公开 C，并重开 SQLite。[独立的 Lean 证明](../skills/verify-session-execution/TurnHandoff.lean)在输入和回复 ID 唯一、交接原子的前提下，对任意有限次交接证明所有者稳定、后继唯一和旧目标隔离。
+- [收尾模型](../skills/verify-session-execution/TurnSettlement.tla)检查首次决定、原始终态、新一轮处理权、失败指针、Steer 投影、通知和补写确认。108 组源码回放中，18 组只做恢复，90 组还先执行实时收尾，覆盖输入处理中和四种已有终态。每组都让重写锁暂时被占用，首次补写失败后重开 SQLite，核对最终结果、会话指针和旧输入不会再次执行。回放使用模拟历史端口，[原生回归测试](../../apps/cli/tests/roost-session-backend-contract-queries-part-2.test.ts)在八个写入边界重开 SQLite 和 Roost，恢复元数据快照，在两套索引重建仍然阻塞时检查结果。
 - 负对照故意让取消或补写等待索引，覆盖已确定的结果，清掉新一轮处理标记，或恢复扫描阻塞、丢恢复记录、越过启动检查、失败身份复活、等待死锁、迟到写入或超时误取消；校验器必须抓住这些错误。
 
 ```sh

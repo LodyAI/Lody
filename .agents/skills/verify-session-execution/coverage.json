@@ -1,22 +1,22 @@
 {
   "system": "Session Inbox admission, submission and continuation scheduling",
-  "syncCommit": "5a435ece00ea30c41de1f46430445bc92f9ff2c2",
+  "syncCommit": "ffa45f904511665019e4b826d4aebb7f3b0998fe",
   "sources": [
     {
       "path": "apps/cli/src/orchestration/inbox/service.ts",
-      "sha256": "80bf03beab2118fd871c5d859bc067bbea66fb2dc7ce8f478bb94a3cfb5f588c"
+      "sha256": "911be06fda27b8c37f2ceac49c5e7144da79a092d4be394a9408e5aa25e67ffd"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/sqlite.ts",
-      "sha256": "8a480de5fab890a69200d624801a85c0eee44925224379412674b475ffd145e5"
+      "sha256": "41d64246aa4e8496db6f47fd8286ac1cf843c3a893f512ba721bb84049741749"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/execution-owner.ts",
-      "sha256": "e1cf49ab28b31cdf2cb728e076bcb29af762e2ae9f15b062021c82a050f4a275"
+      "sha256": "2a68f756a6fc4f3a00b69bad76271928ffb67796d8681fe926c6cdcdead9e620"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/model.ts",
-      "sha256": "cb6f8a82a86afe388dea3050dc2adcd12366235c4983a6ee91407d4853cec1bb"
+      "sha256": "418f2ac1d5a43036d9985d91828511457c8caacdf3050bf65d21b14e60a13e35"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/rules.ts",
@@ -28,7 +28,7 @@
     },
     {
       "path": "apps/cli/src/orchestration/platform/inbox-repository.ts",
-      "sha256": "335b00fdfda6607b3e2f39a6ed3abdb93f869abcc730b0bb76441b913d371ac7"
+      "sha256": "55fe43aab9ea4137faa5390818444f5df163690317566797eaba26fa3150d93a"
     },
     {
       "path": "apps/cli/src/orchestration/storage-error.ts",
@@ -36,7 +36,7 @@
     },
     {
       "path": "specs/session-orchestration.md",
-      "sha256": "0edb67a843a54e078d2e7861bf0dee2e7985722f4675fdc89cb163b730547250"
+      "sha256": "7696753a4d803c8412799763c37231065649244eaad6b98a075bac3b9670513b"
     },
     {
       "path": "pnpm-workspace.yaml",

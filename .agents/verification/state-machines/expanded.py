@@ -3,17 +3,30 @@
 from pathlib import Path
 import argparse,hashlib,json,re,subprocess,sys,tempfile
 import check as base
-PROFILES=[('BusyScan','busy-scan'),('Delivery','delivery-safety'),('Delivery','delivery-progress'),('Delivery','delivery-partition'),('OutputGate','gate-current'),('OutputGate','gate-completing'),('TurnSettlement','turn-settlement')]
+PROFILES=[('BusyScan','busy-scan'),('Delivery','delivery-safety'),('Delivery','delivery-progress'),('Delivery','delivery-partition'),('OutputGate','gate-current'),('OutputGate','gate-completing'),('TurnSettlement','turn-settlement'),('TurnHandoff','turn-handoff')]
 
-def check_turn_mutations(java,jar,skill,out,results):
- source=(skill/'TurnSettlement.tla').read_text().replace('MODULE TurnSettlement','MODULE Model',1)
- config=(skill/'turn-settlement.cfg').read_text()
- for switch,prop,code in [('RequireIndexForStop','StopSettles',13),
+def check_turn_mutations(java,jar,skill,out,results,module='TurnSettlement'):
+ source=(skill/(module+'.tla')).read_text().replace('MODULE '+module,'MODULE Model',1)
+ config=(skill/('turn-handoff.cfg' if module=='TurnHandoff' else 'turn-settlement.cfg')).read_text()
+ variants=[('SplitBinding','StopEffective',12),('LoseEdge','UniqueSuccessor',12),
+           ('RecheckReply','StopEffective',12),('ForgetDelivery','DeliveryRetained',12),
+           ('ReadLedger','FinalAnswer',12),('SignalLatest','StopEffective',12),
+           ('EarlyRelease','NoEarlyRelease',12),('IndexForDrain','ExitProgress',13)] if module=='TurnHandoff' else [
+                          ('RequireIndexForStop','StopSettles',13),
                           ('RequireIndexForRepair','DecisionSettles',13),
                           ('ReplaceOutcome','FirstOutcomeWins',12),
                           ('OverwriteTerminal','PreserveTerminal',12),
-                          ('ClearNewer','PreserveSuccessor',12)]:
+                          ('ClearNewer','PreserveSuccessor',12),
+                          ('SkipRetirement','NoOrphanClaim',12),
+                          ('IgnoreRetained','CorrectPointer',12),
+                          ('SplitIdle','IdleOnRetire',12),
+                          ('DropSteer','SteerSettled',12),
+                          ('EarlyAck','EvidenceRetained',12)]
+ for switch,prop,code in variants:
   broken=config.replace(switch+' = FALSE',switch+' = TRUE')
+  if switch=='SplitBinding':
+   # Require the actual second-handoff counterexample, not just a transient unbound owner.
+   broken=re.sub(r'(?m)^INVARIANTS .+$','INVARIANT StopEffective',broken)
   if code==13:
    # Check the named temporal counterexample even when the mutant deadlocks.
    broken=re.sub(r'(?m)^PROPERTIES .+$','PROPERTY '+prop+'\nCHECK_DEADLOCK FALSE',broken)
@@ -72,6 +85,7 @@ def main():
    base.require(result['exit']==exit_code and expected in result['output'],'Broken model behavior was not caught: '+name)
    results[name]={'result':'CAUGHT','exit':result['exit'],'distinctStates':result['distinctStates']}
   check_turn_mutations(java,jar,skill,out,results)
+  check_turn_mutations(java,jar,skill,out,results,'TurnHandoff')
  for file in ('sync-replay.mjs','decision-replay.mjs','turn-replay.mjs'):
   variant='current'
   run=subprocess.run(['node',str(here/file),str(root),str(args.tools),variant],capture_output=True,text=True,timeout=60)
@@ -85,6 +99,7 @@ def main():
    base.require(data['cancelDecisions']=={'result':'PASS','cases':140} and data['payloadArrivalOrders']=={'result':'PASS','cases':30},'Delivery decision regression')
   else:
    base.require(data['turnSettlement']=={'result':'PASS','cases':108},'Missing turn settlement schedules')
+   base.require(data['handoffs']=={'result':'PASS','cases':3},'Missing handoff Stop witnesses')
   if run.returncode: results[key]['result']='FAIL'
   print(key,'FAIL' if run.returncode else 'PASS',flush=True)
  mutations=[]
@@ -97,6 +112,12 @@ def main():
   ('turn-replay.mjs','drop-busy','RetryBusyLease'),
   ('turn-replay.mjs','replace-outcome','FirstOutcomeWins'),
   ('turn-replay.mjs','overwrite-terminal','PreserveTerminal'),
+  ('turn-replay.mjs','recheck-reply','VisibleStop'),
+  ('turn-replay.mjs','lose-interrupt','VisibleStop'),
+  ('turn-replay.mjs','no-binding','DurableTransfer'),
+  ('turn-replay.mjs','no-edge','DurableTransfer'),
+  ('turn-replay.mjs','ack-failure','EvidenceRetained'),
+  ('turn-replay.mjs','ignore-retained','PointerFollowsPrimary'),
   ('turn-replay.mjs','clear-successor','PreserveSuccessor')]:
   mutation=subprocess.run(['node',str(here/file),str(root),str(args.tools),variant],capture_output=True,text=True,timeout=60)
   (out/(variant+'.out')).write_text(mutation.stdout+mutation.stderr)
