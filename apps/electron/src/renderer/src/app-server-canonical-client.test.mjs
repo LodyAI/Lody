@@ -1,0 +1,1178 @@
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import test from 'node:test'
+import {
+  APP_SERVER_PORT_WINDOW_BYTES,
+  METHOD_CALL_CANCEL,
+  METHOD_CLIENT_EXECUTE,
+  METHOD_DESKTOP_WORKSPACE_EVENT,
+  METHOD_INPUT_SUBMIT,
+  METHOD_SCOPE_INVALIDATED,
+  METHOD_TURN_STOP,
+  METHOD_VIEW_ACK,
+  METHOD_VIEW_CHANGED,
+  METHOD_VIEW_READ,
+  METHOD_VIEW_WATCH,
+  METHOD_WATCH_CLOSE,
+  METHOD_WORKSPACE_ATTACH,
+  METHOD_WORKSPACE_DETACH
+} from '@lody/shared/app-server-wire'
+import { AppServerBridgeClient } from './app-server-bridge-client.ts'
+import {
+  CanonicalClientError,
+  createCanonicalWorkspaceClient
+} from './app-server-canonical-client.ts'
+
+class MockPortPair {
+  constructor() {
+    this.aEmitter = new EventEmitter()
+    this.bEmitter = new EventEmitter()
+    this.aStarted = false
+    this.bStarted = false
+    this.aQueue = []
+    this.bQueue = []
+    this.closed = false
+
+    this.port1 = {
+      onmessage: null,
+      onmessageerror: null,
+      postMessage: (msg) => {
+        if (this.closed) return
+        if (this.bStarted) {
+          this.bEmitter.emit('message', { data: msg })
+        } else {
+          this.bQueue.push(msg)
+        }
+      },
+      start: () => {
+        this.aStarted = true
+        this.aEmitter.on('message', (ev) => {
+          this.port1.onmessage?.(ev)
+        })
+        while (this.aQueue.length > 0) {
+          this.aEmitter.emit('message', { data: this.aQueue.shift() })
+        }
+      },
+      close: () => {
+        if (this.closed) return
+        this.closed = true
+        this.aEmitter.emit('close')
+        this.bEmitter.emit('close')
+      }
+    }
+
+    this.port2 = {
+      onmessage: null,
+      onmessageerror: null,
+      postMessage: (msg) => {
+        if (this.closed) return
+        if (this.aStarted) {
+          this.aEmitter.emit('message', { data: msg })
+        } else {
+          this.aQueue.push(msg)
+        }
+      },
+      start: () => {
+        this.bStarted = true
+        this.bEmitter.on('message', (ev) => {
+          this.port2.onmessage?.(ev)
+        })
+        while (this.bQueue.length > 0) {
+          this.bEmitter.emit('message', { data: this.bQueue.shift() })
+        }
+      },
+      close: () => {
+        if (this.closed) return
+        this.closed = true
+        this.bEmitter.emit('close')
+        this.aEmitter.emit('close')
+      }
+    }
+  }
+}
+
+function createHarnessWasm(options = {}) {
+  const { includeExtensions = true } = options
+  const created = []
+
+  const module = {
+    created,
+    createClient(scopeId, capabilities) {
+      let nextId = 1
+      let freed = false
+      let revoked = false
+      let disconnected = false
+      const pending = new Map()
+      const watches = new Map()
+      const stats = {
+        scopeId,
+        capabilities,
+        freed: false,
+        disconnected: false,
+        closedWatchIds: [],
+        failedIds: [],
+        retentionChecks: [],
+        notices: []
+      }
+
+      const assertOpen = () => {
+        if (revoked || freed) throw 'closed'
+      }
+
+      const allocateId = () => {
+        const id = nextId
+        nextId += 1
+        return id
+      }
+
+      const client = {
+        stats,
+        watch(json) {
+          assertOpen()
+          const params = JSON.parse(json)
+          const id = allocateId()
+          watches.set(id, { seq: 0, revision: 0 })
+          pending.set(id, { kind: 'watch', watchId: id })
+          return JSON.stringify({ id, method: METHOD_VIEW_WATCH, params })
+        },
+        read(json) {
+          assertOpen()
+          const params = JSON.parse(json)
+          const id = allocateId()
+          pending.set(id, { kind: 'read' })
+          return JSON.stringify({ id, method: METHOD_VIEW_READ, params })
+        },
+        submit(json) {
+          assertOpen()
+          if (!capabilities.inputSubmit) throw 'unsupported'
+          const params = JSON.parse(json)
+          const id = allocateId()
+          pending.set(id, { kind: 'receipt' })
+          return JSON.stringify({ id, method: METHOD_INPUT_SUBMIT, params })
+        },
+        lookup(json) {
+          assertOpen()
+          if (!capabilities.inputReceipt) throw 'unsupported'
+          const key = JSON.parse(json)
+          const id = allocateId()
+          pending.set(id, { kind: 'receipt' })
+          return JSON.stringify({
+            id,
+            method: METHOD_VIEW_READ,
+            params: { query: { kind: 'inputReceipt', ...key } }
+          })
+        },
+        stop(json) {
+          assertOpen()
+          if (!capabilities.turnStop) throw 'unsupported'
+          const params = JSON.parse(json)
+          const id = allocateId()
+          pending.set(id, { kind: 'stop' })
+          return JSON.stringify({ id, method: METHOD_TURN_STOP, params })
+        },
+        finish(id, json) {
+          assertOpen()
+          const entry = pending.get(id)
+          if (!entry) throw 'stale'
+          pending.delete(id)
+          const reply = JSON.parse(json)
+          if (reply.id !== id) throw 'stale'
+          if (reply.scopeId !== undefined && reply.scopeId !== scopeId) throw 'unauthorized'
+          if (entry.kind === 'receipt' || entry.kind === 'stop') {
+            return JSON.stringify(reply.result)
+          }
+          throw 'stale'
+        },
+        receive(json) {
+          assertOpen()
+          const reply = JSON.parse(json)
+          const entry = pending.get(reply.id)
+          if (!entry) throw 'stale'
+          pending.delete(reply.id)
+          if (reply.result?.scopeId !== scopeId) throw 'unauthorized'
+          const page = reply.result.page
+          if (entry.kind === 'watch') {
+            const watch = watches.get(entry.watchId)
+            if (watch) watch.revision = page.revision
+          }
+          return JSON.stringify(page)
+        },
+        notice(json) {
+          assertOpen()
+          const notice = JSON.parse(json)
+          stats.notices.push(notice)
+          if (notice.method === METHOD_SCOPE_INVALIDATED) {
+            const matched = notice.params?.scopeId === scopeId
+            if (matched) {
+              revoked = true
+              watches.clear()
+              pending.clear()
+            }
+            return JSON.stringify({ invalidated: matched })
+          }
+          if (notice.method !== METHOD_VIEW_CHANGED) throw 'invalidRequest'
+          const { watchId, seq, state } = notice.params
+          const watch = watches.get(watchId)
+          if (!watch) throw 'stale'
+          if (state === 'closed') {
+            watches.delete(watchId)
+            return JSON.stringify({
+              watchId,
+              closed: { reason: notice.params.reason ?? 'server_closed' }
+            })
+          }
+          if (seq <= watch.seq) return JSON.stringify({})
+          if (seq !== watch.seq + 1) throw 'gap'
+          watch.seq = seq
+          if (state === 'dirty') {
+            const refreshId = allocateId()
+            pending.set(refreshId, { kind: 'refresh', watchId })
+            return JSON.stringify({
+              watchId,
+              refresh: {
+                id: refreshId,
+                method: METHOD_VIEW_READ,
+                params: { watchId, seenSeq: seq, ifRevision: watch.revision }
+              }
+            })
+          }
+          if (state === 'patch') {
+            watch.revision = notice.params.revision
+            return JSON.stringify({
+              watchId,
+              append: notice.params.append,
+              ack: {
+                method: METHOD_VIEW_ACK,
+                params: { watchId, seenSeq: seq, revision: notice.params.revision }
+              }
+            })
+          }
+          if (state === 'replaceRow') {
+            watch.revision = notice.params.revision
+            return JSON.stringify({
+              watchId,
+              replaceRow: {
+                revision: notice.params.revision,
+                row: notice.params.row
+              },
+              ack: {
+                method: METHOD_VIEW_ACK,
+                params: { watchId, seenSeq: seq, revision: notice.params.revision }
+              }
+            })
+          }
+          if (state === 'replace') {
+            watch.revision = notice.params.page.revision
+            return JSON.stringify({
+              watchId,
+              page: notice.params.page,
+              ack: {
+                method: METHOD_VIEW_ACK,
+                params: { watchId, seenSeq: seq, revision: notice.params.page.revision }
+              }
+            })
+          }
+          throw 'invalidRequest'
+        },
+        close(watchId) {
+          stats.closedWatchIds.push(watchId)
+          watches.delete(watchId)
+          for (const [id, entry] of pending) {
+            if ((entry.kind === 'watch' || entry.kind === 'refresh') && entry.watchId === watchId) {
+              pending.delete(id)
+            }
+          }
+        },
+        fail(id) {
+          stats.failedIds.push(id)
+          const entry = pending.get(id)
+          pending.delete(id)
+          if (entry && (entry.kind === 'watch' || entry.kind === 'refresh')) {
+            watches.delete(entry.watchId)
+          }
+        },
+        free() {
+          freed = true
+          stats.freed = true
+          watches.clear()
+          pending.clear()
+        }
+      }
+
+      if (includeExtensions) {
+        client.read_range = (json) => {
+          assertOpen()
+          const params = JSON.parse(json)
+          const id = allocateId()
+          pending.set(id, { kind: 'range' })
+          return JSON.stringify({
+            id,
+            method: METHOD_VIEW_READ,
+            params: { query: { kind: 'range', ...params } }
+          })
+        }
+        client.receive_range = (json) => {
+          assertOpen()
+          const reply = JSON.parse(json)
+          const entry = pending.get(reply.id)
+          if (!entry || entry.kind !== 'range') throw 'stale'
+          pending.delete(reply.id)
+          if (reply.result?.scopeId !== scopeId) throw 'unauthorized'
+          return JSON.stringify(reply.result)
+        }
+        client.receive_refresh = (id, json) => {
+          assertOpen()
+          const entry = pending.get(id)
+          if (!entry || entry.kind !== 'refresh') throw 'stale'
+          pending.delete(id)
+          const reply = JSON.parse(json)
+          if (reply.id !== id) throw 'stale'
+          if (reply.result === 'unchanged' || reply.result?.kind === 'unchanged') {
+            return JSON.stringify({ kind: 'unchanged' })
+          }
+          if (reply.result?.scopeId !== scopeId) throw 'unauthorized'
+          const watch = watches.get(entry.watchId)
+          if (watch) watch.revision = reply.result.page.revision
+          return JSON.stringify({ kind: 'snapshot', page: reply.result.page })
+        }
+        client.watch_close = (watchId) => {
+          assertOpen()
+          client.close(watchId)
+          const id = allocateId()
+          return JSON.stringify({ id, method: METHOD_WATCH_CLOSE, params: { watchId } })
+        }
+        client.call_cancel = (targetId) => {
+          assertOpen()
+          const id = allocateId()
+          return JSON.stringify({ id, method: METHOD_CALL_CANCEL, params: { id: targetId } })
+        }
+        client.disconnect = () => {
+          disconnected = true
+          stats.disconnected = true
+          watches.clear()
+          pending.clear()
+        }
+        client.check_retention = (retentionMs) => {
+          stats.retentionChecks.push(retentionMs)
+        }
+      }
+
+      created.push(stats)
+      return client
+    }
+  }
+
+  return module
+}
+
+function makeWirePage(revision, items, overrides = {}) {
+  return {
+    revision,
+    items,
+    before: overrides.before ?? null,
+    after: overrides.after ?? null,
+    consistency: overrides.consistency ?? 'snapshot',
+    coverage: overrides.coverage ?? 'complete',
+    sync: overrides.sync ?? 'local'
+  }
+}
+
+function setupBridge() {
+  const pair = new MockPortPair()
+  const sent = []
+  let onServerMessage = null
+
+  pair.port2.onmessage = (ev) => {
+    const msg = ev.data
+    if (msg.type === 'credit') return
+    sent.push(msg)
+    onServerMessage?.(msg)
+  }
+  pair.port2.start()
+
+  const bridge = new AppServerBridgeClient()
+  bridge.attachPort(pair.port1)
+
+  const reply = (id, result) => {
+    pair.port2.postMessage({ type: 'rpc-response', id, result })
+  }
+  const replyError = (id, code, message) => {
+    pair.port2.postMessage({ type: 'rpc-response', id, error: { code, message } })
+  }
+  const notify = (method, params, control = false) => {
+    pair.port2.postMessage({
+      type: 'rpc-notification',
+      method,
+      params,
+      ...(control ? { control: true } : {})
+    })
+  }
+  const assertNoLegacyWireTraffic = () => {
+    for (const msg of sent) {
+      assert.notEqual(msg.method, METHOD_CLIENT_EXECUTE, 'client/execute must never be sent')
+      assert.notEqual(
+        msg.method,
+        METHOD_DESKTOP_WORKSPACE_EVENT,
+        'desktop-workspace/event must never be sent'
+      )
+      assert.notEqual(msg.params?.command?.action, 'nextReady', 'nextReady must never be sent')
+    }
+  }
+
+  return {
+    pair,
+    bridge,
+    sent,
+    reply,
+    replyError,
+    notify,
+    setHandler: (fn) => {
+      onServerMessage = fn
+    },
+    assertNoLegacyWireTraffic,
+    close: () => bridge.close('test_done')
+  }
+}
+
+const VALID_ATTACH = {
+  scopeId: 11,
+  workspaceId: 'lw_alpha',
+  machineId: 'm_1',
+  userId: 'u_1',
+  capabilities: {
+    history: true,
+    inputSubmit: true,
+    inputReceipt: true,
+    turnStop: true,
+    pageReplace: true
+  }
+}
+
+const tick = () => new Promise((resolve) => queueMicrotask(resolve))
+
+void test('workspace/attach validates response strictly, deduplicates concurrent calls, and uses zero legacy methods', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm()
+  let attachCalls = 0
+  srv.setHandler((msg) => {
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      attachCalls += 1
+      queueMicrotask(() => srv.reply(msg.id, VALID_ATTACH))
+    }
+  })
+
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'lw_alpha'
+  })
+
+  // Concurrent attach() shares one RPC and instantiates one Wasm handle.
+  const [a1, a2] = await Promise.all([client.attach(), client.attach()])
+  assert.equal(attachCalls, 1)
+  assert.deepEqual(a1, a2)
+  assert.equal(wasm.created.length, 1)
+  assert.equal(wasm.created[0].scopeId, 11)
+  assert.equal(client.isAttached(), true)
+
+  // Detach is idempotent and sends control: true.
+  srv.setHandler((msg) => {
+    if (msg.method === METHOD_WORKSPACE_DETACH) {
+      srv.reply(msg.id, {})
+    }
+  })
+  await Promise.all([client.detach(), client.detach()])
+  const detachMsgs = srv.sent.filter((m) => m.method === METHOD_WORKSPACE_DETACH)
+  assert.equal(detachMsgs.length, 1)
+  assert.equal(detachMsgs[0].control, true)
+  assert.deepEqual(detachMsgs[0].params, { scopeId: 11 })
+  assert.equal(wasm.created[0].freed, true)
+  assert.equal(client.isDetached(), true)
+  await assert.rejects(
+    () => client.attach(),
+    (err) => err instanceof CanonicalClientError && err.code === 'closed'
+  )
+
+  srv.assertNoLegacyWireTraffic()
+  srv.close()
+
+  // Invalid attach payloads fail closed without instantiating Wasm client.
+  const invalidPayloads = [
+    { ...VALID_ATTACH, scopeId: 0 },
+    { ...VALID_ATTACH, workspaceId: 'lw_other' },
+    { ...VALID_ATTACH, machineId: '' },
+    { ...VALID_ATTACH, userId: '' },
+    { ...VALID_ATTACH, capabilities: null }
+  ]
+  for (const bad of invalidPayloads) {
+    const badSrv = setupBridge()
+    const badWasm = createHarnessWasm()
+    badSrv.setHandler((msg) => badSrv.reply(msg.id, bad))
+    const badClient = createCanonicalWorkspaceClient({
+      bridge: badSrv.bridge,
+      wasm: badWasm,
+      workspaceId: 'lw_alpha'
+    })
+    await assert.rejects(
+      () => badClient.attach(),
+      (err) => err instanceof CanonicalClientError
+    )
+    assert.equal(badWasm.created.length, 0)
+    badSrv.close()
+  }
+})
+
+void test('watch lifecycle buffers early notices, applies UTF-8 append/replaceRow/replacePage/refresh/closed, and controls ack/close', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm()
+  let watchId = 0
+  let refreshCount = 0
+
+  srv.setHandler((msg) => {
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      srv.reply(msg.id, VALID_ATTACH)
+      return
+    }
+    if (msg.method === METHOD_VIEW_WATCH) {
+      watchId = msg.id
+      // Emit early append notification BEFORE replying with the initial snapshot!
+      srv.notify(METHOD_VIEW_CHANGED, {
+        watchId,
+        seq: 1,
+        state: 'patch',
+        revision: 2,
+        append: {
+          base: 1,
+          revision: 2,
+          info: {
+            before: null,
+            after: null,
+            consistency: 'snapshot',
+            coverage: 'complete',
+            sync: 'local'
+          },
+          rows: [{ id: 't1', version: 2, offset: 3, text: '的' }]
+        }
+      })
+      srv.reply(msg.id, {
+        scopeId: 11,
+        push: { frames: 2, bytes: 32768, replace: true },
+        page: makeWirePage(1, [
+          {
+            id: 't1',
+            version: 1,
+            body: '好',
+            detail: { kind: 'message', role: 'assistant', truncated: false }
+          }
+        ])
+      })
+      return
+    }
+    if (msg.method === METHOD_VIEW_READ && msg.params?.watchId === watchId) {
+      refreshCount += 1
+      if (refreshCount === 1) {
+        srv.reply(msg.id, { kind: 'unchanged' })
+      } else {
+        srv.reply(msg.id, {
+          scopeId: 11,
+          page: makeWirePage(5, [
+            {
+              id: 't1',
+              version: 4,
+              body: '新的',
+              detail: { kind: 'message', role: 'assistant', truncated: false }
+            }
+          ])
+        })
+      }
+      return
+    }
+    if (msg.method === METHOD_WATCH_CLOSE) {
+      srv.reply(msg.id, {})
+    }
+  })
+
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'lw_alpha'
+  })
+  await client.attach()
+
+  const events = []
+  const handle = await client.watch(
+    { kind: 'history', workspaceId: 'lw_alpha', sessionId: 's1', projection: 'messages' },
+    { at: 'tail', rows: 20, bytes: 32768 },
+    (ev) => events.push(ev)
+  )
+
+  // Initial snapshot came first, then buffered UTF-8 append applied at byte offset 3!
+  assert.equal(events[0].kind, 'snapshot')
+  assert.equal(events[0].page.items[0].body, '好')
+  assert.equal(events[1].kind, 'append')
+  assert.equal(events[1].page.items[0].body, '好的')
+  assert.equal(events[1].page.revision, 2)
+
+  // view/ack was sent immediately with control: true.
+  const acks = srv.sent.filter((m) => m.method === METHOD_VIEW_ACK)
+  assert.equal(acks.length, 1)
+  assert.equal(acks[0].control, true)
+  assert.deepEqual(acks[0].params, { watchId, seenSeq: 1, revision: 2 })
+
+  // replaceRow advances revision and acks.
+  srv.notify(METHOD_VIEW_CHANGED, {
+    watchId,
+    seq: 2,
+    state: 'replaceRow',
+    revision: 3,
+    row: {
+      id: 't1',
+      version: 3,
+      body: '好的!',
+      detail: { kind: 'message', role: 'assistant', truncated: false }
+    }
+  })
+  assert.equal(events[2].kind, 'replaceRow')
+  assert.equal(events[2].row.body, '好的!')
+  assert.equal(srv.sent.filter((m) => m.method === METHOD_VIEW_ACK).length, 2)
+
+  // replacePage replaces page and acks.
+  srv.notify(METHOD_VIEW_CHANGED, {
+    watchId,
+    seq: 3,
+    state: 'replace',
+    page: makeWirePage(4, [
+      {
+        id: 't1',
+        version: 3,
+        body: '好的!',
+        detail: { kind: 'message', role: 'assistant', truncated: false }
+      }
+    ])
+  })
+  assert.equal(events[3].kind, 'replacePage')
+  assert.equal(events[3].page.revision, 4)
+  assert.equal(srv.sent.filter((m) => m.method === METHOD_VIEW_ACK).length, 3)
+
+  // dirty -> refresh Unchanged emits NO replacePage.
+  srv.notify(METHOD_VIEW_CHANGED, { watchId, seq: 4, state: 'dirty' })
+  await tick()
+  await tick()
+  assert.equal(refreshCount, 1)
+  assert.equal(events.length, 4)
+
+  // dirty -> refresh Snapshot emits replacePage with revision 5.
+  srv.notify(METHOD_VIEW_CHANGED, { watchId, seq: 5, state: 'dirty' })
+  await tick()
+  await tick()
+  assert.equal(refreshCount, 2)
+  assert.equal(events[4].kind, 'replacePage')
+  assert.equal(events[4].page.revision, 5)
+
+  // watch/close is idempotent and sent with control: true.
+  await Promise.all([handle.close(), handle.close()])
+  const closeMsgs = srv.sent.filter((m) => m.method === METHOD_WATCH_CLOSE)
+  assert.equal(closeMsgs.length, 1)
+  assert.equal(closeMsgs[0].control, true)
+  assert.deepEqual(closeMsgs[0].params, { watchId })
+
+  // Server-initiated closed emits { kind: 'closed' } and NEVER sends view/ack.
+  const acksBeforeClosed = srv.sent.filter((m) => m.method === METHOD_VIEW_ACK).length
+  const events2 = []
+  let watchId2 = 0
+  srv.setHandler((msg) => {
+    if (msg.method === METHOD_VIEW_WATCH) {
+      watchId2 = msg.id
+      srv.reply(msg.id, {
+        scopeId: 11,
+        push: null,
+        page: makeWirePage(1, [])
+      })
+    }
+  })
+  await client.watch(
+    { kind: 'history', workspaceId: 'lw_alpha', sessionId: 's2', projection: 'messages' },
+    { at: 'tail', rows: 10, bytes: 16384 },
+    (ev) => events2.push(ev)
+  )
+  srv.notify(METHOD_VIEW_CHANGED, {
+    watchId: watchId2,
+    seq: 1,
+    state: 'closed',
+    reason: 'compacted'
+  })
+  assert.equal(events2[1].kind, 'closed')
+  assert.equal(events2[1].reason, 'compacted')
+  assert.equal(srv.sent.filter((m) => m.method === METHOD_VIEW_ACK).length, acksBeforeClosed)
+
+  srv.assertNoLegacyWireTraffic()
+  srv.close()
+})
+
+void test('AbortSignal sends call/cancel with control: true for in-flight view/read and withdraws queued reads locally', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm()
+  let pendingReadMsg = null
+
+  srv.setHandler((msg) => {
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      srv.reply(msg.id, VALID_ATTACH)
+      return
+    }
+    if (msg.method === METHOD_VIEW_READ) {
+      pendingReadMsg = msg
+      return
+    }
+    if (msg.method === METHOD_CALL_CANCEL) {
+      srv.reply(msg.id, {})
+    }
+  })
+
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'lw_alpha'
+  })
+  await client.attach()
+
+  try {
+    // Pre-aborted signal sends nothing.
+    const preAbort = new AbortController()
+    preAbort.abort()
+    await assert.rejects(
+      () =>
+        client.readPage(
+          { kind: 'history', workspaceId: 'lw_alpha', sessionId: 's1', projection: 'messages' },
+          { at: 'tail', rows: 10, bytes: 16384 },
+          { signal: preAbort.signal }
+        ),
+      (err) => err.name === 'AbortError'
+    )
+    assert.equal(pendingReadMsg, null)
+
+    // Mid-flight abort sends top-level call/cancel (control: true) while original read settles.
+    const ac = new AbortController()
+    const readPromise = client.readPage(
+      { kind: 'history', workspaceId: 'lw_alpha', sessionId: 's1', projection: 'messages' },
+      { at: 'tail', rows: 10, bytes: 16384 },
+      { signal: ac.signal }
+    )
+    assert.ok(pendingReadMsg)
+    const targetReadId = pendingReadMsg.id
+    ac.abort()
+
+    const cancelMsgs = srv.sent.filter((m) => m.method === METHOD_CALL_CANCEL)
+    assert.equal(cancelMsgs.length, 1)
+    assert.equal(cancelMsgs[0].control, true)
+    assert.deepEqual(cancelMsgs[0].params, { id: targetReadId })
+
+    // Per Views §2.1, cancel response does not settle read; original read error settles it as AbortError.
+    srv.replyError(targetReadId, -32009, 'cancelled')
+    await assert.rejects(
+      () => readPromise,
+      (err) => err.name === 'AbortError'
+    )
+
+    // Drain outbound credit consumed by the first read, then fill the window so the next read queues locally.
+    const spentCredit = APP_SERVER_PORT_WINDOW_BYTES - srv.bridge.availableSendCredit
+    if (spentCredit > 0) {
+      srv.pair.port2.postMessage({
+        type: 'credit',
+        connectionEpoch: 0,
+        totalConsumedBytes: spentCredit,
+        bytes: spentCredit
+      })
+    }
+    const filler = srv.bridge.request(
+      'data/fill',
+      { pad: 'x'.repeat(APP_SERVER_PORT_WINDOW_BYTES) },
+      { id: 100 }
+    )
+    const queuedAc = new AbortController()
+    const queuedRead = client.readPage(
+      { kind: 'history', workspaceId: 'lw_alpha', sessionId: 's1', projection: 'messages' },
+      { at: 'tail', rows: 10, bytes: 16384 },
+      { signal: queuedAc.signal }
+    )
+    assert.equal(srv.bridge.availableSendCredit, 0)
+    assert.equal(srv.bridge.queuedOutboundCount, 1)
+    queuedAc.abort()
+    await assert.rejects(
+      () => queuedRead,
+      (err) => err.name === 'AbortError'
+    )
+    assert.equal(srv.sent.filter((m) => m.method === METHOD_CALL_CANCEL).length, 1)
+
+    srv.pair.port2.postMessage({
+      type: 'credit',
+      connectionEpoch: 0,
+      totalConsumedBytes: spentCredit + APP_SERVER_PORT_WINDOW_BYTES,
+      bytes: APP_SERVER_PORT_WINDOW_BYTES
+    })
+    srv.reply(100, {})
+    await filler
+
+    srv.assertNoLegacyWireTraffic()
+  } finally {
+    srv.close()
+  }
+})
+
+void test('input/submit, InputReceipt, turn/stop preserve exact u32 IDs and return typed outcomes', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm()
+  const seenIds = []
+
+  srv.setHandler((msg) => {
+    seenIds.push({ method: msg.method, id: msg.id, control: msg.control })
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      srv.reply(msg.id, VALID_ATTACH)
+      return
+    }
+    if (msg.method === METHOD_INPUT_SUBMIT) {
+      srv.reply(msg.id, {
+        id: msg.id,
+        scopeId: 11,
+        key: { target: msg.params.target, inputId: msg.params.inputId },
+        result: 'accepted'
+      })
+      return
+    }
+    if (msg.method === METHOD_VIEW_READ && msg.params?.query?.kind === 'inputReceipt') {
+      srv.reply(msg.id, {
+        id: msg.id,
+        scopeId: 11,
+        key: { target: msg.params.query.target, inputId: msg.params.query.inputId },
+        result: 'savedInOrder'
+      })
+      return
+    }
+    if (msg.method === METHOD_TURN_STOP) {
+      srv.reply(msg.id, {
+        id: msg.id,
+        scopeId: 11,
+        key: msg.params,
+        result: 'applied'
+      })
+    }
+  })
+
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'lw_alpha'
+  })
+  await client.attach()
+
+  const inputTransport = client.createInputTransport('s1')
+  const target = { workspaceId: 'lw_alpha', sessionId: 's1', machineId: 'm_1' }
+  const submitReceipt = await inputTransport.submit({
+    target,
+    inputId: 'in_1',
+    text: 'hello',
+    mode: 'send'
+  })
+  assert.equal(submitReceipt, 'accepted')
+
+  const lookupReceipt = await inputTransport.lookupReceipt('s1', 'in_1')
+  assert.equal(lookupReceipt, 'savedInOrder')
+
+  const stopOutcome = await client.stopTurn({ target, expectedTurnId: 'turn_1' })
+  assert.equal(stopOutcome, 'applied')
+
+  const stopMsg = seenIds.find((m) => m.method === METHOD_TURN_STOP)
+  assert.equal(stopMsg.control, true)
+
+  const rpcIds = seenIds.filter((m) => m.method !== METHOD_WORKSPACE_ATTACH).map((m) => m.id)
+  assert.deepEqual(rpcIds, [1, 2, 3])
+
+  srv.assertNoLegacyWireTraffic()
+  srv.close()
+})
+
+void test('scope/invalidated ignores unrelated scopeId and immediately poisons matching scope', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm()
+  let pendingReadId = 0
+
+  srv.setHandler((msg) => {
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      srv.reply(msg.id, VALID_ATTACH)
+      return
+    }
+    if (msg.method === METHOD_VIEW_WATCH) {
+      srv.reply(msg.id, { scopeId: 11, push: null, page: makeWirePage(1, []) })
+      return
+    }
+    if (msg.method === METHOD_VIEW_READ) {
+      pendingReadId = msg.id
+    }
+  })
+
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'lw_alpha'
+  })
+  await client.attach()
+
+  const watchEvents = []
+  await client.watch(
+    { kind: 'history', workspaceId: 'lw_alpha', sessionId: 's1', projection: 'messages' },
+    { at: 'tail', rows: 10, bytes: 16384 },
+    (ev) => watchEvents.push(ev)
+  )
+
+  // Unrelated scope invalidation is ignored.
+  srv.notify(METHOD_SCOPE_INVALIDATED, { scopeId: 999 }, true)
+  assert.equal(client.isRevoked(), false)
+  assert.equal(watchEvents.length, 1)
+
+  const pendingRead = client.readPage(
+    { kind: 'history', workspaceId: 'lw_alpha', sessionId: 's1', projection: 'messages' },
+    { at: 'tail', rows: 10, bytes: 16384 }
+  )
+  assert.ok(pendingReadId > 0)
+
+  // Matching scope invalidation clears watch, rejects pending read, frees Wasm, and poisons client.
+  srv.notify(METHOD_SCOPE_INVALIDATED, { scopeId: 11 }, true)
+  assert.equal(client.isRevoked(), true)
+  assert.equal(wasm.created[0].freed, true)
+  assert.equal(watchEvents[1].kind, 'invalidated')
+  assert.equal(watchEvents[1].scopeId, 11)
+
+  await assert.rejects(
+    () => pendingRead,
+    (err) => err instanceof CanonicalClientError && err.code === 'unauthorized'
+  )
+  await assert.rejects(
+    () =>
+      client.readPage(
+        { kind: 'history', workspaceId: 'lw_alpha', sessionId: 's1', projection: 'messages' },
+        { at: 'tail', rows: 10, bytes: 16384 }
+      ),
+    (err) => err instanceof CanonicalClientError && err.code === 'unauthorized'
+  )
+
+  srv.assertNoLegacyWireTraffic()
+  srv.close()
+})
+
+void test('createHistoryTransport satisfies CanonicalHistoryTransport end-to-end and supports fallback without extensions', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm({ includeExtensions: true })
+  let watchId = 0
+
+  srv.setHandler((msg) => {
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      srv.reply(msg.id, VALID_ATTACH)
+      return
+    }
+    if (msg.method === METHOD_VIEW_WATCH) {
+      watchId = msg.id
+      srv.reply(msg.id, {
+        scopeId: 11,
+        push: { frames: 2, bytes: 32768 },
+        page: makeWirePage(1, [
+          {
+            id: 'turn_1',
+            version: 1,
+            body: 'hi',
+            detail: {
+              kind: 'turn',
+              role: 'user',
+              itemCount: 1,
+              planCount: 0,
+              toolCallCount: 0,
+              thoughtCount: 0,
+              fileDiffCount: 0,
+              fileDiffAdd: 0,
+              fileDiffDel: 0
+            }
+          }
+        ])
+      })
+      return
+    }
+    if (msg.method === METHOD_VIEW_READ) {
+      const q = msg.params?.query
+      if (q?.kind === 'range') {
+        srv.reply(msg.id, {
+          scopeId: 11,
+          id: q.id,
+          version: q.version,
+          start: q.start,
+          data: JSON.stringify([{ type: 'text', text: 'hi' }]),
+          next: null
+        })
+        return
+      }
+      if (q?.kind === 'turnOrder') {
+        srv.reply(msg.id, { scopeId: 11, ordering: 'before' })
+        return
+      }
+      if (q?.kind === 'sessionFacts') {
+        srv.reply(msg.id, {
+          scopeId: 11,
+          facts: {
+            sessionId: 's1',
+            turnCount: 1,
+            pendingPermissionIds: [],
+            scheduledTaskRefs: [],
+            editedFileCount: 0,
+            sync: 'local',
+            coverage: 'complete'
+          }
+        })
+        return
+      }
+      if (q?.kind === 'history') {
+        srv.reply(msg.id, {
+          scopeId: 11,
+          page: makeWirePage(1, [
+            {
+              id: 'turn_1',
+              version: 1,
+              body: 'hi',
+              detail: {
+                kind: 'turn',
+                role: 'user',
+                itemCount: 1,
+                planCount: 0,
+                toolCallCount: 0,
+                thoughtCount: 0,
+                fileDiffCount: 0,
+                fileDiffAdd: 0,
+                fileDiffDel: 0
+              }
+            }
+          ])
+        })
+      }
+      return
+    }
+    if (msg.method === METHOD_WATCH_CLOSE) {
+      srv.reply(msg.id, {})
+    }
+  })
+
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'lw_alpha'
+  })
+  await client.attach()
+
+  const transport = client.createHistoryTransport('s1')
+  const historyEvents = []
+  const watchHandle = await transport.watchHistory(
+    { workspaceId: 'lw_alpha', sessionId: 's1', projection: 'turns', rows: 20, bytes: 32768 },
+    (ev) => historyEvents.push(ev)
+  )
+  assert.equal(historyEvents[0].kind, 'snapshot')
+  assert.equal(historyEvents[0].page.info.before, null)
+  assert.equal(historyEvents[0].page.info.sync, 'local')
+  assert.equal(historyEvents[0].page.items[0].id, 'turn_1')
+
+  srv.notify(METHOD_VIEW_CHANGED, {
+    watchId,
+    seq: 1,
+    state: 'patch',
+    revision: 2,
+    append: {
+      base: 1,
+      revision: 2,
+      info: {
+        before: null,
+        after: null,
+        consistency: 'snapshot',
+        coverage: 'complete',
+        sync: 'local'
+      },
+      rows: [{ id: 'turn_1', version: 2, offset: 2, text: '!' }]
+    }
+  })
+  assert.equal(historyEvents[1].kind, 'append')
+  assert.equal(historyEvents[1].revision, 2)
+  assert.equal(historyEvents[1].items[0].body, 'hi!')
+  await watchHandle.close()
+
+  const page = await transport.readHistoryPage({
+    workspaceId: 'lw_alpha',
+    sessionId: 's1',
+    projection: 'turns',
+    at: 'tail',
+    rows: 20,
+    bytes: 32768
+  })
+  assert.equal(page.items.length, 1)
+  assert.equal(page.items[0].id, 'turn_1')
+  assert.equal(page.info.coverage, 'complete')
+  assert.equal(
+    await transport.readTurnOrder({
+      workspaceId: 'lw_alpha',
+      sessionId: 's1',
+      left: 't1',
+      right: 't2'
+    }),
+    'before'
+  )
+  const facts = await transport.readSessionFacts({ workspaceId: 'lw_alpha', sessionId: 's1' })
+  assert.equal(facts?.turnCount, 1)
+  const range = await transport.readRange({
+    workspaceId: 'lw_alpha',
+    sessionId: 's1',
+    id: 'turn_1',
+    version: 1,
+    field: { kind: 'blocks' },
+    start: { offset: 0 },
+    bytes: 4096
+  })
+  assert.equal(range.id, 'turn_1')
+  srv.assertNoLegacyWireTraffic()
+  srv.close()
+
+  // Without optional extensions (current lody-next-wasm::NextClient surface),
+  // readRange fails closed with 'unsupported' while watch/close still works.
+  const baseSrv = setupBridge()
+  const baseWasm = createHarnessWasm({ includeExtensions: false })
+  baseSrv.setHandler((msg) => {
+    if (msg.method === METHOD_WORKSPACE_ATTACH) baseSrv.reply(msg.id, VALID_ATTACH)
+    else if (msg.method === METHOD_VIEW_WATCH) {
+      baseSrv.reply(msg.id, { scopeId: 11, push: null, page: makeWirePage(1, []) })
+    } else if (msg.method === METHOD_WATCH_CLOSE) {
+      baseSrv.reply(msg.id, {})
+    }
+  })
+  const baseClient = createCanonicalWorkspaceClient({
+    bridge: baseSrv.bridge,
+    wasm: baseWasm,
+    workspaceId: 'lw_alpha'
+  })
+  await baseClient.attach()
+  await assert.rejects(
+    () =>
+      baseClient.readRange({
+        workspaceId: 'lw_alpha',
+        sessionId: 's1',
+        id: 't1',
+        version: 1,
+        field: { kind: 'body' },
+        start: { offset: 0 },
+        bytes: 1024
+      }),
+    (err) => err instanceof CanonicalClientError && err.code === 'unsupported'
+  )
+  const baseWatch = await baseClient.watch(
+    { kind: 'history', workspaceId: 'lw_alpha', sessionId: 's1', projection: 'messages' },
+    { at: 'tail', rows: 5, bytes: 8192 },
+    () => {}
+  )
+  await baseWatch.close()
+  assert.equal(
+    baseSrv.sent.filter((m) => m.method === METHOD_WATCH_CLOSE && m.control === true).length,
+    1
+  )
+  baseSrv.assertNoLegacyWireTraffic()
+  baseSrv.close()
+})

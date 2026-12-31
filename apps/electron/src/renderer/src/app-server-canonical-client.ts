@@ -1,0 +1,1872 @@
+import {
+  JSONRPC_ERROR_CODES,
+  METHOD_CALL_CANCEL,
+  METHOD_INPUT_SUBMIT,
+  METHOD_SCOPE_INVALIDATED,
+  METHOD_TURN_STOP,
+  METHOD_VIEW_ACK,
+  METHOD_VIEW_CHANGED,
+  METHOD_VIEW_READ,
+  METHOD_VIEW_WATCH,
+  METHOD_WATCH_CLOSE,
+  METHOD_WORKSPACE_ATTACH,
+  METHOD_WORKSPACE_DETACH
+} from '@lody/shared/app-server-wire'
+import type { AppServerInputReceipt } from '@lody/components/lib/app-server-input-owner'
+import type {
+  CanonicalHistoryTransport,
+  CanonicalWatchHandle,
+  NextFieldTarget,
+  NextHistoryAnchorState,
+  NextHistoryCoverage,
+  NextHistoryPage,
+  NextHistoryPageInfo,
+  NextHistoryPosition,
+  NextHistoryRowDetail,
+  NextHistorySyncKind,
+  NextHistoryWatchEvent,
+  NextMessageRow,
+  NextRangeResult,
+  NextRangeStart,
+  NextSessionFactsResult,
+  NextTurnOrdering
+} from '@lody/components/providers/canonical-next-history-reader'
+import {
+  BridgePortClosedError,
+  BridgeRpcClientError,
+  type BridgeFenceEvent,
+  type BridgeNotificationEvent,
+  type BridgeNotifyOptions,
+  type BridgeReadyEvent,
+  type BridgeRequestOptions
+} from './app-server-bridge-client'
+
+const MAX_U32_ID = 0xffff_ffff
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
+const DEFAULT_WATCH_PUSH_BYTES = 65_536
+const MAX_BUFFERED_NOTICES_PER_WATCH = 128
+
+export type CanonicalErrorCode =
+  | 'unauthorized'
+  | 'unconfirmed'
+  | 'invalidRequest'
+  | 'unsupported'
+  | 'budgetTooSmall'
+  | 'busy'
+  | 'catchingUp'
+  | 'stale'
+  | 'closed'
+  | 'gap'
+
+const CANONICAL_ERROR_CODES: ReadonlySet<string> = new Set<string>([
+  'unauthorized',
+  'unconfirmed',
+  'invalidRequest',
+  'unsupported',
+  'budgetTooSmall',
+  'busy',
+  'catchingUp',
+  'stale',
+  'closed',
+  'gap'
+])
+
+/** Error thrown by the canonical renderer client with a protocol error code. */
+export class CanonicalClientError extends Error {
+  readonly code: CanonicalErrorCode
+
+  constructor(code: CanonicalErrorCode, message?: string, options?: { cause?: unknown }) {
+    super(message ?? code, options)
+    this.name = 'CanonicalClientError'
+    this.code = code
+  }
+}
+
+export interface CanonicalAttachCapabilities {
+  readonly history: boolean
+  readonly inputSubmit: boolean
+  readonly inputReceipt: boolean
+  readonly turnStop: boolean
+  readonly pageReplace?: boolean
+  readonly viewDelta?: number | null
+}
+
+export interface CanonicalAttachResult {
+  readonly scopeId: number
+  readonly workspaceId: string
+  readonly machineId: string
+  readonly userId: string
+  readonly capabilities: CanonicalAttachCapabilities
+}
+
+export interface CanonicalPushBudget {
+  readonly frames: number
+  readonly bytes: number
+  readonly replace?: boolean
+}
+
+export interface CanonicalWindow {
+  readonly at: NextHistoryPosition
+  readonly rows: number
+  readonly bytes: number
+}
+
+export interface CanonicalRow {
+  readonly id: string
+  readonly version: number
+  readonly body: string
+  readonly detail?: NextHistoryRowDetail | Record<string, unknown> | null
+}
+
+export interface CanonicalPage {
+  readonly revision: number
+  readonly items: readonly CanonicalRow[]
+  readonly before: string | null
+  readonly after: string | null
+  readonly consistency: 'snapshot' | 'live'
+  readonly coverage: NextHistoryCoverage
+  readonly coverageReason?: string | null
+  readonly anchor?: NextHistoryAnchorState | null
+  readonly sync: NextHistorySyncKind
+  readonly syncDetail?: string | null
+}
+
+export interface CanonicalAppendRow {
+  readonly id: string
+  readonly version: number
+  readonly offset: number
+  readonly text: string
+}
+
+export interface CanonicalAppendOutcome {
+  readonly base: number
+  readonly revision: number
+  readonly info: NextHistoryPageInfo
+  readonly rows: readonly CanonicalAppendRow[]
+}
+
+export type CanonicalWatchEvent =
+  | { readonly kind: 'snapshot'; readonly page: CanonicalPage }
+  | {
+      readonly kind: 'append'
+      readonly append: CanonicalAppendOutcome
+      readonly page?: CanonicalPage
+    }
+  | { readonly kind: 'replaceRow'; readonly revision: number; readonly row: CanonicalRow }
+  | { readonly kind: 'replacePage'; readonly page: CanonicalPage }
+  | { readonly kind: 'closed'; readonly reason?: string }
+  | { readonly kind: 'invalidated'; readonly scopeId: number; readonly reason?: string }
+
+export interface CanonicalTarget {
+  readonly workspaceId: string
+  readonly sessionId: string
+  readonly machineId: string
+}
+
+export interface CanonicalInputKey {
+  readonly target: CanonicalTarget
+  readonly inputId: string
+}
+
+export interface CanonicalAttachment {
+  readonly kind: 'image' | 'file'
+  readonly fileName: string
+  readonly mimeType: string
+  readonly sizeBytes: number
+}
+
+export interface CanonicalQuote {
+  readonly id: string
+  readonly text: string
+}
+
+export type CanonicalSendMode =
+  | { readonly mode: 'send' }
+  | { readonly mode: 'steer'; readonly expectedTurnId: string }
+  | { readonly mode: 'interruptAndSend'; readonly expectedTurnId: string }
+  | { readonly mode: 'queue' }
+
+export type CanonicalSubmitRequest = {
+  readonly target: CanonicalTarget
+  readonly inputId: string
+  readonly text: string
+  readonly attachments?: readonly CanonicalAttachment[]
+  readonly quotes?: readonly CanonicalQuote[]
+} & CanonicalSendMode
+
+export interface CanonicalStopTurnRequest {
+  readonly target: CanonicalTarget
+  readonly expectedTurnId: string
+}
+
+export type CanonicalStopOutcome = 'applied' | 'stale'
+
+export interface CanonicalRangeRequest {
+  readonly workspaceId: string
+  readonly sessionId: string
+  readonly id: string
+  readonly version: number
+  readonly field: NextFieldTarget
+  readonly start: NextRangeStart
+  readonly bytes: number
+  readonly rows?: number
+}
+
+export interface CanonicalTurnOrderRequest {
+  readonly workspaceId: string
+  readonly sessionId: string
+  readonly left: string
+  readonly right: string
+}
+
+export interface CanonicalSessionFactsRequest {
+  readonly workspaceId: string
+  readonly sessionId: string
+}
+
+export interface CanonicalCallOptions {
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+}
+
+export interface CanonicalWatchOptions {
+  readonly push?: CanonicalPushBudget | null
+}
+
+/**
+ * Structural contract matching `lody-next-wasm::NextClient`. Optional methods
+ * cover Phase 3B extensions so the client runs on both the current Wasm binary
+ * and extended harnesses without parallel wrappers.
+ */
+export interface CanonicalWasmClientLike {
+  watch(json: string): string
+  read(json: string): string
+  read_range?(json: string): string
+  submit(json: string): string
+  lookup(json: string): string
+  stop(json: string): string
+  watch_close?(watchId: number): string
+  call_cancel?(id: number): string
+  finish(id: number, json: string): string
+  receive(json: string): string
+  receive_range?(json: string): string
+  receive_refresh?(id: number, json: string): string
+  notice(json: string): string
+  close(watchId: number): void
+  fail(id: number): void
+  disconnect?(): void
+  check_retention?(retentionMs: number): void
+  free(): void
+}
+
+/** Structural contract matching `lody-next-wasm::NextTransport`. */
+export interface CanonicalWasmTransportLike {
+  state(): string
+  set_network_hint?(online: boolean): void
+  watch?(listener: (state: string) => void): () => void
+  reconnect(): number | null | undefined
+  connected(generation: number): boolean
+  disconnect(generation: number, reason: string): boolean
+  is_current(generation: number): boolean
+  free(): void
+}
+
+export interface CanonicalWasmModuleLike {
+  createClient(scopeId: number, capabilities: CanonicalAttachCapabilities): CanonicalWasmClientLike
+  createTransport?(): CanonicalWasmTransportLike
+}
+
+/** Minimal structural subset of `AppServerBridgeClient`. */
+export interface CanonicalBridgeLike {
+  request<TResult = unknown>(
+    method: string,
+    params?: unknown,
+    options?: BridgeRequestOptions
+  ): Promise<TResult>
+  notify(method: string, params?: unknown, options?: BridgeNotifyOptions): void
+  cancelQueuedRequest(id: number): boolean
+  onNotification(listener: (event: BridgeNotificationEvent) => void): () => void
+  onReady?(listener: (event: BridgeReadyEvent) => void): () => void
+  onFenceUpdated?(listener: (event: BridgeFenceEvent) => void): () => void
+  onDisconnected?(listener: (event: { reason?: string }) => void): () => void
+}
+
+export interface CreateCanonicalWorkspaceClientOptions {
+  readonly bridge: CanonicalBridgeLike
+  readonly wasm: CanonicalWasmModuleLike
+  readonly workspaceId: string
+  readonly requestTimeoutMs?: number
+}
+
+export interface CanonicalInputTransport {
+  submit(
+    input: CanonicalSubmitRequest,
+    options?: CanonicalCallOptions
+  ): Promise<AppServerInputReceipt>
+  lookupReceipt(
+    sessionId: string,
+    inputId: string,
+    signal?: AbortSignal
+  ): Promise<AppServerInputReceipt>
+}
+
+export interface CanonicalWorkspaceClient {
+  readonly workspaceId: string
+  getAttachInfo(): CanonicalAttachResult | null
+  isAttached(): boolean
+  isRevoked(): boolean
+  isDetached(): boolean
+  attach(): Promise<CanonicalAttachResult>
+  detach(): Promise<void>
+  watch(
+    query: Record<string, unknown>,
+    window: CanonicalWindow,
+    onEvent: (event: CanonicalWatchEvent) => void,
+    options?: CanonicalWatchOptions
+  ): Promise<CanonicalWatchHandle>
+  readPage(
+    query: Record<string, unknown>,
+    window: CanonicalWindow,
+    options?: CanonicalCallOptions
+  ): Promise<CanonicalPage>
+  readRange(
+    request: CanonicalRangeRequest,
+    options?: CanonicalCallOptions
+  ): Promise<NextRangeResult>
+  readTurnOrder(
+    request: CanonicalTurnOrderRequest,
+    options?: CanonicalCallOptions
+  ): Promise<NextTurnOrdering>
+  readSessionFacts(
+    request: CanonicalSessionFactsRequest,
+    options?: CanonicalCallOptions
+  ): Promise<NextSessionFactsResult | null>
+  lookupReceipt(
+    inputKey: CanonicalInputKey,
+    options?: CanonicalCallOptions
+  ): Promise<AppServerInputReceipt>
+  submit(
+    input: CanonicalSubmitRequest,
+    options?: CanonicalCallOptions
+  ): Promise<AppServerInputReceipt>
+  stopTurn(
+    request: CanonicalStopTurnRequest,
+    options?: CanonicalCallOptions
+  ): Promise<CanonicalStopOutcome>
+  createHistoryTransport(sessionId: string): CanonicalHistoryTransport
+  createInputTransport(sessionId: string, machineId?: string): CanonicalInputTransport
+}
+
+interface ParsedCall {
+  readonly id: number
+  readonly method: string
+  readonly params: unknown
+}
+
+interface ParsedNoticeOutcome {
+  readonly watchId?: number
+  readonly page?: CanonicalPage
+  readonly append?: CanonicalAppendOutcome
+  readonly replaceRow?: { readonly revision: number; readonly row: CanonicalRow }
+  readonly ack?: { readonly method: string; readonly params: unknown }
+  readonly refresh?: ParsedCall
+  readonly closed?: boolean | { readonly reason?: string }
+  readonly invalidated?: boolean
+}
+
+interface ActiveWatchEntry {
+  readonly watchId: number
+  readonly onEvent: (event: CanonicalWatchEvent) => void
+  initialReceived: boolean
+  closed: boolean
+  bufferedNotices: string[]
+  currentPage: CanonicalPage | null
+  pendingRefreshId: number | null
+}
+
+interface InFlightRequest {
+  readonly reject: (reason: Error) => void
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isValidU32Id(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_U32_ID
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0
+}
+
+function createAbortError(message = 'Canonical request aborted'): Error {
+  if (typeof DOMException === 'function') {
+    return new DOMException(message, 'AbortError')
+  }
+  const error = new Error(message)
+  error.name = 'AbortError'
+  return error
+}
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code <= 0x7f) {
+      bytes += 1
+    } else if (code <= 0x7ff) {
+      bytes += 2
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4
+        i += 1
+      } else {
+        bytes += 3
+      }
+    } else {
+      bytes += 3
+    }
+  }
+  return bytes
+}
+
+function toCanonicalError(reason: unknown): Error {
+  if (reason instanceof CanonicalClientError) return reason
+  if (typeof reason === 'string' && CANONICAL_ERROR_CODES.has(reason)) {
+    return new CanonicalClientError(reason as CanonicalErrorCode, reason)
+  }
+  if (reason instanceof BridgeRpcClientError) {
+    if (
+      reason.code === JSONRPC_ERROR_CODES.UNAUTHORIZED ||
+      reason.code === JSONRPC_ERROR_CODES.FORBIDDEN
+    ) {
+      return new CanonicalClientError('unauthorized', reason.message, { cause: reason })
+    }
+    if (reason.code === JSONRPC_ERROR_CODES.CANCELLED) {
+      return createAbortError(reason.message)
+    }
+    if (
+      reason.code === JSONRPC_ERROR_CODES.INVALID_PARAMS ||
+      reason.code === JSONRPC_ERROR_CODES.INVALID_REQUEST
+    ) {
+      return new CanonicalClientError('invalidRequest', reason.message, { cause: reason })
+    }
+    return reason
+  }
+  if (reason instanceof BridgePortClosedError) {
+    return new CanonicalClientError('closed', reason.message, { cause: reason })
+  }
+  return reason instanceof Error ? reason : new Error(String(reason))
+}
+
+function parseJsonCall(raw: string, expectedMethod: string): ParsedCall {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (cause) {
+    throw new CanonicalClientError('invalidRequest', `Invalid JSON call for '${expectedMethod}'`, {
+      cause
+    })
+  }
+  if (
+    !isPlainRecord(parsed) ||
+    !isValidU32Id(parsed.id) ||
+    typeof parsed.method !== 'string' ||
+    parsed.method !== expectedMethod
+  ) {
+    throw new CanonicalClientError(
+      'invalidRequest',
+      `Malformed Wasm call envelope for '${expectedMethod}'`
+    )
+  }
+  return {
+    id: parsed.id,
+    method: parsed.method,
+    params: parsed.params
+  }
+}
+
+function parseAttachResult(raw: unknown, expectedWorkspaceId: string): CanonicalAttachResult {
+  if (!isPlainRecord(raw)) {
+    throw new CanonicalClientError('invalidRequest', 'workspace/attach returned non-object result')
+  }
+  if (!isValidU32Id(raw.scopeId)) {
+    throw new CanonicalClientError('invalidRequest', 'workspace/attach returned invalid scopeId')
+  }
+  if (raw.workspaceId !== expectedWorkspaceId) {
+    throw new CanonicalClientError(
+      'unauthorized',
+      `workspace/attach returned mismatched workspaceId`
+    )
+  }
+  if (!isNonEmptyString(raw.machineId)) {
+    throw new CanonicalClientError('invalidRequest', 'workspace/attach missing machineId')
+  }
+  if (!isNonEmptyString(raw.userId)) {
+    throw new CanonicalClientError('invalidRequest', 'workspace/attach missing userId')
+  }
+  if (!isPlainRecord(raw.capabilities)) {
+    throw new CanonicalClientError('invalidRequest', 'workspace/attach missing capabilities')
+  }
+  const caps = raw.capabilities
+  const history = Boolean(caps.history)
+  const inputReceipt = Boolean(caps.inputReceipt)
+  const inputSubmit = Boolean(caps.inputSubmit) && inputReceipt
+  const turnStop = Boolean(caps.turnStop)
+  return {
+    scopeId: raw.scopeId,
+    workspaceId: expectedWorkspaceId,
+    machineId: raw.machineId,
+    userId: raw.userId,
+    capabilities: {
+      history,
+      inputSubmit,
+      inputReceipt,
+      turnStop,
+      ...(typeof caps.pageReplace === 'boolean' ? { pageReplace: caps.pageReplace } : {}),
+      ...(typeof caps.viewDelta === 'number' || caps.viewDelta === null
+        ? { viewDelta: caps.viewDelta }
+        : {})
+    }
+  }
+}
+
+function parseCanonicalPage(raw: unknown): CanonicalPage {
+  if (!isPlainRecord(raw)) {
+    throw new CanonicalClientError('invalidRequest', 'Malformed canonical page payload')
+  }
+  // Accept nested `{ info }` if an extended harness emits it, or flattened wire `PageInfo`.
+  const info = isPlainRecord(raw.info) ? raw.info : raw
+  if (typeof raw.revision !== 'number' || !Number.isInteger(raw.revision) || raw.revision < 0) {
+    throw new CanonicalClientError('invalidRequest', 'Canonical page missing valid revision')
+  }
+  if (!Array.isArray(raw.items)) {
+    throw new CanonicalClientError('invalidRequest', 'Canonical page missing items array')
+  }
+  const before =
+    info.before === null ? null : typeof info.before === 'string' ? info.before : undefined
+  const after = info.after === null ? null : typeof info.after === 'string' ? info.after : undefined
+  if (before === undefined || after === undefined) {
+    throw new CanonicalClientError('gap', 'Canonical page missing explicit before/after cursors')
+  }
+  const consistency = info.consistency === 'live' ? 'live' : 'snapshot'
+  const coverage: NextHistoryCoverage =
+    info.coverage === 'complete' || info.coverage === 'partial' || info.coverage === 'limited'
+      ? info.coverage
+      : 'partial'
+  const sync: NextHistorySyncKind =
+    info.sync === 'local' ||
+    info.sync === 'catchingUp' ||
+    info.sync === 'pendingUpload' ||
+    info.sync === 'failed'
+      ? info.sync
+      : 'local'
+  return {
+    revision: raw.revision,
+    items: raw.items as CanonicalRow[],
+    before,
+    after,
+    consistency,
+    coverage,
+    ...(info.coverageReason !== undefined
+      ? { coverageReason: info.coverageReason as string | null }
+      : {}),
+    ...(info.anchor !== undefined ? { anchor: info.anchor as NextHistoryAnchorState | null } : {}),
+    sync,
+    ...(info.syncDetail !== undefined ? { syncDetail: info.syncDetail as string | null } : {})
+  }
+}
+
+function applyCanonicalAppend(
+  current: CanonicalPage,
+  append: CanonicalAppendOutcome
+): CanonicalPage {
+  if (
+    append.base !== current.revision ||
+    append.revision === append.base ||
+    append.rows.length === 0 ||
+    append.rows.length > current.items.length
+  ) {
+    throw new CanonicalClientError('gap', 'Append baseline mismatch')
+  }
+  const byId = new Map<string, CanonicalAppendRow>()
+  for (const row of append.rows) {
+    if (!isNonEmptyString(row.id) || byId.has(row.id)) {
+      throw new CanonicalClientError('gap', 'Append row id invalid or duplicated')
+    }
+    byId.set(row.id, row)
+  }
+  let applied = 0
+  const items = current.items.map((row) => {
+    const patch = byId.get(row.id)
+    if (!patch) return row
+    if (patch.version === row.version || patch.offset !== utf8ByteLength(row.body)) {
+      throw new CanonicalClientError('gap', 'Append row version or UTF-8 byte offset mismatch')
+    }
+    applied += 1
+    return {
+      ...row,
+      version: patch.version,
+      body: row.body + patch.text
+    }
+  })
+  if (applied !== byId.size) {
+    throw new CanonicalClientError('gap', 'Append referenced unknown row')
+  }
+  return {
+    revision: append.revision,
+    items,
+    before: append.info.before,
+    after: append.info.after,
+    consistency: append.info.consistency,
+    coverage: append.info.coverage,
+    ...(append.info.coverageReason !== undefined
+      ? { coverageReason: append.info.coverageReason }
+      : {}),
+    ...(append.info.anchor !== undefined ? { anchor: append.info.anchor } : {}),
+    sync: append.info.sync,
+    ...(append.info.syncDetail !== undefined ? { syncDetail: append.info.syncDetail } : {})
+  }
+}
+
+function applyCanonicalRowReplace(
+  current: CanonicalPage,
+  revision: number,
+  row: CanonicalRow
+): CanonicalPage {
+  let found = false
+  const items = current.items.map((existing) => {
+    if (existing.id !== row.id) return existing
+    found = true
+    return row
+  })
+  if (!found) {
+    items.push(row)
+  }
+  return { ...current, revision, items }
+}
+
+function toNextMessageRow(row: CanonicalRow): NextMessageRow {
+  const detail = row.detail
+  const normalizedDetail: NextHistoryRowDetail =
+    isPlainRecord(detail) &&
+    (detail.kind === 'turn' || detail.kind === 'message' || detail.kind === 'unavailable')
+      ? (detail as unknown as NextHistoryRowDetail)
+      : { kind: 'unavailable' }
+  return {
+    id: row.id,
+    version: row.version,
+    body: row.body,
+    detail: normalizedDetail
+  }
+}
+
+function toNextHistoryPage(page: CanonicalPage): NextHistoryPage {
+  return {
+    revision: page.revision,
+    items: page.items.map(toNextMessageRow),
+    info: {
+      before: page.before,
+      after: page.after,
+      consistency: page.consistency,
+      coverage: page.coverage,
+      ...(page.coverageReason !== undefined ? { coverageReason: page.coverageReason } : {}),
+      ...(page.anchor !== undefined ? { anchor: page.anchor } : {}),
+      sync: page.sync,
+      ...(page.syncDetail !== undefined ? { syncDetail: page.syncDetail } : {})
+    }
+  }
+}
+
+function parseRefreshOutcome(
+  rawJson: string
+): { kind: 'unchanged' } | { kind: 'snapshot'; page: CanonicalPage } {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawJson)
+  } catch (cause) {
+    throw new CanonicalClientError('invalidRequest', 'Invalid JSON from receive_refresh', { cause })
+  }
+  if (parsed === 'unchanged') {
+    return { kind: 'unchanged' }
+  }
+  if (isPlainRecord(parsed)) {
+    if (parsed.kind === 'unchanged' || parsed.state === 'unchanged' || parsed.unchanged === true) {
+      return { kind: 'unchanged' }
+    }
+    if (isPlainRecord(parsed.page)) {
+      return { kind: 'snapshot', page: parseCanonicalPage(parsed.page) }
+    }
+  }
+  return { kind: 'snapshot', page: parseCanonicalPage(parsed) }
+}
+
+function parseStopOutcome(rawJson: string): CanonicalStopOutcome {
+  const parsed = JSON.parse(rawJson) as unknown
+  if (parsed === 'applied' || parsed === 'stale') return parsed
+  throw new CanonicalClientError(
+    'invalidRequest',
+    `Unexpected turn/stop outcome: ${String(parsed)}`
+  )
+}
+
+function parseReceipt(rawJson: string): AppServerInputReceipt {
+  const parsed = JSON.parse(rawJson) as unknown
+  if (
+    parsed === 'unknown' ||
+    parsed === 'accepted' ||
+    parsed === 'savedInOrder' ||
+    parsed === 'taken' ||
+    parsed === 'rejected' ||
+    parsed === 'abandoned'
+  ) {
+    return parsed
+  }
+  throw new CanonicalClientError('invalidRequest', `Unexpected receipt outcome: ${String(parsed)}`)
+}
+
+function assertExpectedScope(result: unknown, expectedScopeId: number): void {
+  if (isPlainRecord(result) && 'scopeId' in result && result.scopeId !== undefined) {
+    if (result.scopeId !== expectedScopeId) {
+      throw new CanonicalClientError('unauthorized', 'Response scopeId does not match attachment')
+    }
+  }
+}
+
+/**
+ * Production Electron renderer client speaking exclusively the 11 canonical
+ * top-level `lody-app-protocol` methods through `AppServerBridgeClient` and
+ * the portable `lody-next-wasm` state machine.
+ */
+export function createCanonicalWorkspaceClient(
+  options: CreateCanonicalWorkspaceClientOptions
+): CanonicalWorkspaceClient {
+  const { bridge, wasm, workspaceId } = options
+  const defaultTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+
+  let attachInfo: CanonicalAttachResult | null = null
+  let attachPromise: Promise<CanonicalAttachResult> | null = null
+  let detachPromise: Promise<void> | null = null
+  let wasmClient: CanonicalWasmClientLike | null = null
+  let stopNotifications: (() => void) | null = null
+  let stopDisconnected: (() => void) | null = null
+  let revoked = false
+  let detached = false
+  let disconnected = false
+
+  const watches = new Map<number, ActiveWatchEntry>()
+  const inFlight = new Map<number, InFlightRequest>()
+
+  const getAliveError = (): CanonicalClientError | null => {
+    if (revoked) return new CanonicalClientError('unauthorized', 'Canonical scope invalidated')
+    if (detached) return new CanonicalClientError('closed', 'Canonical workspace client detached')
+    if (disconnected) {
+      return new CanonicalClientError('closed', 'Canonical workspace client disconnected')
+    }
+    return null
+  }
+
+  const requireOpenClient = (): {
+    client: CanonicalWasmClientLike
+    info: CanonicalAttachResult
+  } => {
+    const err = getAliveError()
+    if (err) throw err
+    if (!wasmClient || !attachInfo) {
+      throw new CanonicalClientError('closed', 'Canonical workspace client is not attached')
+    }
+    return { client: wasmClient, info: attachInfo }
+  }
+
+  const cleanupSubscriptions = (): void => {
+    stopNotifications?.()
+    stopNotifications = null
+    stopDisconnected?.()
+    stopDisconnected = null
+  }
+
+  const freeWasmClient = (): void => {
+    const handle = wasmClient
+    wasmClient = null
+    if (!handle) return
+    try {
+      handle.free()
+    } catch {
+      // Idempotent teardown must not mask the primary revocation/detach reason.
+    }
+  }
+
+  const cancelQueuedSafely = (id: number): boolean => {
+    try {
+      return bridge.cancelQueuedRequest(id)
+    } catch {
+      return false
+    }
+  }
+
+  const rejectAllInFlight = (error: Error): void => {
+    const pending = [...inFlight.entries()]
+    inFlight.clear()
+    for (const [id, entry] of pending) {
+      cancelQueuedSafely(id)
+      entry.reject(error)
+    }
+  }
+
+  const closeWatchLocally = (entry: ActiveWatchEntry): void => {
+    entry.closed = true
+    entry.bufferedNotices.length = 0
+    watches.delete(entry.watchId)
+    if (entry.pendingRefreshId !== null) {
+      const refreshId = entry.pendingRefreshId
+      entry.pendingRefreshId = null
+      cancelQueuedSafely(refreshId)
+    }
+  }
+
+  const poisonRevoked = (reason?: string): void => {
+    if (revoked) return
+    revoked = true
+    const scopeId = attachInfo?.scopeId ?? 0
+    const activeWatches = [...watches.values()]
+    watches.clear()
+    for (const entry of activeWatches) {
+      closeWatchLocally(entry)
+    }
+    cleanupSubscriptions()
+    freeWasmClient()
+    const error = new CanonicalClientError('unauthorized', reason ?? 'Canonical scope invalidated')
+    rejectAllInFlight(error)
+    for (const entry of activeWatches) {
+      try {
+        entry.onEvent({
+          kind: 'invalidated',
+          scopeId,
+          ...(reason !== undefined ? { reason } : {})
+        })
+      } catch {
+        // Subscriber errors must not prevent clearing remaining watches.
+      }
+    }
+  }
+
+  const handleDisconnected = (reason?: string): void => {
+    if (disconnected || revoked || detached) return
+    disconnected = true
+    const handle = wasmClient
+    try {
+      handle?.disconnect?.()
+    } catch {
+      // Ignore disconnect hook failures during teardown.
+    }
+    const activeWatches = [...watches.values()]
+    watches.clear()
+    for (const entry of activeWatches) {
+      closeWatchLocally(entry)
+    }
+    cleanupSubscriptions()
+    freeWasmClient()
+    const error = new CanonicalClientError('closed', reason ?? 'Canonical transport disconnected')
+    rejectAllInFlight(error)
+    for (const entry of activeWatches) {
+      try {
+        entry.onEvent({ kind: 'closed', reason: reason ?? 'disconnected' })
+      } catch {
+        // Subscriber errors must not break teardown.
+      }
+    }
+  }
+
+  const sendCallCancel = (targetId: number): void => {
+    if (getAliveError()) return
+    const handle = wasmClient
+    if (!handle) return
+    try {
+      if (typeof handle.call_cancel === 'function') {
+        const call = parseJsonCall(handle.call_cancel(targetId), METHOD_CALL_CANCEL)
+        void bridge
+          .request(METHOD_CALL_CANCEL, call.params, {
+            id: call.id,
+            control: true,
+            timeoutMs: defaultTimeoutMs
+          })
+          .catch(() => {})
+        return
+      }
+      void bridge
+        .request(
+          METHOD_CALL_CANCEL,
+          { id: targetId },
+          { control: true, timeoutMs: defaultTimeoutMs }
+        )
+        .catch(() => {})
+    } catch {
+      // Best-effort cancel; the original read remains responsible for settling.
+    }
+  }
+
+  const executeCancelableRead = async <T>(
+    call: ParsedCall,
+    options: CanonicalCallOptions | undefined,
+    decodeResult: (result: unknown) => T
+  ): Promise<T> => {
+    const signal = options?.signal
+    if (signal?.aborted) {
+      wasmClient?.fail(call.id)
+      throw createAbortError()
+    }
+
+    let aborted = false
+    let settled = false
+    let rejectAbort: ((err: Error) => void) | null = null
+
+    const onAbort = (): void => {
+      if (settled || aborted) return
+      aborted = true
+      if (cancelQueuedSafely(call.id)) {
+        wasmClient?.fail(call.id)
+        settled = true
+        inFlight.delete(call.id)
+        rejectAbort?.(createAbortError())
+        return
+      }
+      sendCallCancel(call.id)
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      rejectAbort = reject
+      inFlight.set(call.id, {
+        reject: (err) => {
+          if (settled) return
+          settled = true
+          signal?.removeEventListener('abort', onAbort)
+          reject(err)
+        }
+      })
+      signal?.addEventListener('abort', onAbort, { once: true })
+
+      void bridge
+        .request(call.method, call.params, {
+          id: call.id,
+          timeoutMs: options?.timeoutMs ?? defaultTimeoutMs
+        })
+        .then(
+          (rawResult) => {
+            if (settled) return
+            settled = true
+            signal?.removeEventListener('abort', onAbort)
+            inFlight.delete(call.id)
+            const aliveErr = getAliveError()
+            if (aliveErr) {
+              reject(aliveErr)
+              return
+            }
+            try {
+              resolve(decodeResult(rawResult))
+            } catch (err) {
+              reject(toCanonicalError(err))
+            }
+          },
+          (rawError) => {
+            if (settled) return
+            settled = true
+            signal?.removeEventListener('abort', onAbort)
+            inFlight.delete(call.id)
+            wasmClient?.fail(call.id)
+            const aliveErr = getAliveError()
+            if (aliveErr) {
+              reject(aliveErr)
+              return
+            }
+            if (aborted) {
+              reject(createAbortError())
+              return
+            }
+            reject(toCanonicalError(rawError))
+          }
+        )
+    })
+  }
+
+  const runWatchRefresh = (entry: ActiveWatchEntry, refresh: ParsedCall): void => {
+    const aliveErr = getAliveError()
+    if (aliveErr || entry.closed) return
+    if (entry.pendingRefreshId !== null && entry.pendingRefreshId !== refresh.id) {
+      cancelQueuedSafely(entry.pendingRefreshId)
+    }
+    entry.pendingRefreshId = refresh.id
+
+    void bridge
+      .request(METHOD_VIEW_READ, refresh.params, {
+        id: refresh.id,
+        timeoutMs: defaultTimeoutMs
+      })
+      .then(
+        (rawResult) => {
+          if (entry.pendingRefreshId === refresh.id) {
+            entry.pendingRefreshId = null
+          }
+          if (entry.closed || getAliveError()) return
+          const handle = wasmClient
+          if (!handle) return
+          const replyJson = JSON.stringify({ id: refresh.id, result: rawResult })
+          try {
+            if (typeof handle.receive_refresh === 'function') {
+              const outcome = parseRefreshOutcome(handle.receive_refresh(refresh.id, replyJson))
+              if (outcome.kind === 'unchanged') {
+                return
+              }
+              entry.currentPage = outcome.page
+              entry.onEvent({ kind: 'replacePage', page: outcome.page })
+              return
+            }
+            const page = parseCanonicalPage(JSON.parse(handle.receive(replyJson)))
+            entry.currentPage = page
+            entry.onEvent({ kind: 'replacePage', page })
+          } catch (err) {
+            const normalized = toCanonicalError(err)
+            closeWatchLocally(entry)
+            try {
+              handle.close(entry.watchId)
+            } catch {
+              // Ignore close error on malformed refresh.
+            }
+            entry.onEvent({ kind: 'closed', reason: normalized.message })
+          }
+        },
+        (rawError) => {
+          if (entry.pendingRefreshId === refresh.id) {
+            entry.pendingRefreshId = null
+          }
+          if (entry.closed || getAliveError()) return
+          const handle = wasmClient
+          closeWatchLocally(entry)
+          try {
+            handle?.fail(refresh.id)
+          } catch {
+            // Ignore cleanup failure after transport error.
+          }
+          entry.onEvent({ kind: 'closed', reason: toCanonicalError(rawError).message })
+        }
+      )
+  }
+
+  const processWatchNoticeJson = (entry: ActiveWatchEntry, noticeJson: string): void => {
+    if (entry.closed || getAliveError()) return
+    const handle = wasmClient
+    if (!handle) return
+
+    let rawOutcome: string
+    try {
+      rawOutcome = handle.notice(noticeJson)
+    } catch (err) {
+      const normalized = toCanonicalError(err)
+      closeWatchLocally(entry)
+      try {
+        handle.close(entry.watchId)
+      } catch {
+        // Ignore close error after failed notice.
+      }
+      entry.onEvent({ kind: 'closed', reason: normalized.message })
+      return
+    }
+
+    let outcome: ParsedNoticeOutcome
+    try {
+      outcome = JSON.parse(rawOutcome) as ParsedNoticeOutcome
+    } catch (err) {
+      closeWatchLocally(entry)
+      try {
+        handle.close(entry.watchId)
+      } catch {
+        // Ignore close error on invalid outcome JSON.
+      }
+      entry.onEvent({ kind: 'closed', reason: toCanonicalError(err).message })
+      return
+    }
+
+    if (outcome.closed) {
+      closeWatchLocally(entry)
+      try {
+        handle.close(entry.watchId)
+      } catch {
+        // Ignore close error when server already closed watch.
+      }
+      const reason =
+        typeof outcome.closed === 'object' && outcome.closed !== null
+          ? outcome.closed.reason
+          : undefined
+      entry.onEvent({
+        kind: 'closed',
+        ...(reason !== undefined ? { reason } : {})
+      })
+      return
+    }
+
+    if (outcome.ack && outcome.ack.method === METHOD_VIEW_ACK) {
+      try {
+        bridge.notify(METHOD_VIEW_ACK, outcome.ack.params, { control: true })
+      } catch {
+        // Port closure will trigger disconnect/cleanup separately.
+      }
+    }
+
+    if (outcome.append) {
+      let updatedPage: CanonicalPage | undefined
+      if (entry.currentPage) {
+        try {
+          updatedPage = applyCanonicalAppend(entry.currentPage, outcome.append)
+          entry.currentPage = updatedPage
+        } catch (err) {
+          closeWatchLocally(entry)
+          try {
+            handle.close(entry.watchId)
+          } catch {
+            // Ignore close error on append gap.
+          }
+          entry.onEvent({ kind: 'closed', reason: toCanonicalError(err).message })
+          return
+        }
+      }
+      entry.onEvent({
+        kind: 'append',
+        append: outcome.append,
+        ...(updatedPage ? { page: updatedPage } : {})
+      })
+    }
+
+    if (outcome.replaceRow) {
+      if (entry.currentPage) {
+        entry.currentPage = applyCanonicalRowReplace(
+          entry.currentPage,
+          outcome.replaceRow.revision,
+          outcome.replaceRow.row
+        )
+      }
+      entry.onEvent({
+        kind: 'replaceRow',
+        revision: outcome.replaceRow.revision,
+        row: outcome.replaceRow.row
+      })
+    }
+
+    if (outcome.page) {
+      const page = parseCanonicalPage(outcome.page)
+      entry.currentPage = page
+      entry.onEvent({ kind: 'replacePage', page })
+    }
+
+    if (outcome.refresh) {
+      runWatchRefresh(entry, outcome.refresh)
+    }
+  }
+
+  const handleNotification = (event: BridgeNotificationEvent): void => {
+    if (getAliveError()) return
+    const handle = wasmClient
+    if (!handle) return
+
+    if (event.method === METHOD_SCOPE_INVALIDATED) {
+      const noticeJson = JSON.stringify({
+        method: METHOD_SCOPE_INVALIDATED,
+        params: event.params
+      })
+      try {
+        const outcome = JSON.parse(handle.notice(noticeJson)) as { invalidated?: boolean }
+        if (outcome.invalidated === true) {
+          poisonRevoked()
+        }
+      } catch (err) {
+        if (
+          isPlainRecord(event.params) &&
+          attachInfo &&
+          event.params.scopeId === attachInfo.scopeId
+        ) {
+          poisonRevoked(toCanonicalError(err).message)
+        }
+      }
+      return
+    }
+
+    if (event.method !== METHOD_VIEW_CHANGED || !isPlainRecord(event.params)) {
+      return
+    }
+    const watchId = event.params.watchId
+    if (!isValidU32Id(watchId)) return
+    const entry = watches.get(watchId)
+    if (!entry || entry.closed) return
+
+    const noticeJson = JSON.stringify({
+      method: METHOD_VIEW_CHANGED,
+      params: event.params
+    })
+    if (!entry.initialReceived) {
+      if (entry.bufferedNotices.length >= MAX_BUFFERED_NOTICES_PER_WATCH) {
+        closeWatchLocally(entry)
+        try {
+          handle.close(watchId)
+        } catch {
+          // Ignore close error on buffer overflow.
+        }
+        entry.onEvent({ kind: 'closed', reason: 'notice_buffer_overflow' })
+        return
+      }
+      entry.bufferedNotices.push(noticeJson)
+      return
+    }
+    processWatchNoticeJson(entry, noticeJson)
+  }
+
+  const sendWatchClose = async (entry: ActiveWatchEntry): Promise<void> => {
+    if (entry.closed) return
+    const { watchId } = entry
+    closeWatchLocally(entry)
+
+    const handle = wasmClient
+    if (!handle || getAliveError()) return
+
+    if (cancelQueuedSafely(watchId)) {
+      try {
+        handle.close(watchId)
+      } catch {
+        // Ignore close error for withdrawn queued watch.
+      }
+      return
+    }
+
+    try {
+      if (typeof handle.watch_close === 'function') {
+        const call = parseJsonCall(handle.watch_close(watchId), METHOD_WATCH_CLOSE)
+        await bridge.request(METHOD_WATCH_CLOSE, call.params, {
+          id: call.id,
+          control: true,
+          timeoutMs: defaultTimeoutMs
+        })
+        return
+      }
+      handle.close(watchId)
+      await bridge.request(
+        METHOD_WATCH_CLOSE,
+        { watchId },
+        { control: true, timeoutMs: defaultTimeoutMs }
+      )
+    } catch {
+      // Best-effort server watch release on teardown/disconnect.
+    }
+  }
+
+  const attach = async (): Promise<CanonicalAttachResult> => {
+    const aliveErr = getAliveError()
+    if (aliveErr) throw aliveErr
+    if (attachInfo && wasmClient) return attachInfo
+    if (attachPromise) return attachPromise
+
+    const pending = (async (): Promise<CanonicalAttachResult> => {
+      const raw = await bridge.request(
+        METHOD_WORKSPACE_ATTACH,
+        { workspaceId },
+        { timeoutMs: defaultTimeoutMs }
+      )
+      const postErr = getAliveError()
+      if (postErr) throw postErr
+
+      const parsed = parseAttachResult(raw, workspaceId)
+      const client = wasm.createClient(parsed.scopeId, parsed.capabilities)
+      const afterCreateErr = getAliveError()
+      if (afterCreateErr) {
+        try {
+          client.free()
+        } catch {
+          // Ignore teardown error.
+        }
+        throw afterCreateErr
+      }
+
+      attachInfo = parsed
+      wasmClient = client
+      stopNotifications = bridge.onNotification(handleNotification)
+      if (typeof bridge.onDisconnected === 'function') {
+        stopDisconnected = bridge.onDisconnected((ev) => {
+          handleDisconnected(ev?.reason)
+        })
+      }
+      return parsed
+    })().finally(() => {
+      attachPromise = null
+    })
+
+    attachPromise = pending
+    return pending
+  }
+
+  const detach = async (): Promise<void> => {
+    if (detachPromise) return detachPromise
+    if (detached) return
+
+    detachPromise = (async () => {
+      detached = true
+      const info = attachInfo
+      const activeWatches = [...watches.values()]
+      watches.clear()
+      for (const entry of activeWatches) {
+        closeWatchLocally(entry)
+      }
+      rejectAllInFlight(new CanonicalClientError('closed', 'Canonical workspace client detached'))
+      cleanupSubscriptions()
+
+      if (info && !revoked && !disconnected) {
+        try {
+          await bridge.request(
+            METHOD_WORKSPACE_DETACH,
+            { scopeId: info.scopeId },
+            { control: true, timeoutMs: defaultTimeoutMs }
+          )
+        } catch {
+          // Detach must complete local handle cleanup even if the bridge already closed.
+        }
+      }
+
+      freeWasmClient()
+      attachInfo = null
+      for (const entry of activeWatches) {
+        try {
+          entry.onEvent({ kind: 'closed', reason: 'detached' })
+        } catch {
+          // Subscriber errors must not prevent detach completion.
+        }
+      }
+    })()
+
+    return detachPromise
+  }
+
+  const watch = async (
+    query: Record<string, unknown>,
+    window: CanonicalWindow,
+    onEvent: (event: CanonicalWatchEvent) => void,
+    watchOptions?: CanonicalWatchOptions
+  ): Promise<CanonicalWatchHandle> => {
+    const { client, info } = requireOpenClient()
+    const push =
+      watchOptions?.push !== undefined
+        ? watchOptions.push
+        : {
+            frames: 2,
+            bytes: Math.min(Math.max(1, window.bytes), DEFAULT_WATCH_PUSH_BYTES),
+            ...(info.capabilities.pageReplace ? { replace: true } : {})
+          }
+
+    let call: ParsedCall
+    try {
+      call = parseJsonCall(client.watch(JSON.stringify({ query, window, push })), METHOD_VIEW_WATCH)
+    } catch (err) {
+      throw toCanonicalError(err)
+    }
+
+    const entry: ActiveWatchEntry = {
+      watchId: call.id,
+      onEvent,
+      initialReceived: false,
+      closed: false,
+      bufferedNotices: [],
+      currentPage: null,
+      pendingRefreshId: null
+    }
+    // Register listener BEFORE awaiting the bridge RPC so early notifications buffer in order.
+    watches.set(entry.watchId, entry)
+
+    let rawResult: unknown
+    try {
+      rawResult = await bridge.request(METHOD_VIEW_WATCH, call.params, {
+        id: call.id,
+        timeoutMs: defaultTimeoutMs
+      })
+    } catch (err) {
+      if (!entry.closed) {
+        closeWatchLocally(entry)
+        try {
+          wasmClient?.fail(entry.watchId)
+        } catch {
+          // Ignore cleanup failure after watch open error.
+        }
+      }
+      throw getAliveError() ?? toCanonicalError(err)
+    }
+
+    const aliveErr = getAliveError()
+    if (aliveErr) {
+      closeWatchLocally(entry)
+      throw aliveErr
+    }
+    if (entry.closed) {
+      throw new CanonicalClientError('closed', 'Watch closed before initial snapshot arrived')
+    }
+
+    const activeClient = wasmClient
+    if (!activeClient) {
+      closeWatchLocally(entry)
+      throw new CanonicalClientError('closed', 'Canonical workspace client closed')
+    }
+
+    let initialPage: CanonicalPage
+    try {
+      const replyJson = JSON.stringify({ id: entry.watchId, result: rawResult })
+      initialPage = parseCanonicalPage(JSON.parse(activeClient.receive(replyJson)))
+    } catch (err) {
+      closeWatchLocally(entry)
+      try {
+        activeClient.close(entry.watchId)
+      } catch {
+        // Ignore close failure on invalid snapshot.
+      }
+      const normalized = toCanonicalError(err)
+      onEvent({ kind: 'closed', reason: normalized.message })
+      throw normalized
+    }
+
+    entry.initialReceived = true
+    entry.currentPage = initialPage
+    onEvent({ kind: 'snapshot', page: initialPage })
+
+    // Drain any notifications buffered before the initial snapshot arrived, strictly in order.
+    const pendingNotices = entry.bufferedNotices.splice(0, entry.bufferedNotices.length)
+    for (const noticeJson of pendingNotices) {
+      if (entry.closed || getAliveError()) break
+      processWatchNoticeJson(entry, noticeJson)
+    }
+
+    let closePromise: Promise<void> | null = null
+    return {
+      close(): Promise<void> {
+        if (!closePromise) {
+          closePromise = sendWatchClose(entry)
+        }
+        return closePromise
+      }
+    }
+  }
+
+  const readPage = async (
+    query: Record<string, unknown>,
+    window: CanonicalWindow,
+    callOptions?: CanonicalCallOptions
+  ): Promise<CanonicalPage> => {
+    const { client } = requireOpenClient()
+    if (callOptions?.signal?.aborted) {
+      throw createAbortError()
+    }
+    let call: ParsedCall
+    try {
+      call = parseJsonCall(client.read(JSON.stringify({ query, window })), METHOD_VIEW_READ)
+    } catch (err) {
+      throw toCanonicalError(err)
+    }
+    return executeCancelableRead(call, callOptions, (rawResult) => {
+      const handle = wasmClient
+      if (!handle) {
+        throw new CanonicalClientError('closed', 'Canonical workspace client closed')
+      }
+      const replyJson = JSON.stringify({ id: call.id, result: rawResult })
+      return parseCanonicalPage(JSON.parse(handle.receive(replyJson)))
+    })
+  }
+
+  const readRange = async (
+    request: CanonicalRangeRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<NextRangeResult> => {
+    const { client, info } = requireOpenClient()
+    if (typeof client.read_range !== 'function') {
+      throw new CanonicalClientError('unsupported', 'Wasm client does not support read_range')
+    }
+    if (callOptions?.signal?.aborted) {
+      throw createAbortError()
+    }
+    let call: ParsedCall
+    try {
+      call = parseJsonCall(client.read_range(JSON.stringify(request)), METHOD_VIEW_READ)
+    } catch (err) {
+      throw toCanonicalError(err)
+    }
+    return executeCancelableRead(call, callOptions, (rawResult) => {
+      const handle = wasmClient
+      if (!handle) {
+        throw new CanonicalClientError('closed', 'Canonical workspace client closed')
+      }
+      if (typeof handle.receive_range === 'function') {
+        const replyJson = JSON.stringify({ id: call.id, result: rawResult })
+        return JSON.parse(handle.receive_range(replyJson)) as NextRangeResult
+      }
+      assertExpectedScope(rawResult, info.scopeId)
+      return rawResult as NextRangeResult
+    })
+  }
+
+  const readTurnOrder = async (
+    request: CanonicalTurnOrderRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<NextTurnOrdering> => {
+    const { client, info } = requireOpenClient()
+    if (callOptions?.signal?.aborted) {
+      throw createAbortError()
+    }
+    let call: ParsedCall
+    try {
+      call = parseJsonCall(
+        client.read(
+          JSON.stringify({
+            query: {
+              kind: 'turnOrder',
+              workspaceId: request.workspaceId,
+              sessionId: request.sessionId,
+              left: request.left,
+              right: request.right
+            }
+          })
+        ),
+        METHOD_VIEW_READ
+      )
+    } catch (err) {
+      throw toCanonicalError(err)
+    }
+    return executeCancelableRead(call, callOptions, (rawResult) => {
+      assertExpectedScope(rawResult, info.scopeId)
+      if (
+        rawResult === 'before' ||
+        rawResult === 'equal' ||
+        rawResult === 'after' ||
+        rawResult === 'unknown'
+      ) {
+        return rawResult
+      }
+      if (
+        isPlainRecord(rawResult) &&
+        (rawResult.ordering === 'before' ||
+          rawResult.ordering === 'equal' ||
+          rawResult.ordering === 'after' ||
+          rawResult.ordering === 'unknown')
+      ) {
+        return rawResult.ordering
+      }
+      throw new CanonicalClientError('invalidRequest', 'Unexpected turnOrder response')
+    })
+  }
+
+  const readSessionFacts = async (
+    request: CanonicalSessionFactsRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<NextSessionFactsResult | null> => {
+    const { client, info } = requireOpenClient()
+    if (callOptions?.signal?.aborted) {
+      throw createAbortError()
+    }
+    let call: ParsedCall
+    try {
+      call = parseJsonCall(
+        client.read(
+          JSON.stringify({
+            query: {
+              kind: 'sessionFacts',
+              workspaceId: request.workspaceId,
+              sessionId: request.sessionId
+            }
+          })
+        ),
+        METHOD_VIEW_READ
+      )
+    } catch (err) {
+      throw toCanonicalError(err)
+    }
+    return executeCancelableRead(call, callOptions, (rawResult) => {
+      if (rawResult === null || rawResult === undefined) return null
+      assertExpectedScope(rawResult, info.scopeId)
+      if (isPlainRecord(rawResult) && 'facts' in rawResult) {
+        return (rawResult.facts as NextSessionFactsResult | null) ?? null
+      }
+      return rawResult as NextSessionFactsResult
+    })
+  }
+
+  const lookupReceipt = async (
+    inputKey: CanonicalInputKey,
+    callOptions?: CanonicalCallOptions
+  ): Promise<AppServerInputReceipt> => {
+    const { client } = requireOpenClient()
+    if (callOptions?.signal?.aborted) {
+      throw createAbortError()
+    }
+    let call: ParsedCall
+    try {
+      call = parseJsonCall(client.lookup(JSON.stringify(inputKey)), METHOD_VIEW_READ)
+    } catch (err) {
+      throw toCanonicalError(err)
+    }
+    return executeCancelableRead(call, callOptions, (rawResult) => {
+      const handle = wasmClient
+      if (!handle) {
+        throw new CanonicalClientError('closed', 'Canonical workspace client closed')
+      }
+      const replyJson = JSON.stringify(
+        isPlainRecord(rawResult) && 'result' in rawResult && 'key' in rawResult
+          ? rawResult
+          : { id: call.id, result: rawResult }
+      )
+      return parseReceipt(handle.finish(call.id, replyJson))
+    })
+  }
+
+  const submit = async (
+    input: CanonicalSubmitRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<AppServerInputReceipt> => {
+    const { client } = requireOpenClient()
+    let call: ParsedCall
+    try {
+      call = parseJsonCall(client.submit(JSON.stringify(input)), METHOD_INPUT_SUBMIT)
+    } catch (err) {
+      throw toCanonicalError(err)
+    }
+
+    return new Promise<AppServerInputReceipt>((resolve, reject) => {
+      inFlight.set(call.id, { reject })
+      void bridge
+        .request(METHOD_INPUT_SUBMIT, call.params, {
+          id: call.id,
+          timeoutMs: callOptions?.timeoutMs ?? defaultTimeoutMs
+        })
+        .then(
+          (rawResult) => {
+            inFlight.delete(call.id)
+            const aliveErr = getAliveError()
+            if (aliveErr) {
+              reject(aliveErr)
+              return
+            }
+            const handle = wasmClient
+            if (!handle) {
+              reject(new CanonicalClientError('closed', 'Canonical workspace client closed'))
+              return
+            }
+            try {
+              const replyJson = JSON.stringify(
+                isPlainRecord(rawResult) && 'result' in rawResult && 'key' in rawResult
+                  ? rawResult
+                  : { id: call.id, result: rawResult }
+              )
+              resolve(parseReceipt(handle.finish(call.id, replyJson)))
+            } catch (err) {
+              reject(toCanonicalError(err))
+            }
+          },
+          (rawError) => {
+            inFlight.delete(call.id)
+            wasmClient?.fail(call.id)
+            reject(getAliveError() ?? toCanonicalError(rawError))
+          }
+        )
+    })
+  }
+
+  const stopTurn = async (
+    request: CanonicalStopTurnRequest,
+    callOptions?: CanonicalCallOptions
+  ): Promise<CanonicalStopOutcome> => {
+    const { client } = requireOpenClient()
+    let call: ParsedCall
+    try {
+      call = parseJsonCall(client.stop(JSON.stringify(request)), METHOD_TURN_STOP)
+    } catch (err) {
+      throw toCanonicalError(err)
+    }
+
+    return new Promise<CanonicalStopOutcome>((resolve, reject) => {
+      inFlight.set(call.id, { reject })
+      void bridge
+        .request(METHOD_TURN_STOP, call.params, {
+          id: call.id,
+          control: true,
+          timeoutMs: callOptions?.timeoutMs ?? defaultTimeoutMs
+        })
+        .then(
+          (rawResult) => {
+            inFlight.delete(call.id)
+            const aliveErr = getAliveError()
+            if (aliveErr) {
+              reject(aliveErr)
+              return
+            }
+            const handle = wasmClient
+            if (!handle) {
+              reject(new CanonicalClientError('closed', 'Canonical workspace client closed'))
+              return
+            }
+            try {
+              const replyJson = JSON.stringify(
+                isPlainRecord(rawResult) && 'result' in rawResult && 'key' in rawResult
+                  ? rawResult
+                  : { id: call.id, result: rawResult }
+              )
+              resolve(parseStopOutcome(handle.finish(call.id, replyJson)))
+            } catch (err) {
+              reject(toCanonicalError(err))
+            }
+          },
+          (rawError) => {
+            inFlight.delete(call.id)
+            wasmClient?.fail(call.id)
+            reject(getAliveError() ?? toCanonicalError(rawError))
+          }
+        )
+    })
+  }
+
+  const createHistoryTransport = (defaultSessionId: string): CanonicalHistoryTransport => ({
+    watchHistory(params, onEvent) {
+      const targetSessionId = params.sessionId || defaultSessionId
+      return watch(
+        {
+          kind: 'history',
+          workspaceId: params.workspaceId || workspaceId,
+          sessionId: targetSessionId,
+          projection: params.projection
+        },
+        { at: 'tail', rows: params.rows, bytes: params.bytes },
+        (event) => {
+          onEvent(mapWatchEventToHistory(event))
+        }
+      )
+    },
+    async readHistoryPage(params) {
+      const page = await readPage(
+        {
+          kind: 'history',
+          workspaceId: params.workspaceId || workspaceId,
+          sessionId: params.sessionId || defaultSessionId,
+          projection: params.projection
+        },
+        { at: params.at, rows: params.rows, bytes: params.bytes }
+      )
+      return toNextHistoryPage(page)
+    },
+    readRange(params) {
+      return readRange({
+        workspaceId: params.workspaceId || workspaceId,
+        sessionId: params.sessionId || defaultSessionId,
+        id: params.id,
+        version: params.version,
+        field: params.field,
+        start: params.start,
+        bytes: params.bytes,
+        ...(params.rows !== undefined ? { rows: params.rows } : {})
+      })
+    },
+    readTurnOrder(params) {
+      return readTurnOrder({
+        workspaceId: params.workspaceId || workspaceId,
+        sessionId: params.sessionId || defaultSessionId,
+        left: params.left,
+        right: params.right
+      })
+    },
+    readSessionFacts(params) {
+      return readSessionFacts({
+        workspaceId: params.workspaceId || workspaceId,
+        sessionId: params.sessionId || defaultSessionId
+      })
+    }
+  })
+
+  const createInputTransport = (
+    defaultSessionId: string,
+    explicitMachineId?: string
+  ): CanonicalInputTransport => ({
+    submit(input, callOptions) {
+      return submit(input, callOptions)
+    },
+    lookupReceipt(targetSessionId, inputId, signal) {
+      const machineId = explicitMachineId ?? attachInfo?.machineId
+      if (!machineId) {
+        return Promise.reject(
+          getAliveError() ??
+            new CanonicalClientError('closed', 'Canonical workspace client is not attached')
+        )
+      }
+      return lookupReceipt(
+        {
+          target: {
+            workspaceId,
+            sessionId: targetSessionId || defaultSessionId,
+            machineId
+          },
+          inputId
+        },
+        signal ? { signal } : undefined
+      )
+    }
+  })
+
+  return {
+    workspaceId,
+    getAttachInfo: () => attachInfo,
+    isAttached: () => attachInfo !== null && wasmClient !== null && getAliveError() === null,
+    isRevoked: () => revoked,
+    isDetached: () => detached,
+    attach,
+    detach,
+    watch,
+    readPage,
+    readRange,
+    readTurnOrder,
+    readSessionFacts,
+    lookupReceipt,
+    submit,
+    stopTurn,
+    createHistoryTransport,
+    createInputTransport
+  }
+}
+
+function mapWatchEventToHistory(event: CanonicalWatchEvent): NextHistoryWatchEvent {
+  switch (event.kind) {
+    case 'snapshot':
+      return { kind: 'snapshot', page: toNextHistoryPage(event.page) }
+    case 'replacePage':
+      return { kind: 'replacePage', page: toNextHistoryPage(event.page) }
+    case 'replaceRow':
+      return {
+        kind: 'replaceRow',
+        revision: event.revision,
+        row: toNextMessageRow(event.row)
+      }
+    case 'append': {
+      const updatedIds = new Set(event.append.rows.map((r) => r.id))
+      const items = event.page
+        ? event.page.items.filter((row) => updatedIds.has(row.id)).map(toNextMessageRow)
+        : event.append.rows.map((row) => ({
+            id: row.id,
+            version: row.version,
+            body: row.text,
+            detail: { kind: 'unavailable' as const }
+          }))
+      return {
+        kind: 'append',
+        revision: event.append.revision,
+        items,
+        info: event.append.info
+      }
+    }
+    case 'closed':
+      return {
+        kind: 'closed',
+        ...(event.reason !== undefined ? { reason: event.reason } : {})
+      }
+    case 'invalidated':
+      return {
+        kind: 'invalidated',
+        scopeId: event.scopeId,
+        ...(event.reason !== undefined ? { reason: event.reason } : {})
+      }
+  }
+}
