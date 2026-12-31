@@ -192,6 +192,35 @@ indent, a selection checkbox in the same slot, a chevron that has to sit outside
 button and lift above the edge-back swipe zone) is different enough that the change is a
 separate one to make.
 
+## The Bot task board
+
+The [task board](../../packages/components/src/components/bot/bot-task-board-model.ts)
+lists tasks rather than Sessions, but nests them by the same parent rule: detached
+conversations stand alone, reparented ones follow the new parent, Tabs map to their
+owner, archived ancestors are passed over, and a missing parent or a cycle leaves a
+top-level row. Fold state is the sidebar's own atom, and a folded row draws the
+sidebar's folded-children status.
+
+It differs in five ways:
+
+- **Depth.** It draws up to four levels (`buildNestedSessionTree`), because a Worker's
+  own Workers matter there; deeper tasks join the last level.
+- **An inset panel, no connector lines.** A trunk through several two-line rows read as
+  clutter, and indentation alone left parent and sub-task looking alike. All sub-tasks of a
+  top-level task share one tinted panel with lighter titles and actions; deeper levels only
+  indent inside it. A sub-task names its repository or machine only when it differs from its
+  parent's, and takes one line when it has nothing else to say.
+- **Section.** A tree stands in the section of its most urgent open task, as a task with
+  several conversations already did. Following the parent, as the Status view does, would
+  hide a running or waiting sub-task under To review, where Accept all would take it.
+  Each row keeps its own acceptance: the section count and Accept all cover only tasks
+  whose own state is that section's, and accepting a parent accepts nothing below it.
+- **Accepted and ignored tasks** are listed apart like settled rows, without a
+  placeholder parent; an open task under an accepted one moves up to the next open
+  ancestor or to top level.
+- **Grouped tasks.** A task holding several conversations nests only when all of them
+  belong under one other task. Conversations inside one task are indented in its details.
+
 ## Proposed: projects as the sidebar unit
 
 The sidebar's main session tree still uses the conversation as its unit, while the

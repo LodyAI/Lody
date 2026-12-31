@@ -45,10 +45,14 @@ import {
   type RequesterVisibleCollabStatus,
 } from './bot-collab-shared';
 import { useRouter } from '@tanstack/react-router';
-import { useAtomValue } from 'jotai';
+import { useAtomValue, useSetAtom } from 'jotai';
 import { Check, ChevronDown, ChevronRight, History } from 'lucide-react';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState, type ComponentProps, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import {
+  sidebarCollapsedOpenedBySessionsAtom,
+  toggleSidebarCollapsedOpenedBySessionAtom,
+} from '@/atoms/focus-layer';
 import { sessionLiveStatusesAtom } from '@/atoms/presence';
 import { sessionSendStatesAtom } from '@/atoms/session-send-status';
 import { allSessionsIncludingArchivedAtom } from '@/atoms/doc-meta';
@@ -59,6 +63,7 @@ import { useBotHostedSessions } from '@/hooks/use-bot-hosted-sessions';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useVisibleLocalProjectsFromMachineIndex } from '@/hooks/use-visible-local-projects';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
+import { buildSidebarParentLookup } from '@/lib/session-opened-by-tree';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { useSessionActions } from '@/hooks/use-session-actions';
@@ -67,15 +72,18 @@ import { useConversationVersion } from '@/hooks/use-conversation-view';
 import type { ConversationView } from '@/lib/conversation-view';
 import {
   buildBotTaskBoard,
+  buildBotTaskBoardSections,
   BOT_TASK_BOARD_BUCKETS,
   extractBotTaskLatestContext,
+  flattenBotTaskTree,
   resolveBotTaskConversationContext,
   type BotTaskBoard as BotTaskBoardData,
   type BotTaskBoardBucket,
   type BotTaskBoardRow,
+  type BotTaskTreeNode,
   type BotTaskConversationContext,
 } from './bot-task-board-model';
-import { BotTaskBoardList, BotTaskBoardListRow } from './bot-task-board-row';
+import { BotTaskBoardList, BotTaskBoardListRow, BotTaskSubtasks } from './bot-task-board-row';
 import { ProjectTaskRow } from './bot-task-board-task-row';
 
 const styles = stylex.create({
@@ -325,7 +333,9 @@ function useResolvedBotTaskTarget(coordinatorSessionId: string | null): Resolved
   const isSharedTeamThread = Boolean(
     bot && isSharedTeamBot(bot) && resolvedCoordinatorSessionId === bot.activeSessionId
   );
-  const useFlock = Boolean(bot && (canManageWorkspaceBot(bot, currentUserId) || isSharedTeamThread));
+  const useFlock = Boolean(
+    bot && (canManageWorkspaceBot(bot, currentUserId) || isSharedTeamThread)
+  );
   const flockWorkItems = useWorkspaceBotWorkItems(useFlock ? bot?.id : null);
   const { upsert: upsertBotWorkItem } = useWorkspaceBotWorkItemActions();
   const sessionScope = useMemo(
@@ -554,6 +564,11 @@ function useBotTaskBoardDataFromTarget(
     [boardSessions]
   );
 
+  const parentLookup = useMemo(
+    () => buildSidebarParentLookup(target.allActiveSessions, target.allSessionsIncludingArchived),
+    [target.allActiveSessions, target.allSessionsIncludingArchived]
+  );
+
   const hostedSessions = useBotHostedSessions();
   const hostBotId = target.bot?.id ?? null;
   const hostedSessionIds = useMemo(
@@ -576,6 +591,7 @@ function useBotTaskBoardDataFromTarget(
         includeArchived,
         machineNamesById,
         localProjectNamesByKey,
+        parentLookup,
       }),
     [
       boardSessions,
@@ -586,6 +602,7 @@ function useBotTaskBoardDataFromTarget(
       liveStatuses,
       localProjectNamesByKey,
       machineNamesById,
+      parentLookup,
       sendStates,
       target.resolvedCoordinatorSessionId,
       target.sessionScope,
@@ -1125,6 +1142,57 @@ export function BotTaskBoard({
   );
 }
 
+type TaskRowActions = Omit<
+  ComponentProps<typeof ProjectTaskRow>,
+  'row' | 'tree' | 'foldedRows' | 'parentOrigin' | 'conversationContext'
+>;
+
+/** One section's trees, sharing the Sidebar's fold state for the same conversation. */
+function BotTaskTreeRows({
+  nodes,
+  taskContextByKey,
+  ...actions
+}: {
+  nodes: readonly BotTaskTreeNode[];
+  taskContextByKey?: ReadonlyMap<string, BotTaskConversationContext> | null;
+} & TaskRowActions) {
+  const collapsedIds = useAtomValue(sidebarCollapsedOpenedBySessionsAtom);
+  const toggleCollapsed = useSetAtom(toggleSidebarCollapsedOpenedBySessionAtom);
+
+  const renderNode = (
+    node: BotTaskTreeNode,
+    depth: number,
+    parent?: BotTaskBoardRow
+  ): ReactNode[] => {
+    const row = node.item;
+    const foldId = row.session?.id ?? row.workItemId;
+    const expanded = collapsedIds[foldId] !== true;
+    const subtasks = expanded
+      ? node.children.flatMap((child) => renderNode(child, depth + 1, row))
+      : [];
+    return [
+      <ProjectTaskRow
+        key={row.workItemId}
+        {...actions}
+        row={row}
+        tree={{
+          depth,
+          childCount: node.children.length,
+          expanded,
+          onToggle: () => toggleCollapsed(foldId),
+        }}
+        parentOrigin={parent?.origin}
+        foldedRows={expanded ? undefined : flattenBotTaskTree(node.children)}
+        conversationContext={resolveBotTaskConversationContext(row, taskContextByKey)}
+      />,
+      ...(depth === 0 && subtasks.length > 0
+        ? [<BotTaskSubtasks key={`${row.workItemId}:subtasks`}>{subtasks}</BotTaskSubtasks>]
+        : subtasks),
+    ];
+  };
+  return nodes.flatMap((node) => renderNode(node, 0));
+}
+
 /** Pure presentation of the Task Card board — also mounted by Storybook. */
 export function BotTaskBoardView({
   board,
@@ -1177,7 +1245,8 @@ export function BotTaskBoardView({
     setCollapsedByBucket((current) => ({ ...current, [bucket]: !current[bucket] }));
   }, []);
 
-  const ignoredRows = board.ignored ?? [];
+  const sections = useMemo(() => buildBotTaskBoardSections(board), [board]);
+  const ignoredRows = board.ignored;
   const activeBoardCount =
     board.needsYou.length +
     board.working.length +
@@ -1213,19 +1282,21 @@ export function BotTaskBoardView({
       />
 
       {BOT_TASK_BOARD_BUCKETS.map((bucket) => {
-        const rows = board[bucket];
+        const rows = flattenBotTaskTree(sections[bucket]);
         if (rows.length === 0) return null;
         const [key, fallback] = BUCKET_LABELS[bucket];
         const collapsible = bucket === 'accepted';
         const collapsed = collapsible && collapsedByBucket[bucket];
-        const acceptableSessionIds = rows.flatMap((row) =>
+        // A tree also brings calmer tasks along; the count and the batch leave them out.
+        const ownRows = rows.filter((row) => row.bucket === bucket);
+        const acceptableSessionIds = ownRows.flatMap((row) =>
           row.members.map((member) => member.session.id)
         );
         const headingContent = (
           <>
             <SectionLead tone={BUCKET_TONES[bucket]} collapsed={collapsible ? collapsed : null} />
             <span>{t(key, fallback)}</span>
-            <span {...stylex.props(styles.headingCount)}>{rows.length}</span>
+            <span {...stylex.props(styles.headingCount)}>{ownRows.length}</span>
           </>
         );
         return (
@@ -1262,22 +1333,19 @@ export function BotTaskBoardView({
             </div>
             {collapsed ? null : (
               <BotTaskBoardList needsYou={bucket === 'needsYou'}>
-                {rows.map((row) => (
-                  <ProjectTaskRow
-                    key={row.workItemId}
-                    row={row}
-                    conversationContext={resolveBotTaskConversationContext(row, taskContextByKey)}
-                    getSessionHref={getSessionHref}
-                    onOpenSession={onOpenSession}
-                    onOpenPr={onOpenPr}
-                    onJumpToMessage={onJumpToMessage}
-                    onAcceptTasks={onAcceptTasks}
-                    onCompleteStandalone={onCompleteStandalone}
-                    onIgnoreTask={onIgnoreTask}
-                    onSendCoordinatorPrompt={onSendCoordinatorPrompt}
-                    onPrefillCoordinatorPrompt={onPrefillCoordinatorPrompt}
-                  />
-                ))}
+                <BotTaskTreeRows
+                  nodes={sections[bucket]}
+                  taskContextByKey={taskContextByKey}
+                  getSessionHref={getSessionHref}
+                  onOpenSession={onOpenSession}
+                  onOpenPr={onOpenPr}
+                  onJumpToMessage={onJumpToMessage}
+                  onAcceptTasks={onAcceptTasks}
+                  onCompleteStandalone={onCompleteStandalone}
+                  onIgnoreTask={onIgnoreTask}
+                  onSendCoordinatorPrompt={onSendCoordinatorPrompt}
+                  onPrefillCoordinatorPrompt={onPrefillCoordinatorPrompt}
+                />
               </BotTaskBoardList>
             )}
           </section>
@@ -1303,18 +1371,15 @@ export function BotTaskBoardView({
           </div>
           {ignoredCollapsed ? null : (
             <BotTaskBoardList>
-              {ignoredRows.map((row) => (
-                <ProjectTaskRow
-                  key={row.workItemId}
-                  row={row}
-                  conversationContext={resolveBotTaskConversationContext(row, taskContextByKey)}
-                  getSessionHref={getSessionHref}
-                  onOpenSession={onOpenSession}
-                  onOpenPr={onOpenPr}
-                  onJumpToMessage={onJumpToMessage}
-                  onRestoreTask={onRestoreTask}
-                />
-              ))}
+              <BotTaskTreeRows
+                nodes={sections.ignored}
+                taskContextByKey={taskContextByKey}
+                getSessionHref={getSessionHref}
+                onOpenSession={onOpenSession}
+                onOpenPr={onOpenPr}
+                onJumpToMessage={onJumpToMessage}
+                onRestoreTask={onRestoreTask}
+              />
             </BotTaskBoardList>
           )}
         </section>
