@@ -28,6 +28,7 @@ import type {
 import { jsonValueEqual } from '@/lib/json-value-equal';
 
 const DEFAULT_MAX_ROWS = 128;
+const DEFAULT_INITIAL_WATCH_ROWS = 24;
 const HARD_MAX_DIRECTORY_PAGE_LIMIT = 128;
 const DEFAULT_MAX_BYTES = 65_536;
 const DEFAULT_MAX_CONCURRENCY = 8;
@@ -152,7 +153,7 @@ export interface NextRangeResult {
   readonly scopeId: number;
   readonly id: string;
   readonly version: number;
-  readonly start: NextRangeStart;
+  readonly start: number | NextRangeStart;
   readonly data: string;
   readonly next: NextRangeStart | null;
 }
@@ -249,6 +250,7 @@ export interface CreateCanonicalNextHistoryReaderOptions {
   readonly workspaceId: string;
   readonly sessionId: string;
   readonly transport: CanonicalHistoryTransport;
+  readonly initialWatchRows?: number;
   readonly maxRows?: number;
   readonly maxBytes?: number;
   readonly maxConcurrency?: number;
@@ -472,29 +474,167 @@ const parseJsonSafe = (raw: string): unknown => {
   }
 };
 
-const parseItemsPayload = (raw: string): unknown[] | undefined => {
+const normalizeCanonicalBlock = (
+  raw: unknown,
+  fallbackIndex: number,
+  timestampMs?: number
+): unknown => {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.type === 'string') return raw;
+  const kind = nonEmptyString(raw.kind);
+  if (!kind) return null;
+  const index = finiteNumber(raw.index) ?? fallbackIndex;
+  switch (kind) {
+    case 'markdown':
+      return { type: 'text', text: typeof raw.text === 'string' ? raw.text : '' };
+    case 'thought':
+      return { type: 'thought', text: typeof raw.text === 'string' ? raw.text : '' };
+    case 'toolCall': {
+      const toolCallId = nonEmptyString(raw.id) ?? `tool-${index}`;
+      const title = nonEmptyString(raw.title);
+      const status = nonEmptyString(raw.status) ?? 'completed';
+      const toolKind = nonEmptyString(raw.toolKind);
+      return {
+        type: 'tool_call',
+        toolCallId,
+        status,
+        ...(title ? { title } : {}),
+        ...(toolKind ? { kind: toolKind } : {}),
+      };
+    }
+    case 'media': {
+      const mediaKind = nonEmptyString(raw.mediaKind) ?? 'file';
+      const name = nonEmptyString(raw.name) ?? 'attachment';
+      const mimeType =
+        nonEmptyString(raw.mimeType) ??
+        (mediaKind === 'image' ? 'image/png' : 'application/octet-stream');
+      const sizeBytes = nonNegativeInt(raw.sizeBytes);
+      if (mediaKind === 'image') {
+        return {
+          type: 'image',
+          imageId: nonEmptyString(raw.id) ?? `media-${index}`,
+          mimeType,
+          sizeBytes,
+          ...(name ? { fileName: name } : {}),
+        };
+      }
+      return {
+        type: 'file',
+        fileId: nonEmptyString(raw.id) ?? `media-${index}`,
+        fileName: name,
+        mimeType,
+        sizeBytes,
+        sha256: nonEmptyString(raw.sha256) ?? '',
+        textPreview: false,
+        transport: 'local',
+        uploadedAt: finiteNumber(timestampMs) ?? 0,
+      };
+    }
+    case 'proposed_plan': {
+      const turnId = nonEmptyString(raw.turnId);
+      const markdown = typeof raw.markdown === 'string' ? raw.markdown : undefined;
+      const status = nonEmptyString(raw.status);
+      if (!turnId || markdown === undefined || !status) return null;
+      return {
+        type: 'proposed_plan',
+        turnId,
+        markdown,
+        status,
+        isLatest: raw.isLatest === true,
+      };
+    }
+    case 'goal': {
+      const threadId = nonEmptyString(raw.threadId);
+      const objective = typeof raw.objective === 'string' ? raw.objective : undefined;
+      const status = nonEmptyString(raw.status);
+      if (!threadId || objective === undefined || !status) return null;
+      return {
+        type: 'goal',
+        threadId,
+        objective,
+        status,
+      };
+    }
+    case 'system_notice': {
+      const name = nonEmptyString(raw.name);
+      if (!name) return null;
+      return {
+        type: 'system_notice',
+        name,
+        ...(typeof raw.text === 'string' ? { text: raw.text } : {}),
+      };
+    }
+    case 'subagent_task': {
+      const taskId = nonEmptyString(raw.taskId) ?? nonEmptyString(raw.id) ?? `subagent-${index}`;
+      const status = nonEmptyString(raw.status) ?? 'completed';
+      const title = nonEmptyString(raw.title);
+      return {
+        type: 'subagent_task',
+        taskId,
+        status,
+        ...(title ? { title } : {}),
+      };
+    }
+    default:
+      return null;
+  }
+};
+
+const normalizeBlockList = (rawItems: readonly unknown[], timestampMs?: number): unknown[] => {
+  const out: unknown[] = [];
+  for (let i = 0; i < rawItems.length; i += 1) {
+    const normalized = normalizeCanonicalBlock(rawItems[i], i, timestampMs);
+    if (normalized !== null) out.push(normalized);
+  }
+  return out;
+};
+
+const parseItemsPayload = (raw: string, timestampMs?: number): unknown[] | undefined => {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
   const parsed = parseJsonSafe(trimmed);
-  if (Array.isArray(parsed)) return parsed;
+  if (Array.isArray(parsed)) return normalizeBlockList(parsed, timestampMs);
   if (isRecord(parsed)) {
-    if (Array.isArray(parsed.items)) return parsed.items;
-    if (typeof parsed.type === 'string') return [parsed];
+    if (Array.isArray(parsed.items)) return normalizeBlockList(parsed.items, timestampMs);
+    const single = normalizeCanonicalBlock(parsed, 0, timestampMs);
+    if (single !== null) return [single];
     return undefined;
   }
   const lines = trimmed.split('\n');
   if (lines.length <= 1) return undefined;
   const collected: unknown[] = [];
-  for (const line of lines) {
-    const item = parseJsonSafe(line);
-    if (isRecord(item) && typeof item.type === 'string') collected.push(item);
+  for (let i = 0; i < lines.length; i += 1) {
+    const item = parseJsonSafe(lines[i]!);
+    const normalized = normalizeCanonicalBlock(item, i, timestampMs);
+    if (normalized !== null) collected.push(normalized);
   }
   return collected.length > 0 ? collected : undefined;
 };
 
-const parseArrayPayload = (raw: string): unknown[] | undefined => {
+const parsePlanPayload = (raw: string): unknown[] | undefined => {
   const parsed = parseJsonSafe(raw);
-  return Array.isArray(parsed) ? parsed : undefined;
+  if (Array.isArray(parsed)) return parsed;
+  if (isRecord(parsed) && Array.isArray(parsed.plan)) return parsed.plan;
+  return undefined;
+};
+
+const parseFileDiffsPayload = (raw: string): unknown[] | undefined => {
+  const parsed = parseJsonSafe(raw);
+  if (!Array.isArray(parsed)) return undefined;
+  return parsed.map((entry) => {
+    if (!isRecord(entry) || typeof entry.filePath === 'string') return entry;
+    const filePath = nonEmptyString(entry.path);
+    if (!filePath) return entry;
+    const add = finiteNumber(entry.additions) ?? finiteNumber(entry.add) ?? 0;
+    const del = finiteNumber(entry.deletions) ?? finiteNumber(entry.del) ?? 0;
+    return {
+      filePath,
+      add,
+      del,
+      ...(typeof entry.status === 'string' ? { status: entry.status } : {}),
+      ...(typeof entry.patch === 'string' ? { patch: entry.patch } : {}),
+    };
+  });
 };
 
 const parseFieldTarget = (field: string): NextFieldTarget | null => {
@@ -619,6 +759,14 @@ export function createCanonicalNextHistoryReader(
       ? Math.trunc(options.maxRows)
       : DEFAULT_MAX_ROWS;
   const maxDirectoryPageLimit = Math.min(requestedMaxRows, HARD_MAX_DIRECTORY_PAGE_LIMIT);
+  const initialWatchRows =
+    options.initialWatchRows !== undefined &&
+    Number.isFinite(options.initialWatchRows) &&
+    options.initialWatchRows >= 1
+      ? Math.min(Math.trunc(options.initialWatchRows), maxDirectoryPageLimit)
+      : options.maxRows !== undefined && Number.isFinite(options.maxRows) && options.maxRows >= 1
+        ? maxDirectoryPageLimit
+        : Math.min(DEFAULT_INITIAL_WATCH_ROWS, maxDirectoryPageLimit);
   const maxBytes =
     options.maxBytes !== undefined && Number.isFinite(options.maxBytes) && options.maxBytes >= 1
       ? Math.trunc(options.maxBytes)
@@ -639,33 +787,37 @@ export function createCanonicalNextHistoryReader(
 
   // Bounded LRU cache of the latest observed canonical row headers.
   const rowCache = new Map<string, NextMessageRow>();
+  const inFlightHeaders = new Map<string, Promise<NextMessageRow | undefined>>();
+  const inFlightHydrations = new Map<string, Promise<SessionTurnRead>>();
 
-  // Bound total in-flight range RPCs so concurrent hydration never exhausts WindowClient::MAX_PENDING.
-  let activeRangeCalls = 0;
-  const rangeWaiters: (() => void)[] = [];
-  const callReadRange = async (
-    params: Parameters<CanonicalHistoryTransport['readRange']>[0]
-  ): Promise<NextRangeResult> => {
+  // Bound total concurrent non-watch RPCs so hydration, anchor lookups, and
+  // directory paging never exhaust WindowClient::MAX_PENDING (32).
+  let activeRpcCalls = 0;
+  const rpcWaiters: (() => void)[] = [];
+  const withRpcSlot = async <T>(fn: () => Promise<T>): Promise<T> => {
     assertAlive();
-    if (activeRangeCalls >= maxConcurrency) {
+    if (activeRpcCalls >= maxConcurrency) {
       await new Promise<void>((resolve) => {
-        rangeWaiters.push(resolve);
+        rpcWaiters.push(resolve);
       });
     }
     if (invalidated || disposed) {
-      const next = rangeWaiters.shift();
+      const next = rpcWaiters.shift();
       if (next) next();
       assertAlive();
     }
-    activeRangeCalls += 1;
+    activeRpcCalls += 1;
     try {
-      return await transport.readRange(params);
+      return await fn();
     } finally {
-      activeRangeCalls -= 1;
-      const next = rangeWaiters.shift();
+      activeRpcCalls -= 1;
+      const next = rpcWaiters.shift();
       if (next) next();
     }
   };
+  const callReadRange = (
+    params: Parameters<CanonicalHistoryTransport['readRange']>[0]
+  ): Promise<NextRangeResult> => withRpcSlot(() => transport.readRange(params));
 
   // Shared watch state.
   const changeListeners = new Set<SessionDataChangeListener>();
@@ -703,10 +855,10 @@ export function createCanonicalNextHistoryReader(
     for (const listener of [...historySyncListeners]) listener();
   };
 
-  const cacheRow = (row: NextMessageRow, force = false) => {
+  const cacheRow = (row: NextMessageRow) => {
     if (invalidated || disposed) return;
-    const existing = rowCache.get(row.id);
-    if (!force && existing && existing.version > row.version) return;
+    // Row versions are opaque content hashes (FNV-1a u32), not monotonic counters,
+    // so newer authoritative snapshots/patches may carry a numerically smaller version.
     rowCache.delete(row.id);
     rowCache.set(row.id, row);
     while (rowCache.size > maxCachedRows) {
@@ -716,8 +868,8 @@ export function createCanonicalNextHistoryReader(
     }
   };
 
-  const cacheRows = (items: readonly NextMessageRow[], force = false) => {
-    for (const row of items) cacheRow(row, force);
+  const cacheRows = (items: readonly NextMessageRow[]) => {
+    for (const row of items) cacheRow(row);
   };
 
   const toDirectoryPage = (page: NextHistoryPage): SessionHistoryDirectoryPage => {
@@ -776,9 +928,9 @@ export function createCanonicalNextHistoryReader(
     for (const listener of [...changeListeners]) listener(change);
   };
 
-  const wakeAllRangeWaiters = () => {
-    while (rangeWaiters.length > 0) {
-      rangeWaiters.shift()?.();
+  const wakeAllRpcWaiters = () => {
+    while (rpcWaiters.length > 0) {
+      rpcWaiters.shift()?.();
     }
   };
 
@@ -787,7 +939,9 @@ export function createCanonicalNextHistoryReader(
     invalidated = true;
     invalidationReason = reason;
     rowCache.clear();
-    wakeAllRangeWaiters();
+    inFlightHeaders.clear();
+    inFlightHydrations.clear();
+    wakeAllRpcWaiters();
     if (reason && REFUSED_SYNC_DETAIL_RE.test(reason)) {
       updateHistorySync(mapSyncState('failed', reason));
     }
@@ -956,7 +1110,7 @@ export function createCanonicalNextHistoryReader(
           workspaceId,
           sessionId,
           projection: 'turns',
-          rows: maxDirectoryPageLimit,
+          rows: initialWatchRows,
           bytes: maxBytes,
         },
         (event) => handleWatchEvent(gen, event)
@@ -993,14 +1147,16 @@ export function createCanonicalNextHistoryReader(
     limit: number
   ): Promise<SessionHistoryDirectoryPage> => {
     assertAlive();
-    const page = await transport.readHistoryPage({
-      workspaceId,
-      sessionId,
-      projection: 'turns',
-      at,
-      rows: clampLimit(limit),
-      bytes: maxBytes,
-    });
+    const page = await withRpcSlot(() =>
+      transport.readHistoryPage({
+        workspaceId,
+        sessionId,
+        projection: 'turns',
+        at,
+        rows: clampLimit(limit),
+        bytes: maxBytes,
+      })
+    );
     assertAlive();
     return toDirectoryPage(page);
   };
@@ -1013,24 +1169,47 @@ export function createCanonicalNextHistoryReader(
       rowCache.set(turnId, cached);
       return cached;
     }
-    const page = await transport.readHistoryPage({
-      workspaceId,
-      sessionId,
-      projection: 'turns',
-      at: { anchor: turnId },
-      rows: 1,
-      bytes: maxBytes,
-    });
-    assertAlive();
-    updateHistorySync(mapSyncState(page.info.sync, page.info.syncDetail));
-    cacheRows(page.items);
-    return page.items.find((row) => row.id === turnId);
+    const existing = inFlightHeaders.get(turnId);
+    if (existing) return await existing;
+    const promise = (async () => {
+      const page = await withRpcSlot(() =>
+        transport.readHistoryPage({
+          workspaceId,
+          sessionId,
+          projection: 'turns',
+          at: { anchor: turnId },
+          rows: 1,
+          bytes: maxBytes,
+        })
+      );
+      assertAlive();
+      updateHistorySync(mapSyncState(page.info.sync, page.info.syncDetail));
+      cacheRows(page.items);
+      return page.items.find((row) => row.id === turnId);
+    })();
+    inFlightHeaders.set(turnId, promise);
+    try {
+      return await promise;
+    } finally {
+      if (inFlightHeaders.get(turnId) === promise) inFlightHeaders.delete(turnId);
+    }
+  };
+
+  const isStaleRangeError = (error: unknown): boolean => {
+    if (!error || typeof error !== 'object') return false;
+    const rec = error as { code?: unknown; message?: unknown };
+    return (
+      rec.code === 'stale' ||
+      rec.code === -32004 ||
+      (typeof rec.message === 'string' && rec.message.toLowerCase().includes('stale'))
+    );
   };
 
   const readBoundedFieldText = async (
     turnId: string,
     version: number,
-    field: NextFieldTarget
+    field: NextFieldTarget,
+    options?: { readonly propagateStale?: boolean }
   ): Promise<string | undefined> => {
     assertAlive();
     let start: NextRangeStart = { offset: 0 };
@@ -1049,6 +1228,7 @@ export function createCanonicalNextHistoryReader(
         });
       } catch (error) {
         if (invalidated) throw invalidatedError(invalidationReason);
+        if (options?.propagateStale && isStaleRangeError(error)) throw error;
         void error;
         return chunk > 0 ? data : undefined;
       }
@@ -1060,7 +1240,10 @@ export function createCanonicalNextHistoryReader(
     return data;
   };
 
-  const hydrateTurn = async (turnId: string): Promise<SessionTurnRead> => {
+  const hydrateTurnUncached = async (
+    turnId: string,
+    allowStaleRetry = true
+  ): Promise<SessionTurnRead> => {
     assertAlive();
     const row = await resolveHeaderRow(turnId);
     assertAlive();
@@ -1073,8 +1256,20 @@ export function createCanonicalNextHistoryReader(
       const role = normalizeRole(row.detail.role);
       let bodyText = row.body;
       if (row.detail.truncated) {
-        const fetched = await readBoundedFieldText(row.id, row.version, { kind: 'body' });
-        if (fetched !== undefined && fetched.length > 0) bodyText = fetched;
+        try {
+          const fetched = await readBoundedFieldText(
+            row.id,
+            row.version,
+            { kind: 'body' },
+            { propagateStale: allowStaleRetry }
+          );
+          if (fetched !== undefined && fetched.length > 0) bodyText = fetched;
+        } catch (error) {
+          if (allowStaleRetry && isStaleRangeError(error)) {
+            rowCache.delete(turnId);
+            return hydrateTurnUncached(turnId, false);
+          }
+        }
       }
       const userTurnId = role !== 'user' ? nonEmptyString(row.detail.turnId) : undefined;
       const turn: SessionTurn = {
@@ -1094,27 +1289,59 @@ export function createCanonicalNextHistoryReader(
     const planCount = nonNegativeInt(detail.planCount);
     const fileDiffCount = nonNegativeInt(detail.fileDiffCount);
 
-    const [blocksRaw, planRaw, fileDiffsRaw] = await Promise.all([
-      itemCount > 0
-        ? readBoundedFieldText(row.id, row.version, { kind: 'blocks' })
-        : Promise.resolve(undefined),
-      planCount > 0
-        ? readBoundedFieldText(row.id, row.version, { kind: 'plan' })
-        : Promise.resolve(undefined),
-      fileDiffCount > 0
-        ? readBoundedFieldText(row.id, row.version, { kind: 'fileDiffs' })
-        : Promise.resolve(undefined),
-    ]);
+    let blocksRaw: string | undefined;
+    let planRaw: string | undefined;
+    let fileDiffsRaw: string | undefined;
+    try {
+      [blocksRaw, planRaw, fileDiffsRaw] = await Promise.all([
+        itemCount > 0
+          ? readBoundedFieldText(
+              row.id,
+              row.version,
+              { kind: 'blocks' },
+              { propagateStale: allowStaleRetry }
+            )
+          : Promise.resolve(undefined),
+        planCount > 0
+          ? readBoundedFieldText(
+              row.id,
+              row.version,
+              { kind: 'plan' },
+              { propagateStale: allowStaleRetry }
+            )
+          : Promise.resolve(undefined),
+        fileDiffCount > 0
+          ? readBoundedFieldText(
+              row.id,
+              row.version,
+              { kind: 'fileDiffs' },
+              { propagateStale: allowStaleRetry }
+            )
+          : Promise.resolve(undefined),
+      ]);
+    } catch (error) {
+      if (allowStaleRetry && isStaleRangeError(error)) {
+        const latestWatched = watchedRows.get(turnId);
+        if (latestWatched && latestWatched.version !== row.version) {
+          cacheRow(latestWatched);
+        } else {
+          rowCache.delete(turnId);
+        }
+        return hydrateTurnUncached(turnId, false);
+      }
+      throw error;
+    }
     assertAlive();
 
+    const timestampMs = finiteNumber(detail.timestampMs);
     let items: unknown[] | undefined =
-      blocksRaw !== undefined ? parseItemsPayload(blocksRaw) : undefined;
+      blocksRaw !== undefined ? parseItemsPayload(blocksRaw, timestampMs) : undefined;
     if (!items || (items.length === 0 && row.body.length > 0 && itemCount > 0)) {
       items = row.body.length > 0 ? [{ type: 'text', text: row.body }] : [];
     }
 
-    const plan = planRaw !== undefined ? parseArrayPayload(planRaw) : undefined;
-    const fileDiff = fileDiffsRaw !== undefined ? (parseArrayPayload(fileDiffsRaw) ?? []) : [];
+    const plan = planRaw !== undefined ? parsePlanPayload(planRaw) : undefined;
+    const fileDiff = fileDiffsRaw !== undefined ? (parseFileDiffsPayload(fileDiffsRaw) ?? []) : [];
 
     const status = normalizeStatus(detail.status);
     const cancellationReason = normalizeCancellationReason(detail.cancellationReason);
@@ -1152,6 +1379,21 @@ export function createCanonicalNextHistoryReader(
       ...(typeof detail.finished === 'boolean' ? { finished: detail.finished } : {}),
     };
     return { state: 'ready', turn };
+  };
+
+  const hydrateTurn = async (turnId: string): Promise<SessionTurnRead> => {
+    assertAlive();
+    const cachedVersion = rowCache.get(turnId)?.version;
+    const key = cachedVersion !== undefined ? `${turnId}@${cachedVersion}` : turnId;
+    const existing = inFlightHydrations.get(key);
+    if (existing) return await existing;
+    const promise = hydrateTurnUncached(turnId);
+    inFlightHydrations.set(key, promise);
+    try {
+      return await promise;
+    } finally {
+      if (inFlightHydrations.get(key) === promise) inFlightHydrations.delete(key);
+    }
   };
 
   const reader: CanonicalNextHistoryReader = {
@@ -1220,11 +1462,17 @@ export function createCanonicalNextHistoryReader(
         bytes: clampBytes(requestedBytes),
       });
       assertAlive();
+      const resultStartOffset =
+        typeof result.start === 'number'
+          ? result.start
+          : 'offset' in result.start
+            ? result.start.offset
+            : startOffset;
       return {
         turnId: result.id,
         field,
         version: String(result.version),
-        startOffset: 'offset' in result.start ? result.start.offset : startOffset,
+        startOffset: resultStartOffset,
         content: result.data,
         nextOffset: result.next && 'offset' in result.next ? result.next.offset : null,
       } satisfies SessionFieldRangeRead;
@@ -1242,12 +1490,14 @@ export function createCanonicalNextHistoryReader(
 
     compareTurnOrder: async (leftTurnId, rightTurnId) => {
       assertAlive();
-      const ordering = await transport.readTurnOrder({
-        workspaceId,
-        sessionId,
-        left: leftTurnId,
-        right: rightTurnId,
-      });
+      const ordering = await withRpcSlot(() =>
+        transport.readTurnOrder({
+          workspaceId,
+          sessionId,
+          left: leftTurnId,
+          right: rightTurnId,
+        })
+      );
       assertAlive();
       switch (ordering) {
         case 'before':
@@ -1263,7 +1513,7 @@ export function createCanonicalNextHistoryReader(
 
     readSessionFacts: async () => {
       assertAlive();
-      const facts = await transport.readSessionFacts({ workspaceId, sessionId });
+      const facts = await withRpcSlot(() => transport.readSessionFacts({ workspaceId, sessionId }));
       assertAlive();
       if (!facts) return null;
       updateHistorySync(mapSyncState(facts.sync));
@@ -1335,7 +1585,9 @@ export function createCanonicalNextHistoryReader(
     dispose: () => {
       if (disposed) return;
       disposed = true;
-      wakeAllRangeWaiters();
+      inFlightHeaders.clear();
+      inFlightHydrations.clear();
+      wakeAllRpcWaiters();
       const pendingReject = rejectInitialPage;
       closeActiveWatch();
       pendingReject?.(new Error('canonical_next_history_reader_disposed'));

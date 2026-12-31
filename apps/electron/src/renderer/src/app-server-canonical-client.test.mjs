@@ -141,6 +141,10 @@ function createHarnessWasm(options = {}) {
         read(json) {
           assertOpen()
           const params = JSON.parse(json)
+          // Match real lody-next-wasm::NextClient::read which deserializes PageRequest only.
+          if (!params || typeof params !== 'object' || !params.window) {
+            throw 'invalidRequest'
+          }
           const id = allocateId()
           pending.set(id, { kind: 'read' })
           return JSON.stringify({ id, method: METHOD_VIEW_READ, params })
@@ -306,12 +310,30 @@ function createHarnessWasm(options = {}) {
         client.read_range = (json) => {
           assertOpen()
           const params = JSON.parse(json)
+          // Match real lody-next-wasm::NextClient::read_range which requires RangeRead { query, range }.
+          if (
+            !params ||
+            typeof params !== 'object' ||
+            !params.query ||
+            typeof params.query !== 'object' ||
+            !params.range ||
+            typeof params.range !== 'object' ||
+            typeof params.query.workspaceId !== 'string' ||
+            typeof params.query.sessionId !== 'string' ||
+            typeof params.query.id !== 'string' ||
+            typeof params.query.version !== 'number' ||
+            !params.query.field ||
+            !params.range.start ||
+            typeof params.range.bytes !== 'number'
+          ) {
+            throw 'invalidRequest'
+          }
           const id = allocateId()
           pending.set(id, { kind: 'range' })
           return JSON.stringify({
             id,
             method: METHOD_VIEW_READ,
-            params: { query: { kind: 'range', ...params } }
+            params
           })
         }
         client.receive_range = (json) => {
@@ -999,12 +1021,13 @@ void test('createHistoryTransport satisfies CanonicalHistoryTransport end-to-end
     }
     if (msg.method === METHOD_VIEW_READ) {
       const q = msg.params?.query
-      if (q?.kind === 'range') {
+      if (msg.params?.range && q?.field) {
         srv.reply(msg.id, {
           scopeId: 11,
           id: q.id,
           version: q.version,
-          start: q.start,
+          start:
+            typeof msg.params.range.start?.offset === 'number' ? msg.params.range.start.offset : 0,
           data: JSON.stringify([{ type: 'text', text: 'hi' }]),
           next: null
         })
@@ -1307,6 +1330,54 @@ void test('stageAttachments sends begin then 32 KiB base64 chunks and cancelAtta
   )
   assert.equal(stageCalls.length, 4)
 
+  srv.assertNoLegacyWireTraffic()
+  srv.close()
+})
+
+void test('submit, lookupReceipt, and stopTurn accept ScopedResult without id (matching real lody-app-server)', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm()
+  const target = { workspaceId: 'lw_alpha', sessionId: 's1', machineId: 'm1' }
+  const inputKey = { target, inputId: '00000000-0000-4000-8000-000000000001' }
+  const stopKey = { target, expectedTurnId: 'turn-1' }
+
+  srv.setHandler((msg) => {
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      srv.reply(msg.id, VALID_ATTACH)
+      return
+    }
+    if (msg.method === METHOD_INPUT_SUBMIT) {
+      // Real lody-app-server returns ScopedResult { scopeId, key, result } with NO `id` field.
+      srv.reply(msg.id, { scopeId: 11, key: inputKey, result: 'accepted' })
+      return
+    }
+    if (msg.method === METHOD_VIEW_READ && msg.params?.query?.kind === 'inputReceipt') {
+      srv.reply(msg.id, { scopeId: 11, key: inputKey, result: 'savedInOrder' })
+      return
+    }
+    if (msg.method === METHOD_TURN_STOP) {
+      srv.reply(msg.id, { scopeId: 11, key: stopKey, result: 'applied' })
+    }
+  })
+
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'lw_alpha'
+  })
+  await client.attach()
+
+  assert.equal(
+    await client.submit({
+      target,
+      inputId: inputKey.inputId,
+      text: 'hello',
+      mode: 'send'
+    }),
+    'accepted'
+  )
+  assert.equal(await client.lookupReceipt(inputKey), 'savedInOrder')
+  assert.equal(await client.stopTurn(stopKey), 'applied')
   srv.assertNoLegacyWireTraffic()
   srv.close()
 })

@@ -723,7 +723,7 @@ function parseRefreshOutcome(
   } catch (cause) {
     throw new CanonicalClientError('invalidRequest', 'Invalid JSON from receive_refresh', { cause })
   }
-  if (parsed === 'unchanged') {
+  if (parsed === null || parsed === 'unchanged') {
     return { kind: 'unchanged' }
   }
   if (isPlainRecord(parsed)) {
@@ -1520,7 +1520,21 @@ export function createCanonicalWorkspaceClient(
     }
     let call: ParsedCall
     try {
-      call = parseJsonCall(client.read_range(JSON.stringify(request)), METHOD_VIEW_READ)
+      const wireRangeRead = {
+        query: {
+          workspaceId: request.workspaceId,
+          sessionId: request.sessionId,
+          id: request.id,
+          version: request.version,
+          field: request.field
+        },
+        range: {
+          start: request.start,
+          bytes: request.bytes,
+          ...(request.rows !== undefined ? { rows: request.rows } : {})
+        }
+      }
+      call = parseJsonCall(client.read_range(JSON.stringify(wireRangeRead)), METHOD_VIEW_READ)
     } catch (err) {
       throw toCanonicalError(err)
     }
@@ -1529,98 +1543,115 @@ export function createCanonicalWorkspaceClient(
       if (!handle) {
         throw new CanonicalClientError('closed', 'Canonical workspace client closed')
       }
-      if (typeof handle.receive_range === 'function') {
-        const replyJson = JSON.stringify({ id: call.id, result: rawResult })
-        return JSON.parse(handle.receive_range(replyJson)) as NextRangeResult
-      }
-      assertExpectedScope(rawResult, info.scopeId)
-      return rawResult as NextRangeResult
+      const decoded =
+        typeof handle.receive_range === 'function'
+          ? (JSON.parse(
+              handle.receive_range(JSON.stringify({ id: call.id, result: rawResult }))
+            ) as NextRangeResult)
+          : (() => {
+              assertExpectedScope(rawResult, info.scopeId)
+              return rawResult as NextRangeResult
+            })()
+      return decoded
     })
   }
+
+  const executeDirectPointRead = async <T>(
+    params: Record<string, unknown>,
+    callOptions: CanonicalCallOptions | undefined,
+    onResult: (rawResult: unknown) => T
+  ): Promise<T> => {
+    const signal = callOptions?.signal
+    if (signal?.aborted) {
+      throw createAbortError()
+    }
+    let rawResult: unknown
+    try {
+      rawResult = await bridge.request(METHOD_VIEW_READ, params, {
+        timeoutMs: callOptions?.timeoutMs ?? defaultTimeoutMs
+      })
+    } catch (err) {
+      if (signal?.aborted) throw createAbortError()
+      throw getAliveError() ?? toCanonicalError(err)
+    }
+    if (signal?.aborted) throw createAbortError()
+    const aliveErr = getAliveError()
+    if (aliveErr) throw aliveErr
+    return onResult(rawResult)
+  }
+
+  const wrapCommandReply = (id: number, rawResult: unknown): string =>
+    JSON.stringify(
+      isPlainRecord(rawResult) && 'result' in rawResult && 'key' in rawResult
+        ? 'id' in rawResult
+          ? rawResult
+          : { id, ...rawResult }
+        : { id, result: rawResult }
+    )
 
   const readTurnOrder = async (
     request: CanonicalTurnOrderRequest,
     callOptions?: CanonicalCallOptions
   ): Promise<NextTurnOrdering> => {
-    const { client, info } = requireOpenClient()
-    if (callOptions?.signal?.aborted) {
-      throw createAbortError()
-    }
-    let call: ParsedCall
-    try {
-      call = parseJsonCall(
-        client.read(
-          JSON.stringify({
-            query: {
-              kind: 'turnOrder',
-              workspaceId: request.workspaceId,
-              sessionId: request.sessionId,
-              left: request.left,
-              right: request.right
-            }
-          })
-        ),
-        METHOD_VIEW_READ
-      )
-    } catch (err) {
-      throw toCanonicalError(err)
-    }
-    return executeCancelableRead(call, callOptions, (rawResult) => {
-      assertExpectedScope(rawResult, info.scopeId)
-      if (
-        rawResult === 'before' ||
-        rawResult === 'equal' ||
-        rawResult === 'after' ||
-        rawResult === 'unknown'
-      ) {
-        return rawResult
+    const { info } = requireOpenClient()
+    return executeDirectPointRead(
+      {
+        query: {
+          kind: 'turnOrder',
+          workspaceId: request.workspaceId,
+          sessionId: request.sessionId,
+          left: request.left,
+          right: request.right
+        }
+      },
+      callOptions,
+      (rawResult) => {
+        assertExpectedScope(rawResult, info.scopeId)
+        if (
+          rawResult === 'before' ||
+          rawResult === 'equal' ||
+          rawResult === 'after' ||
+          rawResult === 'unknown'
+        ) {
+          return rawResult
+        }
+        if (
+          isPlainRecord(rawResult) &&
+          (rawResult.ordering === 'before' ||
+            rawResult.ordering === 'equal' ||
+            rawResult.ordering === 'after' ||
+            rawResult.ordering === 'unknown')
+        ) {
+          return rawResult.ordering
+        }
+        throw new CanonicalClientError('invalidRequest', 'Unexpected turnOrder response')
       }
-      if (
-        isPlainRecord(rawResult) &&
-        (rawResult.ordering === 'before' ||
-          rawResult.ordering === 'equal' ||
-          rawResult.ordering === 'after' ||
-          rawResult.ordering === 'unknown')
-      ) {
-        return rawResult.ordering
-      }
-      throw new CanonicalClientError('invalidRequest', 'Unexpected turnOrder response')
-    })
+    )
   }
 
   const readSessionFacts = async (
     request: CanonicalSessionFactsRequest,
     callOptions?: CanonicalCallOptions
   ): Promise<NextSessionFactsResult | null> => {
-    const { client, info } = requireOpenClient()
-    if (callOptions?.signal?.aborted) {
-      throw createAbortError()
-    }
-    let call: ParsedCall
-    try {
-      call = parseJsonCall(
-        client.read(
-          JSON.stringify({
-            query: {
-              kind: 'sessionFacts',
-              workspaceId: request.workspaceId,
-              sessionId: request.sessionId
-            }
-          })
-        ),
-        METHOD_VIEW_READ
-      )
-    } catch (err) {
-      throw toCanonicalError(err)
-    }
-    return executeCancelableRead(call, callOptions, (rawResult) => {
-      if (rawResult === null || rawResult === undefined) return null
-      assertExpectedScope(rawResult, info.scopeId)
-      if (isPlainRecord(rawResult) && 'facts' in rawResult) {
-        return (rawResult.facts as NextSessionFactsResult | null) ?? null
+    const { info } = requireOpenClient()
+    return executeDirectPointRead(
+      {
+        query: {
+          kind: 'sessionFacts',
+          workspaceId: request.workspaceId,
+          sessionId: request.sessionId
+        }
+      },
+      callOptions,
+      (rawResult) => {
+        if (rawResult === null || rawResult === undefined) return null
+        assertExpectedScope(rawResult, info.scopeId)
+        if (isPlainRecord(rawResult) && 'facts' in rawResult) {
+          return (rawResult.facts as NextSessionFactsResult | null) ?? null
+        }
+        return rawResult as NextSessionFactsResult
       }
-      return rawResult as NextSessionFactsResult
-    })
+    )
   }
 
   const lookupReceipt = async (
@@ -1642,12 +1673,7 @@ export function createCanonicalWorkspaceClient(
       if (!handle) {
         throw new CanonicalClientError('closed', 'Canonical workspace client closed')
       }
-      const replyJson = JSON.stringify(
-        isPlainRecord(rawResult) && 'result' in rawResult && 'key' in rawResult
-          ? rawResult
-          : { id: call.id, result: rawResult }
-      )
-      return parseReceipt(handle.finish(call.id, replyJson))
+      return parseReceipt(handle.finish(call.id, wrapCommandReply(call.id, rawResult)))
     })
   }
 
@@ -1684,12 +1710,7 @@ export function createCanonicalWorkspaceClient(
               return
             }
             try {
-              const replyJson = JSON.stringify(
-                isPlainRecord(rawResult) && 'result' in rawResult && 'key' in rawResult
-                  ? rawResult
-                  : { id: call.id, result: rawResult }
-              )
-              resolve(parseReceipt(handle.finish(call.id, replyJson)))
+              resolve(parseReceipt(handle.finish(call.id, wrapCommandReply(call.id, rawResult))))
             } catch (err) {
               reject(toCanonicalError(err))
             }
@@ -1737,12 +1758,9 @@ export function createCanonicalWorkspaceClient(
               return
             }
             try {
-              const replyJson = JSON.stringify(
-                isPlainRecord(rawResult) && 'result' in rawResult && 'key' in rawResult
-                  ? rawResult
-                  : { id: call.id, result: rawResult }
+              resolve(
+                parseStopOutcome(handle.finish(call.id, wrapCommandReply(call.id, rawResult)))
               )
-              resolve(parseStopOutcome(handle.finish(call.id, replyJson)))
             } catch (err) {
               reject(toCanonicalError(err))
             }

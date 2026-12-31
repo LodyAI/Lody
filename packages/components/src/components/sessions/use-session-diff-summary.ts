@@ -120,6 +120,20 @@ function collectDiffInputs(
   return entries;
 }
 
+/**
+ * Windowed diff inputs for canonical server-indexed views: reads only turns
+ * already hydrated in the window without calling `acquireDirectory()` or
+ * walking the full history.
+ */
+function collectHydratedDiffInputs(view: ConversationView): SessionHistoryEntryInput[] {
+  const entries: SessionHistoryEntryInput[] = [];
+  for (let i = loadedStart(view); i < view.turnCount; i += 1) {
+    const turn = view.turn(i);
+    if (turn) entries.push(turn as SessionHistoryEntryInput);
+  }
+  return entries;
+}
+
 /** The diff-relevant identity of one turn. */
 const diffInputEntryShape = (entry: SessionDiffInputEntry): unknown => [
   entry?.id ?? '',
@@ -648,6 +662,7 @@ export function useSessionDiffSummary(
     let releaseSync: (() => void) | null = null;
     let unsubscribe: (() => void) | null = null;
     let lease: ReturnType<typeof acquireConversationDerivation<SessionTurnFacts>> | null = null;
+    let frame: number | null = null;
 
     historyRef.current = undefined;
     diffInputsSeenRef.current = undefined;
@@ -671,9 +686,17 @@ export function useSessionDiffSummary(
         }
         releaseSync = store.acquireSync();
 
-        lease = acquireConversationDerivation(store.history, deriveSessionTurnFacts);
-        const derivation = lease.table;
-        const initialHistory = collectDiffInputs(store.history, derivation.facts) as never;
+        const isCanonicalView = typeof store.history.readSessionFacts === 'function';
+        const readHistoryInputs = (): SessionHistoryInput =>
+          isCanonicalView
+            ? collectHydratedDiffInputs(store.history)
+            : (collectDiffInputs(store.history, lease!.table.facts) as never);
+
+        if (!isCanonicalView) {
+          lease = acquireConversationDerivation(store.history, deriveSessionTurnFacts);
+        }
+
+        const initialHistory = readHistoryInputs();
         historyRef.current = initialHistory;
         diffInputsSeenRef.current = initialHistory;
         setDiffInputsVersion((prev) => prev + 1);
@@ -699,12 +722,10 @@ export function useSessionDiffSummary(
             // ignore
           });
 
-        const activeDerivation = derivation;
-        let frame: number | null = null;
         const applyDerivedHistory = () => {
           frame = null;
           if (cancelled) return;
-          const nextHistory = collectDiffInputs(store.history, activeDerivation.facts) as never;
+          const nextHistory = readHistoryInputs();
           if (!sessionDiffInputsChanged(diffInputsSeenRef.current, nextHistory)) {
             return;
           }
@@ -733,10 +754,13 @@ export function useSessionDiffSummary(
             };
           });
         };
-        // Facts change at token rate while a turn streams; refresh once per frame.
-        unsubscribe = activeDerivation.subscribe(() => {
+        const scheduleApply = () => {
           if (frame === null) frame = requestAnimationFrame(applyDerivedHistory);
-        });
+        };
+        // Facts change at token rate while a turn streams; refresh once per frame.
+        unsubscribe = isCanonicalView
+          ? store.history.subscribe(scheduleApply)
+          : lease!.table.subscribe(scheduleApply);
       } catch (error) {
         console.error('Failed to load session diff summary', { sessionId, error });
       }
@@ -744,6 +768,10 @@ export function useSessionDiffSummary(
 
     return () => {
       cancelled = true;
+      if (frame !== null) {
+        cancelAnimationFrame(frame);
+        frame = null;
+      }
       lease?.release();
       if (unsubscribe) {
         unsubscribe();

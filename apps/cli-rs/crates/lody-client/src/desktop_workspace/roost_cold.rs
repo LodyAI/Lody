@@ -100,6 +100,31 @@ fn project_tail(
     reconstruct_roost_entries_detailed_with_options(turns, &opts).0
 }
 
+/// Point-reads one primary Roost turn by its 32-hex storage key without
+/// touching or catching up any secondary index.
+pub(super) async fn read_cold_turn_by_key(
+    roost: &RoostHandle,
+    key: &str,
+    encrypted: bool,
+) -> Result<Option<Value>, RoostReadError> {
+    if !is_hex_turn_id(key) {
+        return Err(invalid_input("invalid roost key").into());
+    }
+    let tid = key.to_ascii_lowercase();
+    let suppressed = next_suppressed(roost, std::slice::from_ref(&tid)).await?;
+    if suppressed.contains(&tid) {
+        return Ok(None);
+    }
+    let mut turns_by_id =
+        fetch_roost_turns_batch(roost, vec![tid.clone()], ReadMode::LocalOnly).await?;
+    let Some(turn) = turns_by_id.remove(&tid) else {
+        return Ok(None);
+    };
+    let mut collected = vec![turn];
+    let projected = project_tail(&mut collected, &suppressed, encrypted);
+    Ok(projected.into_iter().next().map(|item| item.entry))
+}
+
 /// Reads one bounded cold tail page (`reverse == true && boundary.is_none()`) from a
 /// local Roost stream in its verified mode. Returns newest-to-oldest entries, `scanned` equal to
 /// all raw header rows fetched across rounds, `continuation` as the oldest raw 32-hex

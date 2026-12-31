@@ -439,14 +439,14 @@ impl Task<'_> {
                     None => return Ok(()),
                     Some(Control::Ready) => {
                         ready = true;
-                        meta.flush()
+                        meta.flush() || self.observation.has_pending()
                     }
                     Some(Control::Ack(ack)) => {
                         if !self.observation.acknowledge(ack) {
                             return Err(Error::Stale);
                         }
                         ready = true;
-                        meta.flush()
+                        meta.flush() || self.observation.has_pending()
                     }
                     Some(Control::Refresh(id, req, reply)) => match reply {
                         RefreshReply::Legacy(tx) => {
@@ -880,9 +880,30 @@ mod tests {
             revision: Revision(11),
         }));
 
+        // Filling the 1-frame push window leaves a subsequent mutation pending until Ack frees credit.
+        source.replace(crate::next::source::badge_source_for_test(12, 1, 2));
+        obs.changed();
+        assert!(matches!(obs.poll(&auth), Ok(Some(Notice::Changed(_)))));
+        source.replace(crate::next::source::badge_source_for_test(13, 2, 2));
+        obs.changed();
+        assert_eq!(obs.poll(&auth), Ok(None));
+        assert!(obs.has_pending());
+        assert!(obs.acknowledge(Ack {
+            watch_id: WatchId(5),
+            seen_seq: 2,
+            revision: Revision(12),
+        }));
+        assert!(obs.has_pending());
+        let Some(Notice::Changed(flushed)) = obs.poll(&auth).expect("poll flushed after ack")
+        else {
+            panic!("expected flushed ReplaceRow after ack freed credit");
+        };
+        assert_eq!(flushed.seq, 3);
+        assert!(!obs.has_pending());
+
         // Revocation invalidates the scope instead of leaking new counts.
         auth.0.store(false, Ordering::SeqCst);
-        source.replace(crate::next::source::badge_source_for_test(12, 9, 9));
+        source.replace(crate::next::source::badge_source_for_test(14, 9, 9));
         obs.changed();
         assert_eq!(
             obs.poll(&auth),

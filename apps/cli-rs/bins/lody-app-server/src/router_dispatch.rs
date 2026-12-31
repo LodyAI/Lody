@@ -1097,6 +1097,25 @@ impl ReadySessionContext {
     }
 
     #[cfg(feature = "desktop-next")]
+    fn send_next_ok<T: serde::Serialize>(
+        &self,
+        call: &RpcCall<'_>,
+        priority: WirePriority,
+        result: &T,
+    ) {
+        self.record_rpc_debug_with_op(
+            self.role,
+            call.req_id_str,
+            call.method,
+            None,
+            call.workspace_id,
+            None,
+            call.start_ms,
+        );
+        self.send_ok_with_priority(priority, call.id.clone(), result);
+    }
+
+    #[cfg(feature = "desktop-next")]
     fn send_next_err(
         &self,
         call: &RpcCall<'_>,
@@ -1172,7 +1191,7 @@ impl ReadySessionContext {
                                 replace_watch: true,
                             },
                         };
-                        self.send_ok_with_priority(WirePriority::P1, call.id, &res);
+                        self.send_next_ok(&call, WirePriority::P1, &res);
                     }
                     Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
                 }
@@ -1183,9 +1202,9 @@ impl ReadySessionContext {
                     return;
                 };
                 match self.subscriptions.next.detach_canonical(parsed.scope_id) {
-                    Ok(detached) => self.send_ok_with_priority(
+                    Ok(detached) => self.send_next_ok(
+                        &call,
                         WirePriority::P0,
-                        call.id,
                         &WorkspaceDetachResult { detached },
                     ),
                     Err(err) => self.send_next_err(&call, err, None, WirePriority::P0),
@@ -1214,7 +1233,7 @@ impl ReadySessionContext {
                 self.subscriptions.finish_open(num_id);
                 match result {
                     Ok((snapshot, start_tx)) => {
-                        self.send_ok_with_priority(WirePriority::P1, call.id, &snapshot);
+                        self.send_next_ok(&call, WirePriority::P1, &snapshot);
                         if start_tx.send(()).is_err() {
                             lody_telemetry::tracing::debug!("canonical watch closed before start gate");
                         }
@@ -1245,7 +1264,7 @@ impl ReadySessionContext {
                 self.subscriptions.finish_read(num_id);
                 match result {
                     Ok((val, gate)) => {
-                        self.send_ok_with_priority(WirePriority::P1, call.id, &val);
+                        self.send_next_ok(&call, WirePriority::P1, &val);
                         if let Some(tx) = gate
                             && tx.send(()).is_err()
                         {
@@ -1264,11 +1283,7 @@ impl ReadySessionContext {
                     self.send_next_err(&call, err, None, WirePriority::P0);
                     return;
                 }
-                self.send_ok_with_priority(
-                    WirePriority::P0,
-                    call.id,
-                    &WatchCloseResult { closed: true },
-                );
+                self.send_next_ok(&call, WirePriority::P0, &WatchCloseResult { closed: true });
                 return;
             }
             METHOD_CALL_CANCEL => {
@@ -1279,9 +1294,9 @@ impl ReadySessionContext {
                     self.send_next_err(&call, err, None, WirePriority::P0);
                     return;
                 }
-                self.send_ok_with_priority(
+                self.send_next_ok(
+                    &call,
                     WirePriority::P0,
-                    call.id,
                     &CallCancelResult {
                         accepted: cancel_accepted.unwrap_or(false),
                     },
@@ -1294,7 +1309,7 @@ impl ReadySessionContext {
                 };
                 let key = next_key_json(&parsed.key());
                 match self.subscriptions.next.submit_canonical(parsed).await {
-                    Ok(res) => self.send_ok_with_priority(WirePriority::P1, call.id, &res),
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
                     Err(err) => self.send_next_err(&call, err, key, WirePriority::P1),
                 }
                 return;
@@ -1305,7 +1320,7 @@ impl ReadySessionContext {
                 };
                 let key = next_key_json(&parsed);
                 match self.subscriptions.next.stop_canonical(parsed).await {
-                    Ok(res) => self.send_ok_with_priority(WirePriority::P0, call.id, &res),
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P0, &res),
                     Err(err) => self.send_next_err(&call, err, key, WirePriority::P0),
                 }
                 return;
@@ -1319,7 +1334,7 @@ impl ReadySessionContext {
                     }
                 };
                 match self.subscriptions.next.attachments_canonical(&ws, data).await {
-                    Ok(res) => self.send_ok_with_priority(WirePriority::P1, call.id, &res),
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
                     Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
                 }
                 return;
@@ -1346,9 +1361,9 @@ impl ReadySessionContext {
                     .await
                     .and_then(|v| v.as_bool().ok_or(NextError::Unconfirmed));
                 match result {
-                    Ok(canceled) => self.send_ok_with_priority(
+                    Ok(canceled) => self.send_next_ok(
+                        &call,
                         WirePriority::P0,
-                        call.id,
                         &AttachmentCancelResult { canceled },
                     ),
                     Err(err) => self.send_next_err(&call, err, None, WirePriority::P0),

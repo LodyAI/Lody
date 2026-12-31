@@ -396,6 +396,20 @@ fn entry_items_slice(entry: &Value) -> &[Value] {
         .unwrap_or(&[])
 }
 
+fn parse_timestamp_ms(val: Option<&Value>) -> Option<u64> {
+    let v = val?;
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let s = v.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+}
+
 fn is_pending_permission(item: &Value) -> bool {
     let status = item.get("status").and_then(Value::as_str).unwrap_or("");
     matches!(status, "" | "pending" | "waiting")
@@ -486,18 +500,13 @@ fn build_turn_summary(
                 .or_else(|| entry.get("lodyTurnId")),
         )
         .map(ToOwned::to_owned),
-        timestamp_ms: entry
-            .get("timestampMs")
-            .or_else(|| entry.get("timestamp"))
-            .and_then(Value::as_u64),
-        started_at_ms: entry
-            .get("startedAtMs")
-            .or_else(|| entry.get("startedAt"))
-            .and_then(Value::as_u64),
-        ended_at_ms: entry
-            .get("endedAtMs")
-            .or_else(|| entry.get("endedAt"))
-            .and_then(Value::as_u64),
+        timestamp_ms: parse_timestamp_ms(
+            entry.get("timestampMs").or_else(|| entry.get("timestamp")),
+        ),
+        started_at_ms: parse_timestamp_ms(
+            entry.get("startedAtMs").or_else(|| entry.get("startedAt")),
+        ),
+        ended_at_ms: parse_timestamp_ms(entry.get("endedAtMs").or_else(|| entry.get("endedAt"))),
         permission_wait_ms: entry.get("permissionWaitMs").and_then(Value::as_u64),
         status,
         cancellation_reason: non_empty_trimmed(entry.get("cancellationReason"))
@@ -576,52 +585,108 @@ fn build_turn_summary(
 }
 
 fn extract_safe_blocks(entry: &Value) -> Value {
-    let items: Vec<Value> = entry_items_slice(entry)
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            let kind = item
-                .get("type")
-                .or_else(|| item.get("kind"))
-                .and_then(Value::as_str)?;
-            Some(match kind {
-                "text" | "markdown" => json!({
-                    "index": index,
-                    "kind": "markdown",
-                    "text": item.get("text").and_then(Value::as_str).unwrap_or(""),
-                }),
-                "thought" => json!({
-                    "index": index,
-                    "kind": "thought",
-                    "text": item.get("text").and_then(Value::as_str).unwrap_or(""),
-                }),
-                "tool_call" => json!({
-                    "index": index,
-                    "kind": "toolCall",
-                    "id": item.get("id").or_else(|| item.get("toolCallId")).and_then(Value::as_str),
-                    "title": item.get("title").or_else(|| item.get("name")).and_then(Value::as_str),
-                    "status": item.get("status").and_then(Value::as_str),
-                }),
-                "permission_request" | "permission" => json!({
-                    "index": index,
-                    "kind": "permission",
-                    "id": item.get("id").or_else(|| item.get("requestId")).and_then(Value::as_str),
-                    "status": item.get("status").and_then(Value::as_str),
-                    "title": item.get("title").and_then(Value::as_str),
-                }),
-                "image" | "file" | "local_attachment" => json!({
+    let mut items: Vec<Value> = Vec::new();
+    for (index, item) in entry_items_slice(entry).iter().enumerate() {
+        let Some(kind) = item
+            .get("type")
+            .or_else(|| item.get("kind"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        match kind {
+            "text" | "markdown" => items.push(json!({
+                "index": index,
+                "kind": "markdown",
+                "text": item.get("text").and_then(Value::as_str).unwrap_or(""),
+            })),
+            "thought" => items.push(json!({
+                "index": index,
+                "kind": "thought",
+                "text": item.get("text").and_then(Value::as_str).unwrap_or(""),
+            })),
+            "tool_call" => items.push(json!({
+                "index": index,
+                "kind": "toolCall",
+                "id": item.get("id").or_else(|| item.get("toolCallId")).and_then(Value::as_str),
+                "title": item.get("title").or_else(|| item.get("name")).and_then(Value::as_str),
+                "status": item.get("status").and_then(Value::as_str),
+                "toolKind": item.get("kind").and_then(Value::as_str),
+            })),
+            "permission_request" | "permission" => items.push(json!({
+                "index": index,
+                "kind": "permission",
+                "id": item.get("id").or_else(|| item.get("requestId")).and_then(Value::as_str),
+                "status": item.get("status").and_then(Value::as_str),
+                "title": item.get("title").and_then(Value::as_str),
+            })),
+            "image" | "file" | "local_attachment" => {
+                let media_kind = if kind == "local_attachment" {
+                    item.get("kind")
+                        .and_then(Value::as_str)
+                        .filter(|k| matches!(*k, "image" | "file"))
+                        .unwrap_or("file")
+                } else {
+                    kind
+                };
+                items.push(json!({
                     "index": index,
                     "kind": "media",
-                    "mediaKind": kind,
+                    "mediaKind": media_kind,
                     "name": item.get("fileName").or_else(|| item.get("name")).and_then(Value::as_str),
-                }),
-                other => json!({
-                    "index": index,
-                    "kind": other,
-                }),
-            })
-        })
-        .collect();
+                    "mimeType": item.get("mimeType").and_then(Value::as_str),
+                    "sizeBytes": item.get("sizeBytes").and_then(Value::as_u64),
+                }));
+            }
+            "image_group" => {
+                if let Some(images) = item.get("images").and_then(Value::as_array) {
+                    for img in images {
+                        items.push(json!({
+                            "index": index,
+                            "kind": "media",
+                            "mediaKind": "image",
+                            "name": img.get("fileName").or_else(|| img.get("name")).and_then(Value::as_str),
+                            "mimeType": img.get("mimeType").and_then(Value::as_str),
+                            "sizeBytes": img.get("sizeBytes").and_then(Value::as_u64),
+                        }));
+                    }
+                }
+            }
+            "proposed_plan" => items.push(json!({
+                "index": index,
+                "kind": "proposed_plan",
+                "turnId": item.get("turnId").and_then(Value::as_str),
+                "markdown": item.get("markdown").or_else(|| item.get("text")).and_then(Value::as_str),
+                "status": item.get("status").and_then(Value::as_str),
+                "isLatest": item.get("isLatest").and_then(Value::as_bool),
+            })),
+            "goal" => items.push(json!({
+                "index": index,
+                "kind": "goal",
+                "threadId": item.get("threadId").and_then(Value::as_str),
+                "objective": item.get("objective").or_else(|| item.get("text")).and_then(Value::as_str),
+                "status": item.get("status").and_then(Value::as_str),
+            })),
+            "system_notice" => items.push(json!({
+                "index": index,
+                "kind": "system_notice",
+                "name": item.get("name").and_then(Value::as_str),
+                "text": item.get("text").and_then(Value::as_str),
+            })),
+            "subagent_task" | "subagent_run" => items.push(json!({
+                "index": index,
+                "kind": "subagent_task",
+                "taskId": item.get("taskId").or_else(|| item.get("runId")).or_else(|| item.get("id")).and_then(Value::as_str),
+                "status": item.get("status").and_then(Value::as_str),
+                "title": item.get("title").and_then(Value::as_str),
+                "sessionId": item.get("sessionId").or_else(|| item.get("childSessionId")).and_then(Value::as_str),
+            })),
+            other => items.push(json!({
+                "index": index,
+                "kind": other,
+            })),
+        }
+    }
     Value::Array(items)
 }
 
@@ -1671,5 +1736,58 @@ mod tests {
             body_chunk_for_range(&entry, "u-utf8", Revision(ver.0.wrapping_add(1)), 0, 20),
             Err(Error::Stale)
         );
+    }
+
+    #[test]
+    fn extract_safe_blocks_preserves_display_metadata_without_leaking_host_paths_and_parses_rfc3339() {
+        let entry = json!({
+            "id": "u-attach",
+            "role": "user",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "items": [
+                { "type": "text", "text": "check attachment" },
+                {
+                    "type": "local_attachment",
+                    "machineId": "m-local",
+                    "path": "/Users/secret/private/steer-note.txt",
+                    "kind": "file",
+                    "fileName": "steer-note.txt",
+                    "mimeType": "text/plain",
+                    "sizeBytes": 42
+                },
+                {
+                    "type": "image_group",
+                    "images": [
+                        { "imageId": "img-1", "name": "shot.png", "mimeType": "image/png", "sizeBytes": 128 }
+                    ]
+                }
+            ]
+        });
+        let rows = project_turns(&entry);
+        assert_eq!(rows.len(), 1);
+        let Some(RowDetail::Turn(detail)) = rows[0].detail.as_ref() else {
+            panic!("expected Turn detail");
+        };
+        assert_eq!(detail.timestamp_ms, Some(1_767_225_600_000));
+
+        let blocks_raw =
+            extract_field_text(&entry, "u-attach", rows[0].version, &FieldTarget::Blocks)
+                .expect("blocks");
+        assert!(
+            !blocks_raw.contains("/Users/secret"),
+            "blocks must never leak host filesystem paths"
+        );
+        let blocks: Vec<Value> = serde_json::from_str(&blocks_raw).expect("valid blocks json");
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["kind"], "markdown");
+        assert_eq!(blocks[0]["text"], "check attachment");
+        assert_eq!(blocks[1]["kind"], "media");
+        assert_eq!(blocks[1]["mediaKind"], "file");
+        assert_eq!(blocks[1]["name"], "steer-note.txt");
+        assert_eq!(blocks[1]["mimeType"], "text/plain");
+        assert_eq!(blocks[1]["sizeBytes"], 42);
+        assert_eq!(blocks[2]["kind"], "media");
+        assert_eq!(blocks[2]["mediaKind"], "image");
+        assert_eq!(blocks[2]["name"], "shot.png");
     }
 }

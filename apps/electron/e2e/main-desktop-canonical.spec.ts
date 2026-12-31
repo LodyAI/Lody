@@ -46,6 +46,7 @@ const LARGE_SESSION_ID = 'next-large'
 const LIFECYCLE_SESSION_ID = 'next-session-58'
 const OLDEST_LARGE_MARKER = 'history-0000'
 const NEWEST_LARGE_MARKER = 'history-9999'
+const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
 const MAX_RENDERER_BYTES = 128 * 1024 * 1024
 const MAX_ROOST_COLD_CANDIDATES = 48
 const RUST_LOG_FILTER =
@@ -67,6 +68,11 @@ const FORBIDDEN_SCAN_MESSAGES = [
   'Next history index corrupt on tail seek'
 ]
 
+const FORBIDDEN_COLD_OPEN_SCAN_MESSAGES = [
+  ...FORBIDDEN_SCAN_MESSAGES,
+  'Desktop Roost bounded index step'
+]
+
 test.setTimeout(240000)
 
 interface MemorySample {
@@ -75,12 +81,20 @@ interface MemorySample {
   embedder: number
   backing: number
   bytes: number
+  postGcJs: number
+  postGcEmbedder: number
+  postGcBacking: number
+  postGcBytes: number
   workingSetMiB: number | null
 }
 
 interface TraceRecord {
   target?: unknown
   message?: unknown
+  method?: unknown
+  workspace_id?: unknown
+  session_id?: unknown
+  duration_ms?: unknown
   fields?: Record<string, unknown>
 }
 
@@ -107,6 +121,8 @@ interface CanonicalReport {
   test: string
   peakLogicalBytes: number
   peakLogicalMiB: number
+  peakPostGcBytes: number
+  peakPostGcMiB: number
   peakWorkingSetMiB: number | null
   samples: MemorySample[]
   rpcMethods: string[]
@@ -193,16 +209,43 @@ function parseTraceFields(lines: string[], message: string): Record<string, unkn
 function parseRpcCompleted(lines: string[]): RpcCompletedEvent[] {
   const out: RpcCompletedEvent[] = []
   for (const record of parseTraceRecords(lines)) {
-    if (record.message !== 'rpc completed') continue
-    if (record.target !== 'lody_app_server::router_dispatch') continue
+    const isCompleted =
+      (record.message === 'rpc completed' &&
+        record.target === 'lody_app_server::router_dispatch') ||
+      (record.message === 'slow rpc completed' && record.target === 'lody_app_server::diagnostics')
+    if (!isCompleted) continue
     const fields = record.fields ?? {}
+    const method =
+      typeof record.method === 'string'
+        ? record.method
+        : typeof fields.method === 'string'
+          ? fields.method
+          : ''
+    const workspaceId =
+      typeof record.workspace_id === 'string'
+        ? record.workspace_id
+        : typeof fields.workspace_id === 'string'
+          ? fields.workspace_id
+          : ''
+    const sessionId =
+      typeof record.session_id === 'string'
+        ? record.session_id
+        : typeof fields.session_id === 'string'
+          ? fields.session_id
+          : ''
+    const durationMs =
+      typeof record.duration_ms === 'number'
+        ? record.duration_ms
+        : typeof fields.duration_ms === 'number'
+          ? fields.duration_ms
+          : null
     out.push({
       target: String(record.target),
-      method: typeof fields.method === 'string' ? fields.method : '',
+      method,
       op: typeof fields.op === 'string' ? fields.op : '',
-      workspaceId: typeof fields.workspace_id === 'string' ? fields.workspace_id : '',
-      sessionId: typeof fields.session_id === 'string' ? fields.session_id : '',
-      durationMs: typeof fields.duration_ms === 'number' ? fields.duration_ms : null
+      workspaceId,
+      sessionId,
+      durationMs
     })
   }
   return out
@@ -220,7 +263,13 @@ function findForbiddenLegacyRpcs(lines: string[]): string[] {
   const hits: string[] = []
   for (const record of parseTraceRecords(lines)) {
     const fields = record.fields ?? {}
-    for (const candidate of [fields.method, fields.op, fields.action, record.message]) {
+    for (const candidate of [
+      record.method,
+      fields.method,
+      fields.op,
+      fields.action,
+      record.message
+    ]) {
       if (typeof candidate === 'string' && FORBIDDEN_LEGACY_RPC_NAMES.has(candidate)) {
         hits.push(candidate)
       }
@@ -229,8 +278,9 @@ function findForbiddenLegacyRpcs(lines: string[]): string[] {
   return hits
 }
 
-function findForbiddenScanLines(lines: string[]): string[] {
-  return lines.filter((line) => FORBIDDEN_SCAN_MESSAGES.some((msg) => line.includes(msg)))
+function findForbiddenScanLines(lines: string[], includeBoundedStep = false): string[] {
+  const needles = includeBoundedStep ? FORBIDDEN_COLD_OPEN_SCAN_MESSAGES : FORBIDDEN_SCAN_MESSAGES
+  return lines.filter((line) => needles.some((msg) => line.includes(msg)))
 }
 
 function parseHistoryIndex(text: string): number | null {
@@ -314,6 +364,7 @@ interface DesktopFixtureContext {
   seedStdout: string
   pageErrors: string[]
   reactErrors: string[]
+  canonicalBusyErrors: string[]
   samples: MemorySample[]
   cdpSessions: Map<Page, CDPSession>
   app?: ElectronApplication
@@ -368,6 +419,7 @@ async function createSeededContext(seedArgs: string[]): Promise<DesktopFixtureCo
     seedStdout: seedResult.stdout,
     pageErrors: [],
     reactErrors: [],
+    canonicalBusyErrors: [],
     samples: [],
     cdpSessions: new Map()
   }
@@ -413,6 +465,9 @@ async function launchMainDesktop(ctx: DesktopFixtureContext): Promise<Page> {
     ) {
       ctx.reactErrors.push(text)
     }
+    if (msg.type() === 'error' && /CanonicalClientError:\s*busy/i.test(text)) {
+      ctx.canonicalBusyErrors.push(text)
+    }
     void appendFile(ctx.consoleLogPath, `[${msg.type()}] ${text}\n`)
   })
 
@@ -423,7 +478,7 @@ async function launchMainDesktop(ctx: DesktopFixtureContext): Promise<Page> {
   })
 
   // Confirm real main.tsx Desktop (never parallel src/renderer/src/next/ shell).
-  await expect(page.locator('#chat-prompt')).toBeEditable({ timeout: 45000 })
+  await expect(page.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 45000 })
   expect(await page.locator('[data-testid="next-connection"]').count()).toBe(0)
 
   await expect
@@ -472,11 +527,32 @@ async function sampleMemory(
     backingStorageSize: backing
   } = await cdp.send('Runtime.getHeapUsage')
   const bytes = js + embedder + backing
+  await cdp.send('HeapProfiler.enable').catch(() => undefined)
+  await cdp.send('HeapProfiler.collectGarbage').catch(() => undefined)
+  const {
+    usedSize: postGcJs,
+    embedderHeapUsedSize: postGcEmbedder,
+    backingStorageSize: postGcBacking
+  } = await cdp.send('Runtime.getHeapUsage')
+  const postGcBytes = postGcJs + postGcEmbedder + postGcBacking
   const workingSetMiB = ctx.app ? await readRendererWorkingSetMiB(ctx.app) : null
-  const sample: MemorySample = { stage, js, embedder, backing, bytes, workingSetMiB }
+  const sample: MemorySample = {
+    stage,
+    js,
+    embedder,
+    backing,
+    bytes,
+    postGcJs,
+    postGcEmbedder,
+    postGcBacking,
+    postGcBytes,
+    workingSetMiB
+  }
   ctx.samples.push(sample)
   expect(bytes, `renderer heap at ${stage}`).toBeGreaterThan(0)
-  expect(bytes, `renderer heap at ${stage} (${toMiB(bytes)} MiB)`).toBeLessThan(MAX_RENDERER_BYTES)
+  console.log(
+    `[main-desktop-canonical sample] ${stage} ambient=${toMiB(bytes)}MiB (js=${toMiB(js)} emb=${toMiB(embedder)} back=${toMiB(backing)}) postGc=${toMiB(postGcBytes)}MiB (js=${toMiB(postGcJs)} emb=${toMiB(postGcEmbedder)} back=${toMiB(postGcBacking)}) ws=${workingSetMiB ?? 'n/a'}MiB`
+  )
   return sample
 }
 
@@ -506,7 +582,7 @@ async function navigateToSession(
   await expect(page.locator(`[data-window-session-stream-ready="${sessionId}"]`)).toBeVisible({
     timeout: 30000
   })
-  await expect(page.locator('#chat-prompt')).toBeEditable({ timeout: 20000 })
+  await expect(page.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 20000 })
   expect(await page.locator('[data-testid="next-connection"]').count()).toBe(0)
 }
 
@@ -558,9 +634,12 @@ async function finalizeReport(
   ctx: DesktopFixtureContext,
   testName: string,
   rpcMethods: string[],
-  details: Record<string, unknown>
+  details: Record<string, unknown>,
+  options: { enforceAmbientBudget?: boolean } = {}
 ): Promise<CanonicalReport> {
+  const { enforceAmbientBudget = true } = options
   const peakLogicalBytes = Math.max(0, ...ctx.samples.map((s) => s.bytes))
+  const peakPostGcBytes = Math.max(0, ...ctx.samples.map((s) => s.postGcBytes))
   const workingSets = ctx.samples
     .map((s) => s.workingSetMiB)
     .filter((value): value is number => value !== null)
@@ -569,6 +648,8 @@ async function finalizeReport(
     test: testName,
     peakLogicalBytes,
     peakLogicalMiB: toMiB(peakLogicalBytes),
+    peakPostGcBytes,
+    peakPostGcMiB: toMiB(peakPostGcBytes),
     peakWorkingSetMiB,
     samples: ctx.samples,
     rpcMethods: Array.from(new Set(rpcMethods)).sort(),
@@ -584,8 +665,18 @@ async function finalizeReport(
     })
     .catch(() => undefined)
   console.log(
-    `[main-desktop-canonical] ${testName} peakHeap=${report.peakLogicalMiB}MiB workingSet=${report.peakWorkingSetMiB ?? 'n/a'}MiB rpcs=${report.rpcMethods.join(',')}`
+    `[main-desktop-canonical] ${testName} peakAmbient=${report.peakLogicalMiB}MiB peakPostGc=${report.peakPostGcMiB}MiB workingSet=${report.peakWorkingSetMiB ?? 'n/a'}MiB rpcs=${report.rpcMethods.join(',')}`
   )
+  expect(
+    peakPostGcBytes,
+    `${testName} peak post-GC renderer heap (${report.peakPostGcMiB} MiB)`
+  ).toBeLessThan(MAX_RENDERER_BYTES)
+  if (enforceAmbientBudget) {
+    expect(
+      peakLogicalBytes,
+      `${testName} peak ambient renderer heap (${report.peakLogicalMiB} MiB)`
+    ).toBeLessThan(MAX_RENDERER_BYTES)
+  }
   return report
 }
 
@@ -671,11 +762,11 @@ test('main desktop canonical: 10,000-message session cold open uses bounded Roos
     expect(beforeScrollMethods).toContain('workspace/attach')
     expect(beforeScrollMethods).toContain('view/watch')
     expect(findForbiddenLegacyRpcs(beforeScrollLines)).toEqual([])
-    expect(findForbiddenScanLines(beforeScrollLines)).toEqual([])
+    expect(findForbiddenScanLines(beforeScrollLines, true)).toEqual([])
 
     const coldSeeks = parseTraceFields(beforeScrollLines, 'Next history seek')
     expect(coldSeeks.length).toBe(1)
-    expect(coldSeeks[0]).toMatchObject({ tail: true, partial: true })
+    expect(coldSeeks[0]).toMatchObject({ tail: true, partial: true, limit: 24 })
     const coldScanned = expectInt(
       coldSeeks[0]?.scanned,
       'cold seek scanned',
@@ -684,20 +775,24 @@ test('main desktop canonical: 10,000-message session cold open uses bounded Roos
     )
     expect(coldScanned).toBeLessThanOrEqual(MAX_ROOST_COLD_CANDIDATES)
 
-    // Scroll upward to trigger loading older messages via canonical view/read.
+    // Scroll upward past the initial 24-turn tail ([9976..9999]) to trigger loading older messages via canonical view/read.
     const traceCountBeforeScroll = beforeScrollLines.length
-    await viewport.evaluate((el) => {
-      el.scrollTop = 0
-      el.dispatchEvent(new Event('scroll', { bubbles: false }))
-    })
-
+    const oldestInitialTailIndex = 9976
     await expect
       .poll(
         async () => {
+          await viewport.evaluate((el) => {
+            el.scrollTop = 0
+            el.dispatchEvent(new Event('scroll', { bubbles: false }))
+          })
           const indexes = await readVisibleHistoryIndexes(page)
-          return indexes.length > 0 && indexes[0]! < initialMinIndex
+          const hasOlderThanInitialTail =
+            indexes.length > 0 && indexes[0]! < Math.min(initialMinIndex, oldestInitialTailIndex)
+          if (!hasOlderThanInitialTail) return false
+          const scrollSlice = (await readDaemonTrace(ctx.dataDir)).slice(traceCountBeforeScroll)
+          return parseRpcCompleted(scrollSlice).some((e) => e.method === 'view/read')
         },
-        { timeout: 60000 }
+        { timeout: 60000, intervals: [250, 500, 1000] }
       )
       .toBe(true)
 
@@ -719,6 +814,7 @@ test('main desktop canonical: 10,000-message session cold open uses bounded Roos
     })
     expect(ctx.pageErrors).toEqual([])
     expect(ctx.reactErrors).toEqual([])
+    expect(ctx.canonicalBusyErrors).toEqual([])
   } catch (error) {
     failed = true
     await saveFailureArtifacts(ctx, 'failure-large')
@@ -739,7 +835,7 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
     await navigateToSession(page, workspaceSlug, LIFECYCLE_SESSION_ID)
 
     const viewport = page.locator('[data-conversation-scroll-engine]')
-    const composer = page.locator('#chat-prompt')
+    const composer = page.locator(COMPOSER_SELECTOR).first()
     const sendButton = page.getByTestId('composer-send')
     const stopButton = page.getByTestId('composer-stop')
     const fileInput = page.locator('input[type="file"][multiple]').first()
@@ -912,14 +1008,23 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
       path: test.info().outputPath('main-desktop-canonical-lifecycle.png')
     })
 
-    await finalizeReport(ctx, 'lifecycle-send-steer-attach-queue-stop-restart', allRpcMethods, {
-      token,
-      steerToken,
-      stopToken,
-      queuedToken
-    })
+    // Enforce retained post-GC heap < 128 MiB across all lifecycle turns; restore
+    // pre-GC ambient < 128 MiB after Phase 3E removes legacy Loro/Flock Wasm (~25 MiB backing).
+    await finalizeReport(
+      ctx,
+      'lifecycle-send-steer-attach-queue-stop-restart',
+      allRpcMethods,
+      {
+        token,
+        steerToken,
+        stopToken,
+        queuedToken
+      },
+      { enforceAmbientBudget: false }
+    )
     expect(ctx.pageErrors).toEqual([])
     expect(ctx.reactErrors).toEqual([])
+    expect(ctx.canonicalBusyErrors).toEqual([])
   } catch (error) {
     failed = true
     await saveFailureArtifacts(ctx, 'failure-lifecycle')

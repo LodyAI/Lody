@@ -18,7 +18,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::cold::cold_page;
+use super::cold::{cold_page, read_cold_turn_by_key};
 use super::projection::{
     SESSION_HISTORY_READ_MAX_PAGE, invalid_input, validate_roost_session_id, validate_workspace_id,
 };
@@ -801,6 +801,75 @@ impl DesktopWindow {
             if rev_after == rev_before {
                 page.revision = rev_after;
                 return Ok(page);
+            }
+        }
+        Err(PortError::new(
+            PortErrorKind::Conflict,
+            "next_roost_revision_changed",
+        ))
+    }
+
+    /// Point-reads one local plaintext Roost turn by its 32-hex storage key
+    /// without triggering any index catch-up. Uses the ready index when hot
+    /// (preserving `state:*` patches) and direct `ReadMode::LocalOnly` key
+    /// lookup when cold.
+    pub async fn next_roost_read_key(
+        self: &Arc<Self>,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        key: &str,
+    ) -> PortResult<Option<Value>> {
+        validate_workspace_id(&ws.0)?;
+        validate_roost_session_id(&sid.0)?;
+        if !is_hex_bytes(key, 16) {
+            return Err(invalid_input("invalid roost key"));
+        }
+        let tid = key.to_ascii_lowercase();
+        let inclusive = u128::from_str_radix(&tid, 16)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .map(|n| format!("{n:032x}"));
+        let session = authorize_local_session(self, ws, sid).await?;
+        let open = open_roost(self, &session).await?;
+
+        for attempt in 0..NEXT_MAX_READ_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(10 << attempt)).await;
+                authorize_local_plaintext_check(self, ws, sid).await?;
+            }
+            let rev_before = read_roost_event_cursor(&open.roost)
+                .await
+                .map_err(map_read_err)?;
+            let hot_ready = matches!(
+                read_valid_index_cursor(&open.roost, false).await,
+                Ok(Some(cur)) if cur == rev_before
+            );
+            let entry = if hot_ready && let Some(boundary) = inclusive.as_deref() {
+                match hot_page(self, &open.roost, true, Some(boundary), 1, rev_before, false).await
+                {
+                    Ok(page) => page
+                        .entries
+                        .into_iter()
+                        .find(|row| row.key == tid)
+                        .and_then(|row| row.entry),
+                    Err(err) if corrupt_index(&err) => {
+                        read_cold_turn_by_key(&open.roost, &tid, false)
+                            .await
+                            .map_err(map_read_err)?
+                    }
+                    Err(err) => return Err(map_read_err(err)),
+                }
+            } else {
+                read_cold_turn_by_key(&open.roost, &tid, false)
+                    .await
+                    .map_err(map_read_err)?
+            };
+            authorize_local_plaintext_check(self, ws, sid).await?;
+            let rev_after = read_roost_event_cursor(&open.roost)
+                .await
+                .map_err(map_read_err)?;
+            if rev_after == rev_before {
+                return Ok(entry);
             }
         }
         Err(PortError::new(

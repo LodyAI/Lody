@@ -895,4 +895,314 @@ describe('createCanonicalNextHistoryReader', () => {
       },
     });
   });
+
+  it('defaults cold watchHistory to 24 rows, normalizes canonical wire blocks/plan/fileDiffs, and bounds total concurrent RPCs', async () => {
+    const turns = makeConversationTurns(40);
+    turns[39] = {
+      row: makeTurnRow('t-40', 2, 'wire body', {
+        role: 'assistant',
+        timestampMs: Date.UTC(2026, 0, 2),
+        itemCount: 4,
+        toolCallCount: 1,
+        thoughtCount: 1,
+        planCount: 1,
+        fileDiffCount: 1,
+      }),
+      blocks: [
+        { index: 0, kind: 'markdown', text: 'Hello canonical' },
+        { index: 1, kind: 'thought', text: 'Reasoning...' },
+        {
+          index: 2,
+          kind: 'toolCall',
+          id: 'tc-wire-1',
+          title: 'Read file',
+          status: 'completed',
+          toolKind: 'read',
+        },
+        {
+          index: 3,
+          kind: 'media',
+          mediaKind: 'file',
+          name: 'steer-note.txt',
+          mimeType: 'text/plain',
+          sizeBytes: 42,
+        },
+      ],
+      plan: undefined,
+      fileDiffs: [{ path: 'src/app.ts', additions: 7, deletions: 2, status: 'modified' }],
+    };
+    const fake = createFakeTransport(turns);
+    const observedWatchRows: number[] = [];
+    let totalInFlight = 0;
+    let maxTotalInFlight = 0;
+    const pendingAnchorReleases: (() => void)[] = [];
+    const baseTransport = fake.transport;
+    const wrappedTransport: CanonicalHistoryTransport = {
+      ...baseTransport,
+      watchHistory(params, onEvent) {
+        observedWatchRows.push(params.rows);
+        return baseTransport.watchHistory(params, onEvent);
+      },
+      async readHistoryPage(params) {
+        totalInFlight += 1;
+        maxTotalInFlight = Math.max(maxTotalInFlight, totalInFlight);
+        try {
+          if (typeof params.at === 'object' && 'anchor' in params.at) {
+            await new Promise<void>((resolve) => {
+              pendingAnchorReleases.push(resolve);
+            });
+          }
+          return await baseTransport.readHistoryPage(params);
+        } finally {
+          totalInFlight -= 1;
+        }
+      },
+      async readRange(params) {
+        totalInFlight += 1;
+        maxTotalInFlight = Math.max(maxTotalInFlight, totalInFlight);
+        try {
+          if (params.id === 't-40' && params.field.kind === 'plan') {
+            return {
+              scopeId: 1,
+              id: params.id,
+              version: params.version,
+              start: params.start,
+              data: JSON.stringify({ plan: [{ content: 'Step 1', status: 'in_progress' }] }),
+              next: null,
+            };
+          }
+          return await baseTransport.readRange(params);
+        } finally {
+          totalInFlight -= 1;
+        }
+      },
+    };
+
+    const reader = createCanonicalNextHistoryReader({
+      workspaceId: WORKSPACE_ID,
+      sessionId: SESSION_ID,
+      transport: wrappedTransport,
+    });
+    expect(reader.maxDirectoryPageLimit).toBe(128);
+
+    const obs = reader.observe(() => {});
+    const initial = await obs.initialPage!;
+    expect(observedWatchRows).toEqual([24]);
+    expect(initial.rows).toHaveLength(24);
+    expect(initial.rows[0]?.turnId).toBe('t-17');
+    expect(initial.rows[23]?.turnId).toBe('t-40');
+
+    const hydrated = await reader.readTurn('t-40');
+    expect(hydrated).toMatchObject({
+      state: 'ready',
+      turn: {
+        id: 't-40',
+        items: [
+          { type: 'text', text: 'Hello canonical' },
+          { type: 'thought', text: 'Reasoning...' },
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-wire-1',
+            title: 'Read file',
+            status: 'completed',
+            kind: 'read',
+          },
+          {
+            type: 'file',
+            fileName: 'steer-note.txt',
+            mimeType: 'text/plain',
+            sizeBytes: 42,
+            transport: 'local',
+          },
+        ],
+        plan: [{ content: 'Step 1', status: 'in_progress' }],
+        fileDiff: [{ filePath: 'src/app.ts', add: 7, del: 2, status: 'modified' }],
+      },
+    });
+
+    // Fire 16 uncached concurrent readTurn calls + duplicate IDs: total in-flight RPCs must stay <= 8.
+    const uncachedIds = Array.from({ length: 16 }, (_, i) => `t-${i + 1}`);
+    const batchPromise = Promise.all([
+      ...uncachedIds.map((id) => reader.readTurn(id)),
+      reader.readTurn('t-1'),
+      reader.readTurn('t-1'),
+    ]);
+    let batchDone = false;
+    void batchPromise.finally(() => {
+      batchDone = true;
+    });
+    while (!batchDone) {
+      await flushMicrotasks(4);
+      while (pendingAnchorReleases.length > 0) {
+        pendingAnchorReleases.shift()!();
+      }
+      await flushMicrotasks(4);
+    }
+    const batchResults = await batchPromise;
+    expect(batchResults).toHaveLength(18);
+    expect(maxTotalInFlight).toBeLessThanOrEqual(8);
+    expect(
+      fake.pageCalls.filter(
+        (c) => typeof c.at === 'object' && 'anchor' in c.at && c.at.anchor === 't-1'
+      )
+    ).toHaveLength(1);
+
+    obs.unsubscribe();
+    reader.dispose();
+  });
+
+  it('updates cached opaque FNV row versions when a newer hash is numerically smaller and retries once on stale range read', async () => {
+    const HIGH_HASH = 3_900_000_001;
+    const LOW_HASH = 1_100_000_002;
+    const FINAL_HASH = 420_000_003;
+
+    const initialRow: NextMessageRow = {
+      id: 'a-hold',
+      version: HIGH_HASH,
+      body: 'Hold started.',
+      detail: {
+        kind: 'turn',
+        role: 'assistant',
+        finished: false,
+        itemCount: 1,
+        planCount: 0,
+        toolCallCount: 0,
+        thoughtCount: 0,
+        fileDiffCount: 0,
+        fileDiffAdd: 0,
+        fileDiffDel: 0,
+      },
+    };
+    const updatedRow: NextMessageRow = {
+      id: 'a-hold',
+      version: LOW_HASH,
+      body: 'Hold started. Hold released: tok-1',
+      detail: {
+        kind: 'turn',
+        role: 'assistant',
+        finished: true,
+        itemCount: 1,
+        planCount: 0,
+        toolCallCount: 0,
+        thoughtCount: 0,
+        fileDiffCount: 0,
+        fileDiffAdd: 0,
+        fileDiffDel: 0,
+      },
+    };
+    const finalRow: NextMessageRow = {
+      ...updatedRow,
+      version: FINAL_HASH,
+      body: 'Hold started. Hold released: tok-final',
+    };
+
+    let currentServerRow = initialRow;
+    let watchEmit: ((event: NextHistoryWatchEvent) => void) | null = null;
+    const requestedVersions: number[] = [];
+
+    const transport: CanonicalHistoryTransport = {
+      async watchHistory(_params, onEvent) {
+        watchEmit = onEvent;
+        onEvent({
+          kind: 'snapshot',
+          page: {
+            revision: 1,
+            items: [currentServerRow],
+            info: {
+              before: null,
+              after: null,
+              consistency: 'live',
+              coverage: 'complete',
+              sync: 'local',
+            },
+          },
+        });
+        return { close() {} };
+      },
+      async readHistoryPage() {
+        return {
+          revision: 3,
+          items: [currentServerRow],
+          info: {
+            before: null,
+            after: null,
+            consistency: 'live',
+            coverage: 'complete',
+            sync: 'local',
+          },
+        };
+      },
+      async readRange(params) {
+        requestedVersions.push(params.version);
+        if (params.version !== currentServerRow.version) {
+          throw Object.assign(new Error('stale'), { code: 'stale' });
+        }
+        return {
+          scopeId: 1,
+          id: params.id,
+          version: params.version,
+          start: 0,
+          data: JSON.stringify([{ kind: 'markdown', index: 0, text: currentServerRow.body }]),
+          next: null,
+        };
+      },
+      async readTurnOrder() {
+        return 'equal';
+      },
+      async readSessionFacts() {
+        return null;
+      },
+    };
+
+    const reader = createCanonicalNextHistoryReader({
+      workspaceId: WORKSPACE_ID,
+      sessionId: SESSION_ID,
+      transport,
+    });
+    const obs = reader.observe(() => {});
+    await obs.initialPage;
+
+    // 1. Live replacePage transitions row.version from HIGH_HASH -> LOW_HASH (numerically smaller).
+    currentServerRow = updatedRow;
+    watchEmit!({
+      kind: 'replacePage',
+      page: {
+        revision: 2,
+        items: [updatedRow],
+        info: {
+          before: null,
+          after: null,
+          consistency: 'live',
+          coverage: 'complete',
+          sync: 'local',
+        },
+      },
+    });
+    const firstHydrate = await reader.readTurn('a-hold');
+    expect(requestedVersions).toEqual([LOW_HASH]);
+    expect(firstHydrate).toMatchObject({
+      state: 'ready',
+      turn: {
+        id: 'a-hold',
+        finished: true,
+        items: [{ type: 'text', text: 'Hold started. Hold released: tok-1' }],
+      },
+    });
+
+    // 2. Concurrent write advances server to FINAL_HASH before readRange lands:
+    // reader retries once after evicting stale cached header and hydrates tok-final.
+    currentServerRow = finalRow;
+    const secondHydrate = await reader.readTurn('a-hold');
+    expect(requestedVersions).toEqual([LOW_HASH, LOW_HASH, FINAL_HASH]);
+    expect(secondHydrate).toMatchObject({
+      state: 'ready',
+      turn: {
+        id: 'a-hold',
+        items: [{ type: 'text', text: 'Hold started. Hold released: tok-final' }],
+      },
+    });
+
+    obs.unsubscribe();
+    reader.dispose();
+  });
 });

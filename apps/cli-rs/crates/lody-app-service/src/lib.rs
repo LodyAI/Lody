@@ -142,6 +142,12 @@ impl<L: LocalWindow> Observation<L> {
         self.pending = self.lease.is_some();
     }
 
+    /// True when a coalesced source update is waiting to be polled once
+    /// in-flight frame credit is released.
+    pub fn has_pending(&self) -> bool {
+        self.lease.is_some() && self.pending && !self.dirty
+    }
+
     /// Invalidate immediately, independently of whether any data credit is free.
     pub fn close(&mut self) {
         self.lease = None;

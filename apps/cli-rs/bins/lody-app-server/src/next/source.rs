@@ -28,6 +28,7 @@ pub(super) struct Cursors {
     pages: VecDeque<Cursor>,
     children: VecDeque<ChildCursor>,
     loro_bodies: VecDeque<LoroBodyHint>,
+    roost_bodies: VecDeque<RoostBodyHint>,
 }
 
 struct Cursor {
@@ -56,8 +57,18 @@ struct LoroBodyHint {
     idx: Option<u64>,
 }
 
+/// Server-side pointer from a delivered Roost row identity to its 32-hex
+/// primary turn key. Never stores body text and never leaves the host.
+struct RoostBodyHint {
+    session_id: SessionId,
+    id: String,
+    version: Revision,
+    key: String,
+}
+
 const MAX_CHILD_CURSORS: usize = 64;
 const MAX_LORO_BODY_HINTS: usize = 256;
+const MAX_ROOST_BODY_HINTS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Anchor {
@@ -71,6 +82,42 @@ impl Cursors {
         self.pages.clear();
         self.children.clear();
         self.loro_bodies.clear();
+        self.roost_bodies.clear();
+    }
+    fn upsert_roost_body(
+        &mut self,
+        session_id: &SessionId,
+        id: String,
+        version: Revision,
+        key: String,
+    ) {
+        if let Some(pos) = self
+            .roost_bodies
+            .iter()
+            .position(|h| &h.session_id == session_id && h.id == id && h.version == version)
+        {
+            self.roost_bodies.remove(pos);
+        } else if self.roost_bodies.len() >= MAX_ROOST_BODY_HINTS {
+            self.roost_bodies.pop_front();
+        }
+        self.roost_bodies.push_back(RoostBodyHint {
+            session_id: session_id.clone(),
+            id,
+            version,
+            key,
+        });
+    }
+    fn seek_roost_body(
+        &self,
+        session_id: &SessionId,
+        id: &str,
+        version: Revision,
+    ) -> Option<String> {
+        self.roost_bodies
+            .iter()
+            .rev()
+            .find(|h| &h.session_id == session_id && h.id == id && h.version == version)
+            .map(|h| h.key.clone())
     }
     fn upsert_loro_body(
         &mut self,
@@ -289,6 +336,7 @@ fn badge_frame(revision: u32, unread: u32, waiting: u32) -> Frame {
             before: None,
             after: None,
             loro_idx: None,
+            roost_key: None,
         }],
         partial: false,
         continuation: None,
@@ -537,6 +585,7 @@ impl ListIndex {
                 after: newer.then(|| Anchor::List(message.id.0.clone())),
                 message,
                 loro_idx: None,
+                roost_key: None,
             })
             .collect();
         Ok(Frame {
@@ -553,6 +602,7 @@ pub(super) struct Row {
     before: Option<Anchor>,
     pub(super) after: Option<Anchor>,
     loro_idx: Option<u64>,
+    pub(super) roost_key: Option<String>,
 }
 
 pub(super) struct Frame {
@@ -637,8 +687,12 @@ impl LocalWindow for Source {
             }
         }
         let mut staged_loro: Vec<(String, Revision, Option<u64>, bool)> = Vec::new();
+        let mut staged_roost: Vec<(String, Revision, String)> = Vec::new();
         if matches!(query.as_ref(), Query::History { .. }) {
             for row in &rows {
+                if let Some(key) = row.roost_key.as_ref() {
+                    staged_roost.push((row.message.id.0.clone(), row.message.version, key.clone()));
+                }
                 let Some(idx) = row.loro_idx else {
                     continue;
                 };
@@ -672,6 +726,19 @@ impl LocalWindow for Source {
                 || page.info.after.as_ref() == Some(&cursor.token)
             {
                 cursors.remember(cursor);
+            }
+        }
+        if !staged_roost.is_empty()
+            && let Query::History { session_id, .. } = query.as_ref()
+        {
+            for item in &page.items {
+                if let Some(pos) = staged_roost
+                    .iter()
+                    .position(|(id, ver, _)| id == &item.id.0 && *ver == item.version)
+                {
+                    let (id, version, key) = staged_roost.swap_remove(pos);
+                    cursors.upsert_roost_body(session_id, id, version, key);
+                }
             }
         }
         if !staged_loro.is_empty()
@@ -748,6 +815,7 @@ impl Host {
                         before: None,
                         after: None,
                         loro_idx: None,
+                        roost_key: None,
                     }],
                     partial: false,
                     continuation: None,
@@ -1119,6 +1187,7 @@ fn loro_unavailable_frame(
             before,
             after,
             loro_idx: None,
+            roost_key: None,
         }],
         partial: false,
         continuation: None,
@@ -1162,6 +1231,7 @@ fn loro_frame_with_projection(
             before: (idx > 0).then_some(Anchor::Loro(idx)),
             after: (idx + 1 < window.len).then_some(Anchor::Loro(idx + 1)),
             loro_idx: Some(idx),
+            roost_key: None,
         });
     }
     if !has_near && let Some(first) = rows.first_mut() {
@@ -1298,7 +1368,44 @@ impl Host {
                     .map(|entry| (backend, Some(entry)))
             }
             HistoryBackend::Roost => {
-                let result = self.turn(session_id, id).await;
+                let hinted_key = self.cursors.lock().seek_roost_body(session_id, id, version);
+                let result = if let Some(key) = hinted_key {
+                    let direct = self
+                        .window
+                        .next_roost_read_key(&self.owner.ws, session_id, &key)
+                        .await
+                        .map_err(port)?;
+                    match direct {
+                        Some(entry)
+                            if project_turns(&entry)
+                                .iter()
+                                .any(|row| row.id.0 == id && row.version == version) =>
+                        {
+                            Ok(Some(entry))
+                        }
+                        _ => {
+                            // Cold turn with a separate `state:*` patch inside the tail
+                            // window: check only the bounded tail without triggering
+                            // full index catch-up.
+                            let tail = self
+                                .window
+                                .next_roost_page(&self.owner.ws, session_id, true, None, 24)
+                                .await
+                                .map_err(port)?;
+                            Ok(tail
+                                .entries
+                                .into_iter()
+                                .filter_map(|row| row.entry)
+                                .find(|entry| {
+                                    project_turns(entry)
+                                        .iter()
+                                        .any(|row| row.id.0 == id && row.version == version)
+                                }))
+                        }
+                    }
+                } else {
+                    self.turn(session_id, id).await
+                };
                 self.verify().await?;
                 let (_, after_meta) = self.view_session_header(session_id)?;
                 validate_history_backend(&after_meta, HistoryBackend::Roost)?;
@@ -1582,6 +1689,7 @@ pub(super) fn history_with_projection(
                 before: Some(edge(true)),
                 after: Some(edge(false)),
                 loro_idx: None,
+                roost_key: Some(primary.key.clone()),
             });
         }
     }
