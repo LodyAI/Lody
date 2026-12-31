@@ -42,7 +42,7 @@ import {
   useWorkspaceAgentRoles,
   useAgentRoleAvailability,
 } from '../hooks/use-workspace-agent-roles';
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { activeWorkspaceRuntimeAtom } from '../atoms/runtime';
 import { useOnlineMachines } from '../hooks/use-online-machines';
@@ -113,6 +113,17 @@ export function PluginCatalogSubscriber() {
     )
   );
   const reads = useMemo(() => new WorkspacePluginReads(owner?.workspaceId ?? ''), [owner]);
+  const hasProjectConfig =
+    owner && runtime && owner.workspaceId === runtime.workspaceId
+      ? owner
+          .installations()
+          .some((entry) =>
+            Object.values(entry.dev.manifest.config ?? {}).some(
+              (field) => field.scope === 'project'
+            )
+          )
+      : false;
+  const subscribedProjectConfigOwnerRef = useRef<typeof owner>(null);
   useEffect(() => {
     if (!owner || !runtime || owner.workspaceId !== runtime.workspaceId) return;
     let active = true;
@@ -158,6 +169,29 @@ export function PluginCatalogSubscriber() {
       });
       void uploadWorkspaceCatalog(runtime);
     };
+    return () => {
+      active = false;
+      owner.projectWriter = undefined;
+    };
+  }, [owner, runtime, account, sharing, store]);
+  useEffect(() => {
+    if (!owner || !runtime || owner.workspaceId !== runtime.workspaceId) {
+      if (subscribedProjectConfigOwnerRef.current !== owner) {
+        subscribedProjectConfigOwnerRef.current = null;
+      }
+      return;
+    }
+    if (!hasProjectConfig) {
+      if (subscribedProjectConfigOwnerRef.current === owner) {
+        subscribedProjectConfigOwnerRef.current = null;
+        void owner
+          .setProjectRows([])
+          .catch((e) => console.error('Project configuration unavailable', e));
+      }
+      return;
+    }
+    subscribedProjectConfigOwnerRef.current = owner;
+    let active = true;
     let stop: (() => void) | undefined;
     void runtime.repo
       .openFlockDoc(getWorkspaceFlockDocId(runtime.workspaceId))
@@ -176,9 +210,8 @@ export function PluginCatalogSubscriber() {
     return () => {
       active = false;
       stop?.();
-      owner.projectWriter = undefined;
     };
-  }, [owner, runtime, account, sharing, store]);
+  }, [owner, runtime, hasProjectConfig]);
   const { roles, synced } = useWorkspaceAgentRoles();
   const { projects } = useVisibleLocalProjects();
   const { members } = useWorkspaceMembers();
