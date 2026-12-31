@@ -51,7 +51,7 @@ import { verifyNextPreferences } from './next-preferences'
 import { verifyNextCatalog } from './next-catalog'
 import { verifyNextInbox } from './next-inbox'
 import { verifyNextServices } from './next-services'
-import { verifyNextFiles } from './next-files'
+import { verifyNextFileMention, verifyNextFiles } from './next-files'
 import { verifyNextProjectDialog } from './next-project-dialog'
 import { verifyNextQueueEdit } from './next-queue-edit'
 
@@ -1098,6 +1098,7 @@ async function runDesktop(
 
       // 3. Local file browsing, pagination, search, save, conflict, guard and >100 KiB edit.
       await verifyNextFiles(first, repoDir)
+      await verifyNextFileMention(first, repoDir)
       await sampleMemory('tools-done', [['win-0', first]])
       await first.screenshot({ path: test.info().outputPath('tools.png') })
       await saveMeasurements()
@@ -1369,6 +1370,30 @@ async function runDesktop(
     }
     await checkOpeningReads()
     if (fixture === 'large') {
+      // Preserve the separate cold-open trace. A single gesture can continue
+      // from durably committed progress but must never invoke full repair.
+      const seekStart = (await trace()).length
+      await first.getByTestId('next-older').click()
+      await expect
+        .poll(async () => (await readVisibleHistory(first)).texts.map(parseHistoryIndex), {
+          timeout: 60_000
+        })
+        .toEqual(Array.from({ length: 48 }, (_, i) => 9952 + i))
+      expect(new Set((await readVisibleHistory(first)).ids).size).toBe(48)
+      const olderLines = (await trace()).slice(seekStart)
+      expect(
+        olderLines.filter(
+          (line) =>
+            line.includes('Desktop Roost index catch-up') ||
+            line.includes('Roost full room projection')
+        )
+      ).toEqual([])
+      const steps = parseTraceFields(olderLines, 'Desktop Roost bounded index step')
+      expect(steps.length).toBeGreaterThan(1)
+      for (const step of steps) {
+        expectInt(step.max_events, 'max_events', 1, 512)
+        expectInt(step.target, 'target', 1)
+      }
       await saveMeasurements()
       expect(pageErrors).toEqual([])
       expect(reactErrors).toEqual([])

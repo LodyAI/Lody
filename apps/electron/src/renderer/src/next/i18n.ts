@@ -39,6 +39,7 @@ export interface Copy {
   loadOlder: string
   loadNewer: string
   backToLatest: string
+  historyCatchingUp: string
   stop: string
   stopping: string
   composerPlaceholder: string
@@ -99,6 +100,10 @@ export interface Copy {
   createFailed: string
   choicesLoadFailed: string
   openInNewWindow: string
+  fileSuggestLabel: string
+  fileSuggestSearching: string
+  fileSuggestEmpty: string
+  fileSuggestFailed: string
   now: string
   minutesAgo: (n: number) => string
   hoursAgo: (n: number) => string
@@ -138,6 +143,7 @@ const EN: Copy = {
   loadOlder: 'Older',
   loadNewer: 'Newer',
   backToLatest: 'Latest',
+  historyCatchingUp: 'History is still catching up. Click again to continue.',
   stop: 'Stop',
   stopping: 'Stopping…',
   composerPlaceholder: 'Message…',
@@ -198,6 +204,10 @@ const EN: Copy = {
   createFailed: 'Could not create session.',
   choicesLoadFailed: 'Could not load options.',
   openInNewWindow: 'Open in new window',
+  fileSuggestLabel: 'Project files',
+  fileSuggestSearching: 'Searching project files…',
+  fileSuggestEmpty: 'No matching files',
+  fileSuggestFailed: 'File search unavailable',
   now: 'now',
   minutesAgo: (n) => `${n}m`,
   hoursAgo: (n) => `${n}h`,
@@ -237,6 +247,7 @@ const ZH: Copy = {
   loadOlder: '更早',
   loadNewer: '较新',
   backToLatest: '回到最新',
+  historyCatchingUp: '历史索引仍在追赶进度，请再次点击继续翻页。',
   stop: '停止',
   stopping: '正在停止…',
   composerPlaceholder: '输入消息…',
@@ -297,6 +308,10 @@ const ZH: Copy = {
   createFailed: '创建对话失败。',
   choicesLoadFailed: '加载选项失败。',
   openInNewWindow: '在新窗口打开',
+  fileSuggestLabel: '项目文件',
+  fileSuggestSearching: '正在搜索项目文件…',
+  fileSuggestEmpty: '未找到匹配文件',
+  fileSuggestFailed: '文件搜索暂不可用',
   now: '刚刚',
   minutesAgo: (n) => `${n}分钟`,
   hoursAgo: (n) => `${n}小时`,
@@ -317,6 +332,11 @@ export function formatRelativeTime(epochMs: number, copy: Copy, nowMs = Date.now
   const diffHr = Math.floor(diffMin / 60)
   if (diffHr < 24) return copy.hoursAgo(diffHr)
   return copy.daysAgo(Math.floor(diffHr / 24))
+}
+
+export function formatHistoryError(error: string, copy: Copy): string {
+  if (error.trim() === 'catchingUp') return copy.historyCatchingUp
+  return error
 }
 
 export function formatStatusLabel(status: string, copy: Copy): string {

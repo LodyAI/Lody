@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  MAX_GIT_IDENTITY_FIELD_BYTES,
   MAX_MCP_DEFAULT_IDS,
   MAX_PREF_TITLE_BYTES,
   MAX_PREF_TITLE_CHARS,
@@ -10,12 +11,15 @@ import {
   buildProjectDefaultMcpChange,
   buildSessionPinChange,
   buildSessionTitleSet,
+  buildWorkspaceGitIdentityChange,
   emptyPreferencesViewState,
   isPreferenceAccessLostError,
   mergePreferenceEntries,
+  parseGitIdentityValue,
   parseMcpServerIdListInput,
   preferencesApi,
   reducePreferenceFailure,
+  validateGitIdentityInput,
   validateMcpServerIds
 } from './preferences-api.ts'
 
@@ -25,15 +29,24 @@ void test('preferencesApi sends contract payloads and does not retry errors', as
   const calls = []
   const api = preferencesApi(async (data) => {
     calls.push(data)
-    if (data.op === 'change' && data.scope.kind === 'workspace') {
-      throw new Error('unsupported')
-    }
     return { op: data.op, items: [] }
   })
 
   await api.list({ kind: 'host' }, { limit: 10 })
   await api.change({ kind: 'host' }, [buildHostSearchSet(false)])
   await api.change({ kind: 'host' }, [buildHostSearchClear()])
+  await api.change({ kind: 'workspace' }, [
+    buildWorkspaceGitIdentityChange(
+      {
+        mode: 'custom',
+        overrideMyMachine: true,
+        customName: '  Alice  ',
+        customEmail: '  alice@example.com  '
+      },
+      VER
+    )
+  ])
+  await api.change({ kind: 'workspace' }, [buildWorkspaceGitIdentityChange('clear', VER)])
   await api.change({ kind: 'session', sessionId: 's-1' }, [
     buildSessionTitleSet('  New Title  ', VER),
     buildSessionPinChange(true, VER)
@@ -45,7 +58,7 @@ void test('preferencesApi sends contract payloads and does not retry errors', as
   await api.change({ kind: 'project', projectId: 'p-1' }, [
     buildProjectDefaultMcpChange('clear', VER)
   ])
-  await assert.rejects(async () => api.change({ kind: 'workspace' }, []), /unsupported/)
+  await assert.rejects(async () => api.change({ kind: 'workspace' }, []), /invalidRequest/)
   await assert.rejects(async () => api.change({ kind: 'machine' }, []), /invalidRequest/)
   await assert.rejects(
     async () => api.change({ kind: 'project', projectId: 'p-1' }, []),
@@ -64,6 +77,28 @@ void test('preferencesApi sends contract payloads and does not retry errors', as
       op: 'change',
       scope: { kind: 'host' },
       changes: [{ key: 'conversationSearch.enabled', mode: 'clear' }]
+    },
+    {
+      op: 'change',
+      scope: { kind: 'workspace' },
+      changes: [
+        {
+          key: 'workspace.gitIdentity',
+          mode: 'set',
+          value: {
+            mode: 'custom',
+            overrideMyMachine: true,
+            customName: 'Alice',
+            customEmail: 'alice@example.com'
+          },
+          expectedVersion: VER
+        }
+      ]
+    },
+    {
+      op: 'change',
+      scope: { kind: 'workspace' },
+      changes: [{ key: 'workspace.gitIdentity', mode: 'clear', expectedVersion: VER }]
     },
     {
       op: 'change',
@@ -167,6 +202,63 @@ void test('preferencesApi enforces scope, CAS, read-only, bounds, and merge sema
   assert.deepEqual(parseMcpServerIdListInput(' mcp-1, mcp-2\nmcp-1  '), ['mcp-1', 'mcp-2'])
   assert.deepEqual(parseMcpServerIdListInput('   '), [])
 
+  for (const bad of [
+    null,
+    { mode: 'auto', userId: 'other' },
+    { mode: 'd' },
+    { mode: 'auto', overrideMyMachine: 'yes' },
+    { mode: 'account', customName: 'Alice' },
+    { mode: 'github_noreply', customEmail: 'a@example.com' },
+    { mode: 'custom', customName: 'Alice' },
+    { mode: 'custom', customName: 'Alice', customEmail: 'local@lody.local' },
+    { mode: 'custom', customName: 'Alice', customEmail: 'a@missing-email.lody.invalid' },
+    { mode: 'custom', customName: 'Bad\nName', customEmail: 'a@example.com' },
+    { mode: 'custom', customName: 'Bad<Name>', customEmail: 'a@example.com' },
+    { mode: 'custom', customName: 'Alice', customEmail: 'bad\temail@example.com' },
+    { mode: 'custom', customName: 'Alice', customEmail: 'a@@example.com' },
+    {
+      mode: 'custom',
+      customName: 'a'.repeat(MAX_GIT_IDENTITY_FIELD_BYTES + 1),
+      customEmail: 'a@example.com'
+    },
+    {
+      mode: 'custom',
+      customName: '中'.repeat(Math.floor(MAX_GIT_IDENTITY_FIELD_BYTES / 3) + 1),
+      customEmail: 'a@example.com'
+    }
+  ]) {
+    assert.throws(() => validateGitIdentityInput(bad), /invalidRequest/)
+  }
+  assert.deepEqual(validateGitIdentityInput({ mode: 'github_noreply' }), {
+    mode: 'github_noreply',
+    overrideMyMachine: false
+  })
+  assert.throws(() => buildWorkspaceGitIdentityChange({ mode: 'auto' }, 'short'), /invalidRequest/)
+  assert.throws(
+    () =>
+      api.change({ kind: 'host' }, [
+        { key: 'workspace.gitIdentity', mode: 'set', value: { mode: 'auto' }, expectedVersion: VER }
+      ]),
+    /invalidRequest/
+  )
+  assert.deepEqual(parseGitIdentityValue(null), { mode: 'auto', overrideMyMachine: false })
+  assert.deepEqual(
+    parseGitIdentityValue({
+      mode: 'custom',
+      overrideMyMachine: true,
+      customName: 'Alice',
+      customEmail: 'alice@example.com',
+      updatedAt: 42
+    }),
+    {
+      mode: 'custom',
+      overrideMyMachine: true,
+      customName: 'Alice',
+      customEmail: 'alice@example.com',
+      updatedAt: 42
+    }
+  )
+
   const merged = mergePreferenceEntries(
     [
       { key: 'session.title', effective: 'Old' },
@@ -186,7 +278,13 @@ void test('reducePreferenceFailure clears state only on access loss and preserve
     gaps: [{ scope: 'workspace', reason: 'unsupported', detail: 'n/a' }],
     nextCursor: 'cursor-2',
     titleDraft: 'My Draft',
-    mcpDraft: 'mcp-a'
+    mcpDraft: 'mcp-a',
+    gitIdentityDraft: {
+      mode: 'custom',
+      overrideMyMachine: true,
+      customName: 'Alice',
+      customEmail: 'alice@example.com'
+    }
   }
 
   for (const code of ['unauthorized', 'closed']) {

@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 type Patches = BTreeMap<String, Map<String, Value>>;
+const MAX_SAFE_INT_MS: u64 = 1u64 << 53;
 
 fn field_ops(
     patches: Patches,
@@ -44,6 +45,7 @@ fn field_ops(
                         | "status"
                         | "isPinned"
                         | "lastReadAt"
+                        | "unreadMessageAt"
                         | "lastSeenFailedUserMsgId"
                 )
             };
@@ -51,6 +53,17 @@ fn field_ops(
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "invalid session field",
+                ));
+            }
+            if model_root.is_none()
+                && field == "unreadMessageAt"
+                && !value
+                    .as_u64()
+                    .is_some_and(|at| (1..=MAX_SAFE_INT_MS).contains(&at))
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "invalid unreadMessageAt",
                 ));
             }
             let key = flock_key(&["m", &doc, &field])?;
@@ -253,5 +266,46 @@ mod tests {
              && json_from_wire_value(value.clone()).unwrap().is_null())));
         assert!(ops.iter().any(|op| matches!(op, FlockOp::Delete { key }
             if key == &flock_key(&["m","session-one","modeId"]).unwrap())));
+    }
+
+    #[test]
+    fn unread_message_at_is_allowed_only_on_next_session_edit_with_safe_positive_int() {
+        let valid = BTreeMap::from([(
+            "one".to_owned(),
+            Map::from_iter([
+                ("lastReadAt".to_owned(), json!(999)),
+                ("unreadMessageAt".to_owned(), json!(1000)),
+            ]),
+        )]);
+        // Model edit path must stay closed to unreadMessageAt.
+        assert!(field_ops(valid.clone(), Some("one"), None).is_err());
+        let ops = field_ops(valid, None, None).expect("valid quiet unread ops");
+        assert_eq!(ops.len(), 2);
+        assert!(ops.iter().any(|op| matches!(op, FlockOp::Put { key, value }
+            if key == &flock_key(&["m","session-one","unreadMessageAt"]).unwrap()
+             && json_from_wire_value(value.clone()).unwrap() == json!(1000))));
+
+        for bad in [
+            Value::Null,
+            json!(0),
+            json!(-1),
+            json!(1000.5),
+            json!("1000"),
+            json!(true),
+            json!((1u64 << 53) + 1),
+        ] {
+            let patches = BTreeMap::from([(
+                "one".to_owned(),
+                Map::from_iter([("unreadMessageAt".to_owned(), bad)]),
+            )]);
+            assert!(field_ops(patches, None, None).is_err());
+        }
+
+        // lastMessageAt remains forbidden in session field_ops.
+        let forbidden = BTreeMap::from([(
+            "one".to_owned(),
+            Map::from_iter([("lastMessageAt".to_owned(), json!(1000))]),
+        )]);
+        assert!(field_ops(forbidden, None, None).is_err());
     }
 }

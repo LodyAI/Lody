@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
+  MAX_GIT_IDENTITY_FIELD_BYTES,
   MAX_MCP_DEFAULT_IDS,
   MAX_PREF_TITLE_BYTES,
   MAX_PREF_TITLE_CHARS,
@@ -9,13 +10,17 @@ import {
   buildProjectDefaultMcpChange,
   buildSessionPinChange,
   buildSessionTitleSet,
+  buildWorkspaceGitIdentityChange,
   mergePreferenceEntries,
+  parseGitIdentityValue,
   parseMcpServerIdListInput,
   preferencesApi,
   reducePreferenceFailure,
   utf8Bytes,
   validatePrefId,
   validateSessionTitle,
+  type GitIdentityDraft,
+  type GitIdentityMode,
   type PreferenceEntry,
   type PreferenceGap,
   type PreferenceScope,
@@ -82,7 +87,23 @@ const labels = {
     mcpNextTurn: 'Applies on next turn (CAS versioned).',
     mcpPlaceholder: 'Comma or newline separated MCP server IDs',
     mcpSave: 'Save defaults',
-    mcpInvalid: 'Enter up to 64 valid server IDs (max 128 bytes each).'
+    mcpInvalid: 'Enter up to 64 valid server IDs (max 128 bytes each).',
+    gitIdentityTitle: 'Git commit identity',
+    gitIdentityNote: 'Self-only workspace setting, applies on next turn (CAS versioned).',
+    gitIdentityDefault: 'Default',
+    gitIdentityModeLabel: 'Commit identity mode',
+    gitIdentityModes: {
+      auto: 'Automatic',
+      account: 'Lody account',
+      github_noreply: 'GitHub anonymous (noreply)',
+      custom: 'Custom name & email'
+    } as Record<GitIdentityMode, string>,
+    gitIdentityOverride: 'Override my machine Git config',
+    gitIdentityName: 'Name',
+    gitIdentityEmail: 'Email',
+    gitIdentitySave: 'Save identity',
+    gitIdentityInvalid:
+      'Enter a valid name and commit email (max 256 bytes each; no control chars, <, >, local@lody.local, or missing-email.lody.invalid).'
   },
   zh: {
     host: '本机',
@@ -130,7 +151,23 @@ const labels = {
     mcpNextTurn: '下一轮生效（支持版本 CAS）。',
     mcpPlaceholder: '逗号或换行分隔的 MCP 服务器 ID',
     mcpSave: '保存默认集合',
-    mcpInvalid: '最多输入 64 个有效服务器 ID（每个最多 128 字节）。'
+    mcpInvalid: '最多输入 64 个有效服务器 ID（每个最多 128 字节）。',
+    gitIdentityTitle: 'Git 提交身份',
+    gitIdentityNote: '仅影响当前成员在本工作区的提交，下一轮生效（支持版本 CAS）。',
+    gitIdentityDefault: '默认',
+    gitIdentityModeLabel: '提交身份模式',
+    gitIdentityModes: {
+      auto: '自动',
+      account: 'Lody 账号',
+      github_noreply: 'GitHub 匿名邮箱（noreply）',
+      custom: '自定义姓名与邮箱'
+    } as Record<GitIdentityMode, string>,
+    gitIdentityOverride: '覆盖本机 Git 配置',
+    gitIdentityName: '姓名',
+    gitIdentityEmail: '邮箱',
+    gitIdentitySave: '保存身份',
+    gitIdentityInvalid:
+      '请输入有效的姓名和提交邮箱（各最多 256 字节；不含控制字符、<、>、local@lody.local 或 missing-email.lody.invalid）。'
   }
 }
 
@@ -140,6 +177,9 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
   const t = labels[detectLocale()]
   const generation = useToolGeneration()
   const titleId = useId()
+  const gitModeId = useId()
+  const gitNameId = useId()
+  const gitEmailId = useId()
   const api = useMemo(
     () => preferencesApi(<T,>(data: unknown) => (client as PrefClient).preferences<T>(data)),
     [client]
@@ -153,6 +193,7 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
   const [notice, setNotice] = useState<ToolNotice>(null)
   const [titleDraft, setTitleDraft] = useState<string | null>(null)
   const [mcpDraft, setMcpDraft] = useState<string | null>(null)
+  const [gitIdentityDraft, setGitIdentityDraft] = useState<GitIdentityDraft | null>(null)
   const [projectQueryId, setProjectQueryId] = useState<string | null>(null)
   const [accessLost, setAccessLost] = useState(false)
   const loadedRef = useRef(false)
@@ -165,6 +206,7 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
     setNextCursor(null)
     setTitleDraft(null)
     setMcpDraft(null)
+    setGitIdentityDraft(null)
     if (clearProjectQuery) {
       setProjectQueryId((cur) => {
         if (cur !== null && !client.revoked.aborted) keepNoticeRef.current = true
@@ -175,7 +217,7 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
 
   function handlePreferenceFailure(error: unknown, fallback: () => ToolNotice) {
     const reduced = reducePreferenceFailure(
-      { entries, gaps, nextCursor, titleDraft, mcpDraft },
+      { entries, gaps, nextCursor, titleDraft, mcpDraft, gitIdentityDraft },
       error
     )
     if (reduced.accessLost) {
@@ -276,7 +318,8 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
     scope: PreferenceScope,
     changes: Parameters<typeof api.change>[1],
     submittedTitle?: string,
-    submittedMcp?: string
+    submittedMcp?: string,
+    submittedGit?: GitIdentityDraft | 'clear'
   ) {
     if (busy || accessLost || client.revoked.aborted) return
     const id = ++generation.current
@@ -296,6 +339,11 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
       if (submittedMcp !== undefined && res.status === 'applied') {
         setMcpDraft((cur) => (cur === submittedMcp ? null : cur))
       }
+      if (submittedGit !== undefined && res.status === 'applied') {
+        setGitIdentityDraft((cur) =>
+          submittedGit === 'clear' || cur === submittedGit ? null : cur
+        )
+      }
       setNotice({ tone: 'ok', text: res.status === 'applied' ? t.applied : t.unchanged })
       if (res.status === 'applied') onChange()
     } catch (error) {
@@ -307,7 +355,11 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
               error instanceof Error &&
               error.message === 'invalidRequest'
             ? { tone: 'error', text: t.mcpInvalid }
-            : toolError(error)
+            : submittedGit !== undefined &&
+                error instanceof Error &&
+                error.message === 'invalidRequest'
+              ? { tone: 'error', text: t.gitIdentityInvalid }
+              : toolError(error)
       )
     } finally {
       if (generation.current === id) setBusy(null)
@@ -335,12 +387,20 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
 
   const byKey = new Map(entries.map((entry) => [entry.key, entry]))
   const searchEntry = byKey.get('conversationSearch.enabled')
+  const gitIdentityEntry = byKey.get('workspace.gitIdentity')
   const machineMcpEntry = byKey.get('machine.defaultMcpServerIds')
   const projectMcpEntry = byKey.get('project.defaultMcpServerIds')
   const titleEntry = byKey.get('session.title')
   const pinEntry = byKey.get('session.isPinned')
   const titleSourceEntry = byKey.get('session.titleSource')
   const archivedEntry = byKey.get('session.isArchived')
+  const currentGitIdentity = parseGitIdentityValue(gitIdentityEntry?.effective)
+  const gitIdentityValue: GitIdentityDraft = gitIdentityDraft ?? {
+    mode: currentGitIdentity.mode,
+    overrideMyMachine: currentGitIdentity.overrideMyMachine,
+    customName: currentGitIdentity.customName ?? '',
+    customEmail: currentGitIdentity.customEmail ?? ''
+  }
   const activeMcpEntry =
     tab === 'machine' ? machineMcpEntry : tab === 'project' ? projectMcpEntry : undefined
   const activeMcpIds = Array.isArray(activeMcpEntry?.effective)
@@ -451,6 +511,165 @@ export function PreferencesPanel({ client, sessionId, onClose, onChange }: Panel
                   >
                     {t.searchReset}
                   </button>
+                </div>
+              </div>
+            )}
+
+            {gitIdentityEntry && tab === 'workspace' && (
+              <div className="nx-pref-card" data-testid="next-pref-git-identity">
+                <div className="nx-pref-row">
+                  <strong>{t.gitIdentityTitle}</strong>
+                  <span className="nx-pref-meta" data-testid="next-pref-git-identity-source">
+                    {gitIdentityEntry.source === 'explicit'
+                      ? t.mcpExplicitSource
+                      : t.gitIdentityDefault}
+                  </span>
+                </div>
+                <p className="nx-pref-meta">{t.gitIdentityNote}</p>
+                <div className="nx-pref-field">
+                  <label htmlFor={gitModeId} className="nx-pref-label">
+                    {t.gitIdentityModeLabel}
+                  </label>
+                  <select
+                    id={gitModeId}
+                    className="nx-pref-select nx-focusable"
+                    data-testid="next-pref-git-identity-mode"
+                    value={gitIdentityValue.mode}
+                    disabled={busy !== null || !gitIdentityEntry.version}
+                    onChange={(event) => {
+                      const mode = event.target.value as GitIdentityMode
+                      setGitIdentityDraft({ ...gitIdentityValue, mode })
+                    }}
+                  >
+                    {(['auto', 'account', 'github_noreply', 'custom'] as const).map((mode) => (
+                      <option key={mode} value={mode}>
+                        {t.gitIdentityModes[mode]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <label className="nx-pref-checkbox">
+                  <input
+                    type="checkbox"
+                    className="nx-focusable"
+                    data-testid="next-pref-git-identity-override"
+                    checked={gitIdentityValue.overrideMyMachine}
+                    disabled={busy !== null || !gitIdentityEntry.version}
+                    onChange={(event) =>
+                      setGitIdentityDraft({
+                        ...gitIdentityValue,
+                        overrideMyMachine: event.target.checked
+                      })
+                    }
+                  />
+                  <span>{t.gitIdentityOverride}</span>
+                </label>
+                {gitIdentityValue.mode === 'custom' && (
+                  <div className="nx-pref-grid">
+                    <div className="nx-pref-field">
+                      <label htmlFor={gitNameId} className="nx-pref-label">
+                        {t.gitIdentityName} · {utf8Bytes(gitIdentityValue.customName.trim())}/
+                        {MAX_GIT_IDENTITY_FIELD_BYTES}B
+                      </label>
+                      <input
+                        id={gitNameId}
+                        className="nx-pref-input nx-focusable"
+                        data-testid="next-pref-git-identity-name"
+                        value={gitIdentityValue.customName}
+                        placeholder={t.gitIdentityName}
+                        disabled={busy !== null || !gitIdentityEntry.version}
+                        onChange={(event) =>
+                          setGitIdentityDraft({
+                            ...gitIdentityValue,
+                            customName: event.target.value
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="nx-pref-field">
+                      <label htmlFor={gitEmailId} className="nx-pref-label">
+                        {t.gitIdentityEmail} · {utf8Bytes(gitIdentityValue.customEmail.trim())}/
+                        {MAX_GIT_IDENTITY_FIELD_BYTES}B
+                      </label>
+                      <input
+                        id={gitEmailId}
+                        type="email"
+                        className="nx-pref-input nx-focusable"
+                        data-testid="next-pref-git-identity-email"
+                        value={gitIdentityValue.customEmail}
+                        placeholder="name@example.com"
+                        disabled={busy !== null || !gitIdentityEntry.version}
+                        onChange={(event) =>
+                          setGitIdentityDraft({
+                            ...gitIdentityValue,
+                            customEmail: event.target.value
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                )}
+                <div className="nx-pref-actions">
+                  <button
+                    type="button"
+                    className="nx-btn-ghost nx-focusable"
+                    data-testid="next-pref-git-identity-save"
+                    disabled={busy !== null || !gitIdentityEntry.version}
+                    onClick={() => {
+                      if (!gitIdentityEntry.version) return
+                      const submitted = gitIdentityValue
+                      try {
+                        const input =
+                          submitted.mode === 'custom'
+                            ? {
+                                mode: 'custom' as const,
+                                overrideMyMachine: submitted.overrideMyMachine,
+                                customName: submitted.customName,
+                                customEmail: submitted.customEmail
+                              }
+                            : {
+                                mode: submitted.mode,
+                                overrideMyMachine: submitted.overrideMyMachine
+                              }
+                        const change = buildWorkspaceGitIdentityChange(
+                          input,
+                          gitIdentityEntry.version
+                        )
+                        void apply({ kind: 'workspace' }, [change], undefined, undefined, submitted)
+                      } catch {
+                        setNotice({ tone: 'error', text: t.gitIdentityInvalid })
+                      }
+                    }}
+                  >
+                    {t.gitIdentitySave}
+                  </button>
+                  <button
+                    type="button"
+                    className="nx-btn-ghost nx-focusable"
+                    data-testid="next-pref-git-identity-clear"
+                    disabled={busy !== null || !gitIdentityEntry.version}
+                    onClick={() => {
+                      if (!gitIdentityEntry.version) return
+                      const change = buildWorkspaceGitIdentityChange(
+                        'clear',
+                        gitIdentityEntry.version
+                      )
+                      void apply({ kind: 'workspace' }, [change], undefined, undefined, 'clear')
+                    }}
+                  >
+                    {t.clear}
+                  </button>
+                  {gitIdentityDraft !== null && (
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      data-testid="next-pref-git-identity-restore"
+                      disabled={busy !== null}
+                      onClick={() => setGitIdentityDraft(null)}
+                    >
+                      {t.titleRestore}
+                    </button>
+                  )}
                 </div>
               </div>
             )}

@@ -27,8 +27,6 @@ const labels = {
     pin: 'Pin',
     unpin: 'Unpin',
     applied: 'Updated.',
-    markUnreadUnsupported:
-      'Quiet or lagging unread watermark cannot be updated until unreadMessageAt writes are enabled.',
     markUnreadNoTimestamp: 'This conversation has no activity timestamp to mark unread.',
     relatedTitle: 'Related conversations',
     relatedLoading: 'Loading related conversations…',
@@ -86,8 +84,6 @@ const labels = {
     pin: '置顶',
     unpin: '取消置顶',
     applied: '已更新。',
-    markUnreadUnsupported:
-      '静默或未读水位滞后的会话暂无法标为未读（需后端放开 unreadMessageAt 写入）。',
     markUnreadNoTimestamp: '该会话暂无可用活动时间戳，无法标为未读。',
     relatedTitle: '相关会话',
     relatedLoading: '正在加载相关会话…',
@@ -167,7 +163,6 @@ function describeActionError(
 ): NonNullable<ToolNotice> {
   const code = error instanceof Error ? error.message : ''
   if (action === 'markUnread') {
-    if (code === 'unsupported') return { tone: 'warn', text: t.markUnreadUnsupported }
     if (code === 'invalidRequest') return { tone: 'error', text: t.markUnreadNoTimestamp }
   }
   return toolError(error)

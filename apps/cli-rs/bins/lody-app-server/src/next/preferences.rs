@@ -3,6 +3,10 @@
 //! Only exposes consumer-backed preferences over existing authoritative stores:
 //! - Host: `conversationSearch.enabled` via `DesktopWindow` search actions
 //!   (unconditional atomic local file; reports `casSupported: false`).
+//! - Workspace: `workspace.gitIdentity` via `{ws}:wf:workspace` key
+//!   `["gitId", ownerUserId]` with canonical SHA-256 CAS, compact wire format
+//!   compatibility (`{m, o?, n?, e?, u}`), unknown-field preservation, and
+//!   strict self-only authorization (`self.owner.user`).
 //! - Machine: `machine.defaultMcpServerIds` via `{ws}:mf:{machineId}` key
 //!   `["mcpDefault"]` with canonical SHA-256 CAS and unknown-field preservation.
 //! - Project: `project.defaultMcpServerIds` via `{ws}:wf:workspace` key
@@ -13,14 +17,17 @@
 //!   `session.titleSource` and `session.isArchived`.
 //!
 //! Excludes `composer.rs`, model/agent/session-agent picks (`agents.rs`), MCP,
-//! and Role. Unsupported scopes (`workspace`) return honest empty pages with
-//! concrete underlying gaps and reject writes with `Error::Unsupported`.
+//! Role, and untyped `execute_settings ({workspaceId}:settings)`.
 
 use super::{Host, local_file, parse, port, wire};
 use lody_app::{AppQuery, AppResponse, local_roost};
 use lody_app_protocol::next::{Error, SessionId};
 use lody_engine::LoroEngineHub;
 use lody_ports::{LocalProjectId, LocalProjectRecord, PortError, PortErrorKind, WorkspaceId};
+use lody_runtime::git_identity::{
+    GitCommitIdentityMode, MemberGitIdentityPreference, normalize_git_identity_email,
+    normalize_git_identity_name, normalize_member_git_identity_preference,
+};
 use loro_repo_client::loro_repo_types::{
     ClientRequest, FlockKey, FlockOp, FlockReadBudget, FlockReadSelector, FlockStateEntry, RoomKey,
     RpcResult, WireValue,
@@ -87,6 +94,8 @@ impl PreferenceScope {
 enum PreferenceKey {
     #[serde(rename = "conversationSearch.enabled")]
     ConversationSearchEnabled,
+    #[serde(rename = "workspace.gitIdentity")]
+    WorkspaceGitIdentity,
     #[serde(rename = "machine.defaultMcpServerIds")]
     MachineDefaultMcpServerIds,
     #[serde(rename = "project.defaultMcpServerIds")]
@@ -103,6 +112,7 @@ enum PreferenceKey {
 
 impl PreferenceKey {
     const HOST_KEYS: &[Self] = &[Self::ConversationSearchEnabled];
+    const WORKSPACE_KEYS: &[Self] = &[Self::WorkspaceGitIdentity];
     const MACHINE_KEYS: &[Self] = &[Self::MachineDefaultMcpServerIds];
     const PROJECT_KEYS: &[Self] = &[Self::ProjectDefaultMcpServerIds];
     const SESSION_KEYS: &[Self] = &[
@@ -115,6 +125,7 @@ impl PreferenceKey {
     fn as_str(self) -> &'static str {
         match self {
             Self::ConversationSearchEnabled => "conversationSearch.enabled",
+            Self::WorkspaceGitIdentity => "workspace.gitIdentity",
             Self::MachineDefaultMcpServerIds => "machine.defaultMcpServerIds",
             Self::ProjectDefaultMcpServerIds => "project.defaultMcpServerIds",
             Self::SessionTitle => "session.title",
@@ -127,6 +138,7 @@ impl PreferenceKey {
     fn scope_tag(self) -> &'static str {
         match self {
             Self::ConversationSearchEnabled => "host",
+            Self::WorkspaceGitIdentity => "workspace",
             Self::MachineDefaultMcpServerIds => "machine",
             Self::ProjectDefaultMcpServerIds => "project",
             Self::SessionTitle
@@ -140,6 +152,7 @@ impl PreferenceKey {
         matches!(
             self,
             Self::ConversationSearchEnabled
+                | Self::WorkspaceGitIdentity
                 | Self::MachineDefaultMcpServerIds
                 | Self::ProjectDefaultMcpServerIds
                 | Self::SessionTitle
@@ -150,7 +163,8 @@ impl PreferenceKey {
     fn cas_supported(self) -> bool {
         matches!(
             self,
-            Self::MachineDefaultMcpServerIds
+            Self::WorkspaceGitIdentity
+                | Self::MachineDefaultMcpServerIds
                 | Self::ProjectDefaultMcpServerIds
                 | Self::SessionTitle
                 | Self::SessionIsPinned
@@ -161,6 +175,7 @@ impl PreferenceKey {
         matches!(
             self,
             Self::ConversationSearchEnabled
+                | Self::WorkspaceGitIdentity
                 | Self::MachineDefaultMcpServerIds
                 | Self::ProjectDefaultMcpServerIds
                 | Self::SessionIsPinned
@@ -248,14 +263,6 @@ struct PreferenceEntry {
     persistence: &'static str,
     sync: &'static str,
     effect: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PreferenceGap {
-    scope: &'static str,
-    reason: &'static str,
-    detail: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -392,24 +399,313 @@ fn decode_cursor(raw: &str, expected_digest: &str, total: usize) -> Result<usize
 fn scope_keys(scope: &PreferenceScope) -> &'static [PreferenceKey] {
     match scope {
         PreferenceScope::Host {} => PreferenceKey::HOST_KEYS,
+        PreferenceScope::Workspace {} => PreferenceKey::WORKSPACE_KEYS,
         PreferenceScope::Machine {} => PreferenceKey::MACHINE_KEYS,
         PreferenceScope::Project { .. } => PreferenceKey::PROJECT_KEYS,
         PreferenceScope::Session { .. } => PreferenceKey::SESSION_KEYS,
-        PreferenceScope::Workspace {} => &[],
     }
 }
 
-fn scope_gap(scope: &PreferenceScope) -> Option<PreferenceGap> {
-    match scope {
-        PreferenceScope::Workspace {} => Some(PreferenceGap {
-            scope: "workspace",
-            reason: "missing_typed_primitive",
-            detail: "execute_settings ({workspaceId}:settings) is untyped, lacks CAS, and is not exposed on DesktopWindow",
-        }),
-        PreferenceScope::Host {}
-        | PreferenceScope::Machine {}
-        | PreferenceScope::Project { .. }
-        | PreferenceScope::Session { .. } => None,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GitIdentityModeInput {
+    Auto,
+    Account,
+    GithubNoreply,
+    Custom,
+}
+
+impl GitIdentityModeInput {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Account => "account",
+            Self::GithubNoreply => "github_noreply",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GitIdentityInput {
+    mode: GitIdentityModeInput,
+    #[serde(default)]
+    override_my_machine: bool,
+    #[serde(default)]
+    custom_name: Option<String>,
+    #[serde(default)]
+    custom_email: Option<String>,
+}
+
+fn git_identity_mode_str(mode: GitCommitIdentityMode) -> &'static str {
+    match mode {
+        GitCommitIdentityMode::Auto => "auto",
+        GitCommitIdentityMode::Account => "account",
+        GitCommitIdentityMode::GithubNoreply => "github_noreply",
+        GitCommitIdentityMode::Custom => "custom",
+    }
+}
+
+fn git_identity_mode_wire(mode: GitCommitIdentityMode) -> &'static str {
+    match mode {
+        GitCommitIdentityMode::Auto => "d",
+        GitCommitIdentityMode::Account => "a",
+        GitCommitIdentityMode::GithubNoreply => "gh",
+        GitCommitIdentityMode::Custom => "c",
+    }
+}
+
+fn validate_git_identity_input(raw: &Value) -> Result<Value, Error> {
+    let input: GitIdentityInput =
+        serde_json::from_value(raw.clone()).map_err(|_| Error::InvalidRequest)?;
+    match input.mode {
+        GitIdentityModeInput::Custom => {
+            let raw_name = input.custom_name.as_deref().ok_or(Error::InvalidRequest)?;
+            let raw_email = input.custom_email.as_deref().ok_or(Error::InvalidRequest)?;
+            if local_file::has_ctl_chars(raw_name) || local_file::has_ctl_chars(raw_email) {
+                return Err(Error::InvalidRequest);
+            }
+            let name = normalize_git_identity_name(Some(raw_name)).ok_or(Error::InvalidRequest)?;
+            let email =
+                normalize_git_identity_email(Some(raw_email)).ok_or(Error::InvalidRequest)?;
+            Ok(json!({
+                "mode": input.mode.as_str(),
+                "overrideMyMachine": input.override_my_machine,
+                "customName": name,
+                "customEmail": email,
+            }))
+        }
+        GitIdentityModeInput::Auto
+        | GitIdentityModeInput::Account
+        | GitIdentityModeInput::GithubNoreply => {
+            if input.custom_name.is_some() || input.custom_email.is_some() {
+                return Err(Error::InvalidRequest);
+            }
+            Ok(json!({
+                "mode": input.mode.as_str(),
+                "overrideMyMachine": input.override_my_machine,
+            }))
+        }
+    }
+}
+
+fn git_identity_value(pref: &MemberGitIdentityPreference) -> Value {
+    let mut obj = Map::new();
+    obj.insert(
+        "mode".to_owned(),
+        Value::String(git_identity_mode_str(pref.mode).to_owned()),
+    );
+    obj.insert(
+        "overrideMyMachine".to_owned(),
+        Value::Bool(pref.override_my_machine),
+    );
+    if pref.mode == GitCommitIdentityMode::Custom {
+        if let Some(ref name) = pref.custom_name {
+            obj.insert("customName".to_owned(), Value::String(name.clone()));
+        }
+        if let Some(ref email) = pref.custom_email {
+            obj.insert("customEmail".to_owned(), Value::String(email.clone()));
+        }
+    }
+    obj.insert("updatedAt".to_owned(), json!(pref.updated_at));
+    Value::Object(obj)
+}
+
+fn same_semantic_git_identity(
+    a: &MemberGitIdentityPreference,
+    b: &MemberGitIdentityPreference,
+) -> bool {
+    a.mode == b.mode
+        && a.override_my_machine == b.override_my_machine
+        && a.custom_name == b.custom_name
+        && a.custom_email == b.custom_email
+}
+
+fn serialize_git_identity_row(base: Option<&Value>, pref: &MemberGitIdentityPreference) -> Value {
+    let mut obj = match base {
+        Some(Value::Object(existing)) => existing.clone(),
+        _ => Map::new(),
+    };
+    for legacy_key in [
+        "m",
+        "mode",
+        "o",
+        "overrideMyMachine",
+        "n",
+        "customName",
+        "e",
+        "customEmail",
+        "u",
+        "updatedAt",
+    ] {
+        obj.remove(legacy_key);
+    }
+    obj.insert(
+        "m".to_owned(),
+        Value::String(git_identity_mode_wire(pref.mode).to_owned()),
+    );
+    obj.insert("u".to_owned(), json!(pref.updated_at));
+    if pref.override_my_machine {
+        obj.insert("o".to_owned(), Value::Bool(true));
+    }
+    if pref.mode == GitCommitIdentityMode::Custom
+        && let (Some(name), Some(email)) = (&pref.custom_name, &pref.custom_email)
+    {
+        obj.insert("n".to_owned(), Value::String(name.clone()));
+        obj.insert("e".to_owned(), Value::String(email.clone()));
+    }
+    Value::Object(obj)
+}
+
+fn build_git_identity_entry(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    user_id: &str,
+) -> Result<PreferenceEntry, Error> {
+    validate_id(user_id).map_err(|_| Error::Unauthorized)?;
+    let room = workspace_flock_room(ws);
+    let key = flock_key(&["gitId", user_id])?;
+    let current = match hub.execute(ClientRequest::FlockReadMany {
+        namespace: ws.0.clone(),
+        room,
+        selectors: vec![FlockReadSelector::Key { key }],
+        budget: READ_BUDGET,
+    }) {
+        Ok(RpcResult::FlockReadMany { results, .. }) => results
+            .first()
+            .and_then(|rows| live_entry(rows))
+            .map(|entry| wire_to_value(&entry.value))
+            .transpose()?,
+        Ok(_) => return Err(Error::Unconfirmed),
+        Err(err) if err.kind == PortErrorKind::NotFound => None,
+        Err(err) => return Err(port(err)),
+    };
+    let version = field_version(
+        PreferenceKey::WorkspaceGitIdentity,
+        current.as_ref().unwrap_or(&Value::Null),
+    )?;
+    let parsed = current
+        .as_ref()
+        .and_then(normalize_member_git_identity_preference);
+    let (explicit, effective, source) = match parsed {
+        Some(ref pref) => {
+            let val = git_identity_value(pref);
+            (Some(val.clone()), val, "explicit")
+        }
+        None => (
+            None,
+            git_identity_value(&MemberGitIdentityPreference::default()),
+            "default",
+        ),
+    };
+    Ok(PreferenceEntry {
+        key: PreferenceKey::WorkspaceGitIdentity,
+        explicit,
+        effective,
+        source,
+        writable: true,
+        read_only_reason: None,
+        cas_supported: true,
+        version: Some(version),
+        can_clear: true,
+        persistence: "workspaceFlock",
+        sync: "workspaceFlock",
+        effect: "nextTurn",
+    })
+}
+
+fn apply_git_identity_cas(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    user_id: &str,
+    change: &ValidatedChange,
+    now_ms: u64,
+) -> Result<&'static str, Error> {
+    validate_id(user_id).map_err(|_| Error::Unauthorized)?;
+    if change.key != PreferenceKey::WorkspaceGitIdentity {
+        return Err(Error::InvalidRequest);
+    }
+    let room = workspace_flock_room(ws);
+    let key = flock_key(&["gitId", user_id])?;
+    let read_res = match hub.execute(ClientRequest::FlockReadMany {
+        namespace: ws.0.clone(),
+        room: room.clone(),
+        selectors: vec![FlockReadSelector::Key { key: key.clone() }],
+        budget: READ_BUDGET,
+    }) {
+        Err(err) if err.kind == PortErrorKind::NotFound => {
+            let null_ver = field_version(change.key, &Value::Null)?;
+            if change.expected_version.as_deref() != Some(null_ver.as_str()) {
+                return Ok("conflict");
+            }
+            if matches!(change.op, NormalizedOp::Clear) {
+                return Ok("unchanged");
+            }
+            hub.ensure_room(ws, &room, BTreeMap::new()).map_err(port)?;
+            hub.execute(ClientRequest::FlockReadMany {
+                namespace: ws.0.clone(),
+                room: room.clone(),
+                selectors: vec![FlockReadSelector::Key { key: key.clone() }],
+                budget: READ_BUDGET,
+            })
+        }
+        other => other,
+    };
+    let Ok(RpcResult::FlockReadMany {
+        results, read_set, ..
+    }) = read_res
+    else {
+        return match read_res {
+            Err(err) => Err(port(err)),
+            Ok(_) => Err(Error::Unconfirmed),
+        };
+    };
+    let current = results
+        .first()
+        .and_then(|rows| live_entry(rows))
+        .map(|entry| wire_to_value(&entry.value))
+        .transpose()?;
+    let actual_ver = field_version(change.key, current.as_ref().unwrap_or(&Value::Null))?;
+    if change.expected_version.as_deref() != Some(actual_ver.as_str()) {
+        return Ok("conflict");
+    }
+
+    let op = match &change.op {
+        NormalizedOp::Clear => {
+            if current.is_none() {
+                return Ok("unchanged");
+            }
+            FlockOp::Delete { key }
+        }
+        NormalizedOp::Set(raw_next) => {
+            let mut next =
+                normalize_member_git_identity_preference(raw_next).ok_or(Error::InvalidRequest)?;
+            if let Some(existing) = current
+                .as_ref()
+                .and_then(normalize_member_git_identity_preference)
+                && same_semantic_git_identity(&existing, &next)
+            {
+                return Ok("unchanged");
+            }
+            next.updated_at = now_ms;
+            FlockOp::Put {
+                key,
+                value: value_to_wire(&serialize_git_identity_row(current.as_ref(), &next))?,
+            }
+        }
+    };
+    match hub.execute(ClientRequest::FlockBatchConditional {
+        namespace: ws.0.clone(),
+        room,
+        ops: vec![op],
+        read_set,
+        writer: None,
+    }) {
+        Ok(RpcResult::Ack { .. }) => Ok("applied"),
+        Ok(_) => Err(Error::Unconfirmed),
+        Err(err) if err.kind == PortErrorKind::Conflict => Ok("conflict"),
+        Err(err) => Err(port(err)),
     }
 }
 
@@ -784,9 +1080,6 @@ fn validate_changes(
     scope: &PreferenceScope,
     raw_changes: Vec<PreferenceChange>,
 ) -> Result<Vec<ValidatedChange>, Error> {
-    if matches!(scope, PreferenceScope::Workspace {}) {
-        return Err(Error::Unsupported);
-    }
     if raw_changes.is_empty() || raw_changes.len() > MAX_CHANGES {
         return Err(Error::InvalidRequest);
     }
@@ -815,6 +1108,9 @@ fn validate_changes(
                         return Err(Error::InvalidRequest);
                     }
                     NormalizedOp::Set(value)
+                }
+                PreferenceKey::WorkspaceGitIdentity => {
+                    NormalizedOp::Set(validate_git_identity_input(&value)?)
                 }
                 PreferenceKey::MachineDefaultMcpServerIds
                 | PreferenceKey::ProjectDefaultMcpServerIds => {
@@ -847,6 +1143,7 @@ fn session_field_state(key: PreferenceKey, meta: &Map<String, Value>) -> Value {
         }
         PreferenceKey::SessionIsArchived => Value::Bool(local_roost::archived(meta)),
         PreferenceKey::ConversationSearchEnabled
+        | PreferenceKey::WorkspaceGitIdentity
         | PreferenceKey::MachineDefaultMcpServerIds
         | PreferenceKey::ProjectDefaultMcpServerIds => Value::Null,
     }
@@ -898,6 +1195,7 @@ fn build_session_entry(
             )
         }
         PreferenceKey::ConversationSearchEnabled
+        | PreferenceKey::WorkspaceGitIdentity
         | PreferenceKey::MachineDefaultMcpServerIds
         | PreferenceKey::ProjectDefaultMcpServerIds => return Err(Error::InvalidRequest),
     };
@@ -969,6 +1267,7 @@ fn compute_session_patch(
                 }
             }
             PreferenceKey::ConversationSearchEnabled
+            | PreferenceKey::WorkspaceGitIdentity
             | PreferenceKey::MachineDefaultMcpServerIds
             | PreferenceKey::ProjectDefaultMcpServerIds
             | PreferenceKey::SessionTitleSource
@@ -1004,8 +1303,6 @@ impl Host {
                 let end = offset.saturating_add(limit).min(selected.len());
                 let page_keys = selected.get(offset..end).unwrap_or(&[]);
                 let next_cursor = (end < selected.len()).then(|| encode_cursor(&digest, end));
-                let gaps: Vec<PreferenceGap> = scope_gap(&scope).into_iter().collect();
-                let supported = gaps.is_empty();
 
                 let items = match &scope {
                     PreferenceScope::Host {} => {
@@ -1085,15 +1382,41 @@ impl Host {
                             vec![entry]
                         }
                     }
-                    PreferenceScope::Workspace {} => Vec::new(),
+                    PreferenceScope::Workspace {} => {
+                        if page_keys.is_empty() {
+                            Vec::new()
+                        } else {
+                            self.verify().await?;
+                            validate_id(&self.owner.user.0).map_err(|_| Error::Unauthorized)?;
+                            let hub = self
+                                .server
+                                .owned_engine_hub
+                                .clone()
+                                .ok_or(Error::Unsupported)?;
+                            let ws = self.owner.ws.clone();
+                            let user = self.owner.user.0.clone();
+                            let cancel = self.cancel.clone();
+                            let entry = tokio::task::spawn_blocking(move || {
+                                if cancel.is_cancelled() {
+                                    return Err(Error::Closed);
+                                }
+                                verify_local_namespace_loaded(&hub, &ws)?;
+                                build_git_identity_entry(&hub, &ws, &user)
+                            })
+                            .await
+                            .map_err(|_| Error::Unconfirmed)??;
+                            self.verify().await?;
+                            vec![entry]
+                        }
+                    }
                 };
                 wire(json!({
                     "op": "list",
                     "scope": scope,
-                    "supported": supported,
+                    "supported": true,
                     "items": items,
                     "nextCursor": next_cursor,
-                    "gaps": gaps,
+                    "gaps": [],
                 }))
             }
             PreferenceRequest::Change { scope, changes } => {
@@ -1280,7 +1603,41 @@ impl Host {
                             "items": [item],
                         }))
                     }
-                    PreferenceScope::Workspace {} => Err(Error::Unsupported),
+                    PreferenceScope::Workspace {} => {
+                        self.verify().await?;
+                        validate_id(&self.owner.user.0).map_err(|_| Error::Unauthorized)?;
+                        let Some(change) = validated.first().cloned() else {
+                            return Err(Error::InvalidRequest);
+                        };
+                        let hub = self
+                            .server
+                            .owned_engine_hub
+                            .clone()
+                            .ok_or(Error::Unsupported)?;
+                        let ws = self.owner.ws.clone();
+                        let user = self.owner.user.0.clone();
+                        let cancel = self.cancel.clone();
+                        let clock = Arc::clone(&self.server.ports.clock);
+                        let (status, item) = tokio::task::spawn_blocking(move || {
+                            if cancel.is_cancelled() {
+                                return Err(Error::Closed);
+                            }
+                            verify_local_namespace_loaded(&hub, &ws)?;
+                            let now_ms = clock.now_epoch_ms().as_u64();
+                            let status = apply_git_identity_cas(&hub, &ws, &user, &change, now_ms)?;
+                            let item = build_git_identity_entry(&hub, &ws, &user)?;
+                            Ok::<(&'static str, PreferenceEntry), Error>((status, item))
+                        })
+                        .await
+                        .map_err(|_| Error::Unconfirmed)??;
+                        self.verify().await?;
+                        wire(json!({
+                            "op": "change",
+                            "scope": scope,
+                            "status": status,
+                            "items": [item],
+                        }))
+                    }
                 }
             }
         }

@@ -96,7 +96,7 @@ fn enforces_scope_matching_readonly_cas_requirements_and_value_bounds() {
         .is_ok()
     );
 
-    // Only Workspace scope remains unsupported; Machine/Project now expose MCP defaults.
+    // Workspace scope now exposes self-only `workspace.gitIdentity` with CAS.
     let ws_scope = PreferenceScope::Workspace {};
     assert_eq!(
         validate_changes(
@@ -107,15 +107,18 @@ fn enforces_scope_matching_readonly_cas_requirements_and_value_bounds() {
                 expected_version: None,
             }],
         ),
-        Err(Error::Unsupported)
+        Err(Error::InvalidRequest)
     );
-    assert!(scope_gap(&ws_scope).is_some());
-    assert!(scope_gap(&PreferenceScope::Machine {}).is_none());
-    assert!(
-        scope_gap(&PreferenceScope::Project {
-            project_id: "p1".to_owned(),
-        })
-        .is_none()
+    assert_eq!(
+        validate_changes(
+            &ws_scope,
+            vec![PreferenceChange::Set {
+                key: PreferenceKey::WorkspaceGitIdentity,
+                value: json!({ "mode": "auto" }),
+                expected_version: None,
+            }],
+        ),
+        Err(Error::InvalidRequest)
     );
 
     // Session keys require CAS version, reject read-only, reject cross-scope, reject bad titles.
@@ -634,4 +637,255 @@ fn verify_local_namespace_loaded_rejects_unloaded_without_creating_storage() {
         Err(Error::Unauthorized)
     );
     assert!(!hub.has_namespace_loaded_or_on_disk(&ws));
+}
+
+#[test]
+fn workspace_git_identity_validation_isolation_cas_compat_and_clear() {
+    let ws_scope = PreferenceScope::Workspace {};
+    let ver0 = field_version(PreferenceKey::WorkspaceGitIdentity, &Value::Null).expect("ver0");
+
+    // Reject forged userId, unknown fields, non-custom customName/Email, and bad custom fields.
+    for bad in [
+        json!({ "mode": "auto", "userId": "other" }),
+        json!({ "mode": "d" }),
+        json!({ "mode": "account", "customName": "Alice" }),
+        json!({ "mode": "github_noreply", "customEmail": "a@example.com" }),
+        json!({ "mode": "custom", "customName": "Alice" }),
+        json!({ "mode": "custom", "customName": "Alice", "customEmail": "local@lody.local" }),
+        json!({ "mode": "custom", "customName": "Alice", "customEmail": "a@missing-email.lody.invalid" }),
+        json!({ "mode": "custom", "customName": "Bad\nName", "customEmail": "a@example.com" }),
+        json!({ "mode": "custom", "customName": "Alice", "customEmail": "bad\temail@example.com" }),
+        json!({ "mode": "custom", "customName": "a".repeat(257), "customEmail": "a@example.com" }),
+    ] {
+        assert_eq!(
+            validate_changes(
+                &ws_scope,
+                vec![PreferenceChange::Set {
+                    key: PreferenceKey::WorkspaceGitIdentity,
+                    value: bad,
+                    expected_version: Some(ver0.clone()),
+                }],
+            ),
+            Err(Error::InvalidRequest)
+        );
+    }
+
+    let hub = LoroEngineHub::in_memory(lody_ports::MachineId("m-1".into()));
+    let ws = WorkspaceId("lw_git_id".into());
+    let wf_room = workspace_flock_room(&ws);
+
+    // Invalid owner userId fails closed without touching storage.
+    assert_eq!(
+        build_git_identity_entry(&hub, &ws, " u_bad"),
+        Err(Error::Unauthorized)
+    );
+    assert_eq!(
+        apply_git_identity_cas(
+            &hub,
+            &ws,
+            "",
+            &ValidatedChange {
+                key: PreferenceKey::WorkspaceGitIdentity,
+                op: NormalizedOp::Clear,
+                expected_version: Some(ver0.clone()),
+            },
+            100,
+        ),
+        Err(Error::Unauthorized)
+    );
+
+    // Default state when unset; stale set returns conflict without creating a room.
+    let init = build_git_identity_entry(&hub, &ws, "u-self").expect("init");
+    assert_eq!(init.explicit, None);
+    assert_eq!(init.source, "default");
+    assert_eq!(
+        init.effective,
+        json!({ "mode": "auto", "overrideMyMachine": false, "updatedAt": 0 })
+    );
+    assert_eq!(init.version.as_deref(), Some(ver0.as_str()));
+    assert_eq!(init.persistence, "workspaceFlock");
+    assert_eq!(init.sync, "workspaceFlock");
+    assert_eq!(init.effect, "nextTurn");
+
+    let custom_val = validate_git_identity_input(&json!({
+        "mode": "custom",
+        "overrideMyMachine": true,
+        "customName": "  Alice  ",
+        "customEmail": "  alice@example.com  ",
+    }))
+    .expect("valid custom");
+    let stale_change = ValidatedChange {
+        key: PreferenceKey::WorkspaceGitIdentity,
+        op: NormalizedOp::Set(custom_val.clone()),
+        expected_version: Some("0".repeat(64)),
+    };
+    assert_eq!(
+        apply_git_identity_cas(&hub, &ws, "u-self", &stale_change, 1_000).expect("stale"),
+        "conflict"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &wf_room, &["gitId", "u-self"])
+            .is_err()
+            || hub
+                .flock_get_optional(&ws, &wf_room, &["gitId", "u-self"])
+                .expect("read")
+                .is_none()
+    );
+
+    // Seed another member's row to verify isolation.
+    hub.flock_put(
+        &ws,
+        &wf_room,
+        &["gitId", "u-other"],
+        &json!({ "m": "a", "u": 42 }),
+    )
+    .expect("seed other");
+
+    // Seed existing compact TS row with unknown sibling field for self.
+    hub.flock_put(
+        &ws,
+        &wf_room,
+        &["gitId", "u-self"],
+        &json!({ "m": "gh", "u": 50, "futureField": { "keep": true } }),
+    )
+    .expect("seed self");
+    let loaded = build_git_identity_entry(&hub, &ws, "u-self").expect("loaded");
+    assert_eq!(loaded.source, "explicit");
+    assert_eq!(
+        loaded.effective,
+        json!({ "mode": "github_noreply", "overrideMyMachine": false, "updatedAt": 50 })
+    );
+    let ver1 = loaded.version.expect("ver1");
+
+    // Set custom identity with matching CAS: writes compact format and keeps unknown field.
+    let set_custom = ValidatedChange {
+        key: PreferenceKey::WorkspaceGitIdentity,
+        op: NormalizedOp::Set(custom_val),
+        expected_version: Some(ver1),
+    };
+    assert_eq!(
+        apply_git_identity_cas(&hub, &ws, "u-self", &set_custom, 1_234).expect("set custom"),
+        "applied"
+    );
+    let stored = hub
+        .flock_get_optional(&ws, &wf_room, &["gitId", "u-self"])
+        .expect("read stored")
+        .expect("exists");
+    assert_eq!(
+        stored,
+        json!({
+            "m": "c",
+            "o": true,
+            "n": "Alice",
+            "e": "alice@example.com",
+            "u": 1_234,
+            "futureField": { "keep": true },
+        })
+    );
+    let parsed_back =
+        normalize_member_git_identity_preference(&stored).expect("runtime parses row");
+    assert_eq!(parsed_back.mode, GitCommitIdentityMode::Custom);
+    assert!(parsed_back.override_my_machine);
+    assert_eq!(parsed_back.custom_name.as_deref(), Some("Alice"));
+    assert_eq!(
+        parsed_back.custom_email.as_deref(),
+        Some("alice@example.com")
+    );
+    assert_eq!(parsed_back.updated_at, 1_234);
+
+    // Repeating identical semantic values returns unchanged without bumping timestamp.
+    let after_set = build_git_identity_entry(&hub, &ws, "u-self").expect("after set");
+    let ver2 = after_set.version.expect("ver2");
+    assert_eq!(
+        apply_git_identity_cas(
+            &hub,
+            &ws,
+            "u-self",
+            &ValidatedChange {
+                key: PreferenceKey::WorkspaceGitIdentity,
+                op: NormalizedOp::Set(json!({
+                    "mode": "custom",
+                    "overrideMyMachine": true,
+                    "customName": "Alice",
+                    "customEmail": "alice@example.com",
+                })),
+                expected_version: Some(ver2.clone()),
+            },
+            9_999,
+        )
+        .expect("unchanged"),
+        "unchanged"
+    );
+    assert_eq!(
+        hub.flock_get_optional(&ws, &wf_room, &["gitId", "u-self"])
+            .expect("read after unchanged")
+            .expect("exists")["u"],
+        json!(1_234)
+    );
+
+    // Clear removes self row cleanly, restores default, and leaves other member untouched.
+    assert_eq!(
+        apply_git_identity_cas(
+            &hub,
+            &ws,
+            "u-self",
+            &ValidatedChange {
+                key: PreferenceKey::WorkspaceGitIdentity,
+                op: NormalizedOp::Clear,
+                expected_version: Some(ver2),
+            },
+            2_000,
+        )
+        .expect("clear"),
+        "applied"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &wf_room, &["gitId", "u-self"])
+            .expect("read cleared")
+            .is_none()
+    );
+    assert_eq!(
+        hub.flock_get_optional(&ws, &wf_room, &["gitId", "u-other"])
+            .expect("other untouched"),
+        Some(json!({ "m": "a", "u": 42 }))
+    );
+    let reset = build_git_identity_entry(&hub, &ws, "u-self").expect("reset");
+    assert_eq!(reset.explicit, None);
+    assert_eq!(reset.source, "default");
+    assert_eq!(reset.version.as_deref(), Some(ver0.as_str()));
+
+    // Corrupt stored row falls back to default on read while retaining raw hash for CAS recovery.
+    hub.flock_put(&ws, &wf_room, &["gitId", "u-self"], &json!("corrupt"))
+        .expect("seed corrupt");
+    let corrupt_entry = build_git_identity_entry(&hub, &ws, "u-self").expect("corrupt read");
+    assert_eq!(corrupt_entry.explicit, None);
+    assert_eq!(corrupt_entry.source, "default");
+    assert_eq!(
+        corrupt_entry.version.as_deref(),
+        Some(
+            field_version(PreferenceKey::WorkspaceGitIdentity, &json!("corrupt"))
+                .expect("corrupt ver")
+                .as_str()
+        )
+    );
+    assert_eq!(
+        apply_git_identity_cas(
+            &hub,
+            &ws,
+            "u-self",
+            &ValidatedChange {
+                key: PreferenceKey::WorkspaceGitIdentity,
+                op: NormalizedOp::Clear,
+                expected_version: corrupt_entry.version,
+            },
+            3_000,
+        )
+        .expect("clear corrupt"),
+        "applied"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &wf_room, &["gitId", "u-self"])
+            .expect("cleared corrupt")
+            .is_none()
+    );
 }

@@ -7,12 +7,37 @@ export type PreferenceScope =
 
 export type PreferenceKey =
   | 'conversationSearch.enabled'
+  | 'workspace.gitIdentity'
   | 'machine.defaultMcpServerIds'
   | 'project.defaultMcpServerIds'
   | 'session.title'
   | 'session.isPinned'
   | 'session.titleSource'
   | 'session.isArchived'
+
+export type GitIdentityMode = 'auto' | 'account' | 'github_noreply' | 'custom'
+
+export interface GitIdentityInput {
+  mode: GitIdentityMode
+  overrideMyMachine?: boolean
+  customName?: string
+  customEmail?: string
+}
+
+export interface GitIdentityValue {
+  mode: GitIdentityMode
+  overrideMyMachine: boolean
+  customName?: string
+  customEmail?: string
+  updatedAt?: number
+}
+
+export interface GitIdentityDraft {
+  mode: GitIdentityMode
+  overrideMyMachine: boolean
+  customName: string
+  customEmail: string
+}
 
 export type PreferenceChange =
   | { key: PreferenceKey; mode: 'set'; value: unknown; expectedVersion?: string }
@@ -63,10 +88,18 @@ export interface PreferencesViewState {
   nextCursor: string | null
   titleDraft: string | null
   mcpDraft: string | null
+  gitIdentityDraft: GitIdentityDraft | null
 }
 
 export function emptyPreferencesViewState(): PreferencesViewState {
-  return { entries: [], gaps: [], nextCursor: null, titleDraft: null, mcpDraft: null }
+  return {
+    entries: [],
+    gaps: [],
+    nextCursor: null,
+    titleDraft: null,
+    mcpDraft: null,
+    gitIdentityDraft: null
+  }
 }
 
 export function isPreferenceAccessLostError(error: unknown): boolean {
@@ -97,10 +130,19 @@ export const MAX_PREF_ID_BYTES = 128
 export const MAX_MCP_DEFAULT_IDS = 64
 export const MAX_PREF_TITLE_BYTES = 256
 export const MAX_PREF_TITLE_CHARS = 200
+export const MAX_GIT_IDENTITY_FIELD_BYTES = 256
 export const MAX_PREF_PAGE_LIMIT = 50
 
 const encoder = new TextEncoder()
 const HEX64 = /^[0-9a-f]{64}$/
+const MISSING_EMAIL_SUFFIX = '@missing-email.lody.invalid'
+const SYNTHETIC_LOCAL_EMAIL = 'local@lody.local'
+const GIT_IDENTITY_MODES = new Set<string>(['auto', 'account', 'github_noreply', 'custom'])
+const GIT_IDENTITY_KEYS = new Set(['mode', 'overrideMyMachine', 'customName', 'customEmail'])
+
+function hasForbiddenGitIdentityChars(raw: string): boolean {
+  return hasCtlChars(raw) || raw.includes('<') || raw.includes('>')
+}
 
 function hasCtlChars(raw: string): boolean {
   for (let i = 0; i < raw.length; i++) {
@@ -143,6 +185,7 @@ export function validateSessionTitle(raw: string): string {
 
 function keyScope(key: PreferenceKey): PreferenceScope['kind'] {
   if (key === 'conversationSearch.enabled') return 'host'
+  if (key === 'workspace.gitIdentity') return 'workspace'
   if (key === 'machine.defaultMcpServerIds') return 'machine'
   if (key === 'project.defaultMcpServerIds') return 'project'
   return 'session'
@@ -151,6 +194,7 @@ function keyScope(key: PreferenceKey): PreferenceScope['kind'] {
 function isWritableKey(key: PreferenceKey): boolean {
   return (
     key === 'conversationSearch.enabled' ||
+    key === 'workspace.gitIdentity' ||
     key === 'machine.defaultMcpServerIds' ||
     key === 'project.defaultMcpServerIds' ||
     key === 'session.title' ||
@@ -160,11 +204,130 @@ function isWritableKey(key: PreferenceKey): boolean {
 
 function isCasKey(key: PreferenceKey): boolean {
   return (
+    key === 'workspace.gitIdentity' ||
     key === 'machine.defaultMcpServerIds' ||
     key === 'project.defaultMcpServerIds' ||
     key === 'session.title' ||
     key === 'session.isPinned'
   )
+}
+
+function isGitIdentityMode(raw: unknown): raw is GitIdentityMode {
+  return typeof raw === 'string' && GIT_IDENTITY_MODES.has(raw)
+}
+
+function validateGitIdentityName(raw: unknown): string {
+  if (typeof raw !== 'string' || hasForbiddenGitIdentityChars(raw)) {
+    throw new Error('invalidRequest')
+  }
+  const trimmed = raw.trim()
+  if (
+    !trimmed ||
+    utf8Bytes(trimmed) > MAX_GIT_IDENTITY_FIELD_BYTES ||
+    trimmed.endsWith(MISSING_EMAIL_SUFFIX)
+  ) {
+    throw new Error('invalidRequest')
+  }
+  return trimmed
+}
+
+function validateGitIdentityEmail(raw: unknown): string {
+  if (typeof raw !== 'string' || hasForbiddenGitIdentityChars(raw)) {
+    throw new Error('invalidRequest')
+  }
+  const trimmed = raw.trim()
+  if (
+    !trimmed ||
+    utf8Bytes(trimmed) > MAX_GIT_IDENTITY_FIELD_BYTES ||
+    trimmed.endsWith(MISSING_EMAIL_SUFFIX) ||
+    trimmed.toLowerCase() === SYNTHETIC_LOCAL_EMAIL ||
+    /\s/.test(trimmed)
+  ) {
+    throw new Error('invalidRequest')
+  }
+  const at = trimmed.indexOf('@')
+  if (at <= 0 || at !== trimmed.lastIndexOf('@') || at === trimmed.length - 1) {
+    throw new Error('invalidRequest')
+  }
+  return trimmed
+}
+
+export function validateGitIdentityInput(raw: unknown): GitIdentityInput {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('invalidRequest')
+  }
+  const record = raw as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (!GIT_IDENTITY_KEYS.has(key)) {
+      throw new Error('invalidRequest')
+    }
+  }
+  if (!isGitIdentityMode(record.mode)) {
+    throw new Error('invalidRequest')
+  }
+  const overrideMyMachine =
+    record.overrideMyMachine === undefined ? false : record.overrideMyMachine
+  if (typeof overrideMyMachine !== 'boolean') {
+    throw new Error('invalidRequest')
+  }
+  if (record.mode === 'custom') {
+    return {
+      mode: 'custom',
+      overrideMyMachine,
+      customName: validateGitIdentityName(record.customName),
+      customEmail: validateGitIdentityEmail(record.customEmail)
+    }
+  }
+  if (
+    (record.customName !== undefined && record.customName !== null) ||
+    (record.customEmail !== undefined && record.customEmail !== null)
+  ) {
+    throw new Error('invalidRequest')
+  }
+  return { mode: record.mode, overrideMyMachine }
+}
+
+export function parseGitIdentityValue(raw: unknown): GitIdentityValue {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { mode: 'auto', overrideMyMachine: false }
+  }
+  const record = raw as Record<string, unknown>
+  const mode = isGitIdentityMode(record.mode) ? record.mode : 'auto'
+  const overrideMyMachine = record.overrideMyMachine === true
+  const updatedAt =
+    typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt)
+      ? record.updatedAt
+      : undefined
+  if (mode === 'custom') {
+    return {
+      mode,
+      overrideMyMachine,
+      ...(typeof record.customName === 'string' ? { customName: record.customName } : {}),
+      ...(typeof record.customEmail === 'string' ? { customEmail: record.customEmail } : {}),
+      ...(updatedAt !== undefined ? { updatedAt } : {})
+    }
+  }
+  return {
+    mode,
+    overrideMyMachine,
+    ...(updatedAt !== undefined ? { updatedAt } : {})
+  }
+}
+
+export function buildWorkspaceGitIdentityChange(
+  action: GitIdentityInput | 'clear',
+  expectedVersion: string
+): PreferenceChange {
+  if (!HEX64.test(expectedVersion)) throw new Error('invalidRequest')
+  if (action === 'clear') {
+    return { key: 'workspace.gitIdentity', mode: 'clear', expectedVersion }
+  }
+  return {
+    key: 'workspace.gitIdentity',
+    mode: 'set',
+    value: validateGitIdentityInput(action),
+    expectedVersion
+  }
 }
 
 function isMcpDefaultKey(key: PreferenceKey): boolean {
@@ -302,9 +465,6 @@ export function preferencesApi(call: PreferencesCall) {
     },
     change: (scope: PreferenceScope, changes: PreferenceChange[]) => {
       const validScope = validateScope(scope)
-      if (validScope.kind === 'workspace') {
-        throw new Error('unsupported')
-      }
       if (!changes.length || changes.length > 8) throw new Error('invalidRequest')
       const seen = new Set<PreferenceKey>()
       for (const change of changes) {
@@ -324,7 +484,11 @@ export function preferencesApi(call: PreferencesCall) {
         } else if (change.expectedVersion !== undefined) {
           throw new Error('invalidRequest')
         }
-        if (change.key === 'session.title') {
+        if (change.key === 'workspace.gitIdentity') {
+          if (change.mode === 'set') {
+            validateGitIdentityInput(change.value)
+          }
+        } else if (change.key === 'session.title') {
           if (change.mode !== 'set' || typeof change.value !== 'string') {
             throw new Error('invalidRequest')
           }

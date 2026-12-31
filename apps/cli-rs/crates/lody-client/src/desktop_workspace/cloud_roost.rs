@@ -381,5 +381,16 @@ mod tests {
         assert!(!has_durable_progress(Some(512), Some(0), Some(256)));
         assert!(has_durable_progress(Some(512), Some(0), Some(512)));
         assert!(has_durable_progress(Some(512), Some(0), Some(640)));
+        // Resetting below or matching start_cursor must return Busy instead of CatchingUp.
+        assert!(!has_durable_progress(Some(100), Some(500), Some(100)));
+        assert!(!has_durable_progress(Some(500), Some(500), Some(500)));
+        assert!(!has_durable_progress(Some(100), Some(500), Some(600)));
+        // Invalid/missing start_cursor falls back to baseline 0.
+        assert!(has_durable_progress(Some(100), None, Some(100)));
+        assert!(!has_durable_progress(Some(0), None, Some(0)));
+        // Forward advance past start_cursor remains retryable.
+        assert!(has_durable_progress(Some(600), Some(500), Some(600)));
+        assert!(has_durable_progress(Some(600), Some(500), Some(650)));
+        assert!(!has_durable_progress(Some(600), Some(500), Some(550)));
     }
 }

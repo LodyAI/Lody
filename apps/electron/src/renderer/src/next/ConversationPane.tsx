@@ -1,9 +1,25 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject
+} from 'react'
 import type { Client, Row } from './client'
+import { ComposerSuggest } from './ComposerSuggest'
+import {
+  applyFileMentionSelection,
+  fileMentionQueryKey,
+  findFileMentionTrigger,
+  isSameFileMentionTrigger,
+  type FileMentionTrigger
+} from './composer-suggest'
 import { ConnectionPanel } from './ConnectionPanel'
 import type { ConnectionState } from './connection-status'
 import { asMessageDetail, asSessionDetail } from './helpers'
-import type { Copy } from './i18n'
+import { formatHistoryError, type Copy } from './i18n'
 import { SettingsPanel } from './SettingsPanel'
 import { MessageText } from './MessageText'
 import { MessageAssets } from './MessageAssets'
@@ -220,10 +236,30 @@ export function ConversationPane({
   const [copyErrorId, setCopyErrorId] = useState<string | null>(null)
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
   const [isScrolledUp, setIsScrolledUp] = useState(false)
+  const [mentionTrigger, setMentionTrigger] = useState<FileMentionTrigger | null>(null)
+  const [mentionResult, setMentionResult] = useState<{ key: string; items: string[] }>({
+    key: '',
+    items: []
+  })
+  const [mentionActiveIndex, setMentionActiveIndex] = useState(0)
+  const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null)
+  const composingRef = useRef(false)
+  const justEndedCompositionRef = useRef(false)
+  const compositionResetTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const pendingCaretRef = useRef<number | null>(null)
   const s3 = getS3Copy(copy)
   const isZh = copy.send === '发送'
   const sessionId = session?.id ?? null
   const sessionDetail = session ? asSessionDetail(session) : null
+  const canSuggestFiles =
+    connectionState === 'connected' &&
+    Boolean(client && typeof client.files === 'function') &&
+    Boolean(sessionId && sessionDetail?.projectId && !sessionDetail?.archived)
+  const mentionScopeKey =
+    canSuggestFiles && client && sessionId ? `${client.workspaceId}\0${sessionId}` : ''
+  const currentMentionKey = fileMentionQueryKey(mentionScopeKey, mentionTrigger)
+  const activeMentionItems =
+    currentMentionKey && mentionResult.key === currentMentionKey ? mentionResult.items : []
   const activeTurnId = sessionDetail?.activeTurnId?.trim() || null
   const failedUserMsgId =
     sessionDetail &&
@@ -295,6 +331,7 @@ export function ConversationPane({
       mountedRef.current = false
       clearTimeout(copyTimerRef.current)
       clearTimeout(highlightTimerRef.current)
+      clearTimeout(compositionResetTimerRef.current)
     }
   }, [])
 
@@ -316,8 +353,94 @@ export function ConversationPane({
       setCopyErrorId(null)
       setHighlightedId(null)
       setIsScrolledUp(false)
+      setMentionTrigger(null)
+      setMentionResult({ key: '', items: [] })
+      setMentionActiveIndex(0)
+      setMentionDismissedAt(null)
+      composingRef.current = false
+      justEndedCompositionRef.current = false
+      clearTimeout(compositionResetTimerRef.current)
+      pendingCaretRef.current = null
     }
   }, [sessionId])
+
+  useEffect(() => {
+    if (!canSuggestFiles) {
+      setMentionTrigger(null)
+      setMentionResult({ key: '', items: [] })
+      setMentionActiveIndex(0)
+      setMentionDismissedAt(null)
+    }
+  }, [canSuggestFiles])
+
+  useLayoutEffect(() => {
+    const caret = pendingCaretRef.current
+    if (caret === null) return
+    pendingCaretRef.current = null
+    const el = composerRef.current
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(caret, caret)
+  }, [composerRef, draft])
+
+  const closeMentionSuggest = useCallback((dismissAt?: number) => {
+    if (dismissAt !== undefined) setMentionDismissedAt(dismissAt)
+    setMentionTrigger(null)
+    setMentionResult({ key: '', items: [] })
+    setMentionActiveIndex(0)
+  }, [])
+
+  const handleMentionItemsChange = useCallback((items: string[], key: string) => {
+    setMentionResult({ key, items })
+  }, [])
+
+  const syncMentionTrigger = useCallback(
+    (value: string, caret: number | null) => {
+      if (!canSuggestFiles || composingRef.current || caret === null) {
+        closeMentionSuggest()
+        return
+      }
+      const next = findFileMentionTrigger(value, caret)
+      if (!next) {
+        setMentionDismissedAt(null)
+        setMentionTrigger(null)
+        setMentionResult({ key: '', items: [] })
+        setMentionActiveIndex(0)
+        return
+      }
+      if (mentionDismissedAt !== null && next.start === mentionDismissedAt) return
+      setMentionDismissedAt(null)
+      setMentionTrigger((prev) => {
+        if (isSameFileMentionTrigger(prev, next)) return prev
+        // Immediately drop stale candidates before React commits ComposerSuggest's effect.
+        setMentionResult({ key: '', items: [] })
+        setMentionActiveIndex(0)
+        return next
+      })
+    },
+    [canSuggestFiles, closeMentionSuggest, mentionDismissedAt]
+  )
+
+  const handleSelectMention = useCallback(
+    (path: string, expectedKey?: string) => {
+      if (!mentionTrigger || !currentMentionKey) return
+      if (expectedKey !== undefined && expectedKey !== currentMentionKey) return
+      if (!activeMentionItems.includes(path)) return
+      const applied = applyFileMentionSelection(draft, mentionTrigger, path)
+      if (!applied) return
+      pendingCaretRef.current = applied.caret
+      onDraftChange(applied.value)
+      closeMentionSuggest()
+    },
+    [
+      activeMentionItems,
+      closeMentionSuggest,
+      currentMentionKey,
+      draft,
+      mentionTrigger,
+      onDraftChange
+    ]
+  )
 
   useEffect(() => {
     if (jumpOpen) {
@@ -506,6 +629,52 @@ export function ConversationPane({
   }
 
   const handleComposerKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || composingRef.current || event.keyCode === 229) {
+      return
+    }
+    if (justEndedCompositionRef.current) {
+      justEndedCompositionRef.current = false
+      clearTimeout(compositionResetTimerRef.current)
+      if (event.key === 'Enter') return
+    }
+    if (mentionTrigger) {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        closeMentionSuggest(mentionTrigger.start)
+        return
+      }
+      if (activeMentionItems.length > 0) {
+        if (event.key === 'ArrowDown') {
+          event.preventDefault()
+          setMentionActiveIndex((prev) => (prev + 1) % activeMentionItems.length)
+          return
+        }
+        if (event.key === 'ArrowUp') {
+          event.preventDefault()
+          setMentionActiveIndex(
+            (prev) => (prev - 1 + activeMentionItems.length) % activeMentionItems.length
+          )
+          return
+        }
+        if (
+          (event.key === 'Enter' || event.key === 'Tab') &&
+          !event.shiftKey &&
+          !event.metaKey &&
+          !event.ctrlKey &&
+          !event.altKey
+        ) {
+          const picked =
+            activeMentionItems[Math.min(mentionActiveIndex, activeMentionItems.length - 1)] ??
+            activeMentionItems[0]
+          if (picked) {
+            event.preventDefault()
+            handleSelectMention(picked, currentMentionKey)
+            return
+          }
+        }
+      }
+    }
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault()
       triggerSend()
@@ -580,7 +749,9 @@ export function ConversationPane({
         <div className="nx-center-state">
           {connectionState === 'disconnected' && connectionError
             ? connectionError
-            : (historyError ?? copy.selectSession)}
+            : historyError
+              ? formatHistoryError(historyError, copy)
+              : copy.selectSession}
         </div>
       ) : (
         <>
@@ -719,7 +890,7 @@ export function ConversationPane({
             <div className="nx-history-inner">
               {historyError ? (
                 <div className="nx-banner" data-tone="error">
-                  <span>{historyError}</span>
+                  <span>{formatHistoryError(historyError, copy)}</span>
                 </div>
               ) : null}
               {messages.length === 0 ? (
@@ -1454,6 +1625,18 @@ export function ConversationPane({
               </div>
             ) : null}
 
+            <ComposerSuggest
+              client={client}
+              copy={copy}
+              sessionId={sessionId}
+              enabled={canSuggestFiles}
+              trigger={mentionTrigger}
+              activeIndex={mentionActiveIndex}
+              onActiveIndexChange={setMentionActiveIndex}
+              onItemsChange={handleMentionItemsChange}
+              onSelect={handleSelectMention}
+            />
+
             <div className="nx-composer">
               <textarea
                 ref={composerRef}
@@ -1464,7 +1647,42 @@ export function ConversationPane({
                 placeholder={copy.composerPlaceholder}
                 aria-label={copy.composerPlaceholder}
                 disabled={connectionState !== 'connected'}
-                onChange={(event) => onDraftChange(event.target.value)}
+                onChange={(event) => {
+                  const nextValue = event.target.value
+                  onDraftChange(nextValue)
+                  syncMentionTrigger(nextValue, event.target.selectionStart)
+                }}
+                onCompositionStart={() => {
+                  composingRef.current = true
+                  justEndedCompositionRef.current = false
+                  clearTimeout(compositionResetTimerRef.current)
+                  closeMentionSuggest()
+                }}
+                onCompositionEnd={(event) => {
+                  composingRef.current = false
+                  justEndedCompositionRef.current = true
+                  clearTimeout(compositionResetTimerRef.current)
+                  compositionResetTimerRef.current = setTimeout(() => {
+                    justEndedCompositionRef.current = false
+                  }, 0)
+                  syncMentionTrigger(event.currentTarget.value, event.currentTarget.selectionStart)
+                }}
+                onClick={(event) =>
+                  syncMentionTrigger(event.currentTarget.value, event.currentTarget.selectionStart)
+                }
+                onKeyUp={(event) => {
+                  if (
+                    event.key === 'ArrowDown' ||
+                    event.key === 'ArrowUp' ||
+                    event.key === 'Escape' ||
+                    event.key === 'Enter' ||
+                    event.key === 'Tab'
+                  ) {
+                    return
+                  }
+                  syncMentionTrigger(event.currentTarget.value, event.currentTarget.selectionStart)
+                }}
+                onBlur={() => closeMentionSuggest()}
                 onPaste={(event) => {
                   const files = extractPastedFiles(event.clipboardData)
                   if (files.length > 0) {

@@ -644,6 +644,7 @@ impl Host {
                 &parent_id,
                 seek.as_ref().map(|(r, id)| (*r, id.as_str())),
                 limit,
+                &cancel,
             )
         })
         .await

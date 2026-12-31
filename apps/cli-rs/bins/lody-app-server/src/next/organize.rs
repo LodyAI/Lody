@@ -1,9 +1,9 @@
-//! Session organize helpers for Desktop Next (`nextManage`): safe `markUnread`,
+//! Session organize helpers for Desktop Next (`nextManage`): `markUnread`
+//! (including quiet-session `unreadMessageAt` lifts matching normal mode),
 //! bounded per-item `batch` execution, and owner-scoped read-only `related` lookup.
 //!
-//! Unsupported primitives (tags/labels, favorites/stars, pin sections, quiet-session
-//! `unreadMessageAt` lifts) are intentionally NOT fabricated here; see
-//! `organize-contract.txt` at the workspace root.
+//! Unsupported primitives (tags/labels, favorites/stars, pin sections) are
+//! intentionally NOT fabricated here.
 
 use super::super::{Error, Host, SessionId, list};
 use super::Action;
@@ -30,18 +30,21 @@ fn non_empty_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> 
 }
 
 fn finite_nonneg_f64(obj: &Map<String, Value>, key: &str) -> Option<f64> {
-    obj.get(key)
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v >= 0.0)
+    let val = obj.get(key)?;
+    if let Some(u) = val.as_u64() {
+        return (u <= (1u64 << 53)).then_some(u as f64);
+    }
+    val.as_f64().filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 /// Computes the exact storage patch for `markUnread` using only fields allowed
-/// by `meta_session_actions.rs::field_ops` (`lastReadAt`).
+/// by `meta_session_actions.rs::field_ops` (`lastReadAt` and, when needed,
+/// `unreadMessageAt`) without modifying `lastMessageAt`.
 ///
-/// Matches `use-session-actions.ts::markSessionUnread` for non-quiet sessions.
-/// Returns `Error::Unsupported` whenever lifting `unreadMessageAt` is required
-/// (explicit `null`, lagging watermark, or expired snooze above `unreadMessageAt`),
-/// and `Error::InvalidRequest` when no valid activity timestamp `>= 1` exists.
+/// Matches `use-session-actions.ts::markSessionUnread`: lifts `unreadMessageAt`
+/// in the same atomic patch when it is `null`, malformed, lagging behind
+/// `effective_last_message_at`, or below an expired snooze. Returns
+/// `Error::InvalidRequest` when no valid activity timestamp in `[1, 2^53]` exists.
 pub(super) fn mark_unread_patch(
     meta: &Map<String, Value>,
     now_ms: u64,
@@ -59,17 +62,11 @@ pub(super) fn mark_unread_patch(
     }
 
     let current_unread_at = match meta.get("unreadMessageAt") {
-        // Explicit null or malformed watermark requires `unreadMessageAt` in `field_ops`.
-        Some(val) => Some(
-            val.as_f64()
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .ok_or(Error::Unsupported)?,
-        ),
+        Some(Value::Null) => None,
+        Some(val) => val.as_f64().filter(|v| v.is_finite() && *v >= 0.0),
         None => last_message_at,
     };
-    if current_unread_at.is_none_or(|at| at < effective_last_message_at) {
-        return Err(Error::Unsupported);
-    }
+    let needs_unread_watermark = current_unread_at.is_none_or(|at| at < effective_last_message_at);
 
     let target = (effective_last_message_at.floor() as u64).saturating_sub(1);
     let already_unread = match meta.get("lastReadAt") {
@@ -83,6 +80,10 @@ pub(super) fn mark_unread_patch(
     let mut patch = Map::new();
     if !already_unread {
         patch.insert("lastReadAt".to_owned(), Value::from(target));
+    }
+    if needs_unread_watermark {
+        let unread_at = effective_last_message_at.ceil() as u64;
+        patch.insert("unreadMessageAt".to_owned(), Value::from(unread_at));
     }
     Ok(patch)
 }
@@ -546,7 +547,8 @@ mod tests {
     }
 
     #[test]
-    fn mark_unread_writes_last_read_at_only_when_no_unread_watermark_lift_is_needed() {
+    fn mark_unread_handles_quiet_null_lagging_and_malformed_watermarks_without_moving_last_message_at()
+     {
         // Legacy session without unreadMessageAt: move lastReadAt behind lastMessageAt.
         let legacy = meta_obj(json!({ "lastMessageAt": 1000, "lastReadAt": 1000 }));
         assert_eq!(
@@ -559,7 +561,7 @@ mod tests {
             mark_unread_patch(&frac, 2000).expect("fractional mark unread"),
             meta_obj(json!({ "lastReadAt": 999 }))
         );
-        // Already unread (earlier or absent lastReadAt) is an idempotent no-op.
+        // Already unread (earlier or absent lastReadAt) without needing lift is an idempotent no-op.
         let already = meta_obj(json!({ "lastMessageAt": 1000, "lastReadAt": 500 }));
         assert!(mark_unread_patch(&already, 2000).expect("no-op").is_empty());
         let no_receipt = meta_obj(json!({ "lastMessageAt": 1000 }));
@@ -579,23 +581,74 @@ mod tests {
             mark_unread_patch(&explicit, 2000).expect("explicit watermark"),
             meta_obj(json!({ "lastReadAt": 1199 }))
         );
-        // Quiet, lagging, or expired-snooze-ahead sessions need `unreadMessageAt` -> Unsupported.
-        for blocked in [
-            json!({ "lastMessageAt": 1000, "unreadMessageAt": null, "lastReadAt": 1000 }),
-            json!({ "lastMessageAt": 2000, "unreadMessageAt": 1000, "lastReadAt": 2000 }),
-            json!({ "lastMessageAt": 1000, "snoozedUntil": 1500, "lastReadAt": 1500 }),
-            json!({ "snoozedUntil": 1500, "lastReadAt": 1500 }),
+        // Quiet, lagging, expired-snooze-ahead, and malformed watermarks lift `unreadMessageAt`
+        // in the same patch without touching `lastMessageAt`.
+        for (input, expected) in [
+            (
+                json!({ "lastMessageAt": 1000, "unreadMessageAt": null, "lastReadAt": 1000 }),
+                json!({ "lastReadAt": 999, "unreadMessageAt": 1000 }),
+            ),
+            // Receipt already behind target: lift watermark without advancing lastReadAt forward.
+            (
+                json!({ "lastMessageAt": 1000, "unreadMessageAt": null, "lastReadAt": 500 }),
+                json!({ "unreadMessageAt": 1000 }),
+            ),
+            (
+                json!({ "lastMessageAt": 2000, "unreadMessageAt": 1000, "lastReadAt": 2000 }),
+                json!({ "lastReadAt": 1999, "unreadMessageAt": 2000 }),
+            ),
+            (
+                json!({ "lastMessageAt": 1000, "snoozedUntil": 1500, "lastReadAt": 1500 }),
+                json!({ "lastReadAt": 1499, "unreadMessageAt": 1500 }),
+            ),
+            (
+                json!({ "snoozedUntil": 1500, "lastReadAt": 1500 }),
+                json!({ "lastReadAt": 1499, "unreadMessageAt": 1500 }),
+            ),
+            (
+                json!({ "lastMessageAt": 1000, "unreadMessageAt": "bad", "lastReadAt": 1000 }),
+                json!({ "lastReadAt": 999, "unreadMessageAt": 1000 }),
+            ),
+            (
+                json!({ "lastMessageAt": 1000, "unreadMessageAt": -5, "lastReadAt": 1000 }),
+                json!({ "lastReadAt": 999, "unreadMessageAt": 1000 }),
+            ),
+            // Unexpired snooze is ignored.
+            (
+                json!({ "lastMessageAt": 1000, "unreadMessageAt": null, "snoozedUntil": 3000, "lastReadAt": 1000 }),
+                json!({ "lastReadAt": 999, "unreadMessageAt": 1000 }),
+            ),
+            // Minimum valid timestamp `1`.
+            (
+                json!({ "lastMessageAt": 1, "unreadMessageAt": null, "lastReadAt": 1 }),
+                json!({ "lastReadAt": 0, "unreadMessageAt": 1 }),
+            ),
         ] {
-            assert_eq!(
-                mark_unread_patch(&meta_obj(blocked), 2000).unwrap_err(),
-                Error::Unsupported
-            );
+            let patch = mark_unread_patch(&meta_obj(input), 2000).expect("quiet mark unread");
+            assert!(!patch.contains_key("lastMessageAt"));
+            assert_eq!(patch, meta_obj(expected));
         }
-        // Missing or zero activity timestamp -> InvalidRequest.
+        // Fractional quiet session lifts with ceil() so re-running is an idempotent no-op.
+        let mut frac_quiet = meta_obj(
+            json!({ "lastMessageAt": 1000.8, "unreadMessageAt": null, "lastReadAt": 1001 }),
+        );
+        let frac_patch = mark_unread_patch(&frac_quiet, 2000).expect("frac quiet");
+        assert_eq!(
+            frac_patch,
+            meta_obj(json!({ "lastReadAt": 999, "unreadMessageAt": 1001 }))
+        );
+        frac_quiet.extend(frac_patch);
+        assert!(
+            mark_unread_patch(&frac_quiet, 2000)
+                .expect("idempotent frac quiet")
+                .is_empty()
+        );
+        // Missing, zero, negative, or out-of-range activity timestamp -> InvalidRequest.
         for missing in [
             json!({}),
             json!({ "lastMessageAt": 0 }),
             json!({ "lastMessageAt": -5 }),
+            json!({ "lastMessageAt": (1u64 << 53) + 1 }),
         ] {
             assert_eq!(
                 mark_unread_patch(&meta_obj(missing), 2000).unwrap_err(),

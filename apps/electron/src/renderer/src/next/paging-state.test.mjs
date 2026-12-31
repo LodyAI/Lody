@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { flattenHistoryPages } from './helpers.ts'
+import { formatHistoryError, getCopy } from './i18n.ts'
 import {
   applyHistoryPageStep,
   applyListPageError,
@@ -256,11 +257,19 @@ test('partial coverage detection, tail follow scroll threshold, and back-to-late
   assert.equal(shouldEnableBackToLatest(true, true, true, false), false)
 })
 
-test('history continues catchingUp with same cursor up to 4 total attempts and never retries busy', async () => {
-  assert.equal(MAX_HISTORY_CATCH_UP_ATTEMPTS, 4)
+test('history continues catchingUp with same cursor up to 8 total attempts and never retries busy', async () => {
+  assert.equal(MAX_HISTORY_CATCH_UP_ATTEMPTS, 8)
   assert.equal(isCatchingUpError(new Error('catchingUp')), true)
   assert.equal(isCatchingUpError(new Error('busy')), false)
   assert.equal(isCatchingUpError(new Error('catchingup')), false)
+
+  const enCatchingUp = formatHistoryError('catchingUp', getCopy('en'))
+  const zhCatchingUp = formatHistoryError('catchingUp', getCopy('zh'))
+  assert.notEqual(enCatchingUp, 'catchingUp')
+  assert.notEqual(zhCatchingUp, 'catchingUp')
+  assert.equal(enCatchingUp.includes('catchingUp'), false)
+  assert.equal(zhCatchingUp.includes('catchingUp'), false)
+  assert.equal(formatHistoryError('busy', getCopy('en')), 'busy')
 
   const pages = [makePage({ items: [makeRow('m2')], revision: 1, before: 'b1', after: 'a1' })]
   const nextOlder = makePage({
@@ -270,7 +279,7 @@ test('history continues catchingUp with same cursor up to 4 total attempts and n
     after: 'a0'
   })
 
-  // Succeeds on the 4th attempt using the exact original cursor.
+  // Succeeds on the 8th attempt using the exact original cursor (covers >= 5 steps).
   const okPositions = []
   const ok = await readHistoryStep(
     pages,
@@ -281,19 +290,17 @@ test('history continues catchingUp with same cursor up to 4 total attempts and n
     () => true,
     async (at) => {
       okPositions.push(at)
-      if (okPositions.length < 4) throw new Error('catchingUp')
+      if (okPositions.length < 8) throw new Error('catchingUp')
       return nextOlder
     }
   )
   assert.equal(ok.ok, true)
-  assert.deepEqual(okPositions, [
-    { before: 'b1' },
-    { before: 'b1' },
-    { before: 'b1' },
-    { before: 'b1' }
-  ])
+  assert.deepEqual(
+    okPositions,
+    Array.from({ length: 8 }, () => ({ before: 'b1' }))
+  )
 
-  // Exceeding 4 attempts throws catchingUp without reopening anchor or dropping cursor.
+  // Exceeding 8 attempts throws catchingUp without reopening anchor or dropping cursor.
   const capPositions = []
   await assert.rejects(
     readHistoryStep(
@@ -310,12 +317,10 @@ test('history continues catchingUp with same cursor up to 4 total attempts and n
     ),
     /^Error: catchingUp$/
   )
-  assert.deepEqual(capPositions, [
-    { after: 'a1' },
-    { after: 'a1' },
-    { after: 'a1' },
-    { after: 'a1' }
-  ])
+  assert.deepEqual(
+    capPositions,
+    Array.from({ length: 8 }, () => ({ after: 'a1' }))
+  )
 
   // Stops immediately when current() becomes false before the next retry.
   let active = true

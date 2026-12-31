@@ -120,6 +120,7 @@ export function App() {
   const reconnectRef = useRef<(() => boolean) | null>(null)
   const attempts = useRef(0)
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const revokedRef = useRef(false)
 
   const [search, setSearch] = useState('')
   const [archived, setArchived] = useState(false)
@@ -338,6 +339,9 @@ export function App() {
       historyLoadingRef.current = false
       expandedBodiesRef.current = {}
       if (reason === 'revoked') {
+        revokedRef.current = true
+        clearTimeout(reconnectTimer.current)
+        reconnectTimer.current = undefined
         previousOwner.current = null
         pendingBySessionRef.current = {}
         pendingEditBySessionRef.current = {}
@@ -347,7 +351,15 @@ export function App() {
         terminatePromptRef.current = null
         setWorkspaceId(null)
         setSelectedSessionId(null)
+        setSearch('')
+        setArchived(false)
+        setSort('updated')
+        setGroup('none')
+        setStatusFilter('')
+        setClearedAttachmentInput(null)
         setProjectFilter(null)
+        setListError(null)
+        setHistoryError(null)
         setDraftsBySession({})
         setQuotesBySession({})
         setQuoteErrorBySession({})
@@ -483,6 +495,7 @@ export function App() {
           nextClient.dispose()
           return
         }
+        revokedRef.current = false
         attempts.current = 0
         activeClient = nextClient
         clientRef.current = nextClient
@@ -514,8 +527,11 @@ export function App() {
       } catch (err) {
         if (cancelled) return
         if (generation !== null && transport) {
-          if (transport.state().generation !== generation) return
-          transport.disconnect(generation, 'failed')
+          const state = transport.state()
+          if (state.generation !== generation) return
+          if (state.reason !== 'revoked') {
+            transport.disconnect(generation, 'failed')
+          }
         } else {
           setConnectionState('disconnected')
         }
@@ -563,7 +579,7 @@ export function App() {
   ])
 
   useEffect(() => {
-    if (connectionState !== 'disconnected' || attempts.current >= 3) return
+    if (connectionState !== 'disconnected' || revokedRef.current || attempts.current >= 3) return
     const handle = setTimeout(
       () => {
         if (reconnectRef.current?.()) attempts.current++
@@ -2111,6 +2127,7 @@ export function App() {
         onReconnect={() => {
           if (connectionState !== 'disconnected') return
           clearTimeout(reconnectTimer.current)
+          revokedRef.current = false
           if (reconnectRef.current?.()) attempts.current = 0
         }}
         onLoadOlder={loadOlder}

@@ -1,4 +1,5 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, type Page } from '../../../e2e/node_modules/@playwright/test'
 
@@ -165,5 +166,112 @@ export async function verifyNextFiles(page: Page, repoDir: string): Promise<void
     await expect.poll(() => openTrigger.evaluate((el) => document.activeElement === el)).toBe(true)
   } finally {
     await rm(fixtureDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+const AT_FIXTURE_DIR = 'e2e-at-files'
+const AT_FILE_COUNT = 12
+
+export async function verifyNextFileMention(page: Page, repoDir: string): Promise<void> {
+  const fixtureDir = join(repoDir, AT_FIXTURE_DIR)
+  const outsideFile = join(tmpdir(), `lody-e2e-outside-${Date.now()}.txt`)
+  const escapeLinkRel = `${AT_FIXTURE_DIR}/at-escape-link.txt`
+  const firstRel = `${AT_FIXTURE_DIR}/at-00.txt`
+  const maxItems = 10
+  const input = page.getByTestId('next-input')
+  const menu = page.getByTestId('next-file-suggest')
+  const items = menu.getByTestId('next-file-suggest-item')
+  const messages = page.getByTestId('next-message')
+
+  await mkdir(fixtureDir, { recursive: true })
+  await writeFile(outsideFile, 'outside-secret\n', 'utf8')
+  try {
+    await Promise.all([
+      ...Array.from({ length: AT_FILE_COUNT }, (_, i) =>
+        writeFile(join(fixtureDir, `at-${String(i).padStart(2, '0')}.txt`), `at-${i}\n`, 'utf8')
+      ),
+      symlink(outsideFile, join(fixtureDir, 'at-escape-link.txt')).catch(() => undefined)
+    ])
+    const messageCountBefore = await messages.count()
+
+    // 1. Trigger with `@`, verify `SUGGEST_MAX_RESULTS` cap, safe relative paths, and symlink exclusion.
+    await input.fill(`Check @${AT_FIXTURE_DIR}/at-`)
+    await expect(menu).toBeVisible({ timeout: 10000 })
+    await expect.poll(async () => items.count(), { timeout: 10000 }).toBe(maxItems)
+    const menuText = (await menu.textContent()) ?? ''
+    expect(menuText).toContain(firstRel)
+    expect(menuText).not.toContain(repoDir)
+    expect(menuText).not.toContain(outsideFile)
+    expect(menuText).not.toContain(escapeLinkRel)
+    expect(await items.nth(0).getAttribute('aria-selected')).toBe('true')
+
+    // 2. Non-trigger boundaries (email, namespaced `@ns:`, absolute prefix) stay closed.
+    for (const ignored of ['user@example.com', '@ns:foo', '@/etc/passwd', '@~root']) {
+      await input.fill(ignored)
+      await expect(menu).toBeHidden({ timeout: 5000 })
+    }
+
+    // 3. Traversal query never returns parent or host paths.
+    await input.fill('Check @../../etc/passwd')
+    await expect.poll(async () => items.count(), { timeout: 10000 }).toBe(0)
+
+    // 4. No-match query renders explicit empty state with zero fabricated rows.
+    await input.fill(`Check @${AT_FIXTURE_DIR}/no-such-file-xyz`)
+    await expect.poll(async () => items.count(), { timeout: 10000 }).toBe(0)
+    await expect(menu.getByTestId('next-file-suggest-empty')).toBeVisible({ timeout: 10000 })
+
+    // 5. Escape dismisses menu, keeps draft, and stays dismissed on the same `@` start index.
+    const dismissedDraft = `Check @${AT_FIXTURE_DIR}/at-`
+    await input.fill(dismissedDraft)
+    await expect(menu).toBeVisible({ timeout: 10000 })
+    await input.press('Escape')
+    await expect(menu).toBeHidden({ timeout: 5000 })
+    await expect(input).toHaveValue(dismissedDraft)
+    await input.press('Backspace')
+    await input.pressSequentially('-')
+    await expect(menu).toBeHidden({ timeout: 1500 })
+
+    // 6. Fresh `@` token (new `start` offset): ArrowDown + Enter replaces token, appends space, never sends.
+    await input.fill(`Review  @${AT_FIXTURE_DIR}/at-`)
+    await expect(menu).toBeVisible({ timeout: 10000 })
+    await expect.poll(async () => items.count(), { timeout: 10000 }).toBe(maxItems)
+    await input.press('ArrowDown')
+    await expect(items.nth(1)).toHaveAttribute('aria-selected', 'true')
+    const pickedEnter = ((await items.nth(1).textContent()) ?? '').trim()
+    await input.press('Enter')
+    await expect(menu).toBeHidden({ timeout: 5000 })
+    await expect(input).toHaveValue(`Review  @${pickedEnter} `)
+    expect(await messages.count()).toBe(messageCountBefore)
+
+    // 7. Pointer selection (`mousedown`) replaces only the active token and never sends.
+    await input.fill(`Open @${AT_FIXTURE_DIR}/at-00`)
+    await expect(menu).toBeVisible({ timeout: 10000 })
+    await expect(items.first()).toContainText(firstRel)
+    await items.first().click()
+    await expect(menu).toBeHidden({ timeout: 5000 })
+    await expect(input).toHaveValue(`Open @${firstRel} `)
+    expect(await messages.count()).toBe(messageCountBefore)
+
+    // 8. Mid-sentence `Tab` selection preserves prefix and trailing text without sending.
+    const trailing = ' after'
+    const midDraft = `Before @${AT_FIXTURE_DIR}/at-00${trailing}`
+    await input.fill(midDraft)
+    await input.focus()
+    for (let i = 0; i < trailing.length; i += 1) {
+      await input.press('ArrowLeft')
+    }
+    await expect(menu).toBeVisible({ timeout: 10000 })
+    await expect(items.first()).toContainText(firstRel)
+    await input.press('Tab')
+    await expect(menu).toBeHidden({ timeout: 5000 })
+    await expect(input).toHaveValue(`Before @${firstRel} after`)
+    expect(await messages.count()).toBe(messageCountBefore)
+
+    // 9. Clearing the draft closes any menu cleanly.
+    await input.fill('')
+    await expect(menu).toBeHidden({ timeout: 5000 })
+  } finally {
+    await rm(fixtureDir, { recursive: true, force: true }).catch(() => {})
+    await rm(outsideFile, { force: true }).catch(() => {})
   }
 }

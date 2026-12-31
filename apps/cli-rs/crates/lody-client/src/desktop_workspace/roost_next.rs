@@ -76,9 +76,13 @@ fn has_durable_progress(
     start_cursor: Option<u64>,
     current_cursor: Option<u64>,
 ) -> bool {
-    current_cursor.is_some_and(|now| match last_cursor {
-        Some(committed) => committed > 0 && now >= committed,
-        None => now > start_cursor.unwrap_or(0),
+    let baseline = start_cursor.unwrap_or(0);
+    current_cursor.is_some_and(|now| {
+        now > baseline
+            && match last_cursor {
+                Some(committed) => committed > baseline && now >= committed,
+                None => true,
+            }
     })
 }
 
@@ -905,5 +909,16 @@ mod tests {
         assert!(!has_durable_progress(Some(512), Some(0), None));
         assert!(has_durable_progress(None, Some(10), Some(20)));
         assert!(!has_durable_progress(None, Some(10), Some(10)));
+        // Resetting below or matching start_cursor must not trigger automatic UI retries.
+        assert!(!has_durable_progress(Some(100), Some(500), Some(100)));
+        assert!(!has_durable_progress(Some(500), Some(500), Some(500)));
+        assert!(!has_durable_progress(Some(100), Some(500), Some(600)));
+        // Missing/invalid start_cursor treats baseline as 0 and requires positive advance.
+        assert!(has_durable_progress(Some(100), None, Some(100)));
+        assert!(!has_durable_progress(Some(0), None, Some(0)));
+        // Non-regression strictly past start_cursor qualifies for CatchingUp retry.
+        assert!(has_durable_progress(Some(600), Some(500), Some(600)));
+        assert!(has_durable_progress(Some(600), Some(500), Some(650)));
+        assert!(!has_durable_progress(Some(600), Some(500), Some(550)));
     }
 }

@@ -115,11 +115,81 @@ export async function verifyNextPreferences(first: Page, projectId?: string) {
   await panel.getByTestId('next-pref-pin-toggle').click()
   await expect(panel.getByTestId('next-pref-pin-state')).toHaveText(originalPin, wait)
 
-  // Unsupported workspace scope renders honest backend gap report with no fake controls.
+  // Workspace scope exposes self-only CAS-backed workspace.gitIdentity preference.
   await panel.getByTestId('next-pref-tab-workspace').click()
-  await expect(panel.getByTestId('next-pref-gap-workspace')).toBeVisible(wait)
+  await expect(panel.getByTestId('next-pref-gap-workspace')).toHaveCount(0)
   await expect(panel.getByTestId('next-pref-title-input')).toHaveCount(0)
   await expect(panel.getByTestId('next-pref-search-toggle')).toHaveCount(0)
+  const gitCard = panel.getByTestId('next-pref-git-identity')
+  const gitSource = panel.getByTestId('next-pref-git-identity-source')
+  const gitMode = panel.getByTestId('next-pref-git-identity-mode')
+  const gitOverride = panel.getByTestId('next-pref-git-identity-override')
+  await expect(gitCard).toBeVisible(wait)
+  await expect(gitSource).toHaveText(/Default|默认/, wait)
+  await expect(gitMode).toHaveValue('auto', wait)
+  await expect(gitOverride).not.toBeChecked()
+
+  // Unsaved draft survives refresh, and invalid custom email is rejected without saving.
+  await gitMode.selectOption('custom')
+  const gitName = panel.getByTestId('next-pref-git-identity-name')
+  const gitEmail = panel.getByTestId('next-pref-git-identity-email')
+  await gitName.fill('Unsaved Author')
+  await gitEmail.fill('unsaved@example.invalid')
+  await panel.getByTestId('next-preferences-refresh').click()
+  await expect(gitMode).toHaveValue('custom', wait)
+  await expect(gitName).toHaveValue('Unsaved Author', wait)
+  await expect(gitEmail).toHaveValue('unsaved@example.invalid', wait)
+
+  await gitEmail.fill('not-an-email')
+  await panel.getByTestId('next-pref-git-identity-save').click()
+  await expect(panel.getByTestId('next-preferences-notice')).toHaveAttribute(
+    'data-tone',
+    'error',
+    wait
+  )
+  await expect(gitSource).toHaveText(/Default|默认/, wait)
+
+  // Save a valid custom identity with override enabled, then confirm persistence across reopen.
+  await gitName.fill('E2E Author')
+  await gitEmail.fill('e2e-author@example.com')
+  await gitOverride.check()
+  await panel.getByTestId('next-pref-git-identity-save').click()
+  await expect(panel.getByTestId('next-preferences-notice')).toHaveAttribute(
+    'data-tone',
+    'ok',
+    wait
+  )
+  await expect(gitSource).toHaveText(/Explicit override|显式覆盖/, wait)
+  await close()
+
+  panel = await open()
+  await panel.getByTestId('next-pref-tab-workspace').click()
+  await expect(panel.getByTestId('next-pref-git-identity-source')).toHaveText(
+    /Explicit override|显式覆盖/,
+    wait
+  )
+  await expect(panel.getByTestId('next-pref-git-identity-mode')).toHaveValue('custom', wait)
+  await expect(panel.getByTestId('next-pref-git-identity-override')).toBeChecked()
+  await expect(panel.getByTestId('next-pref-git-identity-name')).toHaveValue('E2E Author', wait)
+  await expect(panel.getByTestId('next-pref-git-identity-email')).toHaveValue(
+    'e2e-author@example.com',
+    wait
+  )
+
+  // Clear restores default identity and persists across reopen.
+  await panel.getByTestId('next-pref-git-identity-clear').click()
+  await expect(panel.getByTestId('next-pref-git-identity-source')).toHaveText(/Default|默认/, wait)
+  await expect(panel.getByTestId('next-pref-git-identity-mode')).toHaveValue('auto', wait)
+  await expect(panel.getByTestId('next-pref-git-identity-override')).not.toBeChecked()
+  await expect(panel.getByTestId('next-pref-git-identity-name')).toHaveCount(0)
+  await expect(panel.getByTestId('next-pref-git-identity-email')).toHaveCount(0)
+  await close()
+
+  panel = await open()
+  await panel.getByTestId('next-pref-tab-workspace').click()
+  await expect(panel.getByTestId('next-pref-git-identity-source')).toHaveText(/Default|默认/, wait)
+  await expect(panel.getByTestId('next-pref-git-identity-mode')).toHaveValue('auto', wait)
+  await expect(panel.getByTestId('next-pref-git-identity-override')).not.toBeChecked()
 
   // Machine scope exposes real CAS-backed default MCP preferences.
   await panel.getByTestId('next-pref-tab-machine').click()

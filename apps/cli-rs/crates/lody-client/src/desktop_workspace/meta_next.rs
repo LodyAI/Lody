@@ -108,6 +108,35 @@ impl NextMeta {
 
     /// Visits each deduplicated `session-*` id changed strictly after `since` at
     /// one atomic revision, passing `None` when the session is deleted or no longer
+    /// live. Returns `Ok(Ok(None))` without invoking `f` if coverage is unavailable
+    /// (snapshot replacement, eviction, gap, or `since` ahead of current revision).
+    /// Stops immediately and returns `Ok(Err(err))` on the first callback error.
+    pub fn try_visit_since<E>(
+        &self,
+        since: u64,
+        mut f: impl FnMut(&str, Option<&Map<String, Value>>) -> Result<(), E>,
+    ) -> PortResult<Result<Option<u64>, E>> {
+        let st = self.shared.state.lock();
+        check_open(&st, &self.cancel, &self.shared.cancel)?;
+        let log = self.log.lock();
+        let Some(ids) = log.since(since, st.revision) else {
+            return Ok(Ok(None));
+        };
+        for session_id in ids {
+            let doc_id = format!("{SESSION_DOC_PREFIX}{session_id}");
+            let res = match st.projection.docs.get(&doc_id).and_then(live_session_meta) {
+                Some(meta) => f(session_id, Some(&meta)),
+                None => f(session_id, None),
+            };
+            if let Err(err) = res {
+                return Ok(Err(err));
+            }
+        }
+        Ok(Ok(Some(st.revision)))
+    }
+
+    /// Visits each deduplicated `session-*` id changed strictly after `since` at
+    /// one atomic revision, passing `None` when the session is deleted or no longer
     /// live. Returns `Ok(None)` without invoking `f` if coverage is unavailable
     /// (snapshot replacement, eviction, gap, or `since` ahead of current revision).
     pub fn visit_since(
@@ -115,28 +144,21 @@ impl NextMeta {
         since: u64,
         mut f: impl FnMut(&str, Option<&Map<String, Value>>),
     ) -> PortResult<Option<u64>> {
-        let st = self.shared.state.lock();
-        check_open(&st, &self.cancel, &self.shared.cancel)?;
-        let log = self.log.lock();
-        let Some(ids) = log.since(since, st.revision) else {
-            return Ok(None);
-        };
-        for session_id in ids {
-            let doc_id = format!("{SESSION_DOC_PREFIX}{session_id}");
-            match st.projection.docs.get(&doc_id).and_then(live_session_meta) {
-                Some(meta) => f(session_id, Some(&meta)),
-                None => f(session_id, None),
-            }
+        match self.try_visit_since(since, |id, meta| {
+            f(id, meta);
+            Ok::<(), std::convert::Infallible>(())
+        })? {
+            Ok(cut) => Ok(cut),
+            Err(never) => match never {},
         }
-        Ok(Some(st.revision))
     }
 
-    /// Visits every live, non-tombstoned `session-*` entry at one atomic revision.
-    ///
-    /// Passes the session id (with `session-` stripped) and flat merged Meta object
-    /// without building a full snapshot. The callback runs under the projection lock
-    /// and must not re-enter [`NextMeta`].
-    pub fn visit(&self, mut f: impl FnMut(&str, &Map<String, Value>)) -> PortResult<u64> {
+    /// Visits every live, non-tombstoned `session-*` entry at one atomic revision,
+    /// stopping immediately and returning `Ok(Err(err))` on the first callback error.
+    pub fn try_visit<E>(
+        &self,
+        mut f: impl FnMut(&str, &Map<String, Value>) -> Result<(), E>,
+    ) -> PortResult<Result<u64, E>> {
         let st = self.shared.state.lock();
         check_open(&st, &self.cancel, &self.shared.cancel)?;
         for (doc_id, doc) in st
@@ -150,11 +172,28 @@ impl NextMeta {
             if !is_native_session_doc_id(doc_id) {
                 continue;
             }
-            if let Some(meta) = live_session_meta(doc) {
-                f(session_id, &meta);
+            if let Some(meta) = live_session_meta(doc)
+                && let Err(err) = f(session_id, &meta)
+            {
+                return Ok(Err(err));
             }
         }
-        Ok(st.revision)
+        Ok(Ok(st.revision))
+    }
+
+    /// Visits every live, non-tombstoned `session-*` entry at one atomic revision.
+    ///
+    /// Passes the session id (with `session-` stripped) and flat merged Meta object
+    /// without building a full snapshot. The callback runs under the projection lock
+    /// and must not re-enter [`NextMeta`].
+    pub fn visit(&self, mut f: impl FnMut(&str, &Map<String, Value>)) -> PortResult<u64> {
+        match self.try_visit(|id, meta| {
+            f(id, meta);
+            Ok::<(), std::convert::Infallible>(())
+        })? {
+            Ok(rev) => Ok(rev),
+            Err(never) => match never {},
+        }
     }
 
     /// Read the live header and its revision under one projection lock. The
@@ -797,6 +836,59 @@ mod tests {
             collect_since(&meta, last_rev - 1),
             Some((last_rev, BTreeMap::from([(last_id, Some(last_meta))])))
         );
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn try_visit_and_try_visit_since_stop_immediately_on_error() {
+        let (runtime, server_task) = make_runtime();
+        let (_key, shared) = make_shared(runtime, "ws-next-try-visit", 0);
+        let meta = NextMeta::from_shared(shared.clone(), CancellationToken::new());
+        let base_rev = {
+            let mut st = shared.state.lock();
+            for i in 0..5 {
+                let doc_id = format!("session-s{i}");
+                set_doc(&mut st, &doc_id, true, json!({ "title": format!("S{i}") }));
+            }
+            st.revision
+        };
+        let mut full_seen = Vec::new();
+        let full_res = meta
+            .try_visit(|id, _| {
+                full_seen.push(id.to_owned());
+                if full_seen.len() == 2 {
+                    Err("stop")
+                } else {
+                    Ok(())
+                }
+            })
+            .expect("projection open");
+        assert_eq!(full_res, Err("stop"));
+        assert_eq!(full_seen.len(), 2);
+
+        {
+            let mut st = shared.state.lock();
+            let mut changed = std::collections::BTreeSet::new();
+            for i in 0..5 {
+                let doc_id = format!("session-s{i}");
+                set_doc(&mut st, &doc_id, true, json!({ "title": format!("U{i}") }));
+                changed.insert(doc_id);
+            }
+            st.advance_delta(&changed);
+        }
+        let mut delta_seen = Vec::new();
+        let delta_res = meta
+            .try_visit_since(base_rev, |id, _| {
+                delta_seen.push(id.to_owned());
+                if delta_seen.len() == 2 {
+                    Err("stop-delta")
+                } else {
+                    Ok(())
+                }
+            })
+            .expect("projection open");
+        assert_eq!(delta_res, Err("stop-delta"));
+        assert_eq!(delta_seen.len(), 2);
         server_task.abort();
     }
 }

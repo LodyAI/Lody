@@ -151,10 +151,13 @@ impl Host {
             events = Some(notices);
         }
         let source = self.capture(&request.query, &request.window).await?;
+        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+            return Err(Error::Closed);
+        }
         let (observation, reply) =
             lody_app_service::open(self.as_ref(), &source, CAPS, id, request.clone())?;
         let result = wire(reply)?;
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || self.cancel.is_cancelled() {
             return Err(Error::Closed);
         }
         let host = Arc::clone(self);
@@ -244,7 +247,12 @@ impl Task<'_> {
                         false
                     }
                     Some(Control::Refresh(id, req, reply)) => {
+                        if self.host.cancel.is_cancelled() {
+                            drop(reply.send(Err(Error::Closed)));
+                            return Ok(());
+                        }
                         let result = match self.reload().await {
+                            Ok(_) if self.host.cancel.is_cancelled() => Err(Error::Closed),
                             Ok(meta_rev) => self
                                 .observation
                                 .refresh(self.host, id, req)
@@ -255,6 +263,10 @@ impl Task<'_> {
                                 }),
                             Err(e) => Err(e),
                         };
+                        if self.host.cancel.is_cancelled() {
+                            drop(reply.send(Err(Error::Closed)));
+                            return Ok(());
+                        }
                         let err = result.as_ref().err().copied();
                         let keep_going = refresh_outcome(reply.send(result).is_err(), err)?;
                         if !keep_going {
@@ -304,7 +316,13 @@ impl Task<'_> {
             if !refresh_view {
                 continue;
             }
+            if self.host.cancel.is_cancelled() {
+                return Ok(());
+            }
             *revision = self.reload().await?;
+            if self.host.cancel.is_cancelled() {
+                return Ok(());
+            }
             self.observation.changed();
             if let Some(notice) = self.observation.poll(self.host)? {
                 if self.host.cancel.is_cancelled() {

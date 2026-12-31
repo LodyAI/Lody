@@ -3,7 +3,7 @@ import { errorMessage } from './helpers'
 import { isPermissionError } from './send-mode'
 
 export const NEAR_BOTTOM_THRESHOLD_PX = 56
-export const MAX_HISTORY_CATCH_UP_ATTEMPTS = 4
+export const MAX_HISTORY_CATCH_UP_ATTEMPTS = 8
 
 export type ListPageStepResult = {
   readonly page: Page

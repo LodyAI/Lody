@@ -14,6 +14,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Weak},
 };
+use tokio_util::sync::CancellationToken;
 
 /// Only the two edges that were actually delivered are kept. The connection
 /// owns these tokens. A different window, projection, direction or revision
@@ -120,6 +121,7 @@ impl ListRegistry {
         if let Some(live) = entry.upgrade()
             && live.owner == *owner
             && live.source.same_source(meta)
+            && live.readers.is_active()
         {
             return live;
         }
@@ -127,9 +129,57 @@ impl ListRegistry {
             owner: owner.clone(),
             source: meta.clone(),
             state: Mutex::default(),
+            readers: ReaderGroup::default(),
         });
         *entry = Arc::downgrade(&index);
         index
+    }
+}
+
+struct ReaderGroup<T>(Mutex<Option<Vec<Weak<T>>>>);
+
+impl<T> Default for ReaderGroup<T> {
+    fn default() -> Self {
+        Self(Mutex::new(Some(Vec::new())))
+    }
+}
+
+impl<T> ReaderGroup<T> {
+    fn is_active(&self) -> bool {
+        self.0.lock().is_some()
+    }
+
+    fn register(&self, member: &Arc<T>) -> bool {
+        let mut guard = self.0.lock();
+        let Some(list) = guard.as_mut() else {
+            return false;
+        };
+        list.retain(|weak| weak.strong_count() > 0);
+        if !list
+            .iter()
+            .any(|weak| weak.upgrade().is_some_and(|cur| Arc::ptr_eq(&cur, member)))
+        {
+            list.push(Arc::downgrade(member));
+        }
+        true
+    }
+
+    fn unregister(&self, member: &Arc<T>) {
+        let mut guard = self.0.lock();
+        let Some(list) = guard.as_mut() else {
+            return;
+        };
+        list.retain(|weak| weak.upgrade().is_some_and(|cur| !Arc::ptr_eq(&cur, member)));
+    }
+
+    fn revoke(&self) -> Vec<Arc<T>> {
+        self.0
+            .lock()
+            .take()
+            .into_iter()
+            .flatten()
+            .filter_map(|weak| weak.upgrade())
+            .collect()
     }
 }
 
@@ -173,6 +223,24 @@ pub(super) struct ListIndex {
     // the first window never cancels the other readers.
     source: NextMeta,
     state: Mutex<IndexState>,
+    readers: ReaderGroup<Host>,
+}
+
+impl ListIndex {
+    pub(super) fn register(&self, host: &Arc<Host>) -> bool {
+        self.readers.register(host)
+    }
+
+    pub(super) fn unregister(&self, host: &Arc<Host>) {
+        self.readers.unregister(host);
+    }
+
+    pub(super) fn revoke_readers(&self) {
+        // Release the member lock before calling `Host::revoke()` on siblings.
+        for host in self.readers.revoke() {
+            host.revoke();
+        }
+    }
 }
 
 fn log_list_index(
@@ -194,13 +262,44 @@ fn log_list_index(
     );
 }
 
+fn check_cancelled(cancel: &CancellationToken) -> Result<(), Error> {
+    if cancel.is_cancelled() {
+        Err(Error::Closed)
+    } else {
+        Ok(())
+    }
+}
+
+/// Applies a validated snapshot or delta without mutating the shared `Catalog`
+/// if the caller was cancelled before commit.
+fn apply_sync(
+    catalog: &mut list::Catalog,
+    is_full_rebuild: bool,
+    through: u64,
+    batch: Vec<(String, Option<list::ProjectedRow>)>,
+    cancel: &CancellationToken,
+) -> Result<usize, Error> {
+    check_cancelled(cancel)?;
+    if is_full_rebuild {
+        let mut rebuilt = list::Catalog::default();
+        let changed = rebuilt.advance_with_children(through, batch);
+        check_cancelled(cancel)?;
+        *catalog = rebuilt;
+        Ok(changed)
+    } else {
+        Ok(catalog.advance_with_children(through, batch))
+    }
+}
+
 impl ListIndex {
     fn sync_locked(
         &self,
         catalog: &mut list::Catalog,
         meta: &NextMeta,
         allow_rebuild: bool,
+        cancel: &CancellationToken,
     ) -> Result<(bool, usize, usize), Error> {
+        check_cancelled(cancel)?;
         let project = |id: &str, m: &serde_json::Map<String, serde_json::Value>| {
             if !list::visible(id, m, &self.owner.user.0, &self.owner.machine.0) {
                 return None;
@@ -211,41 +310,47 @@ impl ListIndex {
         let mut visited = 0usize;
         let delta = match catalog.through {
             Some(cut) => meta
-                .visit_since(cut, |id, m| {
+                .try_visit_since(cut, |id, m| {
+                    check_cancelled(cancel)?;
                     visited += 1;
                     batch.push((id.to_owned(), m.and_then(|m| project(id, m))));
+                    Ok(())
                 })
-                .map_err(port)?,
+                .map_err(port)??,
             None => None,
         };
+        let is_full_rebuild = delta.is_none();
         let through = match delta {
             Some(cut) => cut,
             None => {
                 if !allow_rebuild {
                     return Err(Error::Stale);
                 }
-                let cut = meta
-                    .visit(|id, m| {
-                        visited += 1;
-                        if let Some(row) = project(id, m) {
-                            batch.push((id.to_owned(), Some(row)));
-                        }
-                    })
-                    .map_err(port)?;
-                // Discard missed deletions only after a successful snapshot.
-                *catalog = list::Catalog::default();
-                cut
+                meta.try_visit(|id, m| {
+                    check_cancelled(cancel)?;
+                    visited += 1;
+                    if let Some(row) = project(id, m) {
+                        batch.push((id.to_owned(), Some(row)));
+                    }
+                    Ok(())
+                })
+                .map_err(port)??
             }
         };
-        let changed = catalog.advance_with_children(through, batch);
-        Ok((delta.is_none(), visited, changed))
+        // Swap only after a complete, uncancelled snapshot or delta; never install partial state.
+        let changed = apply_sync(catalog, is_full_rebuild, through, batch, cancel)?;
+        Ok((is_full_rebuild, visited, changed))
     }
 
     /// Reads workspace-wide unread/waiting counts from the same incremental
     /// Catalog as session lists, keeping revision stable while counts match.
-    fn badge(&self, meta: &NextMeta) -> Result<Frame, Error> {
+    fn badge(&self, meta: &NextMeta, cancel: &CancellationToken) -> Result<Frame, Error> {
         let mut state = self.state.lock();
-        let (rebuild, visited, changed) = self.sync_locked(&mut state.catalog, meta, true)?;
+        // Re-check cancellation after acquiring the shared lock so a queued window
+        // that closed while waiting does not trigger rebuilds or harm sibling windows.
+        check_cancelled(cancel)?;
+        let (rebuild, visited, changed) =
+            self.sync_locked(&mut state.catalog, meta, true, cancel)?;
         if rebuild || visited != 0 {
             // Record the real rebuild cost here so callers running `badge()` before
             // the first `page()` do not lose the initial `rebuild = true` telemetry.
@@ -266,13 +371,16 @@ impl ListIndex {
         parent_id: &str,
         after: Option<(u64, &str)>,
         limit: usize,
+        cancel: &CancellationToken,
     ) -> Result<(u64, Vec<list::ChildEntry>, bool), Error> {
         let mut state = self.state.lock();
+        check_cancelled(cancel)?;
         let (rebuild, visited, changed) =
-            self.sync_locked(&mut state.catalog, meta, after.is_none())?;
+            self.sync_locked(&mut state.catalog, meta, after.is_none(), cancel)?;
         if rebuild || visited != 0 {
             log_list_index(true, rebuild, visited, changed, 0, state.catalog.len());
         }
+        check_cancelled(cancel)?;
         state.catalog.children_page(parent_id, after, limit)
     }
 
@@ -285,6 +393,7 @@ impl ListIndex {
         seek: Option<(u64, Anchor)>,
         reverse: bool,
         limit: usize,
+        cancel: &CancellationToken,
     ) -> Result<Frame, Error> {
         let Query::Sessions {
             filter,
@@ -296,11 +405,19 @@ impl ListIndex {
             return Err(Error::InvalidRequest);
         };
         let mut state = self.state.lock();
+        check_cancelled(cancel)?;
         // A cursor seek fails stale immediately when the delta log wraps instead
         // of triggering an O(N) rebuild before rejecting the old anchor.
         let (rebuild, visited, changed) =
-            self.sync_locked(&mut state.catalog, meta, seek.is_none())?;
+            self.sync_locked(&mut state.catalog, meta, seek.is_none(), cancel)?;
+        if cancel.is_cancelled() {
+            if rebuild || visited != 0 {
+                log_list_index(true, rebuild, visited, changed, 0, state.catalog.len());
+            }
+            return Err(Error::Closed);
+        }
         let (view, examined) = state.catalog.select(filter, sort, group)?;
+        check_cancelled(cancel)?;
         let revision = view.revision;
         log_list_index(false, rebuild, visited, changed, examined, view.rows.len());
         let anchor = match &seek {
@@ -445,10 +562,8 @@ impl Host {
                 let cache = self.list_index.lock().clone().ok_or(Error::Closed)?;
                 let cancel = self.cancel.clone();
                 tokio::task::spawn_blocking(move || {
-                    if cancel.is_cancelled() {
-                        return Err(Error::Closed);
-                    }
-                    cache.badge(&meta)
+                    check_cancelled(&cancel)?;
+                    cache.badge(&meta, &cancel)
                 })
                 .await
                 .map_err(|_| Error::Busy)??
@@ -479,10 +594,8 @@ impl Host {
                 let cache = self.list_index.lock().clone().ok_or(Error::Closed)?;
                 let cancel = self.cancel.clone();
                 tokio::task::spawn_blocking(move || {
-                    if cancel.is_cancelled() {
-                        return Err(Error::Closed);
-                    }
-                    cache.page(&meta, query, seek, reverse, limit)
+                    check_cancelled(&cancel)?;
+                    cache.page(&meta, query, seek, reverse, limit, &cancel)
                 })
                 .await
                 .map_err(|_| Error::Busy)??
@@ -1205,5 +1318,114 @@ mod tests {
             ),
             Error::InvalidRequest
         );
+    }
+
+    #[test]
+    fn cancelled_sync_preserves_existing_shared_catalog_state() {
+        let mut catalog = list::Catalog::default();
+        let make_row = |id: &str, title: &str, unread: bool| {
+            let mut m = serde_json::Map::new();
+            m.insert("userId".into(), serde_json::json!("local:owner"));
+            m.insert("machineId".into(), serde_json::json!("m-1"));
+            m.insert("historyBackend".into(), serde_json::json!("roost"));
+            m.insert("title".into(), serde_json::json!(title));
+            m.insert("createdAt".into(), serde_json::json!(100));
+            m.insert(
+                "lastMessageAt".into(),
+                serde_json::json!(if unread { 200 } else { 100 }),
+            );
+            m.insert("lastReadAt".into(), serde_json::json!(100));
+            if unread {
+                m.insert("unreadMessageAt".into(), serde_json::json!(200));
+            }
+            (id.to_owned(), list::ProjectedRow::from_meta(id, &m))
+        };
+
+        let live = CancellationToken::new();
+        let changed = apply_sync(
+            &mut catalog,
+            true,
+            1,
+            vec![make_row("s-old", "Old", true)],
+            &live,
+        )
+        .expect("initial snapshot");
+        assert_eq!(changed, 1);
+        assert_eq!(catalog.through, Some(1));
+        assert_eq!(catalog.badge(), (1, 0));
+        assert_eq!(catalog.len(), 1);
+
+        // A cancelled full rebuild or delta must return Closed without corrupting the shared catalog.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            apply_sync(
+                &mut catalog,
+                true,
+                2,
+                vec![make_row("s-new", "New", false)],
+                &cancelled,
+            ),
+            Err(Error::Closed)
+        );
+        assert_eq!(catalog.through, Some(1));
+        assert_eq!(catalog.badge(), (1, 0));
+        assert_eq!(catalog.len(), 1);
+
+        assert_eq!(
+            apply_sync(
+                &mut catalog,
+                false,
+                2,
+                vec![("s-old".to_owned(), None)],
+                &cancelled,
+            ),
+            Err(Error::Closed)
+        );
+        assert_eq!(catalog.through, Some(1));
+        assert_eq!(catalog.badge(), (1, 0));
+        assert_eq!(catalog.len(), 1);
+
+        // An uncancelled rebuild cleanly replaces the snapshot.
+        let replaced = apply_sync(
+            &mut catalog,
+            true,
+            2,
+            vec![make_row("s-new", "New", false)],
+            &live,
+        )
+        .expect("uncancelled rebuild");
+        assert_eq!(replaced, 1);
+        assert_eq!(catalog.through, Some(2));
+        assert_eq!(catalog.badge(), (0, 0));
+        assert_eq!(catalog.len(), 1);
+    }
+
+    #[test]
+    fn reader_group_revokes_once_rejects_late_joiners_and_prunes_closed_members() {
+        let group: ReaderGroup<u8> = ReaderGroup::default();
+        let h1 = Arc::new(1u8);
+        let h2 = Arc::new(2u8);
+        let h3 = Arc::new(3u8);
+        let ephemeral = Arc::new(4u8);
+
+        assert!(group.is_active());
+        assert!(group.register(&h1));
+        assert!(group.register(&h2));
+        assert!(group.register(&ephemeral));
+        drop(ephemeral);
+
+        // Unregistering one closed window prunes dead entries and never retires the group.
+        group.unregister(&h1);
+        assert!(group.is_active());
+        assert!(group.register(&h1));
+        assert!(group.register(&h1));
+
+        // Revocation detaches the entire group once and permanently blocks new admissions.
+        let revoked = group.revoke();
+        assert_eq!(revoked.len(), 2);
+        assert!(!group.is_active());
+        assert!(!group.register(&h3));
+        assert!(group.revoke().is_empty());
     }
 }

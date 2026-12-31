@@ -2223,10 +2223,14 @@ async fn advance_index_step_fails_fast_on_oversized_single_event_without_fence_o
         st.push_turn(user_turn(&hex_tid(1), &owner, "u-1", "handled", "m-1"));
         let base_cursor = st.max_cursor();
         let targets: Vec<String> = (100..100 + SUPERSEDE_COUNT).map(hex_tid).collect();
+        let parents: Vec<Value> = targets
+            .iter()
+            .map(|id| json!({ "id": id, "hash": "f".repeat(64) }))
+            .collect();
         st.push_turn(json!({
             "turn_id": hex_tid(2),
             "owner": owner,
-            "parents": [],
+            "parents": parents,
             "next_seq": 1,
             "sealed": true,
             "body_verified": true,
@@ -2354,12 +2358,16 @@ async fn advance_index_step_recovers_safely_after_mid_chunk_fence_interruption()
         let mut st = state.lock();
         let mut targets: Vec<String> = vec![t_del.clone()];
         targets.extend((100..99 + SUPERSEDE_COUNT).map(hex_tid));
+        let parents: Vec<Value> = targets
+            .iter()
+            .map(|id| json!({ "id": id, "hash": "f".repeat(64) }))
+            .collect();
         // Place the >500-key supersession at cursor 1 so chunk 0 lays the
         // `rebuilding: true` fence on CAS #1 and chunk 1 fails on CAS #2.
         st.push_turn(json!({
             "turn_id": t_sup,
             "owner": owner,
-            "parents": [{ "id": t_del, "hash": "f".repeat(64) }],
+            "parents": parents,
             "next_seq": 1,
             "sealed": true,
             "body_verified": true,

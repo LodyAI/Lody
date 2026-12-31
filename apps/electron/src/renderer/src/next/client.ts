@@ -33,6 +33,7 @@ import { attachmentsApi, type AttachmentDescriptor } from './attachment-api'
 import { sanitizeQuotesForWire, type Quote } from './quotes'
 import type { ConnectionState, ConnectionStatus } from './connection-status'
 import { fetchDiagnosticsSummary } from './diagnostics-api'
+import { applyPageAppend, type PageAppend } from './append-page'
 
 export type BadgeRowDetail = {
   kind: 'badge'
@@ -71,7 +72,7 @@ export type Page = {
 }
 type Position = 'tail' | { anchor: string } | { before: string } | { after: string }
 type Call = { id: number }
-type View = { page: (page: Page) => void; error: (error: Error) => void }
+type View = { page: (page: Page) => void; error: (error: Error) => void; last?: Page }
 type Notice = { params?: { watchId?: number } }
 type Incoming = {
   scopeId: number
@@ -80,7 +81,13 @@ type Incoming = {
   watchId?: number
   error?: string
 }
-type Applied = { page?: Page; ack?: unknown; refresh?: Call; invalidated?: boolean }
+type Applied = {
+  page?: Page
+  append?: PageAppend
+  ack?: unknown
+  refresh?: Call
+  invalidated?: boolean
+}
 type Access = {
   scopeId: number
   workspaceId: string
@@ -233,7 +240,10 @@ export async function connect(
     if (normalized === 'revoked') revoked.abort()
     const sealed = attempt ? attempt.disconnect(attempt.generation, normalized) : true
     dispose()
-    if (attached && sealed) onDisconnect(normalized === 'revoked' ? 'revoked' : 'lost')
+    // Deliver explicit revocation even while the current valid generation is still attaching.
+    if (sealed && (attached || normalized === 'revoked')) {
+      onDisconnect(normalized === 'revoked' ? 'revoked' : 'lost')
+    }
   }
   function waitOrCancel(ms: number): Promise<void> {
     if (closed) return Promise.reject(new BridgePortClosedError('closed'))
@@ -325,7 +335,12 @@ export async function connect(
         grant = await invoke<Access>('nextAttach', {})
         break
       } catch (error) {
-        if (asError(error).message !== 'busy') throw error
+        const code = asError(error).message
+        if (code === 'unauthorized') {
+          disconnect('revoked')
+          throw error
+        }
+        if (code !== 'busy') throw error
       }
     }
     if (!grant) throw new Error('Workspace not ready')
@@ -339,7 +354,9 @@ export async function connect(
     )
     attached = true
   } catch (error) {
-    attempt?.disconnect(attempt.generation, 'failed')
+    if (!revoked.signal.aborted) {
+      attempt?.disconnect(attempt.generation, 'failed')
+    }
     dispose()
     throw error
   }
@@ -394,6 +411,7 @@ export async function connect(
     if (!view || closed) return
     const page = await receive(request)
     if (closed || cancelled?.() || views.get(id) !== view) return
+    view.last = page
     view.page(page)
     if (closed || cancelled?.() || views.get(id) !== view) return
     await invoke('nextReady', { workspaceId, watchId: id })
@@ -414,7 +432,17 @@ export async function connect(
       if (id === undefined || !view || closed || views.get(id) !== view) return
       if (applied.refresh) await publish(id, applied.refresh)
       if (closed || views.get(id) !== view) return
-      if (applied.page) view.page(applied.page)
+      if (applied.page !== undefined && applied.append !== undefined) {
+        throw new Error('gap')
+      }
+      if (applied.page !== undefined) {
+        view.last = applied.page
+        view.page(applied.page)
+      } else if (applied.append !== undefined) {
+        const next = applyPageAppend(view.last, applied.append)
+        view.last = next
+        view.page(next)
+      }
       if (closed || views.get(id) !== view) return
       if (applied.ack) await call('nextAck', applied.ack)
     } catch (error) {

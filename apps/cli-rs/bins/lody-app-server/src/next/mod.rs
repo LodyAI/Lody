@@ -166,6 +166,10 @@ impl Connection {
         #[cfg(feature = "connected")]
         self.cloud.clear();
         if let Some(host) = self.host.get() {
+            let cache = host.list_index.lock().clone();
+            if let Some(cache) = cache {
+                cache.unregister(host);
+            }
             host.release_views();
         }
     }
@@ -210,8 +214,12 @@ impl Connection {
                             saves: save::SaveSessions::default(),
                             terminals: terminal::TerminalState::default(),
                             provider_auth: provider::Auth::default(),
-                            list_index: Mutex::new(Some(lists)),
+                            list_index: Mutex::new(Some(Arc::clone(&lists))),
                         });
+                        if !lists.register(&host) {
+                            host.revoke();
+                            return Err(Error::Unauthorized);
+                        }
                         host.verify().await?;
                         Ok::<_, Error>(host)
                     })
@@ -365,14 +373,30 @@ impl Host {
         }
     }
 
+    fn revoke_owner_group(&self) {
+        let cache = self.list_index.lock().clone();
+        if let Some(cache) = cache {
+            cache.revoke_readers();
+        }
+        self.revoke();
+    }
+
     async fn verify(&self) -> Result<(), Error> {
         if self.cancel.is_cancelled() {
             return Err(Error::Closed);
         }
-        match Owner::resolve(&self.server).await {
+        let resolved = Owner::resolve(&self.server).await;
+        if self.cancel.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        match resolved {
             Ok(owner) if owner == self.owner => Ok(()),
             Err(e @ (Error::Busy | Error::Unconfirmed)) => Err(e),
-            _ => {
+            Ok(_) | Err(Error::Unauthorized) => {
+                self.revoke_owner_group();
+                Err(Error::Unauthorized)
+            }
+            Err(_) => {
                 self.revoke();
                 Err(Error::Unauthorized)
             }

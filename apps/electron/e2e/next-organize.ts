@@ -14,6 +14,7 @@ const wait = { timeout: 15000 }
 export async function verifyNextOrganize(first: Page) {
   const composer = first.getByTestId('next-input')
   const originalDraft = await composer.inputValue()
+  const largeRow = first.locator('[data-testid="next-session"][data-session-id="next-large"]')
   const more = first.getByTestId('next-tool-more')
   const dialog = first.getByTestId('next-workspace-tool')
 
@@ -29,19 +30,22 @@ export async function verifyNextOrganize(first: Page) {
   const relatedEmpty = panel.getByTestId('next-organize-related-empty')
   await expect(relatedList.or(relatedEmpty)).toBeVisible(wait)
 
-  // Single-session markRead succeeds on the owned root conversation.
+  // The `--find` fixture seeds `next-large` as quiet (`unreadMessageAt: null`).
+  await expect(largeRow).toHaveAttribute('data-unread', 'false', wait)
+
+  // Single-session markRead succeeds on the owned root conversation and stays read.
   const notice = panel.getByTestId('next-organize-notice')
   await panel.getByTestId('next-organize-mark-read').click()
   await expect(notice).toHaveAttribute('data-tone', 'ok', wait)
+  await expect(largeRow).toHaveAttribute('data-unread', 'false', wait)
 
-  // Clear the previous notice via refresh before asserting markUnread's own outcome
-  // (succeeds on non-quiet sessions or reports explicit unsupported/invalidRequest).
+  // Clear the previous notice via refresh, then verify quiet markUnread lifts the
+  // unread watermark atomically and flips the sidebar row to unread.
   await panel.getByTestId('next-organize-refresh').click()
   await expect(notice).toHaveCount(0, wait)
   await panel.getByTestId('next-organize-mark-unread').click()
-  await expect(notice).toBeVisible(wait)
-  const unreadTone = await notice.getAttribute('data-tone')
-  expect(['ok', 'warn', 'error']).toContain(unreadTone)
+  await expect(notice).toHaveAttribute('data-tone', 'ok', wait)
+  await expect(largeRow).toHaveAttribute('data-unread', 'true', wait)
 
   // Batch bounds reject >20 IDs before sending.
   const batchIds = panel.getByTestId('next-organize-batch-ids')
@@ -72,6 +76,7 @@ export async function verifyNextOrganize(first: Page) {
   const missingRow = panel.getByTestId('next-organize-batch-row').filter({ hasText: missingId })
   await expect(missingRow).toHaveAttribute('data-ok', 'false')
   await expect(missingRow).toHaveAttribute('data-error', 'unauthorized')
+  await expect(largeRow).toHaveAttribute('data-unread', 'false', wait)
 
   // Keeping failed items only preserves the retryable target without losing input.
   await panel.getByTestId('next-organize-batch-keep-failed').click()

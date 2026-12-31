@@ -255,6 +255,7 @@ async function main(): Promise<void> {
         historyBackend: 'roost',
         latestUserMsgId: lastUserId,
         lastHandledUserMsgId: lastUserId,
+        ...(mode === '--find' ? { unreadMessageAt: null } : {}),
         project: projectMeta,
       });
 

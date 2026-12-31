@@ -16,12 +16,31 @@
 //! Browser Wasm bridge over `lody-client-sdk` for the experimental T1 path.
 
 use lody_app_protocol::next::{
-    Call, Capabilities, ClientRole, Error, MESSAGE_BYTES, Notice, Page, ScopeId, encode,
+    Call, Capabilities, ClientRole, Error, MESSAGE_BYTES, Notice, Page, PageInfo, Revision,
+    ScopeId, encode,
 };
 use lody_client_sdk::transport::{DisconnectReason, Phase, Transport};
-use lody_client_sdk::window::{Completion, Effect, WindowClient};
+use lody_client_sdk::window::{Completion, Delivery, Effect, WindowClient};
 use serde::Serialize;
 use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppendRow<'a> {
+    id: &'a str,
+    version: Revision,
+    offset: u32,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppendOutcome<'a> {
+    base: Revision,
+    revision: Revision,
+    info: &'a PageInfo,
+    rows: Vec<AppendRow<'a>>,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +49,8 @@ struct NoticeOutcome<'a> {
     watch_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     page: Option<&'a Page>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    append: Option<AppendOutcome<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ack: Option<Notice>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,6 +64,7 @@ impl NoticeOutcome<'_> {
         Self {
             watch_id: None,
             page: None,
+            append: None,
             ack: None,
             refresh: None,
             invalidated: None,
@@ -89,23 +111,58 @@ impl Client {
     }
 
     fn notice(&mut self, json: &str) -> Result<String, Error> {
-        let mut outcome = NoticeOutcome::empty();
-        match self.0.notice(json.as_bytes())? {
-            Effect::Duplicate => {}
-            Effect::Invalidated(matched) => outcome.invalidated = Some(matched),
-            Effect::Applied { ack, .. } => {
-                outcome.watch_id = Some(ack.watch_id.0);
-                outcome.page = Some(self.0.take_page(ack.watch_id.0)?);
-                outcome.ack = Some(Notice::Ack(ack));
+        let mut watch_id = None;
+        let result = (|| -> Result<String, Error> {
+            let mut outcome = NoticeOutcome::empty();
+            let taken = match self.0.notice(json.as_bytes())? {
+                Effect::Duplicate => None,
+                Effect::Invalidated(matched) => {
+                    outcome.invalidated = Some(matched);
+                    None
+                }
+                Effect::Refresh { watch_id: id, call } => {
+                    watch_id = Some(id.0);
+                    outcome.watch_id = Some(id.0);
+                    outcome.refresh = Some(call);
+                    None
+                }
+                Effect::Applied { ack, .. } => {
+                    watch_id = Some(ack.watch_id.0);
+                    outcome.watch_id = Some(ack.watch_id.0);
+                    let taken = self.0.take(ack.watch_id.0)?;
+                    outcome.ack = Some(Notice::Ack(ack));
+                    taken
+                }
+            };
+            match taken.as_ref() {
+                Some(Delivery::Replace(page)) => outcome.page = Some(page),
+                Some(Delivery::Append {
+                    base,
+                    revision,
+                    info,
+                    rows,
+                }) => {
+                    outcome.append = Some(AppendOutcome {
+                        base: *base,
+                        revision: *revision,
+                        info,
+                        rows: rows
+                            .iter()
+                            .map(|row| AppendRow {
+                                id: &row.id.0,
+                                version: row.version,
+                                offset: row.offset,
+                                text: &row.text,
+                            })
+                            .collect(),
+                    });
+                }
+                None => {}
             }
-            Effect::Refresh { watch_id, call } => {
-                outcome.watch_id = Some(watch_id.0);
-                outcome.refresh = Some(call);
-            }
-        }
-        let result = encode_json(&outcome);
+            encode_json(&outcome)
+        })();
         if result.is_err()
-            && let Some(id) = outcome.watch_id
+            && let Some(id) = watch_id
         {
             self.0.close(id);
         }
@@ -415,17 +472,57 @@ mod tests {
         let applied: serde_json::Value =
             serde_json::from_str(&client.notice(&patch).unwrap()).unwrap();
         assert_eq!(applied["watchId"], watch_id);
-        assert_eq!(applied["page"]["items"][0]["body"], "好的");
+        assert!(applied.get("page").is_none());
+        assert_eq!(
+            applied["append"],
+            serde_json::json!({
+                "base": 1,
+                "revision": 2,
+                "info": page(2, "好的").info,
+                "rows": [{ "id": "m1", "version": 2, "offset": 3, "text": "的" }],
+            })
+        );
         assert_eq!(applied["ack"]["method"], "view/ack");
         assert_eq!(applied["ack"]["params"]["seenSeq"], 1);
 
         // Duplicate notice yields an empty object without extra ack or refresh.
         assert_eq!(client.notice(&patch).unwrap(), "{}");
 
+        // Second multi-byte append carries only the new suffix at UTF-8 byte offset 6.
+        let patch2 = serde_json::to_string(&Notice::Changed(Changed {
+            watch_id: WatchId(watch_id),
+            seq: 2,
+            change: Change::Patch {
+                revision: Revision(3),
+                patch: Patch {
+                    base: Revision(2),
+                    append_text: AppendText {
+                        id: TurnId("m1".into()),
+                        field: Field::Body,
+                        offset: 6,
+                        text: "呀".into(),
+                    },
+                    meta: Meta {
+                        row_version: Revision(3),
+                        info: page(3, "好的呀").info,
+                    },
+                },
+            },
+        }))
+        .unwrap();
+        let applied2: serde_json::Value =
+            serde_json::from_str(&client.notice(&patch2).unwrap()).unwrap();
+        assert!(applied2.get("page").is_none());
+        assert_eq!(
+            applied2["append"]["rows"],
+            serde_json::json!([{ "id": "m1", "version": 3, "offset": 6, "text": "呀" }])
+        );
+        assert_eq!(applied2["ack"]["params"]["seenSeq"], 2);
+
         // Dirty triggers a single refresh request whose ID is tracked independently.
         let dirty = serde_json::to_string(&Notice::Changed(Changed {
             watch_id: WatchId(watch_id),
-            seq: 2,
+            seq: 3,
             change: Change::Dirty,
         }))
         .unwrap();
@@ -442,6 +539,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(refreshed, page(3, "新"));
+
+        // First patch after refresh still emits append (receive cleared unread).
+        let after_refresh = serde_json::to_string(&Notice::Changed(Changed {
+            watch_id: WatchId(watch_id),
+            seq: 4,
+            change: Change::Patch {
+                revision: Revision(4),
+                patch: Patch {
+                    base: Revision(3),
+                    append_text: AppendText {
+                        id: TurnId("m1".into()),
+                        field: Field::Body,
+                        offset: 3,
+                        text: "!".into(),
+                    },
+                    meta: Meta {
+                        row_version: Revision(4),
+                        info: page(4, "新!").info,
+                    },
+                },
+            },
+        }))
+        .unwrap();
+        let appended: serde_json::Value =
+            serde_json::from_str(&client.notice(&after_refresh).unwrap()).unwrap();
+        assert!(appended.get("page").is_none());
+        assert_eq!(
+            appended["append"]["rows"],
+            serde_json::json!([{ "id": "m1", "version": 4, "offset": 3, "text": "!" }])
+        );
 
         // Closing removes the watch so subsequent notices fail as Stale.
         client.close(watch_id);
@@ -687,6 +814,7 @@ mod tests {
         let applied: serde_json::Value =
             serde_json::from_str(&client.notice(&replace).unwrap()).unwrap();
         assert_eq!(applied["watchId"], watch_id);
+        assert!(applied.get("append").is_none());
         assert_eq!(applied["page"]["items"][0]["body"], "新页");
         assert_eq!(applied["ack"]["method"], "view/ack");
         assert_eq!(applied["ack"]["params"]["seenSeq"], 1);

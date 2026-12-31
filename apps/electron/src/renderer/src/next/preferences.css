@@ -85,3 +85,41 @@
   resize: vertical;
   box-sizing: border-box;
 }
+
+.nx-pref-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.nx-pref-label {
+  color: var(--nx-label-2);
+  font-size: 0.84rem;
+}
+
+.nx-pref-select {
+  min-width: 0;
+  padding: 6px 8px;
+  color: var(--nx-label);
+  background: var(--nx-bg-raised);
+  border: 1px solid var(--nx-separator-strong);
+  border-radius: var(--nx-radius-sm);
+  font: inherit;
+}
+
+.nx-pref-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--nx-label);
+  font-size: 0.88rem;
+  cursor: pointer;
+}
+
+.nx-pref-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
