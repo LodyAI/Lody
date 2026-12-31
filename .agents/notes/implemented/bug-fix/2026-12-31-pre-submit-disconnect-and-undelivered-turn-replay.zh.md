@@ -56,7 +56,9 @@ Translation: current
   3. 仅延迟首轮落盘无法解决第 $N \ge 2$ 轮投递前失败后的增量上下文丢失，且会影响首轮运行期间基于 `SessionMeta` 的活跃分叉源读取。
   4. 基于持久化历史流式折叠推导（在 `meta.lastHandledUserMsgId` 已存在且 `meta.lastFailedUserMsgId` 为空时以 $O(1)$
      直接跳过，并辅以有界的 $256 \times 64$ 内存 V2 `inserted` 集合覆盖入库后零事件崩溃）无需任何 schema 变更，
-     且能追溯修复磁盘上已落盘的空 `acpSessionId` 会话。
+     且能追溯修复此前失败原因非 `agent_no_output`（如 `acp_quota_exhausted`、`agent_disconnected`）的已落盘空
+     `acpSessionId` 会话。历史 `agent_no_output` 通知仍按已送达处理，因为持久化历史无法区分修复前的静默 `undefined`
+     返回与真实的上游静默完成。
 
 本记录与[凭据过期上下文恢复决策](2026-09-09-oauth-expiry-context-loss.zh.md)、
 [陈旧 ACP 替换的回合归属](2026-10-17-stale-acp-recovery-turn-ownership.zh.md)及

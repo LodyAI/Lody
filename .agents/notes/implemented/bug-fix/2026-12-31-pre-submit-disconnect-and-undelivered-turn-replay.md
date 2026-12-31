@@ -82,7 +82,11 @@ state machine with TLA-ts exposed four coupled defects:
      `meta.lastHandledUserMsgId` is set and `meta.lastFailedUserMsgId` is absent,
      supplemented by a bounded $256 \times 64$ in-memory V2 `inserted` set for
      zero-event post-insert crashes) requires zero schema changes and retroactively
-     repairs already-persisted empty ACP sessions.
+     repairs already-persisted empty ACP sessions whose prior failure was
+     non-`agent_no_output` (such as `acp_quota_exhausted` or `agent_disconnected`).
+     Historical `agent_no_output` notices remain treated as delivered because
+     durable history cannot distinguish pre-fix silent `undefined` returns from
+     genuine upstream silent completions.
 
 This complements the [expired-credential context decision](2026-09-09-oauth-expiry-context-loss.md),
 [stale-ACP turn ownership](2026-10-17-stale-acp-recovery-turn-ownership.md), and
