@@ -464,7 +464,7 @@ export class MachineAgentStore {
       case 'setup-retry': {
         const setup = this.setups()[id];
         if (!setup) return failure('not-found', 'This Agent is no longer being set up.');
-        const { failureCode: _failureCode, ...base } = setup;
+        const { failureCode: _failureCode, failureDetail: _failureDetail, ...base } = setup;
         writeMachineFlockRowToFlock(this.staging, {
           key: machineFlockKeys.providerSetup(id),
           value: { ...base, status: 'queued', attempt: setup.attempt + 1, updatedAt: now },
