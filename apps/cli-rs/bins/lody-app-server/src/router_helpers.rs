@@ -34,6 +34,10 @@ pub(crate) mod workspace_commands;
 pub(crate) mod cloud_commands;
 
 #[cfg(feature = "desktop-next")]
+#[path = "router_helpers_cloud_attach.rs"]
+pub(crate) mod cloud_attach;
+
+#[cfg(feature = "desktop-next")]
 #[path = "router_helpers_session.rs"]
 pub(crate) mod session_commands;
 

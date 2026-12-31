@@ -51,7 +51,9 @@ use lody_ports::{PortError, PortErrorKind};
 use lody_ports::{WorkspaceId, names_local_workspace};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "connected")]
+use serde_json::json;
 use std::sync::Arc;
 
 fn parse_validated<T: DeserializeOwned>(params: Value) -> Result<T, NextError> {

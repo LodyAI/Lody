@@ -732,6 +732,7 @@ impl Directory {
         let mut reply = json!({
             "workspaceId": workspace,
             "scopeId": scope.id,
+            "userId": login.owner.user.0,
             "readOnly": true,
             "items": items,
             "previousCursor": previous,

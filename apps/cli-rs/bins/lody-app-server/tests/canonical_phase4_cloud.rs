@@ -4,13 +4,18 @@
 use lody_app_protocol::cloud_commands::{
     ReconnectOutcome, WorkspaceAccessKind, WorkspaceReconnectResult, WorkspaceSelectResult,
 };
+use lody_app_protocol::next::{
+    MESSAGE_BYTES, Position, Query, SessionFilter, SessionGroup, SessionSort, Window,
+    WorkspaceAttachResult, WorkspaceDetachResult,
+};
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientRole, DaemonStartParams, InitializeParams, InitializeResult,
     InitializedNotification, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     METHOD_ADMISSION_DECIDE, METHOD_AUTH_CANCEL, METHOD_AUTH_RETRY, METHOD_AUTH_SIGN_OUT,
     METHOD_AUTH_START, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_LEDGER_AUDIT,
     METHOD_LEDGER_COMPARE, METHOD_MACHINE_RESOLVE_CONFLICTS, METHOD_PAIRING_START,
-    METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_RECONNECT, METHOD_WORKSPACE_SELECT, RequestId,
+    METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_CREATE,
+    METHOD_WORKSPACE_DETACH, METHOD_WORKSPACE_RECONNECT, METHOD_WORKSPACE_SELECT, RequestId,
     WireFrame, WireFrameKind, WireFrameReassembler, authorize_role_method, error_codes,
     is_canonical_ui_control_method, is_canonical_ui_method, split_into_wire_chunks,
 };
@@ -366,6 +371,32 @@ async fn phase41_all_12_cloud_e2ee_methods_validate_and_fail_honestly_over_uds()
         (METHOD_AUTH_CANCEL, json!({ "attemptId": "a1" })),
         (METHOD_AUTH_RETRY, json!({})),
         (METHOD_AUTH_SIGN_OUT, json!({ "scope": "currentAccount" })),
+        (METHOD_WORKSPACE_ATTACH, json!({ "workspaceId": "ws_cloud" })),
+        (
+            METHOD_VIEW_WATCH,
+            json!({
+                "query": Query::Sessions {
+                    workspace_id: lody_ports::WorkspaceId("ws_cloud".to_owned()),
+                    filter: SessionFilter::default(),
+                    sort: SessionSort::Updated,
+                    group: SessionGroup::None,
+                },
+                "window": Window { at: Position::Head, rows: 10, bytes: MESSAGE_BYTES },
+                "push": null,
+            }),
+        ),
+        (
+            METHOD_VIEW_READ,
+            json!({
+                "query": Query::Sessions {
+                    workspace_id: lody_ports::WorkspaceId("ws_cloud".to_owned()),
+                    filter: SessionFilter::default(),
+                    sort: SessionSort::Updated,
+                    group: SessionGroup::None,
+                },
+                "window": Window { at: Position::Head, rows: 10, bytes: MESSAGE_BYTES },
+            }),
+        ),
         (METHOD_WORKSPACE_SELECT, json!({ "workspaceId": "ws_cloud" })),
         (METHOD_WORKSPACE_RECONNECT, json!({ "workspaceId": "ws_cloud" })),
         (
@@ -427,6 +458,48 @@ async fn phase41_all_12_cloud_e2ee_methods_validate_and_fail_honestly_over_uds()
         let resp = ui.request(req_id(), method, params).await;
         assert_rpc_err(&resp, error_codes::UNAVAILABLE, "unsupported", method);
     }
+
+    // 4. Local workspace attach/detach remains completely unchanged (zero regression).
+    let missing_local = ui
+        .request(
+            req_id(),
+            METHOD_WORKSPACE_ATTACH,
+            json!({ "workspaceId": "lw_missing" }),
+        )
+        .await;
+    assert_rpc_err(
+        &missing_local,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "workspace/attach lw_missing",
+    );
+
+    let local_attach = ui
+        .request(
+            req_id(),
+            METHOD_WORKSPACE_ATTACH,
+            json!({ "workspaceId": "lw_p41" }),
+        )
+        .await;
+    assert!(local_attach.get("error").is_none(), "{local_attach}");
+    let attached: WorkspaceAttachResult =
+        serde_json::from_value(local_attach["result"].clone()).expect("attach result");
+    assert_eq!(attached.workspace_id.0, "lw_p41");
+    assert!(attached.capabilities.page_replace);
+    assert_eq!(attached.capabilities.view_delta, Some(1));
+    assert!(attached.capabilities.range_read);
+
+    let local_detach = ui
+        .request(
+            req_id(),
+            METHOD_WORKSPACE_DETACH,
+            json!({ "scopeId": attached.scope_id }),
+        )
+        .await;
+    assert!(local_detach.get("error").is_none(), "{local_detach}");
+    let detached: WorkspaceDetachResult =
+        serde_json::from_value(local_detach["result"].clone()).expect("detach result");
+    assert!(detached.detached);
 
     ui.close().await;
     server.shutdown().await;

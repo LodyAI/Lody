@@ -200,6 +200,8 @@ pub(crate) struct ConnectionSubscriptions {
     #[cfg(feature = "desktop-next")]
     arrivals: parking_lot::Mutex<ArrivalState>,
     #[cfg(feature = "desktop-next")]
+    pub(crate) cloud_scopes: crate::router_helpers::cloud_attach::CloudScopeRegistry,
+    #[cfg(feature = "desktop-next")]
     pub(crate) surface: parking_lot::Mutex<crate::router_helpers::ext_commands::SurfaceVisibilityState>,
     #[cfg(feature = "desktop-next")]
     pub(crate) lifecycle_user: std::sync::OnceLock<Arc<()>>,
@@ -214,6 +216,8 @@ impl ConnectionSubscriptions {
             next: crate::next::Connection::default(),
             #[cfg(feature = "desktop-next")]
             arrivals: parking_lot::Mutex::default(),
+            #[cfg(feature = "desktop-next")]
+            cloud_scopes: crate::router_helpers::cloud_attach::CloudScopeRegistry::default(),
             #[cfg(feature = "desktop-next")]
             surface: parking_lot::Mutex::default(),
             #[cfg(feature = "desktop-next")]
@@ -333,6 +337,8 @@ impl ConnectionSubscriptions {
         }
         #[cfg(feature = "desktop-next")]
         self.next.close();
+        #[cfg(feature = "desktop-next")]
+        self.cloud_scopes.clear();
         #[cfg(feature = "desktop-next")]
         self.surface.lock().clear();
         if let Some(Some(window)) = self.desktop_window.get() {
@@ -1191,6 +1197,15 @@ impl ReadySessionContext {
                 else {
                     return;
                 };
+                if let Some(cloud_res) =
+                    crate::router_helpers::cloud_attach::try_attach_cloud(self, &parsed).await
+                {
+                    match cloud_res {
+                        Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
+                        Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                    }
+                    return;
+                }
                 let Some(window) = self.desktop_window() else {
                     self.send_next_err(&call, NextError::Unsupported, None, WirePriority::P1);
                     return;
@@ -1234,6 +1249,20 @@ impl ReadySessionContext {
                 else {
                     return;
                 };
+                if let Some(cloud_res) =
+                    crate::router_helpers::cloud_attach::try_detach_cloud(self, parsed.scope_id)
+                        .await
+                {
+                    match cloud_res {
+                        Ok(detached) => self.send_next_ok(
+                            &call,
+                            WirePriority::P0,
+                            &WorkspaceDetachResult { detached },
+                        ),
+                        Err(err) => self.send_next_err(&call, err, None, WirePriority::P0),
+                    }
+                    return;
+                }
                 match self.subscriptions.next.detach_canonical(parsed.scope_id) {
                     Ok(detached) => self.send_next_ok(
                         &call,
@@ -1257,6 +1286,13 @@ impl ReadySessionContext {
                     self.subscriptions.finish_open(num_id);
                     return;
                 };
+                if let Some(Err(err)) =
+                    crate::router_helpers::cloud_attach::try_watch_cloud(self, &parsed)
+                {
+                    self.subscriptions.finish_open(num_id);
+                    self.send_next_err(&call, err, None, WirePriority::P1);
+                    return;
+                }
                 let open_cancel = next_cancel.unwrap_or_default();
                 let result = self
                     .subscriptions
@@ -1291,6 +1327,20 @@ impl ReadySessionContext {
                     return;
                 };
                 let read_cancel = next_cancel.unwrap_or_default();
+                if let Some(cloud_res) = crate::router_helpers::cloud_attach::try_read_cloud(
+                    self,
+                    &parsed,
+                    &read_cancel,
+                )
+                .await
+                {
+                    self.subscriptions.finish_read(num_id);
+                    match cloud_res {
+                        Ok(val) => self.send_next_ok(&call, WirePriority::P1, &val),
+                        Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                    }
+                    return;
+                }
                 let result = self
                     .subscriptions
                     .next
@@ -1746,7 +1796,7 @@ impl ReadySessionContext {
         drop(self.desktop_window());
     }
 
-    fn desktop_window(&self) -> Option<Arc<DesktopWindow>> {
+    pub(crate) fn desktop_window(&self) -> Option<Arc<DesktopWindow>> {
         self.subscriptions
             .open_desktop_window(&self.server.ports.client_port, self.desktop_event_sink())
     }
