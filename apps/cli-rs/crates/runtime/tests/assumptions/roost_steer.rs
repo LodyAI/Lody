@@ -360,8 +360,7 @@ async fn d17_roost_steer_boundaries_exited_acp_stale_turn_restart_and_loro_uncha
     hub.suspend_storage().await.expect("suspend hub");
     drop(hub);
 
-    let hub_pre_restart =
-        LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("reopen hub pre-restart");
+    let hub_pre_restart = reopen_hub(temp.path(), mid.clone()).await;
     hub_pre_restart
         .roost_upsert_raw_entry(
             &ws,
@@ -393,7 +392,7 @@ async fn d17_roost_steer_boundaries_exited_acp_stale_turn_restart_and_loro_uncha
         .expect("suspend pre-restart hub");
     drop(hub_pre_restart);
 
-    let hub2 = LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("reopen hub2");
+    let hub2 = reopen_hub(temp.path(), mid.clone()).await;
     let acp2 = Arc::new(RecordingAcpState::default());
     let (rt2_base, _, _) = build_recording_runtime(
         Arc::clone(&acp2),
@@ -429,7 +428,7 @@ async fn d17_roost_steer_boundaries_exited_acp_stale_turn_restart_and_loro_uncha
     drop(hub2);
 
     // Boot rt3 and fire Meta scan: handled steer must NOT replay again.
-    let hub3 = LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub3");
+    let hub3 = reopen_hub(temp.path(), mid).await;
     let acp3 = Arc::new(RecordingAcpState::default());
     let (rt3_base, _, _) = build_recording_runtime(
         Arc::clone(&acp3),

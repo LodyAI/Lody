@@ -291,8 +291,7 @@ public final class LodyLiveActivityPlugin: CAPPlugin, CAPBridgedPlugin {
         let authToken = call.getString("authToken")
         LodyLiveActivityPermissionActionStore.save(
             authToken: authToken,
-            convexSiteUrl: convexSiteUrl,
-            permissionActionsEnabled: call.getBool("permissionActionsEnabled") ?? false
+            convexSiteUrl: convexSiteUrl
         )
         Task { @MainActor in
             if #available(iOS 16.1, *) { LodyActivityPushTokens.shared.resume() }
@@ -375,16 +374,12 @@ public final class LodyLiveActivityPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         let agentLogoKind = raw["agentLogoKind"] as? String ?? "agent"
-        let permissionRequestId = raw["permissionRequestId"] as? String
-        let permissionCommand = raw["permissionCommand"] as? String
         let updatedAt = raw["updatedAt"] as? Double ?? 0
         let updatedAtLabel = raw["updatedAtLabel"] as? String ?? ""
         return LodyConversationLiveActivityAttributes.ConversationItem(
             id: id,
             status: status,
             statusLabel: statusLabel,
-            permissionRequestId: permissionRequestId,
-            permissionCommand: permissionCommand,
             agentLogoKind: agentLogoKind,
             agentLogoText: agentLogoText,
             title: title,

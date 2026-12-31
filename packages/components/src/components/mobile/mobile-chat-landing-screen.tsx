@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import { PanelLeft } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import * as stylex from '@stylexjs/stylex';
@@ -66,6 +67,7 @@ const styles = stylex.create({
     fontSize: themeFontSize['3xl'],
     lineHeight: themeLineHeight['3xl'],
     fontWeight: themeFontWeight.semibold,
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   composerBlock: {
@@ -93,6 +95,7 @@ const styles = stylex.create({
 
 export type MobileChatLandingScreenProps = {
   title: string;
+  topNotice?: ReactNode;
   contextSwitch?: ReactNode;
   composer: ReactNode;
   noMachineHint?: ReactNode;
@@ -102,12 +105,14 @@ export type MobileChatLandingScreenProps = {
 
 export function MobileChatLandingScreen({
   title,
+  topNotice,
   contextSwitch,
   composer,
   noMachineHint,
   agentConfigHint,
   onOpenMobileDrawer,
 }: MobileChatLandingScreenProps) {
+  const { t } = useTranslation();
   return (
     <div {...stylex.props(styles.root)}>
       <div {...stylex.props(styles.column)}>
@@ -120,13 +125,16 @@ export function MobileChatLandingScreen({
             onClick={onOpenMobileDrawer}
           >
             <PanelLeft className={stylex.props(styles.menuIcon).className} />
-            <span {...stylex.props(styles.visuallyHidden)}>Open sidebar</span>
+            <span {...stylex.props(styles.visuallyHidden)}>
+              {t('sidebar.mobile.open', 'Open sidebar')}
+            </span>
           </Button>
           <span {...stylex.props(styles.visuallyHidden)}>{title}</span>
         </div>
 
         <div {...stylex.props(styles.scroll)}>
           <div {...stylex.props(styles.content)}>
+            {topNotice}
             <h1 {...stylex.props(styles.title)}>{title}</h1>
             {contextSwitch}
             <div {...stylex.props(styles.composerBlock)}>

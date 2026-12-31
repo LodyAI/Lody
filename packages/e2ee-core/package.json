@@ -21,7 +21,7 @@
     "./adapters/browser-custody": "./src/adapters/browser-custody/index.ts"
   },
   "scripts": {
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsrs --noEmit --fast",
     "test": "vitest run",
     "format": "oxfmt 'src/**/*.ts' 'test/**/*.ts' 'scripts/**/*.ts'",
     "format:check": "oxfmt --check 'src/**/*.ts' 'test/**/*.ts' 'scripts/**/*.ts'",

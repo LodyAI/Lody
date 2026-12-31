@@ -2,7 +2,7 @@
 import { act, useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
-import { createStore, Provider } from 'jotai';
+import { createStore, getDefaultStore, Provider } from 'jotai';
 import { PlatformContext, type CloudApi } from '@lody/platform/react';
 import {
   getLodyMachinePresenceKey,
@@ -24,7 +24,7 @@ import {
 import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
 import { localCliStartingAtom, localProbeResultAtom } from '../src/atoms/local-probe';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
-import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
+import { setDuplicateMachineIdsAtom, setLodyPresenceStatesAtom } from '../src/atoms/presence';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
   useEnsureCloudMachineAwake,
@@ -40,6 +40,7 @@ import {
   MachineDetailPane,
   MachineProvidersSection,
 } from '../src/components/settings/machine-detail-pane';
+import { MachineExecutionApprovals } from '../src/components/settings/machine-execution-approvals';
 
 import { initI18n } from '../src/i18n';
 import { Tooltip } from '@lody/ui/tooltip';
@@ -190,20 +191,35 @@ describe('MachineDetailPane revoke machine access', () => {
     vi.restoreAllMocks();
   });
 
-  it('keeps the confirm dialog open when revoking fails', async () => {
-    const onRevokeCredentials = vi.fn(async () => {
-      throw new Error('auth expired');
-    });
+  it('warns only while two daemons share this machine ID', async () => {
+    const store = getDefaultStore();
+    await renderPane(async () => {});
+    expect(container!.textContent).not.toContain('Two computers are running Lody');
+    await act(async () => store.set(setDuplicateMachineIdsAtom, new Set([machine.id])));
+    expect(container!.textContent).toContain('Two computers are running Lody');
+    await act(async () => store.set(setDuplicateMachineIdsAtom, new Set<MachineId>()));
+    expect(container!.textContent).not.toContain('Two computers are running Lody');
+  });
+
+  it('closes the confirm dialog at once and allows another attempt after a failure', async () => {
+    let reject!: (error: Error) => void;
+    const onRevokeCredentials = vi.fn(
+      () =>
+        new Promise<void>((_, fail) => {
+          reject = fail;
+        })
+    );
     await renderPane(onRevokeCredentials);
 
     await click(findRevokeTrigger());
     const dialog = findConfirmDialog();
     await click(findConfirmButton(dialog));
 
-    await vi.waitFor(() => expect(onRevokeCredentials).toHaveBeenCalledTimes(1));
-    // The rejection must not close the dialog — the machine is still not revoked.
-    expect(document.body.querySelector('[role="alertdialog"]')).not.toBeNull();
-    expect(document.body.textContent).toContain('Revoke machine access?');
+    // The request has not answered yet.
+    await vi.waitFor(() => expect(document.body.querySelector('[role="alertdialog"]')).toBeNull());
+    expect(findRevokeTrigger().disabled).toBe(true);
+    await act(async () => reject(new Error('auth expired')));
+    expect(findRevokeTrigger().disabled).toBe(false);
   });
 
   it('removes an offline owned machine from the current workspace after confirmation', async () => {
@@ -1795,5 +1811,106 @@ describe('useEnsureCloudMachineAwake & useFlushPendingCloudMachineSendWakes', ()
       });
     });
     expect(actionCalls).toHaveLength(4);
+  });
+});
+
+describe('MachineExecutionApprovals', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    if (root) await act(async () => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    document.body.innerHTML = '';
+  });
+
+  it('approves awaiting commands, revokes approved items, and reports failures in an alert', async () => {
+    let awaiting = [
+      {
+        hash: 'hash-awaiting',
+        id: 'custom-agent',
+        kind: 'custom-acp' as const,
+        command: '/usr/local/bin/agent',
+        args: ['--serve'],
+        envNames: ['API_KEY'],
+      },
+    ];
+    let approved = [{ hash: 'hash-approved', id: 'approved-agent', kind: 'custom-acp' as const }];
+    let failRevoke = false;
+    const operations: Array<{ action: string; hash?: string }> = [];
+
+    const store = createStore();
+    store.set(runtimeAtom, {
+      contentMode: 'e2ee',
+      requestMachineAgentConfig: async (
+        _machineId: MachineId,
+        operation: { action: string; hash?: string }
+      ) => {
+        operations.push({ action: operation.action, hash: operation.hash });
+        if (operation.action === 'approvals') {
+          return { ok: true as const, approvals: { awaiting, approved } };
+        }
+        if (operation.action === 'approve' && operation.hash === 'hash-awaiting') {
+          awaiting = [];
+          approved = [
+            ...approved,
+            { hash: 'hash-awaiting', id: 'custom-agent', kind: 'custom-acp' as const },
+          ];
+          return { ok: true as const };
+        }
+        if (operation.action === 'revoke') {
+          if (failRevoke) {
+            return { ok: false as const, code: 'forbidden' as const, error: 'Not owner' };
+          }
+          approved = approved.filter((entry) => entry.hash !== operation.hash);
+          return { ok: true as const };
+        }
+        return { ok: true as const };
+      },
+    } as unknown as WorkspaceRuntime);
+
+    await act(async () => {
+      root?.render(
+        <Provider store={store}>
+          <MachineExecutionApprovals machineId={machine.id} />
+        </Provider>
+      );
+    });
+
+    const section = container?.querySelector('[data-testid="machine-execution-approvals"]');
+    expect(section).not.toBeNull();
+    expect(section?.querySelector('pre')?.textContent).toBe('/usr/local/bin/agent --serve');
+    expect(section?.textContent).toContain('API_KEY');
+    expect(section?.textContent).toContain('approved-agent');
+
+    const approveButton = [...(section?.querySelectorAll('button') ?? [])].find(
+      (btn) => btn.textContent?.trim() === 'Approve'
+    );
+    expect(approveButton).toBeDefined();
+    await click(approveButton!);
+
+    expect(operations).toContainEqual({ action: 'approve', hash: 'hash-awaiting' });
+    expect(section?.querySelector('pre')).toBeNull();
+
+    failRevoke = true;
+    const revokeButton = [...(section?.querySelectorAll('button') ?? [])].find(
+      (btn) => btn.textContent?.trim() === 'Revoke'
+    );
+    expect(revokeButton).toBeDefined();
+    await click(revokeButton!);
+
+    const alert = section?.querySelector('[role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert?.textContent).toBeTruthy();
   });
 });

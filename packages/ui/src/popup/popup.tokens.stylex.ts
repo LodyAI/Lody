@@ -35,7 +35,7 @@ export const popup = stylex.defineVars({
   text: text.subheadlineSize,
   groupLabelSize: text.captionSize,
   groupLabelLeading: text.captionLeading,
-  // The rules put popups at 4px below at opacity 0, rising over duration.regular.
+  // Popups emerge 4px outward from their anchor at opacity 0 over duration.fast (closing in half that time).
   rise: '4px',
   scrollArrowHeight: '20px',
   // A list takes the width of the control it belongs to, because that control
@@ -58,7 +58,10 @@ export const popup = stylex.defineVars({
   // colour today and means something else — a heading over rows — so the two
   // are named apart rather than shared for the value they happen to agree on.
   description: colors.secondaryLabel,
-  separator: colors.separator,
+  // Derived from the floating rung like `highlight` and `selected`, rather than
+  // `colors.separator` (a panel border that can be heavier than the popup's own
+  // 0.5px edge in light themes or collapse into `raisedBackground` in dark).
+  separator: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 8%)`,
   // Two different facts about a row: `highlighted` is where the keyboard or the
   // pointer is right now, `selected` is the row that holds the value, and the
   // tick keeps saying which is current when the highlight moves onto it.
@@ -98,7 +101,7 @@ export const popupPaletteTheme = stylex.createTheme(popup, {
   hint: colors.tertiaryLabel,
   groupLabel: colors.secondaryLabel,
   description: colors.secondaryLabel,
-  separator: colors.separator,
+  separator: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 8%)`,
   highlight: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 6%)`,
   selected: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 3%)`,
   indicator: colors.label,

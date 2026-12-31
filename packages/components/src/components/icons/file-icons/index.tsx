@@ -112,7 +112,7 @@ export const MonochromeFileIcon = ({
   const pluginIcon = useContext(FileIconContext)?.(filePath);
   const iconUrl = useMemo(() => getFileIconUrl(getFileIconName(filePath)), [filePath]);
   // A favicon with an opaque background would turn into a solid square as a mask.
-  if (pluginIcon) return <img src={pluginIcon} alt="" className={className} />;
+  if (pluginIcon) return <img src={pluginIcon} alt="" aria-hidden="true" className={className} />;
   const glyph = stylex.props(iconSurface.maskedFileGlyph);
   return (
     <span

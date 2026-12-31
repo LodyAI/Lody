@@ -2,13 +2,14 @@ import { LegacyElectronSessionNotifier } from './legacy-electron-session-notifie
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { machineMetaCacheAtom } from '@/atoms/doc-meta';
 import { createTerminalNotificationConsumer } from '@/lib/terminal-notification-consumer';
-import { getServerNow } from '@lody/shared';
+import { getServerNow, readSessionBotId } from '@lody/shared';
 import { WorkspaceWindowOwnerContext } from '@/lib/desktop-window';
 import { useContext, useEffect, useRef } from 'react';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import {
+  botModeFeatureEnabledAtom,
   currentWorkspaceSlugAtom,
   electronSessionCompletionNotificationsEnabledAtom,
   userAtom,
@@ -36,6 +37,7 @@ export function ElectronSessionCompletionNotifier() {
   const currentUserId = typeof user?.id === 'string' ? user.id.trim() : '';
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const enabled = useAtomValue(electronSessionCompletionNotificationsEnabledAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const isElectron = isElectronRenderer();
   const terminalConsumerRef = useRef<ReturnType<typeof createTerminalNotificationConsumer> | null>(
     null
@@ -43,6 +45,7 @@ export function ElectronSessionCompletionNotifier() {
   const latestRef = useRef({
     allActiveSessions,
     enabled,
+    botModeEnabled,
     currentUserId,
     workspaceSlug,
     runtime,
@@ -53,6 +56,7 @@ export function ElectronSessionCompletionNotifier() {
   latestRef.current = {
     allActiveSessions,
     enabled,
+    botModeEnabled,
     currentUserId,
     workspaceSlug,
     runtime,
@@ -82,8 +86,21 @@ export function ElectronSessionCompletionNotifier() {
           !session
         )
           return;
-        const route = `/${encodeURIComponent(latest.workspaceSlug ?? '')}/sessions/${encodeURIComponent(sessionId)}`;
-        if (isAppForeground() && latest.router.state.location.pathname === route) return;
+        const sessionRoute = `/${encodeURIComponent(latest.workspaceSlug ?? '')}/sessions/${encodeURIComponent(sessionId)}`;
+        const botId = readSessionBotId(session);
+        if (botId && !latest.botModeEnabled) {
+          return;
+        }
+        const botRoute = botId
+          ? `/${encodeURIComponent(latest.workspaceSlug ?? '')}/bots/${encodeURIComponent(botId)}`
+          : null;
+        if (
+          isAppForeground() &&
+          (latest.router.state.location.pathname === sessionRoute ||
+            (botRoute !== null && latest.router.state.location.pathname === botRoute))
+        ) {
+          return;
+        }
         await showDesktopSessionNotification({
           session,
           outcome: notification.outcome,
@@ -126,6 +143,22 @@ export function ElectronSessionCompletionNotifier() {
           ? payload.workspaceSlug.trim()
           : workspaceSlug;
       if (!isNonEmptyString(targetWorkspaceSlug)) {
+        return;
+      }
+
+      const matchedSession = latestRef.current.allActiveSessions.find((s) => s.id === sessionId);
+      const botId = matchedSession ? readSessionBotId(matchedSession) : null;
+      if (botId) {
+        if (!latestRef.current.botModeEnabled) {
+          return;
+        }
+        void router.navigate({
+          to: '/$workspaceName/bots/$botId',
+          params: {
+            workspaceName: targetWorkspaceSlug,
+            botId,
+          },
+        });
         return;
       }
 

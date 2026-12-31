@@ -35,7 +35,7 @@ the reasoning behind those rules.
   work) and a hover preview; `conversation-outline-arrival-intent.ts` decides when
   a pointer heading for a tick counts as arrival.
 - `markdown-renderer.tsx` renders finished text with react-markdown and a
-  streaming turn with `@lobehub/streamdown`. Finished static text uses
+  streaming turn with `@lobehub/streamdown`. Finished assistant text uses
   `lib/markdown-parse-cache.ts` to reuse only the raw syntax tree across remounts.
   Each parser configuration retains at most 64 entries, 1,048,576 source characters
   and 8,192 AST nodes; an input above 131,072 characters is not retained. Each
@@ -49,19 +49,41 @@ the reasoning behind those rules.
   `lib/session-chat-search.ts`'s CommonMark/GFM text extraction, preserving literal
   punctuation in prose and code while removing parsed formatting delimiters.
   [Decision and synthetic acceptance evidence](../../../../../.agents/notes/implemented/bug-fix/2026-10-07-session-search-literal-punctuation.md).
+  User bubbles use `user-message-markdown.tsx` to protect send-time spans during
+  parsing and restore interactive chips with their attachment and quote targets.
+  Matched user messages show the original text so search offsets stay valid.
   Conversation paragraphs use start alignment during and after streaming; see
   [conversation Markdown alignment](../../../../../.agents/notes/implemented/simplification/2026-09-29-remove-cjk-markdown-justification.md).
   Rendering and search extraction share CJK-friendly emphasis parsing, so bold
   sentences ending in punctuation can touch subsequent prose without exposing
   their markers; see [CJK emphasis](../../../../../specs/markdown-cjk-emphasis.md).
-  After mounting in the browser, the renderer loads KaTeX's bundled Copy-tex
-  extension through `markdown-math-copy.ts`, keeping Node imports free of DOM
-  access. The extension converts selected rendered formulas to LaTeX
-  in the clipboard's plain text (`$...$` inline, `$$...$$` display), including
-  selections mixed with prose; the selected HTML is preserved. Partial formula
-  selections expand to the complete formula. The native selection guard stops
-  incomplete copy events before the extension can write clipboard data; see the
-  [integration note](../../../../../.agents/notes/implemented/feature/2026-10-16-math-selection-copy.md).
+  After mounting in the browser, the renderer acquires the ref-counted document
+  copy listener from `markdown-selection-copy.ts` on its `ownerDocument` (bubble
+  phase, strictly after `useConversationTextSelection`'s capture guard, with
+  `@lody/ui/dom-realm` guards for detached popup windows and zero module-level
+  DOM access). Native selection copies normalize GitHub/resource/file chips
+  (stripping flex wrappers and decorative icons to clean inline `owner/repo#123`
+  links or labels), emit `font-weight: 700` on copied `h1`–`h6` elements so
+  editors without native heading blocks such as Slack retain bold without
+  injecting `<strong>`, strip embedded code-block/table/mermaid chrome, preserve
+  code and diff line breaks, and convert selected KaTeX formulas to LaTeX in
+  `text/plain` (`$...$` inline, `$$...$$` display, expanding partial selections)
+  while preserving `.katex` HTML. Message and code-block copy buttons stay raw
+  source text, and ordinary prose keeps browser default copying. `markdown-selection-copy.ts`
+  also owns the shared `MARKDOWN_DOM` markers and range/DOM helpers reused by
+  `message-quote-markdown.ts`, `message-quote-navigation.ts`, and `markdown-table.tsx`.
+  GitHub reference chips pair their body and localized `aria-label` structurally
+  through `useGitHubReferenceChip` rather than emitting an inline visually-hidden
+  text node. A pull request chip takes the shared status icon, colour and label
+  (`getGitHostPresentation`) once its status is known; otherwise it keeps the plain
+  icon and stays an ordinary link. Chips only declare their PR in
+  `lib/pull-request-link-status.ts`. One `PullRequestLinkStatusHost` in the workspace
+  layout answers for all of them: from Session metadata where a visible Session
+  tracks the PR, else through `useRepoPullRequests`, which reads hosted repositories
+  by number in one batch and machine or public ones from their recent and open lists
+  (an older merged or closed PR there keeps the plain icon). Read-only shares mount no
+  host and ask nothing. See the
+  [selection copy decision](../../../../../.agents/notes/implemented/feature/2026-12-22-markdown-selection-copy.md).
   `markdown-code-block.tsx` owns fenced
   blocks, wrap, and Markdown-fence preview (`markdown-code-highlight.ts` the Highlights
   tokens). Unsupported optional languages use an isolated Shiki fallback;
@@ -117,6 +139,16 @@ the reasoning behind those rules.
   syncing, disconnected, or waiting on the user. `view.tsx` passes all of this
   through `LiveTurnContext`. Thresholds are constants in the module.
   [Decision](../../../../../.agents/notes/implemented/feature/2026-10-15-turn-timing-liveness.md).
+- Output speed estimates output and reasoning tokens per second for the open
+  turn popover. It merges completed and failed tool intervals and explicit retry
+  waits within the turn. Thinking and compaction stay in the denominator.
+  An approval can overlap a running tool, and history stores only the total
+  approval time. Deduct the larger of that total and the merged intervals once.
+  Separate waits can therefore leave the estimate low. Duration stays unchanged.
+  [DSH](https://cdn.jsdelivr.net/npm/@deepseek-ai/dsh-experimental-client-ui-stats@0.3.0-rc.4/src/client/stats-fold.ts)
+  times each step from its first token. Lody lacks those timestamps, so its
+  estimate includes first-token latency. Samples under one second after
+  deductions, live turns and turns with no output omit the rate.
 - The stream and `SessionChatInterface` derive the last completed assistant id
   directly from the same `resolveLastAssistantTurnIds` index query. The parent
   uses its existing conversation-version subscription; the stream does not copy
@@ -251,7 +283,7 @@ states, and the "no output" status).
   A directory placeholder keeps the local body until formal history is hydrated;
   the formal row then wins once under the same key. These rows stay outside
   authoritative history and outline/export facts. Sending feedback does not imply
-  owner delivery or execution. [Decision](../../../../../.agents/notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md#local-row-anchoring-and-hydrated-handoff).
+  owner delivery or execution. [Decision](../../../../../.agents/notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md#local-row-anchoring-and-hydrated-handoff).
 - **Touch input before scroll delivery.** The adapter releases following on a single
   upward conversation pan, including its final touch position when no move was
   delivered. The controller adopts post-touch momentum as reader movement even if
@@ -273,7 +305,7 @@ states, and the "no output" status).
   follow at the exact edge; near-edge recovery needs that native signal.
   [Decision and verification](../../../../../.agents/notes/implemented/bug-fix/2026-10-11-mobile-conversation-bottom-ownership.md).
 - **`buildChatStreamItems()` filtering.** An empty assistant entry renders `null`,
-  which Virtua cannot measure, and a duplicate history id produces a duplicate key
+  which the scroll engine cannot measure, and a duplicate history id produces a duplicate key
   that desyncs the list.
 - **`message.finished`.** It is also set during teardown, so it cannot prove that a
   turn completed.
@@ -292,7 +324,7 @@ states, and the "no output" status).
 - **No replay on a live row remount.** A session switch or virtualized row
   remount can mount a stream with existing text. The patched engine seeds that
   text as revealed and continues to animate later additions.
-- **The gutter rule.** Virtua rows are absolutely positioned and ignore scroller
+- **The gutter rule.** Conversation rows are absolutely positioned and ignore scroller
   padding, so the rail has to come from `ConversationColumn`.
 - **The Mermaid viewer replacement, and click-to-activate in a message.**
   The earlier bundled overlay could not be left on touch, and the pan/zoom canvas
@@ -302,6 +334,14 @@ states, and the "no output" status).
   [mermaid-diagram-rendering.md](mermaid-diagram-rendering.md).
 
 ## Manual disclosures
+
+Compute the visible answer boundary once per finished segment. The local Loro
+reader projects headers for long assistant replies, including streaming ones.
+Mounted rows read nested content by container id. The reader retains the last
+128 fields. Use lengths and block metadata for summaries so building virtual
+rows does not read every body. Search and copy explicitly traverse folded
+prose in display order for copy and source order for search. Plugin block ids
+count all preceding fences in source order, including unsupported languages.
 
 Opening or closing a work group, tool group, command detail or terminal detail
 switches the conversation to reading mode and holds the clicked header at its
@@ -500,6 +540,19 @@ Custom Highlight API with a block-level fallback), opening a read-only Markdown
 snapshot dialog/drawer only when the origin is absent. `Chat/MessageQuotes`
 includes caret/growth and scrollable-draft stories.
 
+While a quote is in the composer draft, `quote-draft-highlight.ts` paints its source
+passage through the CSS Custom Highlight API, leaving message DOM, selection and copy
+untouched; a quoted formula is painted as one box through a data attribute. The draft is
+the only state: each quote atom carries the message, text items and character positions it
+was selected at (`lib/quote-source.ts`), so removing, undoing, sending or restoring the
+draft updates the highlight with it. The source is stored with the local draft and never
+sent. Text that no longer matches its position is highlighted only when it occurs once in
+that item; browsers without the API, and quotes restored from a sent or queued message,
+show no highlight. Clicking a draft quote uses the same navigator: `resolveQuoteSource`
+goes to the recorded position, loading that turn if needed, and searches for the text only
+when there is no position or its message is gone. Keep the two lookups separate: positions
+count rendered characters exactly, while the text search matches Markdown loosely.
+
 The [decision note](../../../../../.agents/notes/implemented/bug-fix/2026-09-20-conversation-text-selection.md)
 records lifecycle, alternatives, and platform verification limits.
 
@@ -523,3 +576,11 @@ already represented by progress. Hide their entire batch row when every member i
 present and hidden. Preserve concrete session cards, failure/cancellation details,
 unknown delivery and headers for omitted preview members. This is presentation-only;
 history and model delivery retain the original results.
+
+## Connector setup cards
+
+The CLI persists the preset GenUI template and connection context. Each client
+resolves `lody.connectorCopy` lazily from [its label map](./genui/connector-card-copy.ts)
+in the current language. Only strings enter the evaluation scope. Language changes
+refresh derived labels without replacing form state. Editable defaults use a null
+state until the first edit so user input survives language changes.

@@ -8,6 +8,7 @@ import { clientPluginEvents } from '../plugins/client-events';
 import { createWorkspaceCommandExecutor } from '../commands/workspace-command-executor';
 import { useSessionOwnerAccess } from './use-session-owner-access';
 import { useSessionManagementGuard } from './use-session-management-guard';
+import { useSessionDeleteGuard } from './use-session-delete-guard';
 import { useEnsureCloudMachineAwake } from './use-ensure-cloud-machine-awake';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { useCallback, useMemo, useRef } from 'react';
@@ -46,7 +47,7 @@ import {
   isConvexUnauthenticatedError,
   isLoroRepoDocDeleted,
   readMachineFlockRowsFromFlock,
-  sanitizeMessageTextSpans,
+  computeActivityWatermarkPatch,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
   planStatusViewCommand,
@@ -90,11 +91,18 @@ import {
   getRpcDeliveredTurnKey,
   rpcDeliveredTurnsAtom,
 } from '@/atoms/session-dispatch-delivery';
-import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import {
+  captureSessionChatEvent,
+  countSessionMentions,
+  resolveSessionChatType,
+  type SessionChatType,
+  type SessionMentionCounts,
+} from '@/lib/session-chat-analytics';
 import { recordClientError } from '@/lib/client-log';
 import { sendIpc } from '@/lib/electron-ipc-client';
 import { useAuthenticatedConvex } from './use-authenticated-convex';
 import { roostHistoryFeatureEnabledAtom } from '@/atoms/settings';
+import { resolveSidebarLogicalParentRowId } from '@/lib/session-opened-by-tree';
 import { statusViewPatchToMeta, statusViewSessionsFromMetas } from '@/lib/status-view-state';
 import { deleteWorkspacePinSection, writeWorkspacePinSection } from '@/lib/workspace-catalog-write';
 import {
@@ -108,71 +116,12 @@ const log = debug('lody:session-actions');
 
 type RepoDocMetaPatch = Parameters<WorkspaceRuntime['repo']['upsertDocMeta']>[1];
 
-export type SessionChatType = 'regular' | 'side_chat';
-
-export function resolveSessionChatType(
-  session: Pick<SessionMeta, 'childSessionPlacement'> | null | undefined
-): SessionChatType {
-  return session?.childSessionPlacement === 'side-panel' ? 'side_chat' : 'regular';
-}
-
-const TRACKED_MENTION_KINDS = [
-  'file',
-  'dir',
-  'issue',
-  'pr',
-  'skill',
-  'session',
-  'command',
-  'agent_role',
-] as const;
-
-export type SessionMentionCounts = {
-  mention_count: number;
-  mention_types: (typeof TRACKED_MENTION_KINDS)[number][];
-  mention_file_count: number;
-  mention_dir_count: number;
-  mention_issue_count: number;
-  mention_pr_count: number;
-  mention_skill_count: number;
-  mention_session_count: number;
-  mention_command_count: number;
-  mention_agent_role_count: number;
+export {
+  countSessionMentions,
+  resolveSessionChatType,
+  type SessionChatType,
+  type SessionMentionCounts,
 };
-
-export function countSessionMentions(items: SessionHistoryInput['items']): SessionMentionCounts {
-  const counts = Object.fromEntries(TRACKED_MENTION_KINDS.map((kind) => [kind, 0])) as Record<
-    (typeof TRACKED_MENTION_KINDS)[number],
-    number
-  >;
-
-  for (const item of items ?? []) {
-    if (item.type !== 'text' || typeof item.text !== 'string') continue;
-    for (const span of sanitizeMessageTextSpans(item.text, item.spans) ?? []) {
-      if (
-        span.kind === 'pasted_text' ||
-        span.kind === 'message_quote' ||
-        span.kind === 'attachment'
-      )
-        continue;
-      counts[span.kind] += 1;
-    }
-  }
-
-  const mentionTypes = TRACKED_MENTION_KINDS.filter((kind) => counts[kind] > 0);
-  return {
-    mention_count: mentionTypes.reduce((total, kind) => total + counts[kind], 0),
-    mention_types: mentionTypes,
-    mention_file_count: counts.file,
-    mention_dir_count: counts.dir,
-    mention_issue_count: counts.issue,
-    mention_pr_count: counts.pr,
-    mention_skill_count: counts.skill,
-    mention_session_count: counts.session,
-    mention_command_count: counts.command,
-    mention_agent_role_count: counts.agent_role,
-  };
-}
 
 /**
  * Local workspace state rejected creating this session for billing reasons
@@ -519,6 +468,8 @@ export type SessionActions = {
   setSessionTabClosed: (sessionId: SessionId, closed: boolean) => Promise<void>;
   restoreSession: (sessionId: SessionId) => Promise<void>;
   deleteArchivedSession: (sessionId: SessionId) => Promise<void>;
+  /** Permanently delete a batch of archived conversations after preflighting all targets. */
+  deleteArchivedSessions: (sessionIds: readonly SessionId[]) => Promise<void>;
   setSessionPinned: (sessionId: SessionId, isPinned: boolean) => Promise<void>;
   /**
    * Plan a Status view or pin-section command with the shared planner and
@@ -640,13 +591,36 @@ async function upsertSessionActivityPatch(
   return meta;
 }
 
+/**
+ * Rolls a Tab's activity onto its workspace's main session as activity only,
+ * like the CLI: unread and read receipts stay per Tab, so reading a Tab never
+ * clears the main tab's own output and a send never marks the main tab unread.
+ */
+async function rollActivityUpToParent(
+  runtime: WorkspaceRuntime,
+  parentSessionId: SessionId,
+  lastMessageAt: number,
+  assertCanManage?: (ids: readonly SessionId[]) => Promise<void>
+): Promise<void> {
+  const roomId = getSessionRoomId(parentSessionId);
+  const existing = await runtime.repo.getDocMeta(roomId);
+  if (isLoroRepoDocDeleted(existing)) return;
+  const meta = existing?.meta as SessionMeta | undefined;
+  if (!meta?.id && runtime.pendingSends?.hasPendingCreation(parentSessionId)) return;
+  const patch = computeActivityWatermarkPatch(meta, lastMessageAt, { alertUser: false });
+  if (Object.keys(patch).length > 0) {
+    await assertCanManage?.([parentSessionId]);
+    await runtime.writer.upsertDocMeta(roomId, patch as RepoDocMetaPatch);
+  }
+}
+
 export async function touchSessionActivityMeta(
   runtime: WorkspaceRuntime,
   sessionId: SessionId,
   proposal: SessionActivityProposal,
   assertCanManage?: (ids: readonly SessionId[]) => Promise<void>
 ): Promise<void> {
-  const rollsUpToParent = proposal.lastMessageAt !== undefined || proposal.lastReadAt !== undefined;
+  const rollsUpToParent = proposal.lastMessageAt !== undefined;
   if (assertCanManage) {
     const target = (await runtime.repo.getDocMeta(getSessionRoomId(sessionId)))?.meta as
       | SessionMeta
@@ -657,16 +631,8 @@ export async function touchSessionActivityMeta(
   }
   const meta = await upsertSessionActivityPatch(runtime, sessionId, proposal, assertCanManage);
   const parentSessionId = meta?.parentSessionId;
-  if (rollsUpToParent && parentSessionId && parentSessionId !== sessionId) {
-    await upsertSessionActivityPatch(
-      runtime,
-      parentSessionId,
-      {
-        ...(proposal.lastMessageAt !== undefined ? { lastMessageAt: proposal.lastMessageAt } : {}),
-        ...(proposal.lastReadAt !== undefined ? { lastReadAt: proposal.lastReadAt } : {}),
-      },
-      assertCanManage
-    );
+  if (proposal.lastMessageAt !== undefined && parentSessionId && parentSessionId !== sessionId) {
+    await rollActivityUpToParent(runtime, parentSessionId, proposal.lastMessageAt, assertCanManage);
   }
 }
 
@@ -674,6 +640,7 @@ export function useSessionActions(): SessionActions {
   const getOwnerAccessReason = useSessionOwnerAccess();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const assertCanManageSessions = useSessionManagementGuard(runtime);
+  const assertCanDeleteSessions = useSessionDeleteGuard(runtime, assertCanManageSessions);
   const roostHistoryEnabled = useAtomValue(roostHistoryFeatureEnabledAtom);
   const setDocMetaByRoomId = useSetAtom(setDocMetaByRoomIdAtom);
   const store = useStore();
@@ -768,18 +735,12 @@ export function useSessionActions(): SessionActions {
             addRpcDeliveredTurn(previous, getRpcDeliveredTurnKey(sessionId, turnId))
           ),
         recordChat: (meta, sessionId, first, items) =>
-          capturePostHogEvent(postHog, 'session/chat', {
-            user_id: meta?.userId,
-            workspace_id: runtime?.workspaceId,
-            session_id: sessionId,
-            machine_id: meta?.machineId,
-            agent_config_id: meta?.agentConfigId,
-            cli_type: meta?.cliType,
-            agent_type: meta?.agentType,
-            project_kind: meta?.project?.kind ?? null,
-            is_first_message: first,
-            session_type: resolveSessionChatType(meta),
-            ...countSessionMentions(items),
+          captureSessionChatEvent(postHog, {
+            meta,
+            workspaceId: runtime?.workspaceId,
+            sessionId,
+            isFirstMessage: first,
+            items,
           }),
       }),
     [
@@ -921,6 +882,7 @@ export function useSessionActions(): SessionActions {
 
   const updateSessionTitle = useCallback(
     async (sessionId: SessionId, title: string) => {
+      if (sessionId.startsWith('ps1_')) return;
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
@@ -946,6 +908,7 @@ export function useSessionActions(): SessionActions {
    */
   const transferSessionOwner = useCallback(
     async (sessionId: SessionId, nextUserId: string) => {
+      if (sessionId.startsWith('ps1_')) throw new Error('private_session_owner_is_immutable');
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
@@ -1063,11 +1026,14 @@ export function useSessionActions(): SessionActions {
         ? (store.get(sessionMetaCacheAtom)[getSessionRoomId(rootId)] as SessionMeta | undefined)
         : undefined;
       const rootSnoozedUntil = getFiniteTimestamp(rootMeta?.snoozedUntil);
+      const rootLastReadAt = getFiniteTimestamp(rootMeta?.lastReadAt);
+      // Reading a Tab acknowledges its conversation's wake-up, never the main
+      // tab's own output: compare against the root's own receipt.
       if (
         rootId &&
         rootSnoozedUntil !== null &&
         rootSnoozedUntil <= now &&
-        rootSnoozedUntil > readAt
+        (rootLastReadAt === null || rootSnoozedUntil > rootLastReadAt)
       ) {
         await touchSessionActivityMeta(
           runtime,
@@ -1204,13 +1170,23 @@ export function useSessionActions(): SessionActions {
         throw new Error('Runtime not ready');
       }
 
-      await assertCanManageSessions([sessionId]);
+      await assertCanDeleteSessions([sessionId]);
       const draftOwner = store.get(sessionRunConfigDraftAccountAtom);
       const sessionRoomId = getSessionRoomId(sessionId);
       const sessionMeta = (await runtime.repo.getDocMeta(sessionRoomId))?.meta as
         | SessionMeta
         | undefined;
-      await invalidateExternalHistoryCatalog(sessionMeta);
+      // An admin without access to this machine's Flock doc must still write
+      // the deletion mark. A deleted conversation does not reappear on its own,
+      // and the external history catalog corrects itself on the next sync.
+      try {
+        await invalidateExternalHistoryCatalog(sessionMeta);
+      } catch (error) {
+        log('[session-delete] external history catalog invalidation skipped', {
+          sessionId,
+          error,
+        });
+      }
       if (options?.cleanupLaunchConfig !== false && sessionMeta?.machineId) {
         await deleteMachineFlockRowsBestEffort(
           runtime,
@@ -1222,7 +1198,7 @@ export function useSessionActions(): SessionActions {
 
       // Held sends never write after this: cancellation joins any in-flight write.
       await runtime.pendingSends?.cancelSessions([sessionId]);
-      await assertCanManageSessions([sessionId]);
+      await assertCanDeleteSessions([sessionId]);
       await runtime.writer.deleteDoc(sessionRoomId);
       if (runtime.accountId) {
         store.set(clearSessionRunConfigDraftsAtom, {
@@ -1235,7 +1211,7 @@ export function useSessionActions(): SessionActions {
       await runtime.repo.flush();
       await runtime.releaseSessionStore(sessionId);
     },
-    [invalidateExternalHistoryCatalog, runtime, store, assertCanManageSessions]
+    [invalidateExternalHistoryCatalog, runtime, store, assertCanDeleteSessions]
   );
 
   const deleteSessions = useCallback(
@@ -1243,10 +1219,45 @@ export function useSessionActions(): SessionActions {
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
-      await assertCanManageSessions(sessionIds);
-      await Promise.all(sessionIds.map((id) => deleteSessionDocuments(id)));
+      const uniqueIds = Array.from(new Set(sessionIds));
+      if (uniqueIds.length === 0) return;
+      await assertCanDeleteSessions(uniqueIds);
+      const idSet = new Set<SessionId>(uniqueIds);
+      const childrenByParent = new Map<SessionId, SessionId[]>();
+      const rootsInBatch: SessionId[] = [];
+      for (const id of uniqueIds) {
+        const meta = (await runtime.repo.getDocMeta(getSessionRoomId(id)))?.meta as
+          | SessionMeta
+          | undefined;
+        const parentId = meta?.parentSessionId;
+        if (parentId && parentId !== id && idSet.has(parentId)) {
+          const list = childrenByParent.get(parentId) ?? [];
+          list.push(id);
+          childrenByParent.set(parentId, list);
+        } else {
+          rootsInBatch.push(id);
+        }
+      }
+      // Delete children before their parents, sequentially, so a child's
+      // permission check still sees its parent metadata and is never left behind.
+      const orderedIds: SessionId[] = [];
+      const visited = new Set<SessionId>();
+      const visit = (id: SessionId) => {
+        if (visited.has(id)) return;
+        visited.add(id);
+        for (const childId of childrenByParent.get(id) ?? []) {
+          visit(childId);
+        }
+        orderedIds.push(id);
+      };
+      for (const rootId of rootsInBatch) visit(rootId);
+      for (const id of uniqueIds) visit(id);
+
+      for (const id of orderedIds) {
+        await deleteSessionDocuments(id);
+      }
     },
-    [runtime, deleteSessionDocuments, assertCanManageSessions]
+    [runtime, deleteSessionDocuments, assertCanDeleteSessions]
   );
 
   const setTreeCollaborationStopped = useCallback(
@@ -1852,25 +1863,54 @@ export function useSessionActions(): SessionActions {
     [runtime, deleteSessionDocuments]
   );
 
-  const deleteArchivedSession = useCallback(
-    async (sessionId: SessionId) => {
-      log('[session-delete] start', { sessionId });
+  const deleteArchivedSessions = useCallback(
+    async (sessionIds: readonly SessionId[]) => {
+      const uniqueIds = [...new Set(sessionIds)];
+      if (uniqueIds.length === 0) return;
+      log('[session-delete] start', { sessionIds: uniqueIds });
       if (!runtime) throw new Error('Runtime not ready');
-      const deleteTargets = await runtime.readSessionOperationTargets(sessionId, 'delete');
-      await assertCanManageSessions(deleteTargets.map((target) => target.id));
+
+      const targetsByRoot: SessionMeta[][] = [];
+      const seenTargetIds = new Set<SessionId>();
+      const orderedTargets: SessionMeta[] = [];
+      for (const sessionId of uniqueIds) {
+        const targets = await runtime.readSessionOperationTargets(sessionId, 'delete');
+        targetsByRoot.push(targets);
+        for (const target of targets) {
+          if (!seenTargetIds.has(target.id)) {
+            seenTargetIds.add(target.id);
+            orderedTargets.push(target);
+          }
+        }
+      }
+
+      // Preflight every discovered target across the whole batch before deleting any doc.
+      await assertCanDeleteSessions(orderedTargets.map((target) => target.id));
       if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
         throw new Error('Workspace changed before deleting');
       }
 
-      for (const session of [...deleteTargets].reverse()) {
-        await deleteArchivedSessionMeta(session);
+      const deletedIds = new Set<SessionId>();
+      for (const targets of targetsByRoot) {
+        for (const session of [...targets].reverse()) {
+          if (deletedIds.has(session.id)) continue;
+          await deleteArchivedSessionMeta(session);
+          deletedIds.add(session.id);
+        }
       }
       log('[session-delete] deleted', {
-        sessionId,
-        targetSessionIds: deleteTargets.map((session) => session.id),
+        sessionIds: uniqueIds,
+        targetSessionIds: [...deletedIds],
       });
     },
-    [runtime, store, deleteArchivedSessionMeta, assertCanManageSessions]
+    [runtime, store, deleteArchivedSessionMeta, assertCanDeleteSessions]
+  );
+
+  const deleteArchivedSession = useCallback(
+    async (sessionId: SessionId) => {
+      await deleteArchivedSessions([sessionId]);
+    },
+    [deleteArchivedSessions]
   );
 
   const readSessionMetas = useCallback(
@@ -1902,7 +1942,14 @@ export function useSessionActions(): SessionActions {
       const preferred: SessionId[] = [];
       for (const write of writes) {
         if (write.type !== 'session') continue;
-        (write.access === 'manage' ? managed : preferred).push(write.sessionId as SessionId);
+        if (write.access === 'prefer') preferred.push(write.sessionId as SessionId);
+        if (
+          write.access === 'manage' ||
+          'settledAt' in write.patch ||
+          'snoozedUntil' in write.patch
+        ) {
+          managed.push(write.sessionId as SessionId);
+        }
       }
       if (managed.length > 0) await assertCanManageSessions(managed);
       if (preferred.length > 0) await assertReadablePreferences(preferred);
@@ -1924,6 +1971,26 @@ export function useSessionActions(): SessionActions {
     [runtime, assertCanManageSessions, assertReadablePreferences]
   );
 
+  /** The conversations above `meta`, nearest first, as far as this window knows them. */
+  const cachedParentMetas = useCallback(
+    (meta: SessionMeta | undefined): SessionMeta[] => {
+      const byId = new Map<string, SessionMeta>();
+      for (const cached of Object.values(store.get(sessionMetaCacheAtom))) {
+        if (cached?.id) byId.set(cached.id, cached);
+      }
+      const parents: SessionMeta[] = [];
+      const seen = new Set<string>();
+      let cursor = meta;
+      while (cursor && !seen.has(cursor.id)) {
+        seen.add(cursor.id);
+        const parentId = resolveSidebarLogicalParentRowId(cursor, (id) => byId.get(id));
+        cursor = parentId && !seen.has(parentId) ? byId.get(parentId) : undefined;
+        if (cursor) parents.push(cursor);
+      }
+      return parents;
+    },
+    [store]
+  );
   const runStatusViewCommand = useCallback(
     async (requested: StatusViewCommand, state?: StatusViewState) => {
       if (!runtime) throw new Error('Runtime not ready');
@@ -1948,17 +2015,16 @@ export function useSessionActions(): SessionActions {
         case 'settle':
           if (!listed.has(command.sessionId)) {
             reached = await readSessionMetas(command.sessionId as SessionId, command.includeOpened);
+            // The planner refuses to snooze a row its parent places.
+            if (command.type === 'snooze') reached.push(...cachedParentMetas(reached[0]));
           }
           break;
         case 'moveToFocus':
           reached = await readSessionMetas(command.sessionId as SessionId, command.includeOpened);
+          reached.push(...cachedParentMetas(reached[0]));
           break;
         case 'move':
-          // A row dropped into Focus brings its opened sub-conversations along.
-          reached = await readSessionMetas(
-            command.sessionId as SessionId,
-            command.to.area === 'focus'
-          );
+          reached = await readSessionMetas(command.sessionId as SessionId, false);
           break;
         case 'touchOnSend': {
           reached = await readSessionMetas(command.sessionId as SessionId, false);
@@ -2005,7 +2071,7 @@ export function useSessionActions(): SessionActions {
       await applyStatusViewWrites(writes);
       return writes;
     },
-    [runtime, store, readSessionMetas, applyStatusViewWrites]
+    [runtime, store, readSessionMetas, cachedParentMetas, applyStatusViewWrites]
   );
   const runStatusViewCommandRef = useRef(runStatusViewCommand);
   runStatusViewCommandRef.current = runStatusViewCommand;
@@ -2142,6 +2208,7 @@ export function useSessionActions(): SessionActions {
     setTreeCollaborationStopped,
     restoreSession,
     deleteArchivedSession,
+    deleteArchivedSessions,
     runStatusViewCommand,
   };
 }

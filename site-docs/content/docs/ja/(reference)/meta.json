@@ -1,9 +1,8 @@
 {
-  "title": "機能一覧",
+  "title": "リファレンス",
   "pages": [
-    "(conversation)",
-    "(agents-and-runtimes)",
-    "(team-and-usage)",
-    "(settings-and-cli)"
+    "(agents-and-extensions)",
+    "(usage-and-ops)",
+    "(cli)"
   ]
 }

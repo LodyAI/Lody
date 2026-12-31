@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { usePlatform } from '@lody/platform/react';
 import { Switch } from '@lody/ui/switch';
 import {
+  botModeBetaEnabledAtom,
   cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
   internalExtensionsBetaEnabledAtom,
@@ -10,10 +11,12 @@ import {
   inboxBetaEnabledAtom,
   lodyAgentBetaEnabledAtom,
   roostHistoryExperimentEnabledAtom,
+  rustDaemonBetaEnabledAtom,
   semanticShortcutsBetaEnabledAtom,
 } from '@/atoms/settings';
 import { CloudMachinesBetaPanel } from './cloud-machines-beta-panel';
 import { CompactLinkRow, CompactRow, CompactSection } from './compact-layout';
+import { RustEngineSettingRow } from './rust-engine-setting-row';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useVisibleSettingsTabs } from './settings-tabs';
 
@@ -41,6 +44,7 @@ export function BetaFeaturesSection() {
   const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
   const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
   const [lodyAgentEnabled, setLodyAgentEnabled] = useAtom(lodyAgentBetaEnabledAtom);
+  const [botModeEnabled, setBotModeEnabled] = useAtom(botModeBetaEnabledAtom);
   const [inboxBetaEnabled, setInboxBetaEnabled] = useAtom(inboxBetaEnabledAtom);
   const [e2eeCreationEnabled, setE2eeCreationEnabled] = useAtom(e2eeWorkspaceCreationEnabledAtom);
 
@@ -51,6 +55,7 @@ export function BetaFeaturesSection() {
   const [cloudMachinesBetaEnabled, setCloudMachinesBetaEnabled] = useAtom(
     cloudMachinesBetaEnabledAtom
   );
+  const [rustDaemonEnabled, setRustDaemonEnabled] = useAtom(rustDaemonBetaEnabledAtom);
 
   if (!developerModeEnabled) return null;
 
@@ -87,6 +92,21 @@ export function BetaFeaturesSection() {
             onClick={() => openSettings('lody-agent')}
           />
         ) : null}
+      </div>
+      <div>
+        <CompactRow
+          label={t('settings.beta.bot', 'Bot')}
+          info={t(
+            'settings.beta.botHelper',
+            'Standalone personal assistant, Bot Memory, and floating Inbox across all your machines and projects.'
+          )}
+        >
+          <Switch
+            checked={botModeEnabled}
+            onCheckedChange={setBotModeEnabled}
+            aria-label={t('settings.beta.bot', 'Bot')}
+          />
+        </CompactRow>
       </div>
       {e2eeWorkspacesAvailable ? (
         <CompactRow
@@ -144,6 +164,28 @@ export function BetaFeaturesSection() {
           aria-label={t('settings.experimental.roostHistory', 'Roost history')}
         />
       </CompactRow>
+
+      <CompactRow
+        label={t(
+          'settings.beta.rustDaemon',
+          'Install the Rust version of Lody on new machines (experimental)'
+        )}
+        info={t(
+          'settings.beta.rustDaemonHelper',
+          'Install commands you copy for macOS and Linux machines install the experimental Rust version from the nightly channel. This does not change this computer, and Windows commands stay the same.'
+        )}
+      >
+        <Switch
+          checked={rustDaemonEnabled}
+          onCheckedChange={setRustDaemonEnabled}
+          aria-label={t(
+            'settings.beta.rustDaemon',
+            'Install the Rust version of Lody on new machines (experimental)'
+          )}
+        />
+      </CompactRow>
+
+      <RustEngineSettingRow />
 
       {cloudAccountAvailable ? (
         <div>

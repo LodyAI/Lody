@@ -44,6 +44,7 @@ vi.mock('@/lib/cloud-cli-port', () => ({
 vi.mock('@/lib/e2ee/remote-pairing', () => ({
   decodeRemoteMachineOffer: () => ({
     workspaceId: 'ws-1',
+    accountId: 'acct-1',
     deploymentUrl: 'https://deployment.invalid',
     ingressUrl: 'https://ingress.invalid',
   }),
@@ -255,6 +256,32 @@ describe('machine pair command', () => {
     expect(printed).toContain('Approved — waiting for workspace key (keep Lody open)...');
     expect(printed).not.toContain('Pairing: connecting');
     expect(printed).not.toContain('Pairing: claimed');
+  });
+
+  it('names the account and workspace before the command is claimed', async () => {
+    state.workspaceName = 'Acme\x1b[31m Engineering';
+    state.accountEmail = 'alice@acme.com';
+    state.progress = [{ status: 'connecting' }];
+    const { machinePairCommand } = await import('./machine-pair');
+    await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
+
+    const printed = logSpy.mock.calls.map(([line]: unknown[]) => String(line)).join('\n');
+    expect(printed).toContain('Acme\\x1b[31m Engineering');
+    expect(printed).toContain('alice@acme.com');
+    expect(printed).toContain('Reported by the Lody server');
+    expect(printed).not.toContain('Verification Code');
+  });
+
+  it('prints the IDs with a warning when the names cannot be confirmed, and continues', async () => {
+    state.progress = [{ status: 'connecting' }];
+    const { machinePairCommand } = await import('./machine-pair');
+    await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
+
+    const printed = logSpy.mock.calls.map(([line]: unknown[]) => String(line)).join('\n');
+    expect(printed).toContain('acct-1');
+    expect(printed).toContain('ws-1');
+    expect(printed).toContain('could not confirm');
+    expect(process.exitCode).toBe(0);
   });
 
   it('escapes untrusted control characters in server-reported metadata so terminal escapes cannot be injected', () => {

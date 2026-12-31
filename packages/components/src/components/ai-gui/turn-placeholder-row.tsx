@@ -1,5 +1,10 @@
+import {
+  PLACEHOLDER_CHARS_PER_LINE as CHARS_PER_LINE,
+  MAX_ASSISTANT_LINES,
+} from '@/lib/conversation-outline';
 import { memo } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import type { TurnIndexRow } from '@/lib/conversation-view';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { themeRadius, themeSpace } from '../../style/theme-scale.stylex';
@@ -14,7 +19,6 @@ import { themeRadius, themeSpace } from '../../style/theme-scale.stylex';
  */
 
 const LINE_PX = 22;
-const CHARS_PER_LINE = 88;
 
 const styles = stylex.create({
   column: {
@@ -31,7 +35,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: '1.375',
     color: 'hsl(var(--muted-foreground) / 0.6)',
   },
@@ -45,7 +49,7 @@ export function estimatePlaceholderHeight(row: TurnIndexRow): number {
   }
   if (row.role === 'assistant') {
     if (!summary) return 96 + Math.min(row.itemCount ?? 0, 12) * 28;
-    const proseLines = Math.min(60, Math.ceil(summary.textChars / CHARS_PER_LINE));
+    const proseLines = Math.min(MAX_ASSISTANT_LINES, Math.ceil(summary.textChars / CHARS_PER_LINE));
     const activityRows = Math.min(8, summary.toolCalls + summary.thoughts);
     return 64 + proseLines * LINE_PX + activityRows * 28;
   }

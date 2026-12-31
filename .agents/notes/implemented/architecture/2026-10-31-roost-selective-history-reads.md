@@ -59,7 +59,7 @@ Roost structural edits use an SDK membership manifest referencing existing physi
 
 Replay and diagnostics use the same query/owner ports. Worktree recording selects the already bound backend while a new fork's metadata is being published.
 
-The related decisions are [dispatch scalar projection](../../proposed/architecture/2026-10-22-roost-dispatch-scalar-projection.md), [incremental mutations](../../proposed/architecture/2026-10-22-roost-end-to-end-incremental-mutations.md) and [GC goal queries](../../implemented/architecture/2026-10-30-application-memory-attribution.md).
+The related decisions are [dispatch scalar projection](2026-10-22-roost-dispatch-scalar-projection.md), [incremental mutations](2026-10-22-roost-end-to-end-incremental-mutations.md) and [GC goal queries](../../implemented/architecture/2026-10-30-application-memory-attribution.md).
 
 ## Memory measurements
 

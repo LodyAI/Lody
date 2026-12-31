@@ -3,7 +3,11 @@
 [中文](workflows.zh.md) · [Reading guide](../README.md) · [Services](services.md)
 
 How each workflow behaves, in the order an application meets them. Each
-section lists the ports it requires; `E2eeWorkflows` wires them all together.
+section lists the ports it requires. `E2eeWorkflows` wires `VerifiedLedger`,
+`InstalledEpochKeys`, `InstalledEpochHistory`, `KeyReceiver`, `KeyRepair`,
+`KeyDistributor`, `LedgerSubmission` and `EpochPublisher` together; you compose
+`LedgerFeed`, the joins, `EngineKeyringSync`, `WorkspaceControl`, `RecoveryVaults`
+and `E2eeWorkspace` separately.
 
 ## VerifiedLedger
 
@@ -17,10 +21,13 @@ only if all of the following hold:
 3. It extends the newest view observed in this process.
 4. It contains the durably pinned checkpoint.
 
-It then advances the pin. A view at the same checkpoint performs no write. If
+It then advances the pin. A view at the same checkpoint writes no pin. If
 writing the pin fails, the newer view is still remembered in memory, so an
-older view stays refused. `ensureCurrent(view)` repeats the in-process check
-for a view obtained earlier. Freshness is relative to this device's own
+older view stays refused. Last, `current()` fails `upgrade-required` while a durable
+[upgrade halt](services.md#browser-ledger-and-original-stores) stands that this
+view does not clear; the pin may already have advanced. `ensureCurrent(view)`
+repeats the in-process check for a view obtained earlier, and refuses while any
+halt remains. Freshness is relative to this device's own
 history; global freshness still depends on the log not hiding records.
 
 `canWriteRetainedEpoch(epoch)` and `retainedEpochGraceRemainingMs(epoch)` check only the optional durable local observation journal, without reading the source. Product content bindings use them only after a genuinely missing current key. `EngineKeyringSync` reports `graceRemainingMs` while sealing at a retained epoch and `sealingHeld: true` when a writer cannot seal because no sealable epoch key is installed. The fifteen-minute first-observation deadline, conservative clock continuity and notice policy are defined in the [owner decision](../../../.agents/notes/implemented/architecture/2026-10-27-e2ee-epoch-receive-barrier.md); these methods grant no device or role permission. Missing journal support keeps strict current-key writes.
@@ -31,13 +38,18 @@ _Requires `WorkspaceScope`, `LedgerFeedStore`. Options: origin, expected
 checkpoint, budget._
 
 The local verified copy of the ledger. The origin is the genesis record, a
-checkpoint join (see below), or an endorsed snapshot whose `trust` is supplied
-again on every open. Opening
-re-verifies every stored byte up to the independently supplied `expected`
-checkpoint. `accept(page, checkpoint)` verifies a `LedgerFeedSource` page,
+checkpoint join (see below), or a [retained state](#retained-feed-origin). Opening
+checks the stored origin and re-verifies every stored record after it. A genesis or
+checkpoint feed must then end exactly at the independently supplied `expected`
+checkpoint (or at a newer durable pin); a retained feed must contain it. A feed that
+is behind catches up or is rebuilt from `LedgerFeedSource` when one is provided.
+`accept(page, checkpoint)` verifies a `LedgerFeedSource` page,
 rejecting duplicate, older or rewound pages, and appends it atomically. The
-in-memory view changes only after the write commits. Budgets fail closed and
-never delete committed history. `LedgerFeed.viewSource` turns the feed into a
+in-memory view changes only after the write commits. `accept` past a budget fails
+`read-too-large` and changes nothing. When catch-up on opening a retained feed
+passes the budget, a store with `rebuild` gets the verified result as a new retained
+origin; without `rebuild`, or when the supplied origin sets a `suffixBudget`, opening
+fails `read-too-large`. `LedgerFeed.viewSource` turns the feed into a
 `LedgerViewSource`.
 
 ## Checkpoint joins
@@ -51,7 +63,8 @@ record hash (walked back to the nearest checkpoint with `resolveAdmissionAnchor`
 located by an untrusted position hint), or an email invitation's `first-use`
 (the server's latest checkpoint under the 32 MiB first-use budget). A checkpoint's
 snapshot is read by its `stateDigest` under `B = (p + 1) * 4,096 B` and checked
-by `verifyCheckpointJoin`, which then verifies the checkpoint record itself on top
+by `verifyCheckpointJoin`. The shared chunk download (`makeSnapshotDownload`) also caps
+network bytes, retries included, at `min(3B, max(3 * totalBytes, 4 MiB))`. The join then verifies the checkpoint record itself on top
 of the restored state; positions before the anchor are trusted only through
 `authenticateBackwardChain`. The returned `origin` starts the device's
 `LedgerFeed`, which catches up in pages from its offset. The view keeps its join
@@ -66,42 +79,54 @@ _Requires `WorkspaceScope`, `SubmissionJournal`, `LedgerLog`._
 Exactly-once submission of one signed record per workspace:
 
 ```text
-submit(record):  journal.prepare(original) → appendCas at parent → read back
+submit(record, evidence?):
+                 read and verify the log → journal.prepare(original, evidence)
+                 → observe the checkpoint → appendCas at parent → read back
                  → Committed (these bytes are in the log) | Conflict (another
                    record took the parent) | unconfirmed (retry with resume)
 resume():        continue the saved original; never re-sign
 acknowledge(r):  release a finished result
 ```
 
+`evidence` is required for an admission (tag 1, 4 or 14) and refused for any other
+record. When the first read already shows the record in the log or its parent taken,
+the submission ends without an append.
+
 A record signed by a device that was revoked meanwhile ends as `Conflict`
 without re-signing. The journal keeps the newest observed log checkpoint and
 refuses a log that rolled back.
 
 If an independently verified local view already contains the exact signed original,
-submission confirms it locally, including when that view has advanced further.
+submission confirms it locally, including when that view has advanced further. This
+needs both `VerifiedLedger` and a `LedgerFeedStore` in the composition; without them
+the log is read.
 The journal checkpoint must still belong to that verified history. Push hints and
 append replies alone are never commitment proof.
 
-For an explicit pre-CAS `LedgerLogError.reason = self-service-rate-limited`, P09 releases only a newly created self-service slot at its unchanged first-attempt revision, preserves its checkpoint and returns `retryAt`. SQLite and IndexedDB atomically compare original/checkpoint/revision. Existing SQLite journals gain only revision metadata, preserving pending originals and checkpoints. Unknown outcomes, older pending entries, competing attempts and generic HTTP 429 retain their originals; a later refusal cannot erase an earlier possibly committed request.
+For an explicit pre-CAS `LedgerLogError.reason = self-service-rate-limited`, P09 releases only a newly created self-service slot at its unchanged first-attempt revision, preserves its checkpoint and returns `retryAt`. SQLite and IndexedDB atomically compare original/checkpoint/revision. Existing SQLite journals gain only a revision and an evidence column, preserving pending originals and checkpoints. Unknown outcomes, older pending entries, competing attempts and generic HTTP 429 retain their originals; a later refusal cannot erase an earlier possibly committed request.
 
 ## InstalledEpochKeys and InstalledEpochHistory
 
 _Requires `WorkspaceScope`, `DeviceIdentity`, `VerifiedLedger`, `KeyProtector`,
 `InstalledKeyStore`._
 
-The only owner of local key material. `saveAndReload(epoch, key)` works in
-this order:
+`InstalledEpochKeys` is the only owner of stored key material. `saveAndReload(epoch, key)`
+works in this order:
 
-1. Check the key against the ledger commitment and seal it with
+1. If the stored blob already opens and matches, succeed without sealing or writing.
+2. Check the key against the ledger commitment and seal it with
    `KeyProtector`. The sealed body is
-   `purpose ‖ genesis ‖ device ‖ epoch ‖ commitment ‖ key`.
-2. Verify the new blob opens.
-3. Store it; the first stored blob wins.
-4. Succeed only after the _stored_ blob reopens and matches.
+   `purpose ‖ genesis ‖ deviceId ‖ epoch ‖ commitment ‖ key`.
+3. When an unreadable stored blob is to be replaced, verify the new blob opens.
+4. Store it; the first stored blob wins, and a replacement applies only to the exact
+   unreadable blob that was read.
+5. Succeed only after the _stored_ blob is reloaded and opens and matches. (A
+   replacement stored byte for byte was already opened in step 3.)
 
 An unreadable stored blob may be replaced only by a new blob that already
 opened and matched. `read(epoch)` returns a fresh opaque key that the caller
-disposes. Both re-check, after every asynchronous step, that this device is
+disposes. `InstalledEpochHistory` also keeps up to 32 recently read keys in memory; it
+wipes them when the verified view changes, on `invalidate()` and on close. Both re-check, after every asynchronous step, that this device is
 still an active member.
 
 `InstalledEpochHistory.read(epoch)` returns an installed key. Only when the key
@@ -129,15 +154,19 @@ frames by later-revoked authors keep opening), every verified epoch key this
 device holds except abandoned epochs, and the seal epoch. The seal epoch is the
 current epoch when its key is installed, otherwise a retained earlier epoch
 inside `VerifiedLedger`'s fifteen-minute budget. When the device may not write
-(Guest, recovery, removed, or no sealable epoch), its writer's sealing is held
+documents (Guest, recovery or removed), its writer's sealing is held
 as soon as the namespace is configured, before any key is installed, because a
-fresh engine refuses a hold for an unconfigured namespace; otherwise the platform installs its own seed and sealing is released.
+fresh engine refuses a hold for an unconfigured namespace. A device that may write
+but has no sealable epoch is held at the end of a completed sync, after devices and
+keys are installed. Otherwise the platform installs its own P-384 device signing key and
+sealing is released; it is held again if the retained epoch's budget ends meanwhile.
 Every step is idempotent, so callers run `sync` on each trigger (admission, a
 new epoch, a ledger advance, a lost permission, an engine reconnect). This is
 the single exception to "epoch keys have no public byte export"
 (`INVARIANTS.md`): key bytes go only to the sink and are wiped when each call
-settles. The report lists installed and missing epochs, the seal epoch and
-whether the device may write.
+settles. The report lists installed and missing epochs, the seal epoch, whether
+the device may write and the number of admitted devices, plus `graceRemainingMs` and
+`sealingHeld` when they apply.
 
 ## KeyReceiver
 
@@ -148,7 +177,7 @@ Installs keys this device receives and reports them.
 
 ```text
 receive(sender, frame)        verify signature, sender eligibility and frame
-  → task saved (Install)      original frame persisted before any network step
+  → task saved (Install)      original frame persisted before decryption and reporting
   → HPKE open + commitment    every pending install repeats these checks
   → InstalledEpochKeys.saveAndReload
   → sign report, queue it (Report)
@@ -166,12 +195,15 @@ results() / acknowledge(id)   ended tasks until acknowledged
   are skipped for this fetch, without journaling or rejecting their frame digests;
   they remain retryable after the server returns honest metadata. Later rows still
   run every normal verification. `processed` counts scanned rows, not installed keys.
-  An actual install failure returns no `next` cursor.
+  An actual install failure stops the page: later rows are not processed and no
+  `next` cursor is returned.
   `MailboxInstallError` names the failing frame (sender, `frameDigest`) so the
   application can decide on a repair.
 - Only a genuine ledger change ends a task as `Obsolete` or `Revoked`.
+- `receiveStagedGroup` installs without a journal task or a report.
 - Every ledger check repeats before a report is queued or sent. The mailbox
-  revision hint is asked once per step, immediately before that queue or send.
+  revision hint is read before the task is saved, at the start of each install,
+  immediately before its report is queued, and immediately before a send.
 
 ## KeyRepair
 
@@ -199,10 +231,12 @@ batch relays send this `{ id, frame }`; its completion never claims recipient
 custody. Ordinary distribution reuses that exact original after retries or reopen.
 
 ```text
-reconcileCurrentEpoch()     recipients from the verified ledger (never the server)
+reconcileCurrentEpoch()     queue a report when this device published the epoch
+                            recipients from the verified ledger (never the server)
                             one task per (recipient, mailbox revision)
 resumePendingDeliveries()   outbox original, or encrypt once and save it
-                            put + exact read-back → Observed
+                            put + exact read-back → slot still at this revision and
+                            not NeedsEnvelope → Observed
 results() / acknowledge()   finished tasks until acknowledged
 ```
 
@@ -214,8 +248,9 @@ hint can only narrow the ledger's recipients. Already pending tasks still resume
 The first ciphertext per recipient and epoch is kept forever and re-sent on
 every retry. A revision only triggers a retry, never a new ciphertext. Recovery
 devices receive keys but never send them. `Observed` means the mailbox returned
-the exact bytes, not that the recipient installed them. A full journal fails new
-tasks with `task-limit`; acknowledging frees capacity without deleting history.
+the exact bytes, not that the recipient installed them. When the journal is full, a new
+task fails with `task-limit` and its recipient is returned in `blocked`; acknowledging
+frees capacity without deleting history.
 Different recipients are scheduled and delivered concurrently (at most eight at
 once); one recipient's steps stay in order. Installed-key reads are the exception
 and run one at a time: the custody writer contract lets a busy single writer fail
@@ -234,7 +269,10 @@ Rotates the epoch key (`publish`), or removes a member and rotates in one
 signed record (`publishRemoving`, owner only). `publishRevokingDevice(deviceId)`
 revokes another device of the signer's own membership and rotates in one tag 12
 record (owner or admin personal device); its envelopes go to the devices left
-after the revocation, the publisher included.
+after the revocation, the publisher included. `publish` fails with
+`rotation-not-required` unless the verified ledger requires a rotation. Before a new
+rotation is signed, a due capability declaration (position 1) or checkpoint record is
+submitted and acknowledged first.
 `publishRevokingCloudMachine(cloudDeviceId)` retires an active cloud machine and
 rotates in one tag 16 record (owner or admin), so the revoked machine never sees
 the new key. Every mode shares the durable candidate, staging readback, exact CAS
@@ -243,10 +281,11 @@ retry and `resume` path.
 Local candidate envelope lists use their own canonical CBOR budget: at most 4096
 envelopes and 8 MiB encoded bytes. Ledger records and endorsed snapshots keep
 their 32-item array limit. An endorsed snapshot has no fixed total size: the
-2 MiB of formats-v1 §7.2 limits each chunk. `verifyCheckpointJoin` and
-`decodeSnapshotV7` take the receiver's
-download `budget` (default: the bytes already held); a snapshot-origin `LedgerFeed`
-uses its `budget.maxBytes`; encoders accept an optional `budget`.
+2 MiB of formats-v1 §7.2 limits each chunk. `verifyCheckpointJoin` requires the
+receiver's download `budget`; `decodeSnapshotV7` takes an optional one (default: the
+bytes already held). A checkpoint-origin `LedgerFeed` uses the smaller of the join's
+budget and its own `budget.maxStateBytes` (default `budget.maxBytes`); encoders accept
+an optional `budget`.
 
 `publishAbandoning(baseEpoch)` requires capability 2 and an Owner personal device. It reads the held, non-abandoned base key and signs tag11 through the same candidate/staging flow, skipping abandoned epochs in history recovery. The caller owns explicit confirmation. Every retry retains original bytes. See [control-plane availability](../../../specs/e2ee/control-plane-availability.md).
 
@@ -258,7 +297,10 @@ generate key → seal history packet → sign record → envelope per device
 → Committed: install via InstalledEpochKeys | Conflict: discard candidate key
 ```
 
-`resume` finishes the same candidate after a crash, without signing again. Once the
+`resume` finishes the same candidate after a crash, without signing again. A candidate
+that was never submitted is instead discarded, and `resume` returns null, when its
+parent context changed or its protected key cannot be opened; a later `publish` makes
+a new key. Once the
 matching publication original is in `LedgerSubmission`, resume skips staging/readback
 and reconciles that exact CAS, even if staging is unavailable. Candidate-only attempts
 still stage and compare readback before their first submission. A missing
@@ -267,7 +309,8 @@ conflict proof; it cannot authorize CAS at an unchanged parent. Normal receiver 
 install committed keys independently. Existing installed keys permit terminal acknowledgement
 without reopening the candidate blob. Unpublished keys never bypass CandidateProtector.
 `cleanupStaged` deletes this device's group once a different commitment
-occupies its epoch. `acknowledge` releases the finished result. Only owner or
+occupies its epoch. It works on the unacknowledged candidate and returns false when
+there is none, so call it before `acknowledge`. `acknowledge` releases the finished result. Only owner or
 admin personal devices may rotate. A manager who bypasses staging and appends
 directly can withhold the key. That is a known availability limitation, not a
 confidentiality break.
@@ -277,15 +320,19 @@ Independent MVP member removal uses `WorkspaceControl.execute({ _tag: "RemoveMem
 ## WorkspaceControl and the key round
 
 `WorkspaceControl` (_requires `DeviceIdentity`, `LedgerSubmission`,
-`LedgerSync`_) signs ordinary commands (admit member or device, set role,
-revoke, transfer owner) against a freshly refreshed view and submits each once.
+`LedgerSync`_) signs ordinary commands (declare capabilities, admit member or device,
+remove member, set role, revoke device, transfer owner, checkpoint, admit or revoke a
+cloud machine) against a freshly refreshed view and submits each once. A due capability
+declaration (position 1) or checkpoint record is submitted first.
 A pending or unacknowledged submission blocks new signing. A result is
 acknowledged only after the local feed contains the checkpoint it observed.
 
-`runWorkspaceKeyRound(limit, cursors)` (_requires `KeyRepair`, `KeyReceiver`,
-`KeyDistributor`_) is one finite maintenance round: flush repairs, resume
-installs, fetch one mailbox page, send reports, reconcile and send deliveries,
-send reports again, list results. Each queue keeps its own cursor hint.
+`runWorkspaceKeyRound(limit, cursors, beforeReceive?, { recipients, missingOnly }?)`
+(_requires `KeyRepair`, `KeyReceiver`, `KeyDistributor`_) is one finite maintenance
+round: run `beforeReceive`, flush repairs, resume installs, fetch one mailbox page,
+queue and flush repairs for retired digests, send reports, list receive and repair
+results; then reconcile and send deliveries and list delivery results; then send
+reports again. Each queue keeps its own cursor hint.
 
 Receive (including committed staging) and distribution run as separate finite phases.
 A failed receive cannot prevent reconciliation/delivery. `WorkspaceKeyRoundFailure`
@@ -311,16 +358,20 @@ returns one handle: ledger commands, rotation and removal, the key round,
 documents (`document(resource, model)` returns the Streams binding plus
 native state), results and acknowledgements, recovery.
 
-Calls on the handle are serialized where they change state. `close()` stops
-platform work, waits active operations, then releases workflows and stores.
+Calls on the handle that change state run one at a time, except `cleanupStaged`,
+`receiveCommittedEpoch`, `recoverHistory` and sealing or opening document content.
+`close()` stops platform work, interrupts active operations and waits for them to
+settle, then releases workflows and stores.
 `E2eeWorkspace.restoreFromRecovery` runs the recovery device's restore, then
-opens the new personal device's workspace with the recovered keys installed.
+opens the new personal device's workspace with the recovered keys installed. It reads
+every epoch from 0 to the recovered one, so it fails with `missing-key` after the
+device was admitted when that history contains an abandoned epoch (known gap).
 
 ## Recovery
 
 `RecoveryVaults` (_requires `RecoveryVaultStore`, `RecoveryVaultLocalStore`_)
-creates and unlocks vault-v1 vaults: a recovery file kept offline, or a
-passkey PRF. Every create and open takes the signed-in client's service `locator`;
+creates and unlocks vault-v1 vaults: a recovery file kept offline, a
+passkey PRF or a recovery password. Every create and open takes the signed-in client's service `locator`;
 a file is written with that value, and opening a file whose `serviceLocator` differs
 fails with `locator-mismatch` before any store read. Core compares the strings
 exactly and never connects to the file's value; hosts supply one canonical value.
@@ -341,7 +392,7 @@ device is active in its verified ledger. `revokeOtherRecoveryDevices`
 revokes every other recovery device of the membership from the verified ledger, for
 whole-vault replacement. A restore stops unless the
 ledger contains the package's `head` and `length` checkpoint. A recovery device
-admits a new personal device after installing authenticated epoch keys. It tries the current epoch first, then the highest available committed epoch and its complete history chain. Missing or invalid envelopes do not prevent admission when an older committed key is available; at epoch zero the authenticated recovery identity alone permits admission. `partialEpochKey` distinguishes this governance recovery from current-key readiness; `epoch` is the highest recovered epoch, or null if none. Newer epochs still need repair or abandonment; account restore retains a retryable `partial` marker until current-key recovery finishes. An epoch-zero envelope still in flight remains `Pending` without admitting a zero-key device. Ledger, native-crypto and storage failures remain failures. Each private package is canonical CBOR with `formatVersion: 2`; a missing or
+admits a new personal device after installing authenticated epoch keys. It tries the current epoch first, then the highest available committed epoch and its complete history chain. Missing or invalid envelopes do not prevent admission when an older committed key is available; at epoch zero the authenticated recovery identity alone permits admission. `partialEpochKey` distinguishes this governance recovery from current-key readiness; `epoch` is the highest recovered epoch, or null if none; in a `Pending` result returned before admission it is the ledger's current epoch instead. Newer epochs still need repair or abandonment; account restore retains a retryable `partial` marker until current-key recovery finishes. An epoch-zero envelope still in flight remains `Pending` without admitting a zero-key device. Ledger, native-crypto and storage failures remain failures. Each private package is canonical CBOR with `formatVersion: 2`; a missing or
 other version, a `deviceId` that is not 64 lowercase hex characters, a `signatureSeed` that is
 not 32 bytes, a `transportPrivate` that is not the exact 48-byte RFC 8410 PKCS#8
 Ed25519 encoding, an `encryptionPublic` that is not a valid 1,216-byte X-Wing
@@ -364,7 +415,9 @@ record at the saved position permits a new signature with the same device keys.
 If retention removed that hash, a genuine view at or beyond the position can
 instead prove the admission never happened through its complete device history,
 or the revocation never happened through the target's still-active state;
-CAS replaces the local journal before the next invocation submits it. Legacy setup
+CAS replaces the local journal before the new original is submitted. Setup, restore and
+replacement submit it on the next invocation; revoking recovery devices re-signs and
+submits within the same call, at most three times. Legacy setup
 journals recover the position from the signed predecessor in verified history
 only while registration is pending. An already active R reconciles its original
 submission even when retention removed the admission hash. Finished setup clears
@@ -383,12 +436,13 @@ AAD and a device P-384 signature.
   (`@lody/e2ee-core/adapters/loro-streams`) is the payload-protection binding
   for a `@loro-dev/streams-crdt` document. It seals updates (header 3) and
   snapshots (header 4, with the continuation offset inside the signed header),
-  and opens what it reads. It takes its signer, ledger view and keys from
+  and opens what it reads. With model `roost` it accepts updates only and refuses
+  snapshots. It takes its signer, ledger view and keys from
   `DeviceIdentity`, `VerifiedLedger` and `InstalledEpochHistory`.
 - **Other transports**: `sealDocument`, `openDocument` and
   `authenticateDocument` (`/protocol`) take a document key, a signer and a
   verified-view lookup. A new seal requires current write permission and a verified published epoch
-  no later than current, checked before encryption and again after signing.
+  that is no later than current and not abandoned, checked before encryption and again after signing.
   Pending manual rotation does not stop retained-key sends. Each
   run encrypts anew, so a retry must resend the returned bytes.
 - Reading authenticates the historical author before decrypting. A revoked
@@ -406,14 +460,15 @@ failures propagate.
 
 ### Retained feed origin
 
-A retained origin contains this caller's local v6 export and source `offset`.
+A retained origin contains this caller's local v7 export and source `offset`.
 It preserves provenance, every verified hash already held by that view, and original
 epoch publications as a length-delimited binary table, without the CBOR array count limit.
-The retained codec and feed adapters share a 64 MiB ceiling; each feed still enforces
-its configured byte budget. Rebase therefore cannot discard anchors used by pending submissions,
+The SQLite and IndexedDB feed stores accept an origin of at most 1,000,000,000 bytes, and
+each feed enforces its configured byte budget. Without an explicit budget the retained
+codec allows 64 MiB, or more when the ledger position permits a larger state. Rebase therefore cannot discard anchors used by pending submissions,
 candidates or installations. These retained facts remain bounded by the feed byte budget;
 capacity failure preserves the existing cache and journals. Remote snapshots, comparison
-digests and local retained envelopes use v6. Snapshot imports invent no older hashes or
+digests and local retained envelopes use v7. Snapshot imports invent no older hashes or
 publications: current keys can arrive through the ordinary authenticated mailbox, and
 later ledger publications enable staging discovery normally.
 
@@ -425,14 +480,14 @@ A newer cache must contain the independently retained pin; equal positions requi
 
 Provide `LedgerPinStore` and `LedgerFeedSource` on opening to enable bounded recovery.
 For a corrupt or old-format cache, SQLite and IndexedDB implement `rebuild`: first replay
-original records from genesis and prove both the highest stored tail and independent pin,
+original records from genesis (or from the caller's verified checkpoint origin) and prove both the highest stored tail and independent pin,
 then CAS-replace only the feed cache in one transaction. Interrupted writes leave the
 previous cache intact. Pins and workflow journals are never cleared. Missing history,
 network/storage failure or conflicting evidence leaves recovery unsuccessful and retryable;
 it does not authorize a lower checkpoint. Invalid genesis/snapshot origins and protocol-upgrade or native-verification failures
-are returned directly, without network repair. A valid genesis-origin cache behind its
-independent pin also catches up through the source. Custom stores without `rebuild` return
-`retained-cache-invalid` for an unusable cache.
+are returned directly, without network repair. A valid genesis- or checkpoint-origin cache behind its
+independent pin also catches up through the source. Without a `LedgerFeedSource`, or with a
+custom store that lacks `rebuild`, an unusable cache fails with `retained-cache-invalid`.
 
 `InstalledEpochKeys.check(epoch)` verifies a stored key's current eligibility and
 commitment, disposing its temporary material instead of returning a secret to a status reader.

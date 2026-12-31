@@ -1,4 +1,6 @@
+import { yieldConversationWork } from '@/lib/yield-conversation-work';
 import {
+  displayItemHints,
   applyTextRewrites,
   sanitizeMessageTextSpans,
   type MessageContent,
@@ -17,78 +19,6 @@ import { formatFileSize } from '@/lib/session-file-presentation';
 export const USER_TEXT_RENDER_LINE_LIMIT = 10;
 export const USER_TEXT_RENDER_CHAR_LIMIT = 900;
 
-/**
- * Items that are never folded into a turn's work region: attachments the agent
- * produced, the plan surfaces, the goal marker, and the "Exited Plan Mode"
- * switch that closes a plan turn.
- *
- * ONE list, used for both questions it answers — "does this item fold?" and
- * "is this item part of the tail that trails the answer?". They were two lists
- * (the tail one held only `image_group` and `switch_mode`), so a turn ending in
- * a `file` or a `proposed_plan` found no trailing tail, reported no visible
- * answer text, and folded the answer itself into "Worked for …". Attachments
- * now sort BELOW the plan, which puts a `file` last far more often, so the two
- * lists have to agree.
- */
-const isNeverCollapsedAssistantItem = (content: MessageContent | undefined): boolean =>
-  content?.type === 'image_group' ||
-  content?.type === 'image' ||
-  content?.type === 'file' ||
-  content?.type === 'plan' ||
-  content?.type === 'goal' ||
-  content?.type === 'proposed_plan' ||
-  // A warning/failure the stream folded back onto its emitting turn trails the
-  // answer the same way an attachment does. Left out, a turn that ends in one
-  // reports no visible answer and folds its own reply into "Worked for …".
-  content?.type === 'system_notice' ||
-  (content?.type === 'tool_call' && content.kind === 'switch_mode');
-
-/**
- * The answer is the final contiguous run of text before the never-collapsed
- * tail, not necessarily the last item. Every adjacent text block in that run
- * stays visible; a non-text item is the boundary between work and the answer.
- */
-const getFinalTextRunStart = (items: MessageContent[]): number => {
-  let index = items.length - 1;
-
-  while (index >= 0 && isNeverCollapsedAssistantItem(items[index])) {
-    index -= 1;
-  }
-
-  if (items[index]?.type !== 'text') {
-    return items.length;
-  }
-
-  while (index > 0 && items[index - 1]?.type === 'text') {
-    index -= 1;
-  }
-
-  return index;
-};
-
-export const shouldCollapseAssistantMessageItem = ({
-  content,
-  index,
-  items,
-  isTurnFinished,
-}: {
-  content: MessageContent;
-  index: number;
-  items: MessageContent[];
-  isTurnFinished: boolean;
-}): boolean => {
-  const itemCount = items.length;
-  const visibleTextRunStart = getFinalTextRunStart(items);
-
-  return (
-    isTurnFinished &&
-    itemCount > 1 &&
-    index < itemCount - 1 &&
-    !(content.type === 'text' && index >= visibleTextRunStart) &&
-    !isNeverCollapsedAssistantItem(content)
-  );
-};
-
 // Copyable text = plain `text` answers plus `proposed_plan` markdown. The plan
 // is the meaningful payload of a plan-only turn, so the message-footer copy
 // button must pick it up to stay consistent with every other message's copy
@@ -97,11 +27,53 @@ export const shouldCollapseAssistantMessageItem = ({
 const getCopyableItemText = (content: MessageContent): string =>
   content.type === 'text' ? content.text : content.type === 'proposed_plan' ? content.markdown : '';
 
-export const getTextContentFromMessageItems = (items: MessageContent[]): string =>
-  items
-    .map(getCopyableItemText)
+// The footer only needs to know whether the action is available. Assemble
+// the complete, ordered text on the copy gesture, including folded prose.
+export const hasCopyableProse = (items: readonly MessageContent[]) =>
+  items.some((item) => getCopyableItemText(item).trim().length > 0);
+
+function readCopyText(item: MessageContent) {
+  if (item.type !== 'text' && item.type !== 'proposed_plan') return '';
+  return displayItemHints(item)?.readForCopy?.() ?? getCopyableItemText(item);
+}
+
+export const getTextContentFromMessageItems = (items: MessageContent[]): string => {
+  const coordinatorBodies = items
+    .filter(
+      (item): item is Extract<MessageContent, { type: 'bot_message' }> =>
+        item.type === 'bot_message'
+    )
+    .map((item) => item.body.trim())
+    .filter((text) => text.length > 0);
+  if (coordinatorBodies.length > 0) return coordinatorBodies.join('\n\n');
+  return items
+    .map(readCopyText)
     .filter((text) => text.trim().length > 0)
     .join('\n\n');
+};
+
+export async function collectReplyText(items: MessageContent[]): Promise<string> {
+  const parts: string[] = [];
+  // A display getter can go empty after disposal or see a newer revision.
+  // Validate across yields before handing any data to the clipboard.
+  let watch: { validate(): void; dispose(): void } | undefined;
+  try {
+    let started = performance.now();
+    for (const item of items) {
+      watch ??= displayItemHints(item)?.watchCopy?.();
+      const text = readCopyText(item);
+      if (text.trim()) parts.push(text);
+      if (performance.now() - started >= 4) {
+        await yieldConversationWork();
+        started = performance.now();
+      }
+    }
+    watch?.validate();
+    return parts.join('\n\n');
+  } finally {
+    watch?.dispose();
+  }
+}
 
 export function extractTurnAttachmentMentionItems(
   items: readonly MessageContent[]
@@ -223,7 +195,11 @@ export function getMessageQuoteEditDraft(
         (s) => s.kind === 'message_quote'
       );
       if (quoteSpans.length > 0) {
-        for (let i = attachmentMentions.length - attachmentReconstructed.attachmentMentions.length; i < attachmentMentions.length; i += 1) {
+        for (
+          let i = attachmentMentions.length - attachmentReconstructed.attachmentMentions.length;
+          i < attachmentMentions.length;
+          i += 1
+        ) {
           const current = attachmentMentions[i]!;
           const localStart = current.start - baseOffset;
           let delta = 0;
@@ -260,7 +236,7 @@ export function getMessageQuoteEditDraft(
  * the user wants when they copy, and a skill or session mention expands to a
  * path or a `lody://session/` link that remains meaningful pasted elsewhere.
  */
-const COPY_AS_LABEL_SPAN_KINDS: ReadonlySet<MessageTextSpanKind> = new Set(['agent_role']);
+const COPY_AS_LABEL_SPAN_KINDS: ReadonlySet<MessageTextSpanKind> = new Set(['agent_role', 'bot']);
 
 /**
  * Replace those regions with their label, so the copied text reads like the

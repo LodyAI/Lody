@@ -331,9 +331,9 @@ describe('attachNativeCloudWorkspace (phase 2 plaintext cloud)', () => {
     expect(await nativeSupportsRoost(clientA)).toBe(true);
 
     const roostRoom = { kind: 'roost_stream' as const, id: `${ws}:sh:sess-roost-1` };
-    const writerSeed = new Uint8Array(32).fill(0x41);
+    const owner = { ownerId: new Uint8Array(32).fill(0x41) };
     await clientA.createRoom(ws, roostRoom, 'plaintext');
-    const first = await clientA.roostWriteBatch(ws, roostRoom, writerSeed, [
+    const first = await clientA.roostWriteBatch(ws, roostRoom, owner, [
       { kind: 'create', contentJson: JSON.stringify({ msg: 'before-ipc-drop' }) },
     ]);
     await clientA.syncRooms(ws, [roostRoom], NATIVE_CLOUD_REMOTE_ID);
@@ -359,7 +359,7 @@ describe('attachNativeCloudWorkspace (phase 2 plaintext cloud)', () => {
     for (const pending of retriesA.splice(0)) pending.retry();
     await waitFor(() => nativeRemoteReady(clientA, ws), 15_000);
 
-    const second = await clientA.roostWriteBatch(ws, roostRoom, writerSeed, [
+    const second = await clientA.roostWriteBatch(ws, roostRoom, owner, [
       { kind: 'create', contentJson: JSON.stringify({ msg: 'after-ipc-recovery' }) },
     ]);
     const report = await clientA.syncRooms(ws, [roostRoom], NATIVE_CLOUD_REMOTE_ID);

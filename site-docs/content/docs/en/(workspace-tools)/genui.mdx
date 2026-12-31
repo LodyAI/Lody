@@ -1,0 +1,63 @@
+---
+title: GenUI & Visual Outputs
+description: Turn complex explanations, trade-offs, architecture flows, and checklists into interactive visuals directly inside Lody chat replies — no syntax to learn.
+---
+
+# GenUI & Visual Outputs
+
+GenUI lets agents reply with interactive panels, charts, diagrams, and checklists inside the conversation, matching your light or dark theme.
+
+<GenUiPreview locale="en" />
+
+## How to use GenUI
+
+The agent generates GenUI automatically using the built-in **`genui`** skill:
+
+1. **Describe the view you want:** Ask for an estimator, a side-by-side comparison, an architecture walkthrough, or a release dashboard.
+2. **Invoke `$genui` explicitly:** If an agent responds with plain Markdown and you want a visual layout, mention **`$genui`** (type `$` in the composer) in your prompt.
+3. **Interact from the reply:** Adjust sliders, switch tabs, or compare metrics live. Action buttons can copy commands, open files, jump to another session or [Today](/docs/today-notes), or draft settings back into the composer.
+
+<Callout type="info" title="Platform support & safety">
+GenUI renders safely inside Lody's sandbox (no raw HTML or arbitrary scripts) across the **Desktop App**, **Web App**, and **native iOS and Android apps** (rendered with native UIKit/SwiftUI and Jetpack Compose controls).
+</Callout>
+
+## When to use GenUI
+
+| Scenario | Example prompt |
+| --- | --- |
+| **Capacity & cost estimators** | *"Build an interactive estimator for our cache cluster — shards, replicas, and memory tier."* |
+| **Architecture walkthroughs** | *"Trace how a request moves from the API gateway to the worker queue."* |
+| **Release readiness** | *"Summarize this branch: tests, latency changes, and rollout steps."* |
+| **Comparing proposals** | *"Compare Redis Streams vs. SQS across cost, latency, and ops overhead."* |
+| **Checklists & triage** | *"Turn this security audit into a checklist with severity labels and file links."* |
+
+## Example prompts
+
+```text
+$genui Build a capacity and cost estimator for our cache cluster —
+shard count, replica toggle, memory tier.
+```
+
+```text
+$genui Trace how incoming webhooks flow from API gateway to workers,
+with retry/dead-letter paths and buttons to open handler files.
+```
+
+```text
+$genui Release readiness dashboard for this branch: test pass rate,
+latency before/after, rollout stages, remaining risks.
+```
+
+## Next
+
+<Cards>
+  <Card href="/docs/skills" title="Skills ($)">
+    See how built-in skills like `$genui` and your own project skills work across agents.
+  </Card>
+  <Card href="/docs/preview" title="Browser & Simulator Preview">
+    Inspect live web dev servers and interactive iOS/Android simulators beside chat.
+  </Card>
+  <Card href="/docs/file-attachments" title="Files & Image Attachments">
+    Send screenshots to agents or receive uploaded captures and generated files in chat.
+  </Card>
+</Cards>

@@ -77,15 +77,22 @@ export function applyResolvedWindowTheme(
   }
 }
 
+// Three 14pt buttons, two 4pt gaps and 8pt side insets fill the 66pt rail.
+// Keep window controls above the content header, independent of the list state.
+export function getMacWindowButtonPosition(withRail: boolean) {
+  return withRail ? { x: 8, y: 10 } : { x: 16, y: 16 }
+}
+
 export function getBaseWindowChromeOptions(theme: ResolvedWindowTheme, platform: NodeJS.Platform) {
   return {
     show: false,
     backgroundColor: getMainWindowBackgroundColor(theme),
     autoHideMenuBar: true,
-    // Keep equal 16px window insets and the first light's 23px centre on the
-    // sidebar navigation icons' 23px centreline (15px start + 8px half-width).
     ...(platform === 'darwin'
-      ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 16, y: 16 } }
+      ? {
+          titleBarStyle: 'hiddenInset' as const,
+          trafficLightPosition: getMacWindowButtonPosition(false)
+        }
       : {}),
     // Windows: hide the native title bar and retain OS-drawn caption buttons
     // over a transparent background, with glyphs tinted to match the theme.

@@ -42,19 +42,18 @@ selector = replace(
   'factory(proxied ? target.href : url, init)'
 );
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-streams-js-'));
-const patch = 'patches/@loro-dev__streams-client@0.17.2.patch';
+const patch = 'patches/@loro-dev__streams-client@0.19.0.patch';
 try {
   const archive = execFileSync(
     'npm',
-    ['pack', '@loro-dev/streams-client@0.17.2', '--silent', '--ignore-scripts'],
+    ['pack', '@loro-dev/streams-client@0.19.0', '--silent', '--ignore-scripts'],
     { cwd: scratch, encoding: 'utf8' }
   ).trim();
   execFileSync('tar', ['-xzf', archive], { cwd: scratch });
   const index = 'dist/index.js',
-    mux = 'dist/ws-multiplexer-gwtCRyv7.js';
+    mux = 'dist/ws-multiplexer-Cf0RFWlY.js';
   const before = (name) => read(path.join(scratch, 'package', name));
 
-  // Keep the existing catchup fix as the first patch, applied independently.
   const original = before(index);
   let http = replace(
     original,
@@ -64,7 +63,7 @@ try {
   http = replace(
     http,
     'var StreamsClient = class {',
-    'import { pilotFetch } from "./lody-pilot.js";\nvar StreamsClient = class {'
+    'import { pilotFetch } from "./lody-pilot.js"; export { configureLodyStreamsRoutes, releaseLodyStreamsRoutes } from "./lody-pilot.js";\nvar StreamsClient = class {'
   );
   let socket =
     'import { pilotSocket, pilotStartup, pilotProbe } from "./lody-pilot.js";\n' +
@@ -104,7 +103,13 @@ try {
       // pnpm treats -N,0 insertions as *before* line N. Include the previous
       // line as a replacement anchor so the package also applies with patch(1).
       result.stdout.replace(/^@@ -(\d+),0 \+(\d+)(?:,(\d+))? @@$/gm, (header, from, to, count) => {
-        if (!Number(from)) return header;
+        // A prepended line anchors on the existing first line, matching the
+        // committed patch that pnpm applies.
+        if (!Number(from)) {
+          if (!previous || count !== undefined) return header;
+          const first = previous.split('\n')[0];
+          return '@@ -1 +0,2 @@\n-' + first + '\n+' + first;
+        }
         const anchor = previous.split('\n')[Number(from) - 1];
         return (
           '@@ -' +
@@ -126,23 +131,26 @@ try {
     '',
     selector.trimEnd().replace(/[ \t]+$/gm, '') + '\n' + adapter
   );
-  const lines = http.split('\n');
-  const insert = (line, anchor, code) => {
-    if (lines[line - 1].trim() !== anchor) throw Error('Catchup anchor changed');
-    lines.splice(line, 0, '\t\t\t\t' + code);
-  };
-  // Line numbers include the added pilot import.
-  insert(1708, 'const result = await this.readOnce({', 'loroWsCatchup: true,');
-  insert(
-    1049,
-    'const response = await this.http.fetchAuthorized(requestUrl, {',
-    '...(input.loroWsCatchup && { loroWsCatchup: true }),'
-  );
-  http = lines.join('\n');
   const idx = diff(index, original, http);
-  const next = idx + pilot + diff(mux, before(mux), socket);
+  const types = 'dist/index.d.ts';
+  const declared = before(types);
+  const marker = '//# sourceMappingURL=index.d.ts.map';
+  const typed = replace(
+    declared,
+    marker,
+    '/** Lody: route Streams I/O only through routes every live grant offers (`tokyo`, `gcp`). */\n' +
+      'export declare function configureLodyStreamsRoutes(grant: {\n' +
+      '  readonly gatewayBaseUrl?: string;\n' +
+      '  readonly routeCandidates?: readonly string[];\n' +
+      '  readonly expiresAtMs: number;\n' +
+      '}, owner: object): void;\n' +
+      '/** Lody: forget the grant `owner` held, e.g. when its token provider closes. */\n' +
+      'export declare function releaseLodyStreamsRoutes(owner: object): void;\n' +
+      marker
+  );
+  const next = idx + diff(types, declared, typed) + pilot + diff(mux, before(mux), socket);
   const lock = read('pnpm-lock.yaml');
-  const previous = lock.match(/'@loro-dev\/streams-client@0\.17\.2':\s+hash: ([a-f0-9]{64})/)[1];
+  const previous = lock.match(/'@loro-dev\/streams-client@0\.19\.0':\s+hash: ([a-f0-9]{64})/)[1];
   const hash = createHash('sha256').update(next).digest('hex');
   fs.writeFileSync(patch, next);
   fs.writeFileSync('pnpm-lock.yaml', lock.replaceAll(previous, hash));

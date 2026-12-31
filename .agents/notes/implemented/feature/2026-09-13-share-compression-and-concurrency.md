@@ -18,7 +18,7 @@ still binds the complete package before upload; this change does not introduce
 per-conversation upload admission or multipart state.
 
 This partially supersedes the preserve-all-history decision in the
-[static sharing design](../../proposed/architecture/2026-09-12-static-session-sharing.md).
+[static sharing design](../architecture/2026-09-12-static-session-sharing.md).
 Current omissions, compatibility and disclosure are defined by the
 [sharing Spec](../../../../specs/session-sharing.md), which remains draft.
 

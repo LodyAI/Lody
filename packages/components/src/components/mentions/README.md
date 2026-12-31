@@ -72,8 +72,9 @@ rules live in [AGENTS.md](AGENTS.md); the pipeline and its reasoning live in
   Session chips activate through `ai-gui/session-link-context.tsx` and stay inert
   where that navigator is absent or the surface is read-only.
 - Composer quotes use the Markdown prose link colour without a background, with outer spacing between
-  atomic snapshots. Chat quote drafts reuse external atomic range editing, with a read-only preview
-  and a dedicated `message_quote` history span. The shared formatter includes full
+  atomic snapshots. Chat quote drafts reuse external atomic range editing, with a dedicated
+  `message_quote` history span. Clicking one follows it to its source like a sent quote
+  (`ChatComposer.onNavigateToQuote`), with the read-only preview as the fallback. The shared formatter includes full
   snapshots in ACP text; supported editing rehydrates only validated quote spans.
   The [quote contract](../../../../../specs/conversation-message-quotes.md) and
   [decision/evidence](../../../../../.agents/notes/implemented/feature/2026-11-01-conversation-selection-quote-reintroduction.md)
@@ -85,4 +86,4 @@ rules live in [AGENTS.md](AGENTS.md); the pipeline and its reasoning live in
 - `desktop-slash-command-hub.tsx`, `slash-hub-items.ts`, `slash-hub-session-actions.ts`,
   `slash-hub-types.ts`, and `slash-hub-controller-helpers.ts` implement the desktop `/`
   and `、` Slash Command Hub (backed by `lib/slash-hub-trigger.ts` for trigger and
-  global-`/` rules).
+  global-`/` rules, and `lib/slash-hub-usage.ts` for pick-frequency ranking).

@@ -5,6 +5,7 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import type { MachineId } from '@lody/shared';
 import type { AppActionLink } from '@lody/shared/session-link';
 import {
+  botModeFeatureEnabledAtom,
   currentWorkspaceSlugAtom,
   lodyAgentFeatureEnabledAtom,
   settingsActiveTabAtom,
@@ -13,6 +14,7 @@ import {
   nextSettingsActionIntent,
   settingsContextAtom,
   type EncryptionSettingsSection,
+  type SettingsActionIntent,
 } from '@/atoms';
 import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
 import { useIsMobile } from './use-mobile';
@@ -24,7 +26,7 @@ type OpenSettingsOptions<T extends SettingsTabId = SettingsTabId> = {
   projectKey?: T extends 'projects' | 'github' ? string : never;
   machineOwnerUserId?: T extends 'machines' ? string : never;
   encryptionSection?: T extends 'encryption' ? EncryptionSettingsSection : never;
-  action?: Extract<SettingsLinkAction, { tab: T }>;
+  action?: Extract<SettingsActionIntent['action'], { tab: T }>;
 };
 
 /**
@@ -42,6 +44,7 @@ export function useOpenSettings() {
   const router = useRouter();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const setOpen = useSetAtom(settingsDialogOpenAtom);
   const setActiveTab = useSetAtom(settingsActiveTabAtom);
   const setContext = useSetAtom(settingsContextAtom);
@@ -53,7 +56,10 @@ export function useOpenSettings() {
 
       const requestedTab = tab ?? SETTINGS_DEFAULT_TAB;
       const resolvedTab: SettingsTabId =
-        requestedTab === 'lody-agent' && !lodyAgentEnabled ? 'agents' : requestedTab;
+        (requestedTab === 'lody-agent' && !lodyAgentEnabled) ||
+        (requestedTab === 'bot' && !botModeEnabled)
+          ? 'agents'
+          : requestedTab;
       // Every call rewrites all settings context; absent values reset to null.
       // The machine defaults to the action's machine so deep links name one target.
       const action = options?.action;
@@ -66,11 +72,15 @@ export function useOpenSettings() {
         machineOwnerUserId: options?.machineOwnerUserId ?? null,
         encryptionSection: options?.encryptionSection ?? null,
       });
-      if (options?.action) {
-        setActionIntent(nextSettingsActionIntent(options.action));
+      if (action) {
+        setActionIntent(nextSettingsActionIntent(action));
+      } else {
+        setActionIntent((current) => (current?.action.kind === 'settings' ? current : null));
       }
 
       if (!isMobile) {
+        // Shortcuts and links open without hover intent: fetch the panel alongside the modal.
+        void preloadSettingsCode(resolvedTab).catch(() => {});
         setActiveTab(resolvedTab);
         setOpen(true);
         return;
@@ -130,7 +140,14 @@ export function useOpenSettings() {
           void router.navigate({ to: '/$workspaceName/settings/agent-roles', params });
           return;
         case 'lody-agent':
-          void router.navigate({ to: '/$workspaceName/settings/lody-agent', params });
+          void router.navigate({
+            to: '/$workspaceName/settings/lody-agent',
+            params,
+            search: { machine: machineId },
+          });
+          return;
+        case 'bot':
+          void router.navigate({ to: '/$workspaceName/settings/bot', params });
           return;
         case 'memory':
           void router.navigate({ to: '/$workspaceName/settings/memory', params });
@@ -156,6 +173,9 @@ export function useOpenSettings() {
         case 'plugins':
           void router.navigate({ to: '/$workspaceName/settings/plugins', params });
           return;
+        case 'feedback':
+          void router.navigate({ to: '/$workspaceName/settings/feedback', params });
+          return;
         case 'about':
           void router.navigate({ to: '/$workspaceName/settings/about', params });
           return;
@@ -167,6 +187,7 @@ export function useOpenSettings() {
       }
     },
     [
+      botModeEnabled,
       isMobile,
       lodyAgentEnabled,
       router,

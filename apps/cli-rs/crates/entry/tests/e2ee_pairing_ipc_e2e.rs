@@ -5,8 +5,8 @@ use lody_app::{
     VerifiedPrincipal,
 };
 use lody_entry::{
-    DaemonRunMetadata, DispatchPlan, LocalDaemonOptions, execute_offline_oneshot, parse_cli_args,
-    serve_local_daemon_with_options,
+    DaemonRunMetadata, DispatchPlan, LocalDaemonOptions, OneShotAction, execute_offline_oneshot,
+    parse_cli_args, serve_local_daemon,
 };
 use lody_ports::MachineId;
 use serde_json::{Value, json};
@@ -51,6 +51,12 @@ impl ApplicationService for PairingService {
                     PortError::new(PortErrorKind::Conflict, "e2ee_binding_conflict")
                         .with_source(std::io::Error::other(SYNTHETIC_SECRET)),
                 );
+            }
+            Some("not-authenticated") => {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "e2ee_not_authenticated",
+                ));
             }
             Some("invalid-response") => {
                 return Ok(json!({
@@ -155,7 +161,7 @@ async fn electron_pairing_contract_over_the_daemons_control_socket() {
         let data = data.clone();
         let shutdown = shutdown.clone();
         async move {
-            serve_local_daemon_with_options(
+            serve_local_daemon(
                 &data,
                 &home,
                 "lody-oss",
@@ -266,6 +272,12 @@ async fn electron_pairing_contract_over_the_daemons_control_socket() {
         ),
         (
             PAIR_PATH,
+            pairing_request("activate", "not-authenticated"),
+            503,
+            json!({ "ok": false, "error": "e2ee_account_unavailable" }),
+        ),
+        (
+            PAIR_PATH,
             pairing_request("prepare", "unrecognized-error"),
             503,
             json!({ "ok": false, "error": "e2ee_pairing_unavailable" }),
@@ -342,6 +354,47 @@ fn e2ee_pair_confirmation_preserves_all_groups_and_escapes_machine_controls() {
             "protection": "os-keystore", "confirmationSummary": summary,
         })
     );
+}
+
+/// `--start` rides on the same one-shot pairing plan. The library path never starts a daemon
+/// itself (the one-shot runtime still holds the storage lease), so it refuses the flag instead of
+/// pairing and silently skipping the start.
+#[test]
+fn pair_start_parses_to_the_pairing_plan_and_is_not_honored_by_the_library_path() {
+    let plain = parse(&["pair", "--offer", SYNTHETIC_SECRET, "--json"]).unwrap();
+    let started = parse(&["pair", "--offer", SYNTHETIC_SECRET, "--start", "--json"]).unwrap();
+    assert_ne!(plain, started);
+    assert_eq!(
+        started,
+        parse(&[
+            "machine",
+            "pair",
+            "--e2ee-offer",
+            SYNTHETIC_SECRET,
+            "--json",
+            "--start"
+        ])
+        .unwrap()
+    );
+    assert!(!format!("{started:?}").contains(SYNTHETIC_SECRET));
+    let DispatchPlan::OneShot(OneShotAction::Pair(args)) = started else {
+        panic!("expected the pairing one-shot")
+    };
+    assert!(args.start_requested());
+    let DispatchPlan::OneShot(OneShotAction::Pair(args)) = plain else {
+        panic!("expected the pairing one-shot")
+    };
+    assert!(!args.start_requested());
+    assert!(parse(&["pair", "--offer", SYNTHETIC_SECRET, "--start=yes"]).is_err());
+
+    let DispatchPlan::OneShot(action) =
+        parse(&["pair", "--offer", SYNTHETIC_SECRET, "--start"]).unwrap()
+    else {
+        panic!("expected a one-shot command")
+    };
+    let err = execute_offline_oneshot(&PairingService, action).unwrap_err();
+    assert!(err.message().contains("--start"));
+    assert!(!err.message().contains(SYNTHETIC_SECRET));
 }
 
 #[test]

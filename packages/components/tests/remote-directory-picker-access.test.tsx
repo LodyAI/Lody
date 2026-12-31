@@ -64,6 +64,20 @@ function createOps() {
   return { listRoots, browseDir, ops };
 }
 
+/**
+ * Installs a fake desktop bridge. Test files share one page, so the local platform's
+ * workspace poll, once another file starts it, can call the bridge at any time. It gets the
+ * reply it has without a bridge and never reaches `invoke`.
+ */
+function installIpc(invoke: (channel: string) => unknown): void {
+  (window as unknown as { ipc?: unknown }).ipc = {
+    invoke: async (channel: string) =>
+      channel === 'localPlatform.getSnapshot' ? undefined : invoke(channel),
+    on: () => () => undefined,
+    send: () => undefined,
+  };
+}
+
 describe('RemoteDirectoryPicker machine ownership', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
@@ -160,32 +174,28 @@ describe('RemoteDirectoryPicker machine ownership', () => {
       message: 'The local agent is turned off.',
     });
     const invoked: string[] = [];
-    (window as unknown as { ipc?: unknown }).ipc = {
-      invoke: async (channel: string) => {
-        invoked.push(channel);
-        if (channel === 'cli.setAutoStartEnabled') return { ok: true, enabled: true };
-        if (channel === 'cli.getState') {
-          return {
+    installIpc((channel) => {
+      invoked.push(channel);
+      if (channel === 'cli.setAutoStartEnabled') return { ok: true, enabled: true };
+      if (channel === 'cli.getState') {
+        return {
+          phase: 'running',
+          desiredState: 'running',
+          localAgentEnabled: true,
+          updatedAtMs: 0,
+          preventSleepEnabled: false,
+          startupStage: 'ready',
+          runtime: {
             phase: 'running',
-            desiredState: 'running',
-            localAgentEnabled: true,
+            machineId: ownMachineId,
+            pid: 1,
             updatedAtMs: 0,
-            preventSleepEnabled: false,
-            startupStage: 'ready',
-            runtime: {
-              phase: 'running',
-              machineId: ownMachineId,
-              pid: 1,
-              updatedAtMs: 0,
-              issues: [],
-            },
-          };
-        }
-        throw new Error(`Unexpected ${channel}`);
-      },
-      on: () => () => undefined,
-      send: () => undefined,
-    };
+            issues: [],
+          },
+        };
+      }
+      throw new Error(`Unexpected ${channel}`);
+    });
     try {
       await act(async () =>
         root?.render(
@@ -344,32 +354,28 @@ describe('RemoteDirectoryPicker machine ownership', () => {
       ownership: { kind: 'own' },
     };
     const invoked: string[] = [];
-    (window as unknown as { ipc?: unknown }).ipc = {
-      invoke: async (channel: string) => {
-        invoked.push(channel);
-        if (channel === 'cli.setAutoStartEnabled') return { ok: true, enabled: true };
-        if (channel === 'cli.getState') {
-          return {
+    installIpc((channel) => {
+      invoked.push(channel);
+      if (channel === 'cli.setAutoStartEnabled') return { ok: true, enabled: true };
+      if (channel === 'cli.getState') {
+        return {
+          phase: 'running',
+          desiredState: 'running',
+          localAgentEnabled: true,
+          updatedAtMs: 0,
+          preventSleepEnabled: false,
+          startupStage: 'ready',
+          runtime: {
             phase: 'running',
-            desiredState: 'running',
-            localAgentEnabled: true,
+            machineId: ownMachineId,
+            pid: 1,
             updatedAtMs: 0,
-            preventSleepEnabled: false,
-            startupStage: 'ready',
-            runtime: {
-              phase: 'running',
-              machineId: ownMachineId,
-              pid: 1,
-              updatedAtMs: 0,
-              issues: [],
-            },
-          };
-        }
-        throw new Error(`Unexpected ${channel}`);
-      },
-      on: () => () => undefined,
-      send: () => undefined,
-    };
+            issues: [],
+          },
+        };
+      }
+      throw new Error(`Unexpected ${channel}`);
+    });
     const render = (list: RemoteDirectoryPickerMachine[]) =>
       act(async () =>
         root?.render(
@@ -402,14 +408,10 @@ describe('RemoteDirectoryPicker machine ownership', () => {
   it('names this computer only while Run local agent is off', async () => {
     const seen: (string | null)[] = [];
     const reads: string[] = [];
-    (window as unknown as { ipc?: unknown }).ipc = {
-      invoke: async (channel: string) => {
-        reads.push(channel);
-        return 'machine-this';
-      },
-      on: () => () => undefined,
-      send: () => undefined,
-    };
+    installIpc((channel) => {
+      reads.push(channel);
+      return 'machine-this';
+    });
     const store = createStore();
     function Probe() {
       seen.push(useLocalAgentOffMachineId());
@@ -436,5 +438,86 @@ describe('RemoteDirectoryPicker machine ownership', () => {
     } finally {
       delete (window as unknown as { ipc?: unknown }).ipc;
     }
+  });
+
+  it('preserves path separator on deep paths, tooltips collapsed breadcrumbs, labels edit/go icons, and clears empty search', async () => {
+    const deepPath = '/Users/zoe/Workspaces/customer-platform/src/features/local-project-import';
+    const { ops } = createOps();
+    ops.listRoots = async () => ({
+      ok: true,
+      value: { platform: 'darwin', pathSeparator: '/', homeDir: deepPath },
+    });
+    ops.browseDir = async () => ({
+      ok: true,
+      value: {
+        path: deepPath,
+        parentPath: '/Users/zoe/Workspaces/customer-platform/src/features',
+        entries: [
+          {
+            name: 'components',
+            absolutePath: `${deepPath}/components`,
+            isSymlink: false,
+            hidden: false,
+          },
+        ],
+        truncated: false,
+      },
+    });
+
+    await act(async () =>
+      root?.render(
+        <RemoteDirectoryPicker
+          machines={machines}
+          initialMachineId={ownMachineId}
+          ops={ops}
+          onAdded={vi.fn()}
+          onClose={vi.fn()}
+        />
+      )
+    );
+
+    // Collapsed breadcrumb ellipsis carries the hidden prefix path as its tooltip.
+    const ellipsis = Array.from(container!.querySelectorAll('span')).find(
+      (el) => el.textContent === '…'
+    );
+    expect(ellipsis?.getAttribute('title')).toBe('/Users/zoe/Workspaces/customer-platform');
+
+    // Footer path keeps the trailing slash on the non-shrinking tail span.
+    const footerPath = container!.querySelector<HTMLParagraphElement>(`p[title="${deepPath}"]`);
+    expect(footerPath).not.toBeNull();
+    const pathSpans = Array.from(footerPath!.querySelectorAll('span')).map((el) => el.textContent);
+    expect(pathSpans).toEqual([
+      '/Users/zoe/Workspaces/customer-platform/src',
+      '/features/local-project-import',
+    ]);
+
+    // Icon buttons expose explicit aria-labels matching their titles.
+    const editPathBtn = container!.querySelector<HTMLButtonElement>(
+      'button[aria-label="Edit path"]'
+    );
+    expect(editPathBtn).not.toBeNull();
+    await act(async () => editPathBtn!.click());
+    const goBtn = container!.querySelector<HTMLButtonElement>('button[aria-label="Go"]');
+    expect(goBtn).not.toBeNull();
+
+    // Filtering to zero matches offers a one-click Clear button that restores entries.
+    const searchInput = container!.querySelector<HTMLInputElement>(
+      'input[aria-label="Search folders"]'
+    )!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        searchInput,
+        'nonexistent'
+      );
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container!.textContent).toContain('No folders match');
+    const clearBtn = Array.from(container!.querySelectorAll('button')).find(
+      (el) => el.textContent === 'Clear'
+    );
+    expect(clearBtn).toBeDefined();
+    await act(async () => clearBtn!.click());
+    expect(searchInput.value).toBe('');
+    expect(container!.textContent).toContain('components');
   });
 });

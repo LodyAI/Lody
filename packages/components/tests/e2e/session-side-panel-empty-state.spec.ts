@@ -6,7 +6,7 @@ test('panel launcher buttons stay equal as the panel is resized', async ({ page 
   await expect(title).toBeVisible();
   const panel = title.locator('xpath=../../../..');
   const buttons = title.locator('xpath=../div[2]/button');
-  await expect(buttons).toHaveCount(6);
+  await expect(buttons).toHaveCount(7);
 
   // A narrow panel wraps the longer label; resizing also exercises both grid layouts.
   for (const width of [180, 360, 420, 180]) {
@@ -21,12 +21,15 @@ test('panel launcher buttons stay equal as the panel is resized', async ({ page 
     );
     expect(sizes.every(({ height }) => Math.abs(height - sizes[0]!.height) < 0.5)).toBe(true);
     expect(sizes.every(({ height, contentHeight }) => contentHeight <= height)).toBe(true);
+    if (width >= 360) {
+      expect(sizes.every(({ height }) => height <= 41)).toBe(true);
+    }
   }
 
   // Opening the real side panel animates its width. Check the intermediate
   // frames too, while labels are reflowing between the one- and two-column layouts.
   const animatedHeights = await panel.evaluate((element) => {
-    const grid = element.querySelector('div:has(> button:nth-child(6))')!;
+    const grid = element.querySelector('div:has(> button:nth-child(7))')!;
     const animation = element.animate([{ width: '120px' }, { width: '420px' }], {
       duration: 220,
       easing: 'cubic-bezier(0.32, 0.72, 0, 1)',

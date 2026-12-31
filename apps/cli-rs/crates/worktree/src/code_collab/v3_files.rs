@@ -10,12 +10,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_ports::{
     CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES, CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES,
-    CODE_COLLAB_V3_MAX_TEXT_BYTES, CodeCollabErrorCode, CodeCollabSaveConflictReason,
-    CodeCollabTextFormat, CodeCollabV3BlockEncoding, CodeCollabV3DiskState,
-    CodeCollabV3EncodedBlock, CodeCollabV3ErrorCode, CodeCollabV3FileIdentity,
-    CodeCollabV3FileInspection, CodeCollabV3FileKind, CodeCollabV3LocateStepResult,
-    CodeCollabV3SaveClaimOutcome, CodeCollabV3SaveFaultMode, CodeCollabV3SaveLedgerRecord,
-    CodeCollabV3SaveLedgerState, CodeCollabV3SaveWriteOutcome,
+    CODE_COLLAB_V3_MAX_FILE_READ_BYTES, CODE_COLLAB_V3_MAX_TEXT_BYTES, CodeCollabErrorCode,
+    CodeCollabSaveConflictReason, CodeCollabTextFormat, CodeCollabV3BlockEncoding,
+    CodeCollabV3DiskState, CodeCollabV3EncodedBlock, CodeCollabV3ErrorCode,
+    CodeCollabV3FileIdentity, CodeCollabV3FileInspection, CodeCollabV3FileKind,
+    CodeCollabV3LocateStepResult, CodeCollabV3SaveClaimOutcome, CodeCollabV3SaveFaultMode,
+    CodeCollabV3SaveLedgerRecord, CodeCollabV3SaveLedgerState, CodeCollabV3SaveWriteOutcome,
 };
 use lody_telemetry::ResultObserveExt as _;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
@@ -112,15 +112,14 @@ fn ensure_v3_contained(
 }
 
 /// Validates a prefix buffer for UTF-8, allowing an incomplete trailing UTF-8 sequence when
-/// `has_more_bytes` is true. Returns the valid UTF-8 prefix slice.
-fn validate_utf8_prefix(bytes: &[u8], has_more_bytes: bool) -> Result<&str, CodeCollabV3ErrorCode> {
+/// `has_more_bytes` is true. Returns `None` when the prefix is invalid UTF-8 (binary content).
+fn validate_utf8_prefix(bytes: &[u8], has_more_bytes: bool) -> Option<&str> {
     match std::str::from_utf8(bytes) {
-        Ok(s) => Ok(s),
+        Ok(s) => Some(s),
         Err(err) if err.error_len().is_none() && has_more_bytes => {
-            std::str::from_utf8(&bytes[..err.valid_up_to()])
-                .map_err(|_| CodeCollabV3ErrorCode::InvalidEncoding)
+            std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()
         }
-        Err(_) => Err(CodeCollabV3ErrorCode::InvalidEncoding),
+        Err(_) => None,
     }
 }
 
@@ -188,6 +187,7 @@ pub(crate) fn v3_inspect_file(
     root: &Path,
     rel_path: &str,
     require_digest: bool,
+    max_binary_bytes: u64,
 ) -> Result<CodeCollabV3FileInspection, CodeCollabV3ErrorCode> {
     let (canonical_root, absolute, workspace_path) = resolve_v3_contained_file(root, rel_path)?;
     let link_meta = fs::symlink_metadata(&absolute).map_err(|e| map_io_err(&e))?;
@@ -207,6 +207,16 @@ pub(crate) fn v3_inspect_file(
     let before_id = file_identity_from_meta(&fmeta);
     let version = before_id.version_token();
 
+    let effective_binary_limit = if require_digest {
+        max_binary_bytes.min(CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES)
+    } else {
+        max_binary_bytes.min(CODE_COLLAB_V3_MAX_FILE_READ_BYTES)
+    };
+    let max_any_bytes = effective_binary_limit.max(CODE_COLLAB_V3_MAX_TEXT_BYTES);
+    if before_id.size > max_any_bytes {
+        return Err(CodeCollabV3ErrorCode::TooLarge);
+    }
+
     if before_id.size == 0 {
         return Ok(CodeCollabV3FileInspection {
             rel_path: workspace_path,
@@ -223,17 +233,44 @@ pub(crate) fn v3_inspect_file(
         });
     }
 
+    // Files larger than the 10 MiB text ceiling can only be opened as chunked read-only binary
+    // handles (`!require_digest` with `effective_binary_limit > 10 MiB`), without reading or
+    // hashing the whole file during `v3-query`.
+    if !require_digest && before_id.size > CODE_COLLAB_V3_MAX_TEXT_BYTES {
+        return Ok(CodeCollabV3FileInspection {
+            rel_path: workspace_path,
+            identity: before_id,
+            version,
+            raw_bytes: fmeta.len(),
+            kind: CodeCollabV3FileKind::Binary,
+            format: None,
+            digest: None,
+        });
+    }
+
     let sniff_limit = CODE_COLLAB_BINARY_SNIFF_PREFIX_BYTES
         .min(usize::try_from(before_id.size).unwrap_or(CODE_COLLAB_BINARY_SNIFF_PREFIX_BYTES));
     let sniff = read_prefix(&mut file, sniff_limit).map_err(|e| map_io_err(&e))?;
     let has_more = (sniff.len() as u64) < before_id.size;
 
-    if sniff.contains(&0) {
-        if before_id.size > CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES {
+    let valid_prefix = if sniff.contains(&0) {
+        None
+    } else {
+        validate_utf8_prefix(&sniff, has_more)
+    };
+
+    if valid_prefix.is_none() {
+        if before_id.size > effective_binary_limit {
             return Err(CodeCollabV3ErrorCode::TooLarge);
         }
         let digest = if require_digest {
-            let d = stream_binary_digest(&mut file, &sniff, &before_id, &absolute)?;
+            let d = stream_binary_digest(
+                &mut file,
+                &sniff,
+                &before_id,
+                &absolute,
+                effective_binary_limit,
+            )?;
             Some(d)
         } else {
             None
@@ -254,7 +291,7 @@ pub(crate) fn v3_inspect_file(
     }
 
     if !require_digest {
-        let valid_prefix = validate_utf8_prefix(&sniff, has_more)?;
+        let valid_prefix = valid_prefix.unwrap_or("");
         let format = CodeCollabTextFormat {
             encoding: "utf8".to_string(),
             bom: Some(sniff.starts_with(&[0xEF, 0xBB, 0xBF])),
@@ -272,45 +309,63 @@ pub(crate) fn v3_inspect_file(
         });
     }
 
-    // Strict streaming verification: full raw SHA-256 + NUL + UTF-8 + BOM/EOL + identity recheck.
+    // Strict streaming verification: full raw SHA-256 + NUL/UTF-8 classification + BOM/EOL + identity recheck.
     let mut hasher = Sha256::new();
     let mut eol_tracker = StreamingEolTracker::default();
     let mut utf8_carry = Vec::<u8>::with_capacity(4);
-    let mut saw_nul = false;
+    let mut is_binary = false;
     let bom = sniff.starts_with(&[0xEF, 0xBB, 0xBF]);
     let mut total_read = 0u64;
 
-    let mut process_chunk =
-        |chunk: &[u8], total_read: &mut u64| -> Result<(), CodeCollabV3ErrorCode> {
-            hasher.update(chunk);
-            *total_read = total_read.saturating_add(chunk.len() as u64);
-            if saw_nul {
-                return Ok(());
+    let mut process_chunk = |chunk: &[u8],
+                             total_read: &mut u64|
+     -> Result<(), CodeCollabV3ErrorCode> {
+        hasher.update(chunk);
+        *total_read = total_read.saturating_add(chunk.len() as u64);
+        if is_binary {
+            if *total_read > effective_binary_limit {
+                return Err(CodeCollabV3ErrorCode::TooLarge);
             }
-            if chunk.contains(&0) {
-                saw_nul = true;
-                return Ok(());
+            return Ok(());
+        }
+        if chunk.contains(&0) {
+            is_binary = true;
+            utf8_carry.clear();
+            if before_id.size > effective_binary_limit || *total_read > effective_binary_limit {
+                return Err(CodeCollabV3ErrorCode::TooLarge);
             }
-            eol_tracker.feed(chunk);
-            let mut combined_buf;
-            let slice = if utf8_carry.is_empty() {
-                chunk
-            } else {
-                combined_buf = Vec::with_capacity(utf8_carry.len() + chunk.len());
-                combined_buf.extend_from_slice(&utf8_carry);
-                combined_buf.extend_from_slice(chunk);
-                utf8_carry.clear();
-                combined_buf.as_slice()
-            };
-            match std::str::from_utf8(slice) {
-                Ok(_) => Ok(()),
-                Err(err) if err.error_len().is_none() => {
-                    utf8_carry.extend_from_slice(&slice[err.valid_up_to()..]);
-                    Ok(())
-                }
-                Err(_) => Err(CodeCollabV3ErrorCode::InvalidEncoding),
-            }
+            return Ok(());
+        }
+        let mut combined_buf;
+        let slice = if utf8_carry.is_empty() {
+            chunk
+        } else {
+            combined_buf = Vec::with_capacity(utf8_carry.len() + chunk.len());
+            combined_buf.extend_from_slice(&utf8_carry);
+            combined_buf.extend_from_slice(chunk);
+            utf8_carry.clear();
+            combined_buf.as_slice()
         };
+        match std::str::from_utf8(slice) {
+            Ok(_) => {
+                eol_tracker.feed(chunk);
+                Ok(())
+            }
+            Err(err) if err.error_len().is_none() => {
+                eol_tracker.feed(chunk);
+                utf8_carry.extend_from_slice(&slice[err.valid_up_to()..]);
+                Ok(())
+            }
+            Err(_) => {
+                is_binary = true;
+                utf8_carry.clear();
+                if before_id.size > effective_binary_limit || *total_read > effective_binary_limit {
+                    return Err(CodeCollabV3ErrorCode::TooLarge);
+                }
+                Ok(())
+            }
+        }
+    };
 
     process_chunk(&sniff, &mut total_read)?;
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
@@ -325,15 +380,15 @@ pub(crate) fn v3_inspect_file(
         process_chunk(&buf[..n], &mut total_read)?;
     }
 
-    if !saw_nul && !utf8_carry.is_empty() {
-        return Err(CodeCollabV3ErrorCode::InvalidEncoding);
+    if !is_binary && !utf8_carry.is_empty() {
+        is_binary = true;
     }
 
     verify_file_identity_unchanged(&file, &absolute, &before_id, total_read)?;
 
     let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
-    if saw_nul {
-        if before_id.size > CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES {
+    if is_binary {
+        if before_id.size > effective_binary_limit {
             return Err(CodeCollabV3ErrorCode::TooLarge);
         }
         return Ok(CodeCollabV3FileInspection {
@@ -367,6 +422,7 @@ fn stream_binary_digest(
     already_read: &[u8],
     before_id: &CodeCollabV3FileIdentity,
     absolute: &Path,
+    max_binary_bytes: u64,
 ) -> Result<String, CodeCollabV3ErrorCode> {
     let mut hasher = Sha256::new();
     hasher.update(already_read);
@@ -378,7 +434,7 @@ fn stream_binary_digest(
             break;
         }
         total_read = total_read.saturating_add(n as u64);
-        if total_read > CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES {
+        if total_read > max_binary_bytes {
             return Err(CodeCollabV3ErrorCode::Stale);
         }
         hasher.update(&buf[..n]);
@@ -982,7 +1038,12 @@ fn inspect_conflict_disk_state(
     CodeCollabV3DiskState,
     Option<CodeCollabV3FileInspection>,
 ) {
-    match v3_inspect_file(root, rel_path, true) {
+    match v3_inspect_file(
+        root,
+        rel_path,
+        true,
+        CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+    ) {
         Ok(inspection) => match inspection.kind {
             CodeCollabV3FileKind::Text => (
                 inspection.digest.clone(),
@@ -1390,7 +1451,13 @@ mod tests {
         let ledger_path = dir.path().join("ledger.sqlite");
         assert!(v3_save_ledger_init(&ledger_path));
 
-        let insp = v3_inspect_file(dir.path(), "doc.txt", true).unwrap();
+        let insp = v3_inspect_file(
+            dir.path(),
+            "doc.txt",
+            true,
+            CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+        )
+        .unwrap();
         let nonce = "fixedcollisionnonce";
         let pre_existing_tmp = dir.path().join(format!(".lody-v3-save-{nonce}"));
         fs::write(&pre_existing_tmp, b"someone-elses-file").unwrap();
@@ -1466,5 +1533,132 @@ mod tests {
         fs::write(&tmp_path, b"unrelated").unwrap();
         drop(owned);
         assert_eq!(fs::read(&tmp_path).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn non_utf8_without_nul_is_binary_and_save_still_requires_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        // Standard PDF header comment uses high-bit non-UTF-8 bytes without NUL.
+        let pdf_bytes = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<< /Type /Catalog >>\nendobj\n";
+        assert!(!pdf_bytes.contains(&0));
+        fs::write(dir.path().join("sample.pdf"), pdf_bytes).unwrap();
+
+        let preview = v3_inspect_file(
+            dir.path(),
+            "sample.pdf",
+            false,
+            CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+        )
+        .unwrap();
+        assert_eq!(preview.kind, CodeCollabV3FileKind::Binary);
+        assert!(preview.format.is_none());
+        assert!(preview.digest.is_none());
+
+        let strict = v3_inspect_file(
+            dir.path(),
+            "sample.pdf",
+            true,
+            CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+        )
+        .unwrap();
+        assert_eq!(strict.kind, CodeCollabV3FileKind::Binary);
+        assert!(strict.format.is_none());
+        assert_eq!(
+            strict.digest.as_deref(),
+            Some(sha256_digest(pdf_bytes).as_str())
+        );
+
+        // Valid ASCII first 8 KiB followed by non-UTF-8 bytes without NUL also classifies as Binary on streaming digest.
+        let mut delayed_non_utf8 = vec![b'A'; CODE_COLLAB_BINARY_SNIFF_PREFIX_BYTES + 16];
+        delayed_non_utf8[CODE_COLLAB_BINARY_SNIFF_PREFIX_BYTES + 4] = 0xe2;
+        delayed_non_utf8[CODE_COLLAB_BINARY_SNIFF_PREFIX_BYTES + 5] = 0xe3;
+        delayed_non_utf8[CODE_COLLAB_BINARY_SNIFF_PREFIX_BYTES + 6] = 0xcf;
+        delayed_non_utf8[CODE_COLLAB_BINARY_SNIFF_PREFIX_BYTES + 7] = 0xd3;
+        fs::write(dir.path().join("delayed.pdf"), &delayed_non_utf8).unwrap();
+
+        let delayed = v3_inspect_file(
+            dir.path(),
+            "delayed.pdf",
+            true,
+            CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+        )
+        .unwrap();
+        assert_eq!(delayed.kind, CodeCollabV3FileKind::Binary);
+        assert!(delayed.format.is_none());
+        assert_eq!(
+            delayed.digest.as_deref(),
+            Some(sha256_digest(&delayed_non_utf8).as_str())
+        );
+
+        // Save validation still strictly rejects invalid UTF-8 with InvalidEncoding.
+        let invalid_utf8 = [0xff, 0xfe, 0xfd];
+        assert_eq!(
+            validate_save_text_bytes(&invalid_utf8, &sha256_digest(&invalid_utf8), None),
+            Err(CodeCollabV3ErrorCode::InvalidEncoding)
+        );
+    }
+
+    #[test]
+    fn chunked_binary_limit_allows_over_5_mib_up_to_100_mib_and_rejects_above_100_mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let six_mib_len = 6 * 1024 * 1024u64;
+        let six_mib_path = dir.path().join("clip.mp4");
+        {
+            let mut f = fs::File::create(&six_mib_path).unwrap();
+            f.write_all(b"\x00\x00\x00\x18ftypmp42").unwrap();
+            f.seek(SeekFrom::Start(six_mib_len - 8)).unwrap();
+            f.write_all(b"END_CLIP").unwrap();
+        }
+
+        // Single-preview ceiling (5 MiB) rejects 6 MiB binary.
+        assert_eq!(
+            v3_inspect_file(
+                dir.path(),
+                "clip.mp4",
+                false,
+                CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+            ),
+            Err(CodeCollabV3ErrorCode::TooLarge)
+        );
+        // require_digest: true stays capped at 5 MiB even if caller passes 100 MiB.
+        assert_eq!(
+            v3_inspect_file(
+                dir.path(),
+                "clip.mp4",
+                true,
+                CODE_COLLAB_V3_MAX_FILE_READ_BYTES,
+            ),
+            Err(CodeCollabV3ErrorCode::TooLarge)
+        );
+
+        // Chunked read limit (100 MiB) with require_digest: false succeeds without computing digest.
+        let insp = v3_inspect_file(
+            dir.path(),
+            "clip.mp4",
+            false,
+            CODE_COLLAB_V3_MAX_FILE_READ_BYTES,
+        )
+        .unwrap();
+        assert_eq!(insp.kind, CodeCollabV3FileKind::Binary);
+        assert_eq!(insp.raw_bytes, six_mib_len);
+        assert!(insp.digest.is_none());
+        let tail =
+            v3_read_file_range(dir.path(), "clip.mp4", &insp.identity, six_mib_len - 8, 8).unwrap();
+        assert_eq!(tail, b"END_CLIP");
+
+        // File exceeding 100 MiB (sparse 100 MiB + 1 byte) is rejected even at chunked limit.
+        let oversized = dir.path().join("huge.bin");
+        let f = fs::File::create(&oversized).unwrap();
+        f.set_len(CODE_COLLAB_V3_MAX_FILE_READ_BYTES + 1).unwrap();
+        drop(f);
+        assert_eq!(
+            v3_inspect_file(
+                dir.path(),
+                "huge.bin",
+                false,
+                CODE_COLLAB_V3_MAX_FILE_READ_BYTES,
+            ),
+            Err(CodeCollabV3ErrorCode::TooLarge)
+        );
     }
 }

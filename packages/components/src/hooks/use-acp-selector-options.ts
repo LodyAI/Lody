@@ -5,14 +5,15 @@ import {
   type AcpSelectorOptions,
   type AcpSelectorTarget,
 } from '@/components/shared/acp-selector-options';
-import { localizeBuiltinGrokSelectorOptions } from '@/lib/grok-acp-selector-i18n';
+import { localizeAcpSelectorOptions } from '@/lib/acp-selector-i18n';
 
 /**
  * Hook that builds ACP selector options for the given target.
  *
- * Mode/model names and descriptions are taken verbatim from agent-reported
- * capabilities. The Lody-owned builtin Grok compatibility options are localized
- * because those strings are synthesized by Lody rather than authored upstream.
+ * Labels for ids defined by Lody's own adapters (builtin Claude, Codex, Kimi,
+ * Pi, DeepSeek Harness, Grok) and by Lody itself are localized by id; unknown
+ * ids — registry/custom agents, dynamic providers, model names — keep the
+ * agent-reported text verbatim. See `lib/acp-selector-i18n.ts`.
  */
 export function useAcpSelectorOptions(target?: AcpSelectorTarget): AcpSelectorOptions {
   const { t } = useTranslation();
@@ -40,9 +41,10 @@ export function useAcpSelectorOptions(target?: AcpSelectorTarget): AcpSelectorOp
           }
         : undefined
     );
-    return targetCliType === 'builtin' && targetAgentType?.toLowerCase() === 'grok'
-      ? localizeBuiltinGrokSelectorOptions(options, t)
-      : options;
+    return localizeAcpSelectorOptions(options, t, {
+      cliType: targetCliType,
+      agentType: targetAgentType,
+    });
   }, [
     targetConfigId,
     targetMachine,

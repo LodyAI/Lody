@@ -12,12 +12,9 @@ Translation: current
 `popup.inset`，于是每行图标都比触发器图标右移约 4 CSS px。与此同时，侧栏
 导航行（新对话／定时任务／搜索）把 16px 图标包进 20px 的 `w-5` 槽位，使
 每个导航 glyph 比侧栏已有前导列（wordmark 文本、组标签与项目行共享的 +14
-内容边缘）右移 2px。两处修复遵循同一契约：弹层的可见边缘保持在触发器
-边缘上，而内部行回探穿过 `popup.inset`（`marginInline: -4px`，与
-`composerSurface.popupList` 记录的同一回探手法），使行内前导列落在触发器
-自身的列上——共享边缘加一个 item pad；导航槽位收缩为 16px 图标盒
-（`w-4`），落在 +14 边缘、标签落在共享的 +38 文本列。纯图标 permission
-触发器的 glyph 通过起始侧外边距同样落到共享列上；设置账户头像骑在导航
+内容边缘）右移 2px。弹层最初的修复是让内部行回探穿过 `popup.inset`；
+该回探已不再使用，弹层的可见边缘保持在触发器边缘上，行保留共享 inset。导航槽位收缩为 16px 图标盒
+（`w-4`），落在 +14 边缘、标签落在共享的 +38 文本列。设置账户头像骑在导航
 图标列的中线上。机器选择器按负责人决定保留原有几何：更早的 `alignOffset`
 方案已被否决（它把整个可见表面滑出触发器），随后负责人又豁免了机器菜单
 的回探修复。Playwright 实测与两条持久 e2e 规约钉住每条轴，包括弹层边缘
@@ -56,21 +53,11 @@ trigger          弹层边缘 = 触发器边缘
                  \-> 同一 16px 盒、同一列；填充横向铺满表面
 ```
 
-## 回探表达的含义
+## 当前 composer 菜单的图标列
 
-`menuList` 编码的是"弹层共享触发器的内容网格"：前导列在边缘 +8，尾部
-内容在边缘 −8，行悬停填充横贯整个表面宽度（与分隔线一致——分隔线本就
-贯通到弹层两缘）。
-
-- run-config 菜单（`desktop-run-config-menu.tsx`）：带文字标签的触发器
-  内边距 8px、前导 glyph 16px——`menuList` 使行图标盒精确落在同一 +8
-  盒上。
-- permission 菜单：纯图标触发器是 28px 方块，居中放置 16px 盒于 +6——
-  这个盒行无法触及而不溢出表面。触发器改用 `iconOnlyGlyphLead`
-  （`marginInlineStart: space[1]`）：按居中 margin-box 计算，其边框盒
-  落在 [+8, +24]，与带标签触发器及菜单行共享的 +8 列一致。
-- 机器菜单（`DesktopMachineMenu`）两者都不用：行保留 inset 的 +12 列、
-  触发器保留 14px Monitor——原始状态，按负责人决定保留。
+回探已不再使用：run-config、permission 和机器菜单的行
+都保留共享的弹层 inset，图标盒位于弹层边缘 + 4px inset + 8px item pad。带文字标签的
+run-config 触发器 glyph 仍在 +8，纯图标 permission 触发器的 glyph 居中。
 
 ## 设置账户头像
 

@@ -283,6 +283,7 @@ pub(crate) fn extract_observed_session_capabilities(
         acknowledged_steer: negotiated.acknowledged_steer,
         session_title: negotiated.session_set_title,
         goal_actions: negotiated.goal_actions.clone(),
+        rate_limits_query: negotiated.rate_limits_query,
         source_version,
         auth_methods: negotiated.auth_methods.clone(),
     }
@@ -433,6 +434,7 @@ pub(crate) fn probe_acp_capabilities(
             let mut child = command.spawn().map_err(|e| AcpFailure::ProcessSpawn {
                 command: "claude".into(),
                 detail: e.to_string(),
+                os_errno: e.raw_os_error(),
             })?;
             let status = crate::authentication::wait_auth_child_exit_bounded(
                 &mut child,
@@ -456,6 +458,7 @@ pub(crate) fn probe_acp_capabilities(
                     acknowledged_steer: false,
                     session_title: false,
                     goal_actions: vec![],
+                    rate_limits_query: false,
                     source_version: launch.source_version,
                     auth_required: true,
                     auth_methods: builtin_fallback_auth_methods(
@@ -552,6 +555,8 @@ pub(crate) fn probe_acp_capabilities(
                 acknowledged_steer: negotiated.acknowledged_steer,
                 session_title: negotiated.session_set_title,
                 goal_actions: negotiated.goal_actions,
+                rate_limits_query: negotiated.rate_limits_query
+                    || crate::rate_limits::is_antigravity_quota_agent(config),
                 source_version: launch.source_version,
                 auth_required: true,
                 auth_methods,
@@ -583,6 +588,8 @@ pub(crate) fn probe_acp_capabilities(
                 acknowledged_steer: negotiated.acknowledged_steer,
                 session_title: negotiated.session_set_title,
                 goal_actions: negotiated.goal_actions,
+                rate_limits_query: negotiated.rate_limits_query
+                    || crate::rate_limits::is_antigravity_quota_agent(config),
                 source_version: launch.source_version,
                 auth_required: true,
                 auth_methods,
@@ -611,6 +618,8 @@ pub(crate) fn probe_acp_capabilities(
                 acknowledged_steer: negotiated.acknowledged_steer,
                 session_title: negotiated.session_set_title,
                 goal_actions: negotiated.goal_actions,
+                rate_limits_query: negotiated.rate_limits_query
+                    || crate::rate_limits::is_antigravity_quota_agent(config),
                 source_version: launch.source_version,
                 auth_required: false,
                 auth_methods: negotiated.auth_methods,
@@ -647,6 +656,9 @@ pub(crate) fn probe_acp_capabilities(
         &router_obs_cmds,
         launch.source_version,
     );
+    if crate::rate_limits::is_antigravity_quota_agent(config) {
+        observed.rate_limits_query = true;
+    }
     // Devin can return a session with an empty selector before sign-in.
     // Such a session cannot populate the provider editor's model picker.
     let needs_login = config.cli_type == "builtin"

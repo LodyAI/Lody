@@ -53,17 +53,34 @@ pub struct SessionListArgs {
 }
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
+#[command(after_help = "\
+Examples:
+  Local project mode (--local-project <id|name|path>):
+    # Run directly in the local directory (omit --branch to keep current checkout)
+    lody session create --local-project . \"Inspect build errors\"
+
+    # Run in an isolated git worktree from current/default branch (auto-creates session/<id>)
+    lody session create --local-project . --worktree \"Refactor parser\"
+
+    # Run in an isolated git worktree with an explicit new branch name from an existing base
+    lody session create --local-project . --worktree --branch main --new-branch feat/parser \"Refactor parser\"")]
 pub struct SessionCreateArgs {
     #[arg(long, value_name = "ID")]
     pub workspace: Option<String>,
     #[arg(long, visible_alias = "agent-config", value_name = "ID")]
     pub agent: Option<String>,
+    /// Local project id, name, or root path.
     #[arg(long = "local-project", value_name = "ID|PATH")]
     pub local_project: Option<String>,
+    /// Create an isolated git worktree (requires --local-project).
     #[arg(long)]
     pub worktree: bool,
+    /// Existing base branch to start from (must exist in git; omit to use the current/default branch and auto-create session/<id>).
     #[arg(long, value_name = "NAME")]
     pub branch: Option<String>,
+    /// Create a new git branch with this exact name from --branch (or current/default branch).
+    #[arg(long = "new-branch", value_name = "NAME")]
+    pub new_branch: Option<String>,
     #[arg(long, value_name = "MODE")]
     pub mode: Option<String>,
     #[arg(long, value_name = "MODEL")]
@@ -82,8 +99,8 @@ pub struct SessionCreateArgs {
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct SessionChatArgs {
-    /// Queue normally, or interrupt the observed turn after accepting this input.
-    #[arg(long, default_value = "queue", value_parser = ["queue", "interrupt"])]
+    /// Queue normally, steer the active turn, or interrupt the observed turn after accepting this input.
+    #[arg(long, default_value = "queue", value_parser = ["queue", "interrupt", "steer"])]
     pub delivery_mode: String,
     #[arg(long, value_name = "ID")]
     pub workspace: Option<String>,
@@ -253,6 +270,13 @@ pub(crate) fn validate_create_args(args: &SessionCreateArgs) -> PortResult<()> {
         args.prompt_arg.as_deref(),
     )?);
     drop(parse_mcp_server_ids(args.mcp_server_ids.as_deref())?);
+    let has_local_project = non_empty_trimmed(args.local_project.as_deref()).is_some();
+    drop(lody_ports::validate_local_session_branch_flags(
+        has_local_project,
+        args.worktree,
+        args.branch.as_deref(),
+        args.new_branch.as_deref(),
+    )?);
     Ok(())
 }
 
@@ -342,10 +366,11 @@ fn resolve_live_workspace(meta: &DaemonRunMetadata, requested: Option<&str>) -> 
         })
 }
 
-fn local_host_caller(st: &ServerState) -> VerifiedPrincipal {
+fn local_host_caller(st: &ServerState, workspace_id: Option<&str>) -> VerifiedPrincipal {
+    let local_uid = st.user_id_in(workspace_id.unwrap_or_default());
     VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: (!st.local_user_id.trim().is_empty()).then(|| UserId(st.local_user_id.clone())),
+        account_id: (!local_uid.trim().is_empty()).then_some(UserId(local_uid)),
     }
 }
 
@@ -579,7 +604,7 @@ pub(crate) async fn handle_resolve_workspace_control(
     payload: &Value,
 ) -> Response {
     let requested = non_empty_trimmed(payload.get("workspaceId").and_then(Value::as_str));
-    let caller = local_host_caller(st);
+    let caller = local_host_caller(st, requested.as_deref());
     let service = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || {
         resolve_cli_workspace(service.as_ref(), &caller, requested.as_deref(), true)
@@ -622,7 +647,7 @@ pub(crate) async fn handle_list_control(
             }
         },
     };
-    let caller = local_host_caller(st);
+    let caller = local_host_caller(st, requested.as_deref());
     let service = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
         let ws = resolve_cli_workspace(service.as_ref(), &caller, requested.as_deref(), true)?;
@@ -677,7 +702,7 @@ pub(crate) async fn handle_status_control(
         );
     };
     let requested = non_empty_trimmed(payload.get("workspaceId").and_then(Value::as_str));
-    let caller = local_host_caller(st);
+    let caller = local_host_caller(st, requested.as_deref());
     let service = Arc::clone(&st.service);
     let sid_resp = session_id.clone();
     let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
@@ -729,7 +754,7 @@ pub(crate) async fn handle_cli_history_control(
             ),
         );
     }
-    let caller = local_host_caller(st);
+    let caller = local_host_caller(st, requested.as_deref());
     let service = Arc::clone(&st.service);
     let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
         query_history_across_candidates(
@@ -1178,13 +1203,17 @@ pub(crate) fn execute_live_create(
     let local_project_id = non_empty_trimmed(args.local_project.as_deref())
         .map(|sel| resolve_live_local_project_id(meta, &workspace_id, &sel));
     let branch = non_empty_trimmed(args.branch.as_deref());
-    if local_project_id.is_some() || branch.is_some() || args.worktree {
+    let new_branch = non_empty_trimmed(args.new_branch.as_deref());
+    if local_project_id.is_some() || branch.is_some() || new_branch.is_some() || args.worktree {
         let mut proj = Map::new();
         if let Some(pid) = local_project_id {
             proj.insert("localProjectId".to_string(), Value::String(pid));
         }
         if let Some(b) = branch {
             proj.insert("branch".to_string(), Value::String(b));
+        }
+        if let Some(nb) = new_branch {
+            proj.insert("newBranch".to_string(), Value::String(nb));
         }
         if args.worktree {
             proj.insert("useWorktree".to_string(), Value::Bool(true));
@@ -1211,10 +1240,41 @@ pub(crate) fn execute_live_create(
 /// accepts the new turn. Never retarget a successor or replay accepted input.
 fn submit_chat(
     req: &Value,
-    interrupt: bool,
+    delivery_mode: &str,
     mut post: impl FnMut(&Value) -> PortResult<Value>,
 ) -> PortResult<Option<&'static str>> {
-    if !interrupt {
+    if delivery_mode == "steer" {
+        let mut steer_req = Map::new();
+        steer_req.insert(
+            "type".to_string(),
+            Value::String("session/steer".to_string()),
+        );
+        steer_req.insert("workspaceId".to_string(), req["workspaceId"].clone());
+        steer_req.insert("sessionId".to_string(), req["sessionId"].clone());
+        steer_req.insert("userTurnId".to_string(), req["userTurnId"].clone());
+        if let Some(prompt) = req
+            .get("acpSessionConfig")
+            .and_then(|c| c.get("prompt"))
+            .and_then(Value::as_str)
+        {
+            steer_req.insert("prompt".to_string(), Value::String(prompt.to_string()));
+        }
+        if let Some(cfg) = req.get("acpSessionConfig").filter(|v| v.is_object()) {
+            steer_req.insert("inputConfig".to_string(), cfg.clone());
+        }
+        let reply = post(&Value::Object(steer_req))?;
+        if reply.get("applied").and_then(Value::as_bool) == Some(true) {
+            return Ok(Some("steered"));
+        }
+        let msg = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| reply.get("disposition").and_then(Value::as_str))
+            .unwrap_or("Session steer was not applied");
+        return Err(PortError::new(PortErrorKind::Conflict, msg));
+    }
+    if delivery_mode != "interrupt" {
         drop(post(req)?);
         return Ok(None);
     }
@@ -1325,7 +1385,7 @@ pub(crate) fn execute_live_chat(
 
     let delivery = submit_chat(
         &Value::Object(req),
-        args.delivery_mode == "interrupt",
+        args.delivery_mode.as_str(),
         |message| post_session_control(meta, message),
     )?;
 
@@ -1536,7 +1596,7 @@ mod tests {
             json!({"type":"session/chat","workspaceId":"w","sessionId":"s","userTurnId":"new"});
         for admitted in [false, true] {
             let mut calls = Vec::new();
-            let result = submit_chat(&req, true, |message| {
+            let result = submit_chat(&req, "interrupt", |message| {
                 calls.push(message.clone());
                 match message["type"].as_str() {
                     Some("session/status") => {
@@ -1630,5 +1690,120 @@ mod tests {
         let text_out = format_history_output("ws-cloud", "sess-1", &payload, false).expect("text");
         assert!(text_out.contains("[user] (t1) hello"));
         assert!(text_out.contains("[assistant] (t2) world"));
+    }
+
+    #[test]
+    fn steer_delivery_mode_parses_and_posts_session_steer() {
+        let plan = parse_cli_args(&[
+            "session".into(),
+            "chat".into(),
+            "s".into(),
+            "redirect now".into(),
+            "--delivery-mode".into(),
+            "steer".into(),
+            "--mode".into(),
+            "plan".into(),
+            "--model".into(),
+            "opus".into(),
+        ])
+        .expect("parse session chat --delivery-mode steer");
+        assert!(matches!(
+            plan,
+            DispatchPlan::OneShot(OneShotAction::SessionChat(ref args))
+                if args.delivery_mode == "steer"
+                    && args.mode.as_deref() == Some("plan")
+                    && args.model.as_deref() == Some("opus")
+        ));
+
+        let req = json!({
+            "type": "session/chat",
+            "workspaceId": "w",
+            "sessionId": "s",
+            "userTurnId": "turn-steer-1",
+            "acpSessionConfig": {
+                "prompt": "redirect now",
+                "modeId": "plan",
+                "modelId": "opus"
+            }
+        });
+        let mut posted = Vec::new();
+        let ok = submit_chat(&req, "steer", |message| {
+            posted.push(message.clone());
+            Ok(json!({
+                "type": "session/steer_response",
+                "sessionId": "s",
+                "userTurnId": "turn-steer-1",
+                "applied": true,
+                "disposition": "applied"
+            }))
+        })
+        .expect("steer applied");
+        assert_eq!(ok, Some("steered"));
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0]["type"], json!("session/steer"));
+        assert_eq!(posted[0]["prompt"], json!("redirect now"));
+        assert_eq!(posted[0]["inputConfig"]["modeId"], json!("plan"));
+        assert_eq!(posted[0]["inputConfig"]["modelId"], json!("opus"));
+
+        let err = submit_chat(&req, "steer", |_message| {
+            Ok(json!({
+                "type": "session/steer_response",
+                "sessionId": "s",
+                "userTurnId": "turn-steer-1",
+                "applied": false,
+                "disposition": "no-active-turn",
+                "error": "No active turn"
+            }))
+        })
+        .expect_err("unapplied steer must return error");
+        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert!(err.message.contains("No active turn"));
+    }
+
+    #[test]
+    fn session_create_validates_worktree_branch_and_new_branch_flags() {
+        let plan = parse_cli_args(&[
+            "session".into(),
+            "create".into(),
+            "--local-project".into(),
+            "proj-1".into(),
+            "--worktree".into(),
+            "--branch".into(),
+            "main".into(),
+            "--new-branch".into(),
+            "feat/custom".into(),
+            "implement feature".into(),
+        ])
+        .expect("parse session create with --branch and --new-branch");
+        let DispatchPlan::OneShot(OneShotAction::SessionCreate(args)) = plan else {
+            panic!("expected SessionCreate");
+        };
+        assert_eq!(args.branch.as_deref(), Some("main"));
+        assert_eq!(args.new_branch.as_deref(), Some("feat/custom"));
+        assert!(args.worktree);
+        validate_create_args(&args).expect("valid create args");
+
+        let mut worktree_without_project = args.clone();
+        worktree_without_project.local_project = None;
+        worktree_without_project.branch = None;
+        worktree_without_project.new_branch = None;
+        let err = validate_create_args(&worktree_without_project).unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::InvalidInput);
+        assert!(err.message.contains("--local-project"));
+
+        let mut new_branch_without_project = args.clone();
+        new_branch_without_project.local_project = None;
+        new_branch_without_project.worktree = false;
+        new_branch_without_project.branch = None;
+        let err = validate_create_args(&new_branch_without_project).unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::InvalidInput);
+        assert!(err.message.contains("--new-branch"));
+
+        let mut bad = args;
+        bad.new_branch = Some("feat..bar".to_string());
+        assert_eq!(
+            validate_create_args(&bad).unwrap_err().kind,
+            PortErrorKind::InvalidInput
+        );
     }
 }

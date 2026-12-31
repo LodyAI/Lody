@@ -1,10 +1,9 @@
 # Native full-data recovery
 
-The version-1 `window.__LODY_NATIVE_RESET__` contract is owned by public PR
+The version-1 `window.__LODY_NATIVE_RESET__` contract comes from
 LodyAI/Lody#1531. The shell installs it in `src/index.html`, before module loading,
 only when Capacitor supplies the native plugin. Web and older shells leave it
-undefined. The pinned public submodule at implementation time does not include
-that PR; integrate it through the normal separate public-pointer promotion.
+undefined.
 
 ## iOS ownership
 
@@ -109,7 +108,7 @@ counter reset. These tests do not validate WebKit deletion. The macOS custody su
 (`scripts/test-kek-ios.mjs`) runs the reset barrier against hung native calls and
 typechecks the Keychain purge; it never touches a real Keychain.
 
-On a test device, using an iOS build with public PR #1531 integrated:
+On a test device, using an iOS build:
 
 1. Sign in and record the diagnostic install ID. In Safari Web Inspector, add an
    extra `lody-loro-repo-db-*` IndexedDB database with a `meta` store containing

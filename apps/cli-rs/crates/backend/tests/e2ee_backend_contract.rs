@@ -25,6 +25,7 @@ struct MockConvexE2eeState {
     stage_calls: usize,
     mailbox_put_calls: usize,
     inject_revoked_once: bool,
+    inject_stage_unauthorized: bool,
 }
 
 fn check_mock_workspace_cred(
@@ -669,6 +670,13 @@ async fn mock_e2ee_convex_rpc(
                     StatusCode::UNAUTHORIZED,
                     "e2ee_invalid_credential",
                     "bad credential",
+                );
+            }
+            if guard.inject_stage_unauthorized {
+                return mock_convex_e2ee_err(
+                    StatusCode::from_u16(560).unwrap_or(StatusCode::BAD_GATEWAY),
+                    "e2ee_staging_unauthorized",
+                    "rotation not required",
                 );
             }
             let group = args.get("group").cloned().unwrap_or(Value::Null);
@@ -1619,6 +1627,226 @@ async fn convex_e2ee_backend_pairing_publish_uses_per_workspace_credentials() {
         backend.pairing_publish(req).await,
         Err(BackendError::Unauthorized(_))
     ));
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stage_epoch_group_classifies_e2ee_staging_unauthorized_without_jwt_retry() {
+    use lody_backend::{ConvexAuthProvider, ConvexE2eeBackend};
+    use lody_core::{BackendCapabilities, ServerId, ServerProfile, WellKnownDiscoveryDoc};
+    use lody_ports::{CapabilitySet, PortResult};
+    use loro_e2ee::loro_e2ee_core::GroupId;
+    use loro_e2ee::{
+        AppendLedgerReceipt, BackendError, DirectKeyringSync, E2eeBackend, E2eeRuntime,
+        E2eeRuntimeConfig, E2eeStore, EnvelopePage, EpochStagedGroupDto, LedgerPage, MemE2eeStore,
+        MemKekCustody, MockE2eeClock, RotationKind, SignedSnapshotRecord, SimControlCloud,
+        StageToken, StagedEpochBundle,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingAuthProvider {
+        bearer: String,
+        invalidate_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ConvexAuthProvider for CountingAuthProvider {
+        async fn convex_bearer(&self) -> PortResult<Option<String>> {
+            Ok(Some(self.bearer.clone()))
+        }
+        fn invalidate(&self, _rejected: &str) -> bool {
+            self.invalidate_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
+
+    struct CapturingStageBackend {
+        inner: Arc<SimControlCloud>,
+        captured: parking_lot::Mutex<Option<EpochStagedGroupDto>>,
+    }
+
+    #[async_trait::async_trait]
+    impl E2eeBackend for CapturingStageBackend {
+        async fn fetch_ledger_events(
+            &self,
+            group: &GroupId,
+            after_seq: u64,
+            limit: u32,
+        ) -> Result<LedgerPage, BackendError> {
+            self.inner
+                .fetch_ledger_events(group, after_seq, limit)
+                .await
+        }
+        async fn append_ledger_event(
+            &self,
+            group: &GroupId,
+            expected_head_seq: u64,
+            signed_event_cbor: Vec<u8>,
+        ) -> Result<AppendLedgerReceipt, BackendError> {
+            self.inner
+                .append_ledger_event(group, expected_head_seq, signed_event_cbor)
+                .await
+        }
+        async fn fetch_latest_snapshot(
+            &self,
+            group: &GroupId,
+        ) -> Result<Option<SignedSnapshotRecord>, BackendError> {
+            self.inner.fetch_latest_snapshot(group).await
+        }
+        async fn publish_snapshot(
+            &self,
+            group: &GroupId,
+            snapshot: SignedSnapshotRecord,
+        ) -> Result<(), BackendError> {
+            self.inner.publish_snapshot(group, snapshot).await
+        }
+        async fn fetch_envelopes(
+            &self,
+            group: &GroupId,
+            recipient: &loro_e2ee::loro_e2ee_core::DeviceId,
+            cursor: Option<&str>,
+        ) -> Result<EnvelopePage, BackendError> {
+            self.inner.fetch_envelopes(group, recipient, cursor).await
+        }
+        async fn ack_envelopes(
+            &self,
+            group: &GroupId,
+            recipient: &loro_e2ee::loro_e2ee_core::DeviceId,
+            ids: &[String],
+        ) -> Result<(), BackendError> {
+            self.inner.ack_envelopes(group, recipient, ids).await
+        }
+        async fn stage_epoch(
+            &self,
+            group: &GroupId,
+            staged: StagedEpochBundle,
+        ) -> Result<StageToken, BackendError> {
+            self.inner.stage_epoch(group, staged).await
+        }
+        async fn stage_epoch_group(
+            &self,
+            _group: &GroupId,
+            staged: EpochStagedGroupDto,
+        ) -> Result<StageToken, BackendError> {
+            *self.captured.lock() = Some(staged);
+            Err(BackendError::Network("captured".into()))
+        }
+        async fn commit_staged_epoch(
+            &self,
+            group: &GroupId,
+            stage_token: &StageToken,
+            signed_commit_event_cbor: Vec<u8>,
+        ) -> Result<AppendLedgerReceipt, BackendError> {
+            self.inner
+                .commit_staged_epoch(group, stage_token, signed_commit_event_cbor)
+                .await
+        }
+        async fn abort_staged_epoch(
+            &self,
+            group: &GroupId,
+            stage_token: &StageToken,
+        ) -> Result<(), BackendError> {
+            self.inner.abort_staged_epoch(group, stage_token).await
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let origin = format!("http://{addr}");
+    let device_cred = "cd".repeat(32);
+    let ws_id = "ws-stage-unauth".to_string();
+
+    let state = Arc::new(parking_lot::Mutex::new(MockConvexE2eeState {
+        expected_bearer: "bearer-stage-1".to_string(),
+        expected_credential: device_cred.clone(),
+        server_time_ms: 1_760_000_000_000,
+        inject_stage_unauthorized: true,
+        ..MockConvexE2eeState::default()
+    }));
+    let app = Router::new()
+        .route("/api/query", post(mock_e2ee_convex_rpc))
+        .route("/api/mutation", post(mock_e2ee_convex_rpc))
+        .route("/api/action", post(mock_e2ee_convex_rpc))
+        .with_state(Arc::clone(&state));
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let profile = ServerProfile {
+        server_id: ServerId("test-stage-unauth".to_string()),
+        server_origin: origin.clone(),
+        discovery: WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "test-stage-unauth".to_string(),
+            control_api_url: origin.clone(),
+            auth_issuer_url: origin.clone(),
+            site_origin: Some(origin.clone()),
+            auth_methods: Vec::new(),
+            streams_sync_url: None,
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: BackendCapabilities {
+                features: CapabilitySet::new([lody_ports::PlatformCapability::CloudSync]),
+                rpc_secret_v2: true,
+            },
+        },
+        network: BackendNetworkPolicy::default(),
+    };
+
+    let capture_backend = Arc::new(CapturingStageBackend {
+        inner: Arc::new(SimControlCloud::default()),
+        captured: parking_lot::Mutex::new(None),
+    });
+    let mut setup_cfg = E2eeRuntimeConfig::new(
+        profile.server_id.as_str(),
+        ws_id.clone(),
+        Arc::clone(&capture_backend) as Arc<dyn E2eeBackend>,
+        Arc::new(MemE2eeStore::new()) as Arc<dyn E2eeStore>,
+        Arc::new(MemKekCustody::new("kek-stage")) as Arc<dyn loro_e2ee::KekCustody>,
+        Arc::new(DirectKeyringSync::new()) as Arc<dyn loro_e2ee::KeyringSync>,
+    );
+    setup_cfg.clock =
+        Arc::new(MockE2eeClock::new(1_760_000_000_000)) as Arc<dyn loro_e2ee::E2eeClock>;
+    let setup_rt = E2eeRuntime::new(setup_cfg);
+    let group_id = Box::pin(setup_rt.create_group([0x11u8; 32], [0x22u8; 16]))
+        .await
+        .expect("create_group");
+    let _ = Box::pin(setup_rt.rotate_epoch(RotationKind::PublishEpoch))
+        .await
+        .expect_err("capture backend stops after recording staged DTO");
+    let staged_dto = capture_backend
+        .captured
+        .lock()
+        .take()
+        .expect("captured staged epoch group");
+
+    let auth = Arc::new(CountingAuthProvider {
+        bearer: "bearer-stage-1".to_string(),
+        invalidate_calls: AtomicUsize::new(0),
+    });
+    let backend = ConvexE2eeBackend::from_profile(
+        profile,
+        ws_id,
+        None,
+        Some(device_cred),
+        Arc::new(VirtualClock::new(1_760_000_000_000)) as Arc<dyn ClockPort>,
+    )
+    .expect("backend")
+    .with_auth_provider(Arc::clone(&auth) as Arc<dyn ConvexAuthProvider>);
+
+    let err = backend
+        .stage_epoch_group(&group_id, staged_dto)
+        .await
+        .expect_err("stage_epoch_group must reject e2ee_staging_unauthorized");
+    assert_eq!(
+        err,
+        BackendError::Unauthorized("e2ee_staging_unauthorized".to_string())
+    );
+    assert_eq!(state.lock().stage_calls, 1);
+    assert_eq!(auth.invalidate_calls.load(Ordering::SeqCst), 0);
 
     server.abort();
 }

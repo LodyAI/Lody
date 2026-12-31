@@ -1,5 +1,6 @@
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { getDroppedFileLocalPath } from '@/lib/dropped-local-path';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
@@ -34,15 +35,23 @@ import { validateSessionFile } from '@/lib/session-file-upload';
 import { validateSessionImageFile } from '@/lib/session-image-upload';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import { ScheduledMessageTimeFields } from './scheduled-message-time';
-import {
-  prepareScheduledMessage,
-  saveScheduledMessage,
-  scheduledAttachmentProgress,
-} from './scheduled-message-write';
+import { prepareScheduledMessage, saveScheduledMessage } from './scheduled-message-write';
 
 const styles = stylex.create({
   layout: { display: 'flex', flexDirection: 'column', gap: space[4], padding: space[4] },
-  notice: { margin: 0, fontSize: '0.85em' },
+  footer: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: 'flex-end',
+    gap: space[2],
+    ':empty': { display: 'none' },
+  },
+  notice: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    overflowWrap: 'anywhere',
+  },
   hidden: { display: 'none' },
 });
 
@@ -53,14 +62,16 @@ export function ScheduledMessageEditor({
   sent,
   state,
   onCancel,
-  onSaved,
+  onClose,
 }: {
   document: ScheduleDocument;
   disabledReason?: string;
   sent: boolean;
   state?: ScheduleRuntimeRow['messageState'];
+  /** Cancels the message. Runs in the background, after `onClose`. */
   onCancel: () => Promise<void>;
-  onSaved: () => void;
+  /** Leaves the editor the moment the user saves or cancels the message. */
+  onClose: () => void;
 }) {
   const { t } = useTranslation();
   const active = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -76,16 +87,14 @@ export function ScheduledMessageEditor({
   const [at, setAt] = useState(
     document.definition.trigger.kind === 'once' ? document.definition.trigger.at : ''
   );
-  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
-  const [progress, setProgress] = useState<number | null>(null);
   const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
   const fileInput = useRef<HTMLInputElement>(null);
   const [identity] = useState(() => ({
     activationId: crypto.randomUUID(),
     activityId: crypto.randomUUID(),
   }));
-  const disabled = saving || !!disabledReason || sent || !document.definition.enabled;
+  const disabled = !!disabledReason || sent || !document.definition.enabled;
   const add = (files: File[]) => {
     const { images, attachments: filesOnly } = splitImageAndFileAttachments(files);
     const next: SessionAttachmentDraft[] = [];
@@ -122,13 +131,14 @@ export function ScheduledMessageEditor({
     }
     setAttachments((old) => [...old, ...next]);
   };
-  const save = async () => {
+  const save = () => {
     const target = document.definition.destination;
     if (disabled || !runtime || !user || !document.message || target.kind !== 'existing_session')
       return;
-    setSaving(true);
-    setError(undefined);
-    try {
+    onClose();
+    // A retry continues from the uploads an earlier attempt finished.
+    let pendingAttachments = attachments;
+    const write = async () => {
       await runtime.sendResources.run(async (signal) => {
         const inputBlocks: SessionInputBlock[] =
           text === document.prompt
@@ -144,14 +154,13 @@ export function ScheduledMessageEditor({
           machineId: document.definition.machineId as MachineId,
           actorId: user.id,
           inputBlocks,
-          attachments,
+          attachments: pendingAttachments,
           message: document.message,
           signal,
           token,
           localMachineId,
           onAttachments: (next) => {
-            setAttachments(next);
-            setProgress(scheduledAttachmentProgress(next));
+            pendingAttachments = next;
           },
         });
         const {
@@ -216,19 +225,25 @@ export function ScheduledMessageEditor({
           throw saveError;
         }
       });
-      onSaved();
-    } catch (cause) {
-      setError(
-        cause instanceof Error && cause.message === 'SCHEDULE_TIME_PASSED'
-          ? t('scheduledMessage.futureTime')
-          : cause instanceof CloudMachineScheduleAlarmError
-            ? cause.message
-            : t('scheduledMessage.saveError')
-      );
-    } finally {
-      setSaving(false);
-      setProgress(null);
-    }
+    };
+    void runConfirmedAction(
+      t,
+      async () => {
+        try {
+          await write();
+        } catch (cause) {
+          if (cause instanceof Error && cause.message === 'SCHEDULE_TIME_PASSED') {
+            throw new Error(t('scheduledMessage.futureTime'));
+          }
+          if (cause instanceof CloudMachineScheduleAlarmError) throw cause;
+          throw new Error(t('scheduledMessage.saveError'));
+        }
+      },
+      {
+        pendingTitle: t('common.saving'),
+        failureTitle: t('common.saveNamedFailed', { name: document.definition.title }),
+      }
+    );
   };
   const existing = blocks.flatMap((block, index) =>
     block.type !== 'file' && block.type !== 'image'
@@ -341,39 +356,39 @@ export function ScheduledMessageEditor({
         disabled={disabled}
       />
       {error ? <p role="alert">{error}</p> : null}
-      {progress !== null ? (
-        <p role="status">{t('scheduledMessage.preparing', { progress })}</p>
-      ) : null}
-      {document.definition.enabled && !sent ? (
-        <Button
-          variant="secondary"
-          disabled={saving || user?.id !== document.definition.ownerId}
-          onClick={() => {
-            setSaving(true);
-            setError(undefined);
-            void onCancel()
-              .catch(() => setError(t('scheduledMessage.saveError')))
-              .finally(() => setSaving(false));
-          }}
-        >
-          {t('scheduledMessage.cancel')}
-        </Button>
-      ) : null}
-      {/* A sent, cancelled or failed message is finished: nothing to save. */}
-      {sent || state === 'cancelled' || state === 'failed' ? null : (
-        <Button
-          disabled={
-            disabled ||
-            !Number.isFinite(Date.parse(at)) ||
-            Date.parse(at) <= getServerNow() ||
-            (!text.trim() && !blocks.some((block) => block.type !== 'text') && !attachments.length)
-          }
-          onClick={() => void save()}
-        >
-          <Clock size={14} />
-          {saving ? t('schedules.saving') : t('scheduledMessage.saveChanges')}
-        </Button>
-      )}
+      <div {...stylex.props(styles.footer)}>
+        {document.definition.enabled && !sent ? (
+          <Button
+            variant="secondary"
+            disabled={user?.id !== document.definition.ownerId}
+            onClick={() => {
+              onClose();
+              void runConfirmedAction(t, onCancel, {
+                failureTitle: t('scheduledMessage.saveError'),
+              });
+            }}
+          >
+            {t('scheduledMessage.cancel')}
+          </Button>
+        ) : null}
+        {/* A sent, cancelled or failed message is finished: nothing to save. */}
+        {sent || state === 'cancelled' || state === 'failed' ? null : (
+          <Button
+            disabled={
+              disabled ||
+              !Number.isFinite(Date.parse(at)) ||
+              Date.parse(at) <= getServerNow() ||
+              (!text.trim() &&
+                !blocks.some((block) => block.type !== 'text') &&
+                !attachments.length)
+            }
+            onClick={() => void save()}
+          >
+            <Clock size={14} />
+            {t('scheduledMessage.saveChanges')}
+          </Button>
+        )}
+      </div>
     </div>
   );
 }

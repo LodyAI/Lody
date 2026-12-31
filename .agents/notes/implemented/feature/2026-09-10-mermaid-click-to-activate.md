@@ -8,7 +8,7 @@ Translation: current
 ## Abstract
 
 Taking the wheel away from diagrams in a message
-([earlier note](../bug-fix/2026-09-09-mermaid-diagram-gestures.md)) left zooming
+([earlier note](../../archived/bug-fix/2026-09-09-mermaid-diagram-gestures.md)) left zooming
 reachable only through the full-screen viewer, which is heavy for a glance at one
 node. A pointer click now activates the diagram in place: that one diagram
 becomes a canvas where a trackpad pinch zooms around the pointer and a drag pans,

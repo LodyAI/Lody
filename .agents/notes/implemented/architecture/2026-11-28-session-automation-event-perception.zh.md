@@ -165,9 +165,9 @@ PR: https://github.com/LodyAI/Lody/pull/3519
   的遗留注册其续航从深度 1 起算，作为上限生效前的有界宽限。
 - 长无人值守流水线撞上 16 跳强制停止时，用户能否理解其原因未经测试；
   熔断是灾难上限，撞上它的正解是通过 Schedule 重新授权，而非调大数字。
-- 相关活跃笔记，交叉链接而非取代：[automation 协调器](../../proposed/architecture/2026-10-25-session-automation-coordinator.zh.md)
+- 相关活跃笔记，交叉链接而非取代：[automation 协调器](2026-10-25-session-automation-coordinator.zh.md)
   （本设计锐化了其“automation 不替代 Schedule”的边界）、
-  [外部检查](../../proposed/architecture/2026-10-28-automation-external-checks.zh.md)、
+  [外部检查](2026-10-28-automation-external-checks.zh.md)、
   [托管长运行](../feature/2026-11-16-managed-long-runs.zh.md)、
   [automation 指引范围](../simplification/2026-11-21-automation-guidance-scope.zh.md)、
   以及[约束 agent 消息链](../bug-fix/2026-10-11-bound-agent-message-chains.zh.md)

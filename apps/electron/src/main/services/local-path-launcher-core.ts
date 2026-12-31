@@ -1,3 +1,5 @@
+import { posix, win32 } from 'node:path'
+import { stripLeadingSlashWindowsDrivePath } from '@lody/shared/file-preview'
 import type {
   LaunchLocalPathInput,
   LaunchLocalPathResult,
@@ -66,4 +68,23 @@ export function selectSafePathLauncherInput(
   if (input.fallbackUrl)
     return { kind: 'url', url: input.fallbackUrl, targetPath: input.targetPath, label: input.label }
   return null
+}
+
+/**
+ * Normalize an incoming absolute host path for Electron file actions (reveal,
+ * default open, and editor/terminal launch). On Windows, strips a single leading
+ * slash from URL-style drive paths (`/D:/...`) and converts separators to `\`.
+ */
+export function normalizeLocalAbsoluteActionPath(
+  pathRaw: unknown,
+  platform: NodeJS.Platform = process.platform,
+  options?: { trim?: boolean }
+): string | null {
+  if (typeof pathRaw !== 'string') return null
+  const value = options?.trim === false ? pathRaw : pathRaw.trim()
+  if (!value) return null
+  const pathApi = platform === 'win32' ? win32 : posix
+  const candidate = stripLeadingSlashWindowsDrivePath(value, platform)
+  if (!pathApi.isAbsolute(candidate)) return null
+  return pathApi.normalize(candidate)
 }

@@ -22,7 +22,7 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** Lody is still checking what arrived: the connector flows, no action yet. */
+/** Lody is still checking what arrived: the connector pulses, no action yet. */
 export const Arrive: Story = {
   args: {
     state: 'arrive',
@@ -61,7 +61,7 @@ export const Done: Story = {
   },
 };
 
-/** The node is outlined in the destructive colour and the right tile fades. */
+/** The connector shows a destructive cross and the right tile fades. */
 export const Blocked: Story = {
   args: {
     state: 'blocked',

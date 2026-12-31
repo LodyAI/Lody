@@ -2,10 +2,11 @@
 import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   GitHubCheckRunsSummary,
   GitHubPullRequestDetails,
+  GitHubPullRequestFile,
   GitHubReview,
   GitHubReviewThread,
 } from '@lody/shared';
@@ -13,19 +14,14 @@ import type {
 import {
   PrTabView,
   type PrTabViewData,
+  type PrTabViewProps,
   type PrTabViewState,
 } from '../src/components/sessions/pr-tab-view';
+import { PrMergeButton } from '../src/components/sessions/pr-merge-button';
 import { PrLinkProvider, type PrLinkTarget } from '../src/components/ai-gui/pr-link-context';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
-
-// Markdown mounts start browser-only lazy imports (including KaTeX copy-tex).
-// Keep this suite's document alive until those imports finish, even when a
-// synchronous layout assertion immediately unmounts the rendered PR view.
-afterAll(async () => {
-  await vi.dynamicImportSettled();
-});
 
 const pullRequest: GitHubPullRequestDetails = {
   number: 42,
@@ -368,10 +364,14 @@ describe('PrTabView load failure', () => {
     state: PrTabViewState;
     data?: PrTabViewData | null;
     error?: string;
-
+    isAssociated?: boolean;
     isRefreshing?: boolean;
     onRefresh?: () => void | Promise<unknown>;
     onPostComment?: (body: string) => Promise<void> | void;
+    onPreferExternalBrowser?: () => void;
+    onOpenGitHostSettings?: () => void;
+    onOpenLinkSettings?: () => void;
+    onGrantChecksPermission?: () => void;
   }) => {
     if (!container) {
       container = document.createElement('div');
@@ -461,6 +461,272 @@ describe('PrTabView load failure', () => {
 
     render({ state: 'ready', data, onPostComment });
     expect(container?.querySelector('textarea')?.value).toBe('still reviewing this');
+  });
+
+  it('uses unassociated copy for clicked external PR links and offers recovery actions for GitHub settings, gh auth login, and link settings', () => {
+    const onPreferExternalBrowser = vi.fn();
+    const onOpenGitHostSettings = vi.fn();
+    const onOpenLinkSettings = vi.fn();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = globalThis.navigator.clipboard;
+    Object.defineProperty(globalThis.navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    try {
+      render({
+        state: 'error',
+        data: null,
+        isAssociated: false,
+        error: 'Repository "recall-org/Recall" is not linked to your workspace.',
+        onPreferExternalBrowser,
+        onOpenGitHostSettings,
+        onOpenLinkSettings,
+      });
+
+      expect(panel()?.textContent).not.toContain('A pull request was found for this branch');
+      expect(panel()?.textContent).toContain(
+        'Lody can’t show this pull request’s details right now'
+      );
+
+      const guide = container?.querySelector<HTMLElement>('[data-pr-recovery-guide]');
+      expect(guide).not.toBeNull();
+      expect(guide?.textContent).toContain('Ways to avoid this error');
+      expect(guide?.textContent).toContain('gh auth login');
+
+      const githubSettingsBtn = [...(guide?.querySelectorAll('button') ?? [])].find((button) =>
+        button.textContent?.includes('GitHub settings')
+      );
+      expect(githubSettingsBtn).not.toBeUndefined();
+      flushSync(() => githubSettingsBtn?.click());
+      expect(onOpenGitHostSettings).toHaveBeenCalledTimes(1);
+
+      const copyGhBtn = guide?.querySelector<HTMLButtonElement>(
+        'button[aria-label="Copy gh auth login"]'
+      );
+      expect(copyGhBtn).not.toBeNull();
+      flushSync(() => copyGhBtn?.click());
+      expect(writeText).toHaveBeenCalledWith('gh auth login');
+
+      const alwaysBrowserBtn = [...(panel()?.querySelectorAll('button') ?? [])].find(
+        (button) => button.textContent === 'Always open in browser'
+      );
+      expect(alwaysBrowserBtn).not.toBeUndefined();
+      flushSync(() => alwaysBrowserBtn?.click());
+      expect(onPreferExternalBrowser).toHaveBeenCalledTimes(1);
+
+      const linkSettingsBtn = [...(guide?.querySelectorAll('button') ?? [])].find((button) =>
+        button.textContent?.includes('Link settings')
+      );
+      expect(linkSettingsBtn).not.toBeUndefined();
+      flushSync(() => linkSettingsBtn?.click());
+      expect(onOpenLinkSettings).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(globalThis.navigator, 'clipboard', {
+        value: originalClipboard,
+        configurable: true,
+      });
+    }
+  });
+});
+
+function enterText(field: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  flushSync(() => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value')?.set?.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+describe('PrTabView changes', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  afterEach(() => {
+    if (root) flushSync(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+  });
+
+  const render = (
+    props: Omit<PrTabViewProps, 'repoFullName' | 'prNumber'> & { prNumber?: number }
+  ) => {
+    if (!container) {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+    }
+    flushSync(() => {
+      root?.render(
+        withTestI18n(
+          createElement(PrTabView, {
+            repoFullName: 'loro-dev/lody',
+            prNumber: 42,
+            ...props,
+          }),
+          testI18n
+        )
+      );
+    });
+    return container;
+  };
+
+  const file = (path: string): GitHubPullRequestFile => ({
+    path,
+    status: 'modified',
+    additions: 1,
+    deletions: 0,
+    changes: 1,
+    sha: 'a'.repeat(40),
+    previousPath: null,
+    blobUrl: null,
+    patch: null,
+  });
+
+  const changes: NonNullable<PrTabViewData['changes']> = {
+    state: 'ready',
+    selection: { type: 'all' },
+    commits: [],
+    files: [file('src/a.ts'), file('b.ts')],
+    contentByPath: new Map(),
+    mergeBaseSha: null,
+    range: null,
+    error: null,
+    onSelectionChange: () => {},
+    refresh: async () => {},
+    loadFile: async () => {},
+  };
+
+  const showChanges = (props: Partial<typeof changes>) =>
+    render({
+      state: 'ready',
+      initialTab: 'changes',
+      data: { ...data, changes: { ...changes, ...props } },
+    });
+
+  it('expands only visible diffs and restores the filter input and hidden rows after clearing', () => {
+    const loaded: string[] = [];
+    const host = showChanges({
+      loadFile: async (item) => {
+        loaded.push(item.path);
+      },
+    });
+    const filter = host.querySelector<HTMLInputElement>('input[aria-label="Filter files"]')!;
+    const button = (text: string) =>
+      [...host.querySelectorAll('button')].find((el) => el.textContent === text);
+    expect(host.textContent).toContain('2 files');
+    enterText(filter, ' SRC ');
+    expect(host.textContent).toContain('1 of 2 files');
+    flushSync(() => button('Expand all')!.click());
+    expect(loaded).toEqual(['src/a.ts']);
+    expect(host.querySelector('section [role="status"]')?.textContent).toContain('Loading file');
+    enterText(filter, '');
+    flushSync(() => button('Expand all')!.click());
+    enterText(filter, 'b.ts');
+    flushSync(() => button('Collapse all')!.click());
+    enterText(filter, '  Missing  ');
+    expect(host.textContent).toContain('No files match “Missing”.');
+    expect(button('Expand all')).toBeUndefined();
+    expect(button('Collapse all')).toBeUndefined();
+    flushSync(() => button('Clear filter')!.click());
+    expect(document.activeElement).toBe(filter);
+    expect(filter.value).toBe('');
+    expect(
+      [...host.querySelectorAll('section button')].map((el) => el.getAttribute('aria-expanded'))
+    ).toEqual(['true', 'false']);
+  });
+
+  it('limits concurrent diff reads, refills open rows and drops expansion on a different PR', () => {
+    const files = Array.from({ length: 6 }, (_, index) => file(`file-${index}`));
+    const loaded: string[] = [];
+    const loadFile = async (item: GitHubPullRequestFile) => {
+      loaded.push(item.path);
+    };
+    const host = showChanges({ files, loadFile });
+    const expand = [...host.querySelectorAll('button')].find(
+      (el) => el.textContent === 'Expand all'
+    )!;
+    flushSync(() => expand.click());
+    expect(loaded).toEqual(['file-0', 'file-1', 'file-2', 'file-3']);
+    showChanges({
+      files,
+      loadFile,
+      contentByPath: new Map([
+        ['file-0', { status: 'unavailable', reason: 'binary' }],
+        ['file-1', { status: 'loading' }],
+        ['file-2', { status: 'loading' }],
+        ['file-3', { status: 'loading' }],
+      ]),
+    });
+    expect(host.textContent).toContain('Binary files cannot be rendered as text.');
+    expect(loaded.at(-1)).toBe('file-4');
+    // Switching commit selection clears expansion immediately without queuing remaining old rows.
+    showChanges({
+      files,
+      selection: { type: 'commit', sha: '1'.repeat(40) },
+      loadFile: async (item) => {
+        loaded.push(`stale:${item.path}`);
+      },
+    });
+    expect(host.querySelector('section button[aria-expanded="true"]')).toBeNull();
+    expect(loaded).toEqual(['file-0', 'file-1', 'file-2', 'file-3', 'file-4']);
+    // Re-expand and verify switching PR also resets expansion via key={statsScopeKey}.
+    showChanges({ files, loadFile });
+    const expandAgain = [...host.querySelectorAll('button')].find(
+      (el) => el.textContent === 'Expand all'
+    )!;
+    flushSync(() => expandAgain.click());
+    expect(host.querySelector('section button[aria-expanded="true"]')).not.toBeNull();
+    render({
+      state: 'ready',
+      prNumber: 43,
+      initialTab: 'changes',
+      data: {
+        ...data,
+        pullRequest: { ...pullRequest, number: 43 },
+        changes: { ...changes, files, loadFile },
+      },
+    });
+    expect(host.querySelector('section button[aria-expanded="true"]')).toBeNull();
+    expect(loaded).toEqual([
+      'file-0',
+      'file-1',
+      'file-2',
+      'file-3',
+      'file-4',
+      'file-0',
+      'file-1',
+      'file-2',
+      'file-3',
+    ]);
+  });
+
+  it('names both range endpoints and distinguishes an empty comparison from loading and errors', () => {
+    const commits = ['First', 'Second', 'Third'].map((message, index) => ({
+      sha: String(index + 1).repeat(40),
+      message,
+      authorLogin: null,
+      authoredAt: null,
+      htmlUrl: null,
+      parentSha: null,
+    }));
+    const host = showChanges({
+      files: [],
+      commits,
+      selection: { type: 'range', startSha: commits[1]!.sha, endSha: commits[2]!.sha },
+    });
+    expect(host.querySelector('[aria-label="Range start"]')?.textContent).toContain(
+      'Second (2222222)'
+    );
+    expect(host.querySelector('[aria-label="Range end"]')?.textContent).toContain(
+      'Third (3333333)'
+    );
+    expect(host.textContent).toContain('No files changed in this selection.');
+    showChanges({ state: 'loading', files: [] });
+    expect(host.querySelector('[role="status"] [data-slot="spinner"]')).not.toBeNull();
+    showChanges({ state: 'error', files: [], error: new Error('Offline') });
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('Offline');
+    expect(host.querySelector('[role="alert"] button')?.getAttribute('type')).toBe('button');
   });
 });
 
@@ -590,5 +856,142 @@ describe('PrTabView merge card', () => {
 
     render(queuedPr, { embedded: true });
     expect(container?.querySelector('.lucide-git-merge-queue')).not.toBeNull();
+  });
+
+  it('renders a single safe environment URL link in the tab row next to Summary/Changes', () => {
+    const { card } = render(pullRequest, {
+      provider: 'gitlab',
+      data: {
+        ...data,
+        environments: [
+          {
+            id: 11,
+            name: 'review/feat-preview',
+            url: 'https://feat-preview.example.com',
+            status: 'success',
+          },
+          {
+            id: 12,
+            name: 'review/unsafe',
+            url: 'javascript:alert(1)',
+            status: 'success',
+          },
+        ],
+      },
+    });
+    const tabRow = container?.querySelector<HTMLElement>('[data-pr-tab-row]');
+    expect(tabRow).not.toBeNull();
+    const envLink = tabRow?.querySelector<HTMLAnchorElement>('[data-pr-environment-link]');
+    expect(envLink).not.toBeNull();
+    expect(envLink?.href).toBe('https://feat-preview.example.com/');
+    expect(envLink?.target).toBe('_blank');
+    expect(envLink?.title).toBe('review/feat-preview — https://feat-preview.example.com');
+    expect(card?.querySelector('[data-pr-environment-link]')).toBeNull();
+  });
+
+  it('renders an environments menu trigger in the tab row when multiple safe environments are present', () => {
+    const { card } = render(pullRequest, {
+      provider: 'gitlab',
+      data: {
+        ...data,
+        environments: [
+          { id: 1, name: 'review/web', url: 'https://web.preview.example.com', status: 'success' },
+          {
+            id: 2,
+            name: 'review/docs',
+            url: 'https://docs.preview.example.com',
+            status: 'success',
+          },
+        ],
+      },
+    });
+    const tabRow = container?.querySelector<HTMLElement>('[data-pr-tab-row]');
+    expect(tabRow?.querySelector('[data-pr-environment-link]')).toBeNull();
+    const menuTrigger = tabRow?.querySelector<HTMLButtonElement>('[data-pr-environment-menu]');
+    expect(menuTrigger).not.toBeNull();
+    expect(menuTrigger?.textContent).toContain('Environments (2)');
+    expect(card?.querySelector('[data-pr-environment-menu]')).toBeNull();
+  });
+});
+
+describe('PrMergeButton', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  afterEach(() => {
+    if (root) flushSync(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+  });
+
+  const renderMergeButton = (props: Parameters<typeof PrMergeButton>[0]) => {
+    if (!container) {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+    }
+    flushSync(() => {
+      root?.render(withTestI18n(createElement(PrMergeButton, props), testI18n));
+    });
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>('button')];
+    return { main: buttons[0], trigger: buttons[1] };
+  };
+
+  it('uses primary for enabled ready split buttons and unifies disabled ready buttons to secondary', () => {
+    const onMerge = vi.fn();
+    const onSelectMethod = vi.fn();
+
+    const enabled = renderMergeButton({
+      method: 'squash',
+      tone: 'ready',
+      onMerge,
+      onSelectMethod,
+    });
+    expect(enabled.main?.getAttribute('data-variant')).toBe('primary');
+    expect(enabled.trigger?.getAttribute('data-variant')).toBe('primary');
+    expect(enabled.main?.disabled).toBe(false);
+    expect(enabled.trigger?.disabled).toBe(false);
+    flushSync(() => enabled.main?.click());
+    expect(onMerge).toHaveBeenCalledWith('squash');
+
+    const disabledReady = renderMergeButton({
+      method: 'squash',
+      tone: 'ready',
+      disabled: true,
+      onMerge,
+      onSelectMethod,
+    });
+    expect(disabledReady.main?.getAttribute('data-variant')).toBe('secondary');
+    expect(disabledReady.trigger?.getAttribute('data-variant')).toBe('secondary');
+    expect(disabledReady.main?.disabled).toBe(true);
+    expect(disabledReady.trigger?.disabled).toBe(false);
+  });
+
+  it('keeps both segments primary while merging and unifies to secondary when onMerge is omitted', () => {
+    const onSelectMethod = vi.fn();
+
+    const merging = renderMergeButton({
+      method: 'squash',
+      tone: 'ready',
+      isMerging: true,
+      onMerge: vi.fn(),
+      onSelectMethod,
+    });
+    expect(merging.main?.getAttribute('data-variant')).toBe('primary');
+    expect(merging.trigger?.getAttribute('data-variant')).toBe('primary');
+    expect(merging.main?.disabled).toBe(true);
+    expect(merging.trigger?.disabled).toBe(true);
+    expect(merging.main?.textContent).toContain('Merging…');
+
+    const noHandler = renderMergeButton({
+      method: 'squash',
+      tone: 'ready',
+      onSelectMethod,
+    });
+    expect(noHandler.main?.getAttribute('data-variant')).toBe('secondary');
+    expect(noHandler.trigger?.getAttribute('data-variant')).toBe('secondary');
+    expect(noHandler.main?.disabled).toBe(true);
+    expect(noHandler.trigger?.disabled).toBe(false);
   });
 });

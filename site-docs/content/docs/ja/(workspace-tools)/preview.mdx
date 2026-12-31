@@ -1,0 +1,98 @@
+---
+title: Browser と Simulator プレビュー
+description: ローカルの Web 開発サーバーをプレビューし、UI 要素への注釈をチャットへ直接送信したり、ブラウザー Cookie を取り込んだり、iOS Simulator や Android Emulator を Lody 内でインタラクティブに操作したりできます。
+---
+
+# Browser と Simulator プレビュー
+
+会話や差分のすぐ横で Web アプリやネイティブモバイルビルドを確認できます。Lody には Web 開発サーバー向けの **Browser Preview** と、**iOS Simulator** および **Android Emulator** のライブインタラクティブプレビューが組み込まれており、左右分割やフローティングウィンドウにも対応しています。
+
+## Browser Preview
+
+<SessionActionSpotlightPreview locale="ja" target="browser" />
+
+コンポーザー直上の **Browser** ボタンをクリックしてプレビューパネルを開くか、エージェントへ開発サーバーの起動と `lody_report_preview_candidate` による報告を依頼します。
+
+```text
+Start the Vite dev server and report it for Browser Preview.
+```
+
+同じデスクトップマシン上ではローカル開発サーバーへ直接接続されるため、候補アドレスを報告しただけで公開リンクが作成されることは**ありません**。
+
+<BrowserPreview locale="ja" />
+
+### ツールバー操作
+
+Browser Preview のツールバーから、ナビゲーション、認証、注釈、共有、サーバーライフサイクルを直接制御できます。
+
+| コントロール | 内容 |
+| --- | --- |
+| **戻る / 進む / 再読み込み** | 組み込みプレビュー内での標準的なページ操作。 |
+| **編集可能な URL バーとステータスバッジ** | ルートを直接入力・編集し、接続状態（ローカル、トンネル経由、切断）をライブ確認。 |
+| **`Preview active / Esc` インジケーター** | プレビュー内にキーボードフォーカスが捕捉されている状態を表示。`Esc` を押すと Lody ショートカット側へフォーカスを戻せます。 |
+| **Open in default browser** | フル機能の DevTools やブラウザー拡張機能が必要なとき、現在の URL を OS の既定ブラウザーで起動。 |
+| **Browser login & cookies** | **Browser login & cookies → Reuse browser login** を開き、認証が必要なアプリ向けに既存ローカルブラウザーの Cookie をインポート。セッションは再読み込みをまたいで保持され、デスクトップでは **Clear cookies & data** でプレビューストレージをリセット可能。 |
+| **Annotate page** | ローカルおよびプライベートページで利用可能。任意の UI 要素をクリックしてコメントを書き、その要素参照をチャットコンポーザーへ直接送信。 |
+| **Share preview** | Quick Tunnel 経由でリモートプレビューを開き、チームメンバーやスマートフォンから動作中のアプリを閲覧可能に（**1 時間アイドルで自動クローズ**）。 |
+| **Close preview only** / **Close preview and stop server** | 開発サーバーを生かしたままプレビューパネルだけを閉じるか、プレビュー終了と合わせて開発サーバープロセスも停止。 |
+
+<Callout type="warn" title="リモートプレビューと共有プレビューは平文通信です">
+リモートからプレビューを開く場合や **Share preview** をクリックした場合、トラフィックは Quick Tunnel を平文で通過します。機密性の高いローカルページは同一マシン上のローカルプレビューに留めてください。
+</Callout>
+
+## iOS Simulator と Android Emulator プレビュー
+
+マシン上のネイティブモバイルアプリを Lody 内にストリーミングして直接操作できます。
+
+<Tabs items={['iOS Simulator', 'Android Emulator']}>
+<Tab value="iOS Simulator">
+
+### 動作要件
+
+- **macOS 15 以降**を搭載した Apple Silicon Mac
+- **iOS Simulator** ランタイムがインストールされた **Xcode**
+
+### インタラクティブ操作
+
+- **直接ジェスチャー：** ライブストリーム内でタッチ、ドラッグ、ピンチ操作。
+- **ハードウェア・ナビゲーションボタン：** Home、App Switcher、Lock、Rotate、Volume、Action ボタン、Shake。
+- **テキストとディープリンク：** キーボード入力、**Type text**、シミュレーター内での **Open URL**。
+- **外観とフレーム：** **Light / Dark** モード切替と **Device frame** 表示切替。
+- **スクリーンショット：** シミュレーターのスクリーンショットをチャット下書きへ直接 **Attach**、またはディスクへ **Save**。
+- **終了オプション：** シミュレーターを起動したまま閉じる **Stop preview only** か、プレビュー終了と同時にシミュレーターもシャットダウンするかを選択。
+
+</Tab>
+<Tab value="Android Emulator">
+
+### 動作要件
+
+- **AVD** が構成された **Android SDK**
+- ポート `5037` で動作しているローカルループバック **ADB**
+
+### ストリーミングとインタラクティブ操作
+
+- **WebCodecs H.264 ストリーム：** **Data saver**、**Balanced**、**Clear** の 3 段階の画質モードを選択可能。
+- **ナビゲーションと入力：** Back、Home、App Switcher、Rotate、**Unicode テキスト**入力、**Light / Dark** 外観切替、ワンクリック **Screenshot**。
+- **アイドル省電力：** 操作がない状態が **30 秒**続くと画面キャプチャを自動停止し、CPU と帯域を節約。
+
+</Tab>
+</Tabs>
+
+### 左右分割、フローティングウィンドウ、MCP 制御
+
+- **マルチデバイスレイアウト：** 複数のプレビューインスタンスを並べて表示（たとえば iOS Simulator の横に Android Emulator や Browser Preview を配置）したり、任意のプレビューを独立したフローティングウィンドウへ切り離したりできます。
+- **エージェントからの MCP 制御：** エージェントは組み込みの `lody_simulator_preview` MCP ツールを使って、利用可能なシミュレーターの一覧取得、プレビューの起動・確認、停止を行えます。アプリバイナリのビルドとインストールは通常のシェル / ビルド手順として行い、`platform: "ios"` は macOS ホストで提供されます。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/diff-viewer" title="Diff Viewer と行コメント">
+    ライブプレビューの横でコード変更をレビューし、行フィードバックをエージェントへ返します。
+  </Card>
+  <Card href="/ja/docs/file-attachments" title="ファイルと画像の添付">
+    スクリーンショットを添付したり、エージェントにレンダリング画像をチャット内へ返させたりします。
+  </Card>
+  <Card href="/ja/docs/genui" title="GenUI とビジュアル出力">
+    インタラクティブなグラフ、タイムライン、ワイヤーフレーム、Mermaid 図を返信内に直接描画します。
+  </Card>
+</Cards>

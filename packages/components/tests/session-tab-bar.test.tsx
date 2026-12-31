@@ -108,13 +108,19 @@ describe('session-tab-bar', () => {
     it.each(['Enter', ' '])('does not cancel %s on the nested close button', async (key) => {
       const onClose = vi.fn();
       await renderTabBar([childSession], parentSession, onClose);
-      const button = container.querySelector<HTMLButtonElement>('[role="tab"] button[aria-label="Close tab"]')!;
+      const button = container.querySelector<HTMLButtonElement>(
+        '[role="tab"] button[aria-label="Close tab"]'
+      )!;
       button.focus();
       const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
-      await act(async () => { button.dispatchEvent(event); });
+      await act(async () => {
+        button.dispatchEvent(event);
+      });
       expect(event.defaultPrevented).toBe(false);
       // jsdom does not synthesize the native button click from keyboard events.
-      await act(async () => { button.click(); });
+      await act(async () => {
+        button.click();
+      });
       expect(onClose).toHaveBeenCalledWith(parentSession.id);
     });
 
@@ -291,6 +297,71 @@ describe('session-tab-bar', () => {
         drafts: [existing],
       });
     });
+
+    it('remounts the tab strip and clears rename and pointer-armed geometry across root session switches', async () => {
+      const otherParent: SessionMeta = {
+        ...parentSession,
+        id: 'session-other' as SessionId,
+        title: 'Other solo session',
+      };
+      const store = createStore();
+      const renderFor = async (parent: SessionMeta, children: SessionMeta[]) => {
+        await act(async () => {
+          root.render(
+            <Provider store={store}>
+              <Tooltip.Provider>
+                <FocusScope id={WORKSPACE_FOCUS_SCOPES.sessionConversation}>
+                  <SessionTabBar
+                    variant="session"
+                    parentSession={parent}
+                    childSessions={children}
+                    draftTabs={[]}
+                    archivedChildSessions={[]}
+                    activeTabSessionId={parent.id}
+                    onTabSelect={vi.fn()}
+                    onTabRename={vi.fn()}
+                    onNewTab={vi.fn()}
+                    onTabClose={vi.fn()}
+                  />
+                </FocusScope>
+              </Tooltip.Provider>
+            </Provider>
+          );
+        });
+      };
+
+      await renderFor(parentSession, [childSession]);
+      const beforeStrip = container.querySelector<HTMLElement>('[data-adaptive-tab-strip]')!;
+      const beforeParentTab = container.querySelector<HTMLElement>('#session-tab-session-parent')!;
+      const viewport = container.querySelector<HTMLElement>('[data-adaptive-tab-strip-viewport]')!;
+
+      // Arm rapid-close geometry capture and enter inline rename on session A.
+      await act(async () => {
+        viewport.dispatchEvent(new TestPointerEvent('pointerdown', { bubbles: true }));
+        beforeParentTab.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      });
+      expect(container.querySelector('input')).not.toBeNull();
+
+      // Switch root session to a solo session without unmounting SessionTabBar.
+      await renderFor(otherParent, []);
+      const afterStrip = container.querySelector<HTMLElement>('[data-adaptive-tab-strip]')!;
+      const afterParentTab = container.querySelector<HTMLElement>('#session-tab-session-other')!;
+      const afterItem = container.querySelector<HTMLElement>('[data-adaptive-tab-strip-item]')!;
+
+      expect(afterStrip).not.toBe(beforeStrip);
+      expect(afterParentTab).not.toBe(beforeParentTab);
+      expect(container.querySelector('input')).toBeNull();
+      expect(afterItem.style.width).toBe('');
+      expect(afterItem.style.flex).toBe('1 1 0px');
+
+      // Switching back to session A must keep the canceled rename cleared and never steal focus.
+      const externalButton = document.createElement('button');
+      container.appendChild(externalButton);
+      externalButton.focus();
+      await renderFor(parentSession, [childSession]);
+      expect(container.querySelector('input')).toBeNull();
+      expect(document.activeElement).toBe(externalButton);
+    });
   });
 });
 
@@ -358,10 +429,16 @@ describe('session-tab-bar-status-slot', () => {
       activeTabSessionId = parentSession.id,
       parent = parentSession,
       presence = {},
+      draftTabs = [],
+      onTabSelect = vi.fn(),
+      onTabClose,
     }: {
       activeTabSessionId?: string;
       parent?: SessionMeta;
       presence?: Record<string, 'running' | 'requestPermission'>;
+      draftTabs?: DraftSessionTab[];
+      onTabSelect?: (tabId: string) => void;
+      onTabClose?: (tabId: string) => void;
     } = {}
   ) {
     const store = createStore();
@@ -393,11 +470,12 @@ describe('session-tab-bar-status-slot', () => {
                 variant="session"
                 parentSession={parent}
                 childSessions={childSessions}
-                draftTabs={[]}
+                draftTabs={draftTabs}
                 archivedChildSessions={[]}
                 activeTabSessionId={activeTabSessionId}
-                onTabSelect={vi.fn()}
+                onTabSelect={onTabSelect}
                 onNewTab={vi.fn()}
+                onTabClose={onTabClose}
               />
             </FocusScope>
           </Tooltip.Provider>
@@ -467,6 +545,56 @@ describe('session-tab-bar-status-slot', () => {
         '#session-tab-session-child svg.lucide-hand[aria-hidden="true"]'
       );
       expect(waitingMarker).not.toBeNull();
+    });
+
+    it('exposes close buttons on active and inactive multi-tab strips without triggering tab selection on close', async () => {
+      const onTabSelect = vi.fn();
+      const onTabClose = vi.fn();
+      const draftTab = createDraftSessionTab({
+        cliType: 'builtin',
+        agentType: 'codex',
+        modeId: null,
+        modelId: null,
+      });
+
+      await renderTabBar([child('session-child')], {
+        activeTabSessionId: 'session-child',
+        draftTabs: [draftTab],
+        onTabSelect,
+        onTabClose,
+      });
+
+      const parentTab = container.querySelector<HTMLElement>('#session-tab-session-parent')!;
+      const childTab = container.querySelector<HTMLElement>('#session-tab-session-child')!;
+      const parentClose = parentTab.querySelector<HTMLButtonElement>(
+        'button[aria-label="Close tab"]'
+      );
+      const childClose = childTab.querySelector<HTMLButtonElement>(
+        'button[aria-label="Close tab"]'
+      );
+
+      expect(parentTab.getAttribute('aria-selected')).toBe('false');
+      expect(childTab.getAttribute('aria-selected')).toBe('true');
+      expect(parentClose).not.toBeNull();
+      expect(childClose).not.toBeNull();
+
+      // Clicking close invokes onTabClose without selecting the tab.
+      await act(async () => {
+        childClose!.click();
+      });
+      expect(onTabClose).toHaveBeenCalledWith('session-child');
+      expect(onTabSelect).not.toHaveBeenCalled();
+
+      // Clicking close on a draft tab closes that draft without selecting it.
+      const draftClose = container.querySelector<HTMLButtonElement>(
+        `[data-id="draft-tab:${draftTab.id}"] button[aria-label="Close tab"]`
+      );
+      expect(draftClose).not.toBeNull();
+      await act(async () => {
+        draftClose!.click();
+      });
+      expect(onTabClose).toHaveBeenCalledWith(draftTab.id);
+      expect(onTabSelect).not.toHaveBeenCalled();
     });
   });
 });

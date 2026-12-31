@@ -2,8 +2,9 @@ use super::{ResolvedV3Session, RuntimeCodeCollabRpc};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_app::{
-    CODE_COLLAB_V3_CAPABILITY_GENERATION, CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES,
-    CODE_COLLAB_V3_MAX_BLOCKS_PER_RESPONSE, CODE_COLLAB_V3_MAX_READ_RAW_BYTES,
+    CODE_COLLAB_V3_CAPABILITY_GENERATION, CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+    CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES, CODE_COLLAB_V3_MAX_BLOCKS_PER_RESPONSE,
+    CODE_COLLAB_V3_MAX_FILE_READ_BYTES, CODE_COLLAB_V3_MAX_READ_RAW_BYTES,
     CODE_COLLAB_V3_MAX_SAVE_BLOCKS, CodeCollabCallContext, CodeCollabTextFormat,
     CodeCollabV3BlockEncoding, CodeCollabV3Capabilities, CodeCollabV3DataBlock,
     CodeCollabV3DiskState, CodeCollabV3ErrorCode, CodeCollabV3ErrorResponse,
@@ -53,6 +54,11 @@ enum HandleSource {
     ConflictDisk,
 }
 
+enum FileReadAuthority<'a> {
+    Host(&'a VerifiedPrincipal),
+    Streams { expires_at_ms: u64 },
+}
+
 #[derive(Debug, Clone)]
 struct FileHandleRecord {
     principal_key: String,
@@ -69,7 +75,6 @@ struct FileHandleRecord {
     raw_bytes: u64,
     #[allow(dead_code)]
     kind: CodeCollabV3FileKind,
-    #[allow(dead_code)]
     source: HandleSource,
     last_used_ms: i64,
 }
@@ -210,9 +215,8 @@ struct FilesV3State {
     expired_upload_order: VecDeque<String>,
     /// Deterministic fault-injection mode for testing crash/sync/receipt boundaries.
     fault_mode: CodeCollabV3SaveFaultMode,
-    /// Lifecycle-initialized durable save ledger path and readiness flag (never mutated by pure reads).
+    /// Set only after ledger initialization succeeds. Readiness probes never create the ledger.
     save_ledger_path: Option<PathBuf>,
-    save_ledger_initialized: bool,
 }
 
 impl FilesV3State {
@@ -409,17 +413,7 @@ impl FilesV3Registry {
     ) {
         let ledger_path = data_dir.join("code-collab-v3-save-ledger.sqlite");
         let initialized = files.is_some_and(|f| f.v3_save_ledger_init(&ledger_path));
-        let mut state = self.state.lock();
-        state.save_ledger_path = Some(ledger_path);
-        state.save_ledger_initialized = initialized;
-    }
-
-    pub(crate) fn save_ledger_info(&self) -> (Option<PathBuf>, bool) {
-        let state = self.state.lock();
-        (
-            state.save_ledger_path.clone(),
-            state.save_ledger_initialized,
-        )
+        self.state.lock().save_ledger_path = initialized.then_some(ledger_path);
     }
 
     pub(crate) fn purge_session(&self, workspace_id: &str, session_id: &str) {
@@ -545,26 +539,24 @@ fn negotiate_put_block_bytes(
     Ok((block_bytes, total_blocks))
 }
 
+impl super::DaemonRuntime {
+    /// Capability discovery and writes both probe the initialized ledger without creating it.
+    pub(super) fn ready_save_ledger(&self) -> Option<(&dyn CodeCollabFilesPort, PathBuf)> {
+        let files = self.deps.worktree.code_collab_files()?;
+        let path = self
+            .code_collab_v3_files
+            .state
+            .lock()
+            .save_ledger_path
+            .clone()?;
+        files.v3_save_ledger_probe(&path).then_some((files, path))
+    }
+}
+
 impl RuntimeCodeCollabRpc {
-    pub(crate) fn v3_save_ledger_path(&self) -> Option<PathBuf> {
-        let (path, initialized) = self.runtime.code_collab_v3_files.save_ledger_info();
-        initialized.then_some(path).flatten()
-    }
-
-    /// Pure-read capability probe: NEVER creates directories or SQLite databases.
-    pub(crate) fn is_v3_local_save_ready(&self) -> bool {
-        let Ok(files) = self.files() else {
-            return false;
-        };
-        let Some(ledger_path) = self.v3_save_ledger_path() else {
-            return false;
-        };
-        files.v3_save_ledger_probe(&ledger_path)
-    }
-
     pub(crate) fn v3_local_capabilities(&self) -> CodeCollabV3Capabilities {
         let files_ready = self.files().is_ok();
-        let save_ready = files_ready && self.is_v3_local_save_ready();
+        let save_ready = self.runtime.ready_save_ledger().is_some();
         CodeCollabV3Capabilities {
             code_collab_v3_local_browse: files_ready.then_some(1),
             code_collab_v3_local_diff_list: files_ready.then_some(1),
@@ -587,7 +579,7 @@ impl RuntimeCodeCollabRpc {
         }
     }
 
-    fn make_v3_error_for_caller(
+    pub(super) fn make_v3_error_for_caller(
         &self,
         caller: &VerifiedPrincipal,
         code: CodeCollabV3ErrorCode,
@@ -596,7 +588,9 @@ impl RuntimeCodeCollabRpc {
             let caps = match caller {
                 VerifiedPrincipal::LocalHost { .. } => self.v3_local_capabilities(),
                 VerifiedPrincipal::EncryptedMember { .. } => {
-                    CodeCollabV3Capabilities::e2ee_body_read_plane()
+                    self.runtime
+                        .e2ee_code_collab_v3_context_snapshot()
+                        .capabilities
                 }
                 _ => return CodeCollabV3RichErrorResponse::new(code),
             };
@@ -782,8 +776,58 @@ impl RuntimeCodeCollabRpc {
             || params.known_digest.is_some()
             || params.known_keys.as_ref().is_some_and(|k| !k.is_empty());
 
-        let inspection = match files.v3_inspect_file(&resolved.root, &params.path, need_digest) {
+        let inspection = match files.v3_inspect_file(
+            &resolved.root,
+            &params.path,
+            need_digest,
+            CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+        ) {
             Ok(insp) => insp,
+            Err(CodeCollabV3ErrorCode::TooLarge)
+                if params.require_digest == Some(false) && !need_digest =>
+            {
+                let large_allowed = if !resolved.is_remote {
+                    Ok(true)
+                } else {
+                    match self
+                        .runtime
+                        .deps
+                        .backend
+                        .as_deref()
+                        .and_then(|backend| backend.entitlement())
+                    {
+                        Some(port) => port
+                            .allows_large_file_download(&resolved.workspace_id)
+                            .map_err(|_| CodeCollabV3ErrorCode::Unavailable),
+                        None => Ok(false),
+                    }
+                };
+                match large_allowed {
+                    Ok(true) => match files.v3_inspect_file(
+                        &resolved.root,
+                        &params.path,
+                        false,
+                        CODE_COLLAB_V3_MAX_FILE_READ_BYTES,
+                    ) {
+                        Ok(insp) => insp,
+                        Err(code) => {
+                            return Ok(CodeCollabV3QueryResponse::Error(
+                                self.make_v3_query_error(code),
+                            ));
+                        }
+                    },
+                    Ok(false) => {
+                        return Ok(CodeCollabV3QueryResponse::Error(
+                            self.make_v3_query_error(CodeCollabV3ErrorCode::TooLarge),
+                        ));
+                    }
+                    Err(code) => {
+                        return Ok(CodeCollabV3QueryResponse::Error(
+                            self.make_v3_query_error(code),
+                        ));
+                    }
+                }
+            }
             Err(code) => {
                 return Ok(CodeCollabV3QueryResponse::Error(
                     self.make_v3_query_error(code),
@@ -971,7 +1015,12 @@ impl RuntimeCodeCollabRpc {
                     rec.prev_was_cr,
                 )
             } else {
-                let inspection = match files.v3_inspect_file(&resolved.root, &params.path, false) {
+                let inspection = match files.v3_inspect_file(
+                    &resolved.root,
+                    &params.path,
+                    false,
+                    CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+                ) {
                     Ok(i) => i,
                     Err(code) => {
                         return Ok(CodeCollabV3QueryResponse::Error(
@@ -1155,9 +1204,7 @@ impl RuntimeCodeCollabRpc {
             }
         };
 
-        self.execute_v3_read_resolved(&resolved, req, budget, None, |code| {
-            self.make_v3_error_for_caller(ctx.caller, code)
-        })
+        self.execute_v3_read_resolved(resolved, req, budget, FileReadAuthority::Host(ctx.caller))
     }
 
     /// Executes `code-collab/v3-read` for a verified plain-Streams `sessionRead` caller (including Guest).
@@ -1188,19 +1235,27 @@ impl RuntimeCodeCollabRpc {
             }
         };
 
-        self.execute_v3_read_resolved(&resolved, req, budget, Some(caller.expires_at_ms), |code| {
-            self.make_v3_streams_error(code)
-        })
+        self.execute_v3_read_resolved(
+            resolved,
+            req,
+            budget,
+            FileReadAuthority::Streams {
+                expires_at_ms: caller.expires_at_ms,
+            },
+        )
     }
 
     fn execute_v3_read_resolved(
         &self,
-        resolved: &ResolvedV3Session,
+        mut resolved: ResolvedV3Session,
         req: &CodeCollabV3ReadRequest,
         budget: CodeCollabV3MessageBudget,
-        streams_expiry_ms: Option<u64>,
-        make_err: impl Fn(CodeCollabV3ErrorCode) -> CodeCollabV3RichErrorResponse,
+        authority: FileReadAuthority<'_>,
     ) -> PortResult<CodeCollabV3ReadResponse> {
+        let make_err = |code| match authority {
+            FileReadAuthority::Host(caller) => self.make_v3_error_for_caller(caller, code),
+            FileReadAuthority::Streams { .. } => self.make_v3_streams_error(code),
+        };
         let Ok(files) = self.files() else {
             return Ok(CodeCollabV3ReadResponse::Error(make_err(
                 CodeCollabV3ErrorCode::Unavailable,
@@ -1222,6 +1277,23 @@ impl RuntimeCodeCollabRpc {
             )));
         };
 
+        let streams_expiry_ms = match authority {
+            FileReadAuthority::Streams { expires_at_ms } => Some(expires_at_ms),
+            FileReadAuthority::Host(VerifiedPrincipal::EncryptedMember { .. })
+                if handle.source == HandleSource::ConflictDisk =>
+            {
+                let trust = self.runtime.e2ee_gateway().trust_port();
+                let Some(state) = trust.workspace_trust(&resolved.workspace_id)? else {
+                    return Ok(CodeCollabV3ReadResponse::Error(make_err(
+                        CodeCollabV3ErrorCode::PermissionDenied,
+                    )));
+                };
+                resolved.bind_e2ee_save_authority(&state.genesis, &state.generation);
+                None
+            }
+            FileReadAuthority::Host(_) => None,
+        };
+        let resolved = &resolved;
         if handle.principal_key != resolved.principal_key
             || handle.host_instance != req.host_instance
             || handle.capability_generation != req.capability_generation
@@ -1391,21 +1463,11 @@ impl RuntimeCodeCollabRpc {
     ) -> PortResult<CodeCollabV3SaveResponse> {
         let (_, _, host_instance, capability_generation, _) = req.routing();
         // The lifecycle-initialized durable ledger MUST be readable on either plane.
-        let Ok(files) = self.files() else {
+        let Some((files, ledger_path)) = self.runtime.ready_save_ledger() else {
             return Ok(CodeCollabV3SaveResponse::Error(
                 self.make_v3_error(CodeCollabV3ErrorCode::Unavailable),
             ));
         };
-        let Some(ledger_path) = self.v3_save_ledger_path() else {
-            return Ok(CodeCollabV3SaveResponse::Error(
-                self.make_v3_error(CodeCollabV3ErrorCode::Unavailable),
-            ));
-        };
-        if !files.v3_save_ledger_probe(&ledger_path) {
-            return Ok(CodeCollabV3SaveResponse::Error(
-                self.make_v3_error(CodeCollabV3ErrorCode::Unavailable),
-            ));
-        }
 
         let now_ms = self.runtime.deps.clock.now_epoch_ms().as_i64();
         self.runtime
@@ -1602,8 +1664,12 @@ impl RuntimeCodeCollabRpc {
                     }
                 }
                 // Crash / post-rename receipt failure recovery: check if disk bytes equal target.
-                if let Ok(insp) = files.v3_inspect_file(&resolved.root, &record.rel_path, true)
-                    && insp.digest.as_deref() == Some(record.new_digest.as_str())
+                if let Ok(insp) = files.v3_inspect_file(
+                    &resolved.root,
+                    &record.rel_path,
+                    true,
+                    CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+                ) && insp.digest.as_deref() == Some(record.new_digest.as_str())
                     && insp.raw_bytes == record.raw_bytes
                 {
                     CodeCollabV3SaveResponse::content_matches(
@@ -1892,7 +1958,12 @@ impl RuntimeCodeCollabRpc {
         };
 
         // Verify disk preconditions before allocating staging (§5.2).
-        match files.v3_inspect_file(&resolved.root, path, true) {
+        match files.v3_inspect_file(
+            &resolved.root,
+            path,
+            true,
+            CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
+        ) {
             Ok(insp) => {
                 let is_text = insp.kind == CodeCollabV3FileKind::Text;
                 let disk_state = if is_text {

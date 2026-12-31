@@ -10,9 +10,8 @@ use aes_gcm::{
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use lody_core::e2ee::rpc_secret::{
-    E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES, E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES,
-    E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES, e2ee_code_collab_v3_request_envelope_bytes,
-    is_code_collab_v3_e2ee_method,
+    E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES, E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES,
+    e2ee_code_collab_v3_request_envelope_bytes, is_code_collab_v3_e2ee_method,
 };
 use lody_ports::{
     MachineId, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
@@ -27,13 +26,16 @@ use loro_e2ee_core::{
     ProtocolProfile,
     content::{self, ContentPurpose},
     pq_sig::derive_device_p384_key,
-    protocol::{epoch::custody::NodeDeviceKind, ledger::types::DeviceKind},
+    protocol::epoch::custody::NodeDeviceKind,
 };
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use zeroize::Zeroizing;
@@ -85,18 +87,7 @@ pub const FEATURE_METHODS: &[&str] = &[
     "project/probe-local-member",
 ];
 
-/// Host-owned HTTP adapter. No request replay, including after an ambiguous POST.
-#[async_trait]
-pub trait RpcStreamsHttp: Send + Sync {
-    /// Create an application/json stream if absent.
-    async fn ensure(&self, url: &str, token: &str) -> PortResult<()>;
-    /// Capture the current response tail before submitting to a shared channel.
-    async fn tail(&self, url: &str, token: &str) -> PortResult<String>;
-    /// Append exactly one pre-encoded application/json object without reserialization.
-    async fn append(&self, url: &str, token: &str, body: Vec<u8>) -> PortResult<()>;
-    /// Preserve the raw JSON batch so each response can be charged its actual wire size.
-    async fn read(&self, url: &str, token: &str, offset: &str) -> PortResult<(String, Vec<u8>)>;
-}
+pub use lody_ports::{RpcStreamHttpError, RpcStreamsHttp};
 
 /// Weak ownership breaks the engine -> host -> RPC -> engine cycle at shutdown.
 pub struct StreamsRemoteMachineRpc {
@@ -126,11 +117,22 @@ fn remote_error(code: Option<&str>) -> PortError {
         "invalid_params" | "invalid_request" => PortErrorKind::InvalidInput,
         "not_found" => PortErrorKind::NotFound,
         "unsupported_method" | "method_not_found" => PortErrorKind::CapabilityUnavailable,
-        "timeout" | "rpc_timeout" => PortErrorKind::Timeout,
+        "timeout" | "rpc_timeout" | "rpc_pre_send_timeout" => PortErrorKind::Timeout,
         "conflict" => PortErrorKind::Conflict,
         _ => PortErrorKind::Unavailable,
     };
     PortError::new(kind, code)
+}
+
+fn map_post_send_transport_err(err: PortError) -> PortError {
+    if matches!(
+        err.kind,
+        PortErrorKind::Timeout | PortErrorKind::Unavailable
+    ) {
+        remote_error(Some("rpc_timeout"))
+    } else {
+        err
+    }
 }
 
 struct Call<'a> {
@@ -170,19 +172,6 @@ fn request_owner(method: &str, params: &mut Value) -> PortResult<Option<String>>
         .ok_or_else(rejected)
 }
 
-fn request_part_count(method: &str, input_bytes: usize) -> PortResult<usize> {
-    let count = input_bytes.div_ceil(PAGE);
-    if !(1..=128).contains(&count)
-        || (is_code_collab_v3_e2ee_method(method)
-            && (count != 1
-                || e2ee_code_collab_v3_request_envelope_bytes(method.len(), input_bytes)
-                    .is_none_or(|size| size > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)))
-    {
-        return Err(remote_error(Some("e2ee_feature_size")));
-    }
-    Ok(count)
-}
-
 fn encode_envelope(envelope: &Value, v3: bool) -> PortResult<Vec<u8>> {
     let body = serde_json::to_vec(envelope).map_err(|_| invalid())?;
     if v3 && body.len() > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES {
@@ -192,7 +181,7 @@ fn encode_envelope(envelope: &Value, v3: bool) -> PortResult<Vec<u8>> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum ResponseBatchItem {
+pub(crate) enum ResponseBatchItem {
     Record(Value),
     BadMatchingV3,
 }
@@ -288,7 +277,10 @@ impl<'de> serde::de::Visitor<'de> for DefensiveObjectBatch {
     }
 }
 
-fn response_batch(bytes: &[u8], v3_id: Option<&str>) -> PortResult<Vec<ResponseBatchItem>> {
+pub(crate) fn response_batch(
+    bytes: &[u8],
+    v3_id: Option<&str>,
+) -> PortResult<Vec<ResponseBatchItem>> {
     use serde::Deserializer;
     if bytes.is_empty() {
         return Ok(Vec::new());
@@ -343,6 +335,7 @@ impl StreamsRemoteMachineRpc {
         &self,
         call: Call<'_>,
         encrypted_only: bool,
+        append_started: &AtomicBool,
     ) -> PortResult<RemoteFeatureRpcReply> {
         let engine = self.engine.upgrade().ok_or_else(rejected)?;
         let ws = call.ws;
@@ -350,7 +343,7 @@ impl StreamsRemoteMachineRpc {
         let (grant, bucket) = match &mode {
             WorkspaceSecurityMode::Plaintext if !encrypted_only => (
                 engine
-                    .control_backend
+                    .control_backend()
                     .streams_tokens()
                     .mint_streams_sync_token(ws)
                     .await?,
@@ -427,11 +420,19 @@ impl StreamsRemoteMachineRpc {
             if let Some(c) = &crypto {
                 c.recheck(&engine, ws).await?;
             }
-            self.http.append(&req, token, frame).await?;
+            append_started.store(true, Ordering::Release);
+            self.http
+                .append(&req, token, frame)
+                .await
+                .map_err(map_post_send_transport_err)?;
         }
         let mut skipped_bad_frames: usize = 0;
         loop {
-            let (next, batch) = self.http.read(&res, token, &offset).await?;
+            let (next, batch) = self
+                .http
+                .read(&res, token, &offset)
+                .await
+                .map_err(map_post_send_transport_err)?;
             if engine.workspace_security_mode(ws) != mode {
                 return Err(rejected());
             }
@@ -572,9 +573,95 @@ impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
         // An ordinary Streams v3 call needs a verified grant and proof signer. A
         // missing intent or a stale capability hint cannot authorize that lane.
         let encrypted_only = intent.is_some() || is_code_collab_v3_e2ee_method(method);
-        tokio::time::timeout(timeout, Box::pin(self.send(call, encrypted_only)))
-            .await
-            .map_err(|_| remote_error(Some("rpc_timeout")))?
+        let append_started = AtomicBool::new(false);
+        match tokio::time::timeout(
+            timeout,
+            Box::pin(self.send(call, encrypted_only, &append_started)),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(err)) => {
+                if !append_started.load(Ordering::Acquire) {
+                    match err.kind {
+                        PortErrorKind::Timeout => Err(remote_error(Some("rpc_pre_send_timeout"))),
+                        PortErrorKind::Unavailable => {
+                            if let Some(engine) = self.engine.upgrade() {
+                                match engine.workspace_security_mode(ws) {
+                                    WorkspaceSecurityMode::Unknown => {
+                                        return Err(PortError::new(
+                                            PortErrorKind::Forbidden,
+                                            "e2ee_workspace_locked",
+                                        ));
+                                    }
+                                    WorkspaceSecurityMode::Encrypted { .. } => {
+                                        match crate::rpc::roost_access::resolve_e2ee_custody_state(
+                                            engine.as_ref(),
+                                            ws,
+                                        )
+                                        .await
+                                        {
+                                            crate::rpc::roost_access::CustodyVerdict::Terminal {
+                                                reason,
+                                                ..
+                                            } => {
+                                                return Err(PortError::new(
+                                                    PortErrorKind::Forbidden,
+                                                    reason,
+                                                ));
+                                            }
+                                            crate::rpc::roost_access::CustodyVerdict::Active(
+                                                crate::e2ee::E2eeStateV2::AwaitingKeys { .. },
+                                            ) => {
+                                                return Err(PortError::new(
+                                                    PortErrorKind::Forbidden,
+                                                    "e2ee_workspace_locked",
+                                                ));
+                                            }
+                                            crate::rpc::roost_access::CustodyVerdict::Active(
+                                                crate::e2ee::E2eeStateV2::SealingHeld { .. }
+                                                | crate::e2ee::E2eeStateV2::Unlocked {
+                                                    can_seal_writes: false,
+                                                    ..
+                                                },
+                                            ) if !e2ee_wire::method_allows_guest_read(method) => {
+                                                return Err(PortError::new(
+                                                    PortErrorKind::Forbidden,
+                                                    "e2ee_sealing_held",
+                                                ));
+                                            }
+                                            crate::rpc::roost_access::CustodyVerdict::Plaintext
+                                            | crate::rpc::roost_access::CustodyVerdict::Active(
+                                                _,
+                                            ) => {}
+                                        }
+                                    }
+                                    WorkspaceSecurityMode::Plaintext => {}
+                                }
+                            }
+                            let msg = match err.message.as_str() {
+                                "machine_unavailable"
+                                | "machine_offline"
+                                | "e2ee_peer_missing"
+                                | "rpc_unavailable" => err.message,
+                                _ => "rpc_unavailable".to_string(),
+                            };
+                            Err(PortError::new(PortErrorKind::Unavailable, msg))
+                        }
+                        _ => Err(err),
+                    }
+                } else {
+                    Err(err)
+                }
+            }
+            Err(_elapsed) => {
+                if !append_started.load(Ordering::Acquire) {
+                    Err(remote_error(Some("rpc_pre_send_timeout")))
+                } else {
+                    Err(remote_error(Some("rpc_timeout")))
+                }
+            }
+        }
     }
 }
 
@@ -662,17 +749,482 @@ enum EncryptedOpenOutcome {
     UnauthenticatedOrMalformed,
 }
 
-/// Returns `true` ONLY for non-owner-only `E2eeRpcScope::SessionRead` `Read` RPCs
-/// (`REQ-SYNC-08`). `Project` reads, `Machine` reads, `owner_only`, `Write`, and direct
-/// `session/dispatch-turn` MUST stay write-gated (denied for Guests).
-fn method_allows_guest_read(method: &str) -> bool {
-    use lody_core::e2ee::rpc_secret::{E2eeRpcLane, E2eeRpcScope, e2ee_rpc_policy};
-    if method == "session/dispatch-turn" {
-        return false;
+pub(crate) mod e2ee_wire {
+    use super::*;
+    use lody_core::e2ee::rpc_secret::{
+        E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES, E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES,
+        E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES, E2eeFeatureTarget, E2eeRpcLane, E2eeRpcPolicy,
+        E2eeRpcScope, e2ee_code_collab_v3_sealed_envelope_bytes, e2ee_feature_target,
+        e2ee_rpc_policy,
+    };
+    use loro_e2ee_core::content::{self, ContentError, ContentErrorKind, ContentPurpose};
+    use loro_e2ee_core::protocol::ledger::LedgerStateSnapshot;
+    use loro_e2ee_core::protocol::ledger::types::{DeviceKind, Role};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use zeroize::Zeroizing;
+
+    pub(crate) const MAX_RPC_FRAME_BYTES: usize = 1024 * 1024;
+    pub(crate) const MAX_FEATURE_RESULT_BYTES: usize = 16 * 1024 * 1024;
+    pub(crate) const FEATURE_MAX_PAGES: usize = 128;
+
+    /// Returns `true` ONLY for non-owner-only `E2eeRpcScope::SessionRead` `Read` RPCs
+    /// (`REQ-SYNC-08`). `Project` reads, `Machine` reads, `owner_only`, `Write`, and direct
+    /// `session/dispatch-turn` MUST stay write-gated (denied for Guests).
+    pub(crate) fn method_allows_guest_read(method: &str) -> bool {
+        if method == "session/dispatch-turn" {
+            return false;
+        }
+        e2ee_rpc_policy(method).is_some_and(|p| {
+            p.lane == E2eeRpcLane::Read && p.scope == E2eeRpcScope::SessionRead && !p.owner_only
+        })
     }
-    e2ee_rpc_policy(method).is_some_and(|p| {
-        p.lane == E2eeRpcLane::Read && p.scope == E2eeRpcScope::SessionRead && !p.owner_only
-    })
+
+    pub(crate) fn is_shared_plugin_request(method: &str, params: &Value) -> bool {
+        matches!(
+            method,
+            "plugin/catalog"
+                | "plugin/session-create"
+                | "plugin/query"
+                | "plugin/mutate"
+                | "plugin/attachment-search"
+                | "plugin/attachment-resolve"
+        ) && params.get("scope").and_then(Value::as_str) != Some("machine")
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum RpcAuthRejection {
+        DeviceRevoked,
+        MemberRemoved,
+        GuestDenied,
+        RotationRequired,
+        MachineNotOwned,
+        InvalidLedger,
+    }
+
+    pub(crate) struct AuthorizedLedgerPeers {
+        pub(crate) sender_membership_id: [u8; 16],
+        pub(crate) target_device_id: [u8; 32],
+        pub(crate) target_signing_pk: [u8; content::P384_PUBLIC_KEY_BYTES],
+        pub(crate) requester_transport_pk: Vec<u8>,
+    }
+
+    /// Authorizes the local personal device and resolves the target machine device against
+    /// the verified ledger, enforcing identical Guest and shared-machine rules across
+    /// `desktop_content_rpc` and `streams_remote_rpc`.
+    pub(crate) fn authorize_rpc_ledger_peers(
+        ledger: &LedgerStateSnapshot,
+        sender_device_id: &[u8; 32],
+        target_machine_id: &str,
+        method: &str,
+        params: &Value,
+        policy: Option<E2eeRpcPolicy>,
+    ) -> Result<AuthorizedLedgerPeers, RpcAuthRejection> {
+        let own_dev = ledger
+            .devices
+            .get(sender_device_id)
+            .filter(|d| d.kind == DeviceKind::Personal)
+            .ok_or(RpcAuthRejection::DeviceRevoked)?;
+        let own_member = ledger
+            .members
+            .get(&own_dev.membership_id)
+            .ok_or(RpcAuthRejection::MemberRemoved)?;
+        if own_member.role == Role::Guest && !method_allows_guest_read(method) {
+            return Err(RpcAuthRejection::GuestDenied);
+        }
+        if ledger.rotation_required {
+            return Err(RpcAuthRejection::RotationRequired);
+        }
+        let mut peers = ledger.devices.values().filter(|d| {
+            d.kind == DeviceKind::Machine && d.machine_id.as_deref() == Some(target_machine_id)
+        });
+        let target = peers.next().ok_or(RpcAuthRejection::MachineNotOwned)?;
+        if peers.next().is_some() {
+            return Err(RpcAuthRejection::MachineNotOwned);
+        }
+        if target.membership_id != own_dev.membership_id
+            && let Some(policy) = policy
+        {
+            let target_is_machine = matches!(
+                e2ee_feature_target(method, params),
+                E2eeFeatureTarget::Machine
+            );
+            let allow_shared = !policy.owner_only
+                && (!target_is_machine || is_shared_plugin_request(method, params));
+            if !allow_shared {
+                return Err(RpcAuthRejection::MachineNotOwned);
+            }
+        }
+        let target_signing_pk: [u8; content::P384_PUBLIC_KEY_BYTES] = target
+            .key_bundle
+            .signing_public_key()
+            .try_into()
+            .map_err(|_| RpcAuthRejection::InvalidLedger)?;
+        Ok(AuthorizedLedgerPeers {
+            sender_membership_id: own_dev.membership_id,
+            target_device_id: target.device_id,
+            target_signing_pk,
+            requester_transport_pk: own_dev.key_bundle.transport_public_key().to_vec(),
+        })
+    }
+
+    pub(crate) fn rpc_resource_id(target_machine_id: &str) -> String {
+        format!("rpc:{}", B64.encode(target_machine_id.as_bytes()))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum RpcSealError {
+        SizeExceeded,
+        CryptoFailed,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn seal_dispatch_request_frame(
+        request_key: &[u8; 32],
+        genesis: &[u8; 32],
+        epoch: u32,
+        resource: &str,
+        sender_device_id: &[u8; 32],
+        p384_private_scalar: &[u8],
+        req_id_bytes: &[u8; 16],
+        method: &str,
+        params_bytes: &[u8],
+        nonce: &[u8; content::CONTENT_NONCE_BYTES],
+    ) -> Result<(Vec<u8>, [u8; 32]), RpcSealError> {
+        let (signer, _) = content::parse_p384_signing_key(p384_private_scalar)
+            .map_err(|_| RpcSealError::CryptoFailed)?;
+        let mut body = Zeroizing::new(Vec::with_capacity(
+            1 + 16 + 8 + 2 + method.len() + 4 + params_bytes.len(),
+        ));
+        body.push(0u8);
+        body.extend_from_slice(req_id_bytes);
+        body.extend_from_slice(&0u64.to_be_bytes());
+        body.extend_from_slice(&(method.len() as u16).to_be_bytes());
+        body.extend_from_slice(method.as_bytes());
+        body.extend_from_slice(&(params_bytes.len() as u32).to_be_bytes());
+        body.extend_from_slice(params_bytes);
+        let frame = content::seal_content_v1_with_nonce(
+            request_key,
+            genesis,
+            epoch,
+            resource,
+            ContentPurpose::RpcRequest,
+            None,
+            sender_device_id,
+            &signer,
+            &[],
+            &body,
+            nonce,
+        )
+        .map_err(|_| RpcSealError::CryptoFailed)?;
+        let digest: [u8; 32] = Sha256::digest(&frame).into();
+        Ok((frame, digest))
+    }
+
+    pub(crate) fn feature_request_part_count(
+        method: &str,
+        wire_bytes_len: usize,
+        page_size: usize,
+        is_v3: bool,
+    ) -> Result<usize, RpcSealError> {
+        let count = wire_bytes_len.div_ceil(page_size).max(1);
+        if !(1..=FEATURE_MAX_PAGES).contains(&count)
+            || (is_v3
+                && (count != 1
+                    || e2ee_code_collab_v3_request_envelope_bytes(method.len(), wire_bytes_len)
+                        .is_none_or(|size| size > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)))
+        {
+            return Err(RpcSealError::SizeExceeded);
+        }
+        Ok(count)
+    }
+
+    pub(crate) type FeatureSealOutcome = Result<(Vec<Vec<u8>>, [u8; 32]), RpcSealError>;
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn seal_feature_request_frames(
+        request_key: &[u8; 32],
+        genesis: &[u8; 32],
+        epoch: u32,
+        resource: &str,
+        sender_device_id: &[u8; 32],
+        p384_private_scalar: &[u8],
+        req_id_bytes: &[u8; 16],
+        method: &str,
+        wire_bytes: &[u8],
+        page_size: usize,
+        expires_at: u64,
+        is_v3: bool,
+        mut next_nonce: impl FnMut() -> PortResult<[u8; content::CONTENT_NONCE_BYTES]>,
+    ) -> PortResult<FeatureSealOutcome> {
+        let Ok((signer, _)) = content::parse_p384_signing_key(p384_private_scalar) else {
+            return Ok(Err(RpcSealError::CryptoFailed));
+        };
+        let count = match feature_request_part_count(method, wire_bytes.len(), page_size, is_v3) {
+            Ok(c) => c,
+            Err(err) => return Ok(Err(err)),
+        };
+        let mut frames = Vec::with_capacity(count);
+        let mut digest = Sha256::new();
+        for (idx, chunk) in wire_bytes.chunks(page_size).enumerate() {
+            let mut body = Zeroizing::new(Vec::with_capacity(
+                1 + 16 + 8 + 2 + method.len() + 4 + 8 + chunk.len(),
+            ));
+            body.push(0u8);
+            body.extend_from_slice(req_id_bytes);
+            body.extend_from_slice(&expires_at.to_be_bytes());
+            body.extend_from_slice(&(method.len() as u16).to_be_bytes());
+            body.extend_from_slice(method.as_bytes());
+            body.extend_from_slice(&((8 + chunk.len()) as u32).to_be_bytes());
+            body.extend_from_slice(&(idx as u32).to_be_bytes());
+            body.extend_from_slice(&(count as u32).to_be_bytes());
+            body.extend_from_slice(chunk);
+            let nonce = next_nonce()?;
+            let frame = match content::seal_content_v1_with_nonce(
+                request_key,
+                genesis,
+                epoch,
+                resource,
+                ContentPurpose::RpcRequest,
+                None,
+                sender_device_id,
+                &signer,
+                &[],
+                &body,
+                &nonce,
+            ) {
+                Ok(frame) => frame,
+                Err(_) => return Ok(Err(RpcSealError::CryptoFailed)),
+            };
+            if is_v3
+                && e2ee_code_collab_v3_sealed_envelope_bytes(frame.len())
+                    .is_none_or(|n| n > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+            {
+                return Ok(Err(RpcSealError::SizeExceeded));
+            }
+            digest.update((frame.len() as u32).to_be_bytes());
+            digest.update(&frame);
+            frames.push(frame);
+        }
+        Ok(Ok((frames, digest.finalize().into())))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ResponseOpenFailure {
+        CryptoBinding,
+        FrameFormat,
+    }
+
+    #[derive(Debug)]
+    pub(crate) enum OpenedResponseFrame {
+        DispatchAck(Value),
+        AuthenticatedError {
+            code: String,
+            message: String,
+        },
+        FeaturePage {
+            seq: u32,
+            total_pages: u32,
+            total_bytes: u32,
+            chunk: Vec<u8>,
+        },
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_and_verify_response_frame(
+        frame: &[u8],
+        genesis: &[u8; 32],
+        resource: &str,
+        expected_epoch: u32,
+        expected_peer: &[u8; 32],
+        expected_pk: &[u8; content::P384_PUBLIC_KEY_BYTES],
+        response_key: &Zeroizing<[u8; 32]>,
+        req_id_bytes: &[u8; 16],
+        request_digest: &[u8; 32],
+        direct_unpaged: bool,
+        expected_dispatch_target: Option<(&str, &str)>,
+        is_v3: bool,
+        expected_page_size: Option<usize>,
+    ) -> Result<OpenedResponseFrame, ResponseOpenFailure> {
+        let max_frame_bytes = if is_v3 {
+            E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES
+        } else {
+            MAX_RPC_FRAME_BYTES
+        };
+        if frame.len() < 143 || frame.len() > max_frame_bytes {
+            return Err(ResponseOpenFailure::FrameFormat);
+        }
+        let (plain, _) = content::open_content_v1(
+            frame,
+            genesis,
+            resource,
+            ContentPurpose::RpcResponse,
+            None,
+            &[],
+            |ep, signer| {
+                if ep == expected_epoch && signer == expected_peer {
+                    Ok(*expected_pk)
+                } else {
+                    Err(ContentError {
+                        kind: ContentErrorKind::Unauthorized,
+                        message: "wrong RPC signer".to_string(),
+                    })
+                }
+            },
+            |_| Ok(response_key.clone()),
+        )
+        .map_err(|_| ResponseOpenFailure::CryptoBinding)?;
+        let bytes = Zeroizing::new(plain);
+        if bytes.len() < 58 || bytes[0] != 0 {
+            return Err(ResponseOpenFailure::FrameFormat);
+        }
+        if &bytes[1..17] != req_id_bytes || &bytes[17..49] != request_digest {
+            return Err(ResponseOpenFailure::CryptoBinding);
+        }
+        let kind = bytes[49];
+        let seq = u32::from_be_bytes([bytes[50], bytes[51], bytes[52], bytes[53]]);
+        let payload_len = u32::from_be_bytes([bytes[54], bytes[55], bytes[56], bytes[57]]) as usize;
+        if payload_len != bytes.len().saturating_sub(58) {
+            return Err(ResponseOpenFailure::FrameFormat);
+        }
+        let payload = &bytes[58..];
+        if kind == 2 {
+            let (Some(&b0), Some(&b1)) = (payload.first(), payload.get(1)) else {
+                return Err(ResponseOpenFailure::FrameFormat);
+            };
+            let code_len = u16::from_be_bytes([b0, b1]) as usize;
+            let end = 2usize.saturating_add(code_len);
+            let Some(code_bytes) = payload.get(2..end) else {
+                return Err(ResponseOpenFailure::FrameFormat);
+            };
+            if code_len == 0 {
+                return Err(ResponseOpenFailure::FrameFormat);
+            }
+            let Ok(code) = std::str::from_utf8(code_bytes) else {
+                return Err(ResponseOpenFailure::FrameFormat);
+            };
+            let msg_len = payload
+                .get(end..end + 4)
+                .and_then(|s| s.try_into().ok())
+                .map(u32::from_be_bytes)
+                .unwrap_or(0) as usize;
+            let message = payload
+                .get(end + 4..end + 4 + msg_len)
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .unwrap_or(code);
+            return Ok(OpenedResponseFrame::AuthenticatedError {
+                code: code.to_owned(),
+                message: message.to_owned(),
+            });
+        }
+        if direct_unpaged {
+            if !matches!(kind, 0 | 1) || seq != 0 {
+                return Err(ResponseOpenFailure::FrameFormat);
+            }
+            let ack: Value =
+                serde_json::from_slice(payload).map_err(|_| ResponseOpenFailure::CryptoBinding)?;
+            if let Some((exp_sid, exp_tid)) = expected_dispatch_target {
+                let ack_ok = ack.get("type").and_then(Value::as_str)
+                    == Some("session/dispatch-turn_response")
+                    && ack.get("sessionId").and_then(Value::as_str) == Some(exp_sid)
+                    && ack.get("userTurnId").and_then(Value::as_str) == Some(exp_tid)
+                    && ack.get("accepted").and_then(Value::as_bool).is_some()
+                    && matches!(
+                        ack.get("disposition").and_then(Value::as_str),
+                        Some("accepted" | "duplicate" | "already-terminal" | "not-owned" | "error")
+                    );
+                if !ack_ok {
+                    return Err(ResponseOpenFailure::CryptoBinding);
+                }
+            }
+            return Ok(OpenedResponseFrame::DispatchAck(ack));
+        }
+        if !matches!(kind, 0 | 1) || payload.len() < 8 {
+            return Err(ResponseOpenFailure::FrameFormat);
+        }
+        let total_pages = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        let total_bytes = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+        let chunk = payload[8..].to_vec();
+        let seq_usize = seq as usize;
+        let total_pages_usize = total_pages as usize;
+        let total_bytes_usize = total_bytes as usize;
+        if total_pages == 0
+            || total_pages_usize > FEATURE_MAX_PAGES
+            || seq >= total_pages
+            || !(1..=MAX_FEATURE_RESULT_BYTES).contains(&total_bytes_usize)
+            || kind != u8::from(seq.saturating_add(1) == total_pages)
+            || (is_v3
+                && (seq != 0
+                    || kind != 1
+                    || total_pages != 1
+                    || total_bytes_usize > E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES))
+        {
+            return Err(ResponseOpenFailure::FrameFormat);
+        }
+        if let Some(page_size) = expected_page_size {
+            let expected_page_len = total_bytes_usize
+                .checked_sub(seq_usize.saturating_mul(page_size))
+                .map(|rem| page_size.min(rem));
+            if total_bytes_usize.div_ceil(page_size) != total_pages_usize
+                || expected_page_len != Some(chunk.len())
+            {
+                return Err(ResponseOpenFailure::FrameFormat);
+            }
+        }
+        Ok(OpenedResponseFrame::FeaturePage {
+            seq,
+            total_pages,
+            total_bytes,
+            chunk,
+        })
+    }
+
+    /// Reassembles multi-page E2EE feature responses, rejecting header mismatches and any
+    /// duplicate page sequence number whose payload bytes conflict with the previously seen page.
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct FeatureResponseReassembler {
+        pub(crate) expected_header: Option<(u32, u32)>,
+        pub(crate) pages: BTreeMap<u32, Zeroizing<Vec<u8>>>,
+    }
+
+    impl FeatureResponseReassembler {
+        pub(crate) fn push_page(
+            &mut self,
+            seq: u32,
+            total_pages: u32,
+            total_bytes: u32,
+            chunk: Vec<u8>,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, ResponseOpenFailure> {
+            if let Some((exp_pages, exp_bytes)) = self.expected_header {
+                if exp_pages != total_pages || exp_bytes != total_bytes {
+                    return Err(ResponseOpenFailure::FrameFormat);
+                }
+            } else {
+                self.expected_header = Some((total_pages, total_bytes));
+            }
+            if let Some(existing) = self.pages.get(&seq) {
+                if existing.as_slice() != chunk.as_slice() {
+                    return Err(ResponseOpenFailure::FrameFormat);
+                }
+            } else {
+                self.pages.insert(seq, Zeroizing::new(chunk));
+            }
+            if self.pages.len() != total_pages as usize {
+                return Ok(None);
+            }
+            let mut combined = Zeroizing::new(Vec::with_capacity(total_bytes as usize));
+            for idx in 0..total_pages {
+                let Some(page) = self.pages.get(&idx) else {
+                    return Err(ResponseOpenFailure::FrameFormat);
+                };
+                combined.extend_from_slice(page);
+            }
+            if combined.len() != total_bytes as usize {
+                return Err(ResponseOpenFailure::FrameFormat);
+            }
+            Ok(Some(combined))
+        }
+    }
 }
 
 struct EncryptedCall {
@@ -689,8 +1241,7 @@ struct EncryptedCall {
     digest: [u8; 32],
     direct_unpaged: bool,
     expected_dispatch_target: Option<(String, String)>,
-    total: Option<usize>,
-    pages: std::collections::BTreeMap<usize, Zeroizing<Vec<u8>>>,
+    reassembler: e2ee_wire::FeatureResponseReassembler,
 }
 impl EncryptedCall {
     async fn prepare(
@@ -699,9 +1250,7 @@ impl EncryptedCall {
         genesis: &str,
         now: u64,
     ) -> PortResult<(Self, Vec<Vec<u8>>)> {
-        use lody_core::e2ee::rpc_secret::{
-            E2eeFeatureTarget, E2eeRpcLane, e2ee_feature_target, e2ee_rpc_policy,
-        };
+        use lody_core::e2ee::rpc_secret::{E2eeRpcLane, e2ee_rpc_policy};
         let is_direct_dispatch = call.method == "session/dispatch-turn";
         let policy = if is_direct_dispatch {
             None
@@ -711,8 +1260,7 @@ impl EncryptedCall {
         // Guests may call non-owner-only `Read` RPCs outside `E2eeRpcScope::Project` (`SessionRead`);
         // `Project` reads, `owner_only`, `Write`, and `session/dispatch-turn` keep write-sealing gate
         // (`REQ-SYNC-08`).
-        let allow_guest_read = method_allows_guest_read(call.method);
-        let _policy_checked = policy;
+        let allow_guest_read = e2ee_wire::method_allows_guest_read(call.method);
         // This is an admission gate only. Never append its returned bytes.
         if allow_guest_read {
             drop(engine.open_inbound_bytes(call.ws, &[]).await?);
@@ -740,34 +1288,22 @@ impl EncryptedCall {
         };
         if !custody_ok
             || snapshot.active_epoch != Some(epoch)
-            || ledger.rotation_required
             || scope.group_id != genesis
             || ledger.genesis != genesis
         {
             return Err(rejected());
         }
         let sender = rt.device_id().await.ok_or_else(rejected)?;
-        let local = ledger
-            .devices
-            .get(&sender)
-            .filter(|d| d.kind == DeviceKind::Personal)
-            .ok_or_else(rejected)?;
-        let mut peers = ledger.devices.values().filter(|d| {
-            d.kind == DeviceKind::Machine && d.machine_id.as_deref() == Some(&call.mid.0)
-        });
-        let target = peers.next().ok_or_else(rejected)?;
-        if peers.next().is_some()
-            || (target.membership_id != local.membership_id
-                && policy.is_some_and(|p| {
-                    p.owner_only
-                        || matches!(
-                            e2ee_feature_target(call.method, &call.params),
-                            E2eeFeatureTarget::Machine
-                        )
-                }))
-        {
-            return Err(rejected());
-        }
+        let peers = e2ee_wire::authorize_rpc_ledger_peers(
+            &ledger,
+            &sender,
+            &call.mid.0,
+            call.method,
+            &call.params,
+            policy,
+        )
+        .map_err(|_| rejected())?;
+        let local = ledger.devices.get(&sender).ok_or_else(rejected)?;
         let stored = engine
             .store
             .load(&scope)
@@ -777,7 +1313,7 @@ impl EncryptedCall {
         let container = CustodyContainer::decode(&stored.custody_blob).map_err(|_| rejected())?;
         if container.wiped
             || container.device_id != sender
-            || container.member_id != local.membership_id
+            || container.member_id != peers.sender_membership_id
         {
             return Err(rejected());
         }
@@ -803,12 +1339,12 @@ impl EncryptedCall {
         )
         .map_err(|_| rejected())?;
         let p384 = derive_device_p384_key(&secrets.signature_seed, profile);
-        let (signer, pk) =
+        let (_signer_check, pk) =
             content::parse_p384_signing_key(p384.private_scalar()).map_err(|_| rejected())?;
         if local.key_bundle.signing_public_key() != pk {
             return Err(rejected());
         }
-        let resource = format!("rpc:{}", B64.encode(&call.mid.0));
+        let resource = e2ee_wire::rpc_resource_id(&call.mid.0);
         let derive = |purpose| {
             content::derive_content_key_v1(&key, &genesis, epoch, &resource, purpose)
                 .map_err(|_| rejected())
@@ -889,28 +1425,20 @@ impl EncryptedCall {
                 }))
                 .map_err(|_| invalid())?,
             );
-            let mut body = Zeroizing::new(vec![0]);
-            body.extend(id_bytes);
-            body.extend(0u64.to_be_bytes());
-            body.extend((call.method.len() as u16).to_be_bytes());
-            body.extend(call.method.as_bytes());
-            body.extend((params_bytes.len() as u32).to_be_bytes());
-            body.extend(&*params_bytes);
-            let frame = content::seal_content_v1_with_nonce(
+            let nonce = crate::util::random_bytes()?;
+            let (frame, digest) = e2ee_wire::seal_dispatch_request_frame(
                 &request_key,
                 &genesis,
                 epoch,
                 &resource,
-                ContentPurpose::RpcRequest,
-                None,
                 &sender,
-                &signer,
-                &[],
-                &body,
-                &crate::util::random_bytes()?,
+                p384.private_scalar(),
+                &id_bytes,
+                call.method,
+                &params_bytes,
+                &nonce,
             )
             .map_err(|_| rejected())?;
-            let digest: [u8; 32] = Sha256::digest(&frame).into();
             let frames = vec![encode_envelope(
                 &json!({"id": id, "frame": hex::encode(&frame)}),
                 false,
@@ -922,20 +1450,15 @@ impl EncryptedCall {
                     id,
                     genesis,
                     sender,
-                    peer: target.device_id,
-                    pk: target
-                        .key_bundle
-                        .signing_public_key()
-                        .try_into()
-                        .map_err(|_| rejected())?,
+                    peer: peers.target_device_id,
+                    pk: peers.target_signing_pk,
                     resource,
                     epoch,
                     response_key,
                     digest,
                     direct_unpaged: true,
                     expected_dispatch_target: Some((sid, turn_id)),
-                    total: None,
-                    pages: Default::default(),
+                    reassembler: Default::default(),
                 },
                 frames,
             ));
@@ -961,40 +1484,32 @@ impl EncryptedCall {
                 .map_err(|_| invalid())?,
         );
         let v3 = is_code_collab_v3_e2ee_method(call.method);
-        let count = request_part_count(call.method, bytes.len())?;
         let expires = now.saturating_add(if policy.is_some_and(|p| p.lane == E2eeRpcLane::Read) {
             660_000
         } else {
             1_500_000
         });
-        let mut frames = Vec::with_capacity(count);
-        let mut digest = Sha256::new();
-        for (i, chunk) in bytes.chunks(PAGE).enumerate() {
-            let mut body = Zeroizing::new(vec![0]);
-            body.extend(id_bytes);
-            body.extend(expires.to_be_bytes());
-            body.extend((call.method.len() as u16).to_be_bytes());
-            body.extend(call.method.as_bytes());
-            body.extend(((8 + chunk.len()) as u32).to_be_bytes());
-            body.extend((i as u32).to_be_bytes());
-            body.extend((count as u32).to_be_bytes());
-            body.extend(chunk);
-            let frame = content::seal_content_v1_with_nonce(
-                &request_key,
-                &genesis,
-                epoch,
-                &resource,
-                ContentPurpose::RpcRequest,
-                None,
-                &sender,
-                &signer,
-                &[],
-                &body,
-                &crate::util::random_bytes()?,
-            )
-            .map_err(|_| rejected())?;
-            digest.update((frame.len() as u32).to_be_bytes());
-            digest.update(&frame);
+        let (sealed_frames, digest) = e2ee_wire::seal_feature_request_frames(
+            &request_key,
+            &genesis,
+            epoch,
+            &resource,
+            &sender,
+            p384.private_scalar(),
+            &id_bytes,
+            call.method,
+            &bytes,
+            PAGE,
+            expires,
+            v3,
+            crate::util::random_bytes,
+        )?
+        .map_err(|err| match err {
+            e2ee_wire::RpcSealError::SizeExceeded => remote_error(Some("e2ee_feature_size")),
+            e2ee_wire::RpcSealError::CryptoFailed => rejected(),
+        })?;
+        let mut frames = Vec::with_capacity(sealed_frames.len());
+        for frame in sealed_frames {
             frames.push(encode_envelope(
                 &json!({"id":id,"frame":hex::encode(frame)}),
                 v3,
@@ -1007,20 +1522,15 @@ impl EncryptedCall {
                 id,
                 genesis,
                 sender,
-                peer: target.device_id,
-                pk: target
-                    .key_bundle
-                    .signing_public_key()
-                    .try_into()
-                    .map_err(|_| rejected())?,
+                peer: peers.target_device_id,
+                pk: peers.target_signing_pk,
                 resource,
                 epoch,
                 response_key,
-                digest: digest.finalize().into(),
+                digest,
                 direct_unpaged: false,
                 expected_dispatch_target: None,
-                total: None,
-                pages: Default::default(),
+                reassembler: Default::default(),
             },
             frames,
         ))
@@ -1072,7 +1582,7 @@ impl EncryptedCall {
         let limit = if self.v3 {
             E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES
         } else {
-            1024 * 1024
+            e2ee_wire::MAX_RPC_FRAME_BYTES
         };
         let Some(raw) = envelope
             .get("frame")
@@ -1084,161 +1594,67 @@ impl EncryptedCall {
         let Ok(frame) = hex::decode(raw) else {
             return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
         };
-        let Ok((plain, _)) = content::open_content_v1(
+        let Ok(id_bytes) = hex::decode(&self.id) else {
+            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+        };
+        let Ok(req_id_arr): Result<[u8; 16], _> = id_bytes.try_into() else {
+            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+        };
+        let expected_target = self
+            .expected_dispatch_target
+            .as_ref()
+            .map(|(s, t)| (s.as_str(), t.as_str()));
+        let opened = match e2ee_wire::open_and_verify_response_frame(
             &frame,
             &self.genesis,
             &self.resource,
-            ContentPurpose::RpcResponse,
-            None,
-            &[],
-            |epoch, signer| {
-                if epoch == self.epoch && *signer == self.peer {
-                    Ok(self.pk)
-                } else {
-                    Err(content::ContentError {
-                        kind: content::ContentErrorKind::Unauthorized,
-                        message: "wrong RPC signer".into(),
-                    })
+            self.epoch,
+            &self.peer,
+            &self.pk,
+            &self.response_key,
+            &req_id_arr,
+            &self.digest,
+            self.direct_unpaged,
+            expected_target,
+            self.v3,
+            Some(PAGE),
+        ) {
+            Ok(opened) => opened,
+            Err(_) => return EncryptedOpenOutcome::UnauthenticatedOrMalformed,
+        };
+        match opened {
+            e2ee_wire::OpenedResponseFrame::DispatchAck(ack) => EncryptedOpenOutcome::Complete(ack),
+            e2ee_wire::OpenedResponseFrame::AuthenticatedError { code, .. } => {
+                EncryptedOpenOutcome::AuthenticatedError(remote_error(Some(&code)))
+            }
+            e2ee_wire::OpenedResponseFrame::FeaturePage {
+                seq,
+                total_pages,
+                total_bytes,
+                chunk,
+            } => {
+                let Ok(maybe_all) =
+                    self.reassembler
+                        .push_page(seq, total_pages, total_bytes, chunk)
+                else {
+                    return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+                };
+                let Some(all) = maybe_all else {
+                    return EncryptedOpenOutcome::PendingPage;
+                };
+                let Ok(mut value) = serde_json::from_slice::<Value>(&all) else {
+                    return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+                };
+                if value["ok"] != true {
+                    return EncryptedOpenOutcome::AuthenticatedError(remote_error(
+                        value["code"].as_str(),
+                    ));
                 }
-            },
-            |_| Ok(self.response_key.clone()),
-        ) else {
-            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-        };
-        let bytes = Zeroizing::new(plain);
-        if self.direct_unpaged {
-            let Some(id_slice) = bytes.get(1..17) else {
-                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-            };
-            let Some(digest_slice) = bytes.get(17..49) else {
-                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-            };
-            if bytes.len() < 58
-                || bytes.first().copied() != Some(0)
-                || hex::encode(id_slice) != self.id
-                || digest_slice != self.digest
-            {
-                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-            }
-            let Some(&kind) = bytes.get(49) else {
-                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-            };
-            let Ok(seq_arr) = bytes
-                .get(50..54)
-                .unwrap_or_default()
-                .try_into()
-                .map(u32::from_be_bytes)
-            else {
-                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-            };
-            let Ok(payload_len) = bytes
-                .get(54..58)
-                .unwrap_or_default()
-                .try_into()
-                .map(|b| u32::from_be_bytes(b) as usize)
-            else {
-                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-            };
-            if payload_len != bytes.len().saturating_sub(58) {
-                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-            }
-            let payload = bytes.get(58..).unwrap_or_default();
-            if kind == 2 {
-                let (Some(&b0), Some(&b1)) = (payload.first(), payload.get(1)) else {
-                    return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-                };
-                let code_len = u16::from_be_bytes([b0, b1]) as usize;
-                let end = 2usize.saturating_add(code_len);
-                let Some(code_bytes) = payload.get(2..end) else {
-                    return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-                };
-                if code_len == 0 {
-                    return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+                match value.get_mut("result") {
+                    Some(res) => EncryptedOpenOutcome::Complete(res.take()),
+                    None => EncryptedOpenOutcome::UnauthenticatedOrMalformed,
                 }
-                let Ok(code) = std::str::from_utf8(code_bytes) else {
-                    return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-                };
-                return EncryptedOpenOutcome::AuthenticatedError(remote_error(Some(code)));
             }
-            if !matches!(kind, 0 | 1) || seq_arr != 0 {
-                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-            }
-            let Ok(value) = serde_json::from_slice::<Value>(payload) else {
-                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-            };
-            if let Some((ref exp_sid, ref exp_tid)) = self.expected_dispatch_target
-                && (value["type"] != "session/dispatch-turn_response"
-                    || value["sessionId"].as_str() != Some(exp_sid.as_str())
-                    || value["userTurnId"].as_str() != Some(exp_tid.as_str()))
-            {
-                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-            }
-            return EncryptedOpenOutcome::Complete(value);
-        }
-        let Some(id_slice) = bytes.get(1..17) else {
-            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-        };
-        let Some(digest_slice) = bytes.get(17..49) else {
-            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-        };
-        if bytes.len() < 67
-            || bytes.first().copied() != Some(0)
-            || hex::encode(id_slice) != self.id
-            || digest_slice != self.digest
-        {
-            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-        }
-        let field = |start: usize| -> Option<usize> {
-            let end = start.checked_add(4)?;
-            let arr: [u8; 4] = bytes.get(start..end)?.try_into().ok()?;
-            Some(u32::from_be_bytes(arr) as usize)
-        };
-        let (Some(seq), Some(body_len), Some(count), Some(total)) =
-            (field(50), field(54), field(58), field(62))
-        else {
-            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-        };
-        let expected_page_len = total
-            .checked_sub(seq.saturating_mul(PAGE))
-            .map(|rem| PAGE.min(rem));
-        if self.v3
-            && (seq != 0 || count != 1 || total > E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES)
-            || !(1..=16 * 1024 * 1024).contains(&total)
-            || total.div_ceil(PAGE) != count
-            || seq >= count
-            || body_len != bytes.len().saturating_sub(58)
-            || bytes.get(49).copied() != Some(u8::from(seq.saturating_add(1) == count))
-            || expected_page_len != Some(bytes.len().saturating_sub(66))
-            || self.total.is_some_and(|t| t != total)
-        {
-            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-        }
-        let page_slice = bytes.get(66..).unwrap_or_default();
-        self.total = Some(total);
-        if self
-            .pages
-            .get(&seq)
-            .is_some_and(|page| page.as_slice() != page_slice)
-        {
-            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-        }
-        self.pages.insert(seq, Zeroizing::new(page_slice.to_vec()));
-        if self.pages.len() != count {
-            return EncryptedOpenOutcome::PendingPage;
-        }
-        let mut all = Zeroizing::new(Vec::with_capacity(total));
-        for page in self.pages.values() {
-            all.extend_from_slice(page);
-        }
-        let Ok(mut value) = serde_json::from_slice::<Value>(&all) else {
-            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
-        };
-        if value["ok"] != true {
-            return EncryptedOpenOutcome::AuthenticatedError(remote_error(value["code"].as_str()));
-        }
-        match value.get_mut("result") {
-            Some(res) => EncryptedOpenOutcome::Complete(res.take()),
-            None => EncryptedOpenOutcome::UnauthenticatedOrMalformed,
         }
     }
 }
@@ -1282,11 +1698,15 @@ mod tests {
         let method = "code-collab/v3-diff-read";
         let base = e2ee_code_collab_v3_request_envelope_bytes(method.len(), 0).unwrap();
         let max_json = (E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES - base) / 2;
-        assert_eq!(request_part_count(method, max_json).unwrap(), 1);
-        assert!(request_part_count(method, max_json + 1).is_err());
-        assert!(request_part_count(method, PAGE + 1).is_err());
         assert_eq!(
-            request_part_count("code-collab/read-blob", PAGE + 1).unwrap(),
+            e2ee_wire::feature_request_part_count(method, max_json, PAGE, true).unwrap(),
+            1
+        );
+        assert!(e2ee_wire::feature_request_part_count(method, max_json + 1, PAGE, true).is_err());
+        assert!(e2ee_wire::feature_request_part_count(method, PAGE + 1, PAGE, true).is_err());
+        assert_eq!(
+            e2ee_wire::feature_request_part_count("code-collab/read-blob", PAGE + 1, PAGE, false)
+                .unwrap(),
             2
         );
 
@@ -1340,8 +1760,7 @@ mod tests {
             digest: [6; 32],
             direct_unpaged: false,
             expected_dispatch_target: None,
-            total: None,
-            pages: Default::default(),
+            reassembler: Default::default(),
         };
         let response = |digest: [u8; 32], peer: [u8; 32], nonce: u8| {
             let json = br#"{"ok":true,"result":{"accepted":true}}"#;
@@ -1395,8 +1814,7 @@ mod tests {
             digest: [7; 32],
             direct_unpaged: true,
             expected_dispatch_target: Some(("s-1".to_string(), "u-1".to_string())),
-            total: None,
-            pages: Default::default(),
+            reassembler: Default::default(),
         };
         let seal_unpaged = |kind: u8, payload: &[u8], nonce: u8| {
             let mut body = vec![0u8];
@@ -1460,7 +1878,7 @@ mod tests {
             "code-collab/v3-diff-read",
         ] {
             assert!(
-                method_allows_guest_read(method),
+                e2ee_wire::method_allows_guest_read(method),
                 "Guest SessionRead '{method}' must be allowed"
             );
         }
@@ -1478,7 +1896,7 @@ mod tests {
             "session/edit-and-resend",
         ] {
             assert!(
-                !method_allows_guest_read(method),
+                !e2ee_wire::method_allows_guest_read(method),
                 "Guest must remain denied for '{method}'"
             );
         }
@@ -1527,8 +1945,7 @@ mod tests {
             digest: [7; 32],
             direct_unpaged: true,
             expected_dispatch_target: None,
-            total: None,
-            pages: Default::default(),
+            reassembler: Default::default(),
         };
 
         // Bad hex / garbage frame -> UnauthenticatedOrMalformed (not fatal).
@@ -1610,8 +2027,7 @@ mod tests {
             digest: [6; 32],
             direct_unpaged: false,
             expected_dispatch_target: None,
-            total: None,
-            pages: Default::default(),
+            reassembler: Default::default(),
         };
 
         let build_sealed = |use_signer: &_, nonce: u8, payload: &[u8]| {
@@ -1701,5 +2117,379 @@ mod tests {
             .filter(|it| matches!(it, ResponseBatchItem::BadMatchingV3))
             .count();
         assert_eq!(bad_count, MAX_SKIPPED_BAD_FRAMES_PER_CALL + 1);
+    }
+
+    #[tokio::test]
+    async fn send_feature_rpc_distinguishes_pre_send_vs_post_send_timeouts_and_errors() {
+        use crate::e2ee::ClientE2eeEngine;
+        use crate::host_bridge::ClientHostBridge;
+        use lody_core::{
+            AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend,
+            ServerId, ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+        };
+        use lody_ports::{
+            MachineAccessCheck, MachineAccessDecision, StreamsSyncToken, UserId, VirtualClock,
+        };
+        use loro_e2ee::MemE2eeStore;
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+
+        struct StubBackend;
+        #[async_trait]
+        impl AuthAndAccessPort for StubBackend {
+            async fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn verify_delegated_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Ok(())
+            }
+            async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+                Ok(Some(UserId("u-1".to_string())))
+            }
+        }
+        #[async_trait]
+        impl StreamsTokenPort for StubBackend {
+            async fn mint_streams_sync_token(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<StreamsSyncToken> {
+                Ok(StreamsSyncToken {
+                    token: "tok-1".to_string(),
+                    sync_url: "http://127.0.0.1:9999".to_string(),
+                    shard_host_suffix: None,
+                    route_candidates: Vec::new(),
+                    expires_at_epoch_ms: 9_999_999_999_999,
+                })
+            }
+            async fn mint_streams_sync_token_with_host_auth(
+                &self,
+                ws: &WorkspaceId,
+                _: &str,
+            ) -> PortResult<StreamsSyncToken> {
+                self.mint_streams_sync_token(ws).await
+            }
+        }
+        impl LodyControlBackend for StubBackend {
+            fn profile(&self) -> &ServerProfile {
+                static PROFILE: std::sync::OnceLock<ServerProfile> = std::sync::OnceLock::new();
+                PROFILE.get_or_init(|| ServerProfile {
+                    server_id: ServerId::official_cloud(),
+                    server_origin: "https://api.lody.ai".to_string(),
+                    discovery: WellKnownDiscoveryDoc {
+                        schema_version: 1,
+                        instance_id: "inst-test".to_string(),
+                        control_api_url: "https://api.lody.ai/api".to_string(),
+                        auth_issuer_url: "https://api.lody.ai".to_string(),
+                        site_origin: None,
+                        auth_methods: Vec::new(),
+                        streams_sync_url: Some("http://127.0.0.1:9999".to_string()),
+                        blob_service_url: None,
+                        artifact_mirror_url: None,
+                        preview_tunnel_url: None,
+                        iroh_relays: None,
+                        capabilities: BackendCapabilities::local_only(),
+                    },
+                    network: BackendNetworkPolicy::default(),
+                })
+            }
+            fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+                self
+            }
+            fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+                self
+            }
+        }
+        #[derive(Default)]
+        struct StubKek(std::sync::Mutex<std::collections::BTreeMap<(String, String), Vec<u8>>>);
+        #[async_trait]
+        impl crate::host_bridge::KekCustodyPort for StubKek {
+            async fn load_kek(&self, ns: &str, key_id: &str) -> PortResult<Option<Vec<u8>>> {
+                Ok(self
+                    .0
+                    .lock()
+                    .expect("lock")
+                    .get(&(ns.to_string(), key_id.to_string()))
+                    .cloned())
+            }
+            async fn store_kek(&self, ns: &str, key_id: &str, kek: &[u8]) -> PortResult<()> {
+                self.0
+                    .lock()
+                    .expect("lock")
+                    .insert((ns.to_string(), key_id.to_string()), kek.to_vec());
+                Ok(())
+            }
+            async fn delete_kek(&self, ns: &str, key_id: &str) -> PortResult<()> {
+                self.0
+                    .lock()
+                    .expect("lock")
+                    .remove(&(ns.to_string(), key_id.to_string()));
+                Ok(())
+            }
+            async fn wrap_kek(
+                &self,
+                _: &str,
+                _: &str,
+                plaintext: &[u8],
+            ) -> PortResult<Option<Vec<u8>>> {
+                let mut out = Vec::with_capacity(1 + plaintext.len());
+                out.push(0x5A);
+                out.extend_from_slice(plaintext);
+                Ok(Some(out))
+            }
+            async fn unwrap_kek(
+                &self,
+                _: &str,
+                _: &str,
+                wrapped: &[u8],
+            ) -> PortResult<Option<Vec<u8>>> {
+                Ok(wrapped.strip_prefix(&[0x5Au8]).map(ToOwned::to_owned))
+            }
+        }
+        #[derive(Default)]
+        struct StubBridge {
+            kek: StubKek,
+        }
+        #[async_trait]
+        impl ClientHostBridge for StubBridge {
+            async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+                Ok(Some("tok-auth".to_string()))
+            }
+            fn kek_custody(&self) -> Option<&dyn crate::host_bridge::KekCustodyPort> {
+                Some(&self.kek)
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum FaultMode {
+            PreSendHang,
+            PreSend503,
+            PostSendAppendFail,
+            PostSendReadHang,
+        }
+        struct FaultHttp(FaultMode);
+        impl RpcStreamsHttp for FaultHttp {
+            fn ensure<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+            ) -> lody_ports::RpcStreamsHttpFuture<'a, ()> {
+                Box::pin(async move {
+                    match self.0 {
+                        FaultMode::PreSendHang => {
+                            std::future::pending::<()>().await;
+                            Ok(())
+                        }
+                        FaultMode::PreSend503 => {
+                            Err(PortError::new(PortErrorKind::Unavailable, "http_503"))
+                        }
+                        _ => Ok(()),
+                    }
+                })
+            }
+            fn tail<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+            ) -> lody_ports::RpcStreamsHttpFuture<'a, String> {
+                Box::pin(async move { Ok("-1".to_string()) })
+            }
+            fn append<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Vec<u8>,
+            ) -> lody_ports::RpcStreamsHttpFuture<'a, ()> {
+                Box::pin(async move {
+                    match self.0 {
+                        FaultMode::PostSendAppendFail => Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            "connection_reset_mid_post",
+                        )),
+                        _ => Ok(()),
+                    }
+                })
+            }
+            fn read<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+            ) -> lody_ports::RpcStreamsHttpFuture<'a, (String, Vec<u8>)> {
+                Box::pin(async move {
+                    match self.0 {
+                        FaultMode::PostSendReadHang => {
+                            std::future::pending::<()>().await;
+                            Ok((String::new(), Vec::new()))
+                        }
+                        _ => Ok((String::new(), Vec::new())),
+                    }
+                })
+            }
+        }
+
+        let (client_io, _server_io) = tokio::io::duplex(4096);
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let engine = Arc::new(LoroE2eeRuntimeEngine::new(
+            repo_client,
+            Arc::new(StubBackend),
+            Arc::new(StubBridge::default()),
+            Arc::new(MemE2eeStore::default()),
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        let ws = WorkspaceId("ws-rpc-cls".to_string());
+        engine
+            .verify_and_pin_mode(&ws, &WorkspaceSecurityMode::Plaintext)
+            .expect("pin plaintext");
+        let mid = MachineId("m-1".to_string());
+        let steer_params = json!({
+            "sessionId": "s-1",
+            "expectedTurnId": "asst-1",
+            "userTurnId": "u-1",
+            "userId": "u-1",
+            "timestamp": "2026-12-18T00:00:00.000Z",
+            "inputConfig": { "prompt": "go" }
+        });
+
+        let cases = [
+            (
+                FaultMode::PreSendHang,
+                PortErrorKind::Timeout,
+                "rpc_pre_send_timeout",
+            ),
+            (
+                FaultMode::PreSend503,
+                PortErrorKind::Unavailable,
+                "rpc_unavailable",
+            ),
+            (
+                FaultMode::PostSendAppendFail,
+                PortErrorKind::Timeout,
+                "rpc_timeout",
+            ),
+            (
+                FaultMode::PostSendReadHang,
+                PortErrorKind::Timeout,
+                "rpc_timeout",
+            ),
+        ];
+        for (mode, expected_kind, expected_msg) in cases {
+            let rpc = StreamsRemoteMachineRpc::new(&engine, Arc::new(FaultHttp(mode)))
+                .with_timeout(Duration::from_millis(25));
+            let err = rpc
+                .send_feature_rpc(
+                    &ws,
+                    &mid,
+                    "req-1",
+                    "session/steer",
+                    steer_params.clone(),
+                    None,
+                )
+                .await
+                .expect_err("expected fault error");
+            assert_eq!(err.kind, expected_kind);
+            assert_eq!(err.message, expected_msg);
+        }
+
+        // Locked encrypted workspace MUST NOT collapse pre-send `Unavailable` into
+        // `rpc_unavailable`; it MUST fail closed with `Forbidden("e2ee_workspace_locked")`.
+        let enc_ws = WorkspaceId("ws-rpc-e2ee-locked".to_string());
+        let store = Arc::new(MemE2eeStore::default());
+        let sim_cloud = Arc::new(loro_e2ee::SimControlCloud::new(ProtocolProfile::LODY_V1));
+        let (enc_io, enc_srv) = tokio::io::duplex(64 * 1024);
+        let wire_srv = tokio::spawn(async move {
+            use loro_repo_client::loro_repo_types::{
+                ClientEnvelope, KEYRING_SECRET_FRAME_TAG, RpcResult, ServerMessage, TxId,
+                decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
+            };
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut reader, mut writer) = tokio::io::split(enc_srv);
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                if reader.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                let req_id = if payload.first() == Some(&KEYRING_SECRET_FRAME_TAG) {
+                    decode_keyring_secret_frame(&payload)
+                        .ok()
+                        .map(|(env, _)| env.req_id)
+                } else {
+                    decode_json_body::<ClientEnvelope>(&payload)
+                        .ok()
+                        .map(|env| env.req_id)
+                };
+                if let Some(req_id) = req_id {
+                    let reply = ServerMessage::Ok {
+                        req_id,
+                        data: RpcResult::Ack {
+                            tx_id: TxId(0),
+                            room_tx_id: TxId(0),
+                            receiving_held: false,
+                        },
+                    };
+                    if let Ok(frame) = encode_length_prefixed(&reply)
+                        && (writer.write_all(&frame).await.is_err()
+                            || writer.flush().await.is_err())
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+        let enc_repo = RepoClient::new(
+            Box::new(FramedStreamTransport::new(enc_io)),
+            ClientOptions::default(),
+        );
+        let enc_engine = Arc::new(
+            LoroE2eeRuntimeEngine::new(
+                enc_repo,
+                Arc::new(StubBackend),
+                Arc::new(StubBridge::default()),
+                store,
+                Arc::new(VirtualClock::new(1_700_000_000_000)),
+            )
+            .with_blind_backend(sim_cloud),
+        );
+        let _ = enc_engine
+            .execute_e2ee_command(
+                &enc_ws,
+                "create_group",
+                json!({ "userId": "u-1", "membershipId": hex::encode([0x41u8; 16]) }),
+            )
+            .await
+            .expect("create encrypted group");
+        let _ = enc_engine
+            .execute_e2ee_command(&enc_ws, "lock", json!({}))
+            .await
+            .expect("lock encrypted workspace");
+        let locked_rpc =
+            StreamsRemoteMachineRpc::new(&enc_engine, Arc::new(FaultHttp(FaultMode::PreSend503)))
+                .with_timeout(Duration::from_millis(250));
+        let locked_err = locked_rpc
+            .send_feature_rpc(
+                &enc_ws,
+                &mid,
+                "req-locked",
+                "session/steer",
+                steer_params.clone(),
+                None,
+            )
+            .await
+            .expect_err("locked encrypted workspace must fail closed");
+        assert_eq!(locked_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(locked_err.message, "e2ee_workspace_locked");
+        wire_srv.abort();
     }
 }

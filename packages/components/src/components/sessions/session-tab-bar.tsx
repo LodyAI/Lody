@@ -1,9 +1,21 @@
 import { cn } from '@lody/views/lib/cn';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { space, radius } from '@lody/ui/tokens/scales.stylex';
+import { space, radius, text } from '@lody/ui/tokens/scales.stylex';
+import { themeColors } from '../../style/theme-colors.stylex';
 import { tabPillStyles } from '../shared/tab-pill-strip';
-import { Plus, X, History, Undo2, FileDiff, Hand, ArchiveRestore, CircleAlert } from 'lucide-react';
+import {
+  Plus,
+  X,
+  History,
+  Undo2,
+  FileDiff,
+  GitPullRequest,
+  Globe,
+  Hand,
+  ArchiveRestore,
+  CircleAlert,
+} from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
 import {
@@ -59,7 +71,7 @@ import {
 /** A viewer tab item (file or diff) displayed in the tab bar. */
 export interface ViewerTabItem {
   id: string;
-  type: 'file' | 'diff';
+  type: 'file' | 'diff' | 'pr' | 'url';
   label: string;
   filePath?: string;
   dirty?: boolean;
@@ -119,24 +131,16 @@ const styles = stylex.create({
     display: 'flex',
     width: '100%',
     minWidth: 0,
-    height: '32px',
+    height: '28px',
     alignItems: 'center',
     gap: space[1.5],
     overflow: 'hidden',
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: 'transparent',
-    borderRadius: radius.medium,
+    borderWidth: 0,
+    borderRadius: radius.small,
     paddingInline: space[3],
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    fontWeight: 500,
     cursor: 'default',
-    transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
-  },
-  soloTab: {
-    color: 'hsl(var(--tab-active-foreground))',
   },
   tabIconSlot: {
     display: 'inline-flex',
@@ -193,16 +197,13 @@ const styles = stylex.create({
   },
   tabInlineAction: {
     marginInlineStart: 'auto',
+    marginInlineEnd: '-3px',
+    display: 'inline-flex',
     flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
     borderRadius: 'var(--radius-sm)',
-    padding: '2px',
-    opacity: {
-      default: 0.7,
-      ':hover': {
-        default: null,
-        '@media (hover: hover)': 1,
-      },
-    },
+    padding: '3px',
     transitionProperty: 'opacity, background-color, color',
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
@@ -210,29 +211,48 @@ const styles = stylex.create({
       default: null,
       ':hover': {
         default: null,
-        '@media (hover: hover)': 'hsl(var(--muted-foreground) / 0.1)',
+        '@media (hover: hover)': 'hsl(var(--foreground) / 0.08)',
       },
+      ':active': 'hsl(var(--foreground) / 0.14)',
     },
     color: {
       default: null,
       ':hover': {
         default: null,
-        '@media (hover: hover)': 'hsl(var(--tab-hover-foreground))',
+        '@media (hover: hover)': themeColors.tabHoverForeground,
       },
+      ':active': themeColors.tabHoverForeground,
     },
   },
   hiddenAction: {
     opacity: {
       default: 0,
       ':focus-visible': 1,
-      [stylex.when.ancestor(':where([role="tab"]):hover')]: {
+      ':active': 1,
+      ':hover': {
         default: null,
         '@media (hover: hover)': 1,
+      },
+      [stylex.when.ancestor(':where([role="tab"]):hover')]: {
+        default: null,
+        '@media (hover: hover)': 0.7,
       },
     },
   },
   visibleAction: {
-    opacity: 1,
+    opacity: {
+      default: 0.55,
+      ':focus-visible': 1,
+      ':active': 1,
+      ':hover': {
+        default: null,
+        '@media (hover: hover)': 1,
+      },
+      [stylex.when.ancestor(':where([role="tab"]):hover')]: {
+        default: null,
+        '@media (hover: hover)': 0.85,
+      },
+    },
   },
   closeGlyph: {
     width: '12px',
@@ -274,6 +294,7 @@ const styles = stylex.create({
         default: null,
         '@media (hover: hover)': 'hsl(var(--hover-foreground))',
       },
+      ':is([aria-expanded="true"])': 'hsl(var(--hover-foreground))',
     },
     transitionProperty:
       'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
@@ -285,6 +306,7 @@ const styles = stylex.create({
         default: null,
         '@media (hover: hover)': 'hsl(var(--hover))',
       },
+      ':is([aria-expanded="true"])': 'hsl(var(--hover))',
     },
   },
   barActionRelative: {
@@ -314,6 +336,7 @@ const styles = stylex.create({
     flexShrink: 0,
     alignItems: 'center',
   },
+  adaptiveViewport: { alignSelf: 'stretch' },
   adaptiveStrip: {
     height: '44px',
     maxHeight: '100%',
@@ -368,6 +391,7 @@ const styles = stylex.create({
   closedTime: {
     flexShrink: 0,
     color: 'hsl(var(--popover-foreground) / 0.65)',
+    fontVariantNumeric: 'tabular-nums',
   },
   closedActionIcon: {
     width: '14px',
@@ -496,7 +520,7 @@ function TabContent({
         stylex.props(
           stylex.defaultMarker(),
           styles.tab,
-          solo ? styles.soloTab : isActive ? tabPillStyles.active : tabPillStyles.inactive
+          solo ? tabPillStyles.solo : isActive ? tabPillStyles.active : tabPillStyles.inactive
         ).className,
         !solo && WINDOW_DRAG_EXEMPT_CLASS
       )}
@@ -575,7 +599,10 @@ function TabContent({
       {showClose && (
         <button
           type="button"
-          {...stylex.props(styles.tabInlineAction, styles.hiddenAction)}
+          {...stylex.props(
+            styles.tabInlineAction,
+            isActive ? styles.visibleAction : styles.hiddenAction
+          )}
           onClick={(e) => {
             e.stopPropagation();
             void onTabClose?.(session.id);
@@ -636,7 +663,7 @@ function DraftTabContent({
         stylex.props(
           stylex.defaultMarker(),
           styles.tab,
-          solo ? styles.soloTab : isActive ? tabPillStyles.active : tabPillStyles.inactive
+          solo ? tabPillStyles.solo : isActive ? tabPillStyles.active : tabPillStyles.inactive
         ).className,
         !solo && WINDOW_DRAG_EXEMPT_CLASS
       )}
@@ -720,7 +747,7 @@ function ViewerTabContent({
         stylex.props(
           stylex.defaultMarker(),
           styles.tab,
-          solo ? styles.soloTab : isActive ? tabPillStyles.active : tabPillStyles.inactive
+          solo ? tabPillStyles.solo : isActive ? tabPillStyles.active : tabPillStyles.inactive
         ).className,
         !solo && WINDOW_DRAG_EXEMPT_CLASS
       )}
@@ -738,6 +765,10 @@ function ViewerTabContent({
       <span {...stylex.props(styles.iconContainer)}>
         {tab.type === 'file' && tab.filePath ? (
           <FileIcon filePath={tab.filePath} {...stylex.props(styles.compactIcon)} />
+        ) : tab.type === 'pr' ? (
+          <GitPullRequest {...stylex.props(styles.agentIcon)} />
+        ) : tab.type === 'url' ? (
+          <Globe {...stylex.props(styles.agentIcon)} />
         ) : (
           <FileDiff {...stylex.props(styles.agentIcon)} />
         )}
@@ -844,8 +875,14 @@ export const SessionTabBar = memo(function SessionTabBar({
   // An archived workspace is review-only: no new conversation until Restore.
   const showNewTabButton = variant !== 'viewer' && !workspaceArchived && !readOnly && !!onNewTab;
   const showArchivedTabs = variant !== 'viewer';
+  const [editingScopeId, setEditingScopeId] = useState<SessionId>(parentSession.id);
   const [editingTabId, setEditingTabId] = useState<SessionId | null>(null);
   const [editDraft, setEditDraft] = useState('');
+  if (editingScopeId !== parentSession.id) {
+    setEditingScopeId(parentSession.id);
+    if (editingTabId !== null) setEditingTabId(null);
+    if (editDraft !== '') setEditDraft('');
+  }
   const inputRef = useRef<HTMLInputElement>(null) as React.RefObject<HTMLInputElement>;
 
   // Build a unified sorted list of the tabs shown in this bar.
@@ -1054,21 +1091,24 @@ export const SessionTabBar = memo(function SessionTabBar({
         </div>
       ) : null}
       <AdaptiveTabStrip
+        scopeKey={parentSession.id}
         itemIds={visibleTabIds}
         activeItemId={activeTabId}
         role="tablist"
         aria-label={t('sessions.tabs.label', 'Session tabs')}
-        // max-h-full keeps the strip inside a padded h-11 bar (macOS row pad).
+        // Resolve the strip's max-height against the actual available row height.
+        viewportClassName={stylex.props(styles.adaptiveViewport).className}
         className={stylex.props(styles.adaptiveStrip).className}
-        // A filled first pill needs more than the 6px inter-tab gap from the
-        // workspace card's left edge, or it hugs the card's 14px corner. A solo tab
-        // has no fill, and a leading slot already supplies its own 8px gap, so
-        // those keep the tight 3px inset that leaves the label where it was.
-        paddingLeft={soloTab || leftSlot ? 3 : 8}
+        // Match the 6px inter-tab gap on a filled first pill: paired with the
+        // 28px tab centered in the 38px row (5px top inset), the top-left inset
+        // reads nearly symmetric and the 8px radius stays concentric with the
+        // card's 14px corner (14 - 6 = 8). A solo tab has no fill, and a leading
+        // slot already supplies its own 8px gap, so those keep 3px.
+        paddingLeft={soloTab || leftSlot ? 3 : 6}
         paddingRight={3}
       >
         {showParentTab && (
-          <AdaptiveTabStripItem itemId={parentSession.id}>
+          <AdaptiveTabStripItem key={parentSession.id} itemId={parentSession.id}>
             <TabContent
               session={parentSession}
               isActive={!hasActiveViewerTab && parentSession.id === activeTabSessionId}

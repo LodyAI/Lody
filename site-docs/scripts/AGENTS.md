@@ -26,28 +26,23 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 - `generate-docs-faq.mjs` extracts localized MDX FAQ sections across all 8 locales into
   `lib/docs-faq.generated.ts` for FAQPage JSON-LD.
 - `generate-rss.mjs` writes `public/rss.xml` (en) and `public/rss-<locale>.xml` for each localized blog feed from the
-  same blog frontmatter, skipping drafts; all feeds are linked from every blog
+  top-level team post frontmatter, skipping drafts and both guide directories.
+  All feeds are linked from every blog
   `head()`.
 - `clean-output.mjs` runs in `prebuild`, before content generation. Keep it: stale
   Next/static prerender files in `out/` can create Vite preview redirect loops during
   TanStack prerender.
 - `finalize-404-html.mjs` runs after prerender and strips app hydration from
   `404.html` so a junk URL cannot boot the client router and blank the page.
-- `../lib/module-preload.ts` is the typed HTML-only `modulepreload` allowlist
-  used by `vite.config.ts`. JS hosts keep every dependency so client nav still
-  loads `pricing-*.css` / `legal-*.css`. The same href allowlist is copied in
-  `finalize-prerender-html.mjs` so the post-prerender strip stays a plain
-  Node script.
-- `finalize-prerender-html.mjs` runs after prerender and strips non-critical
-  `modulepreload` from every other HTML document so first paint does not compete
-  with unused route chunks. Keep only the hydration runtime (entry / react /
-  jsx-runtime / rolldown-runtime / preload-helper). Do not add the landing or
-  docs chunks back onto every page. Landing HTML inlines the shared nav and both
-  landing sheets. Start shared CSS downloads and hydration after first contentful
-  paint, immediately on deep links or early input. Keep the timeout fallback and
-  native links. Docs keep `index-*.css` render-blocking. A pricing or legal document keeps its own
-  `pricing-*.css` / `legal-*.css` render-blocking; only leaked sibling sheets
-  are deferred. Do not hide first-screen chrome and reveal it later.
+- Vite and `finalize-prerender-html.mjs` share the HTML runtime allowlist in
+  `../lib/module-preload.ts`. Keep route CSS in JS preload dependencies for
+  client navigation. Landing and pricing may also preload the matched route
+  alongside the runtime. On landing, start the visible hero image first.
+- The finalizer inlines landing and pricing styles. Start shared CSS downloads
+  and hydration after first contentful paint, immediately on deep links or early
+  input. Keep the timeout fallback, native links and working static controls.
+  Other pages keep shared and own styles blocking, including `legal-*.css` on
+  legal pages. Defer only unrelated styles there.
 - `capture-landing.mjs` captures the desktop, review and Today components from
   local Storybook. Use `--ios` with native simulator PNGs for both phone images.
   Keep both steps out of builds. See [the capture guide](../context/landing-demos.md).

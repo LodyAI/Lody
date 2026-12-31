@@ -48,7 +48,7 @@
     "./recovery-vault": "./src/platform/recovery-vault-sqlite.ts"
   },
   "scripts": {
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsrs --noEmit --fast",
     "test": "vitest run",
     "check": "pnpm typecheck && pnpm test",
     "format": "oxfmt 'src/**/*.ts' 'test/**/*.ts' 'test/**/*.mts'",

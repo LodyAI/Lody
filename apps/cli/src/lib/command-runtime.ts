@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { closeLoginShellApplicationLegacy } from '@/agent/login-shell-env';
 import { SYNC_CONFIRMATION_TIMEOUT_MS } from '@/lib/loro/timeout-utils';
 import {
+  ACP_CAPABILITIES_REFRESH_CLIENT_BACKSTOP_MS,
+  PROVIDER_RATE_LIMITS_REFRESH_CLIENT_BACKSTOP_MS,
   createLoroStreamsWebSocketAuth,
   createServerTimeFetcher,
   getLoroStreamsShardUrls,
@@ -86,6 +88,8 @@ import {
   mintCliSessionHistoryReadProof,
 } from '@/lib/cloud-cli-port';
 import { getCliPlatformKind } from '@/lib/cli-platform';
+import { detectRunningRustDaemon } from '@/lib/rust-daemon-detect';
+import { isLocalOnlyWorkspaceId } from '@/lib/rust-local-session-ipc';
 import type { CloudSessionSharingPort } from '@lody/platform';
 import {
   getSessionHistoryRequester,
@@ -124,6 +128,7 @@ export function getCommandSessionSharingPort(): CloudSessionSharingPort | null {
 export { getAliveDocMeta, hasAliveDoc, listAliveRoomIds } from '@/lib/loro/repo-existence';
 
 const DEFAULT_LOCAL_CONTROL_TIMEOUT_MS = 30_000;
+const LOCAL_CONTROL_BINARY_INSTALL_TIMEOUT_MS = 300_000;
 const DAEMON_HEALTH_PROBE_TIMEOUT_MS = 2_000;
 export const DAEMON_NOT_RUNNING_MESSAGE =
   'Local CLI daemon is not running. Run `lody daemon start` first.';
@@ -820,7 +825,7 @@ export function createCommandSessionHistoryFactory(
     const meta = await doc.getMetaState();
     if (!meta?.machineId || meta.id !== doc.sessionId)
       throw new Error('Session history owner is unavailable');
-    if (manager.hasNativeRoostHistory?.()) {
+    if (manager.hasNativeRoostHistory?.(doc.sessionId)) {
       const isLocalOwner = meta.machineId === auth.machineId;
       if (manager.isEncryptedWorkspace()) {
         const readAliveOwnerMachine = async (): Promise<MachineMeta | undefined> => {
@@ -1045,6 +1050,14 @@ export async function withWorkspaceManager<T>(
     workspace.contentMode !== 'e2ee'
   )
     throw new Error('workspace_mode_unsupported');
+  if (isLocalOnlyWorkspaceId(workspace.id)) {
+    const rustDaemon = await detectRunningRustDaemon();
+    if (rustDaemon) {
+      throw new Error(
+        `Local workspace '${workspace.id}' is owned by a running Rust daemon, which stores local data separately from the legacy TypeScript CLI. Use the Rust \`lody\` binary, the desktop app, or a supported command (session list/create/chat/status/history/cancel/archive, project add/list) instead.`
+      );
+    }
+  }
   assertRetainedE2eeModeAllowsOpen(auth.userId, workspace);
   const environment = getSessionCommandEnvironment();
   if (environment) {
@@ -1266,17 +1279,45 @@ export async function listAliveSessionMetas(
   });
 }
 
-function readLocalControlTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+function readExplicitLocalControlTimeoutMs(
+  env: NodeJS.ProcessEnv = process.env
+): number | undefined {
   const raw = normalizeCliValue(env.LODY_SESSION_LOCAL_CONTROL_TIMEOUT_MS);
   if (!raw) {
-    return DEFAULT_LOCAL_CONTROL_TIMEOUT_MS;
+    return undefined;
   }
 
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isFinite(parsed) || parsed <= 0) {
-    return DEFAULT_LOCAL_CONTROL_TIMEOUT_MS;
+    return undefined;
   }
   return parsed;
+}
+
+/**
+ * Bound each CLI local-control request by the work the daemon owns, matching
+ * Electron and Web clients instead of cutting off cold runtime installs at 30s.
+ * An explicit `LODY_SESSION_LOCAL_CONTROL_TIMEOUT_MS` env override still wins.
+ */
+export function resolveCliLocalControlTimeoutMs(
+  message: LocalSessionControlRequest,
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const override = readExplicitLocalControlTimeoutMs(env);
+  if (override !== undefined) {
+    return override;
+  }
+  switch (message.type) {
+    case 'machine/acp-capabilities-refresh':
+      return ACP_CAPABILITIES_REFRESH_CLIENT_BACKSTOP_MS;
+    case 'machine/provider-rate-limits-refresh':
+      return PROVIDER_RATE_LIMITS_REFRESH_CLIENT_BACKSTOP_MS;
+    case 'machine/acp-authenticate':
+    case 'machine/acp-binary-install':
+      return LOCAL_CONTROL_BINARY_INSTALL_TIMEOUT_MS;
+    default:
+      return DEFAULT_LOCAL_CONTROL_TIMEOUT_MS;
+  }
 }
 
 export async function ensureDaemonReachable(options: LocalIpcDiscoveryOptions = {}): Promise<void> {
@@ -1329,16 +1370,22 @@ export async function ensureDaemonReachable(options: LocalIpcDiscoveryOptions = 
   }
 }
 
+export type DispatchLocalControlOptions = LocalIpcDiscoveryOptions & {
+  timeoutMs?: number;
+  onResponse?: (response: LocalSessionControlResponse) => void;
+};
+
 export async function dispatchLocalControl(
   message: LocalSessionControlRequest,
-  options: LocalIpcDiscoveryOptions = {}
+  options: DispatchLocalControlOptions = {}
 ): Promise<LocalSessionControlResponse[]> {
   // Send the real request once. A health preflight doubles local IPC traffic and
   // cannot distinguish a daemon that exits between the probe and the request.
   const outcome = await Effect.runPromise(
     Effect.result(
       makeLocalControlClientAuto(options).sessionControl(message, {
-        timeoutMs: readLocalControlTimeoutMs(),
+        timeoutMs: options.timeoutMs ?? resolveCliLocalControlTimeoutMs(message),
+        onResponse: options.onResponse,
       })
     )
   );

@@ -14,7 +14,7 @@ import {
   radius,
   space,
 } from '@lody/ui/tokens/scales.stylex';
-import type { SessionFilePayload } from '@lody/shared';
+import { isForkedConversationBlock, type SessionFilePayload } from '@lody/shared';
 import { FileSheet } from './session-file-sheet';
 import { evidenceSurface } from './surface';
 import { themeColors } from '../../style/theme-colors.stylex';
@@ -422,7 +422,9 @@ export function SessionFileCard({
   const subtitle = buildSubtitle({
     state,
     sizeLabel,
-    metaLabel: formatSessionFileMeta(file.fileName, file.sizeBytes),
+    metaLabel: isForkedConversationBlock(file)
+      ? `${t('sessions.forkAsText.historyFile', 'Forked conversation history')} · ${sizeLabel}`
+      : formatSessionFileMeta(file.fileName, file.sizeBytes),
     pendingMachineName,
     t,
   });

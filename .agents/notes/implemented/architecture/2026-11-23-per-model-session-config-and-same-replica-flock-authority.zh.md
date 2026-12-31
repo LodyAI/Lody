@@ -22,7 +22,7 @@ Registry ACP Agent 在未主动探测所有模型时从不记录按模型选项�
   `thought_level`，`validateSessionCreateOptions` 会把同机 Daemon 自己写入的能力快照当成未同步旧缓存，
   返回可重试的 `SYNC_UNAVAILABLE` 而非确定性的 `COMMAND_REJECTED`。
 - **Role 与菜单借用其他模型的选项**：自定义与 Registry ACP Agent（如 Antigravity）不参与全模型主动探测
-  （见[观测模型选项设计](../../proposed/architecture/2026-11-11-observed-model-config-options.zh.md)）。
+  （见[观测模型选项设计](2026-11-11-observed-model-config-options.zh.md)）。
   当 `session/new` 在思考模型（如 `claude-opus-4-6-thinking`）上完成探测后，切换到不支持思考的模型
   （如 `gemini-orchestrator`）会借用 `thought_level: 'high'`。`applyAgentRoleRunConfigDefaults` 与
   `prepareAgentRoleTargetForSave` 都会把该借用默认值写入 `role.runConfig.configOptionValues`；同时
@@ -46,7 +46,7 @@ Registry ACP Agent 在未主动探测所有模型时从不记录按模型选项�
      以确定性拒绝无效 ID，同步失败返回 `confirmed: false` 并保留可重试的 `SYNC_UNAVAILABLE`。
 2. **会话运行期被动观测模型选项与 Role 自动收敛。**
    - 活跃 ACP 会话切换模型（`applyAcpModeAndModel`）或收到 `config_option_update` 通知
-     （`message-handler.ts`）时，通过 `WorkspaceDocument.recordObservedAcpModelConfigOptions` 在后台将当前
+     （`message-handler.ts`）时，通过 `recordObservedAcpModelConfigOptions`（`apps/cli/src/lib/loro/doc.ts`） 在后台将当前
      模型的非模型 `configOptions` 写入 `mf:<machineId>`（`markMachineFlockDirty`），复用
      `writeAcpModelConfigOptionsToFlock` 的结构去重且不阻塞消息主路径。
    - 当 `modelReasoningEfforts[selectedModelId]` 显式为 `[]` 时，`normalizeReasoningEffortSelectors` 移除
@@ -70,7 +70,7 @@ Registry ACP Agent 在未主动探测所有模型时从不记录按模型选项�
 
 - **在 `sameReplica` 读取时一律执行 `syncFlockDocOrThrow`**：虽能解决缺失确认，但会让每次同机子会话创建
   重新承担云端同步延迟，并在离线但本地已有缓存时破坏同机可用性。
-- **对自定义与 Registry ACP Agent 主动逐模型探测**：与[观测模型选项设计](../../proposed/architecture/2026-11-11-observed-model-config-options.zh.md)
+- **对自定义与 Registry ACP Agent 主动逐模型探测**：与[观测模型选项设计](2026-11-11-observed-model-config-options.zh.md)
   相同被否决——第三方 Adapter 在 `set_config_option` 时可能改写全局默认状态或拥有上百个模型。借由真实会话
   的模型切换被动记录无需额外进程或合成请求。
 - **用 `useEffect` 在切模型时同步覆写选择状态**：违反输入区纯派生不变量（#185），在候选模型反向驱动目录构建

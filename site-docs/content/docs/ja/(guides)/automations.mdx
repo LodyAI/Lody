@@ -1,0 +1,176 @@
+---
+title: Automations
+description: HTTP サービスのデプロイ待機、ローカルコマンドやコンテナ監視、デーモン管理の長時間実行、セッショングループの収束、クォータ復旧、そして組み込み PR/MR Auto Delivery まで、あらゆる状態変化にセッションを自動応答させます。
+---
+
+# Automations
+
+Lody の **Automations** を使うと、セッションが外部やローカルの状態変化を継続的に観測し、条件が満たされた瞬間にエージェントを自動で起こして作業を続行できます。現在のターンが終わっても、アイドル状態のセッションが回収されても、ローカルデーモンが再起動しても待機は維持されます。
+
+ターミナルやダッシュボードを眺め続ける必要はありません。チャットでそのまま「ステージングの `/health` が 200 になったらスモークテストを実行して」と頼むか、セッションメニューまたは `lody automation` CLI から設定できます。すべての自動化は**セッションを所有するマシンのローカルデーモン**上で動作し、**停止（Stop）**を含む通常の安全制御を遵守します。
+
+<Callout type="info" title="Automations とスケジュールタスクの違い">
+  **Automations** は**状態変化**（サービスの起動完了、長時間コマンドの終了、デプロイ完了、クォータ回復、CI 完了）に反応します。「毎週平日の 9:00」など**時刻・周期トリガー**には[スケジュールタスク](/ja/docs/scheduled-tasks)を使用してください。
+</Callout>
+
+## Automations でできること
+
+| シナリオ | Automations の活用例 | 機能 |
+| --- | --- | --- |
+| **デプロイ・プレビュー環境・API の準備完了待ち** | ローカル・社内・外部の HTTP/HTTPS エンドポイントを監視し、ヘルスチェックや JSON の `ready` を検知して検証を再開 | `register` + `ctx.fetch` |
+| **ローカルツール・コンテナ・成果物の監視** | セッション作業ディレクトリでシェルなしのコマンド（`kubectl`、`docker`、`gh`、`glab`、独自スクリプト）を実行しロールアウトや成果物を確認 | `register` + `ctx.exec` |
+| **長時間ビルド・E2E テスト・マイグレーションの実行** | コマンドをローカルデーモンに委譲し、ターン終了やアイドル回収をまたいで完了時に終了コードとログ付きでセッションを再開 | `run` |
+| **マルチタブ・関連セッションの同期** | `session.group` の完了やセッション `events` を監視し、関連作業がすべて落ち着いたら要約や次工程を開始 | `register` + `ctx.read` |
+| **クォータ復旧とコンテキスト最適化** | レート制限回復や Codex 過負荷後の自動再開、アイドル時のコンテキスト圧縮、マージ後の自動アーカイブ | 組み込み `configure` ポリシー |
+| **PR / MR の自動デリバリー** | GitHub PR / GitLab MR 向けの組み込み応用例：ドラフト解除、CI 修正、コンフリクト解消、Merge Queue 追従、マージ | 組み込み **Auto Delivery** |
+
+## 1. カスタム条件待機（`register`）
+
+条件待機は Automations で最も汎用的なプリミティブです。ステートレスな JavaScript 関数 `async ({ ctx }) => false | { resumeText, payload? }` を登録すると、ローカルデーモンが指定間隔（デフォルト **30 秒**、最小 **1 秒**、`--expires-at` 指定可）で再評価し、一致した時点でセッションを再開します。
+
+3 種類の観測手段を自由に組み合わせられます：
+
+<Tabs items={['HTTP・サービス（ctx.fetch）', 'ローカルコマンド・基盤（ctx.exec）', 'Lody 内部状態（ctx.read）']}>
+<Tab value="HTTP・サービス（ctx.fetch）">
+
+マシンから到達可能な任意の HTTP / HTTPS エンドポイントを観測します（`GET`/`HEAD` のみ、64 KiB 上限、リダイレクト無効）：
+
+```js
+async ({ ctx }) => {
+  const res = await ctx.fetch('https://staging.example.com/health');
+  if (!res.ok) return false;
+  const data = await res.json();
+  if (data.status !== 'ready') return false;
+  return {
+    resumeText: 'ステージング環境の新ビルドが正常稼働しました。スモークテストを実行してください。',
+    payload: data,
+  };
+};
+```
+
+</Tab>
+<Tab value="ローカルコマンド・基盤（ctx.exec）">
+
+セッション作業ディレクトリ内でシェル展開なしにコマンドを実行し、Kubernetes ロールアウト、Docker ヘルス、生成ファイルや独自チェックを監視します：
+
+```js
+async ({ ctx }) => {
+  const res = await ctx.exec({
+    command: 'kubectl',
+    args: ['rollout', 'status', 'deployment/api', '--timeout=5s'],
+  });
+  if (res.exitCode !== 0) return false;
+  return {
+    resumeText: 'API のロールアウトが完了しました。メトリクスを確認してリリースノートを更新してください。',
+    payload: { stdout: res.stdout.trim() },
+  };
+};
+```
+
+</Tab>
+<Tab value="Lody 内部状態（ctx.read）">
+
+ローカルデーモンが管理する信頼済みスナップショットを読み取ります：
+
+| リソース | 観測できる内容 |
+| --- | --- |
+| `session` | 対象セッションの入力 ID と `stopped` / `archived` フラグ |
+| `session.group` | セッションと関連子タブ／作業がすべて落ち着いたか（`yes` / `no` / `unknown`） |
+| `github.pullRequests` | 関連 PR の状態とタイムスタンプ付き観測データ |
+| `github.workflowRuns` | 現在 PR の HEAD に対する GitHub Actions 実行状態 |
+| `provider.capacity` | 現在のプロバイダー設定のクォータ枠と利用可否 |
+| `events` | このセッションの永続イベント（`since` / `limit` 対応） |
+
+```js
+async ({ ctx }) => {
+  const { value: group } = await ctx.read('session.group');
+  if (group.value !== 'yes') return false;
+  return {
+    resumeText: 'セッショングループ内の関連作業がすべて完了しました。結果を要約してください。',
+  };
+};
+```
+
+</Tab>
+</Tabs>
+
+チャットでエージェントに依頼して `lody_automation` 経由で登録することも、CLI から直接操作することもできます：
+
+```bash
+lody automation register --file wait-deploy.js --key deploy --reason "ステージングデプロイ完了待ち"
+lody automation list
+lody automation show <automation-id>
+lody automation cancel <automation-id>
+```
+
+### 信頼性の保証
+
+- **実観測が必須：** `ctx.read`、`ctx.fetch`、`ctx.exec` のいずれかを呼び出さずに結果を返すと即座に失敗します（純粋なタイマーは[スケジュールタスク](/ja/docs/scheduled-tasks)を使用）。
+- **1 回限りの原子的確定：** `{ resumeText, payload? }` を返した時点で結果と再開入力が原子的に確定し、スクリプトは再実行されません。
+- **`key` スロットによる上書きと重複排除：** 同じスロットに再登録すると未完了の古い待機を原子的に置き換え、別々の `key` で並列監視もできます。
+- **エラーの明示的通知：** 連続エラーや不正な `ctx` 呼び出しで終了した場合も、エラー内容付きでセッションを 1 度起こします。
+- **Stop を尊重：** **停止（Stop）**を押すと、手動で再開するまで待機中の継続入力が確実にブロックされます。
+
+## 2. デーモン管理の長時間実行（`run`）
+
+アイドル状態のセッションが回収されると通常の子プロセスは終了します。**`run`** はコマンドを Lody デーモンに直接委譲し、現在のターンを超えて実行を継続、終了時に自動でセッションを再開します：
+
+```bash
+lody automation run --reason "E2E テスト一式を実行" -- pnpm test:e2e
+```
+
+- **ログ保存：** 標準出力・標準エラーをデーモンログに記録（上限 **16 MiB**、7 日後に自動整理）。
+- **終了時の事実通知：** コマンド、終了コードまたはシグナル、所要時間、ログパス、末尾出力を含めてセッションを再開。
+- **安全なキャンセルと再起動動作：** キャンセルでプロセスツリー全体を終了。デーモン再起動時は中断（PID 付き）として報告し、副作用のあるコマンドを勝手に再実行しません。
+
+## 3. 組み込みセッションポリシー（スクリプト不要）
+
+セッションメニューの**自動化設定**（または `lody automation configure`）から、定番のライフサイクルポリシーをワンクリックで切り替えられます（すべて既定オフ）：
+
+| ポリシー | 自動化される動作 |
+| --- | --- |
+| **容量回復後に再開**（`recoverCapacity`） | プロバイダーのクォータ超過や Codex 過負荷（最大 3 回再試行）で止まったターンを、利用可能を実際に観測した時点で自動再開します。 |
+| **マージ後に自動アーカイブ**（`archiveAfterMerge`） | 関連 PR / MR のマージとセッショングループ全体の安定を確認後、セッションを自動アーカイブし Worktree を回収します。 |
+| **アイドル時に自動圧縮**（`compactWhenIdle`） | コンテキストがしきい値を超えた際やキャッシュ期限接近時に自動でコンテキストを圧縮します。 |
+| **Auto Delivery**（`autoDeliver`） | PR / MR 配送向けの組み込み応用機能（下記参照）。 |
+
+### 組み込み応用例：PR / MR Auto Delivery
+
+**Auto Delivery** は、[GitHub](/ja/docs/github) PR と [GitLab](/ja/docs/gitlab) MR の定型フロー向けに用意された Automations の組み込み機能です。セッションバーの **`⋯`** メニュー、**自動化設定**、**`/auto-delivery`**、またはチャットでの依頼から有効化できます。
+
+<SessionActionSpotlightPreview locale="ja" target="auto-delivery" />
+
+有効化時に許可するステップを選択できます（既定ですべてオン）：
+
+- **CI 修正：** チェック失敗時にエージェントへ調査・修正を依頼（有効化ごとに最大 **3 回**；チェック未報告の場合は 5 分待機）。
+- **コンフリクト解消：** マージ競合の解消を依頼（有効化ごとに最大 **3 回**）。
+- **マージ：** チェック通過後に指定方式（`Default`、`Squash`、`Merge`、`Rebase`）でマージを依頼（同一 HEAD につき最大 **1 回**）。
+
+ドラフト PR/MR の自動 Ready 化（最大 1 回）、**GitHub Merge Queue** 追従と失敗修復、1 セッション内の複数 PR/MR 順次デリバリーにも対応し、人間の承認が必要な場合は理由を表示して停止します。デーモンが GitHub / GitLab を直接変更することはなく、常にアイドル状態のエージェントが実行します。
+
+<Callout type="info" title="Auto Delivery の適用範囲">
+  Auto Delivery は単一リポジトリの [GitHub](/ja/docs/github) プルリクエストおよび [GitLab](/ja/docs/gitlab) マージリクエストセッションを対象としています。
+</Callout>
+
+## チャット・UI・CLI からの管理
+
+- **チャットから：** やりたいことをそのまま伝えるだけで、エージェントが内蔵 `lody_automation` MCP ツール（`register`、`run`、`configure`、`list`、`show`、`cancel`、`activities`、`settings`）を使って登録・管理します。
+- **UI から：** セッションの**自動化設定**とインラインステータスカードから確認・停止できます。
+- **CLI から：** 全フラグやスキーマは [CLI 自動化とスクリプト](/ja/docs/cli-automation)を参照してください。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/scheduled-tasks" title="スケジュールタスク">
+    Cron や一定間隔でタスクを自動起動したり、時刻指定メッセージを送信します。
+  </Card>
+  <Card href="/ja/docs/cli-automation" title="CLI 自動化とスクリプト">
+    `lody automation`、`lody schedule`、`lody today`、`lody agent-role` の完全リファレンス。
+  </Card>
+  <Card href="/ja/docs/agent-collaboration" title="マルチエージェント連携">
+    子セッション委任やセッション間連携と Automations を組み合わせて活用します。
+  </Card>
+  <Card href="/ja/docs/github" title="GitHub 連携">
+    リポジトリ認可、PR レビュー、Merge Queue、Actions チェックを設定します。
+  </Card>
+</Cards>

@@ -15,10 +15,10 @@ perfectly while reading offline.
 
 One workspace owns ONE presence transport, and the machine heartbeat shares it with
 every other presence writer in that workspace. Publication is serial. In
-`@loro-dev/streams-crdt@0.17.0`, the built-in `EphemeralStoreAdaptor` supplies
+`@loro-dev/streams-crdt`, the built-in `EphemeralStoreAdaptor` supplies
 `localUpdateKey`: newer single-key set/delete updates replace older unsent updates
 for the same key, while in-flight and unknown/multi-key updates remain independent.
-All three Lody construction sites use that adaptor directly. Coalescing does not
+Both Lody construction sites (CLI and renderer) use that adaptor directly. Coalescing does not
 prioritize heartbeats or bound distinct-key traffic, so publishers still own the
 rate and size budget. The subscription's `pendingLocalCount` counts unacknowledged
 logical updates, not the number of POSTs after coalescing.
@@ -40,7 +40,7 @@ the publication rate is a property of the publisher rather than of the source. B
 every field in `packages/shared/src/presence.ts`; unbounded strings and accumulated
 text are not liveness state.
 
-`SessionActivePresenceController.setPhase` dedupes on `(phase, detail)`. That guard is
+`setPhase` in `session-active-presence.ts` dedupes on `(phase, detail)`. That guard is
 NOT a rate limit: a `detail` that changes on every emit — a percentage, a counter, a
 streaming label — defeats it completely and publishes at the source's rate.
 
@@ -63,9 +63,9 @@ before validating the permitted fields, so a legacy detail cannot drop valid liv
 
 The ID fields also have format bounds: session IDs must be UUIDs (36 chars).
 Internally generated instance IDs also allow the legacy browser timestamp/base36
-form (at most 30); machine IDs are UUIDs or
-64 lowercase hex characters; user IDs are 32 alphanumerics, UUIDs, or `local:` plus
-32 lowercase hex characters. These are syntax checks, not proof of session existence
+form (at most 30). Machine IDs are UUIDs or strings of 32 or 64 lowercase hex
+characters. User IDs are 32 alphanumerics, UUIDs, or `local:` plus 32 lowercase
+hex characters. These are syntax checks, not proof of session existence
 or identity. Non-UUID session IDs do not publish presence in minimal mode: the
 shape of a legacy fallback cannot prove its provenance. Supporting an actual legacy
 session would require trusted local session-record confirmation, not a route value.
@@ -89,7 +89,7 @@ Text such as initialization `detail` stays out even if ordinary presence support
 visible to the presence service and is not cryptographic authorization. Document
 protection and the other unavailable side channels retain their own boundaries.
 Ordinary workspace publication and parsing are unchanged. The
-[decision note](../notes/proposed/architecture/2026-10-28-minimal-plaintext-presence.md)
+[decision note](../notes/implemented/architecture/2026-10-28-minimal-plaintext-presence.md)
 records the trade-off and acceptance limits; the presence body codec from #1990
 remains unused and is retained for separate follow-up.
 
@@ -113,14 +113,13 @@ load-bearing:
 
 - `store` is the workspace-wide replica: this process's writes PLUS every peer seen in
   the shared room. Machine-online checks and the PR poller read it.
-- `localOriginStore` holds ONLY entries this process authored, and is the sole payload
+- `local` holds ONLY entries this process authored, and is the sole payload
   of the local data plane (`encodeLocalOriginPresence` / `subscribeLocalOriginPresence`).
 
 The local plane splits by ORIGIN, not by content. Relaying the replica would hand the
 renderer's "local" snapshot authority over peers it already replicates live from the
-cloud. Write locally-authored presence exclusively through `writeLocalOrigin` /
-`deleteLocalOrigin`, never directly to a store; `specs/local-first-two-plane.md`
-explains the partition.
+cloud. Write locally-authored presence exclusively through the `PresenceReplica`
+methods, which update both stores, never directly to a store.
 
 Presence production does not depend on the cloud. The store and the 30s heartbeat
 fiber run whether or not `attachStreams` ever happens, so a local-first renderer reads
@@ -131,8 +130,7 @@ liveness over the local plane while offline.
 `session-active-presence.ts` alone owns session active presence. It owns visible Turn leases, native agent `running` activity (self-initiated model turns, permission waits, and detached background subagents), and bounded late-stream activity. Turn phases take precedence; after
 a Turn releases, native `running` activity remains visible until the agent leaves `running`
 (including dropping to auxiliary `background` work such as a dev server terminal, which stays
-GC-protected without showing the conversation as running) or its process exits. For agents that do not advertise Core `sessionActivity`, visible post-turn ACP output (`noteLateActivity`) holds a 30-second sliding presence pulse that auto-expires on silence and clears on new Turn start, stop/teardown, or retire. Both native and late-stream levels reconcile on the same one-second timer and
-heartbeat while active, so repeated agent notifications cannot flood the shared channel.
+GC-protected without showing the conversation as running) or its process exits. For agents that do not advertise Core `sessionActivity`, visible post-turn ACP output (`noteLateActivity`) holds a 30-second sliding presence pulse that auto-expires on silence and clears on new Turn start, stop/teardown, or retire. Repeated `setNativeWork` and `noteLateActivity` updates reconcile on the same one-second timer and heartbeat while active so agent notifications cannot flood the shared channel, while explicit lifecycle clears (`clearOutOfTurnActivity`, consumed via `OutOfTurnPresencePort` during Stop/retirement) flush `host.clear` immediately without disturbing an active Turn lease.
 A Turn lease clears only on the owning Effect release. Never publish or clear session presence from `setStatus`, RPC
 dispatch, permission or image callbacks, or watcher recovery paths — a second writer
 makes the clear path unreliable and leaves sessions showing work that ended.
@@ -239,7 +237,7 @@ The `PresenceHost` sink is created at CLI import time, so it writes through a sc
 logger that binds to the current root logger on every record; a logger bound at import
 kept the startup console sink and a daemon Worker discarded every presence diagnostic.
 
-`streams-crdt@0.17.0` with its `streams-client@0.10.0` dependency aborts owned I/O
+`streams-crdt` with its `streams-client` dependency aborts owned I/O
 and retains raw work that ignores abort. Failed close forbids replacing that owner's
 remote generation; explicit `retryCleanup` joins original work and calls the SDK
 recovery entry after settlement.

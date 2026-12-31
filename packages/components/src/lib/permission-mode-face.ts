@@ -71,12 +71,14 @@ export function resolvePermissionModeFace({
     : modeOptions.length > 0
       ? modeOptions
       : (modeConfigSelector?.options ?? []);
+  const rawConfigValue = modeConfigSelector
+    ? configOptionValues?.[modeConfigSelector.configId]
+    : undefined;
   const value = usesConfigOption
     ? modeConfigSelector
-      ? ((resolveConfigOptionValue(
-          modeConfigSelector,
-          configOptionValues?.[modeConfigSelector.configId]
-        ) as string) ?? null)
+      ? typeof rawConfigValue === 'string' && rawConfigValue.length > 0
+        ? rawConfigValue
+        : ((resolveConfigOptionValue(modeConfigSelector, rawConfigValue) as string) ?? null)
       : null
     : selectedModeId;
   const source: PermissionModeFace['source'] = usesConfigOption

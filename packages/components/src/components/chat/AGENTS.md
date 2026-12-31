@@ -15,7 +15,11 @@ Index and rationale: [README.md](README.md).
   machine → project → worktree/branch. Direct local sessions neither render nor
   pass a branch; local worktrees and GitHub/GitLab sessions keep theirs. GitHub projects
   are machine-independent. Machine changes filter local projects/configs and GitLab projects and clear
-  incompatible local projects without replacement. Keep mobile pickers independent.
+  incompatible local or GitLab selections without replacement. Keep mobile pickers independent.
+- Selected GitLab projects pin machine and agent resolution (including startup
+  fallback) and mirror `context=gitlab` with `baseUrl` and `machine` when the URL
+  names a selection. Settings removal clears a selected GitLab repo only after it
+  was observed in that device cache scope, never wiping a URL/sidebar-selected repo.
 - Single-member workspaces pass no project-sharing state. Otherwise local project
   options and the selected desktop trigger show only effective `Private`; hide Team
   and unresolved states. Effective access is `machine.sharedWithTeam &&
@@ -30,7 +34,7 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
   composer notice concerns only the selected machine and projects the user owns;
   unrelated private resources remain in the workspace Inbox review.
 - Composer uses the DS card material without a border; its textarea is bare
-  inside that surface, which owns the accent focus/drop ring. Shared material
+  with no focus ring, and the surface owns the accent drop ring. Shared material
   lives in `chat/composer-surface.ts`; the info bar uses the region rung.
 - Desktop footer order: run config → permission → usage. Provider interaction mode
   belongs inside run config; the standalone button is explicit permission mode,
@@ -43,7 +47,7 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
   reads the selected agent's Machine Flock subscription limits; hide it for
   custom or environment-overridden providers.
 - Desktop "Recently used" (`lib/recent-run-configs.ts`) is device-local localStorage
-  history per workspace, recorded only on chat START, never on setting changes.
+  history per workspace, recorded on accepted manual sends, never on setting changes.
   Rows offer the entire agent/model/config combination, filter by selected machine,
   and exclude the current combination. Apply the agent first; wait for
   `appliedTargetKey` in `use-acp-session-config-selection.ts` to name it before

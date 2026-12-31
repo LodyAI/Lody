@@ -96,6 +96,7 @@ export type RoostHistoryReplicaOptions = {
   readonly resolveBucketId?: () => string | null | undefined;
   readonly e2ee?: {
     readonly provider: PayloadProtectionProvider;
+    readonly canReadRetainedPrivateHistory?: (sessionId: SessionId) => Promise<boolean>;
     readonly readPolicy?: 'encrypted-only';
     readonly writePolicy?: 'encrypt';
   };
@@ -1127,8 +1128,31 @@ export function createRoostHistoryReplica(
     throw new RoostCloudHistoryTransportError();
   };
 
+  // A revoked reader can still open previously accepted history. The latest
+  // encrypted batch may require a newer key. Keep its failure on the sync
+  // path and never mark this stale window as current or usable for writes.
+  const prepareReadWindow = async (): Promise<void> => {
+    try {
+      await prepareLatestWindow();
+    } catch (error) {
+      core.assertNotRefused();
+      if (
+        !(error instanceof RoostCloudHistoryTransportError) ||
+        core.status.phase !== 'retrying' ||
+        core.status.httpStatus !== undefined ||
+        !core.isSyncAllowed() ||
+        !options.sessionId.startsWith('ps1_') ||
+        !(await options.e2ee?.canReadRetainedPrivateHistory?.(options.sessionId))
+      )
+        throw error;
+      const local = await ensureLocal();
+      if (!(await readCurrentBackwardState(local, core.currentStreamUrl))) throw error;
+      core.assertNotRefused();
+    }
+  };
+
   const prepareLocal = async (): Promise<OpenedLocalReplica> => {
-    await prepareLatestWindow();
+    await prepareReadWindow();
     core.assertNotRefused();
     return ensureLocal();
   };
@@ -1212,7 +1236,7 @@ export function createRoostHistoryReplica(
   ): Promise<{ readonly local: OpenedLocalReplica; readonly value: T }> => {
     core.assertNotRefused();
     if (!core.hasAuthorizedWindow && !allLocallyWritten) {
-      await prepareLatestWindow();
+      await prepareReadWindow();
       core.assertNotRefused();
     }
     const local = await ensureLocal();
@@ -1231,7 +1255,10 @@ export function createRoostHistoryReplica(
     const { local, value: entry } = await readWithBackwardFill(
       core.localWrittenIds.has(turnId),
       async (opened) =>
-        selectAuthoritativeVisibleEntry(opened, await opened.history.readVisibleByBusinessId(turnId)),
+        selectAuthoritativeVisibleEntry(
+          opened,
+          await opened.history.readVisibleByBusinessId(turnId)
+        ),
       (found) => found !== undefined
     );
     if (!entry) return { state: 'missing' };
@@ -1247,7 +1274,7 @@ export function createRoostHistoryReplica(
     core.assertNotRefused();
     if (!turnIds.length) return [];
     if (!core.hasAuthorizedWindow && !turnIds.every((id) => core.localWrittenIds.has(id))) {
-      await prepareLatestWindow();
+      await prepareReadWindow();
       core.assertNotRefused();
     }
     const local = await ensureLocal();

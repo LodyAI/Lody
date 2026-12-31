@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-iOS 与 Android 原生客户端在发送对话消息时偶发无限卡在 `"正在确认发送结果…"`（`phase = "unknown"` 或 `"uploaded"`），即使重启 App 也无法恢复；在排队消息（`排队消息`）场景下问题更严重——一旦 `mq` 已投影出排队条目，对话流会隐藏未确认消息的恢复入口，而持久化的 Outbox 记录仍持续锁死输入框发送按钮。双端现已对前台与后台处于不确定状态的 Outbox 记录执行有界、绝不重放写入的 `retryPendingInput` 自动对账，将 iOS 进入桥接通道前的未就绪拒绝保持为 `not_sent` 而非 `unknown`，为前台 `previous_input_pending` 等待增加上限保护，并在对账确认 `:meta.messageQueueUpdatedAt` 或完成结算前始终在对话流中展示未确认／失败排队消息的操作入口。
+iOS 与 Android 原生客户端在发送对话消息时偶发无限卡在 `"正在确认发送结果…"`（`phase = "unknown"` 或 `"uploaded"`），即使重启 App 也无法恢复；在排队消息（`排队消息`）场景下问题更严重——一旦 `mq` 已投影出排队条目，对话流会隐藏未确认消息的恢复入口，而持久化的 Outbox 记录仍持续锁死输入框发送按钮。双端现已对前台与后台处于不确定状态的 Outbox 记录执行有界、绝不重放写入的 `retryPendingInput` 自动对账，将 iOS 进入桥接通道前的未就绪拒绝保持为 `not_sent` 而非 `unknown`，并在对账确认 `:meta.messageQueueUpdatedAt` 或完成结算前始终在对话流中展示未确认／失败排队消息的操作入口。
 
 ## 决策
 
@@ -18,11 +18,10 @@ iOS 与 Android 原生客户端在发送对话消息时偶发无限卡在 `"正�
   - *基线行为与风险控制*：此前双端从不自动调用 `retryPendingInput`，且 `OutboxRecord.restore`／`SessionOutbox.loadInitial` 在重启后原样保留 `unknown`，导致 `:meta.latestUserMsgId` 或 `:meta.messageQueueUpdatedAt` 缺失时在线电脑端守护进程永远不会被唤醒。自动恢复仅调用只读核对并带新指针保护补写 `:meta` 的 `retryPendingInput`，绝不重新追加历史或 `mq`。
 - **防止 iOS 通道调用前的就绪门禁误入 `unknown`（`DataRuntime+Sessions.swift`）**：在真正调用 `channel.call(SendTurn)` 之前的 `not_ready` 与 `invalid_params` 检查统一返回规范的 `{"state":"not_sent","reason":"session_not_ready"}`（或 `"invalid_params"`），避免因抛出异常在 `started = true` 后被误判为 `unknown`，也避免返回已本地化文案导致后台 `session_not_ready` 等待失效。
 - **恢复 Roost 待确认输入并补写非直派指针（`cloud-runtime/src/runtime/{index,session}.ts`）**：`watch('meta')` 在 `meta` Flock 副本发生替换或从不健康／流读取失败恢复时重新唤醒 `resumeAcceptedInputs`（不再局限于首次 bootstrap）；`recoverRoostInput` 在不支持 `dispatchesInput` 的宿主上通过新指针保护补写缺失的 `:meta.latestUserMsgId`。
-- **保持未确认排队消息可操作并限制 `previous_input_pending` 等待（`ChatTranscript.swift`、`LodyChatView+Transcript.swift`、`SessionEnvelope.swift`、`ChatScreen.kt`）**：
+- **保持未确认排队消息可操作（`ChatTranscript.swift`、`LodyChatView+Transcript.swift`、`SessionEnvelope.swift`、`ChatScreen.kt`）**：
   - 未确认（`unknown`／非引导 `uploaded`）与 `failed` 的排队消息即使已被 `mq` 投影出 `status == "queued"` 条目，仍保留在对话流中显示气泡与恢复入口（并从被动排队面板去重），杜绝恢复按钮消失而发送按钮被永久锁死。
   - 已确认的 `queued` Outbox 记录在 `queuedMessages`／`status == "queued"` 包含对应 ID 后正常清理，同时将 `"queued"` 移出 `SettledUserStatuses`，确保未确认排队消息必须先经对账补写 `:meta.messageQueueUpdatedAt`。在排队面板删除或立即发送条目时同步清理匹配的 Outbox 记录。
-  - 前台 `previous_input_pending` 自动重试受上限（`maxForegroundPendingWaits = 2`／`MAX_PREVIOUS_INPUT_WAITS = 2`）约束，耗尽后转为可重试 `failed` 而非无限占用 `inflight`。
-  - iOS 在未处于活跃对账时对可恢复 `unknown` 行显示明确的 `"消息尚未确认 · 核对并继续"`，并在 `pendingRoostInputs` 已携带 `inputState == "unknown"` 或 `inputRetryable == true` 时避免重复生成 `:delivery` 行 ID。
+  - iOS 在未处于活跃对账时对可恢复 `unknown` 行显示明确的 `"消息尚未确认 · 核对并继续"`。
 
 ### 被否决的替代方案
 

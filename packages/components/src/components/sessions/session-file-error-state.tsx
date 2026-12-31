@@ -5,6 +5,7 @@ import {
 import type { CodeCollabContentUnavailableReason } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
 import { button } from '@lody/ui/button/button.tokens.stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { Copy, ExternalLink, FolderOpen, Loader2, Share2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 // The action model is shared with the file tree context menu and the side
@@ -48,7 +49,7 @@ const styles = stylex.create({
   description: {
     marginTop: '4px',
     color: 'hsl(var(--muted-foreground))',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: '1.25rem',
   },
   actions: { display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '12px' },
@@ -279,6 +280,20 @@ export function getSessionFileErrorPresentation(
       description: t(
         'sessions.fileError.sessionMismatch.description',
         'This session is still connecting to its workspace. Try opening the file again in a moment.'
+      ),
+    };
+  }
+
+  // A long-settled conversation's worktree is reclaimed to free disk space and
+  // recreated by its next turn. Producer: `message-handler.ts`
+  // (WORKSPACE_RECLAIMED_RESOLUTION), reported as `workspace_root_unavailable`.
+  if (normalized.includes('workspace was reclaimed')) {
+    return {
+      kind: 'content-unavailable',
+      title: t('sessions.fileError.workspaceReclaimed.title', 'Workspace was reclaimed'),
+      description: t(
+        'sessions.fileError.workspaceReclaimed.description',
+        'This conversation was idle, so Lody removed its working copy to free disk space. Its branch and local files are saved. Send a message to restore it.'
       ),
     };
   }

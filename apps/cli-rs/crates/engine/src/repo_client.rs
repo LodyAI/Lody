@@ -1,22 +1,19 @@
 use crate::hub::{LoroEngineHub, map_v2_err, value_to_wire, wire_to_value};
 use crate::session_loro::{
     list_session_meta_snapshots_paged, meta_fields_to_snapshot, read_session_meta_fields,
-    write_session_meta_entry,
+    resolve_session_pull_request_links, write_session_meta_entry,
 };
 use lody_ports::{
-    DataPlaneRoom, EnginePort, EpochKeyMaterial, MachineSignTurnRequest, MachineSignedTurnIntent,
-    PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionDocAutomationTurnProbe,
-    SessionId, SessionMetaSnapshot, SessionRunStatus, TurnId, WorkspaceId,
-    WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
+    DataPlaneRoom, EnginePort, LocalProjectId, MachineId, MachineSignTurnRequest,
+    MachineSignedTurnIntent, PortError, PortErrorKind, PortResult, QueuedDraftItem,
+    SessionDocAutomationTurnProbe, SessionId, SessionMetaSnapshot, SessionRunStatus, TurnId,
+    WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, JsonValue, PathSeg};
-use loro_repo_engine::{
-    ClientRequest, DocRootContainerKind, RemoteConfig, RepoError, RoomKey, RpcResult,
-};
+use loro_repo_engine::{ClientRequest, DocRootContainerKind, RepoError, RoomKey, RpcResult};
 use loro_repo_types::{WirePatch, WirePath};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Upper-layer ECDSA-P384 `ExecutionIntentV2` authority injected into [`RepoEngineClient`].
@@ -46,7 +43,6 @@ pub trait ExecutionIntentAuthority: Send + Sync {
 
 pub struct RepoEngineClient {
     hub: Arc<LoroEngineHub>,
-    socket_path: Option<PathBuf>,
     intent_authority: Option<Arc<dyn ExecutionIntentAuthority>>,
 }
 
@@ -69,14 +65,8 @@ impl RepoEngineClient {
     pub fn new(hub: Arc<LoroEngineHub>) -> Self {
         Self {
             hub,
-            socket_path: None,
             intent_authority: None,
         }
-    }
-
-    pub fn with_socket_path(mut self, socket_path: Option<PathBuf>) -> Self {
-        self.socket_path = socket_path;
-        self
     }
 
     pub fn with_intent_authority(mut self, authority: Arc<dyn ExecutionIntentAuthority>) -> Self {
@@ -86,10 +76,6 @@ impl RepoEngineClient {
 
     pub fn hub(&self) -> &Arc<LoroEngineHub> {
         &self.hub
-    }
-
-    pub fn socket_path(&self) -> Option<&PathBuf> {
-        self.socket_path.as_ref()
     }
 
     pub fn enqueue_draft(
@@ -242,6 +228,41 @@ impl EnginePort for RepoEngineClient {
         )))
     }
 
+    fn read_project_group_local_projects(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        machine_id: &MachineId,
+    ) -> PortResult<Vec<LocalProjectId>> {
+        crate::project_group_scope::local_projects(&self.hub, workspace_id, session_id, machine_id)
+    }
+
+    fn read_effective_linked_pull_requests(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<Option<Vec<lody_ports::SessionPullRequestLink>>> {
+        let Some(fields) = read_session_meta_fields(&self.hub, workspace_id, &session_id.0)? else {
+            return Ok(None);
+        };
+        let own = resolve_session_pull_request_links(&fields);
+        if !own.is_empty() {
+            return Ok(Some(own));
+        }
+        let Some(parent) = fields
+            .get("parentSessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|parent| !parent.is_empty())
+        else {
+            return Ok(Some(Vec::new()));
+        };
+        let Some(parent_fields) = read_session_meta_fields(&self.hub, workspace_id, parent)? else {
+            return Ok(None);
+        };
+        Ok(Some(resolve_session_pull_request_links(&parent_fields)))
+    }
+
     fn list_session_metas(
         &self,
         workspace_id: &WorkspaceId,
@@ -362,12 +383,32 @@ impl EnginePort for RepoEngineClient {
         Ok(())
     }
 
-    fn promote_next_queued_draft(
+    fn is_message_queue_paused(
         &self,
-        _workspace_id: &WorkspaceId,
-        _session_id: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Err(PortError::capability_unavailable("promoteNextQueuedDraft"))
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<bool> {
+        if self
+            .read_session_meta(workspace_id, session_id)?
+            .is_some_and(|meta| meta.queue_paused)
+        {
+            return Ok(true);
+        }
+        let room = session_doc_room(session_id);
+        match self.hub.engine().execute(ClientRequest::DocRead {
+            namespace: workspace_id.0.clone(),
+            room,
+            path: WirePath(JsonPath::from(vec![
+                PathSeg::Key("meta".to_string()),
+                PathSeg::Key("queuePaused".to_string()),
+            ])),
+        }) {
+            Ok(RpcResult::DocSnapshot { value, .. }) => {
+                Ok(wire_to_value(&value)?.as_bool() == Some(true))
+            }
+            Ok(_) | Err(RepoError::RoomNotFound(_) | RepoError::InvalidPatch(_)) => Ok(false),
+            Err(err) => Err(map_v2_err(err)),
+        }
     }
 
     fn set_message_queue_paused(
@@ -376,6 +417,10 @@ impl EnginePort for RepoEngineClient {
         session_id: &SessionId,
         paused: bool,
     ) -> PortResult<()> {
+        let doc_id = format!("session-{}", session_id.0);
+        if crate::session_loro::is_meta_doc_deleted(&self.hub, workspace_id, &doc_id)? {
+            return Err(PortError::session_deleted(&session_id.0));
+        }
         let room = session_doc_room(session_id);
         self.hub
             .ensure_room(workspace_id, &room, session_root_containers())?;
@@ -406,14 +451,6 @@ impl EnginePort for RepoEngineClient {
             self.upsert_session_meta(&meta)?;
         }
         Ok(())
-    }
-
-    fn install_workspace_epoch_keys(
-        &self,
-        workspace_id: &WorkspaceId,
-        keys: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
-        self.hub.install_epoch_keys(workspace_id, keys)
     }
 
     fn sign_machine_turn_intent(
@@ -478,41 +515,8 @@ impl EnginePort for RepoEngineClient {
         )
     }
 
-    fn configure_workspace_remote(
-        &self,
-        workspace_id: &WorkspaceId,
-        config: &WorkspaceRemoteSyncConfig,
-    ) -> PortResult<()> {
-        let remote = RemoteConfig {
-            remote_id: config.remote_id.clone(),
-            base_url: config.sync_url.clone(),
-            encrypted: config.encrypted,
-            bucket: Some(crate::lody_routes::LODY_STREAMS_BUCKET_ID.to_string()),
-            space: None,
-            snapshot_zstd: true,
-            paused: false,
-            auth_token: Some(config.auth_token.clone()),
-            routes: crate::lody_routes::lody_workspace_routes(&workspace_id.0),
-            shard_urls: None,
-            aad_domain: config.aad_domain.clone(),
-        };
-        self.hub.configure_remote(workspace_id, remote)
-    }
-
-    fn sync_workspace_remote(
-        &self,
-        workspace_id: &WorkspaceId,
-        remote_id: &str,
-    ) -> PortResult<WorkspaceRemoteSyncOutcome> {
-        self.hub.sync_remote(workspace_id, remote_id)
-    }
-
-    fn remove_workspace_remote(
-        &self,
-        workspace_id: &WorkspaceId,
-        remote_id: &str,
-    ) -> PortResult<()> {
-        self.hub.remove_remote(workspace_id, remote_id)
+    fn remove_workspace_remotes(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.hub.remove_remotes(workspace_id)
     }
 
     fn probe_session_doc_automation_turn(

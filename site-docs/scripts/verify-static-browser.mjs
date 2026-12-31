@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { collectSitePaths } from './site-paths.mjs';
+import { collectSitePaths, stripLocalePrefix, localePrefix } from './site-paths.mjs';
 import { createStaticHost } from './static-host.mjs';
 
 // Run against the real production build, never a dev server or synthetic page.
@@ -21,6 +21,7 @@ const browser = await chromium.launch({
 });
 const results = [];
 const baselines = new Map();
+const switchGuide = '/blog/guides/switch-claude-code-codex-antigravity';
 const LOCALE_HTML_LANG = [
   ['/zh-hant', 'zh-Hant'],
   ['/zh', 'zh-CN'],
@@ -217,7 +218,22 @@ async function scan() {
             }
             assert.ok(await page.locator('h1').first().isVisible());
             assert.ok(data.text.length > 80);
-            if (
+            const { basePath, locale } = stripLocalePrefix(urlPath);
+            if (basePath === '/blog' || basePath === '/blog/guides') {
+              const guideTab = basePath === '/blog/guides';
+              const blog = `${localePrefix(locale)}/blog/`;
+              assert.equal(
+                await page.locator('main nav a[aria-current="page"]').getAttribute('href'),
+                directoryPath(urlPath)
+              );
+              assert.ok(data.links.includes(guideTab ? blog : `${blog}guides/`));
+              assert.equal(data.links.includes(`${blog}handoff-claude-code-session/`), guideTab);
+              assert.equal(
+                data.links.includes(`${localePrefix(locale)}${directoryPath(switchGuide)}`),
+                guideTab
+              );
+              assert.equal(data.links.includes(`${blog}1k-stars-remotion-video/`), !guideTab);
+            } else if (
               /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?docs(?:\/|$)/u.test(urlPath) ||
               /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?blog\//u.test(urlPath)
             ) {
@@ -352,6 +368,9 @@ async function faults() {
     '/zh/docs/compare/share-link-vs-live-handoff',
     '/blog',
     '/zh/blog',
+    '/blog/guides',
+    '/blog/handoff-claude-code-session',
+    switchGuide,
     '/blog/introducing-lody',
     '/zh/blog/introducing-lody',
   ]) {
@@ -369,6 +388,16 @@ async function faults() {
       await run(`healthy hydration ${urlPath}`, async () => {
         await page.goto(origin + urlPath);
         await settled(page);
+        if (urlPath === '/' || urlPath === '/zh') {
+          // A cold home visit should need just the runtime and the matched
+          // route, not a waterfall of shared imports or other destinations.
+          const startup = new Set(scripts);
+          assert.ok(startup.size <= 4, `Home startup loaded ${startup.size} scripts`);
+          const preloads = await page
+            .locator('link[rel="modulepreload"]')
+            .evaluateAll((links) => links.map((link) => new URL(link.href).pathname));
+          assert.deepEqual(new Set(preloads), startup);
+        }
         const theme = await page.locator('html').getAttribute('class');
         await page
           .getByRole('button', {
@@ -421,11 +450,14 @@ async function faults() {
       }
     }
     assert.ok(routeScript, `No route chunk found for ${urlPath}`);
-    const articleScript = scripts.find((s) =>
-      /\/(quickstart|introducing-lody|share-link-vs-live-handoff)-/u.test(s)
-    );
-    if (/quickstart|introducing-lody|share-link-vs-live-handoff/u.test(urlPath))
-      assert.ok(articleScript);
+    const { basePath } = stripLocalePrefix(urlPath);
+    const isArticle =
+      basePath.startsWith('/docs/') ||
+      (basePath.startsWith('/blog/') && basePath !== '/blog/guides');
+    const articleScript = isArticle
+      ? scripts.find((script) => script.includes(`/${urlPath.split('/').at(-1)}-`))
+      : undefined;
+    if (isArticle) assert.ok(articleScript, `Missing article chunk for ${urlPath}`);
     const cases = [['route', (url) => url.pathname === routeScript]];
     if (articleScript) cases.push(['article', (url) => url.pathname === articleScript]);
     if (urlPath.includes('/docs') || urlPath.includes('/blog/'))
@@ -627,6 +659,160 @@ const navName = (prefix, mobile) =>
       : 'Primary';
 
 async function navigation() {
+  await run('Low hardware and network estimates keep water and subpage lighting', async () => {
+    const context = await newContext();
+    try {
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'deviceMemory', { value: 0.5 });
+        Object.defineProperty(navigator, 'hardwareConcurrency', { value: 2 });
+        Object.defineProperty(navigator, 'connection', { value: { effectiveType: 'slow-2g' } });
+      });
+      const supportsWebGL = await page.evaluate(() =>
+        Boolean(document.createElement('canvas').getContext('webgl2'))
+      );
+      await page.goto(origin + '/price/');
+      await page.waitForFunction(() =>
+        document
+          .querySelector('.site-water-glint')
+          ?.getAnimations()
+          .some((animation) => animation.playState === 'running')
+      );
+
+      // Exercise the actual shader where WebGL is available. The 1440 × 560
+      // hero fits the regular water canvas without downsampling at DPR 1.
+      if (supportsWebGL) {
+        await page.goto(origin + '/');
+        const canvas = page.locator('.landing-hero__water canvas[data-ready]');
+        const { pixels, size } = await canvas.evaluate((element) => ({
+          pixels: [element.width, element.height],
+          size: [element.clientWidth, element.clientHeight],
+        }));
+        assert.deepEqual(pixels, size);
+        await page.locator('.landing-water').scrollIntoViewIfNeeded();
+        await page.locator('.landing-water__scene[data-live]').waitFor();
+      }
+
+      // Verify the static fallback independently of the test machine's GPU.
+      await page.addInitScript(() => {
+        window.WebGL2RenderingContext ??= class {};
+        const getContext = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+          if (type === 'webgl2') {
+            window.__waterContextUnavailable = true;
+            return null;
+          }
+          return getContext.call(this, type, ...args);
+        };
+      });
+      await page.goto(origin + '/');
+      await page.waitForFunction(() => window.__waterContextUnavailable);
+      const lights = () =>
+        page.evaluate(() => [
+          getComputedStyle(document.querySelector('.landing-hero__water .landing-ribbon'))
+            .backgroundImage,
+          getComputedStyle(document.querySelector('.landing-water__scene'), '::before')
+            .backgroundImage,
+        ]);
+      const lit = await lights();
+      assert.ok(lit.every((image) => image !== 'none'));
+      const rays = page.getByRole('switch', { name: 'Light rays' });
+      await rays.uncheck();
+      const dim = await lights();
+      assert.ok(dim.every((image, index) => image !== lit[index]));
+      await rays.check();
+      assert.deepEqual(await lights(), lit);
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  for (const mode of ['delayed', 'failed', 'disabled']) {
+    const release = Promise.withResolvers();
+    const context = await newContext({
+      js: mode !== 'disabled',
+      mobile: mode !== 'delayed',
+      block: async (url) => {
+        if (!url.pathname.startsWith('/assets/')) return false;
+        if (mode === 'delayed') await release.promise;
+        return mode === 'failed';
+      },
+    });
+    try {
+      await run(`Marketing controls with ${mode} client assets`, async () => {
+        const errors = [];
+        const price = await context.newPage();
+        price.on('pageerror', (error) => errors.push(error.message));
+        await price.goto(origin + '/price/', { waitUntil: 'domcontentloaded' });
+        const plus = price.locator('.pricing-card-featured');
+        const note = plus.locator('.pricing-price-note-text');
+        const amount = plus.locator('.pricing-price-value');
+        assert.equal(await amount.innerText(), '8');
+        assert.equal(await note.innerText(), 'Billed yearly');
+        const monthly = price.getByRole('radio', { name: 'Monthly' });
+        await monthly.check();
+        assert.equal(await amount.innerText(), '10');
+        assert.equal(await note.innerText(), 'Billed monthly');
+        const before = await note.boundingBox();
+
+        const home = await context.newPage();
+        home.on('pageerror', (error) => errors.push(error.message));
+        await home.goto(origin + '/zh/', { waitUntil: 'domcontentloaded' });
+        const speed = home.getByRole('slider', { name: '波纹速度' });
+        const rays = home.getByRole('switch', { name: '光束' });
+        const readout = home.locator('.landing-water output');
+        await speed.press('End');
+        await speed.press('ArrowLeft');
+        await rays.uncheck();
+        if (mode === 'disabled') {
+          assert.equal(await speed.inputValue(), '1.95');
+          assert.equal(await readout.isVisible(), false, 'Never show an out-of-date speed');
+          assert.equal(await rays.isChecked(), false);
+          return;
+        }
+        const checkWater = async () => {
+          assert.equal(await speed.inputValue(), '1.95');
+          assert.equal(await readout.innerText(), '1.95×');
+          assert.equal(await speed.getAttribute('aria-valuetext'), '1.95×');
+          assert.equal(
+            await speed.evaluate((el) => el.style.getPropertyValue('--position')),
+            '97.5%'
+          );
+          assert.equal(await rays.isChecked(), false);
+        };
+        await checkWater();
+        if (mode === 'delayed') {
+          release.resolve();
+          await settled(home);
+          await settled(price);
+          await home.getByRole('button', { name: '切换配色主题' }).first().click();
+          await home.locator('html.light').waitFor();
+          await checkWater();
+          const selectedPrice = plus.locator('.pricing-price-row .sr-only');
+          await selectedPrice.waitFor({ state: 'attached' });
+          assert.equal(await monthly.isChecked(), true);
+          assert.equal(await note.innerText(), 'Billed monthly');
+          assert.equal(await selectedPrice.innerText(), '$10 / seat / month');
+          assert.equal((await note.boundingBox()).y, before.y, 'Hydration moved the billing note');
+          await monthly.press('ArrowRight');
+          assert.equal(await note.innerText(), 'Billed yearly');
+          assert.equal(await selectedPrice.innerText(), '$8 / seat / month');
+        }
+        await speed.press('Home');
+        assert.equal(await speed.getAttribute('aria-valuetext'), '暂停');
+        assert.equal(await readout.innerText(), '0.0×');
+        assert.deepEqual(errors, []);
+      });
+    } finally {
+      release.resolve();
+      await context.close();
+    }
+  }
+
   for (const [prefix, region] of [
     ['', 'eea'],
     ['/zh', 'other'],
@@ -701,7 +887,7 @@ async function navigation() {
     await releaseContext.close();
   }
   for (const mobile of [false, true]) {
-    // Observe the static page before the hydrated app deliberately warms both themes.
+    // Observe the static page before approaching the gallery warms both themes.
     const release = Promise.withResolvers();
     const context = await newContext({
       mobile,
@@ -712,7 +898,7 @@ async function navigation() {
     });
     try {
       await run(
-        `A saved light theme loads matching screenshots before warming the other theme on ${mobile ? 'mobile' : 'desktop'}`,
+        `A saved light theme loads only matching screenshots before gallery warmup on ${mobile ? 'mobile' : 'desktop'}`,
         async () => {
           await context.addInitScript(() => localStorage.setItem('theme', 'light'));
           const page = await context.newPage();
@@ -823,6 +1009,11 @@ async function navigation() {
             await clickTo(page, nav.locator(`a[href="${prefix}/docs/"]`), `${prefix}/docs`);
             await clickTo(
               page,
+              page.locator(`#nd-page a[href="${prefix}/docs/team/"]`).first(),
+              `${prefix}/docs/team`
+            );
+            await clickTo(
+              page,
               page.locator(`#nd-page a[href="${prefix}/docs/session-handoff/"]`).first(),
               `${prefix}/docs/session-handoff`
             );
@@ -838,9 +1029,20 @@ async function navigation() {
             assert.ok(await page.locator('h1').first().isVisible());
             assert.equal(new URL(page.url()).pathname, `${prefix}/download/nightly/`);
             await page.goto(origin + prefix + '/blog');
-            const article = page
-              .locator(`main a[href^="${prefix}/blog/"]:not([href="${prefix}/blog/"])`)
-              .first();
+            await clickTo(
+              page,
+              page.locator(`main a[href="${prefix}/blog/guides/"]`),
+              `${prefix}/blog/guides`
+            );
+            const handoff = `${prefix}/blog/handoff-claude-code-session`;
+            await clickTo(page, page.locator(`main a[href="${handoff}/"]`), handoff);
+            await clickTo(
+              page,
+              page.locator(`article a[href="${prefix}/blog/guides/"]`),
+              `${prefix}/blog/guides`
+            );
+            await clickTo(page, page.locator(`main a[href="${prefix}/blog/"]`), `${prefix}/blog`);
+            const article = page.locator('main .blog-lead');
             const target = normalize(new URL(await article.getAttribute('href'), origin).pathname);
             await clickTo(page, article, target);
             await page.screenshot({
@@ -988,7 +1190,7 @@ async function anchors() {
         }
         for (const [source, label, destination, id] of [
           ['/docs/', 'Daemon Mode', '/docs/cli', 'daemon-mode'],
-          ['/zh/docs/local-project/', 'CLI 命令', '/zh/docs/cli', 'project-命令'],
+          ['/zh/docs/', 'Daemon 模式', '/zh/docs/cli', 'daemon-模式'],
           [
             '/es/docs/compare/share-link-vs-live-handoff/',
             'Bifurcar una sesión',
@@ -1025,7 +1227,7 @@ async function anchors() {
                 await page
                   .locator('#nd-page table')
                   .getByRole('link', {
-                    name: source === '/docs/' ? 'Daemon mode' : 'Project 命令',
+                    name: source === '/docs/' ? 'Daemon Mode' : 'Daemon 模式',
                     exact: true,
                   })
                   .click();
@@ -1047,9 +1249,9 @@ async function anchors() {
       const context = await newContext({ mobile });
       const query = '?from=docs&next=a%2Fb&label=%E4%B8%AD%E6%96%87';
       const href = `${prefix}/docs/cli${query}#${id}`;
-      const source = prefix ? '/zh/docs/local-project/' : '/docs/';
+      const source = prefix ? '/zh/docs/' : '/docs/';
       const originalHref = prefix
-        ? '/zh/docs/cli/#project-%E5%91%BD%E4%BB%A4'
+        ? '/zh/docs/cli#daemon-%E6%A8%A1%E5%BC%8F'
         : '/docs/cli#daemon-mode';
       // Vary only the MDX link input; production MDX, adapter and router still render it.
       await context.route('**/assets/*.js', async (route) => {
@@ -1065,15 +1267,16 @@ async function anchors() {
           await page.goto(`${origin}${prefix}/docs/session/`);
           await settled(page);
           if (mobile) await page.getByRole('button', { name: 'Open Sidebar', exact: true }).click();
-          // The site header also links to /docs/. Use the open docs sidebar
-          // so both screen sizes exercise the Fumadocs link adapter.
+          // The mobile subnav still has a layout box behind the open drawer.
+          // Click the docs link inside the active sidebar on both screen sizes.
           const sidebarLink = page
-            .locator('a[href="' + source + '"]:visible:not(.site-nav *)')
+            .locator(mobile ? '#nd-sidebar-mobile' : '#nd-sidebar')
+            .locator(`a[href="${source}"]:visible`)
             .first();
           await clickTo(page, sidebarLink, normalize(source));
           const expectedHref = `${prefix}/docs/cli/${query}#${encodeURI(id)}`;
           const link = page.locator('#nd-page').getByRole('link', {
-            name: prefix ? 'CLI 命令' : 'Daemon Mode',
+            name: prefix ? 'Daemon 模式' : 'Daemon Mode',
             exact: true,
           });
           await link.waitFor();

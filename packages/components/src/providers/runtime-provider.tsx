@@ -5,7 +5,7 @@ import { encryptedRoostReplicaDbName } from '../lib/roost-replica/db-names';
 import { ClientPluginHostProvider } from '../plugins/client-host-provider';
 import { subscribeAttachmentWorkspaceMode } from '@/lib/attachment-workspace-access';
 import { subscribeE2eeLedgerChanges } from './e2ee-runtime-notifications';
-import { onIpcEvent } from '@/lib/electron-ipc-client';
+import { getElectronIpcBridgeOverride, onIpcEvent } from '@/lib/electron-ipc-client';
 import { desktopWindowId } from '@/lib/desktop-window';
 import {
   e2eeAccessLoss,
@@ -68,6 +68,7 @@ import {
 import {
   clearLodyPresenceStatesAtom,
   setLodyPresenceNowMsAtom,
+  setDuplicateMachineIdsAtom,
   setLodyPresenceStatesAtom,
   setLodyPresenceSyncStateAtom,
 } from '@/atoms/presence';
@@ -91,7 +92,7 @@ import { reportWorkspaceCloseFailure } from './workspace-close-diagnostics';
 import { resolveCloudPlatformRuntimePolicy } from './cloud-platform-runtime-policy';
 import type { EagerSyncSurface } from './background-sync-coordinator';
 import { resolveEffectiveWorkspaceId } from './resolve-effective-workspace-id';
-import { getLocalWorkspaceSlug, useImplicitLocalWorkspace } from './local-platform-provider';
+import { getLocalWorkspaceSlug, useLocalWorkspace } from './local-platform-provider';
 import { getAppWindowLocation } from '@/lib/app-location';
 import { isTodayWindow, isWarmWindow } from '@/lib/desktop-window';
 import { markTodayWindowBoot } from '@/lib/today/today-window-boot-timeline';
@@ -286,6 +287,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const clearDocMetaCache = useSetAtom(clearDocMetaCacheAtom);
   const clearPresenceStates = useSetAtom(clearLodyPresenceStatesAtom);
   const setPresenceStates = useSetAtom(setLodyPresenceStatesAtom);
+  const setDuplicateMachineIds = useSetAtom(setDuplicateMachineIdsAtom);
   const setPresenceNowMs = useSetAtom(setLodyPresenceNowMsAtom);
   const setPresenceSyncState = useSetAtom(setLodyPresenceSyncStateAtom);
   const visibleMachineIndex = useVisibleMachineMetas({
@@ -366,13 +368,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     // and transport restarts must preserve unsent drafts.
   }, [setRunConfigDraftAccount, updateChatLandingRunConfigDraft]);
   const telemetryEnabled = platform.capabilities.has('telemetry');
-  const implicitLocalWorkspace = useImplicitLocalWorkspace();
+  const localWorkspace = useLocalWorkspace(routeWorkspaceSlug);
   // Start the local Repo and metadata sync while the spare still has no route.
   // A matching claim keeps these effect keys unchanged and retains the runtime.
   const workspaceSlug =
     routeWorkspaceSlug ??
-    (isLocalPlatform && isWarmWindow() && implicitLocalWorkspace
-      ? getLocalWorkspaceSlug(implicitLocalWorkspace)
+    (isLocalPlatform && isWarmWindow() && localWorkspace
+      ? getLocalWorkspaceSlug(localWorkspace)
       : null);
   const { ready: localAgentRuntimeReady } = resolveCloudPlatformRuntimePolicy({
     electron: isElectronRenderer(),
@@ -482,7 +484,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const knownEncrypted = localEncryptedEvidence || listedEncrypted;
   const effectiveWorkspaceId = isLocalPlatform
     ? workspaceSlug
-      ? ((implicitLocalWorkspace?.id as WorkspaceId | undefined) ?? null)
+      ? ((localWorkspace?.id as WorkspaceId | undefined) ?? null)
       : null
     : requiresAdmission
       ? (workspaceId ??
@@ -1110,21 +1112,25 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       clearFirstKeyPoll();
       refreshNative();
     });
+    let nativeSealingHeld = false;
     const unsubscribeSealingHeld = onIpcEvent('e2ee.sealingHeld', ({ workspaceId, held }) => {
       if (workspaceId !== effectiveWorkspaceId || disposed || retired) return;
       if (held) {
+        nativeSealingHeld = true;
         setKeyUpdateWorkspace(effectiveWorkspaceId);
         waitForKey('save');
         refreshNative();
         return;
       }
+      const wasHeld = nativeSealingHeld;
+      nativeSealingHeld = false;
       setKeyReceptionWait((previous) =>
         previous?.workspaceId === effectiveWorkspaceId && previous.phase === 'save'
           ? null
           : previous
       );
       setKeyUpdateWorkspace((previous) => (previous === effectiveWorkspaceId ? null : previous));
-      refreshNative();
+      if (wasHeld) refreshNative();
     });
     let encryptedAccess: ReturnType<typeof createE2eeContent> | null = null;
     const disposeRuntime = (): Promise<void> => {
@@ -1451,8 +1457,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             // encrypted content opens. Never fall back to a workspace-only cache.
             retainEncryptedLocalIdentity(localIdentity);
             removalScope = { ...localIdentity, windowId: desktopWindowId() };
+            const appServerOwnsStreams = getElectronIpcBridgeOverride()?.appServerStreams === true;
             const prefetchedStreamsToken =
-              nativeHasUsableKey && typeof native.contentStreamsToken === 'function'
+              !appServerOwnsStreams &&
+              nativeHasUsableKey &&
+              typeof native.contentStreamsToken === 'function'
                 ? native.contentStreamsToken(effectiveWorkspaceId).catch((error: unknown) => {
                     const lost = e2eeAccessLoss(error);
                     if (lost) handleMemberRemoval(lost);
@@ -1497,13 +1506,17 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
               onKeyUpdateRequired: (source) => {
                 if (disposed || retired) return;
                 if (source === 'seal-complete') {
+                  nativeSealingHeld = false;
                   setKeyReceptionWait((previous) =>
                     previous?.workspaceId === effectiveWorkspaceId ? null : previous
                   );
                   return;
                 }
                 setKeyUpdateWorkspace(effectiveWorkspaceId);
-                if (source === 'seal') waitForKey('save');
+                if (source === 'seal') {
+                  nativeSealingHeld = true;
+                  waitForKey('save');
+                }
               },
               onPhase: (phase) => {
                 if (disposed || retired) return;
@@ -1591,6 +1604,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           workspaceSlug,
           workspaceId: effectiveWorkspaceId,
           apiBaseUrl: API_BASE_URL,
+          getWorkspaceRole: () => {
+            const workspacesState = platform.workspaces?.state.get();
+            if (workspacesState?.status !== 'ready') return null;
+            return (
+              workspacesState.workspaces.find((ws) => ws.id === effectiveWorkspaceId)?.role ?? null
+            );
+          },
           ...(!isLocalPlatform &&
           !encryptedAccess &&
           platform.capabilities.has('teamSharing') &&
@@ -1643,6 +1663,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
               return;
             }
             setPresenceStates(states);
+          },
+          onDuplicateMachineIds: (machineIds) => {
+            if (disposed || retired) {
+              return;
+            }
+            setDuplicateMachineIds(machineIds);
           },
           onPresenceSyncStateChange: (state) => {
             if (disposed || retired) {
@@ -1756,6 +1782,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setRuntimeInitFailure,
     startup,
     setPresenceStates,
+    setDuplicateMachineIds,
     setPresenceSyncState,
     store,
     telemetryEnabled,

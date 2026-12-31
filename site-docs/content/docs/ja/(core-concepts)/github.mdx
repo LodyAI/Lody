@@ -1,73 +1,125 @@
 ---
-title: "GitHub 連携"
-description: "GitHub リポジトリを Lody に接続し、プロジェクトのクローン、Issue や PR のコンテキスト取得、Worktree セッション、CI ステータス確認、レビューコメントの同期を利用できます。"
+title: GitHub 連携
+description: GitHub リポジトリを Lody に接続し、独立した Worktree セッション、@Issue・@PR メンション、個人および Git コミットアイデンティティ、アプリ内 PR レビュー、Merge Queue、Auto Delivery、双方向コメント同期を活用します。
 ---
 
 # GitHub 連携
 
-デスクトップとモバイルのどちらでもスムーズに作業できるよう、Lody では GitHub 連携をプロダクトの中核機能として位置づけています。対象リポジトリに Lody GitHub App をインストールすると、どのデバイスからでもプロジェクトをクローンし、Issue や PR のコンテキストを取得して、よりスムーズなワークフローを利用できます。
+GitHub を接続すると、Lody は認可済みリポジトリを任意の接続マシン（デスクトップ、リモートサーバー、チーム共有マシン）へ自動クローンし、独立した [Worktree](/ja/docs/worktrees) を作成して Issue や PR のコンテキストをプロンプトに直接取り込み、PR ステータス、CI チェック、レビュースレッドを一か所で同期できます。
+
+<Callout type="info" title="GitLab またはセルフホスト GitLab をお使いですか？">
+  マシン単位の設定、自動ホスト検出、Merge Request レビュー、ローカル保存のみの認証情報については、**Settings → Git integrations → GitLab** を扱う [GitLab 連携](/ja/docs/gitlab)をご覧ください。
+</Callout>
 
 ## セットアップ
 
-**Settings** -> **Projects** -> **GitHub connection** -> **Manage** を開くと、GitHub App のインストールページへ移動します。
-Lody にアクセスを許可したいリポジトリを選択してから、Lody に戻ってください。選択したリポジトリが **Repositories available to add to workspace** に表示されるので、現在のワークスペースに必要なものを追加します。
+<SettingsSpotlightPreview locale="ja" target="git-github" />
 
-Lody では、1 つのリポジトリを複数のワークスペースで共有できます。他のワークスペースでは、すでに GitHub App がインストールされているリポジトリをそのまま選択して追加できます。
+<Steps>
+<Step>
 
-### 許可済みリストにリポジトリが表示されない場合
+### 1. Lody GitHub App でリポジトリを認可する
 
-アクセスを許可したはずのリポジトリが **Authorized Repositories** に表示されない場合、GitHub App のインストール時にそのリポジトリが漏れている可能性があります（たとえば、リポジトリを選択する前に **Install** をクリックした場合や、管理者の承認が必要な Organization に属している場合など）。
+**Settings → Git integrations → GitHub → Manage** を開くと Lody GitHub App のインストール画面が開きます。Lody にアクセスを許可するリポジトリを選択して保存してください。
 
-最も簡単な対処方法は、認証を最初からやり直すことです。
+</Step>
+<Step>
 
-1. [github.com/settings/installations](https://github.com/settings/installations)（個人用リポジトリの場合）、または Organization の **Settings → GitHub Apps → Lody → Configure** ページを開きます。
-2. **Lody** GitHub App をアンインストールします。
-3. Lody に戻り、**Settings → Projects → GitHub connection → Manage** を開いてアプリを再インストールします。この際、Lody にアクセスさせたいすべてのリポジトリを選択してください。
+### 2. ワークスペースにリポジトリを追加する
 
-再インストールが完了したら GitHub connection ページに戻ります。リポジトリが一覧に表示され、ワークスペースに追加できるようになります。
+Lody に戻ると、認可済みリポジトリが **Authorized Repositories** に表示されます。このワークスペースで必要なリポジトリを追加します。
 
-## 個人の GitHub アカウント連携
+1 つのリポジトリを複数の Lody ワークスペースで共有できます。GitHub App で一度認可すれば、他のワークスペースからも再インストールなしで追加可能です。
 
-GitHub App のインストールによって Lody にリポジトリへのアクセス権が付与されます。個人のアカウント連携はそれとは別の任意設定であり、PR のコメント投稿、レビュー操作、マージをご自身の GitHub ユーザー名義で実行したい場合にのみ有効にします。利用するには、**Settings** -> **Projects** -> **GitHub connection** で **Act as you for PRs, comments, and merges** をオンにし、ご自身の GitHub アカウントを認証してください。
+</Step>
+</Steps>
 
-認証が完了すると、GitHub connection ページに連携済みの GitHub アカウントが表示されます。これによって Lody がアクセスできるリポジトリが変わるわけではなく、リポジトリへのアクセス権は引き続き GitHub App のインストール設定に基づきます。Lody に再びワークスペースの GitHub App 名義のみを使わせたい場合は、後からいつでもこのオプションをオフに戻せます。
+### リポジトリが表示されない場合の対処
 
-## 会話で使用するリポジトリの選択
+想定していたリポジトリが Lody に出てこない場合（セットアップ時に選択し忘れた、または組織管理者の承認が必要な場合など）は、次を確認してください。
 
-ホームページのコンポーザー左上にあるリポジトリセレクターから、ワークスペースに追加済みのリポジトリを選択します。すると Lody にそのリポジトリのブランチ一覧が表示され、作業を開始するブランチを選べるようになります。
+1. [github.com/settings/installations](https://github.com/settings/installations)（個人アカウント）または組織の **Settings → GitHub Apps → Lody → Configure** を開きます。
+2. **Repository access** で不足しているリポジトリを追加して **Save** をクリックします（組織管理者の承認待ちの場合は承認を待ちます）。
+3. Lody の **Settings → Git integrations → GitHub** に戻り、一覧を更新します。
+
+<Callout type="warn" title="不要に GitHub App をアンインストールしないでください">
+  Lody GitHub App のアンインストールと再インストールは最終手段にしてください。アンインストールすると、そのインストールを共有している**すべての** Lody ワークスペースでリポジトリ認可が取り消され、再認可が必要になります。
+</Callout>
+
+## 個人 GitHub アイデンティティと Git コミットアイデンティティ
+
+Lody はリポジトリへのアクセス権、GitHub 操作の実行者、Git コミット作成者を分離しているため、認証情報を漏らすことなくチームで安全に協業できます。
+
+- **個人 GitHub アイデンティティ（`Act as you`）：** Lody が到達できるリポジトリの範囲は GitHub App インストールが制御します。**Create PR**、レビューコメント、承認、マージをアプリ名義ではなく自分の GitHub アカウント名義で行いたい場合は、**Settings → Git integrations → GitHub** で **Act as you** をオンにし、ご自身の GitHub アカウントを認可してください。他のワークスペースメンバーがあなたの個人トークンを引き継ぐことはありません。
+- **メンバーごとの Git コミットアイデンティティ（`lody git-identity`）：** 特にチーム共有マシン上で、セッションの Git 作成者 / コミッター名とメールアドレスをどの値にするか制御できます。CLI の `lody git-identity` で確認・設定してください。
+
+```bash
+# 個人マシンと共有マシンで有効な Git アイデンティティを確認
+lody git-identity show
+
+# auto（デフォルト）、account、github-noreply、custom から選択
+lody git-identity set --mode github-noreply
+lody git-identity set --mode custom --name "Jane Doe" --email "jane@example.com"
+
+# ワークスペースのデフォルトに戻す
+lody git-identity reset
+```
+
+## リポジトリ、Issue、PR から開始する
+
+ホームのコンポーザーで任意のワークスペースリポジトリとベースブランチを選択します。セッションを開始すると、選択したマシン上で共有リポジトリがクローンまたは更新され、専用ブランチ上に独立した [Worktree](/ja/docs/worktrees) が作成されます。
 
 <GithubRepoPickerPreview locale="ja" />
 
-会話を作成すると、Lody は CLI マシン上でリポジトリをクローンして初期化し、選択したブランチから新しい [Worktree](/ja/docs/worktrees) を作成します。各会話はそれぞれ独立したブランチ上で実行されるため、他の会話に影響を与えることはありません。
-
-## Issue または Pull Request から開始する
-
-ホームページでリポジトリを選択した後、`@` を入力してメンションメニューを開き、**Issues** または **Pull Requests** を選択すると、現在のリポジトリの項目をメンションできます。
+リポジトリを選択した状態でコンポーザーに `@` を入力し、**Issues** または **Pull Requests** を選ぶと、`#<number>` 形式でコンテキストをプロンプトへ直接挿入できます（例：`Fix #12` や `Review the implementation in #56`）。
 
 <MentionPreview locale="ja" kind="issue" />
 
-上下の矢印キーで項目を選び、Enter キーを押して確定します。Lody は選択した項目を `#<number>` としてコンポーザーに挿入し、そのコンテキストをプロンプトに組み込むため、エージェントは `Fix #12` や `Review the implementation in #56` のようなタスクを処理できます。
+## PR 作成、PR レビュー、CI 同期、Commit & Push
 
-## PR ステータスと CI の同期
+<SessionActionSpotlightPreview locale="ja" target="create-pr" />
 
-セッションが GitHub PR にリンクされると、Lody のセッション UI 上に PR 番号、open/closed/merged ステータス、および CI の状態が表示されます。実行中、成功、失敗といったチェック結果も Lody 内で更新されるため、ブランチの準備ができているかを確認するたびに GitHub へ切り替える必要はありません。
+- **Create PR：** ブランチにコミットができたら、セッションアクションバーの **Create PR** を使用します。すでに GitHub PR が存在するブランチで作業している場合、Lody が自動で検出して紐付けます。
+- **アプリ内 PR レビューパネル：** 紐付けられたセッション上部の PR バッジ、またはチャットメッセージ・PR 説明文・コメント・Markdown プレビュー内の任意の GitHub PR リンクをクリックすると、タイトル、説明、コミット、差分、ライブ CI チェック、レビューを Lody 内でそのまま確認できます。別リポジトリの PR リンクを開いた場合、現在のセッションには紐付けずに閲覧だけ行えます。
+- **PR ライフサイクル操作：** ドラフトを **Ready for review** に変更したり、条件を満たした PR を Lody から直接マージしたり、マージ後にリモートブランチを削除したりできます。
+- **Commit & Push と Fix PR Comments：** PR に紐づくセッションでエージェントのターンが終わると、Lody は未コミット変更や未プッシュコミットを検出します。ワンクリックで **Commit & Push** を実行したり、**Fix PR Comments** をクリックして未解決のレビュー指摘をエージェントへ送ったりできます。
 
-すでに PR が存在するブランチで作業を続けた場合も、Lody がその PR を自動的に検出し、セッションへ紐づけようとします。
+## GitHub Merge Queue と Auto Delivery
 
-## Lody からの PR 操作
-
-リンクされたセッションの上部にある PR バッジをクリックすると、PR パネルが開きます。このパネルから、Lody を離れることなく PR のタイトル、説明文、ブランチ、CI、コメント、レビューを確認できます。
-
-ドラフト PR の場合は、PR パネルに **Ready for review** アクションが表示されます。PR の準備が整いマージ可能な状態になれば、Lody 上からそのままマージでき、GitHub 側にブランチが残っている場合はマージ後にブランチを削除することも可能です。
-
-## PR セッションでのコミットとプッシュ
-
-PR にリンクされた GitHub ベースのセッションでは、エージェントのターンが終了するたびに Lody がワークスペースを確認します。未コミットの変更やまだプッシュされていないローカルコミットがある場合、Lody はエージェントに対してそれらをコミットして PR ブランチへプッシュするよう依頼できます。
-
-セッション UI から手動で **Commit & Push** を実行したり、レビューコメントへの対応がさらに必要な場合に **Fix PR Comments** を使用したりすることも可能です。
+- **GitHub Merge Queue：** Merge Queue が有効なリポジトリでは、Lody がセッションとサイドバーにキュー投入中のステータスを表示し、ブランチ保護をバイパスすることなくリポジトリ設定済みのマージキュー方式で準備完了の PR を投入します。
+- **Auto Delivery：** セッション単位で **Auto Delivery** をオンにすると、ドラフト PR の Ready 化、失敗した CI や Merge Queue チェックの診断・修復、マージコンフリクトの解消、マージまでの進行を Lody が自動で担います。トリガーや安全制御の詳細は[オートメーション](/ja/docs/automations)をご覧ください。
 
 ## レビューコメントの同期
 
-[Diff Comments](/ja/docs/diff-comments) では、PR にリンクされたセッションで **Sync to GitHub** を有効にすることで、新しい行コメントを GitHub へ公開できます。
+[Diff Viewer と行コメント](/ja/docs/diff-viewer)では、PR に紐づくセッションで **Sync to GitHub** をオンにすると、インラインのレビューコメントを GitHub へ直接投稿できます。既存の GitHub PR レビュースレッドも差分上にインライン表示されるため、フィードバックの確認、GitHub への返信、エージェントへの修正依頼を同じ画面で完結できます。
 
-また、既存の GitHub PR レビューの行コメントも Lody の差分ビューに表示され、Lody から送信した返信は GitHub に投稿されます。これにより、コードレビュー、変更内容の確認、エージェントによる後続作業を 1 か所にまとめることができます。
+## よくある質問
+
+### 「Act as you」をオンにすると、Lody がアクセスできるリポジトリが増えますか？
+
+いいえ。リポジトリへのアクセス範囲は Lody GitHub App のインストール設定のみで厳格に制御されます。**Act as you** が切り替えるのは、あなた自身が行う PR 作成、コメント、レビュー、マージの GitHub ユーザー名義だけです。
+
+### 共有マシンで、チームメンバーが自分の個人 GitHub 認可を使ってしまうことはありますか？
+
+いいえ。個人 GitHub トークンはあなた自身の操作にのみ厳密にスコープ制限されており、他のワークスペースメンバーがあなたの認証情報を引き継ぐことはありません。
+
+### Manage をクリックして設定したのに、リポジトリが表示されないのはなぜですか？
+
+まず GitHub 側の Lody GitHub App 設定画面で **Repository access** を確認してください。GitHub Organization に属するリポジトリの場合、Lody に表示される前に組織オーナーによるインストール承認が必要なことがあります。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/automations" title="オートメーションと Auto Delivery">
+    CI 失敗の自動修復、Merge Queue チェック、ドラフトからマージまでの PR 進行を自動化します。
+  </Card>
+  <Card href="/ja/docs/diff-viewer" title="Diff Viewer と行コメント">
+    ラウンド差分をレビューし、インラインコメントを GitHub PR と直接同期します。
+  </Card>
+  <Card href="/ja/docs/worktrees" title="Worktree">
+    GitHub セッションごとに実行されるセットアップ・クリーンアップスクリプトを構成します。
+  </Card>
+  <Card href="/ja/docs/gitlab" title="GitLab 連携">
+    マシン単位で gitlab.com やセルフホスト GitLab インスタンスを接続します。
+  </Card>
+</Cards>

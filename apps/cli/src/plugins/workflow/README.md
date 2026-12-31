@@ -2,7 +2,7 @@
 
 [中文](README.zh.md)
 
-The daemon accepts only definitions explicitly registered in [`internal/index.ts`](../internal/index.ts). Registration is bundled with Lody; catalog files retain enablement, configuration and grants, not executable-source authority. There is no third-party compiler, package installer, dynamic machine entrypoint or extension worker. Built-ins default to disabled. The production registry currently contains no machine extension definitions.
+The daemon accepts only definitions explicitly registered in [`internal/index.ts`](../internal/index.ts). Registration is bundled with Lody; catalog files retain enablement, configuration and grants, not executable-source authority. There is no third-party compiler, package installer, dynamic machine entrypoint or extension worker. Built-ins default to disabled. The production registry currently contains one machine extension definition, `instabox`.
 
 [`plugin-registry.ts`](plugin-registry.ts) publishes enabled Roles, Skills and managed ACP provider references under `plugin:<plugin-id>:<contribution-id>`. Role prompts and Skill Markdown come from the registered definition, not manifest file paths. Disabling an extension removes its contributions and closes its workflow children. Configuration and stored business state survive disable/re-enable.
 

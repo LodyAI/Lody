@@ -1,6 +1,8 @@
 import type { Meta, StoryObj } from '@storybook/react';
 import { useEffect, useState } from 'react';
 import { GenuiCapabilitiesContext } from '@/components/ai-gui/genui/genui-capabilities-context';
+import { createGenuiHtmlActiveRegistry } from '@/components/ai-gui/genui/genui-html-document';
+import { GenuiHtmlSurface } from '@/components/ai-gui/genui/genui-html-surface';
 import { GenuiSurface } from '@/components/ai-gui/genui/genui-surface';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 
@@ -31,6 +33,51 @@ const interactive = `{@state const [value, setValue] = useState(65)}
 
 export const Interactive: Story = {
   args: { code: interactive },
+};
+
+const workbench = `const PLANS = [
+  { value: 'starter', label: 'Starter', price: 24 },
+  { value: 'pro', label: 'Pro', price: 68 },
+  { value: 'scale', label: 'Scale', price: 180 },
+]
+const [plan, setPlan] = useState('pro')
+const [seats, setSeats] = useState(8)
+const [annual, setAnnual] = useState(true)
+const active = PLANS.find((p) => p.value === plan) ?? PLANS[0]
+const months = annual ? 10 : 12
+const annualTotal = active.price * months * seats
+const comparison = PLANS.map((p) => ({ name: p.label, cost: p.price * months * seats }))
+
+<Card title="Team Capacity & Cost Estimator" subtitle="Derived values, controls, chart, and interactive table.">
+  <Column gap={12}>
+    <Row justify="between" align="center">
+      <SegmentedControl value={plan} onChange={setPlan} options={PLANS} />
+      <Badge tone={annual ? 'success' : 'neutral'}>{annual ? '2 months free' : 'Monthly'}</Badge>
+    </Row>
+    <Slider label="Seats" value={seats} min={1} max={50} onChange={setSeats} />
+    <Switch checked={annual} onChange={setAnnual}>Annual billing</Switch>
+    <Grid cols={2} gap={12}>
+      <Stat label="Annual Total" value={\`$\${annualTotal.toLocaleString()}\`} tone="accent" />
+      <Stat label="Per Seat / mo" value={\`$\${Math.round(annualTotal / 12 / seats)}\`} caption={\`\${seats} seats · \${active.label}\`} />
+    </Grid>
+    <Chart type="bar" xKey="name" series={[{ dataKey: 'cost', label: 'Annual Cost', valuePrefix: '$' }]} data={comparison} />
+    <Table compact>
+      <Table:Row header>
+        <Table:Cell>Tier</Table:Cell>
+        <Table:Cell align="end">Annual</Table:Cell>
+      </Table:Row>
+      {PLANS.map((p) => (
+        <Table:Row key={p.value} selected={p.value === plan} onClick={() => setPlan(p.value)}>
+          <Table:Cell><Text weight="medium">{p.label}</Text></Table:Cell>
+          <Table:Cell align="end"><Text tabular>$\${(p.price * months * seats).toLocaleString()}</Text></Table:Cell>
+        </Table:Row>
+      ))}
+    </Table>
+  </Column>
+</Card>`;
+
+export const InteractiveWorkbench: Story = {
+  args: { code: workbench },
 };
 
 export const Broken: Story = {
@@ -389,4 +436,32 @@ const inlineTableVisualsDoc = `普通 Markdown 表格中直接内嵌 \`Mock\`、
 export const InlineTableVisuals: Story = {
   args: { code: inlineTableVisualsDoc },
   render: () => <MarkdownRenderer text={inlineTableVisualsDoc} />,
+};
+
+/** Widgets that size themselves from the viewport, and ones that are shorter than the default. */
+const htmlSizingDocs = [
+  '<title>Short</title><div style="height:150px">Short content</div>',
+  '<title>Full height stage</title><header style="height:40px">Title</header><main style="height:100vh">Stage</main>',
+  '<title>Padded page</title><style>body{padding:16px}main{min-height:100dvh}</style><main>Page</main>',
+  '<title>Percentage height</title><style>html,body{height:100%}</style><header style="height:40px">Title</header><main style="height:100%">Stage</main>',
+  '<title>Window canvas</title><canvas id="c"></canvas><script>const fit = () => { c.height = innerHeight; }; fit(); addEventListener("resize", fit);</script>',
+  '<title>Fixed canvas</title><canvas style="position:fixed;inset:0"></canvas>',
+  '<title>Collapsible</title><button onclick="d.hidden = !d.hidden">Details</button><div id="d" style="height:500px">Details</div>',
+];
+const htmlSizingRegistry = createGenuiHtmlActiveRegistry(htmlSizingDocs.length);
+
+export const HtmlSizing: Story = {
+  args: { code: '' },
+  render: () => (
+    <>
+      {htmlSizingDocs.map((code) => (
+        <GenuiHtmlSurface
+          key={code}
+          code={code}
+          supportOverride="automatic"
+          registry={htmlSizingRegistry}
+        />
+      ))}
+    </>
+  ),
 };

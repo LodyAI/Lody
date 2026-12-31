@@ -181,34 +181,38 @@ function PhoneFrame({ tab, children }: { tab: SettingsTabId | 'list'; children: 
     <StoryProviders>
       {/* The mobile settings route always renders the mobile layout. */}
       <ForceMobileLayoutProvider force>
-        <PhoneFrameBody tab={tab}>{children}</PhoneFrameBody>
+        <RoutedStory initialPath={tab === 'list' ? '/lody/settings' : '/'}>
+          <PhoneFrameContent tab={tab}>{children}</PhoneFrameContent>
+        </RoutedStory>
       </ForceMobileLayoutProvider>
     </StoryProviders>
   );
 }
 
-function PhoneFrameBody({ tab, children }: { tab: SettingsTabId | 'list'; children: ReactNode }) {
+function PhoneFrameContent({
+  tab,
+  children,
+}: {
+  tab: SettingsTabId | 'list';
+  children: ReactNode;
+}) {
   const { t } = useTranslation();
   const config = SETTINGS_TAB_CONFIGS.find((candidate) => candidate.id === tab);
   const title = tab === 'list' || !config ? t('settings.title') : t(config.labelKey);
   return (
-    <>
-      <RoutedStory initialPath={tab === 'list' ? '/lody/settings' : '/'}>
-        <div {...stylex.props(storyViewport.canvas)}>
-          <div {...stylex.props(phoneFrame.frame)}>
-            <MobileSettingsLayout
-              title={title}
-              isNativeApp={false}
-              isMachineDetail={false}
-              isAgentConfigTab={false}
-              onBack={fn()}
-            >
-              {children}
-            </MobileSettingsLayout>
-          </div>
-        </div>
-      </RoutedStory>
-    </>
+    <div {...stylex.props(storyViewport.canvas)}>
+      <div {...stylex.props(phoneFrame.frame)}>
+        <MobileSettingsLayout
+          title={title}
+          isNativeApp={false}
+          isMachineDetail={false}
+          isAgentConfigTab={false}
+          onBack={fn()}
+        >
+          {children}
+        </MobileSettingsLayout>
+      </div>
+    </div>
   );
 }
 
@@ -358,8 +362,10 @@ const storyInvitations = [
 function WorkspaceSettingsStory({
   showJoinRequests = false,
   surface = 'workspace',
+  loading = false,
 }: {
   showJoinRequests?: boolean;
+  loading?: boolean;
   surface?: 'workspace' | 'members';
 }) {
   return (
@@ -371,10 +377,11 @@ function WorkspaceSettingsStory({
           ? { ...storyOrganization, name: 'Riverstone Research Workspace' }
           : storyOrganization
       }
+      loading={loading}
       role="owner"
-      hasAdminPermission
-      members={storyMembers}
-      pendingInvitations={showJoinRequests ? [] : storyInvitations}
+      hasAdminPermission={!loading}
+      members={loading ? [] : storyMembers}
+      pendingInvitations={showJoinRequests || loading ? [] : storyInvitations}
       onSignOut={fn()}
       onInviteMember={async () => null}
       onRemoveMember={asyncNoop}
@@ -399,6 +406,16 @@ function WorkspaceSettingsStory({
 /** Workspace General: name/logo, sharing and export, danger zone. */
 export const Workspace: Story = {
   args: { tab: 'workspace', children: <WorkspaceSettingsStory /> },
+};
+
+/** General before the workspace has answered: names stand, values hold their place. */
+export const WorkspaceLoading: Story = {
+  args: { tab: 'workspace', children: <WorkspaceSettingsStory loading /> },
+};
+
+/** Members before the workspace has answered. */
+export const MembersLoading: Story = {
+  args: { tab: 'people', children: <WorkspaceSettingsStory surface="members" loading /> },
 };
 
 /** Members: the member list, invitations and the invite action. */

@@ -1,11 +1,12 @@
 import { ProtocolError, INVALID_PARAMS, type McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { automationSkill } from './automations';
+import { connectorsSkill } from './connectors';
 import { genuiSkill } from './genui';
 import { lodySkill } from './lody';
 import { skillEntrySchema } from './catalog';
 
-const bundles = [automationSkill, genuiSkill, lodySkill];
+const bundles = [automationSkill, connectorsSkill, genuiSkill, lodySkill];
 const cache = { resultType: 'complete' as const, ttlMs: 300_000, cacheScope: 'public' as const };
 const cacheSchema = z.object({
   resultType: z.literal('complete'),
@@ -14,7 +15,7 @@ const cacheSchema = z.object({
 });
 const metadata = z.record(z.string(), z.json()).optional();
 export const LODY_SKILL_INSTRUCTIONS =
-  'Skills are available on this MCP server: skill://lody-automations/SKILL.md for automation guidance, skill://genui/SKILL.md for authoring visual and interactive `genui` surfaces (KPIs, charts, timelines, flows, wireframes, inline table visuals, and stateful controls), skill://lody/SKILL.md for answering questions about using, configuring, or troubleshooting Lody.';
+  'Skills are available on this MCP server: skill://lody-automations/SKILL.md for automation guidance, skill://lody-connectors/SKILL.md for step-by-step connector setup and troubleshooting (Feishu, Discord, GitHub, and registered plugins), skill://genui/SKILL.md for authoring interactive `genui` tools and visual explainers (derived calculators, sliders, segmented controls, filterable tables, bar/line/pie charts, KPIs, timelines, flows, wireframes, and inline Markdown visuals), skill://lody/SKILL.md for answering questions about using, configuring, or troubleshooting Lody.';
 
 /** Skill manifests and resource reads share the same immutable bundle. */
 export function registerLodySkills(server: McpServer): void {

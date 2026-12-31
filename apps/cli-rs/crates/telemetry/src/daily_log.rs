@@ -1,11 +1,12 @@
 use crate::redact::{redact_log_text, sanitize_log_field};
 use chrono::{DateTime, Local, Utc};
 use flate2::Compression;
+use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use parking_lot::Mutex;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -652,4 +653,89 @@ where
         let mut writer = self.writer.lock();
         drop(writer.write_all(line.as_bytes()));
     }
+}
+
+pub fn read_gunzip_bounded(bytes: &[u8], max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut decoder = GzDecoder::new(bytes).take(max_bytes.saturating_add(1) as u64);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "gzip payload exceeds size limit",
+        ));
+    }
+    Ok(out)
+}
+
+pub fn collect_bug_report_logs(
+    log_dir: &Path,
+    now_epoch_ms: i64,
+    max_bytes_per_day: usize,
+) -> Vec<(String, String, bool)> {
+    const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+    let Ok(entries) = fs::read_dir(log_dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        let Some((date, index, compressed)) = parse_daily_log_name(&name) else {
+            continue;
+        };
+        let path = entry.path();
+        let mtime = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(UNIX_EPOCH);
+        files.push((date, index, compressed, mtime, name, path));
+    }
+    let dates = [
+        format_local_log_date(now_epoch_ms.saturating_sub(86_400_000)),
+        format_local_log_date(now_epoch_ms),
+    ];
+    let mut parts = Vec::new();
+    for day in dates {
+        let mut day_files: Vec<_> = files.iter().filter(|f| f.0 == day).collect();
+        day_files.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| b.3.cmp(&a.3))
+        });
+        let mut day_parts = Vec::new();
+        let mut remaining = max_bytes_per_day;
+        for f in day_files {
+            if remaining == 0 {
+                break;
+            }
+            let Ok(raw_bytes) = fs::read(&f.5) else {
+                continue;
+            };
+            let content_bytes = if f.2 {
+                let Ok(decoded) = read_gunzip_bounded(&raw_bytes, MAX_ARCHIVE_BYTES) else {
+                    continue;
+                };
+                decoded
+            } else {
+                raw_bytes
+            };
+            let (slice, truncated) = if content_bytes.len() <= remaining {
+                (&content_bytes[..], false)
+            } else {
+                (&content_bytes[content_bytes.len() - remaining..], true)
+            };
+            let text = String::from_utf8_lossy(slice).into_owned();
+            remaining = remaining.saturating_sub(text.len());
+            day_parts.push((f.4.clone(), text, truncated));
+        }
+        day_parts.reverse();
+        parts.extend(day_parts);
+    }
+    parts
 }

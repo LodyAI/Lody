@@ -10,7 +10,7 @@
     "./indexeddb": "./src/indexeddb.ts"
   },
   "scripts": {
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsrs --noEmit --fast",
     "test": "vitest run",
     "format": "oxfmt 'src/**/*.ts' 'test/**/*.ts'"
   },

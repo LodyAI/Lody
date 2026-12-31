@@ -1,14 +1,10 @@
 use super::*;
-use crate::{DaemonDependencies, DaemonRuntime, SystemClock, SystemIdGenerator};
-use lody_app::{CodeCollabEncodedTextPayload, MachineId, ProfileId, TurnId, UserId};
+use crate::test_support::NoopArtifacts;
+use crate::{DaemonDependencies, DaemonRuntime, SystemClock};
+use lody_app::{CodeCollabEncodedTextPayload, MachineId, ProfileId, UserId};
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmittedTurnInput, DataPlaneDelta,
-    DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, EpochKeyMaterial,
-    HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectRecord,
-    ManagedArtifactSource, PortError, PortErrorKind, ProjectStorePort, QueuedDraftItem,
-    SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-    UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, WorkspaceSecurityMode,
+    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, LocalProjectRecord,
+    ManagedArtifactSource, PortError, PortErrorKind, ProjectStorePort,
 };
 use lody_worktree::GitWorktreeManager;
 use parking_lot::Mutex;
@@ -168,141 +164,6 @@ impl ProjectStorePort for ScopedMemoryProjects {
     }
 }
 
-struct StubEngine;
-impl EnginePort for StubEngine {
-    fn is_connected(&self) -> bool {
-        true
-    }
-    fn read_workspace_security_mode(&self, _: &WorkspaceId) -> PortResult<WorkspaceSecurityMode> {
-        Ok(WorkspaceSecurityMode::Plaintext)
-    }
-    fn read_session_meta(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<SessionMetaSnapshot>> {
-        Ok(None)
-    }
-    fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-        Ok(())
-    }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
-    fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct NoopHistory;
-impl HistoryPort for NoopHistory {
-    fn backend_name(&self) -> &'static str {
-        "noop"
-    }
-    fn upsert_turn_record(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &HistoryTurnRecord,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    fn read_session_turns(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Vec<HistoryTurnRecord>> {
-        Ok(Vec::new())
-    }
-    fn is_user_turn_durable(&self, _: &WorkspaceId, _: &SessionId, _: &TurnId) -> PortResult<bool> {
-        Ok(true)
-    }
-}
-
-struct NoopInbox;
-impl InboxStorePort for NoopInbox {
-    fn store_name(&self) -> &'static str {
-        "noop"
-    }
-    fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
-        Ok(lody_ports::AdmissionVerdict::Admitted)
-    }
-    fn update_submission_stage(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: lody_ports::SubmissionStage,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    fn claim_next_runnable(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<AdmittedTurnInput>> {
-        Ok(None)
-    }
-    fn record_delegated_result(&self, _: &lody_ports::DelegatedResultRecord) -> PortResult<bool> {
-        Ok(true)
-    }
-    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct NoopArtifacts(ManagedArtifactSource);
-impl lody_ports::ArtifactRegistryPort for NoopArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &self.0
-    }
-    fn resolve_acp_launch_spec(
-        &self,
-        cfg: &lody_ports::AgentConfigRecord,
-        cwd: &Path,
-        _: Vec<lody_ports::McpServerMount>,
-    ) -> PortResult<AcpSpawnSpec> {
-        Ok(AcpSpawnSpec {
-            adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: cwd.to_path_buf(),
-            mcp_mounts: Vec::new(),
-            resume_session_id: None,
-            session_config: None,
-        })
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
-    }
-}
-
-struct NoopAcp;
-impl AcpLauncherPort for NoopAcp {
-    fn max_concurrent_starts(&self) -> usize {
-        2
-    }
-    fn launch_session(
-        &self,
-        _: &AcpSpawnSpec,
-        _: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
-    }
-}
-
 use lody_ports::{ClockPort, DiffStorePort, WorktreePort};
 pub(super) fn build_code_collab_test_runtime_with(
     data_dir: PathBuf,
@@ -316,32 +177,13 @@ pub(super) fn build_code_collab_test_runtime_with(
     let mid = MachineId("m_here".to_string());
     DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd,
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(NoopHistory),
-            inbox: Arc::new(NoopInbox),
             projects,
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store,
             artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(UnavailablePtyPort),
             worktree,
-            backend: None,
             clock,
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::test_support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )
@@ -800,15 +642,33 @@ fn v3_context_and_query_enforce_auth_revocation_context_paging_budgets_and_membe
                 "project",
                 json!({ "kind": "local", "localProjectId": "proj-a", "useWorktree": false }),
             ),
+        ]),
+    );
+    let member = |order: u32, project: &str, dir: &str| {
+        json!({
+            "o": order,
+            "access": "additional",
+            "src": { "kind": "local", "machineId": "m_here", "localProjectId": project },
+            "placement": { "kind": "root", "dir": dir },
+            "path": dir,
+            "base": "HEAD"
+        })
+    };
+    dp.metas.lock().insert(
+        ("ws_a".to_string(), "s_group".to_string()),
+        meta_map(vec![
+            ("machineId", json!("m_here")),
+            ("isArchived", json!(false)),
+            ("isDeleted", json!(false)),
             (
                 "projectRun",
                 json!({
+                    "id": "group1",
+                    "name": "Group",
+                    "root": "project-group-group1",
                     "members": {
-                        "docs": {
-                            "access": "additional",
-                            "src": { "kind": "local", "machineId": "m_here", "localProjectId": "proj-docs" },
-                            "placement": { "kind": "root", "dir": "docs" }
-                        }
+                        "docs": member(1, "proj-docs", "docs"),
+                        "app": member(2, "proj-a", "app")
                     }
                 }),
             ),
@@ -925,11 +785,19 @@ fn v3_context_and_query_enforce_auth_revocation_context_paging_budgets_and_membe
     ));
 
     // 3. member:<id> root works for registered member and rejects unknown member.
+    let group_ctx = CodeCollabCallContext {
+        caller: &local_caller,
+        workspace_id: &ws_a,
+        owner_session_id_hint: Some("s_group"),
+    };
     let member_dir = rpc
         .v3_query(
-            local_ctx,
+            group_ctx,
             &CodeCollabV3QueryRequest {
-                common: make_common("member:docs", None, None, None),
+                common: CodeCollabV3CommonParams {
+                    session_id: "s_group".to_string(),
+                    ..make_common("member:docs", None, None, None)
+                },
                 kind: CodeCollabV3QueryKind::Dir {
                     path: "".to_string(),
                 },
@@ -949,9 +817,12 @@ fn v3_context_and_query_enforce_auth_revocation_context_paging_budgets_and_membe
 
     let unknown_member = rpc
         .v3_query(
-            local_ctx,
+            group_ctx,
             &CodeCollabV3QueryRequest {
-                common: make_common("member:unknown", None, None, None),
+                common: CodeCollabV3CommonParams {
+                    session_id: "s_group".to_string(),
+                    ..make_common("member:unknown", None, None, None)
+                },
                 kind: CodeCollabV3QueryKind::Dir {
                     path: "".to_string(),
                 },

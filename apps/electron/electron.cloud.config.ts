@@ -67,8 +67,6 @@ function loadBuildEnv(buildMode: string): Record<string, string> {
     if (!env[key]?.trim()) throw new Error(`Cloud Electron requires ${key}`)
   }
   env.VITE_LODY_PLATFORM = 'cloud'
-  env.VITE_LODY_STREAMS_PILOT =
-    buildMode === 'production' && process.env.LODY_STREAMS_PILOT === '1' ? '1' : '0'
   const streamsWebSocket =
     process.env.LODY_LORO_STREAMS_WS_ENABLED ?? env.VITE_LORO_STREAMS_WS_ENABLED
   env.VITE_LORO_STREAMS_WS_ENABLED = isLoroStreamsWebSocketEnabled(undefined, streamsWebSocket)

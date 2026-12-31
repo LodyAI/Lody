@@ -404,7 +404,7 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
         { timeout: 30_000 }
       )
       .toBe(true)
-    await fixture.call('openController', {
+    const { sessionId: ctrlSessionId } = await fixture.call('openController', {
       name: 'd1',
       workspaceId,
       machineId: ownerMachineId,
@@ -413,18 +413,57 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
       localProjectId: projA.localProjectId,
       repoDir: projA.repoDir
     })
-    expect(
-      (await fixture.call('turn', { name: 'd1', prompt: 'controller ready' })).text
-    ).toBeTruthy()
+    const signControllerTurn = async (prompt: string) => {
+      const turnId = `t-${randomBytes(4).toString('hex')}`
+      const prepared = await ipc(page, 'e2ee.prepareDispatch', workspaceId, ownerMachineId, {
+        sessionId: ctrlSessionId,
+        userTurnId: turnId,
+        userId: accountId,
+        timestamp: new Date().toISOString(),
+        inputConfig: {
+          prompt,
+          cliType: 'custom',
+          agentType: 'scripted-acp',
+          modelId: 'v2-pro',
+          modeId: 'agent'
+        }
+      })
+      expect(prepared?.e2eeIntent).toBeTruthy()
+      return { turnId, e2eeIntent: prepared.e2eeIntent as string }
+    }
+    const runControllerTurn = async (prompt: string, timeoutMs?: number) => {
+      const signed = await signControllerTurn(prompt)
+      return fixture.call('turn', {
+        name: 'd1',
+        prompt,
+        ...signed,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {})
+      })
+    }
+    const runControllerMcp = async (
+      tool: string,
+      args: Record<string, unknown>,
+      timeoutMs?: number
+    ) => {
+      const prompt = `[SCRIPTED:MCP_CALL:lody:${tool}:${JSON.stringify(args)}]`
+      const signed = await signControllerTurn(prompt)
+      return fixture.call('mcp', {
+        name: 'd1',
+        tool,
+        args,
+        ...signed,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {})
+      })
+    }
+    expect((await runControllerTurn('controller ready')).text).toBeTruthy()
 
     const fileBytes = Buffer.from(`cross-machine-file ${fileCanary}\n`, 'utf8')
     const filePath = join(projA.repoDir, 'cross-machine.txt')
     await fixture.call('writeFile', { path: filePath, base64: fileBytes.toString('base64') })
     const createOp = `op-create-${randomBytes(4).toString('hex')}`
-    const create = await fixture.call('mcp', {
-      name: 'd1',
-      tool: 'lody_session_create',
-      args: {
+    const create = await runControllerMcp(
+      'lody_session_create',
+      {
         operationId: createOp,
         machineId: remoteMachineId,
         agentConfigId: projB.cfgId,
@@ -434,8 +473,8 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
         wait: true,
         timeoutSeconds: 30
       },
-      timeoutMs: 60_000
-    })
+      60_000
+    )
     log('create', create.raw.slice(0, 600))
     expect(create.raw.startsWith('accepted:')).toBe(true)
     const createItem = create.parsed?.completion?.value?.items?.[0]
@@ -452,37 +491,28 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
     })
 
     const chatOp = `op-chat-${randomBytes(4).toString('hex')}`
-    const chat = await fixture.call('mcp', {
-      name: 'd1',
-      tool: 'lody_session_chat',
-      args: { operationId: chatOp, sessionId: remoteSid, prompt: `[SCRIPTED:REPLY:${replyCanary}]` }
+    const chat = await runControllerMcp('lody_session_chat', {
+      operationId: chatOp,
+      sessionId: remoteSid,
+      prompt: `[SCRIPTED:REPLY:${replyCanary}]`
     })
     expect(chat.raw.startsWith('accepted:')).toBe(true)
     await expect
       .poll(
         async () =>
           JSON.stringify(
-            (
-              await fixture.call('mcp', {
-                name: 'd1',
-                tool: 'lody_session_history',
-                args: { sessionId: remoteSid, limit: 5 }
-              })
-            ).parsed
+            (await runControllerMcp('lody_session_history', { sessionId: remoteSid, limit: 5 }))
+              .parsed
           ).includes(replyCanary),
         { timeout: 40_000 }
       )
       .toBe(true)
 
     const rcptOp = `op-rcpt-${randomBytes(4).toString('hex')}`
-    const rcpt = await fixture.call('mcp', {
-      name: 'd1',
-      tool: 'lody_session_chat',
-      args: {
-        operationId: rcptOp,
-        sessionId: remoteSid,
-        prompt: `[SCRIPTED:REPLY:${receiptCanary}]`
-      }
+    const rcpt = await runControllerMcp('lody_session_chat', {
+      operationId: rcptOp,
+      sessionId: remoteSid,
+      prompt: `[SCRIPTED:REPLY:${receiptCanary}]`
     })
     expect(rcpt.raw.startsWith('accepted:')).toBe(true)
     await expect
@@ -525,27 +555,23 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
       isFailClosed: true
     })
     expect(d2Revoked.installedEpochs ?? []).not.toContain(epochBefore + 1)
-    const rotated = await fixture.call('turn', {
-      name: 'd1',
-      prompt: `[SCRIPTED:REPLY:${rotatedCanary}]`
-    })
+    const rotated = await runControllerTurn(`[SCRIPTED:REPLY:${rotatedCanary}]`)
     expect(rotated.text).toContain(rotatedCanary)
     expect((await doctorWs('d1'))?.writeGraceDeadlineMs ?? null).toBeNull()
-    const late = await fixture
-      .call('mcp', {
-        name: 'd1',
-        tool: 'lody_session_chat',
-        args: {
-          sessionId: remoteSid,
-          prompt: `[SCRIPTED:REPLY:${rotatedCanary}]`,
-          wait: true,
-          timeoutSeconds: 15
-        },
-        timeoutMs: 60_000
-      })
-      .catch((error: Error) => ({ raw: `error:${error.message}` }))
+    const late = await runControllerMcp(
+      'lody_session_chat',
+      {
+        sessionId: remoteSid,
+        prompt: `[SCRIPTED:REPLY:${rotatedCanary}]`,
+        wait: true,
+        timeoutSeconds: 15
+      },
+      60_000
+    ).catch((error: Error) => ({ raw: `error:${error.message}` }))
     log('late dispatch', JSON.stringify(late).slice(0, 400))
-    expect(JSON.stringify(late)).toContain('unknown or revoked signer device')
+    expect(late.raw.startsWith('rejected:')).toBe(true)
+    expect((late as any).parsed?.ok).toBe(false)
+    expect((late as any).parsed?.error?.code).toBe('TIMEOUT')
     expect(
       await fixture.call('scanMachine', { name: 'd2', labels: ['replyCanary', 'rotatedCanary'] })
     ).toEqual([])

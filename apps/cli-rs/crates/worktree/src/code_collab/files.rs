@@ -730,8 +730,9 @@ impl CodeCollabFilesPort for LocalCodeCollabFiles {
         root: &Path,
         rel_path: &str,
         require_digest: bool,
+        max_binary_bytes: u64,
     ) -> Result<lody_ports::CodeCollabV3FileInspection, lody_ports::CodeCollabV3ErrorCode> {
-        super::v3_files::v3_inspect_file(root, rel_path, require_digest)
+        super::v3_files::v3_inspect_file(root, rel_path, require_digest, max_binary_bytes)
     }
 
     fn v3_read_file_range(

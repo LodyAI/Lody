@@ -2,6 +2,7 @@ import { atom, type createStore } from 'jotai';
 import {
   buildStatusViewLayout,
   findFreshSessionPresenceState,
+  statusViewFollowers,
   statusViewSessionsFromMetas,
   statusViewVisibleChildIds,
   type LodyPresenceStateMap,
@@ -128,6 +129,7 @@ export function buildStatusViewSessionsWithPresence(
 /**
  * Counts visible sub-conversations under `sessionId` in the same Status view
  * partition (and how many of them are currently working) for Settle / Snooze.
+ * Those that follow the conversation into Later need no question there.
  */
 export function summarizeVisibleOpenedSubConversations(
   sessionId: SessionId,
@@ -137,12 +139,21 @@ export function summarizeVisibleOpenedSubConversations(
     targets?: readonly SessionMeta[];
     presenceStates: LodyPresenceStateMap;
     presenceNowMs: number;
+    action: 'settle' | 'snooze';
   }
 ): { count: number; workingCount: number } {
-  const { visibleState, targets, presenceStates, presenceNowMs } = options;
+  const { visibleState, targets, presenceStates, presenceNowMs, action } = options;
+  const askedAbout = (sessions: readonly StatusViewSession[], childIds: string[]) => {
+    if (action === 'settle') return childIds;
+    const { carried } = statusViewFollowers(sessions, nowMs);
+    return childIds.filter((id) => !carried.has(id));
+  };
   if (visibleState && visibleState.sessions.some((session) => session.id === sessionId)) {
     const layout = buildStatusViewLayout({ ...visibleState, nowMs });
-    const childIds = statusViewVisibleChildIds(layout, sessionId);
+    const childIds = askedAbout(
+      visibleState.sessions,
+      statusViewVisibleChildIds(layout, sessionId)
+    );
     if (childIds.length === 0) return { count: 0, workingCount: 0 };
     const byId = new Map(visibleState.sessions.map((session) => [session.id, session]));
     const workingCount = childIds.filter((id) => {
@@ -166,7 +177,7 @@ export function summarizeVisibleOpenedSubConversations(
     canManageSections: true,
     nowMs,
   });
-  const childIds = statusViewVisibleChildIds(layout, sessionId);
+  const childIds = askedAbout(sessions, statusViewVisibleChildIds(layout, sessionId));
   if (childIds.length === 0) return { count: 0, workingCount: 0 };
   const byId = new Map(sessions.map((session) => [session.id, session]));
   const workingCount = childIds.filter((id) => byId.get(id)?.isWorking === true).length;

@@ -51,7 +51,7 @@
     "./conversation": "./src/conversation/index.ts"
   },
   "scripts": {
-    "typecheck": "tsgo --noEmit -p tsconfig.json",
+    "typecheck": "tsrs --noEmit --fast -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "format": "oxfmt --config ../../.oxfmtrc.json 'src/**/*.{ts,tsx}' 'test/**/*.{ts,tsx}' vitest.config.ts",

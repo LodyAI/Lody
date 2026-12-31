@@ -16,7 +16,7 @@ full because the topic outgrew that index.
   not. `buildConversationOutline` runs at token rate, so memoize per message
   and clean only a bounded markdown prefix.
 - The rail is a page-level absolute portal outside the shrinking message area,
-  not a Virtua row or viewport child. It stays page-centred as the composer
+  not a conversation row or viewport child. It stays page-centred as the composer
   grows, pane-local in splits; never `position: fixed` or composer height. Blend
   magnification into resting widths so the pointer's tick stays longest; derive
   `RAIL_TRACK_WIDTH` from the peak.

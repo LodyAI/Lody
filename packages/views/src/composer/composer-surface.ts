@@ -87,14 +87,6 @@ export const composerSurface = stylex.create({
   /** The popup it opened is up: the pointer's fill stays. */
   triggerOpen: { backgroundColor: colors.hoverFill, color: colors.label },
   /**
-   * A trigger that explains why it cannot be used rather than being disabled:
-   * it stays focusable for its tooltip, and drops the pointer's fill.
-   */
-  triggerInert: {
-    backgroundColor: 'transparent',
-    color: colors.secondaryLabel,
-  },
-  /**
    * The narrow face: a square at the control height, so the plus, the model and
    * the mode buttons share one hit box. Every property restates its default,
    * because this style replaces the ones `trigger` set.

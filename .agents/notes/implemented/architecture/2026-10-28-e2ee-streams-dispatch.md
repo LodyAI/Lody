@@ -18,7 +18,7 @@ a loopback comparison is measured, while packaged two-device acceptance remains 
 
 The approved [foundations](../../../../specs/e2ee-foundations.md) define purpose
 8/9, strict machine resource encoding and the complete 1 MiB frame limit. The
-[pure body codecs](../../proposed/architecture/2026-10-28-e2ee-realtime-body-codecs.md)
+[pure body codecs](2026-10-28-e2ee-realtime-body-codecs.md)
 are integrated here; their pending wire-approval prerequisite is superseded by
 the approved foundations. No iroh channel is introduced.
 

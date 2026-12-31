@@ -64,6 +64,26 @@ await test('pageHead serializes JSON-LD scripts and does not noindex by default'
   );
 });
 
+await test('pageHead emits article published and modified timestamps when provided', () => {
+  const head = pageHead({
+    title: 'Guide | Lody',
+    path: '/blog/guides/switch-claude-code-codex-antigravity',
+    locale: 'en-US',
+    type: 'article',
+    publishedTime: '2026-12-24',
+    modifiedTime: '2026-12-28',
+  });
+  assert.equal(head.meta.find((entry) => entry.property === 'og:type')?.content, 'article');
+  assert.equal(
+    head.meta.find((entry) => entry.property === 'article:published_time')?.content,
+    '2026-12-24'
+  );
+  assert.equal(
+    head.meta.find((entry) => entry.property === 'article:modified_time')?.content,
+    '2026-12-28'
+  );
+});
+
 await test('pageHead falls back to the product description', () => {
   const head = pageHead({
     title: 'Introduction | Lody',
@@ -73,7 +93,7 @@ await test('pageHead falls back to the product description', () => {
   const description = head.meta.find((entry) => entry.name === 'description');
   assert.equal(
     description?.content,
-    'Lody is a team workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.'
+    'Lody is a workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.'
   );
 });
 
@@ -95,11 +115,17 @@ await test('versioned changelog metadata uses final directory URLs and og:locale
       { rel: 'canonical', href: canonical },
       ...SITE_LOCALES.map((altLocale) => ({
         rel: 'alternate',
-        hrefLang: localeCode(altLocale),
+        hrefLang: htmlLangForLocale(altLocale),
         href: `https://lody.ai${localizeSitePath(enPath, altLocale)}/`,
       })),
       { rel: 'alternate', hrefLang: 'x-default', href: `https://lody.ai${enPath}/` },
     ]);
+    assert.equal(
+      head.links.find(
+        (link) => link.href === `https://lody.ai${enPath}/` && link.rel === 'alternate'
+      )?.hrefLang,
+      'en'
+    );
     assert.equal(head.meta.find((entry) => entry.property === 'og:url')?.content, canonical);
     assert.equal(
       head.meta.find((entry) => entry.property === 'og:locale')?.content,
@@ -192,7 +218,10 @@ await test('landing SEO maps localized primary keywords, titles, descriptions, a
     const keywords = landingSeoKeywords(locale);
     const title = landingPageTitle(locale);
     const description = landingMetaDescription(locale);
-    const [jsonLd, website] = landingJsonLd(locale)['@graph'];
+    const graph = landingJsonLd(locale)['@graph'];
+    const jsonLd = graph.find((node) => node['@type'] === 'SoftwareApplication');
+    const website = graph.find((node) => node['@type'] === 'WebSite');
+    const organization = graph.find((node) => node['@type'] === 'Organization');
 
     assert.ok(title.startsWith('Lody'), `Landing title must lead with brand for ${locale}`);
     assert.equal(brandTitle(title), title, `Landing title must not double-brand for ${locale}`);
@@ -211,7 +240,30 @@ await test('landing SEO maps localized primary keywords, titles, descriptions, a
       assert.equal(website.url, 'https://lody.ai/');
       assert.equal(website.about['@id'], jsonLd['@id']);
     }
+    assert.equal(organization?.['@type'], 'Organization');
+    assert.equal(organization?.name, 'Lody');
+    assert.equal(organization?.url, 'https://lody.ai/');
+    assert.deepEqual(organization?.alternateName, ['Lody AI', 'LodyAI']);
+    assert.match(
+      String(organization?.disambiguatingDescription ?? ''),
+      /AI coding agents.*ice cream/iu
+    );
+    assert.ok(Array.isArray(organization?.sameAs));
+    for (const url of [
+      'https://github.com/LodyAI/Lody',
+      'https://www.npmjs.com/package/lody',
+      'https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528',
+      'https://x.com/lody_ai',
+      'https://agentclientprotocol.com/clients',
+    ]) {
+      assert.ok(
+        organization.sameAs.includes(url),
+        `Organization sameAs for ${locale} must include ${url}`
+      );
+    }
     assert.equal(jsonLd['@type'], 'SoftwareApplication');
+    assert.equal(jsonLd.codeRepository, 'https://github.com/LodyAI/Lody');
+    assert.equal(jsonLd.license, 'https://www.apache.org/licenses/LICENSE-2.0');
     assert.equal(jsonLd.inLanguage, localeCode(locale));
     assert.equal(jsonLd.description, description);
     assert.equal(jsonLd.url, `https://lody.ai${localePrefix(locale)}/`);

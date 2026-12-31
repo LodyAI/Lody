@@ -4,6 +4,7 @@ import {
   documentOwnsPageStylesheet,
   finalizePrerenderHtml,
   legacyPageRedirects,
+  retiredDocRedirects,
   injectLandingFirstPaintStyle,
   isCriticalModulePreloadHref,
   isLandingDocument,
@@ -195,4 +196,24 @@ test('legacy HTML links go directly to the matching language without redirecting
     '/changelog/v1',
   ]);
   assert.equal(rules, '/download.html /download/ 301\n/zh/docs/github.html /zh/docs/github/ 301\n');
+});
+
+test('retired docs redirect their published directory URLs and legacy links to the same localized page', () => {
+  const rules = retiredDocRedirects();
+  const lines = rules.trimEnd().split('\n');
+  const sources = lines.map((rule) => rule.split(' ')[0]);
+  assert.equal(new Set(sources).size, lines.length, 'every redirect source must be unique');
+  for (const prefix of ['', '/zh', '/zh-hant', '/ja', '/ko', '/es', '/fr', '/ru']) {
+    for (const suffix of ['', '/', '.html']) {
+      const from = `${prefix}/docs/encrypted-workspaces${suffix}`;
+      assert.ok(lines.includes(`${from} ${prefix}/docs/team/ 301`), from);
+    }
+  }
+  assert.match(rules, /^\/docs\/quota \/docs\/usage-and-quota\/ 301$/mu);
+  assert.match(rules, /^\/docs\/quota\.html \/docs\/usage-and-quota\/ 301$/mu);
+  assert.match(rules, /^\/zh\/docs\/cli-runtimes \/zh\/docs\/ai-providers\/ 301$/mu);
+  assert.match(rules, /^\/zh\/docs\/copy-md \/zh\/docs\/session\/ 301$/mu);
+  assert.match(rules, /^\/docs\/lody-agent \/docs\/ai-providers\/ 301$/mu);
+  assert.match(rules, /^\/docs\/cloud-machine \/docs\/machines\/ 301$/mu);
+  assert.match(rules, /^\/zh\/docs\/encrypted-workspaces-ledger \/zh\/docs\/team\/ 301$/mu);
 });

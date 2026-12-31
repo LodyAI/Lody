@@ -29,12 +29,7 @@ import { Tabs } from '@lody/ui/tabs';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { PulseCopy } from './copy';
-import {
-  buildSessionTrace,
-  formatClockTime,
-  formatDurationCompact,
-  type TraceStep,
-} from './model';
+import { buildSessionTrace, formatClockTime, formatDurationCompact, type TraceStep } from './model';
 
 const styles = stylex.create({
   root: {
@@ -478,8 +473,9 @@ export function TraceInspector({
         turns,
         childSessions,
         nowMs,
+        labels: copy.modelLabels,
       }),
-    [childSessions, nowMs, summary, turns]
+    [childSessions, copy.modelLabels, nowMs, summary, turns]
   );
 
   const visibleSteps = useMemo(() => {
@@ -499,7 +495,8 @@ export function TraceInspector({
   }, [selectedStepId, visibleSteps]);
 
   const selectedStep: TraceStep | undefined = useMemo(
-    () => visibleSteps.find((s) => s.id === selectedStepId) ?? visibleSteps[visibleSteps.length - 1],
+    () =>
+      visibleSteps.find((s) => s.id === selectedStepId) ?? visibleSteps[visibleSteps.length - 1],
     [selectedStepId, visibleSteps]
   );
 
@@ -522,22 +519,25 @@ export function TraceInspector({
 
   const statusText =
     summary?.status === 'waiting'
-      ? copy.activeFleet.waitingBadge(
-          summary.awaitingUserSince
-            ? formatDurationCompact(Math.max(0, nowMs - summary.awaitingUserSince))
-            : ''
-        ).trim()
+      ? copy.activeFleet
+          .waitingBadge(
+            summary.awaitingUserSince
+              ? formatDurationCompact(Math.max(0, nowMs - summary.awaitingUserSince))
+              : ''
+          )
+          .trim()
       : summary?.status === 'busy'
         ? copy.activeFleet.runningBadge
-        : summary?.lastModel?.name || summary?.lastModel?.modelId || summary?.agentType || 'Idle';
+        : summary?.lastModel?.name ||
+          summary?.lastModel?.modelId ||
+          summary?.agentType ||
+          copy.trace.idleBadge;
 
   return (
     <div {...stylex.props(styles.root)} data-testid="pulse-trace-inspector">
       <div {...stylex.props(styles.headerRow)}>
         <div {...stylex.props(styles.titleGroup)}>
-          {summary?.title ? (
-            <h3 {...stylex.props(styles.sessionTitle)}>{summary.title}</h3>
-          ) : null}
+          {summary?.title ? <h3 {...stylex.props(styles.sessionTitle)}>{summary.title}</h3> : null}
           <div {...stylex.props(styles.metaLine)}>
             <Badge tone={statusTone}>{statusText}</Badge>
             <span>
@@ -565,11 +565,7 @@ export function TraceInspector({
         <Card.Header>
           <Card.Title as="h4">{copy.timeSplit.title}</Card.Title>
         </Card.Header>
-        <div
-          {...stylex.props(styles.splitTrack)}
-          role="img"
-          aria-label={copy.timeSplit.title}
-        >
+        <div {...stylex.props(styles.splitTrack)} role="img" aria-label={copy.timeSplit.title}>
           {trace.breakdown.toolsPct > 0 ? (
             <div
               {...stylex.props(styles.segTools)}
@@ -597,10 +593,7 @@ export function TraceInspector({
         </div>
         <div {...stylex.props(styles.legendGrid)}>
           <div {...stylex.props(styles.legendItem)}>
-            <span
-              {...stylex.props(styles.legendSwatch)}
-              style={{ backgroundColor: colors.gray }}
-            />
+            <span {...stylex.props(styles.legendSwatch)} style={{ backgroundColor: colors.gray }} />
             <span {...stylex.props(styles.legendLabel)}>{copy.timeSplit.tools}</span>
             <span>
               {trace.breakdown.toolsPct}% · {formatDurationCompact(trace.breakdown.toolsMs)}
@@ -712,7 +705,11 @@ export function TraceInspector({
               </div>
             ) : null}
 
-            <div {...stylex.props(styles.stepsList)} role="listbox" aria-label="Execution steps">
+            <div
+              {...stylex.props(styles.stepsList)}
+              role="listbox"
+              aria-label={copy.trace.stepsListLabel}
+            >
               {visibleSteps.map((step) => {
                 const isSelected = selectedStep?.id === step.id;
                 const Icon =
@@ -842,7 +839,10 @@ export function TraceInspector({
                             .then(() => lody.ui.toast(copy.trace.copied));
                         }}
                       >
-                        <Copy {...stylex.props(styles.badgeGlyph)} style={{ width: 12, height: 12 }} />
+                        <Copy
+                          {...stylex.props(styles.badgeGlyph)}
+                          style={{ width: 12, height: 12 }}
+                        />
                         {copy.trace.copyCommand}
                       </Button>
                     ) : null}

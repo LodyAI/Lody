@@ -42,11 +42,14 @@ export const text = stylex.defineVars({
   subheadlineLeading: 'calc(var(--ui-font-size, 14px) * 18 / 14)',
   bodySize: 'var(--ui-font-size, 14px)',
   bodyLeading: 'calc(var(--ui-font-size, 14px) * 20 / 14)',
+  calloutSize: 'calc(var(--ui-font-size, 14px) * 15 / 14)',
+  calloutLeading: 'calc(var(--ui-font-size, 14px) * 21 / 14)',
   headlineSize: 'calc(var(--ui-font-size, 14px) * 16 / 14)',
-  headlineLeading: 'calc(var(--ui-font-size, 14px) * 24 / 14)',
+  headlineLeading: 'calc(var(--ui-font-size, 14px) * 22 / 14)',
   titleSize: 'calc(var(--ui-font-size, 14px) * 18 / 14)',
   titleLeading: 'calc(var(--ui-font-size, 14px) * 24 / 14)',
   controlTracking: '-0.01em',
+  headingTracking: '-0.015em',
 });
 
 export const duration = stylex.defineVars({

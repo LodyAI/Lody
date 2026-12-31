@@ -4,6 +4,7 @@ import {
   isRequestUnavailable,
   requestFailureCode,
 } from '@/lib/e2ee-actionable-failure';
+import { useAtomValue } from 'jotai';
 import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -19,16 +20,19 @@ import { Check, ChevronDown, Copy, Server } from 'lucide-react';
 import { usePoll } from '@/hooks/use-poll';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
+import { rustDaemonDeveloperGateAtom } from '@/atoms/settings';
 import { Dialog } from '@/ui/dialog';
-type Runtime = Pick<
+type PairingMethods = Pick<
   E2eeWorkspaceRuntime,
   | 'beginRemoteMachinePairing'
   | 'inspectRemoteMachinePairing'
   | 'approveRemoteMachinePairing'
   | 'cancelRemoteMachinePairing'
 >;
-export type CompleteE2eeRemoteMachinePairingRuntime = {
-  [K in keyof Runtime]-?: NonNullable<Runtime[K]>;
+type StorageProbe = Partial<Pick<E2eeWorkspaceRuntime, 'contentStreamsToken'>>;
+type Runtime = PairingMethods & StorageProbe;
+export type CompleteE2eeRemoteMachinePairingRuntime = StorageProbe & {
+  [K in keyof PairingMethods]-?: NonNullable<PairingMethods[K]>;
 } & Pick<E2eeWorkspaceRuntime, 'managementState'>;
 type Preview = Awaited<ReturnType<NonNullable<Runtime['inspectRemoteMachinePairing']>>>;
 export function hasE2eeRemoteMachinePairing(
@@ -110,16 +114,21 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
   const [session, setSession] = useState<{
     pairingSessionId: string;
     command: string;
+    rustCompatible: boolean;
     payload: string;
     expiresAt: number;
   } | null>(null);
   const [form, setForm] = useState<CommandForm>('unix');
+  const rustDaemon = useAtomValue(rustDaemonDeveloperGateAtom);
   /** The installer installs Lody and pairs in one line; `command` is for an existing install. */
   const commands = useMemo(() => {
     if (!session) return null;
-    const install = buildDaemonInstallCommands({ e2eeOffer: session.payload });
+    const install = buildDaemonInstallCommands({
+      e2eeOffer: session.payload,
+      rustDaemon: rustDaemon && session.rustCompatible,
+    });
     return { unix: install.command, windows: install.windowsCommand, installed: session.command };
-  }, [session]);
+  }, [session, rustDaemon]);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -223,10 +232,22 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
     );
   };
   const start = async (currentGen: number) => {
-    const next = await begin(workspaceId);
+    const { command, payload, ...next } = await begin(workspaceId);
+    if (generation.current !== currentGen) return;
+    // The command is shared by both CLIs. Only select the Rust installer when
+    // this approver can confirm the content route. Never retain the grant.
+    let rustCompatible = false;
+    if (rustDaemon && next.status === 'pending' && runtime.contentStreamsToken) {
+      try {
+        rustCompatible = (await runtime.contentStreamsToken(workspaceId)).bucketId === 'lody-ec';
+      } catch {
+        // Approval can work without a local workspace key. Keep the TS installer available.
+      }
+    }
     if (generation.current === currentGen) {
-      setSession(next);
-      setPreview(null);
+      // Begin can return a previously used offer. Only inspect supplies the approval summary.
+      setSession({ ...next, command, payload, rustCompatible });
+      setPreview({ ...next, summary: null });
       setCopied(false);
     }
   };
@@ -273,6 +294,7 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
   return {
     session,
     commands,
+    showStorageWarning: rustDaemon && !session?.rustCompatible && form !== 'windows',
     form,
     chooseForm,
     preview,
@@ -297,6 +319,7 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
   const {
     session,
     commands,
+    showStorageWarning,
     form,
     chooseForm,
     preview,
@@ -313,10 +336,7 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
     renew,
   } = controller;
   const terminal = preview && isTerminal(preview.status);
-  const claimedOrLater = Boolean(
-    preview && ['claimed', 'admitting', 'admitted'].includes(preview.status)
-  );
-  const commandUsable = session && !terminal && !expired && !claimedOrLater;
+  const commandUsable = session && preview?.status === 'pending' && !expired;
   const location =
     [preview?.location?.city, preview?.location?.country].filter(Boolean).join(', ') ||
     t('e2ee.remoteMachine.unknown');
@@ -346,6 +366,7 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
                 : 'e2ee.remoteMachine.installHint'
             )}
           </p>
+          {showStorageWarning && <p role="status">{t('e2ee.remoteMachine.useTypeScript')}</p>}
           <div aria-label={t('e2ee.remoteMachine.command')} {...stylex.props(styles.command)}>
             {commands[form]}
           </div>

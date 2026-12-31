@@ -29,19 +29,20 @@ this page is the full text of the rules summarised there.
   its declared host capability and cannot fall back to a preview iframe.
 
 - Complete `.html` / `.htm` viewer text may switch between Monaco source and Managed Preview without
-  a Machine RPC endpoint. Build a policy-owned `srcdoc` from the current complete viewer text,
-  inject the shared annotation runtime, and run it in uncached static-document mode
-  (`allow-scripts` only, opaque origin). Static frames must be destroyed as soon as the file
+  a Machine RPC endpoint. Build a policy-owned document from the current complete viewer text,
+  inject the shared annotation runtime, and run it in an uncached opaque-origin frame.
+  Static frames must be destroyed as soon as the file
   tab or rendered mode becomes inactive; never park their JavaScript in the Browser frame cache.
   Keep CSP/referrer/base policy and the annotation runtime ahead of source scripts, map runtime
   messages to a file-path logical URL whose namespace distinguishes relative, POSIX-absolute,
-  Windows-drive, and UNC paths. Same-document `#fragment` links stay inside the `srcdoc`; leave
+  Windows-drive, and UNC paths. Same-document `#fragment` links stay inside the frame. Leave
   rendered mode on every other navigation request because local subresources/pages are not part of
-  the single-document contract. Desktop HTML starts in code mode; mobile session opens
+  the single-document contract. Desktop file tabs start in code mode. Mobile session opens
   default to preview. Truncated documents never enter either HTML preview. The iframe is a
   permission boundary, not a promised
   renderer-process/thread boundary; do not claim arbitrary user JS cannot consume the app renderer.
-  Likewise, CSP governs the initial `srcdoc`, not an arbitrary later self-navigation, and do
+  On the web, the frame uses `srcdoc` with only `allow-scripts`. CSP governs the initial
+  document and may cease to apply after self-navigation. Do
   not describe the executable self-contained/no-network rule as a hard browser guarantee.
   `getExecutableHtmlPreviewSupport()` decides whether scripts may run: `automatic` with
   credentialless iframes (Chromium); `opt-in` on WebKit (every iOS browser), where a
@@ -59,21 +60,35 @@ this page is the full text of the rules summarised there.
   treated as a navigation request that leaves rendered mode. This narrows, but does not close,
   the window in which a replacement page can run; the outgoing request has already been sent.
 
-- Desktop direct HTML preview is the one exception to the `srcdoc` path. It applies when the
+- When a chat attachment opens as a standalone file, Electron previews complete HTML with
+  inline scripts automatically. Web and mobile attachments use `ReadOnlyHtmlPreview`.
+  Source and Copy preserve the uploaded text. See the
+  [attachment and mobile preview decisions](../notes/implemented/feature/2026-10-13-mobile-html-preview.md).
+  Electron loads executable static documents through a fixed
+  `lody-html-preview://static/index.html` bootstrap with its own restrictive CSP so they
+  can run without changing the renderer's script policy. The shell sends a one-shot
+  message port. Only the current iframe's opaque window receives the prepared document
+  through that port. The endpoint has no file token or access to sibling assets.
+  `allow-forms` lets local submit handlers run, while `form-action 'none'` blocks submissions.
+  Main blocks cross-document navigation from this frame.
+
+- Desktop direct HTML preview applies when the
   file is on this desktop's machine and `useSessionFileActions().resolveHostPath` yields its
   absolute path. Large HTML files keep a paged, read-only source view and open the complete
-  file from disk through the same preview protocol. Each entry into rendered mode first shows a consent dialog with its "Allow
-  JavaScript" checkbox checked by default; the user can uncheck it before confirming. Electron main (`machineRpc.openHtmlPreview`) serves
-  local regular files from a fresh `lody-html-preview://<random token>/` origin. Relative CSS,
-  scripts and images load, including from sibling, parent and hidden directories, and reload re-reads disk. Without consent the iframe sandbox is
-  empty and the response carries `script-src 'none'`. With consent the sandbox adds scripts,
-  same-origin and forms, never modals, popups or top navigation. The unique origin keeps that
-  cross-origin to the renderer. Main's `will-frame-navigate` guard keeps a preview frame on
-  `lody-html-preview:` URLs, and the default session refuses every permission a preview requests. The renderer CSP admits the scheme only in `frame-src`. Main
-  refuses non-regular files and other machines; a
-  null answer falls back to `srcdoc` for complete text or to the paged source for large files. This mode has no annotation or script toggle,
+  file from disk through the same preview protocol. Entering rendered mode opens the preview
+  directly with JavaScript enabled (`allowScripts: true`) without a confirmation dialog. Electron
+  main (`machineRpc.openHtmlPreview`) serves local regular files from a fresh
+  `lody-html-preview://<random token>/` origin. Relative CSS, scripts and images load, including
+  from sibling, parent and hidden directories, and reload re-reads disk. The iframe sandbox
+  allows scripts, same-origin and forms, never modals, popups or top navigation (when
+  `allowScripts` is false, the sandbox stays empty and the response carries `script-src 'none'`).
+  The unique origin keeps that cross-origin to the renderer. Main's `will-frame-navigate` guard
+  keeps a preview frame on `lody-html-preview:` URLs, and the default session refuses every
+  permission a preview requests. The renderer CSP admits the scheme only in `frame-src`. Main
+  refuses non-regular files and other machines. A null answer falls back to static preview for complete
+  text or to the paged source for large files. This mode has no annotation or script toggle,
   shows the saved file rather than unsaved editor text, and with scripts allowed the page can
-  read local files and reach the network. Remote and Web sessions keep the `srcdoc` path.
+  read local files and reach the network. Remote files and Web sessions use static preview.
   The standalone mobile project browser treats repository HTML as untrusted: it opens the
   read-only preview with the eye toggle and runs scripts only behind an explicit "Run
   scripts" opt-in (`StaticHtmlScriptPreview`, no annotation), on any engine that supports it.
@@ -93,8 +108,8 @@ this page is the full text of the rules summarised there.
   safe. `parseBrowserAddress` never routes LAN there and `PreviewTargetApproval.targetClass` is
   the literal `'loopback'`, but the CLI's `normalizeTarget` is the authoritative rejection.
   The public engine has NO network guard — no resolver check, no per-request hostname policy.
-  It is a sandboxed view with no preload, script injection, page capture, or agent tool, so
-  the only reader of what it renders is the person looking at it, and it is strictly less
+  It is a sandboxed view with no preload, script injection, or agent tool. Its only page
+  capture is the freeze frame `captureSnapshot` returns to the renderer, so the only reader of what it renders is the person looking at it, and it is strictly less
   capable than the user's own Chrome. The DNS guard it once had broke every fake-IP proxy user
   (Clash, Surge, sing-box, Shadowrocket — all their answers land in `198.18.0.0/15`) while
   protecting nothing. The engine split is therefore by hostname TEXT: a public name that
@@ -103,8 +118,8 @@ this page is the full text of the rules summarised there.
   A guard must return if the view gains a non-human READER, attached to that path rather than
   to human navigation. A non-human NAVIGATOR already exists and is handled here, not in
   Electron: a Managed Preview page is served by the agent machine, so the navigation requests
-  its injected script posts up (`handleManagedNavigationRequest`) are agent-authored. Those
-  carry `fromPageContent`, and `openAddress` refuses a private-LAN destination for them —
+  its injected script posts up (`onNavigationRequest`) are agent-authored. Those
+  carry `fromPage`, and `openAddress` refuses a private-LAN destination for them —
   public is an ordinary external link and loopback still needs its own approval in the managed
   branch, but a LAN address would open silently on the USER's network at a page's request.
   Only the address bar may reach one.

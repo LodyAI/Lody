@@ -6,6 +6,10 @@ import {
   requestLocalCliHostUpgrade,
   type LocalCliHostRecord,
 } from '@lody/shared/node/local-cli-host-lease';
+import {
+  detectRunningRustDaemon,
+  formatRustDaemonOwnershipMessage,
+} from '@/lib/rust-daemon-detect';
 import { createInterface } from 'node:readline/promises';
 import { statSync } from 'node:fs';
 import path from 'node:path';
@@ -289,7 +293,17 @@ export async function installManagedDaemon(
   } catch (error) {
     throw new InstallActionRequiredError(error instanceof Error ? error.message : String(error));
   }
+  const rustDaemon = await detectRunningRustDaemon();
+  if (rustDaemon) {
+    throw new InstallActionRequiredError(formatRustDaemonOwnershipMessage(rustDaemon));
+  }
   const host = await inspectLocalCliHost();
+  // Still starting, so it has no control socket to detect yet. This installer cannot stop it.
+  if (host?.runtime === 'rust') {
+    throw new InstallActionRequiredError(
+      `Another Lody engine is running (PID ${host.pid}). Stop it, then rerun the installer.`
+    );
+  }
   if (host) await releaseExistingHost(host, options, ports);
   {
     const service = await installFixedServiceEntry(context.capsulePath);

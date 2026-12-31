@@ -36,6 +36,7 @@ export type InboxMember = {
   createdAt?: string;
   completedAt?: string;
   sourceTurnId?: string;
+  originThreadId?: string;
   chainDepth: number;
   completion: LodyOperationCompletion;
 };
@@ -225,6 +226,7 @@ export const batchHistoryMembers = (
       deliveryId: `operation:${batch.sessionId}:${member.operationId}:completion`,
       operationId: member.operationId,
       operationKind: member.operationKind,
+      ...(member.originThreadId ? { originThreadId: member.originThreadId } : {}),
       completion: historyOperationCompletion(member.completion),
     };
     const size = Buffer.byteLength(JSON.stringify(item), 'utf8');

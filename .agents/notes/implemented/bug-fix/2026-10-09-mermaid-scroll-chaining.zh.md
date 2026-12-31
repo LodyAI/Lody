@@ -16,7 +16,7 @@ Translation: current
 
 本次修复落实已有的[内嵌视图契约](../../../../specs/mermaid-inline-view.zh.md)，
 不改变激活、捏合缩放、变换保留和全屏查看器行为。
-[此前的滚轮修复](2026-09-09-mermaid-diagram-gestures.zh.md)处理了事件取消；
+[此前的滚轮修复](../../archived/bug-fix/2026-09-09-mermaid-diagram-gestures.zh.md)处理了事件取消；
 残留问题是预览滚动容器上的 `overscroll-behavior: contain`。
 将其改为 `auto`，保留高度限制和内部溢出滚动，同时允许原生滚动传递到祖先容器。
 转发滚轮事件或手动滚动对话会重复浏览器已有行为，没有必要。

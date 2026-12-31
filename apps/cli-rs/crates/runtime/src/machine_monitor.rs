@@ -1,14 +1,29 @@
 #![forbid(unsafe_code)]
 
 use lody_ports::{
-    ClockPort, IdGeneratorPort, MachineDiskInfo, MachineLifecycleCapability,
-    MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot,
-    MachineResourceInfo, MachineStatusSnapshot, PortResult,
+    AcpSessionMonitorSnapshot, ClockPort, IdGeneratorPort, MachineDiskInfo,
+    MachineLifecycleCapability, MachineMonitorResourceUsage, MachineMonitorSampler,
+    MachineMonitorSnapshot, MachineResourceInfo, MachineStatusSnapshot, PortResult,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use sysinfo::{Disks, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+/// An agent process the daemon keeps for a Session.
+pub(crate) struct ResidentAgent {
+    pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub cli_type: Option<String>,
+    pub agent_type: Option<String>,
+    pub status: &'static str,
+    pub last_activity_at_ms: Option<u64>,
+    pub pid: u32,
+}
+
+/// Lists one Workspace's resident agents.
+pub(crate) type ResidentAgentSource = Box<dyn Fn(&str) -> Vec<ResidentAgent> + Send + Sync>;
 
 struct MonitorInner {
     sys: System,
@@ -20,6 +35,7 @@ pub struct HostMachineMonitorSampler {
     instance_id: String,
     clock: Arc<dyn ClockPort>,
     inner: Mutex<MonitorInner>,
+    agents: RwLock<Option<ResidentAgentSource>>,
 }
 
 impl HostMachineMonitorSampler {
@@ -46,7 +62,73 @@ impl HostMachineMonitorSampler {
                 sys,
                 last_sampled_at_ms: None,
             }),
+            agents: RwLock::new(None),
         }
+    }
+
+    pub(crate) fn set_agent_source(&self, source: ResidentAgentSource) {
+        *self.agents.write() = Some(source);
+    }
+}
+
+/// Child processes by parent. Linux threads are listed as processes and share their
+/// owner's memory, so they are left out.
+fn process_children(sys: &System) -> HashMap<Pid, Vec<Pid>> {
+    let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
+    for (pid, process) in sys.processes() {
+        if process.thread_kind().is_none()
+            && let Some(parent) = process.parent()
+        {
+            children.entry(parent).or_default().push(*pid);
+        }
+    }
+    children
+}
+
+/// Resources of an agent process and everything it started.
+fn process_tree_usage(
+    sys: &System,
+    children: &HashMap<Pid, Vec<Pid>>,
+    root: Pid,
+    cpu_measured: bool,
+    logical_cpus: u32,
+) -> MachineMonitorResourceUsage {
+    let (mut memory, mut cpu_percent, mut count) = (0u64, 0f64, 0u64);
+    let mut pending = vec![root];
+    while let Some(pid) = pending.pop() {
+        if let Some(process) = sys.process(pid) {
+            memory += process.memory();
+            cpu_percent += f64::from(process.cpu_usage());
+            count += 1;
+            pending.extend(children.get(&pid).into_iter().flatten());
+        }
+    }
+    if count == 0 {
+        return MachineMonitorResourceUsage::unavailable();
+    }
+    let cores = cpu_measured.then_some(cpu_percent / 100.0);
+    MachineMonitorResourceUsage {
+        memory_bytes: Some(memory),
+        cpu_cores: cores,
+        cpu_percent_of_machine: cores.map(|c| c / f64::from(logical_cpus) * 100.0),
+        process_count: Some(count),
+        memory_kind: "rss-sum".to_string(),
+        quality: "estimated-tree".to_string(),
+    }
+}
+
+fn total_usage(sessions: &[AcpSessionMonitorSnapshot]) -> MachineMonitorResourceUsage {
+    let usage = || sessions.iter().map(|session| &session.resource);
+    if usage().all(|r| r.memory_bytes.is_none()) {
+        return MachineMonitorResourceUsage::unavailable();
+    }
+    MachineMonitorResourceUsage {
+        memory_bytes: Some(usage().filter_map(|r| r.memory_bytes).sum()),
+        cpu_cores: usage().map(|r| r.cpu_cores).sum(),
+        cpu_percent_of_machine: usage().map(|r| r.cpu_percent_of_machine).sum(),
+        process_count: Some(usage().filter_map(|r| r.process_count).sum()),
+        memory_kind: "rss-sum".to_string(),
+        quality: "estimated-tree".to_string(),
     }
 }
 
@@ -150,10 +232,15 @@ impl MachineMonitorSampler for HostMachineMonitorSampler {
         Some(result)
     }
 
-    fn sample(&self) -> PortResult<MachineMonitorSnapshot> {
+    fn sample(&self, workspace_id: &str) -> PortResult<MachineMonitorSnapshot> {
         let sampled_at_ms = self.clock.now_epoch_ms().as_u64();
         let cpu_cores_count = logical_cpu_cores();
         let pid = Pid::from_u32(std::process::id());
+        let agents = self
+            .agents
+            .read()
+            .as_ref()
+            .map_or_else(Vec::new, |source| source(workspace_id));
 
         let (
             effective_memory_bytes,
@@ -163,13 +250,20 @@ impl MachineMonitorSampler for HostMachineMonitorSampler {
             cli_cpu_cores,
             cli_cpu_pct,
             sample_window_ms,
+            sessions,
         ) = {
             let mut guard = self.inner.lock();
             guard
                 .sys
                 .refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+            // An agent's children are only found by reading every process.
+            let own = [pid];
             guard.sys.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&[pid]),
+                if agents.is_empty() {
+                    ProcessesToUpdate::Some(&own)
+                } else {
+                    ProcessesToUpdate::All
+                },
                 true,
                 ProcessRefreshKind::nothing().with_memory().with_cpu(),
             );
@@ -206,8 +300,28 @@ impl MachineMonitorSampler for HostMachineMonitorSampler {
                 }
                 None => (None, None, None),
             };
+            let children = process_children(&guard.sys);
+            let sessions: Vec<AcpSessionMonitorSnapshot> = agents
+                .into_iter()
+                .map(|agent| AcpSessionMonitorSnapshot {
+                    resource: process_tree_usage(
+                        &guard.sys,
+                        &children,
+                        Pid::from_u32(agent.pid),
+                        window.is_some(),
+                        cpu_cores_count,
+                    ),
+                    session_id: agent.session_id,
+                    parent_session_id: agent.parent_session_id,
+                    agent_cli_type: agent.cli_type,
+                    agent_type: agent.agent_type,
+                    status: agent.status.to_string(),
+                    last_activity_at_ms: agent.last_activity_at_ms,
+                    started_at_ms: None,
+                })
+                .collect();
             (
-                effective, available, warning, mem_bytes, cpu_cores, cpu_pct, window,
+                effective, available, warning, mem_bytes, cpu_cores, cpu_pct, window, sessions,
             )
         };
 
@@ -245,10 +359,14 @@ impl MachineMonitorSampler for HostMachineMonitorSampler {
             device_cpu_cores: None,
             effective_memory_bytes,
             available_memory_bytes,
-            session_accounting: "unavailable".to_string(),
+            session_accounting: if sessions.is_empty() {
+                "unavailable".to_string()
+            } else {
+                "process-tree".to_string()
+            },
             cli_control_plane,
-            sessions_aggregate: MachineMonitorResourceUsage::unavailable(),
-            sessions: Vec::new(),
+            sessions_aggregate: total_usage(&sessions),
+            sessions,
             sessions_truncated: false,
             warnings,
         })
@@ -324,7 +442,7 @@ mod tests {
         assert!(res.cpu_usage_percent >= 0.0 && res.cpu_usage_percent <= 100.0);
         assert!(without_disk.disk.is_none());
         assert_eq!(without_disk.lifecycle.launch_mode, "daemon");
-        assert!(!without_disk.lifecycle.can_remote_restart);
+        assert!(without_disk.lifecycle.can_remote_restart);
         assert!(!without_disk.lifecycle.can_remote_upgrade);
         assert_eq!(
             without_disk.lifecycle.reason.as_deref(),

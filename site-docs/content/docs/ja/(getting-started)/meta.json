@@ -1,7 +1,8 @@
 {
-  "title": "スタートガイド",
+  "title": "はじめに",
   "pages": [
     "quickstart",
-    "first-session"
+    "first-session",
+    "from-codex-claude-code"
   ]
 }

@@ -1,6 +1,6 @@
 # Automations
 
-[Module guide](README.md); Session and Inbox own resource execution.
+[Module guide](README.md); [connectors](connectors/AGENTS.md); Session and Inbox own resource execution.
 
 - Keep the ledger machine-local and private. Freeze rule revision, authenticated
   author, scope, grants and event at acceptance; intersect current grants at dispatch.
@@ -59,10 +59,11 @@
   dispatchable under the dispatch watcher's retry owner, at most 30 seconds apart
   because Automation conditions recover without a Session document change, never
   redispatched on every Session check.
-- Session actions use normal admission/queue/Stop/permission owners. Idle maintenance
-  expires on new input. Settled groups include unfinished automation and native work.
-  Stop blocks continuation admission, not authorized condition reads; only explicit
-  user restoration clears it. A stopped target is blocked, never a check error.
+- Session actions use admission/queue/Stop/permission owners. Maintenance
+  freezes assistant/input/runtime boundaries; drift or later input supersedes it.
+  Start exempts only its queued input; passive waits permit compaction.
+  Full settlement includes unfinished automation/native work. Stop blocks admission,
+  not reads; explicit restoration clears it. Stopped targets block without failing checks.
 - Capacity recovery handles quota and structured Codex overload under one Session
   setting. Fresh available observations wake the same receipt; reset times trigger a
   recheck, never permission to dispatch. Unknown quota waits for new evidence. Enabling
@@ -110,6 +111,8 @@
   including terminal PRs, under existing quota/fairness gates. Actions denial cools
   only Actions reads. Source data belongs in this ledger, not poller scheduling state.
   Revalidate owner metadata before publishing.
+
+- `bot.workItems` reads (`context/bot-watch-gate.ts`) are restricted to Bot sessions (`AUTOMATION_READ_UNAVAILABLE` otherwise) and read `ownerUserId`-scoped items via `readMergedBotWorkItems`. When `evaluateBotWakeGate` suppresses a wake, return `WaitEvaluationOutcome` `{ suppressed: true, retryDelayMs }` so the engine reschedules via `finishWait(claimed, false, at, retryDelayMs)` instead of recording a match or error.
 
 - Encrypted workspaces run Automations locally. Session actions sign their queued input
   as this machine before the write; encrypted admission refuses unsigned automation input.

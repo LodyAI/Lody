@@ -1,6 +1,7 @@
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Skeleton } from '@lody/ui/skeleton';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { feedback as feedbackTokens } from '@lody/ui/feedback/feedback.tokens.stylex';
 import type { SettingsUsageRange } from './settings-data-cache';
 import {
@@ -61,15 +62,15 @@ const styles = stylex.create({
   },
   headerText: { minWidth: 0 },
   cardTitle: {
-    fontSize: '0.875rem',
-    lineHeight: '1.25rem',
-    fontWeight: 400,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    fontWeight: 500,
     color: 'hsl(var(--foreground))',
   },
   subtitle: {
     marginTop: '2px',
-    fontSize: '0.75rem',
-    lineHeight: '1rem',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   body: { padding: '16px' },
@@ -82,16 +83,15 @@ const styles = stylex.create({
     '@media (min-width: 640px)': { paddingInline: '20px' },
   },
   compositionSpace: { marginBottom: '24px' },
-  line: { lineHeight: 1.45 },
-  lineTiny: { fontSize: '10px' },
-  lineCaption: { fontSize: '11px' },
-  lineFootnote: { fontSize: '0.875rem' },
+  lineCaption: { fontSize: text.captionSize, lineHeight: text.captionLeading },
+  lineFootnote: { fontSize: text.bodySize, lineHeight: text.bodyLeading },
   heatLegend: {
     display: 'flex',
     flexShrink: 0,
     alignItems: 'center',
     gap: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   composition: {
@@ -106,18 +106,19 @@ const styles = stylex.create({
   },
   compositionColumn: { minWidth: 0 },
   compositionTitle: {
-    fontSize: '10px',
-    fontWeight: 400,
-    textTransform: 'uppercase',
-    letterSpacing: '0.08em',
-    color: 'hsl(var(--muted-foreground) / 0.8)',
+    margin: 0,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 500,
+    color: 'hsl(var(--muted-foreground))',
   },
   compositionLegend: {
     display: 'flex',
     flexDirection: 'column',
     rowGap: '4px',
     marginTop: '6px',
-    fontSize: '10px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
   },
   legendRow: { display: 'flex', height: '1.45em', alignItems: 'center', gap: '10px' },
   legendItem: { display: 'flex', alignItems: 'center', gap: '4px' },
@@ -131,13 +132,13 @@ const styles = stylex.create({
   },
   summaryCell: { minWidth: 0 },
   lineValue: { marginTop: '2px' },
-  lineRing: { width: '100%', marginTop: '12px' },
+  lineRing: { width: '100%', lineHeight: text.captionLeading, marginTop: '12px' },
   hourlyGrid: {
     display: 'grid',
     alignItems: 'center',
     columnGap: '24px',
     rowGap: '20px',
-    '@media (min-width: 640px)': { gridTemplateColumns: 'minmax(0, 10.5rem) minmax(0, 1fr)' },
+    '@media (min-width: 640px)': { gridTemplateColumns: 'minmax(0, 11.5rem) minmax(0, 1fr)' },
   },
   hourlyPanel: { minWidth: 0 },
   hourlyHeading: {
@@ -168,17 +169,18 @@ const styles = stylex.create({
     justifyContent: 'center',
     gap: '6px',
   },
-  ringCaption: { width: '100%', marginTop: '12px' },
   ringLegend: {
     display: 'grid',
     width: '100%',
-    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-    columnGap: '12px',
+    // Fit four token types or up to five fallback models in the same space.
+    height: '96px',
+    gridTemplateRows: 'repeat(4, minmax(0, 1fr))',
+    gridAutoRows: 'minmax(0, 1fr)',
     rowGap: '4px',
     marginTop: '6px',
-    fontSize: '10px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
   },
-  ringLegendItem: { display: 'flex', height: '1.45em', alignItems: 'center', gap: '4px' },
   hourColumns: { display: 'grid', gridTemplateColumns: 'repeat(24, minmax(0, 1fr))', gap: '3px' },
   hourAxisSpacing: { marginTop: '6px' },
   hourAxisCell: { display: 'flex', justifyContent: 'center' },
@@ -301,20 +303,15 @@ function LinePill({
   variant,
 }: {
   /** Font size of the real line; it sets the row height. */
-  size: 'tiny' | 'caption' | 'footnote';
+  size: 'caption' | 'footnote';
   width: number;
   variant?: 'value' | 'ring';
 }) {
-  const lineStyle =
-    size === 'tiny'
-      ? styles.lineTiny
-      : size === 'caption'
-        ? styles.lineCaption
-        : styles.lineFootnote;
+  const lineStyle = size === 'caption' ? styles.lineCaption : styles.lineFootnote;
   const variantStyle =
     variant === 'value' ? styles.lineValue : variant === 'ring' ? styles.lineRing : null;
   return (
-    <div aria-hidden="true" {...stylex.props(styles.line, lineStyle, variantStyle)}>
+    <div aria-hidden="true" {...stylex.props(lineStyle, variantStyle)}>
       <Skeleton height="0.75em" width={width} inline {...stylex.props(styles.linePillAlignment)} />
     </div>
   );
@@ -346,7 +343,7 @@ function CompositionSkeleton() {
             width="100%"
             {...stylex.props(styles.compositionBar)}
           />
-          {/* The real legend wraps to two `text-[10px]` rows at this width. */}
+          {/* The real legend wraps to two caption rows at this width. */}
           <div {...stylex.props(styles.compositionLegend)}>
             {[
               [88, 72, 96],
@@ -422,7 +419,7 @@ function HourlySkeleton({ shape }: { shape: 'day' | 'week' }) {
   );
 }
 
-/** UsageTokenRings: donut + caption + two-column segment legend. */
+/** UsageTokenRings: donut + caption + segment legend. */
 function RingSkeleton() {
   return (
     <div {...stylex.props(styles.ringColumn)}>
@@ -435,11 +432,10 @@ function RingSkeleton() {
           <Skeleton width={36} height={8} />
         </div>
       </div>
-      <LinePill size="tiny" width={96} variant="ring" />
-      {/* Segment rows stand on real text-[10px] lines, like the ring legend. */}
+      <LinePill size="caption" width={96} variant="ring" />
       <div {...stylex.props(styles.ringLegend)}>
         {[0, 1, 2, 3].map((index) => (
-          <div key={index} {...stylex.props(styles.ringLegendItem)}>
+          <div key={index} {...stylex.props(styles.legendItem)}>
             <Skeleton shape="circle" width={6} height={6} />
             <Skeleton height="0.75em" width={48} />
             <Skeleton {...stylex.props(styles.legendTrailingValue)} height="0.75em" width={20} />

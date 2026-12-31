@@ -68,66 +68,62 @@ describe('SessionUsagePopover', () => {
     expect(container.querySelector('button')).toBeNull();
   });
 
-  it.each(['antigravity', 'antigravity-acp'])(
-    'shows both model groups and both quota windows alongside context for %s',
-    async (agentType) => {
-      const agentConfigId = 'antigravity-provider' as AgentConfigId;
-      const limits: MachineRateLimits = {
-        [getRateLimitEntryKey(agentType, agentType, agentConfigId)]: {
-          limitId: agentType,
-          scope: { providerId: 'antigravity' },
-          windows: [
-            {
-              label: 'Gemini Models',
-              usedPercent: 25,
-              windowDurationSeconds: 604_800,
-              resetsAtEpochSeconds: null,
-            },
-            {
-              label: 'Gemini Models',
-              usedPercent: 10,
-              windowDurationSeconds: 18_000,
-              resetsAtEpochSeconds: null,
-            },
-            {
-              label: 'Claude and GPT models',
-              usedPercent: 0,
-              windowDurationSeconds: 604_800,
-              resetsAtEpochSeconds: null,
-            },
-            {
-              label: 'Claude and GPT models',
-              usedPercent: 0,
-              windowDurationSeconds: 18_000,
-              resetsAtEpochSeconds: null,
-            },
-          ],
-        },
-      };
-      await renderUsage({
-        agentType,
-        agentConfigId,
-        modelId: 'gemini-pro-orchestrator',
-        contextWindowUsage: { used: 100, size: 1000 },
-        rateLimits: limits,
-      });
-      await act(async () => {
-        container
-          .querySelector('button')
-          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-      });
-      const meters = document.body
-        .querySelector('[aria-label="Usage"]')
-        ?.querySelectorAll('[role="progressbar"]');
-      expect(Array.from(meters ?? []).map((meter) => meter.getAttribute('aria-label'))).toEqual([
-        'Context: 10% used',
-        'Weekly · Gemini Models: 25% used',
-        'Weekly · Claude and GPT models: 0% used',
-        '5 hours · Gemini Models: 10% used',
-        '5 hours · Claude and GPT models: 0% used',
-      ]);
-    }
-  );
+  it('shows both model groups and both quota windows alongside context for antigravity', async () => {
+    const agentType = 'antigravity';
+    const agentConfigId = 'antigravity-provider' as AgentConfigId;
+    const limits: MachineRateLimits = {
+      [getRateLimitEntryKey(agentType, agentType, agentConfigId)]: {
+        limitId: agentType,
+        scope: { providerId: 'antigravity' },
+        windows: [
+          {
+            label: 'Gemini Models',
+            usedPercent: 25,
+            windowDurationSeconds: 604_800,
+            resetsAtEpochSeconds: null,
+          },
+          {
+            label: 'Gemini Models',
+            usedPercent: 10,
+            windowDurationSeconds: 18_000,
+            resetsAtEpochSeconds: null,
+          },
+          {
+            label: 'Claude and GPT models',
+            usedPercent: 0,
+            windowDurationSeconds: 604_800,
+            resetsAtEpochSeconds: null,
+          },
+          {
+            label: 'Claude and GPT models',
+            usedPercent: 0,
+            windowDurationSeconds: 18_000,
+            resetsAtEpochSeconds: null,
+          },
+        ],
+      },
+    };
+    await renderUsage({
+      agentType,
+      agentConfigId,
+      modelId: 'gemini-pro-orchestrator',
+      contextWindowUsage: { used: 100, size: 1000 },
+      rateLimits: limits,
+    });
+    await act(async () => {
+      container.querySelector('button')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const meters = document.body
+      .querySelector('[aria-label="Usage"]')
+      ?.querySelectorAll('[role="progressbar"]');
+    expect(Array.from(meters ?? []).map((meter) => meter.getAttribute('aria-label'))).toEqual([
+      'Context: 10% used',
+      'Weekly · Gemini Models: 25% used',
+      'Weekly · Claude and GPT models: 0% used',
+      '5 hours · Gemini Models: 10% used',
+      '5 hours · Claude and GPT models: 0% used',
+    ]);
+  });
 
   it.each([
     { fiveHourFirst: false, usedPercent: 11 },
@@ -284,7 +280,7 @@ describe('SessionUsagePopover', () => {
     await act(async () => {
       resolveFirst(false);
     });
-    expect(popover?.querySelector('[role="status"]')).toBeNull();
+    expect(popover?.querySelector('[role="status"]')?.textContent).toBe('');
 
     // Reopening starts a fresh refresh; rejections clear silently too.
     await act(async () => {
@@ -300,7 +296,7 @@ describe('SessionUsagePopover', () => {
     await act(async () => {
       rejectSecond(new Error('network error'));
     });
-    expect(reopened?.querySelector('[role="status"]')).toBeNull();
+    expect(reopened?.querySelector('[role="status"]')?.textContent).toBe('');
   });
 
   it('clears stale refreshing feedback when the refresh target changes or becomes unavailable', async () => {
@@ -377,6 +373,19 @@ describe('SessionUsagePopover', () => {
       expect(popover?.textContent).not.toContain('Reset forecast');
       expect(popover?.textContent).not.toContain('codex-resets');
       expect(fetchSpy).not.toHaveBeenCalled();
+
+      const toggleToAbsolute = popover?.querySelector<HTMLButtonElement>(
+        'button[aria-label="Show absolute time"]'
+      );
+      expect(toggleToAbsolute).not.toBeNull();
+      const relativeText = popover?.textContent ?? '';
+      await act(async () => {
+        toggleToAbsolute!.click();
+      });
+      expect(
+        popover?.querySelector<HTMLButtonElement>('button[aria-label="Show relative time"]')
+      ).not.toBeNull();
+      expect(popover?.textContent).not.toBe(relativeText);
     } finally {
       fetchSpy.mockRestore();
     }
@@ -609,6 +618,43 @@ describe('SessionUsagePopover', () => {
       stripLayoutBudget: budget(100, 120, 110, false),
     });
     expect(container.querySelector('button')?.textContent).toBe('Compacting');
+
+    // Lody Agent (sorbet) provider-prefixed model selectors render both context and quota pills.
+    const sorbetConfigId = 'sorbet-bot' as AgentConfigId;
+    const sorbetLimits: MachineRateLimits = {
+      [getRateLimitEntryKey('sorbet', 'openai-codex', sorbetConfigId)]: {
+        limitId: 'openai-codex',
+        scope: { providerId: 'openai-codex' },
+        planName: 'plus',
+        windows: [
+          {
+            label: 'codex-primary',
+            usedPercent: 18,
+            windowDurationSeconds: 5 * 60 * 60,
+            resetsAtEpochSeconds: null,
+          },
+          {
+            label: 'codex-secondary',
+            usedPercent: 44,
+            windowDurationSeconds: 7 * 24 * 60 * 60,
+            resetsAtEpochSeconds: null,
+          },
+        ],
+      },
+    };
+    await renderUsage({
+      agentType: 'sorbet',
+      agentConfigId: sorbetConfigId,
+      modelId: 'openai-codex/gpt-5.4',
+      contextWindowUsage: { used: 25_000, size: 100_000 },
+      rateLimits: sorbetLimits,
+      showRateLimitWithoutContext: true,
+      displayMode: 'desktop-strip',
+      stripLayoutBudget: budget(680),
+    });
+    expect(container.querySelector('[data-usage-pill="context"]')?.textContent).toBe('Ctx25%');
+    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h18%');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly44%');
   });
 
   it('keeps measured footer control widths invariant across truncation, maxWidth caps, and trigger clipping', () => {

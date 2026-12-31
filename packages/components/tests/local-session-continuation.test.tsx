@@ -251,6 +251,60 @@ describe('local Session continuation', () => {
       expect(container.querySelector('output')?.textContent).toBe('0:true:false:false');
     }
   );
+  it('matches idle compaction defaults from the detected facts when enabled', async () => {
+    let settings: Record<string, unknown> = {
+      recoverCapacity: false,
+      compactWhenIdle: false,
+      compactWhenIdleDetection: {
+        context: { used: 42_000, size: 200_000 },
+        promptCache: { ttlMs: 300_000, warm: true, compactedSince: false },
+        nativeCompact: 'supported',
+      },
+    };
+    const configured: unknown[] = [];
+    automation.mockImplementation(async ({ command }) => {
+      if (command.type === 'list') return { type: 'list', waits: [] };
+      if (command.type === 'settings') return { type: 'settings', settings };
+      configured.push(command.settings);
+      settings = {
+        ...settings,
+        ...command.settings,
+        compactWhenIdleDetection: settings.compactWhenIdleDetection,
+      };
+      return { type: 'settings', settings };
+    });
+    let latest!: ReturnType<typeof useLocalSessionContinuation>;
+    function View() {
+      latest = useLocalSessionContinuation(target, true);
+      return (
+        <output>
+          {JSON.stringify({
+            options: latest.compactWhenIdleOptions,
+            detection: latest.compactDetection,
+          })}
+        </output>
+      );
+    }
+    await act(async () => root.render(<View />));
+    expect(JSON.parse(container.textContent ?? '{}')).toMatchObject({
+      options: null,
+      detection: { nativeCompact: 'supported', context: { size: 200_000 } },
+    });
+    let result!: Promise<boolean>;
+    await act(async () => {
+      result = latest.setTweak('compactWhenIdle', true);
+    });
+    await act(async () => {
+      expect(await result).toBe(true);
+    });
+    expect(configured).toEqual([
+      { compactWhenIdle: { contextTokens: 160_000, cacheTtlMs: 300_000, leadTimeMs: 60_000 } },
+    ]);
+    expect(JSON.parse(container.textContent ?? '{}')).toMatchObject({
+      options: { contextTokens: 160_000, cacheTtlMs: 300_000, leadTimeMs: 60_000 },
+      detection: { nativeCompact: 'supported' },
+    });
+  });
   it('serializes rapid configure updates instead of dropping them and applies settings immediately', async () => {
     let settings: Record<string, unknown> = { autoDeliver: false };
     let releaseFirst!: () => void;
@@ -289,6 +343,98 @@ describe('local Session continuation', () => {
       { autoDeliver: { fixCi: true, resolveConflicts: true, merge: true } },
     ]);
     expect(container.textContent).toBe('{"fixCi":true,"resolveConflicts":true,"merge":true}');
+  });
+  it('shows a setting change before the Host answers and rolls it back when it fails', async () => {
+    let fail!: () => void;
+    automation.mockImplementation(async ({ command }) => {
+      if (command.type === 'list') return { type: 'list', waits: [] };
+      if (command.type === 'settings')
+        return { type: 'settings', settings: { autoDeliver: false } };
+      await new Promise<void>((_, reject) => {
+        fail = () => reject(new Error('unreachable'));
+      });
+      return undefined;
+    });
+    let latest!: ReturnType<typeof useLocalSessionContinuation>;
+    function View() {
+      latest = useLocalSessionContinuation(target, true, 'Fix login');
+      return <output>{String(latest.value?.autoDeliver)}</output>;
+    }
+    await act(async () => root.render(<View />));
+    expect(container.textContent).toBe('false');
+    let result!: Promise<boolean>;
+    await act(async () => {
+      result = latest.setAutoDeliver({ fixCi: true, resolveConflicts: true, merge: true });
+    });
+    expect(container.textContent).toBe('true');
+    await act(async () => {
+      fail();
+      expect(await result).toBe(false);
+    });
+    expect(container.textContent).toBe('false');
+    expect(toastError).toHaveBeenCalledWith('sessions.continuation.settingsUnknown', {
+      description: 'Fix login',
+    });
+  });
+  it('still sends a queued change, and reports its failure, after the user opens another Session', async () => {
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const configured: string[] = [];
+    automation.mockImplementation(async ({ sessionId, command }) => {
+      if (command.type === 'list') return { type: 'list', waits: [] };
+      if (command.type === 'settings')
+        return { type: 'settings', settings: { recoverCapacity: false } };
+      configured.push(`${sessionId}:${Object.keys(command.settings)[0]}`);
+      if (configured.length === 1) await firstBlocked;
+      if (command.settings.archiveAfterMerge) throw new Error('unreachable');
+      return { type: 'settings', settings: command.settings };
+    });
+    let latest!: ReturnType<typeof useLocalSessionContinuation>;
+    function View({ sessionId }: { sessionId: string }) {
+      latest = useLocalSessionContinuation({ ...target, sessionId }, true);
+      return <output>{String(latest.recoveryEnabled)}</output>;
+    }
+    await act(async () => root.render(<View sessionId="session" />));
+    await act(async () => {
+      void latest.setTweak('recoverCapacity', true);
+      void latest.setTweak('archiveAfterMerge', true);
+    });
+    await act(async () => root.render(<View sessionId="other" />));
+    expect(container.textContent).toBe('false');
+    // The other Session's own change does not wait behind the first one's request.
+    await act(async () => void latest.setTweak('compactWhenIdle', true));
+    expect(configured).toEqual(['session:recoverCapacity', 'other:compactWhenIdle']);
+    await act(async () => releaseFirst());
+    expect(configured).toContain('session:archiveAfterMerge');
+    expect(toastError).toHaveBeenCalledTimes(1);
+  });
+  it('ignores a settings read that started before a confirmed change', async () => {
+    let settings: Record<string, unknown> = { recoverCapacity: false };
+    let releaseRead: (() => void) | undefined;
+    let holdRead = false;
+    automation.mockImplementation(async ({ command }) => {
+      if (command.type === 'list') return { type: 'list', waits: [] };
+      if (command.type === 'settings') {
+        const stale = settings;
+        if (holdRead) await new Promise<void>((resolve) => (releaseRead = resolve));
+        return { type: 'settings', settings: stale };
+      }
+      settings = { ...settings, ...command.settings };
+      return { type: 'settings', settings };
+    });
+    let latest!: ReturnType<typeof useLocalSessionContinuation>;
+    function View() {
+      latest = useLocalSessionContinuation(target, true);
+      return <output>{String(latest.recoveryEnabled)}</output>;
+    }
+    await act(async () => root.render(<View />));
+    holdRead = true;
+    await act(async () => void window.dispatchEvent(new Event('focus')));
+    await act(async () => void (await latest.setTweak('recoverCapacity', true)));
+    await act(async () => releaseRead?.());
+    expect(container.textContent).toBe('true');
   });
 });
 

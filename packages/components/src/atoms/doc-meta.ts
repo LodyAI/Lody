@@ -146,6 +146,7 @@ const SESSION_LIST_VISIBLE_KEYS: readonly (keyof SessionMeta)[] = [
   'parentConversationId',
   'openedBySessionId',
   'openedByRootSessionId',
+  'openedByBotId',
   'latestUserMsgId',
   'lastHandledUserMsgId',
   'lastFailedUserMsgId',
@@ -477,6 +478,15 @@ export const allActiveSessionsAtom = createSessionListAtom(
   sessionMetaEqual
 );
 
+/**
+ * Every visible session, archived ones included. Project mode numbers a
+ * coordinator's tasks over this list so accepted (archived) tasks keep theirs.
+ */
+export const allSessionsIncludingArchivedAtom = createSessionListAtom(
+  () => true,
+  (_roomId, session) => session,
+  sessionMetaEqual
+);
 function createChildSessionsAtomFamily(
   relationship: 'contained' | 'opened',
   match: (session: SessionMeta, ownerId: SessionId, owner: SessionMeta | undefined) => boolean,
@@ -545,6 +555,17 @@ export const sideSessionsAtomFamily = createChildSessionsAtomFamily(
     isContainedSession(session, parent) &&
     session.childSessionPlacement === 'side-panel' &&
     !session.isArchived,
+  byCreatedAtAscending
+);
+
+// Archived side-session conversations for a given parent — surfaced only when
+// reviewing an archived workspace so its side chats stay reachable.
+export const archivedSideSessionsAtomFamily = createChildSessionsAtomFamily(
+  'contained',
+  (session, _parentId, parent) =>
+    isContainedSession(session, parent) &&
+    session.childSessionPlacement === 'side-panel' &&
+    !!session.isArchived,
   byCreatedAtAscending
 );
 
@@ -1071,7 +1092,21 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
     (event) => {
       if (cancelled) return;
       if (event.kind === 'doc-metadata') {
-        const patch = event.patch as Record<string, unknown>;
+        let patch = event.patch as Record<string, unknown>;
+        // A sync batch can deliver the legacy whole row after its individual
+        // fields. The watch patch then carries the old archive flag even though
+        // the Repo has the right value. Repeating archive emits no change.
+        if (
+          event.by !== 'local' &&
+          'isArchived' in patch &&
+          isSessionDocRoomId(event.docId) &&
+          runtime.repo.metadataMode === 'legacy'
+        ) {
+          const field = runtime.repo.getMeta().getEntry(['m', event.docId, 'isArchived']);
+          if (field && field.data !== patch.isArchived) {
+            patch = { ...patch, isArchived: field.data ?? null };
+          }
+        }
         // Local writes have already been accepted by Meta Flock. Coalesce
         // same-turn (or explicit batch) writes into one Jotai update ahead of
         // any delayed reconnect/catch-up timer batch.

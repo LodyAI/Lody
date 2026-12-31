@@ -827,3 +827,142 @@ async fn mcp_http_server_clears_endpoint_on_shutdown_and_abort() {
         "mcp_endpoint must be cleared when server task aborts"
     );
 }
+
+#[test]
+fn validate_schedule_project_ref_accepts_gitlab_and_rejects_invalid() {
+    let valid = validate_schedule_project_ref(&json!({
+        "kind": "gitlab",
+        "remoteRepo": {
+            "provider": "gitlab",
+            "baseUrl": "https://git.corp.example:8443/gitlab/",
+            "repoPath": "/team/sub/service.git",
+        },
+        "branch": " main ",
+    }))
+    .expect("valid gitlab project ref");
+    assert_eq!(
+        valid,
+        json!({
+            "kind": "gitlab",
+            "remoteRepo": {
+                "provider": "gitlab",
+                "baseUrl": "https://git.corp.example:8443/gitlab",
+                "repoPath": "team/sub/service",
+            },
+            "branch": "main",
+        })
+    );
+
+    for bad in [
+        json!({
+            "kind": "gitlab",
+            "remoteRepo": { "provider": "gitlab", "baseUrl": "https://gitlab.com", "repoPath": "org/repo" }
+        }),
+        json!({
+            "kind": "gitlab",
+            "remoteRepo": { "provider": "github", "baseUrl": "https://gitlab.com", "repoPath": "org/repo" },
+            "branch": "main"
+        }),
+        json!({
+            "kind": "gitlab",
+            "remoteRepo": { "provider": "gitlab", "baseUrl": "https://gitlab.com", "repoPath": "single" },
+            "branch": "main"
+        }),
+        json!({
+            "kind": "gitlab",
+            "remoteRepo": { "provider": "gitlab", "baseUrl": "ftp://gitlab.com", "repoPath": "org/repo" },
+            "branch": "main"
+        }),
+        json!({
+            "kind": "gitlab",
+            "remoteRepo": { "provider": "gitlab", "baseUrl": "https://gitlab.com", "repoPath": "org/repo" },
+            "branch": "main",
+            "extra": 1
+        }),
+    ] {
+        assert!(
+            validate_schedule_project_ref(&bad).is_err(),
+            "expected error for {bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn execute_tool_call_appends_help_reminder_on_error_and_inbox_notice_on_success() {
+    struct NoticeService;
+    impl ApplicationService for NoticeService {
+        fn execute(
+            &self,
+            _caller: &VerifiedPrincipal,
+            _cmd: AppCommand,
+        ) -> PortResult<AppResponse> {
+            Err(PortError::new(PortErrorKind::InvalidInput, "bad input"))
+        }
+        fn query(&self, _caller: &VerifiedPrincipal, _query: AppQuery) -> PortResult<AppResponse> {
+            Ok(AppResponse::McpCatalog(lody_app::McpCatalogOutcome::Json {
+                payload: json!({ "ok": true }),
+            }))
+        }
+        fn mcp_unread_inbox_notice(
+            &self,
+            _caller: &VerifiedPrincipal,
+            _workspace_id: &WorkspaceId,
+            _session_id: &SessionId,
+        ) -> Option<String> {
+            Some(
+                "[Lody Inbox] 1 completed operation unread: op-1 (succeeded). Available via lody_operation (action \"get\")."
+                    .to_string(),
+            )
+        }
+    }
+
+    let dispatcher = McpDispatcher::new(Arc::new(NoticeService), "test-ver");
+    let ctx = McpRequestContext {
+        workspace_id: WorkspaceId("ws-1".into()),
+        session_id: SessionId("sess-1".into()),
+        source_turn_id: None,
+        machine_id: "m-1".into(),
+        workdir: "/tmp".into(),
+    };
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(lody_ports::UserId("u-1".into())),
+    };
+
+    // Error on an action tool appends reminder with command + action.
+    let err_res = dispatcher
+        .call_tool(&ctx, &caller, "lody_operation", &json!({ "action": "get" }))
+        .await;
+    assert_eq!(err_res["isError"], true);
+    let err_blocks = err_res["content"].as_array().unwrap();
+    assert!(
+        err_blocks.last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("lody_help({command:\"lody_operation\",action:\"get\"})")
+    );
+
+    // Success on a non-help tool appends the unread inbox notice.
+    let ok_res = dispatcher
+        .call_tool(
+            &ctx,
+            &caller,
+            "lody_catalog",
+            &json!({ "action": "machines" }),
+        )
+        .await;
+    assert_eq!(ok_res["isError"], false);
+    let ok_blocks = ok_res["content"].as_array().unwrap();
+    assert_eq!(
+        ok_blocks.last().unwrap()["text"].as_str(),
+        Some(
+            "[Lody Inbox] 1 completed operation unread: op-1 (succeeded). Available via lody_operation (action \"get\")."
+        )
+    );
+
+    // lody_help itself never appends either notice or reminder.
+    let help_err = dispatcher
+        .call_tool(&ctx, &caller, "lody_help", &json!({ "detail": "summary" }))
+        .await;
+    assert_eq!(help_err["content"].as_array().unwrap().len(), 1);
+}

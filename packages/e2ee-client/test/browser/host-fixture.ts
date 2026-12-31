@@ -352,6 +352,7 @@ const view = () =>
     })
   );
 const retain = () => localStorage.setItem('remote-records', JSON.stringify(records.map(toHex)));
+const changeLastByte = (hex: string) => hex.slice(0, -2) + (hex.endsWith('00') ? '01' : '00');
 /** A synthetic device's scoped ledger signer from a fixed signature seed. */
 const ledgerSignerOf = (device: BrowserDevice, seed: number) =>
   makeDeviceKeySigner({
@@ -553,6 +554,10 @@ export async function boot(
           genesis: genesis.genesis,
         },
         protection: 'web-crypto',
+        confirmsMemberRemoval: (binding) =>
+          Effect.sync(
+            () => view().classifyDevice?.(deviceIdHex(binding.deviceId)) === 'member-removed'
+          ),
         members: {
           createInvitation: (access, input) =>
             Effect.gen(function* () {
@@ -1645,8 +1650,7 @@ export async function invoke(action: string) {
             genuineCandidateHistory = localStorage.getItem('candidate-history');
             const pages = JSON.parse(genuineCandidateHistory!);
             const last: string = pages[0].recordsHex.at(-1);
-            pages[0].recordsHex[pages[0].recordsHex.length - 1] =
-              last.slice(0, -2) + (last.endsWith('00') ? '01' : '00');
+            pages[0].recordsHex[pages[0].recordsHex.length - 1] = changeLastByte(last);
             localStorage.setItem('candidate-history', JSON.stringify(pages));
             return true;
           }
@@ -1661,7 +1665,7 @@ export async function invoke(action: string) {
               action === 'accountPrepareWithStaleHistory' ? records.slice(0, -1) : [...records];
             const recordsHex = shown.map(toHex);
             if (action === 'accountPrepareWithForgedHistory')
-              recordsHex[recordsHex.length - 1] = recordsHex.at(-1)!.slice(0, -2) + 'ff';
+              recordsHex[recordsHex.length - 1] = changeLastByte(recordsHex.at(-1)!);
             return yield* host.prepareAccount({
               genesisRecordHex: offer.genesisRecordHex,
               membershipId: offer.membershipId,
@@ -2407,6 +2411,20 @@ export async function joinInvoke(action: string, accountId: string) {
         joinInvite = { ...joinInvite, checkpointHash: 'ab'.repeat(32) };
         value = true;
         break;
+      case 'ownerRemoves': {
+        const { request } = decodeMemberKeyPackage(memberRelay.submitted!.at(-1)!);
+        const proposal = Result.getOrThrow(
+          prepareLedgerCommand(view(), ownerDeviceId(), {
+            _tag: 'RemoveMember',
+            membershipId: Result.getOrThrow(Bytes.membershipId(request.requestId.toBytes())),
+          })
+        );
+        records.push(await Effect.runPromise(signLedgerRecord(proposal, ownerLedger)));
+        retain();
+        await joiner.close(offer.workspaceId, accountId);
+        value = true;
+        break;
+      }
       case 'ownerAdmits': {
         // The genesis owner signs the real AdmitMember for exactly the submitted package.
         const { request } = decodeMemberKeyPackage(memberRelay.submitted!.at(-1)!);
@@ -2443,6 +2461,59 @@ export async function joinInvoke(action: string, accountId: string) {
     return { ok: false as const, reason: e.code ?? e.reason ?? e.message };
   }
 }
+/** Hold follow-up work until removal returns. The open round stays asleep throughout. */
+export async function removeAndInspectMailbox(
+  membership: string,
+  scenario: 'deliver' | 'refuse' | 'reopen'
+) {
+  const before = view().inspectState();
+  const start = putAttempts.length;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const work: Promise<unknown>[] = [];
+  executorOverride = (program) => {
+    const ready = work.length ? gate : Promise.resolve();
+    const task = ready.then(() =>
+      Effect.runPromise(program.pipe(Effect.provideService(Clock.Clock, fixedClock)))
+    );
+    work.push(task);
+    return task;
+  };
+  try {
+    await runtime.removeMember!(offer.workspaceId, membership);
+  } finally {
+    executorOverride = undefined;
+  }
+  if (scenario === 'reopen') {
+    await runtime.close(offer.workspaceId, 'account', runtimeLease);
+    runtimeLease = (await runtime.open(offer.workspaceId, undefined, 'account')).readerOwner;
+  }
+  refusePuts = scenario === 'refuse';
+  release();
+  await Promise.all(work);
+  refusePuts = false;
+  const attempts = putAttempts.slice(start);
+  const deliveries = attempts.map(({ frame, stored }) => {
+    const { recipient, epoch } = Result.getOrThrow(envelopeRouting(fromHex(frame)));
+    const device = before.devices.get(recipient as ReturnType<typeof deviceIdHex>)!;
+    return { epoch, stored, member: toHex(device.membershipId.toBytes()), kind: device.kind };
+  });
+  if (scenario !== 'refuse') return { deliveries };
+  const retry = () => runtime.refresh(offer.workspaceId, { keyMode: 'distribute' });
+  await Promise.all([retry(), retry()]);
+  const stored = putAttempts.slice(start + attempts.length);
+  return {
+    deliveries,
+    retriedOriginals:
+      stored.length === attempts.length &&
+      attempts.every(({ id, frame }) =>
+        stored.some((item) => item.stored && item.id === id && item.frame === frame)
+      ),
+  };
+}
+
 export async function runtimeInvoke(action: string) {
   try {
     let value: unknown;
@@ -2850,14 +2921,16 @@ export async function runtimeInvoke(action: string) {
         value = await runtime.approveMemberJoin!(
           offer.workspaceId,
           memberRelay.item!.requestId,
-          'explicit'
+          'explicit',
+          memberRelay.item!.keyPackageHex
         );
         break;
       case 'memberAutomatic':
         value = await runtime.approveMemberJoin!(
           offer.workspaceId,
           memberRelay.item!.requestId,
-          'automatic'
+          'automatic',
+          memberRelay.item!.keyPackageHex
         );
         break;
       case 'memberEmailInvite':
@@ -3197,13 +3270,6 @@ export async function runtimeInvoke(action: string) {
         value = true;
         break;
       default:
-        if (action.startsWith('memberRemove:')) {
-          value = await runtime.removeMember!(
-            offer.workspaceId,
-            action.slice('memberRemove:'.length)
-          );
-          break;
-        }
         throw new Error('unknown runtime action');
     }
     return { ok: true, value };

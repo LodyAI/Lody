@@ -197,6 +197,8 @@ export interface SessionHistoryReader {
   ): readonly SessionTurnRead[] | Promise<readonly SessionTurnRead[]>;
   /** Display-only turn: run.items contains at most the latest step's small
    * summary, not a transcript. Never use this for export, copy, hashes or writes.
+   * Long assistant turns can resolve nested fields on demand while the reader
+   * is alive. Only recent bodies are retained. Use authoritative reads for snapshots.
    * Returned values may be structurally shared; treat them as read-only.
    * Advertise only together with readSubagentRun. */
   readTurnForDisplay?(turnId: string): SessionTurnRead | Promise<SessionTurnRead>;
@@ -241,6 +243,11 @@ export interface SessionHistoryReader {
   waitForChanges?(checkpoint: string, signal: AbortSignal): Promise<void>;
   /** Latest bounded directory page for windowed-history backends. */
   readLatestDirectoryPage?(limit: number): Promise<SessionHistoryDirectoryPage>;
+  /** Latest two rows plus the requested new tail body when available, in one read. */
+  readAppend?(turnId: string): Promise<{
+    readonly page: SessionHistoryDirectoryPage;
+    readonly turn?: SessionTurn;
+  }>;
   /** Bounded page immediately older than `cursor`. */
   readOlderDirectoryPage?(cursor: string, limit: number): Promise<SessionHistoryDirectoryPage>;
   /** Oldest bounded directory page for forward pagination. */

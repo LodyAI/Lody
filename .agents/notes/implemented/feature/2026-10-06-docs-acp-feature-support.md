@@ -7,7 +7,7 @@ Language: [中文](2026-10-06-docs-acp-feature-support.zh.md)
 ## Abstract
 
 Readers coming from Codex or Claude Code could see which capabilities Lody's built-in providers
-support only by reading adapter source. `(migrating)/acp-feature-support` now exists in both locales:
+support only by reading adapter source. `(reference)/(agents-and-extensions)/acp-feature-support` exists in both locales:
 a short explanation of ACP and the `acp-extension-core` `_meta.lody` contract, followed by one
 provider-by-feature matrix for standard ACP capabilities and the ten user-facing v1 agent
 extension capabilities. The matrix is derived from the capability constants, `InitializeResponse`
@@ -25,8 +25,7 @@ not runtime probing, so it can lag a provider update until a maintainer rechecks
 
 ## Decision
 
-- Add `site-docs/content/docs/{en,zh}/(migrating)/acp-feature-support.mdx` and list it in both
-  `(migrating)/meta.json` files. Link it from the migration page body and its Next cards. This
+- Provide `site-docs/content/docs/{en,zh}/(reference)/(agents-and-extensions)/acp-feature-support.mdx`. Link it from the migration page body and its Next cards. This
   extends the reader-path groups from the
   [information-architecture note](2026-10-01-docs-information-architecture.md).
 - Explain ACP, the `acp-extension-core` negotiation model, and the `_meta.lody` capability keys,

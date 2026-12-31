@@ -22,6 +22,9 @@
 - Preserve the cursor of a retained older prefix during live append. Rebase a
   stale branch cursor across the loaded window only; retries must not silently
   fetch the unloaded prefix. Page membership and positions must agree before merge.
+  A Roost append can skip the prefix only when the affected ids are all new
+  and the latest page confirms the old tail followed by exactly those ids.
+  Share pending body reads only across matching membership and content epochs.
 - Outline summaries are lazy: opening builds the directory and retained tail only.
   Hover reads the selected question and replies; released/evicted previews refresh
   on demand after content edits. Business fact derivation is a separate consumer.
@@ -44,7 +47,7 @@
   re-key if the length moved. A reported turn always takes the fresh index row;
   `rowChanged` compares only what it can, and a deferred send configuration
   cannot be diffed without forcing it. A turn nothing reported keeps its row
-  object — placeholder and Virtua caches key on that identity — so carry forward
+  object — placeholder caches key on that identity — so carry forward
   the counts a directory refresh does not supply before comparing them.
 - A row's send configuration projects on first read and memoizes. Do not force
   it while collecting sources; the resolver reads the newest turn or two. `TurnIndexInputConfig` retains `agentConfigId`, `isLatestAssistantForkBlockedByAgentSwitch` derives post-switch fork blocking from index rows, and `resolveInFlightTurnAgentConfigId` reads pending/processing switch provenance without hydrating bodies.

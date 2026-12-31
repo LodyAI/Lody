@@ -110,8 +110,8 @@ checks the separately downloaded Node against its embedded identities.
 authentication, registers next-login/boot startup without launching a second Host,
 and starts the fixed executable through the existing readiness handshake. Generic
 interactive installation can use device authorization; `--no-start` is suitable for
-offline verification. Unknown active Hosts and foreign service definitions are not
-replaced. Service-manager absence is a visible autostart degradation, not a reason
+offline verification. An active Host is stopped only after confirmation or with
+`--replace`; foreign service definitions are not replaced. Service-manager absence is a visible autostart degradation, not a reason
 to deny the initial connection. The current start is detached; future login/boot
 uses the registered service. Native script acceptance does not prove cloud pairing,
 SSH-logout persistence, full Agent execution or production CDN delivery.

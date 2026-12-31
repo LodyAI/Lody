@@ -188,6 +188,7 @@ export const onboardingSurface = stylex.create({
     margin: 0,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   hintCentered: { textAlign: 'center' },
@@ -217,7 +218,7 @@ export const onboardingSurface = stylex.create({
     color: colors.destructive,
   },
   messageBody: { display: 'flex', flexDirection: 'column', gap: space[1], minWidth: 0 },
-  messageText: { margin: 0, overflowWrap: 'anywhere' },
+  messageText: { margin: 0, overflowWrap: 'anywhere', textWrap: 'pretty' },
   /** The underlying detail an error keeps inspectable. */
   messageDetail: {
     margin: 0,

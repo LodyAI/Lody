@@ -1,0 +1,8 @@
+{
+  "title": "Uso, recursos y control",
+  "pages": [
+    "usage-and-quota",
+    "device-resource-monitoring",
+    "session-orchestration"
+  ]
+}

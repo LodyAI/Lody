@@ -501,8 +501,23 @@ impl DesktopHostCoordinator {
         }
     }
 
-    /// Dispatches a Server->Client request to the currently active `DesktopHost` and awaits its correlated response.
+    /// Dispatches a Server->Client request to the currently active `DesktopHost` and awaits its correlated response
+    /// with the coordinator's default `reverse_rpc_timeout`.
     pub async fn send_reverse_request(&self, method: &str, params: Value) -> PortResult<Value> {
+        self.send_reverse_request_with_timeout(method, params, Some(self.reverse_rpc_timeout))
+            .await
+    }
+
+    /// Dispatches a Server->Client request to the currently active `DesktopHost` and awaits its correlated response.
+    ///
+    /// Pass `timeout = None` for human-paced host interactions (such as native file dialogs) so the call waits
+    /// until the host replies, disconnects, or is preempted.
+    pub async fn send_reverse_request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> PortResult<Value> {
         let (tx, rx) = oneshot::channel();
         let (host, req_id, req) = {
             let guard = self.active_host.lock();
@@ -530,23 +545,37 @@ impl DesktopHostCoordinator {
         host.outbound_queue
             .try_enqueue_json_request(WirePriority::P1, &req, true)?;
 
-        let response = match tokio::time::timeout(self.reverse_rpc_timeout, rx).await {
-            Ok(Ok(resp)) => {
-                pending_guard.disarm();
-                resp
-            }
-            Ok(Err(_)) => {
-                return Err(PortError::new(
-                    PortErrorKind::Unavailable,
-                    "active DesktopHost disconnected before replying to reverse request",
-                ));
-            }
-            Err(_) => {
-                return Err(PortError::new(
-                    PortErrorKind::Timeout,
-                    format!("DesktopHost reverse request '{method}' timed out"),
-                ));
-            }
+        let response = match timeout {
+            Some(limit) => match tokio::time::timeout(limit, rx).await {
+                Ok(Ok(resp)) => {
+                    pending_guard.disarm();
+                    resp
+                }
+                Ok(Err(_)) => {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "active DesktopHost disconnected before replying to reverse request",
+                    ));
+                }
+                Err(_) => {
+                    return Err(PortError::new(
+                        PortErrorKind::Timeout,
+                        format!("DesktopHost reverse request '{method}' timed out"),
+                    ));
+                }
+            },
+            None => match rx.await {
+                Ok(resp) => {
+                    pending_guard.disarm();
+                    resp
+                }
+                Err(_) => {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "active DesktopHost disconnected before replying to reverse request",
+                    ));
+                }
+            },
         };
 
         if let Some(err) = response.error {

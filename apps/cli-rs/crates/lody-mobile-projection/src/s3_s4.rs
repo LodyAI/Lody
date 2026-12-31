@@ -15,8 +15,6 @@ use crate::session_items::{MessageReference, split_message_quotes, trimmed_non_e
 
 /// Free-plan workspace session cap (`FREE_SESSION_LIMIT_PER_WORKSPACE`).
 pub const FREE_SESSION_LIMIT_PER_WORKSPACE: usize = 200;
-/// Free-plan per-session user turn cap (`FREE_SESSION_TURN_LIMIT`).
-pub const FREE_SESSION_TURN_LIMIT: usize = 30;
 const MAX_MESSAGE_BYTES_CHARS: usize = 32_000;
 const MAX_TOTAL_ATTACHMENTS: usize = 16;
 const MAX_IMAGE_ATTACHMENTS: usize = 8;
@@ -114,7 +112,6 @@ pub struct BillingEntitlement {
 pub enum QuotaReason {
     WorkspacePaymentRequired,
     FreeSessionLimitReached,
-    FreeSessionTurnLimitReached,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,7 +342,6 @@ pub struct CreateTabParams {
 pub enum CreateSessionRejectReason {
     WorkspacePaymentRequired,
     FreeSessionLimitReached,
-    FreeSessionTurnLimitReached,
     MetadataNotReady,
     MachineNotReady,
     ConnectionSwitched,
@@ -451,10 +447,6 @@ pub struct RespondPermissionParams {
     pub cancelled: Option<bool>,
     #[serde(default)]
     pub outcome: Option<Value>,
-    #[serde(default)]
-    pub writer_seed_b64: Option<String>,
-    #[serde(default)]
-    pub owner_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -930,15 +922,10 @@ pub fn check_session_quota_reason(
 
 pub fn check_turn_quota_reason(
     entitlement: Option<&BillingEntitlement>,
-    current_turn_count: Option<usize>,
+    _current_turn_count: Option<usize>,
 ) -> Option<QuotaReason> {
     if entitlement.is_some_and(|e| e.checkout_pending) {
         return Some(QuotaReason::WorkspacePaymentRequired);
-    }
-    let tier = entitlement.map(|e| e.effective_plan_tier.as_str());
-    let count = current_turn_count?;
-    if tier == Some("free") && count >= FREE_SESSION_TURN_LIMIT {
-        return Some(QuotaReason::FreeSessionTurnLimitReached);
     }
     None
 }
@@ -1841,12 +1828,11 @@ pub fn validate_set_parent_conversation(
         None
     };
     fn logical_parent_of(s: &Session) -> Option<&str> {
-        s.parent_conversation_id
-            .as_ref()
-            .and_then(Option::as_deref)
-            .or(s.opened_by_session_id.as_deref())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
+        let raw = match &s.parent_conversation_id {
+            Some(explicit) => explicit.as_deref(),
+            None => s.opened_by_session_id.as_deref(),
+        };
+        raw.map(str::trim).filter(|v| !v.is_empty())
     }
 
     let Some(parent) = root_of(target) else {
@@ -1963,10 +1949,8 @@ mod tests {
             checkout_pending: false,
         };
         assert_eq!(check_turn_quota_reason(Some(&free), Some(29)), None);
-        assert_eq!(
-            check_turn_quota_reason(Some(&free), Some(30)),
-            Some(QuotaReason::FreeSessionTurnLimitReached)
-        );
+        assert_eq!(check_turn_quota_reason(Some(&free), Some(30)), None);
+        assert_eq!(check_turn_quota_reason(Some(&free), Some(31)), None);
         assert_eq!(
             check_session_quota_reason(Some(&free), Some(200)),
             Some(QuotaReason::FreeSessionLimitReached)
@@ -2255,5 +2239,36 @@ mod tests {
         );
         mixed_9_files.pop();
         assert_eq!(check_attachment_limits(&mixed_9_files), Ok(()));
+    }
+
+    #[test]
+    fn detached_parent_conversation_does_not_trigger_cycle() {
+        let make =
+            |id: &str, opened_by: Option<&str>, parent_conv: Option<Option<&str>>| -> Session {
+                let mut s: Session = serde_json::from_value(json!({
+                    "id": id,
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "resume": "r",
+                    "machineId": "m1",
+                    "title": id,
+                    "status": "idle",
+                    "archived": false,
+                    "pinned": false,
+                    "projectId": "m1:repo:a",
+                    "createdAt": "2026-11-01T00:00:00Z"
+                }))
+                .expect("session fixture");
+                s.opened_by_session_id = opened_by.map(str::to_string);
+                s.parent_conversation_id = parent_conv.map(|inner| inner.map(str::to_string));
+                s
+            };
+        // `b` was opened by `a`, then explicitly detached (`Some(None)`).
+        // Reparenting `a` under `b` must succeed without a false cycle error.
+        let sessions = vec![make("a", None, None), make("b", Some("a"), Some(None))];
+        assert_eq!(
+            validate_set_parent_conversation("a", Some("b"), &sessions),
+            Ok(Some("b".to_string()))
+        );
     }
 }

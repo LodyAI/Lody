@@ -52,14 +52,15 @@ File attachments use `file` blocks; the product contract is in
   one toolbar under the tab strip and lets the body fill the panel, with no card,
   border, radius or close button. Hosts without a side panel keep the modal:
   mobile uses the Drawer below, and the desktop history reader the Dialog.
-  Complete HTML fallback attachments open in the shared `ReadOnlyHtmlPreview`, with
-  an eye toggle beside Copy in the existing header. Source mode and Copy retain
-  the original text; loading, errors and truncated HTML never mount the iframe.
+  Complete standalone HTML attachments open in `StaticHtmlScriptPreview` on
+  credentialless Electron, with inline scripts enabled automatically. Other hosts
+  use `ReadOnlyHtmlPreview`. The eye button and Copy preserve the original source.
+  Only the active rendered view mounts a frame. Loading, errors and truncated HTML
+  never mount one. See [static preview policy](../../../../../.agents/docs/sessions-browser.md).
   On mobile, all these file types use a bottom Drawer/Sheet taking approximately
   94dvh (respecting top and bottom safe areas), with a fixed header and scrolling
   body; HTML fills the available body. The desktop Dialog fallback keeps its
-  55vh content cap. Preview uses the script-free sandbox, with no
-  live-file provenance or Browser connection required.
+  55vh content cap. Standalone preview requires no live-file provenance or Browser connection.
   Story: `SessionFilePreviewPanel.stories.tsx` (`SidePanel*` for the pane).
 - `view.tsx` `SessionFileGroup` routes previews (HTML surface, side-panel tab, modal
   fallback) and resolves the pending machine name. Both render switches and `UserChatBubble` route `file` blocks through it.
@@ -74,9 +75,9 @@ File attachments use `file` blocks; the product contract is in
   (`isNativeAppShell()`): web/electron uses blob + `<a download>`; native mobile routes to
   `@/lib/session-file-native-save.ts` (Capacitor Filesystem chunked base64 write to the
   cache dir → Share sheet → best-effort cleanup; never buffers the whole file). Base64
-  streaming math is in `@/lib/base64-chunk.ts` (tested by `tests/base64-chunk.test.ts`).
+  streaming math is in `@/lib/base64-chunk.ts`.
   Capacitor plugins stay dynamically imported so web/electron bundles remain clean.
-- A group of image attachments is ONE wrapping row (`IMAGE_ATTACHMENT_ROW_CLASS` in
+- A group of image attachments is ONE wrapping row (`viewStyles.imageRow` in
   `view.tsx`), used by `ImageGroupBubble` and the user row's grouped `image` items.
   Never give it a fixed column count or a max width: the thumbnail is a fixed square,
   so a `grid-cols-2` turned a thirteen-image turn into a two-wide tower that scrolled

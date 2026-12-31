@@ -9,9 +9,10 @@ import {
   sessionAgentRoleDurableSnapshotAtomFamily,
   sessionAgentRoleSelectionAtomFamily,
 } from '@/atoms/session-agent-roles';
-import type {
-  AcpConfigOptionSelector,
-  AcpConfigOptionValue,
+import {
+  isModelConfigOptionSelector,
+  type AcpConfigOptionSelector,
+  type AcpConfigOptionValue,
 } from '@/components/shared/acp-selector-options';
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import { filterAcpSessionConfigOptionValues } from '@/lib/acp-session-config-selection';
@@ -52,7 +53,10 @@ export type SessionAgentRoleControl = {
  * Role lives in session-keyed app state because navigation unmounts this
  * composer; accepted choices live in synchronized Turn inputConfig.
  */
+const NOOP_ROLE_SELECT = () => {};
+
 export function useSessionAgentRole({
+  enabled = true,
   sessionId,
   selectionScope,
   provenanceRoleId,
@@ -64,7 +68,6 @@ export function useSessionAgentRole({
   durableRoleReady = true,
   machineId,
   agentConfigId,
-  modelOptions,
   selectedModelId,
   onModelChange,
   modeOptions,
@@ -75,6 +78,8 @@ export function useSessionAgentRole({
   runConfigHasUserEdits = false,
   onConfigOptionChange,
 }: {
+  /** When false (e.g. Bot composers or externally controlled callers), disables effects and returns an empty control. */
+  enabled?: boolean;
   sessionId: SessionId;
   /**
    * Keys the explicit choice and durable snapshot; defaults to the Session. A
@@ -95,9 +100,8 @@ export function useSessionAgentRole({
   durableRoleReady?: boolean;
   machineId: MachineId | null | undefined;
   agentConfigId: AgentConfigId | null | undefined;
-  modelOptions: ReadonlyArray<AcpSessionSelectOption>;
   selectedModelId: string | null;
-  onModelChange?: (value: string) => void;
+  onModelChange?: (value: string, options?: { preserveUnlisted?: boolean }) => void;
   modeOptions: ReadonlyArray<AcpSessionSelectOption>;
   selectedModeId: string | null;
   onModeChange?: (value: string) => void;
@@ -105,20 +109,24 @@ export function useSessionAgentRole({
   configOptionValues: Record<string, AcpConfigOptionValue | undefined> | undefined;
   /** Tracks manual drift even while the selected Role row is unavailable. */
   runConfigHasUserEdits?: boolean;
-  onConfigOptionChange?: (configId: string, value: AcpConfigOptionValue) => void;
+  onConfigOptionChange?: (
+    configId: string,
+    value: AcpConfigOptionValue,
+    options?: { preserveUnlisted?: boolean }
+  ) => void;
 }): SessionAgentRoleControl {
   const postHog = usePostHog();
   const { roles, synced: agentRolesSynced } = useWorkspaceAgentRoles();
   const scopedRoles = useMemo(
     () =>
-      machineId && agentConfigId
+      enabled && machineId && agentConfigId
         ? roles.flatMap((role) => {
             // Bound to this Session's machine: that target is what would run here.
             const bound = bindAgentRoleTarget(role, machineId);
             return bound?.agentConfigId === agentConfigId ? [bound] : [];
           })
         : [],
-    [agentConfigId, machineId, roles]
+    [agentConfigId, enabled, machineId, roles]
   );
   const { resolve: resolveAvailability } = useAgentRoleAvailability(scopedRoles);
   const agentConfigs = useAtomValue(getAllAgentConfigAtom);
@@ -172,7 +180,7 @@ export function useSessionAgentRole({
   const effectiveDurableRoleRevision =
     !durableRoleReady && durableSnapshot ? durableSnapshot.roleRevision : durableRoleRevision;
   useEffect(() => {
-    if (!durableRoleReady) return;
+    if (!enabled || !durableRoleReady) return;
     setDurableSnapshot((current) => {
       if (
         current &&
@@ -210,7 +218,7 @@ export function useSessionAgentRole({
         ? effectiveDurableRoleId
         : (provenanceRoleId ?? null);
   useEffect(() => {
-    if (!durableRoleReady || !selectionOverride || selectionOverrideIsCurrent) {
+    if (!enabled || !durableRoleReady || !selectionOverride || selectionOverrideIsCurrent) {
       return;
     }
     // A newer durable Turn permanently consumes this draft. Otherwise deleting
@@ -280,10 +288,10 @@ export function useSessionAgentRole({
       setSelectionOverride({ roleId, basedOnTurnKeys: effectiveKnownTurnKeys });
 
       const { modelId, modeId, configOptionValues: pinned } = role.runConfig;
-      const appliedModelId =
-        modelId && modelOptions.some((option) => option.value === modelId) ? modelId : undefined;
-      if (appliedModelId) {
-        onModelChange?.(appliedModelId);
+      if (modelId) {
+        // Always tag Role-pinned models so re-picking another Role or refreshing
+        // capabilities later never silently drops the pin and detaches the Role.
+        onModelChange?.(modelId, { preserveUnlisted: true });
       }
       if (modeId && modeOptions.some((option) => option.value === modeId)) {
         onModeChange?.(modeId);
@@ -291,25 +299,51 @@ export function useSessionAgentRole({
       // An option this agent dropped, or whose value it no longer offers, is
       // skipped rather than forced back in — through the same filter every
       // other surface applies to remembered values. A Role that also pins a
-      // different model is the exception: the selectors describe the outgoing
-      // model, whose ladder must not decide the pinned effort.
-      for (const [configId, value] of Object.entries(
+      // model (dedicated or generic config option) is the exception: the
+      // selectors may describe another model or omit the model selector, so
+      // saved model pins and per-model controls are kept and the model option
+      // is applied before per-model controls.
+      const modelSelector = configOptionSelectors.find(isModelConfigOptionSelector);
+      const modelConfigId = modelSelector?.configId ?? 'model';
+      const pinnedConfigModelId =
+        typeof pinned?.[modelConfigId] === 'string' && pinned[modelConfigId].length > 0
+          ? pinned[modelConfigId]
+          : undefined;
+      const pinnedModelId = modelId ?? pinnedConfigModelId;
+      const currentModelId =
+        selectedModelId ||
+        (typeof configOptionValues?.[modelConfigId] === 'string'
+          ? configOptionValues[modelConfigId]
+          : null);
+      const filteredEntries = Object.entries(
         filterAcpSessionConfigOptionValues(pinned, configOptionSelectors, {
-          switchesModel: appliedModelId !== undefined && appliedModelId !== selectedModelId,
+          switchesModel: Boolean(pinnedModelId && pinnedModelId !== currentModelId),
+          preserveUnlistedModel: true,
+          preserveUnlistedPerModelValues: Boolean(pinnedModelId),
         })
-      )) {
-        onConfigOptionChange?.(configId, value);
+      ).sort(([leftId], [rightId]) =>
+        leftId === modelConfigId ? -1 : rightId === modelConfigId ? 1 : 0
+      );
+      for (const [configId, value] of filteredEntries) {
+        const selector = configOptionSelectors.find((candidate) => candidate.configId === configId);
+        onConfigOptionChange?.(
+          configId,
+          value,
+          (selector && isModelConfigOptionSelector(selector)) || configId === modelConfigId
+            ? { preserveUnlisted: true }
+            : undefined
+        );
       }
       // Offered Roles are bound to this Session's own machine and Agent Config.
       captureAgentRoleApplied(postHog, role, { source: 'existing_session', crossMachine: false });
     },
     [
       configOptionSelectors,
+      configOptionValues,
       durableRoleReady,
       effectiveKnownTurnKeys,
       items,
       modeOptions,
-      modelOptions,
       onConfigOptionChange,
       onModeChange,
       onModelChange,
@@ -319,5 +353,13 @@ export function useSessionAgentRole({
     ]
   );
 
+  if (!enabled) {
+    return {
+      items: [],
+      selectedRoleId: null,
+      turnSelection: undefined,
+      onSelect: NOOP_ROLE_SELECT,
+    };
+  }
   return { items, selectedRoleId, turnSelection, onSelect };
 }

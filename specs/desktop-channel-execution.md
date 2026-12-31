@@ -71,7 +71,9 @@ or substitute Stable. Desktop process-switching guidance remains desktop-only.
 ## Evidence and limits
 
 `desktop-bootstrap.ts`, `index.ts`, and `application.ts` separate pre-ready setup,
-ownership gating, and application lifecycle. The startup bundle tests cover the
+ownership gating, and application lifecycle. Desktop identity is resolved separately from the shared local
+execution profile ([decision](../.agents/notes/implemented/architecture/2026-09-23-desktop-channel-identity.md)).
+The startup bundle tests cover the
 lazy import boundary and early callbacks; lease tests cover contention, crash
 release and quit failure. These tests do not prove packaged OS dispatch or older
 version compatibility. Host conflict and Supervisor stop/restart tests cover the

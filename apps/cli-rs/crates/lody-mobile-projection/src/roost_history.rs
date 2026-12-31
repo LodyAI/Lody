@@ -27,7 +27,7 @@ pub struct RoostProjectionOptions {
     /// Enables encrypted Roost projection guards (immutable user fields, proposal-only
     /// foreign system patches, strict signed permission_response overlay, earliest-primary-wins).
     pub encrypted: bool,
-    /// Lowercase 64-char hex Ed25519 public key of this client's Roost writer.
+    /// Lowercase 64-char hex public owner ID of this client's Roost writer.
     ///
     /// In encrypted workspaces, only locally authored sealed `permission_response` turns matching
     /// `local_owner_hex` are overlaid optimistically (matching `projection.ts:187` and

@@ -113,7 +113,7 @@ function SpotlightOnboardingPreview({ defaultOpen = true }: { defaultOpen?: bool
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
         sorbetProviders: 3,
-        sorbetHostSettings: 2,
+        sorbetHostSettings: 4,
       },
       acpCapabilities: {
         [agentConfigId]: {
@@ -228,4 +228,9 @@ export const DarkChinese: Story = {
 
 export const LightChinese: Story = {
   globals: { theme: 'light', locale: 'zh_CN' },
+};
+
+/** The longest copy of the eight languages, in the narrow column. */
+export const LongCopy: Story = {
+  globals: { theme: 'light', locale: 'ru' },
 };

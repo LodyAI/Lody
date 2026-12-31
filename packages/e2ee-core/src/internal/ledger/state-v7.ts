@@ -101,9 +101,8 @@ const PACKET = 72;
 const ABANDONMENT_ROW = 8;
 /** Fixed part of a `CloudMachineLeaf`; the machineId follows its u16be length. */
 const CLOUD_MACHINE_ROW = 227;
-/** Workspace-wide cloud-machine limits (formats-v1 §4.5). */
+/** Workspace-wide active cloud-machine cap (formats-v1 §4.5). */
 export const MAX_ACTIVE_CLOUD_MACHINES = 64;
-export const MAX_LIFETIME_CLOUD_MACHINES = 512;
 
 /** Membership role; the index in {@link MEMBERSHIP_ROLES} is the §6.2 `roleByte`. */
 export type MembershipRole = 'removed' | 'owner' | 'admin' | 'member' | 'guest';
@@ -922,11 +921,7 @@ function decodeSnapshotValue(
       });
 
     const cloudTable = fields[18];
-    if (
-      !(cloudTable instanceof Uint8Array) ||
-      cloudTable.length > MAX_LIFETIME_CLOUD_MACHINES * (CLOUD_MACHINE_ROW + 256)
-    )
-      return yield* fail('canonical');
+    if (!(cloudTable instanceof Uint8Array)) return yield* fail('canonical');
     let activeCloudRows = 0;
     const cloudView = view(cloudTable);
     type CloudRow = { -readonly [K in keyof CloudMachineEntry]: CloudMachineEntry[K] };
@@ -938,7 +933,6 @@ function decodeSnapshotValue(
       if (
         activeByte > 1 ||
         cloudTable.length - at < CLOUD_MACHINE_ROW + length ||
-        cloudMachines.length >= MAX_LIFETIME_CLOUD_MACHINES ||
         (activeByte === 1 && ++activeCloudRows > MAX_ACTIVE_CLOUD_MACHINES)
       )
         return yield* fail('canonical');
@@ -964,11 +958,7 @@ function decodeSnapshotValue(
       at += CLOUD_MACHINE_ROW + length;
     }
     const activeCloud = cloudMachines.filter((c) => c.active);
-    if (
-      cloudMachines.length > MAX_LIFETIME_CLOUD_MACHINES ||
-      activeCloud.length > MAX_ACTIVE_CLOUD_MACHINES
-    )
-      return yield* fail('canonical');
+    if (activeCloud.length > MAX_ACTIVE_CLOUD_MACHINES) return yield* fail('canonical');
     const cloudSigningKeys = yield* bytesAt(fields[19], cloudMachines.length * SIGNING_KEY);
     const cloudControlKeys = yield* bytesAt(fields[20], activeCloud.length * CONTROL_KEY);
     const cloudEncryptionKeys = yield* bytesAt(fields[21], activeCloud.length * ENCRYPTION_KEY);

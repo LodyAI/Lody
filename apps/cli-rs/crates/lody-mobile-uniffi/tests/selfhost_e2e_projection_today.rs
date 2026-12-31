@@ -157,12 +157,14 @@ impl Drop for SelfhostServer {
 }
 
 struct EventCollector {
+    changed: std::sync::Condvar,
     events: Mutex<Vec<MobileClientEvent>>,
 }
 
 impl EventCollector {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            changed: std::sync::Condvar::new(),
             events: Mutex::new(Vec::new()),
         })
     }
@@ -185,6 +187,7 @@ impl EventCollector {
 impl MobileEventListener for EventCollector {
     fn on_client_event(&self, event: MobileClientEvent) {
         self.events.lock().unwrap().push(event);
+        self.changed.notify_all();
     }
 }
 
@@ -893,6 +896,12 @@ fn selfhost_projection_today_journey() {
         ));
     }
 
+    if let Err(err) =
+        long_history::check_long_history(&rt, &client_a, &peer_ns, &client_a_events, &ws, &user_id)
+    {
+        failures.push(format!("Long Loro history: {err}"));
+    }
+
     if let Err(err) = check_bug4_presence_roost_and_items(
         &rt,
         &client_a,
@@ -910,7 +919,6 @@ fn selfhost_projection_today_journey() {
     if let Err(err) = check_bug6_today(
         &rt,
         &temp.path().join("client-offline"),
-        &ready,
         &ca_path,
         &auth_token,
         &client_a,
@@ -1319,11 +1327,15 @@ fn check_bug1_status_view(
             .is_some()
         {
             cat_settled = cat;
+            // The session row and the status view arrive as separate events.
             if cat_settled["sessions"]
                 .as_array()
                 .and_then(|a| a.iter().find(|x| x["id"] == s2))
                 .and_then(|x| x["settledAt"].as_f64())
                 .is_some()
+                && cat_settled["statusView"]["mine"]["settled"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|r| r["id"] == s2))
             {
                 break;
             }
@@ -1420,31 +1432,25 @@ fn check_bug2_live_status(
         .map_err(|e| format!("openSession failed: {e}"))?,
     );
 
+    // The banner follows the daemon's presence. A durable status outlives the turn
+    // and the machine, so on its own it lights nothing.
     let mut b2_errors = Vec::new();
-    let mut got_init = false;
+    let mut opened = None;
     let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline {
-        if let Some(env) = read_session_envelopes(events, sid)
+    while opened.is_none() && Instant::now() < deadline {
+        opened = read_session_envelopes(events, sid)
             .into_iter()
             .rev()
-            .find(|env| env["liveStatus"].is_object())
-        {
-            let ls = &env["liveStatus"];
-            if ls["type"] == "initializing"
-                && ls["stage"] == "boot"
-                && ls["detail"] == "Starting ACP runtime"
-            {
-                got_init = true;
-                break;
-            }
-        }
+            .find(|env| env["status"] == "live");
         std::thread::sleep(Duration::from_millis(80));
     }
-    if !got_init {
-        b2_errors.push(
-            "durable doc.session.status object with stage/detail was not projected into liveStatus"
-                .to_string(),
-        );
+    match opened {
+        None => b2_errors.push("the session with a durable status never went live".to_string()),
+        Some(env) if !env["liveStatus"].is_null() => b2_errors.push(format!(
+            "durable doc.session.status lit the banner without presence: {}",
+            env["liveStatus"]
+        )),
+        Some(_) => {}
     }
 
     let _doc_ephem_keep = rt.block_on(async {
@@ -1698,7 +1704,7 @@ fn check_bug4_presence_roost_and_items(
     let sid = "e2e-roost-items-sess";
     let doc_id = format!("session-{sid}");
     let roost_id = format!("{ws}:sh:{sid}");
-    let writer_seed_b64 = STANDARD.encode([7u8; 32]);
+    let owner_b64 = STANDARD.encode([7u8; 32]);
 
     rt.block_on(async {
         peer_ns
@@ -1736,7 +1742,7 @@ fn check_bug4_presence_roost_and_items(
                         content_json: serde_json::to_string(&turn).unwrap(),
                     }],
                     RoostWriteBatchOpts {
-                        writer_seed_b64: writer_seed_b64.clone(),
+                        owner_b64: owner_b64.clone(),
                         ..RoostWriteBatchOpts::default()
                     },
                 )
@@ -1902,7 +1908,7 @@ fn check_bug4_presence_roost_and_items(
             .write_batch(
                 batch,
                 RoostWriteBatchOpts {
-                    writer_seed_b64: writer_seed_b64.clone(),
+                    owner_b64: owner_b64.clone(),
                     ..RoostWriteBatchOpts::default()
                 },
             )
@@ -2501,7 +2507,6 @@ fn urlencoding_pct(s: &str) -> String {
 fn check_bug6_today(
     rt: &Runtime,
     offline_dir: &Path,
-    ready: &ServerReady,
     ca_path: &Path,
     auth_token: &str,
     client_a: &Arc<MobileLodyClient>,
@@ -2510,14 +2515,28 @@ fn check_bug6_today(
     ws: &str,
     user_id: &str,
 ) -> Result<(), String> {
+    let offline_server_id = "offline-today-e2e";
+    let offline_scoped_dir = offline_dir.join("servers").join(offline_server_id);
+    std::fs::create_dir_all(&offline_scoped_dir)
+        .map_err(|e| format!("create offline scoped dir: {e}"))?;
+    std::fs::write(
+        offline_scoped_dir.join("workspace_mode_pins.json"),
+        serde_json::to_vec_pretty(&json!({
+            "v": 1,
+            "server_id": offline_server_id,
+            "pins": { ws: { "mode": "plaintext" } }
+        }))
+        .map_err(|e| format!("encode offline pins: {e}"))?,
+    )
+    .map_err(|e| format!("write offline pins: {e}"))?;
     let dead_port_cfg = MobileProductionConfig {
-        server_id: String::new(),
+        server_id: offline_server_id.to_string(),
         base_data_dir: offline_dir.to_string_lossy().to_string(),
         initial_workspace_id: Some(ws.to_string()),
         read_only_offline: false,
         instance_id: "e2e-offline-today".to_string(),
-        control_api_url: ready.convex_url.clone(),
-        auth_issuer_url: ready.site_url.clone(),
+        control_api_url: "https://127.0.0.1:9".to_string(),
+        auth_issuer_url: "https://127.0.0.1:9".to_string(),
         streams_sync_url: Some("https://127.0.0.1:9".to_string()),
         user_id: Some(user_id.to_string()),
     };
@@ -2533,7 +2552,6 @@ fn check_bug6_today(
             Box::new(ListenerWrap(offline_events)),
         )
         .map_err(|e| format!("start offline client: {e}"))?;
-    drop(offline_client.verify_plaintext_workspace(ws.to_string()));
     let offline_snap = offline_client
         .today_open_page(
             ws.to_string(),
@@ -2782,3 +2800,6 @@ fn check_bug6_today(
     }
     Ok(())
 }
+
+#[path = "support/long_history.rs"]
+mod long_history;

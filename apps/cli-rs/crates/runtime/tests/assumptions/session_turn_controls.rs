@@ -28,10 +28,14 @@ async fn d04_session_actor_ignores_stale_turn_id_dedups_cancel_id_and_honors_pau
                 turn_id: TurnId("turn_b".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "run B".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -235,10 +239,14 @@ async fn d04_session_actor_subagent_cancel_validates_parent_turn_without_pausing
                 turn_id: TurnId("parent_b".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "parent run".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -354,10 +362,13 @@ async fn d04_loro_runner_rpc_meta_and_doc_cancel_target_id_dedup_pause_inbox_and
             use_worktree: false,
             is_worktree: false,
             project_branch: None,
+            project_new_branch: None,
             base_branch: None,
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -956,34 +967,18 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
     let engine = Arc::new(ConfigurableEngine::new(vec![ws_enc.clone()]));
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: temp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine,
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(RecordingInbox::default()),
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(ConfigPreservingArtifacts),
             acp: Arc::new(SwitchAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )
@@ -999,6 +994,108 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
         })
     }));
     runtime.set_data_plane_push_sink(Arc::new(SignalPushSink(Arc::clone(&push_sig))));
+    let enc_genesis = [0x42u8; 32];
+    let enc_ledger_head = [0x33u8; 32];
+    let enc_local_device_id = [0x11u8; 32];
+    let enc_member_device_id = [0x12u8; 32];
+    let enc_owner_mem = hex::encode([0x22u8; 16]);
+    let enc_profile = loro_e2ee_core::ProtocolProfile::lody_v1();
+    let enc_machine_key =
+        loro_e2ee_core::pq_sig::derive_device_p384_key(&[0x55u8; 32], &enc_profile);
+    let enc_member_key =
+        loro_e2ee_core::pq_sig::derive_device_p384_key(&[0x56u8; 32], &enc_profile);
+    let enc_trust = Arc::new(lody_runtime::InMemoryE2eeWorkspaceTrust::new());
+    enc_trust.set_workspace_trust(lody_runtime::E2eeWorkspaceTrustState {
+        workspace_id: ws_enc.clone(),
+        genesis: enc_genesis,
+        owner_membership_id: enc_owner_mem.clone(),
+        generation: hex::encode([0x66u8; 32]),
+        protocol_profile: enc_profile,
+    });
+    enc_trust.set_local_machine_device_id(ws_enc.clone(), enc_local_device_id);
+    enc_trust.insert_ledger_head(ws_enc.clone(), 1, enc_ledger_head);
+    enc_trust.upsert_device(
+        ws_enc.clone(),
+        lody_runtime::E2eeLedgerDeviceRecord {
+            device_id: enc_local_device_id,
+            membership_id: enc_owner_mem.clone(),
+            user_id: UserId("u_host".to_string()),
+            is_owner: true,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: enc_machine_key.public_key().to_vec(),
+        },
+    );
+    enc_trust.upsert_device(
+        ws_enc.clone(),
+        lody_runtime::E2eeLedgerDeviceRecord {
+            device_id: enc_member_device_id,
+            membership_id: enc_owner_mem,
+            user_id: UserId("u_host".to_string()),
+            is_owner: true,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: enc_member_key.public_key().to_vec(),
+        },
+    );
+    runtime
+        .e2ee_gateway()
+        .set_trust_port(Arc::clone(&enc_trust) as Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>);
+    let append_signed_roost_enc_turn = |sid: &str,
+                                        turn_id: &str,
+                                        prompt: &str,
+                                        agent_config_id: Option<&str>,
+                                        mcp_ids: &[&str]| {
+        let mut input_cfg = serde_json::Map::new();
+        input_cfg.insert("prompt".to_string(), json!(prompt));
+        if let Some(cfg_id) = agent_config_id {
+            input_cfg.insert("agentConfigId".to_string(), json!(cfg_id));
+        }
+        if !mcp_ids.is_empty() {
+            input_cfg.insert("mcpServerIds".to_string(), json!(mcp_ids));
+        }
+        let cfg_val = Value::Object(input_cfg);
+        use sha2::Digest as _;
+        let canon = lody_core::turn_execution_content(&cfg_val, None, None).expect("canon");
+        let digest: [u8; 32] = sha2::Sha256::digest(canon.as_bytes()).into();
+        let sig = lody_core::ExecutionIntentSubject {
+            kind: lody_core::IntentKind::MemberMessage,
+            genesis: enc_genesis,
+            workspace_id: ws_enc.0.clone(),
+            target_machine_id: mid.0.clone(),
+            scope: sid.to_string(),
+            message_id: turn_id.to_string(),
+            content_digest: digest,
+            ledger_position: 1,
+            ledger_head: enc_ledger_head,
+        }
+        .sign_with_p384_scalar(enc_member_key.private_scalar())
+        .expect("sign enc roost turn");
+        let intent = lody_core::ExecutionIntentV2::new(
+            lody_core::IntentKind::MemberMessage,
+            enc_member_device_id,
+            1,
+            enc_ledger_head,
+            sig,
+        )
+        .encode_base64url()
+        .expect("encode enc roost intent");
+        hub.roost_upsert_raw_entry(
+            &ws_enc,
+            sid,
+            &json!({
+                "id": turn_id,
+                "role": "user",
+                "userId": "u_host",
+                "status": "pending",
+                "timestamp": "2026-01-01T00:00:00.000Z",
+                "items": [{ "type": "text", "text": prompt }],
+                "inputConfig": cfg_val,
+                "e2eeIntent": intent,
+            }),
+        )
+        .expect("upsert signed enc roost turn");
+    };
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
         account_id: None,
@@ -1527,14 +1624,12 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
         Some("acp-enc-a"),
         Some("t_enc_1"),
     );
-    append_roost_user_turn(&hub, &ws_enc, sid_enc, "t_enc_1", "enc 1", None, &[]);
+    append_signed_roost_enc_turn(sid_enc, "t_enc_1", "enc 1", None, &[]);
     runtime.notify_data_plane_room_changed(&ws_enc, &DataPlaneRoom::Meta);
     complete_prompt_n(&acp_state, 7, "enc reply 1").await;
     wait_for_turn_settled(&hub, &push_sig, &ws_enc, sid_enc, "t_enc_1").await;
 
-    append_roost_user_turn(
-        &hub,
-        &ws_enc,
+    append_signed_roost_enc_turn(
         sid_enc,
         "t_enc_2",
         "enc 2 switch B",
@@ -1660,57 +1755,31 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
+    use crate::support::NoopControlPlane;
     use lody_app::ApplicationService as _;
     use lody_engine::LoroEngineHub;
     use lody_ports::{
         AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
-        ControlPlanePort, DataPlaneRoom, EntitlementPort, EntitlementStatus, MachineAccessCheck,
-        MachineAccessDecision, ProfileId, StreamsSyncToken, WellKnownDiscoveryDocument,
+        ControlPlanePort, DataPlaneRoom, EntitlementPort, EntitlementStatus, ProfileId,
+        WellKnownDiscoveryDocument,
     };
 
-    struct ExpiredEntitlement;
-    impl EntitlementPort for ExpiredEntitlement {
+    struct UnaskedEntitlement;
+    impl EntitlementPort for UnaskedEntitlement {
         fn workspace_entitlement(
             &self,
             _workspace_id: &WorkspaceId,
         ) -> PortResult<EntitlementStatus> {
-            Ok(EntitlementStatus::ExpiredReadOnly {
-                reason: "subscription expired".to_string(),
-            })
+            panic!("a remote dispatch must not ask for the plan")
         }
     }
 
-    struct StubControlPlane;
-    impl ControlPlanePort for StubControlPlane {
-        fn verify_machine_access(
-            &self,
-            _check: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-            Ok(())
-        }
-        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-            Err(PortError::new(PortErrorKind::Unavailable, "offline"))
-        }
-        fn verify_session_history_read(
-            &self,
-            _: &WorkspaceId,
-            _: &MachineId,
-            _: &SessionId,
-            _: &str,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-    }
-
-    struct ExpiredBackend {
+    struct BillingBackend {
         profile: BackendProfile,
-        cp: StubControlPlane,
-        ent: ExpiredEntitlement,
+        cp: NoopControlPlane,
+        ent: UnaskedEntitlement,
     }
-    impl BackendPort for ExpiredBackend {
+    impl BackendPort for BillingBackend {
         fn profile(&self) -> &BackendProfile {
             &self.profile
         }
@@ -1799,7 +1868,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
     let inbox = Arc::new(RecordingInbox::default());
     let history = Arc::new(MemoryHistory::default());
     let history_check = Arc::clone(&history);
-    let backend = Arc::new(ExpiredBackend {
+    let backend = Arc::new(BillingBackend {
         profile: BackendProfile {
             profile_id: ProfileId("prof_pol".to_string()),
             server_origin: "https://cloud.example.test".to_string(),
@@ -1819,40 +1888,24 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
             },
             network: BackendNetworkPolicy::default(),
         },
-        cp: StubControlPlane,
-        ent: ExpiredEntitlement,
+        cp: NoopControlPlane,
+        ent: UnaskedEntitlement,
     });
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
             history,
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(StubArtifacts),
             acp: Arc::new(RecordingAcpLauncher {
                 state: Arc::clone(&acp),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend: Some(backend),
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -1899,48 +1952,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
     )
     .expect("seed pending_apply guard entry");
 
-    // 1. Remote principals are blocked by ExpiredReadOnly entitlement policy (including wildcard ws).
-    let remote_connected = VerifiedPrincipal::ConnectedMember {
-        profile_id: ProfileId("prof_pol".to_string()),
-        user_id: UserId("u_remote".to_string()),
-    };
-    let err_conn = runtime
-        .steer_session_rpc(
-            &remote_connected,
-            &ws,
-            &sid,
-            None,
-            make_turn(
-                "steer-guard-pending-apply",
-                "must-not-run-when-rejected",
-                Some("u_remote"),
-            ),
-        )
-        .expect_err("expired entitlement must block remote ConnectedMember steer");
-    assert_eq!(err_conn.kind, PortErrorKind::EntitlementReadOnly);
-
-    let remote_encrypted = VerifiedPrincipal::EncryptedMember {
-        profile_id: ProfileId("prof_pol".to_string()),
-        account_id: UserId("u_remote".to_string()),
-        execution_user_id: UserId("e2ee-member:u_remote".to_string()),
-        device_pubkey_hex: "00".to_string(),
-    };
-    let err_enc_wild = runtime
-        .steer_session_rpc(
-            &remote_encrypted,
-            &WorkspaceId("*".to_string()),
-            &sid,
-            None,
-            make_turn(
-                "steer-guard-pending-apply",
-                "must-not-run-when-rejected",
-                Some("u_remote"),
-            ),
-        )
-        .expect_err("expired entitlement must block remote EncryptedMember even via wildcard ws");
-    assert_eq!(err_enc_wild.kind, PortErrorKind::EntitlementReadOnly);
-
-    // 2. Cross-workspace and wrong-machine AgentSession principals are rejected fail-closed.
+    // 1. Cross-workspace and wrong-machine AgentSession principals are rejected fail-closed.
     let agent_wrong_ws = VerifiedPrincipal::AgentSession {
         workspace_id: WorkspaceId("ws_other".to_string()),
         session_id: sid.clone(),
@@ -2026,7 +2038,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         }
     };
 
-    // 3. LocalHost remains usable on ExpiredReadOnly workspace, preserves legitimate userId, and completes idle pending_apply steer.
+    // 2. LocalHost preserves legitimate userId and completes idle pending_apply steer.
     let p_local_legit = acp.prompt_notify.subscribe_next();
     let local_matching = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
@@ -2096,7 +2108,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         }
     };
 
-    // 4. Same-workspace AgentSession completes idle Roost steer and promotes AwaitingHistory cleanly.
+    // 3. Same-workspace AgentSession completes idle Roost steer and promotes AwaitingHistory cleanly.
     let agent_valid = VerifiedPrincipal::AgentSession {
         workspace_id: ws.clone(),
         session_id: sid.clone(),
@@ -2130,7 +2142,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
     });
     wait_roost_assistant_handled("steer-agent-override").await;
 
-    // 5. Verify requester identity resolution across AgentSession, pinned LocalHost, and unpinned LocalHost
+    // 4. Verify requester identity resolution across AgentSession, pinned LocalHost, and unpinned LocalHost
     //    via persisted HistoryTurnRecord.author_user_id on active SessionActor steers.
     let actor_sid = SessionId("sess_d17_actor_id".to_string());
     let local_unpinned = VerifiedPrincipal::LocalHost {
@@ -2148,10 +2160,14 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
                 turn_id: TurnId("t_actor_base".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "actor base".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2246,6 +2262,21 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         "unpinned LocalHost must preserve legitimate original requester userId"
     );
 
+    // 5. A remote member's dispatch goes through without any plan request.
+    let remote_connected = VerifiedPrincipal::ConnectedMember {
+        profile_id: ProfileId("prof_pol".to_string()),
+        user_id: UserId("u_remote".to_string()),
+    };
+    runtime
+        .steer_session_rpc(
+            &remote_connected,
+            &ws,
+            &sid,
+            None,
+            make_turn("steer-remote", "remote prompt", Some("u_remote")),
+        )
+        .expect("remote member steer");
+
     runtime.shutdown().await;
 }
 
@@ -2267,9 +2298,6 @@ mod wave_b_controls {
     }
 
     impl InboxStorePort for WaveBInbox {
-        fn store_name(&self) -> &'static str {
-            "wave-b-memory-inbox"
-        }
         fn admit_turn(
             &self,
             input: &AdmittedTurnInput,
@@ -2439,16 +2467,21 @@ mod wave_b_controls {
     struct WaveBAcpState {
         seq: AtomicUsize,
         probe_count: AtomicUsize,
+        advertises_session_activity: std::sync::atomic::AtomicBool,
         launches: Mutex<Vec<(String, PathBuf, Option<String>)>>,
         prompts: Mutex<Vec<(String, String)>>,
         terminated: Mutex<Vec<String>>,
         sinks_by_id: Mutex<BTreeMap<String, Arc<dyn AcpEventSink>>>,
+        observed_queue:
+            Mutex<std::collections::VecDeque<lody_ports::AcpObservedSessionCapabilities>>,
         prompt_notify: WatchSignal,
+        terminated_notify: WatchSignal,
     }
 
     struct WaveBAcpSession {
         acp_session_id: String,
         acknowledged_steer: bool,
+        observed: Option<lody_ports::AcpObservedSessionCapabilities>,
         state: Arc<WaveBAcpState>,
         sink: Arc<dyn AcpEventSink>,
     }
@@ -2457,27 +2490,35 @@ mod wave_b_controls {
         fn acp_session_id(&self) -> &str {
             &self.acp_session_id
         }
+        fn advertises_session_activity(&self) -> bool {
+            self.state
+                .advertises_session_activity
+                .load(Ordering::SeqCst)
+        }
         fn observed_capabilities(&self) -> Option<lody_ports::AcpObservedSessionCapabilities> {
-            Some(lody_ports::AcpObservedSessionCapabilities {
-                modes: vec![AcpModeSummary {
-                    id: "default".to_string(),
-                    name: "Default".to_string(),
-                    description: None,
-                }],
-                models: vec![AcpModelSummary {
-                    model_id: "model-x".to_string(),
-                    name: "Model X".to_string(),
-                    description: None,
-                }],
-                config_options: Vec::new(),
-                observed_model_config_options: BTreeMap::new(),
-                available_commands: Vec::new(),
-                session_fork: true,
-                acknowledged_steer: self.acknowledged_steer,
-                session_title: true,
-                goal_actions: vec!["approve".to_string(), "reject".to_string()],
-                source_version: "custom-live-1.0".to_string(),
-                auth_methods: Vec::new(),
+            self.observed.clone().or_else(|| {
+                Some(lody_ports::AcpObservedSessionCapabilities {
+                    modes: vec![AcpModeSummary {
+                        id: "default".to_string(),
+                        name: "Default".to_string(),
+                        description: None,
+                    }],
+                    models: vec![AcpModelSummary {
+                        model_id: "model-x".to_string(),
+                        name: "Model X".to_string(),
+                        description: None,
+                    }],
+                    config_options: Vec::new(),
+                    observed_model_config_options: BTreeMap::new(),
+                    available_commands: Vec::new(),
+                    session_fork: true,
+                    acknowledged_steer: self.acknowledged_steer,
+                    session_title: true,
+                    goal_actions: vec!["approve".to_string(), "reject".to_string()],
+                    rate_limits_query: false,
+                    source_version: "custom-live-1.0".to_string(),
+                    auth_methods: Vec::new(),
+                })
             })
         }
         fn send_prompt(&self, prompt: &str) -> PortResult<()> {
@@ -2507,6 +2548,7 @@ mod wave_b_controls {
                 .lock()
                 .expect("terminated")
                 .push(self.acp_session_id.clone());
+            self.state.terminated_notify.signal();
             self.sink.on_acp_event(AcpInboundEvent::ProcessExited {
                 exit_code: Some(0),
                 prompt_was_in_flight: false,
@@ -2543,9 +2585,16 @@ mod wave_b_controls {
                 .lock()
                 .expect("sinks")
                 .insert(acp_sid.clone(), Arc::clone(&sink));
+            let observed = self
+                .state
+                .observed_queue
+                .lock()
+                .expect("observed")
+                .pop_front();
             Ok(Box::new(WaveBAcpSession {
                 acp_session_id: acp_sid,
                 acknowledged_steer: self.acknowledged_steer,
+                observed,
                 state: Arc::clone(&self.state),
                 sink,
             }))
@@ -2622,6 +2671,7 @@ mod wave_b_controls {
                 session_title: true,
                 acknowledged_steer: self.acknowledged_steer,
                 goal_actions: vec!["approve".to_string(), "reject".to_string()],
+                rate_limits_query: false,
                 error: None,
             })
         }
@@ -2736,24 +2786,11 @@ mod wave_b_controls {
         let engine = Arc::new(ConfigurableEngine::new(vec![]));
         let runtime = DaemonRuntime::with_settling_timeout(
             DaemonDependencies {
-                machine_id: mid.clone(),
-                identity: Arc::new(StaticMachineIdentity(mid.clone())),
                 default_cwd: temp.to_path_buf(),
-                shell_command: ("/bin/sh".to_string(), Vec::new()),
-                agent_env_builder: Arc::new(|_| BTreeMap::new()),
-                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-                storage_lease_mode: StorageLeaseMode::OnlineHost,
-                storage_lease: None,
                 engine,
                 history: Arc::new(MemoryHistory::default()),
                 inbox: Arc::new(WaveBInbox::default()),
                 projects: Arc::new(FixedProjects),
-                schedule_repo: Arc::new(UnavailableScheduleRepo),
-                schedule_ledger: Arc::new(UnavailableScheduleLedger),
-                automation_store: Arc::new(UnavailableAutomationStore),
-                automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-                pr_poller_store: Arc::new(UnavailablePrPollerStore),
-                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
                 diff_store: Arc::new(RecordingDiff::default()),
                 artifacts: Arc::new(ProbeArtifacts {
                     state: Arc::clone(&acp_state),
@@ -2763,11 +2800,8 @@ mod wave_b_controls {
                     state: Arc::clone(&acp_state),
                     acknowledged_steer,
                 }),
-                pty: Arc::new(lody_ports::UnavailablePtyPort),
                 worktree: Arc::new(RecordingWorktree::default()),
-                backend: None,
-                clock: Arc::new(SystemClock::new()),
-                ids: Arc::new(SystemIdGenerator::new()),
+                ..crate::support::noop_deps(mid.clone())
             },
             Duration::from_millis(50),
         )
@@ -2775,6 +2809,368 @@ mod wave_b_controls {
         .with_mcp_stdio_mount_builder(Arc::new(|_, _, _, _| None));
         runtime.set_data_plane_push_sink(Arc::new(PushSignalSink(Arc::clone(&push_sig))));
         (runtime, hub, acp_state, push_sig)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn degraded_acp_startup_retries_to_recover_and_quarantines_persistent_degradation() {
+        let temp = tempfile::tempdir().unwrap();
+        let mid = MachineId("m-degraded-startup".to_string());
+        let ws = WorkspaceId("ws-degraded-startup".to_string());
+        let (runtime, hub, acp_state, push_sig) = build_wave_b_runtime(temp.path(), &mid, false);
+        runtime.set_degraded_retry_delay(Duration::ZERO);
+
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        };
+        let initial_cap = json!({
+            "cliType": "custom",
+            "agentType": "custom",
+            "cacheVersion": 14,
+            "acknowledgedSteer": false,
+            "provenance": "runtime",
+            "sourceVersion": "custom-live-1.0",
+            "fetchedAt": 1_000,
+            "modes": [{ "id": "default", "name": "Default" }],
+            "models": [{ "modelId": "model-ok", "name": "Model OK" }],
+        });
+        flock_put_at(
+            &hub,
+            &ws,
+            &mf_room,
+            &[
+                (
+                    &["agentConfig", "cfg-degraded"],
+                    json!({
+                        "id": "cfg-degraded",
+                        "machineId": mid.0,
+                        "name": "Degraded Test",
+                        "cliType": "custom",
+                        "agentType": "custom",
+                        "customAcp": { "command": "/opt/lody-test/degraded-acp", "args": [] },
+                    }),
+                ),
+                (&["acpCapability", "cfg-degraded"], initial_cap.clone()),
+            ],
+            1_000,
+        );
+
+        let degraded_obs = lody_ports::AcpObservedSessionCapabilities {
+            modes: vec![AcpModeSummary {
+                id: "default".to_string(),
+                name: "Default".to_string(),
+                description: None,
+            }],
+            source_version: "custom-live-1.0".to_string(),
+            ..Default::default()
+        };
+        let healthy_obs = lody_ports::AcpObservedSessionCapabilities {
+            modes: vec![AcpModeSummary {
+                id: "default".to_string(),
+                name: "Default".to_string(),
+                description: None,
+            }],
+            models: vec![AcpModelSummary {
+                model_id: "model-healed".to_string(),
+                name: "Model Healed".to_string(),
+                description: None,
+            }],
+            source_version: "custom-live-1.0".to_string(),
+            ..Default::default()
+        };
+
+        // Scenario A: Session 1 attempt 1 is degraded -> terminated before attempt 2 -> recovers.
+        {
+            let mut q = acp_state.observed_queue.lock().expect("observed");
+            q.push_back(degraded_obs.clone());
+            q.push_back(healthy_obs);
+        }
+        let sid1 = "s-degraded-recover";
+        let meta1 = BTreeMap::from([
+            ("id".to_string(), json!(sid1)),
+            ("machineId".to_string(), json!(mid.0)),
+            ("userId".to_string(), json!("u-owner")),
+            ("agentConfigId".to_string(), json!("cfg-degraded")),
+            ("cliType".to_string(), json!("custom")),
+            ("agentType".to_string(), json!("custom")),
+            ("isArchived".to_string(), json!(false)),
+            ("historyBackend".to_string(), json!("loro")),
+            ("latestUserMsgId".to_string(), json!("t1")),
+        ]);
+        hub.create_loro_session_meta(&ws, sid1, &meta1).unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid1,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t1".to_string(),
+                user_id: "u-owner".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "recover".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "recover",
+                    "agentConfigId": "cfg-degraded",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "modelId": "model-ok",
+                }),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+        let (acp_sid_recovered, _) = wait_for_prompt_count(&acp_state, 1).await;
+        assert_eq!(acp_state.launches.lock().unwrap().len(), 2);
+        assert_eq!(acp_state.terminated.lock().unwrap().len(), 1);
+        assert_ne!(acp_sid_recovered, acp_state.terminated.lock().unwrap()[0]);
+        finish_prompt(&acp_state, &acp_sid_recovered, "recovered");
+        wait_for_settled(&hub, &push_sig, &ws, sid1, "t1").await;
+
+        // Scenario B: Session 2 stays degraded across both attempts -> completes turn, keeps
+        // Flock capability row untouched, retires warm agent after Turn 1, and Turn 2 launches fresh.
+        {
+            let mut q = acp_state.observed_queue.lock().expect("observed");
+            q.push_back(degraded_obs.clone());
+            q.push_back(degraded_obs.clone());
+            q.push_back(degraded_obs.clone());
+        }
+        let sid2 = "s-degraded-quarantine";
+        let mut meta2 = meta1.clone();
+        meta2.insert("id".to_string(), json!(sid2));
+        meta2.insert("latestUserMsgId".to_string(), json!("t2"));
+        hub.create_loro_session_meta(&ws, sid2, &meta2).unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid2,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t2".to_string(),
+                user_id: "u-owner".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "turn 2".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "turn 2",
+                    "agentConfigId": "cfg-degraded",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "modelId": "model-ok",
+                }),
+                timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+            },
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+        let (acp_sid_q1, _) = wait_for_prompt_count(&acp_state, 2).await;
+        finish_prompt(&acp_state, &acp_sid_q1, "degraded-ok");
+        wait_for_settled(&hub, &push_sig, &ws, sid2, "t2").await;
+
+        let kept = hub
+            .flock_get_value(&ws, &mf_room, &["acpCapability", "cfg-degraded"])
+            .unwrap()
+            .expect("capability row kept");
+        assert_eq!(kept["models"], initial_cap["models"]);
+
+        // Wait until the quarantined warm agent is retired by SettlingCompleted -> RetireAgent.
+        let mut terminated_rx = acp_state.terminated_notify.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if acp_state.terminated.lock().unwrap().contains(&acp_sid_q1) {
+                    return;
+                }
+                if terminated_rx.changed().await.is_err() {
+                    panic!("terminated signal dropped");
+                }
+            }
+        })
+        .await
+        .expect("quarantined warm agent must be retired after turn");
+
+        let launches_before_t3 = acp_state.launches.lock().unwrap().len();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid2,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t3".to_string(),
+                user_id: "u-owner".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "turn 3".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "turn 3",
+                    "agentConfigId": "cfg-degraded",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "modelId": "model-ok",
+                }),
+                timestamp: "2026-01-01T00:00:02.000Z".to_string(),
+            },
+        )
+        .unwrap();
+        let mut meta2_t3 = meta2.clone();
+        meta2_t3.insert("latestUserMsgId".to_string(), json!("t3"));
+        hub.create_loro_session_meta(&ws, sid2, &meta2_t3).unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+        let (acp_sid_t3, _) = wait_for_prompt_count(&acp_state, 3).await;
+        assert_ne!(
+            acp_sid_t3, acp_sid_q1,
+            "next turn must not reuse quarantined agent"
+        );
+        assert!(acp_state.launches.lock().unwrap().len() > launches_before_t3);
+        finish_prompt(&acp_state, &acp_sid_t3, "fresh-ok");
+        wait_for_settled(&hub, &push_sig, &ws, sid2, "t3").await;
+
+        // Scenario C: Degraded startup with active native background work stays alive through
+        // `Running` -> `Background` (emitting late chunks) and retires once `Idle` arrives.
+        acp_state
+            .advertises_session_activity
+            .store(true, Ordering::SeqCst);
+        {
+            let mut q = acp_state.observed_queue.lock().expect("observed");
+            q.push_back(degraded_obs.clone());
+            q.push_back(degraded_obs);
+        }
+        let sid3 = "s-degraded-native-work";
+        let mut meta3 = meta1.clone();
+        meta3.insert("id".to_string(), json!(sid3));
+        meta3.insert("latestUserMsgId".to_string(), json!("t4"));
+        hub.create_loro_session_meta(&ws, sid3, &meta3).unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid3,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t4".to_string(),
+                user_id: "u-owner".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "start background work".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "start background work",
+                    "agentConfigId": "cfg-degraded",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "modelId": "model-ok",
+                }),
+                timestamp: "2026-01-01T00:00:03.000Z".to_string(),
+            },
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+        let (acp_sid_bg, _) = wait_for_prompt_count(&acp_state, 4).await;
+        let bg_sink = acp_state
+            .sinks_by_id
+            .lock()
+            .expect("sinks")
+            .get(&acp_sid_bg)
+            .cloned()
+            .expect("bg sink");
+        bg_sink.on_acp_event(AcpInboundEvent::SessionActivity {
+            activity: lody_ports::AcpNativeActivity::Running,
+        });
+        bg_sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "subagent started".to_string(),
+        });
+        bg_sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+
+        // Wait until turn t4 is marked handled while native activity is Running.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut rx = push_sig.subscribe();
+            loop {
+                if let Ok(Some(meta)) = hub.read_session_meta_entry(&ws, sid3)
+                    && meta.last_handled_user_msg_id.as_deref() == Some("t4")
+                {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    panic!("push_sig dropped");
+                }
+            }
+        })
+        .await
+        .expect("turn t4 handled while native work running");
+
+        let wait_history_contains = |needle: &str| {
+            let hub = &hub;
+            let push_sig = &push_sig;
+            let ws = &ws;
+            let needle = needle.to_string();
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    let mut rx = push_sig.subscribe();
+                    loop {
+                        let entries = hub
+                            .read_loro_session_history_entries(ws, sid3)
+                            .unwrap_or_default();
+                        if entries
+                            .iter()
+                            .any(|entry| entry.to_string().contains(&needle))
+                        {
+                            return;
+                        }
+                        if rx.changed().await.is_err() {
+                            panic!("push_sig dropped while waiting for {needle}");
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for history containing {needle}"));
+            }
+        };
+
+        // Late chunk during Running proves ensure_turn_settled_on_exit kept the agent alive.
+        bg_sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: " late-running".to_string(),
+        });
+        wait_history_contains("late-running").await;
+        assert!(
+            !acp_state.terminated.lock().unwrap().contains(&acp_sid_bg),
+            "degraded agent must not be terminated while native work is Running"
+        );
+
+        // Transition Running -> Background: agent must remain alive.
+        bg_sink.on_acp_event(AcpInboundEvent::SessionActivity {
+            activity: lody_ports::AcpNativeActivity::Background,
+        });
+        bg_sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: " late-bg".to_string(),
+        });
+        wait_history_contains("late-bg").await;
+        assert!(
+            !acp_state.terminated.lock().unwrap().contains(&acp_sid_bg),
+            "degraded agent must not be terminated while native work is Background"
+        );
+
+        // Transition Background -> Idle: idle pump retires agent cleanly without deadlocking.
+        bg_sink.on_acp_event(AcpInboundEvent::SessionActivity {
+            activity: lody_ports::AcpNativeActivity::Idle,
+        });
+        let mut terminated_rx = acp_state.terminated_notify.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if acp_state.terminated.lock().unwrap().contains(&acp_sid_bg) {
+                    return;
+                }
+                if terminated_rx.changed().await.is_err() {
+                    panic!("terminated signal dropped");
+                }
+            }
+        })
+        .await
+        .expect("degraded agent must retire once native work reports Idle");
+        wait_for_settled(&hub, &push_sig, &ws, sid3, "t4").await;
+        let _ = runtime.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3149,9 +3545,8 @@ mod wave_b_controls {
                 "Provider A system v1\n\nInitial frozen role instruction\n\nAudit diff carefully"
             )
         );
-        finish_prompt(&acp_state, &acp_sid_role, "role turn done");
-        wait_for_settled(&hub, &push_sig, &ws, sid_role, "t-role-1").await;
 
+        // Keep the caller active through all creates. An idle parent can be reclaimed.
         // 2. MCP lody_session_create: multi-machine Role requires agentRoleMachineId.
         let multi_err = runtime
             .execute_async(
@@ -3251,7 +3646,7 @@ mod wave_b_controls {
         let (acp_sid_role_child, sent_child_prompt) = wait_for_prompt_count(&acp_state, 2).await;
         assert_eq!(
             sent_child_prompt,
-            "Provider A system EDITED v2\n\nEDITED role instruction\n\nCheck PR"
+            "[Lody] This message was sent by another agent, not by a human.\nSource Session: s-role-frozen, Agent\n\nProvider A system EDITED v2\n\nEDITED role instruction\n\nCheck PR"
         );
         let child_meta = hub
             .read_session_meta_fields_map(&ws, &role_child_sid)
@@ -3326,7 +3721,10 @@ mod wave_b_controls {
             other => panic!("expected provider B session json, got {other:?}"),
         };
         let (acp_sid_b, sent_b_prompt) = wait_for_prompt_count(&acp_state, 3).await;
-        assert_eq!(sent_b_prompt, "Alternate provider B prompt\n\nTask B");
+        assert_eq!(
+            sent_b_prompt,
+            "[Lody] This message was sent by another agent, not by a human.\nSource Session: s-role-frozen, Agent\n\nAlternate provider B prompt\n\nTask B"
+        );
         finish_prompt(&acp_state, &acp_sid_b, "b done");
         let b_meta = hub
             .read_session_meta_fields_map(&ws, &b_sid)
@@ -3341,6 +3739,8 @@ mod wave_b_controls {
         )
         .await;
 
+        finish_prompt(&acp_state, &acp_sid_role, "role turn done");
+        wait_for_settled(&hub, &push_sig, &ws, sid_role, "t-role-1").await;
         runtime.shutdown().await;
     }
 
@@ -3497,4 +3897,448 @@ mod wave_b_controls {
         );
         runtime.shutdown().await;
     }
+}
+
+/// `session/dispatch-turn` can beat the client's own write of the message. A reply written
+/// before the message arrives is concurrent with it and can sort first on every device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_offered_before_its_message_arrives_replies_after_it() {
+    let fx = super::session_fork::Fixture::new();
+    let (offered, other) = ("sess-offered", "sess-other");
+    for sid in [offered, other] {
+        fx.seed_session_meta(sid, "loro", Vec::new());
+    }
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    let turn = serde_json::from_value(json!({
+        "turnId": "u1", "prompt": "u1", "configOptionValues": {}, "status": "pending",
+    }))
+    .expect("turn");
+    let disposition = fx
+        .runtime
+        .dispatch_session_turn(&caller, &fx.ws, &SessionId(offered.to_string()), turn)
+        .expect("offer");
+    assert_eq!(disposition, "accepted");
+    // A whole turn of another Session runs meanwhile: long enough for the offered one.
+    fx.sync_user_message(other, "u-other");
+    fx.wait_roost_turn_handled(other, "u-other").await;
+    let history = || {
+        fx.hub
+            .read_loro_session_history_entries(&fx.ws, offered)
+            .expect("history")
+    };
+    assert!(history().is_empty(), "written too early: {:?}", history());
+
+    fx.sync_user_message(offered, "u1");
+    fx.wait_roost_turn_handled(offered, "u1").await;
+    let roles: Vec<_> = history()
+        .iter()
+        .map(|entry| entry["role"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(roles, ["user", "assistant"]);
+}
+
+/// Non-Roost clients write turns to `mq` and send `session/dispatch-turn`. With the default
+/// 60s offered-message wait active, the daemon must promote `mq` immediately instead of
+/// blocking on `history` before promotion can run (BUG-017).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_mq_backed_non_roost_offer_promotes_without_waiting_60s() {
+    let fx = super::session_fork::Fixture::new();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    let enqueue_mq = |sid: &str, turn_id: &str| {
+        fx.hub
+            .mutate_loro_session_doc(
+                &fx.ws,
+                sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::EnqueueMqMessage {
+                    item: json!({
+                        "userTurnId": turn_id,
+                        "operationId": format!("queue:{turn_id}"),
+                        "task": turn_id,
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                        "userId": "user-local",
+                        "acpSessionConfig": { "prompt": turn_id },
+                    }),
+                },
+            )
+            .expect("enqueue mq message");
+    };
+    let make_turn = |turn_id: &str| {
+        serde_json::from_value(json!({
+            "turnId": turn_id, "prompt": turn_id, "configOptionValues": {}, "status": "pending",
+        }))
+        .expect("turn")
+    };
+
+    // Case A: `mq` is already present when `session/dispatch-turn` arrives.
+    let mq_first = "sess-mq-first";
+    fx.seed_session_meta(mq_first, "loro", Vec::new());
+    enqueue_mq(mq_first, "u-mq-first");
+    let disposition = fx
+        .runtime
+        .dispatch_session_turn(
+            &caller,
+            &fx.ws,
+            &SessionId(mq_first.to_string()),
+            make_turn("u-mq-first"),
+        )
+        .expect("offer mq-first");
+    assert_eq!(disposition, "accepted");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fx.wait_roost_turn_handled(mq_first, "u-mq-first"),
+    )
+    .await
+    .expect("mq-first turn must promote and finish without waiting 60s");
+    let history_a = fx
+        .hub
+        .read_loro_session_history_entries(&fx.ws, mq_first)
+        .expect("history_a");
+    let roles_a: Vec<_> = history_a
+        .iter()
+        .map(|entry| entry["role"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(roles_a, ["user", "assistant"]);
+    assert_eq!(history_a[0]["id"], json!("u-mq-first"));
+    assert!(
+        fx.hub
+            .read_loro_session_mq_entries(&fx.ws, mq_first)
+            .expect("mq_a")
+            .is_empty()
+    );
+
+    // Case B: `session/dispatch-turn` arrives before `mq` syncs.
+    let (rpc_first, other) = ("sess-rpc-first", "sess-mq-other");
+    for sid in [rpc_first, other] {
+        fx.seed_session_meta(sid, "loro", Vec::new());
+    }
+    let disposition = fx
+        .runtime
+        .dispatch_session_turn(
+            &caller,
+            &fx.ws,
+            &SessionId(rpc_first.to_string()),
+            make_turn("u-rpc-first"),
+        )
+        .expect("offer rpc-first");
+    assert_eq!(disposition, "accepted");
+    // A whole turn on another session runs meanwhile: still no early reply before `mq` arrives.
+    fx.sync_user_message(other, "u-other");
+    fx.wait_roost_turn_handled(other, "u-other").await;
+    let early_history = fx
+        .hub
+        .read_loro_session_history_entries(&fx.ws, rpc_first)
+        .expect("early history");
+    assert!(
+        early_history.is_empty(),
+        "written too early: {early_history:?}"
+    );
+
+    enqueue_mq(rpc_first, "u-rpc-first");
+    fx.notify_doc(rpc_first);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fx.wait_roost_turn_handled(rpc_first, "u-rpc-first"),
+    )
+    .await
+    .expect("rpc-first turn must promote on mq sync without waiting 60s");
+    let history_b = fx
+        .hub
+        .read_loro_session_history_entries(&fx.ws, rpc_first)
+        .expect("history_b");
+    let roles_b: Vec<_> = history_b
+        .iter()
+        .map(|entry| entry["role"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(roles_b, ["user", "assistant"]);
+    assert_eq!(history_b[0]["id"], json!("u-rpc-first"));
+    assert!(
+        fx.hub
+            .read_loro_session_mq_entries(&fx.ws, rpc_first)
+            .expect("mq_b")
+            .is_empty()
+    );
+
+    fx.runtime.shutdown().await;
+}
+
+/// When a running turn is stopped with `pause_inbox: true`, `skip_auto_promote` is set for
+/// the drain iteration that follows. An offered turn B whose `userTurnId` matches the first
+/// unpaused `mq` item (skipping earlier paused drafts) must still promote and run promptly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_mq_backed_offer_runs_after_stop_when_first_unpaused_mq_matches() {
+    let fx = super::session_fork::Fixture::new();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    let sid = "sess-stop-match";
+    fx.seed_session_meta(sid, "loro", Vec::new());
+
+    fx.acp.hold_prompts.store(true, Ordering::SeqCst);
+    fx.sync_user_message(sid, "u-t1");
+    fx.wait_until("T is running", || {
+        fx.acp
+            .prompts
+            .lock()
+            .expect("prompts")
+            .iter()
+            .any(|(_, p)| p == "u-t1")
+            && fx
+                .runtime
+                .session_live_status(&caller, &fx.ws, &SessionId(sid.to_string()), false)
+                .is_ok_and(|s| s.state == "running")
+    })
+    .await;
+    fx.acp.hold_prompts.store(false, Ordering::SeqCst);
+
+    let enqueue = |turn_id: &str, paused: bool| {
+        fx.hub
+            .mutate_loro_session_doc(
+                &fx.ws,
+                sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::EnqueueMqMessage {
+                    item: json!({
+                        "userTurnId": turn_id,
+                        "operationId": format!("queue:{turn_id}"),
+                        "task": turn_id,
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                        "userId": "user-local",
+                        "paused": paused,
+                        "acpSessionConfig": { "prompt": turn_id },
+                    }),
+                },
+            )
+            .expect("enqueue mq message");
+    };
+    enqueue("u-p1", true);
+    enqueue("u-b1", false);
+
+    let turn_b = serde_json::from_value(json!({
+        "turnId": "u-b1", "prompt": "u-b1", "configOptionValues": {}, "status": "pending",
+    }))
+    .expect("turn");
+    let disposition = fx
+        .runtime
+        .dispatch_session_turn(&caller, &fx.ws, &SessionId(sid.to_string()), turn_b)
+        .expect("offer u-b1");
+    assert_eq!(disposition, "accepted");
+
+    let cancel = fx
+        .runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: fx.ws.clone(),
+                session_id: SessionId(sid.to_string()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: Some("stop-match-1".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("stop T");
+    assert_eq!(
+        cancel,
+        AppResponse::SessionCancelled {
+            session_id: SessionId(sid.to_string()),
+            applied: true,
+        }
+    );
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fx.wait_roost_turn_handled(sid, "u-b1"),
+    )
+    .await
+    .expect("matching mq offer B must run promptly after stop");
+
+    let history = fx
+        .hub
+        .read_loro_session_history_entries(&fx.ws, sid)
+        .expect("history");
+    let user_b_pos = history
+        .iter()
+        .position(|entry| entry["role"] == "user" && entry["id"] == "u-b1")
+        .expect("user u-b1 in history");
+    let assistant_b_pos = history
+        .iter()
+        .position(|entry| entry["role"] == "assistant" && entry["userTurnId"] == "u-b1")
+        .expect("assistant for u-b1 in history");
+    assert!(
+        user_b_pos < assistant_b_pos,
+        "user u-b1 must precede assistant u-b1: {history:?}"
+    );
+    let tail: Vec<_> = history[history.len() - 2..]
+        .iter()
+        .map(|entry| {
+            (
+                entry["role"].as_str().unwrap_or_default().to_string(),
+                entry["id"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            ("user".to_string(), "u-b1".to_string()),
+            ("assistant".to_string(), "assistant-u-b1".to_string()),
+        ]
+    );
+
+    let mq_entries = fx
+        .hub
+        .read_loro_session_mq_entries(&fx.ws, sid)
+        .expect("mq");
+    assert!(
+        !mq_entries.iter().any(|e| e["userTurnId"] == "u-b1"),
+        "u-b1 must be removed from mq: {mq_entries:?}"
+    );
+    assert!(
+        mq_entries
+            .iter()
+            .any(|e| e["userTurnId"] == "u-p1" && e["paused"] == true),
+        "paused draft u-p1 must remain paused in mq: {mq_entries:?}"
+    );
+    {
+        let prompts = fx.acp.prompts.lock().expect("prompts");
+        assert!(
+            prompts.iter().any(|(_, p)| p == "u-b1"),
+            "prompt u-b1 must be sent: {prompts:?}"
+        );
+        assert!(
+            !prompts.iter().any(|(_, p)| p == "u-p1"),
+            "paused draft u-p1 must not be prompted: {prompts:?}"
+        );
+    }
+
+    fx.runtime.shutdown().await;
+}
+
+/// When a running turn is stopped with `pause_inbox: true` and an unrelated unpaused draft A
+/// sits ahead of offered turn B in `mq`, A must stay held in `mq` while B's offer waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unrelated_unpaused_mq_draft_stays_held_after_stop_while_later_offer_waits() {
+    let fx = super::session_fork::Fixture::new();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    let (sid, other) = ("sess-stop-nomatch", "sess-stop-other");
+    for s in [sid, other] {
+        fx.seed_session_meta(s, "loro", Vec::new());
+    }
+
+    fx.acp.hold_prompts.store(true, Ordering::SeqCst);
+    fx.sync_user_message(sid, "u-t2");
+    fx.wait_until("T is running", || {
+        fx.acp
+            .prompts
+            .lock()
+            .expect("prompts")
+            .iter()
+            .any(|(_, p)| p == "u-t2")
+            && fx
+                .runtime
+                .session_live_status(&caller, &fx.ws, &SessionId(sid.to_string()), false)
+                .is_ok_and(|s| s.state == "running")
+    })
+    .await;
+    fx.acp.hold_prompts.store(false, Ordering::SeqCst);
+
+    let enqueue = |turn_id: &str| {
+        fx.hub
+            .mutate_loro_session_doc(
+                &fx.ws,
+                sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::EnqueueMqMessage {
+                    item: json!({
+                        "userTurnId": turn_id,
+                        "operationId": format!("queue:{turn_id}"),
+                        "task": turn_id,
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                        "userId": "user-local",
+                        "paused": false,
+                        "acpSessionConfig": { "prompt": turn_id },
+                    }),
+                },
+            )
+            .expect("enqueue mq message");
+    };
+    enqueue("u-a2");
+    enqueue("u-b2");
+
+    let turn_b = serde_json::from_value(json!({
+        "turnId": "u-b2", "prompt": "u-b2", "configOptionValues": {}, "status": "pending",
+    }))
+    .expect("turn");
+    let disposition = fx
+        .runtime
+        .dispatch_session_turn(&caller, &fx.ws, &SessionId(sid.to_string()), turn_b)
+        .expect("offer u-b2");
+    assert_eq!(disposition, "accepted");
+
+    let cancel = fx
+        .runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: fx.ws.clone(),
+                session_id: SessionId(sid.to_string()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: Some("stop-nomatch-1".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("stop T");
+    assert_eq!(
+        cancel,
+        AppResponse::SessionCancelled {
+            session_id: SessionId(sid.to_string()),
+            applied: true,
+        }
+    );
+
+    fx.notify_doc(sid);
+    fx.sync_user_message(other, "u-other-nomatch");
+    fx.wait_roost_turn_handled(other, "u-other-nomatch").await;
+
+    let mq_entries = fx
+        .hub
+        .read_loro_session_mq_entries(&fx.ws, sid)
+        .expect("mq");
+    assert!(
+        mq_entries.iter().any(|e| e["userTurnId"] == "u-a2"),
+        "unrelated draft u-a2 must stay in mq: {mq_entries:?}"
+    );
+    let history = fx
+        .hub
+        .read_loro_session_history_entries(&fx.ws, sid)
+        .expect("history");
+    assert!(
+        !history.iter().any(|e| e["id"] == "u-a2"),
+        "unrelated draft u-a2 must be absent from history: {history:?}"
+    );
+    {
+        let prompts = fx.acp.prompts.lock().expect("prompts");
+        assert!(
+            !prompts.iter().any(|(_, p)| p == "u-a2"),
+            "no prompt must be sent for unrelated draft u-a2: {prompts:?}"
+        );
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), fx.runtime.shutdown())
+        .await
+        .expect("shutdown while offer waits");
 }

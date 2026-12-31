@@ -1,42 +1,42 @@
 {
   "name": "devin",
-  "version": "3000.17.16",
+  "version": "3000.17.27",
   "artifacts": {
     "darwin-arm64": {
-      "fileName": "devin-3000.17.16-darwin-arm64.tar.zst",
-      "sha256": "2423a0b74c00dec2bbf3cebf026a08c15d783770b8ee310ceec62aca2d1b9cc1",
-      "size": 72015412,
-      "sourceSha256": "0aba8924136a5c7ed5eb88b7ea8961e10433061a4e8b4aa6bf8cf9dba2caa54f"
+      "fileName": "devin-3000.17.27-darwin-arm64.tar.zst",
+      "sha256": "79627a97d19c2117f1447a1348018a20c082de297cd7da144d9820f9655ef96e",
+      "size": 72234063,
+      "sourceSha256": "4ce1d19d770d69f70f07c52a10fabf3c96adbe9c1dafa7f33b5b48ab3610db64"
     },
     "darwin-x64": {
-      "fileName": "devin-3000.17.16-darwin-x64.tar.zst",
-      "sha256": "d1572ab1633fdb9f4c36a4f48a36b77504f346a065bb65e524a73dded5790714",
-      "size": 78873914,
-      "sourceSha256": "dd48025245de332a6b41798ce92229fa1ac19c788286f10ab77f6d1c48b24c35"
+      "fileName": "devin-3000.17.27-darwin-x64.tar.zst",
+      "sha256": "1e92253091b56b564d9fcd1076fba2220fc11d52ea94c67c14454749ce337087",
+      "size": 78764018,
+      "sourceSha256": "ef571c667c07a1936c53e7972aa0cf85895e0deb8ba221b3f11dff222335f12e"
     },
     "linux-arm64": {
-      "fileName": "devin-3000.17.16-linux-arm64.tar.zst",
-      "sha256": "13b5448d1a5770e3df79eef897a04d58ebf1e98abeee9957bc49fd01997214d3",
-      "size": 74283305,
-      "sourceSha256": "1e79ca5f3ecb7d122c701d26d5dfd61fa43d1d5e831e83c6726c5e2a0f997cde"
+      "fileName": "devin-3000.17.27-linux-arm64.tar.zst",
+      "sha256": "7760c871c3ba103744b2df3d98ca07b5d088f1defef1546de2ce2e59635d40f3",
+      "size": 74480071,
+      "sourceSha256": "c015a8051078adc7d76508ff505105cc7e79b1965d1303cc293a106ac17fbd7d"
     },
     "linux-x64": {
-      "fileName": "devin-3000.17.16-linux-x64.tar.zst",
-      "sha256": "64d1e6d4fd6e0b9a7593c0536271fb932e3f275af60f9ee69b98b56aee8c0634",
-      "size": 78539834,
-      "sourceSha256": "5cba0c2d804949ef864fc6933efd61fddfd0b413fbc4d66e8c9a966895f6b9f1"
+      "fileName": "devin-3000.17.27-linux-x64.tar.zst",
+      "sha256": "13ee890f52ca8a4d4a3698d7f4faba037a1c2cdb7b0e7281573e0a042680f77a",
+      "size": 78642220,
+      "sourceSha256": "bd0167ec46273de70bd95596b0afaee2b18cb695879529ec3de2702cc0715dc9"
     },
     "win32-arm64": {
-      "fileName": "devin-3000.17.16-win32-arm64.tar.zst",
-      "sha256": "ad316338bedf84bae9f5ebe68a5e35db796ffd7bd9d34430f38c7db9b760dcdb",
-      "size": 70785393,
-      "sourceSha256": "7e673fb6f7024b6adaa0f7d7d0c5b4e59e9859cd3470a543f1414fd95963a71f"
+      "fileName": "devin-3000.17.27-win32-arm64.tar.zst",
+      "sha256": "0d1ae527e1a6d6be17757b051eee78a188f9ba94d2ff3d32b8c6247f1357698c",
+      "size": 70784021,
+      "sourceSha256": "f525fb39f0487fa38398114553ed707c88fe36d9c60d9284eb156cdcea4ba0de"
     },
     "win32-x64": {
-      "fileName": "devin-3000.17.16-win32-x64.tar.zst",
-      "sha256": "5cf533b8a8dd6f958416d3c1f4769dc9b0041b99facbcbfabcae7a312633569a",
-      "size": 78924862,
-      "sourceSha256": "4916696dc8989435c90a2d2693647ec6ab5aad34830756d796414d60ad5ed74a"
+      "fileName": "devin-3000.17.27-win32-x64.tar.zst",
+      "sha256": "6176ccae37053fa212c36c656285336fd9c0a905268dae5ae7ade64fcd919af3",
+      "size": 78726196,
+      "sourceSha256": "3b16d24e9d9bd59e970de890eb0200f4fe0f839f81cf81bd00a41a44c0db2ae9"
     }
   }
 }

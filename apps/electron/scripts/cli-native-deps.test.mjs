@@ -67,6 +67,10 @@ test('desktop packages keep only the target SQLite binding and runtime client fi
           const fileStat = { isDirectory: () => false }
           assert.ok(!include(path.join(out, 'previous.zip'), fileStat))
           assert.ok(!include(path.join(appDir, 'resources/icon-nightly-win.png'), fileStat))
+          assert.ok(!include(path.join(appDir, 'native/window-buttons/layout.m'), fileStat))
+          assert.ok(
+            !include(path.join(appDir, 'native/window-buttons/build/window_buttons.node'), fileStat)
+          )
           assert.ok(!include(path.join(appDir, 'native/notifications/permission.m'), fileStat))
           assert.ok(
             !include(
@@ -111,7 +115,8 @@ async function postinstallFixture(directory, { installerExit = 0, sparkleExit = 
   await Promise.all([scripts, electron, bin].map((dir) => mkdir(dir, { recursive: true })))
   for (const source of [
     'postinstall.mjs',
-    'build-notification-permission.mjs',
+    'build-mac-addons.mjs',
+    '../native/window-buttons/layout.m',
     '../native/notifications/permission.m'
   ]) {
     await cp(new URL(source, import.meta.url), path.join(scripts, source))
@@ -148,7 +153,7 @@ async function postinstallFixture(directory, { installerExit = 0, sparkleExit = 
     })
 }
 
-test('desktop postinstall prepares Electron, macOS notification permission and Sparkle without rebuilding dependencies', async () => {
+test('desktop postinstall prepares Electron, macOS window buttons, notification permission and Sparkle without rebuilding dependencies', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'lody-native-postinstall-'))
   try {
     const install = await postinstallFixture(directory)
@@ -166,6 +171,10 @@ test('desktop postinstall prepares Electron, macOS notification permission and S
       )
       assert.equal(typeof addon.getPermissionStatus, 'function')
       assert.equal(typeof addon.requestPermission, 'function')
+      const buttons = createRequire(import.meta.url)(
+        path.join(directory, 'native/window-buttons/build/window_buttons.node')
+      )
+      assert.equal(buttons.setCompact(Buffer.alloc(8), true), false)
     }
   } finally {
     await rm(directory, { recursive: true, force: true })
@@ -497,6 +506,8 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
     }
     const distFiles = fs.readdirSync(path.join(stagedSorbetDir, 'dist'))
     assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'build-id')), true)
+    assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'version')), true)
+    assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'image-worker.js')), true)
     assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'plugin', 'runtime.js')), true)
     assert.equal(
       distFiles.some((name) => name.startsWith('typescript-')),
@@ -878,6 +889,42 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       assert.equal(workerProbe.status, 0, workerProbe.stderr)
     }
 
+    const imageWorkerProbeScript = `
+      import assert from 'node:assert/strict';
+      import { Worker } from 'node:worker_threads';
+      const tinyPng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        'base64'
+      );
+      const worker = new Worker(${JSON.stringify(path.join(stagedSorbetDir, 'dist', 'image-worker.js'))}, { execArgv: [] });
+      try {
+        const response = await new Promise((resolvePromise, rejectPromise) => {
+          const timer = setTimeout(() => rejectPromise(new Error('image-worker timed out')), 15000);
+          worker.once('message', (msg) => { clearTimeout(timer); resolvePromise(msg); });
+          worker.once('error', (err) => { clearTimeout(timer); rejectPromise(err); });
+          worker.once('exit', (code) => { clearTimeout(timer); rejectPromise(new Error(\`image-worker exited early (\${code})\`)); });
+          worker.postMessage({ id: 1, bytes: tinyPng, mimeType: 'image/png' });
+        });
+        assert.equal(response?.id, 1);
+        assert.equal(response?.ok, true, response?.error);
+        assert.equal(response?.result?.ok, true);
+        assert.equal(response?.result?.mimeType, 'image/png');
+      } finally {
+        await worker.terminate();
+      }
+    `
+    const imageWorkerProbe = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', imageWorkerProbeScript],
+      {
+        cwd: root,
+        env: { PATH: process.env.PATH, NODE_PATH: '' },
+        encoding: 'utf8',
+        timeout: 20000
+      }
+    )
+    assert.equal(imageWorkerProbe.status, 0, imageWorkerProbe.stderr)
+
     if (process.platform !== 'win32') {
       // Also prove real workspace `koffi` resolution + cleanup against the bundled Sorbet tree.
       const fetchedKoffi = []
@@ -950,7 +997,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
 test('Sorbet target binary staging swaps connector, sandbox-runtime vendor assets, and win32 koffi per target platform and arch', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'lody-sorbet-target-'))
   try {
-    const version = '0.1.0-alpha.48'
+    const version = '0.1.0-alpha.55'
     const koffiVersion = '3.3.7'
     const emptySourceRoot = path.join(root, 'empty-source')
     await mkdir(emptySourceRoot, { recursive: true })

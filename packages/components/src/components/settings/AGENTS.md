@@ -9,6 +9,13 @@ Roles). Before saving a catalog row, follow the durability rule in
 Lody Agent connections, Sorbet endpoints and [the harness surface](../harness/AGENTS.md)
 follow [Lody Agent setup](README.md#lody-agent-setup).
 
+## Workspace identity
+
+- The server's active workspace can lag behind the route. In cloud composition, a page that
+  shows or acts on `useOrganization().activeOrganization` first matches its slug to
+  `useWorkspaceRouteTargetSlug()`, withholds data and actions until then, and renders
+  `WorkspaceSwitchRecovery` ([why](README.md#loading-settings)).
+
 ## Layout and components
 
 - Desktop overlay close is `absolute` on the RIGHT pane only (equal `top`/`right`
@@ -38,7 +45,8 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   GitLab switches are device preferences scoped by user, workspace and machine.
   The page stacks every source (each machine, then GitHub
   owners) as a `CompactSection` of ruled project rows. Clicking a project opens
-  a nested project window (header, page tabs) — never inline the editor beside the list.
+  an in-pane drill-down view (`SettingsPageBreadcrumb` and page tabs) — never
+  inline the editor beside the list and never stack a dialog over the Settings modal.
   Mobile keeps the previous stacked list. Local-project deletion reuses
   `useRemoveLocalProject` directly, without a confirmation overlay.
   Follow the parent removal contract.
@@ -92,7 +100,7 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   `StatsSettingsView` gates its lazy dialog with opt-in `shareCard` for public-landing
   reuse. Type and spacing use `TEXT`, `PAD_X`, and `RHYTHM`, never fresh `text-[…]`
   or off-grid padding. `PAD_X` aligns every band, including the footer.
-  `ASPECT_SIZE` includes the backdrop; size against the
+  The `rootPortrait`/`rootWide` styles include the backdrop; size against the
   48px-shorter framed case. Keep every band but the headline `shrink-0`.
   The graphic follows the range
   (hour skyline, day-by-hour grid, or 53-week calendar, as on the Usage screen);
@@ -117,7 +125,7 @@ resolved by CLI MCP creation, so these are cross-surface rules rather than
 component details.
 
 - Before changing Role settings or dispatch, read the authoritative
-  [shared Role contracts](../../../../shared/AGENTS.md#workspace-mcp-and-agent-roles).
+  [shared Role contracts](../../../../shared/AGENTS.md#workspace-mcp--roles).
   Each "Runs on" row of the editor owns that target's agent, run config and memory;
   discovery and creation use that exact machine's Provider RPC. Memory settings
   reuse Agents machine tabs/pills and catalog rows. A missing nmem install stays
@@ -151,5 +159,8 @@ component details.
   in personal Account settings; invoice details reuse `BillingInvoiceDetails`.
 
 - Billing telemetry: never infer payment from returns; exclude URLs, codes and raw errors.
+
+- Checkout referral offers: parse and resolve through `checkout-offer.ts` and
+  `useCheckoutReferralOffer` ([invariants](README.md#checkout-referral-offers)).
 
 - GitHub installation: follow [authorization/recovery](README.md#github-installation).

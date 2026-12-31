@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import type { MachineId, MachineViewMeta, WorkspaceId } from '@lody/shared';
 
 import { buildAddLocalProjectMachineOptions } from '../src/components/local-projects/local-project-machine-options';
+import { formatTailPriorityPathParts } from '../src/components/local-projects/add-local-project-dialog';
+import {
+  splitBreadcrumbs,
+  splitPathForTailPriority,
+} from '../src/components/local-projects/use-remote-directory-picker';
 import type { WorkspaceSecurityContext } from '../src/lib/machine-access';
 import type { MachineVisibilityAccess } from '../src/lib/visible-machine-index';
 
@@ -180,5 +185,45 @@ describe('buildAddLocalProjectMachineOptions', () => {
     // Never for a teammate's machine, nor once the machine is reachable some other way.
     expect(offerFor(teammate.id)).toEqual([]);
     expect(offerFor(thisComputer.id, new Set([thisComputer.id]))).toEqual([]);
+  });
+});
+
+describe('formatTailPriorityPathParts', () => {
+  it('moves the trailing separator from head to tail so CSS ellipsis never swallows it', () => {
+    const deepPosix = '/Users/zoe/Workspaces/customer-platform/src/features/local-project-import';
+    const posixParts = formatTailPriorityPathParts(
+      splitPathForTailPriority(splitBreadcrumbs(deepPosix, '/'), '/'),
+      '/'
+    );
+    expect(posixParts).toEqual({
+      head: '/Users/zoe/Workspaces/customer-platform/src',
+      tail: '/features/local-project-import',
+    });
+    expect(posixParts.head + posixParts.tail).toBe(deepPosix);
+
+    const shortPosix = '/Users/zoe';
+    const shortParts = formatTailPriorityPathParts(
+      splitPathForTailPriority(splitBreadcrumbs(shortPosix, '/'), '/'),
+      '/'
+    );
+    expect(shortParts).toEqual({ head: '', tail: '/Users/zoe' });
+    expect(shortParts.head + shortParts.tail).toBe(shortPosix);
+
+    const rootPosix = formatTailPriorityPathParts(
+      splitPathForTailPriority(splitBreadcrumbs('/', '/'), '/'),
+      '/'
+    );
+    expect(rootPosix).toEqual({ head: '', tail: '/' });
+
+    const deepWin = 'C:\\Users\\OranL\\Workspaces\\project\\src';
+    const winParts = formatTailPriorityPathParts(
+      splitPathForTailPriority(splitBreadcrumbs(deepWin, '\\'), '\\'),
+      '\\'
+    );
+    expect(winParts).toEqual({
+      head: 'C:\\Users\\OranL\\Workspaces',
+      tail: '\\project\\src',
+    });
+    expect(winParts.head + winParts.tail).toBe(deepWin);
   });
 });

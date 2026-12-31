@@ -30,6 +30,8 @@ Translation: current
 - **重启仍要联网。** 窗口只存在内存里，机器重启后要先在线重新验证，才能开始新的远程执行。
 - **机器共享不变。** 其他成员的执行同时受 15 分钟授权和共享策略缓存上限约束。
 
+Node CLI 和可选的 Rust 守护进程都实现了这些窗口和常规的 15 分钟账本刷新。在 Rust 守护进程里，同步轮次、排队消息和同步的权限回答适用签名设备的窗口，由另一轮次派生的工作适用签署该根轮次的设备。无法确认访问权时，轮次等待，权限回答不生效。经 RPC 提交的轮次在开始运行时再检查一次。
+
 ## 上限的变化
 
 故障期间，机器没有收到的撤权最晚到窗口结束才生效。这只替换同成员读取和执行的 15 分钟最坏情况。现有 Spec 已写明这个上限依赖服务端提供当前状态，本决定不改变这一依赖。
@@ -38,14 +40,14 @@ Translation: current
 
 ## 什么算故障
 
-判定看回复里有没有明确拒绝，不看 HTTP 状态。
+判定看回复里有没有明确拒绝。明确拒绝优先于任何 HTTP 状态；没有明确拒绝时，408 和 429 以外的 4xx 也按拒绝处理。
 
-| 读取最新账本的结果                                 | 效果                 |
-| -------------------------------------------------- | -------------------- |
-| 无回复、超时、5xx、429、没有业务错误码的服务端错误 | 算故障：适用窗口     |
-| 分页读取中途失败                                   | 算故障：本次读取失败 |
-| 明确拒绝：已移除、已撤销、未授权，含登录过期       | 立刻结束窗口         |
-| 看不懂的回复、未通过验证或让账本回退的回复         | 按拒绝处理：不放宽   |
+| 读取最新账本的结果                                          | 效果                 |
+| ----------------------------------------------------------- | -------------------- |
+| 无回复、超时、5xx、408、429、没有业务错误码的服务端错误     | 算故障：适用窗口     |
+| 分页读取中途失败                                            | 算故障：本次读取失败 |
+| 明确拒绝：已移除、已撤销、未授权，含登录过期；其他 4xx 状态 | 立刻结束窗口         |
+| 看不懂的回复、未通过验证或让账本回退的回复                  | 按拒绝处理：不放宽   |
 
 ## 现有 Spec
 
@@ -68,5 +70,6 @@ Translation: current
 
 - 实现：`apps/cli/src/lib/e2ee/execution-authorization.ts`，故障规则在 `apps/cli/src/lib/cloud-e2ee-errors.ts` 的 `ledgerReadFailure`。
 - `authority-clock.ts` 取墙钟与单调时钟流逝时间的较大值，不再有一分钟差值门槛。合成测试覆盖休眠 30 分钟、NTP 回拨 3 分钟及执行／读取窗口的精确到期边界。
-- 提示是 `lody daemon status` 显示的运行时问题。按 2026-11-24 owner 决定以当前实现转正并纳入 GA，桌面端与移动端 UI 断联提示条明确延后至 Post-GA。
-- 已执行的验证：`apps/cli/tests/e2ee-runtime.test.ts`（"backend outage windows"）和 `apps/cli/tests/lody-fleet-local-catalog.test.ts`，使用合成账本和注入时钟。没有运行真实的后端故障。
+- Rust 守护进程：`apps/cli-rs/crates/lody-core/src/e2ee/ledger_authority.rs` 保存窗口，`apps/cli-rs/crates/runtime/src/e2ee_authority_gate.rs` 是远程请求统一经过的检查点，故障规则在 `apps/cli-rs/crates/backend/src/e2ee_ledger_read.rs`。它的提示是 `lody daemon status --json` 输出的守护进程状态中的一条问题。这些文件旁的测试使用注入时钟和合成账本。
+- 提示是 `lody daemon status` 显示的运行时问题。按 2026-11-24 owner 决定以当前实现转正并纳入 GA，桌面端与移动端 UI 断联提示条明确延后至 Post-GA。此后桌面侧边栏加了离线标记，显示本机还能执行多久；移动端没有。
+- 已执行的验证：`apps/cli/tests/e2ee-runtime-execution.test.ts`（"backend outage windows"）和 `apps/cli/tests/lody-fleet-local-catalog.test.ts`，使用合成账本和注入时钟。没有运行真实的后端故障。

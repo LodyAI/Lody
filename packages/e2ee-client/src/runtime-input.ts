@@ -5,6 +5,7 @@ import { fail } from './errors';
 
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const bytes = (max: number) => z.instanceof(Uint8Array).refine((v) => v.length <= max);
+const content = z.instanceof(Uint8Array);
 const room = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('meta') }).strict(),
   z.object({ kind: z.literal('doc'), docId: z.string().min(1).max(1000) }).strict(),
@@ -24,7 +25,7 @@ const seal = z
     epoch: z.number().int().min(0),
     room,
     context,
-    plaintext: bytes(16 * 1024 * 1024),
+    plaintext: content,
     additionalData: bytes(65536),
   })
   .strict()
@@ -33,7 +34,7 @@ const open = z
   .object({
     room,
     context,
-    sealed: bytes(16 * 1024 * 1024 + 4096),
+    sealed: content,
     header: bytes(512),
     additionalData: bytes(65536),
   })

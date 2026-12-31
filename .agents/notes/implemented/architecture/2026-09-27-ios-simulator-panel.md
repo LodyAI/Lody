@@ -114,7 +114,7 @@ Physical iOS Safari long-press behavior still needs device acceptance.
 
 ## Architecture and dependencies
 
-`SessionIosSimulatorPanel` owns selection and state; `SimulatorToolbar` uses existing React, StyleX and `@lody/ui`; a connection controller manages RPC/endpoints. A tiny Lody viewer uses canvas, native WebSocket and browser decoders. Do not add Baguette's entire SDK, a media-player library, WebRTC, state library or UI framework.
+`SessionIosSimulatorPanel` owns selection and state; `ControlsBar` uses existing React, StyleX and `@lody/ui`; a connection controller manages RPC/endpoints. A tiny Lody viewer uses canvas, native WebSocket and browser decoders. Do not add Baguette's entire SDK, a media-player library, WebRTC, state library or UI framework.
 
 Render the viewer in a dedicated iframe. Its stream endpoint is same-origin, keeping cross-origin cookies/CORS out of the React controller and avoiding a second React bundle in the CLI. Custom toolbar device actions use the private preview plane; local player commands use a small typed postMessage contract checking exact origin, source, generation and schema. The viewer is a fixed Lody artifact, not a user project page; disable annotation injection. Continuous frames never travel through postMessage, React state, RPC or Loro documents; only explicitly requested screenshot bytes return to the parent.
 

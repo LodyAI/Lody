@@ -49,6 +49,7 @@ import {
   resolveProjectHistoryConflictForLocalProject,
   syncProjectHistoryForLocalProject,
 } from '@/lib/project-history-control-client';
+import { renameLocalProject } from '@/lib/local-project-import';
 import { reconcileLocalProjectHistoryCatalog } from '@/lib/local-project-history-catalog';
 import { worktreeCleanupConfigCache, worktreeSetupConfigCache } from '@/lib/local-storage-cache';
 import { projectSharingReducer, type ProjectSharingState } from '@/lib/project-sharing-state';
@@ -73,6 +74,7 @@ import {
    on field shapes; the only difference between them is whether they
    render every row or filter to a single project. */
 export type LocalProjectsAdminHandlers = {
+  onRename: (row: ProjectSettingsRow, name: string) => Promise<void>;
   onSharedWithTeamChange: (row: ProjectSettingsRow, sharedWithTeam: boolean) => Promise<void>;
   onSyncHistory: (row: ProjectSettingsRow, provider: LocalProjectHistoryProvider) => Promise<void>;
   onImportHistory: (
@@ -933,6 +935,19 @@ export function useLocalProjectsAdmin(
     [currentUserId, localMachineId, runtime, workspaceId]
   );
 
+  const onRename = useCallback(
+    async (row: ProjectSettingsRow, name: string) => {
+      if (!runtime) throw new Error('Workspace runtime is not ready.');
+      await renameLocalProject({
+        runtime,
+        machineId: row.machineId,
+        localProjectId: row.project.id,
+        name,
+      });
+    },
+    [runtime]
+  );
+
   const saveWorktreeConfig = useCallback(
     async (
       phase: WorktreeConfigPhase,
@@ -1020,6 +1035,7 @@ export function useLocalProjectsAdmin(
   return {
     sections,
     isLoading,
+    onRename,
     onSharedWithTeamChange,
     onSyncHistory,
     onImportHistory,

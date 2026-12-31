@@ -103,6 +103,4 @@ PR: [#756](https://github.com/LodyAI/Lody/pull/756)
 回放是基于一台机器若干天数据的估算：session-started 的节省按固定摘要长度估计而非真实长度；
 Loro 的节省假设阈值能把健康 flush 挡在外面（实测每次 flush 都低于 40 ms，但高负载下并无保证）；
 hot span 的节省随用户流式输出的多少而变化。本次不改变 20 MB 轮转大小、7 天保留期，也不改变
-`[pr-poller]` 的体积。`apps/cli/AGENTS.md` 仍链接 `context/cli-startup.md`，此前还链接
-`context/cli-logs.md`，两者在本仓库中都不存在；失效的日志链接已被规则本身取代，启动那条保持
-原样。
+`[pr-poller]` 的体积。

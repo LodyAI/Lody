@@ -177,7 +177,15 @@ const STATE_MAP: Record<string, readonly [string, 'r' | 'l' | 'b']> = {
   booted: ['booted', 'r'],
   booting: ['booting', 'r'],
 };
-const ERR_KEY: Record<string, string> = { environment: 'xcodeMissing', denied: 'unauthorized' };
+const ERR_KEY: Record<M.SimError['code'], string> = {
+  environment: 'xcodeMissing',
+  denied: 'unauthorized',
+  failed: 'generic',
+  occupied: 'occupied',
+  timeout: 'timeout',
+  unavailable: 'unavailable',
+  unsupported: 'unsupported',
+};
 const BTN_KEY: Record<string, string> = {
   'volume-up': 'volumeUp',
   'volume-down': 'volumeDown',
@@ -539,8 +547,10 @@ function InputDialog(p: {
   const ti = (k: string, v?: Record<string, unknown>) => t(`sessions.iosSimulator.input.${k}`, v);
   const fieldId = useId();
   const [st, setSt] = useState({ v: '', t: false, p: false });
+  const refused = useRef<{ kind: 'text' | 'url'; v: string } | null>(null);
   useEffect(() => {
-    if (p.kind !== null) setSt({ v: '', t: false, p: false });
+    if (p.kind !== null)
+      setSt({ v: refused.current?.kind === p.kind ? refused.current.v : '', t: false, p: false });
   }, [p.kind]);
 
   const isUrl = p.kind === 'url';
@@ -567,13 +577,13 @@ function InputDialog(p: {
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setSt((x) => ({ ...x, t: true }));
-    if (
-      p.kind &&
-      prob === null &&
-      !p.busy &&
-      (await p.onSubmit(p.kind, isUrl ? st.v.trim() : st.v)) !== false
-    )
-      p.onClose();
+    if (!p.kind || prob !== null || p.busy) return;
+    const { kind } = p;
+    const sent = p.onSubmit(kind, isUrl ? st.v.trim() : st.v);
+    refused.current = null;
+    p.onClose();
+    // The control reports its own failure; the next open starts from what was refused.
+    if ((await sent) === false) refused.current = { kind, v: st.v };
   };
 
   return (
@@ -762,16 +772,16 @@ export function IosSimulatorPanelView(p: IosSimulatorPanelViewProps) {
       </IosSimulatorDeviceFrame>
     );
   };
-  const errCopy = (err: M.SimError) =>
-    err.code === 'environment' && isAndroid
-      ? ([
-          t('sessions.androidEmulator.environmentTitle'),
-          t('sessions.androidEmulator.environmentDetail'),
-        ] as const)
-      : ([
-          ts(`error.${ERR_KEY[err.code] ?? err.code}`, { machine: machineName }),
-          ts(`error.${ERR_KEY[err.code] ?? err.code}Detail`),
-        ] as const);
+  const errCopy = (err: M.SimError) => {
+    if (err.code === 'environment' && isAndroid) {
+      return [
+        t('sessions.androidEmulator.environmentTitle'),
+        t('sessions.androidEmulator.environmentDetail'),
+      ] as const;
+    }
+    const key = Object.hasOwn(ERR_KEY, err.code) ? ERR_KEY[err.code] : 'generic';
+    return [ts(`error.${key}`, { machine: machineName }), ts(`error.${key}Detail`)] as const;
+  };
   const copyBtn = (mini = false) =>
     btn(
       <>
@@ -1314,7 +1324,15 @@ function PanelController(p: PanelProps) {
         sessionId: isAndroid ? `android:${scopedSessionId}` : scopedSessionId,
       }
     : null;
-  const cacheKey = `${platform}:${user?.id ?? ''}:${runtime?.workspaceId ?? ''}:${scopedSessionId}:${session.machineId}`;
+  const cacheScope: cache.DevicePreviewCacheScope = {
+    platform,
+    userId: user?.id ?? '',
+    workspaceId: runtime?.workspaceId ?? null,
+    sessionId: session.id,
+    ...(instanceId ? { instanceId } : {}),
+    machineId: session.machineId,
+  };
+  const cacheKey = cache.buildDevicePreviewCacheKey(cacheScope);
   const defaultQuality: shared.AndroidEmulatorQuality = isLocal ? 'clear' : 'balanced';
 
   const [initial] = useState(() => cache.readDevicePreviewSnapshot<Partial<PanelState>>(cacheKey));
@@ -1464,16 +1482,29 @@ function PanelController(p: PanelProps) {
 
   useEffect(() => {
     const { catalog, status, viewerState, viewerDiagnostics, chosenUdid, turns, viewMode } = st;
-    cache.rememberDevicePreviewSnapshot(cacheKey, {
-      catalog,
-      status,
-      viewerState,
-      viewerDiagnostics,
-      chosenUdid,
-      turns,
-      viewMode,
-    });
-  }, [cacheKey, st]);
+    cache.rememberDevicePreviewSnapshot(
+      cacheKey,
+      {
+        catalog,
+        status,
+        viewerState,
+        viewerDiagnostics,
+        chosenUdid,
+        turns,
+        viewMode,
+      },
+      cacheScope
+    );
+  }, [
+    cacheKey,
+    cacheScope.instanceId,
+    cacheScope.machineId,
+    cacheScope.platform,
+    cacheScope.sessionId,
+    cacheScope.userId,
+    cacheScope.workspaceId,
+    st,
+  ]);
 
   const devices = st.catalog.phase === 'ready' ? st.catalog.devices : [];
   const selectedUdid = M.resolveIosSimulatorSelection(devices, {

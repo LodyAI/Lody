@@ -46,7 +46,7 @@ unsaved commits in unselected submodules continue to block archive.
 This reverses the eager unselected-submodule initialization path and local object-borrowing
 machinery (`findProjectSubmoduleReference`) recorded in the
 [submodule preparation decision](../bug-fix/2026-10-26-project-submodule-preparation.md) and
-the original [Project group decision](../../proposed/architecture/2026-10-16-multi-repo-projects.md).
+the original [Project group decision](../architecture/2026-10-16-multi-repo-projects.md).
 The partial-clone, shallow-copy, and linked-worktree reference guards (`canReferenceProjectRepository`)
 and unmaterialized-submodule archive/restore guarantees remain active for configured submodule
 Members.

@@ -4,10 +4,34 @@ import { realpath, stat } from 'node:fs/promises'
 import { extname, isAbsolute, join, parse, relative, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { z } from 'zod'
+import {
+  DESKTOP_STATIC_HTML_SANDBOX,
+  HTML_PREVIEW_SCHEME,
+  STATIC_HTML_PREVIEW_CONTENT_SECURITY_POLICY,
+  STATIC_HTML_PREVIEW_PORT,
+  STATIC_HTML_PREVIEW_URL
+} from '@lody/shared/local-file-preview'
 import { resolveFilePreviewPath } from '@lody/shared/node/file-preview-path-policy'
 import { refusesPreviewMachine } from './local-machine-identity'
 
-export const HTML_PREVIEW_SCHEME = 'lody-html-preview'
+export { HTML_PREVIEW_SCHEME }
+
+// srcdoc would inherit the app's script restrictions. Load a separate sandboxed
+// document and let only its parent supply the contents over a one-shot port.
+// No file capability, document bytes or path crosses the protocol handler.
+const STATIC_HTML_BOOTSTRAP = `<!doctype html><meta charset="utf-8"><script>
+  (() => {
+    if (parent === window) return
+    const { port1, port2 } = new MessageChannel()
+    port1.onmessage = ({ data }) => {
+      port1.close()
+      document.open()
+      document.write(data)
+      document.close()
+    }
+    parent.postMessage({ type: '${STATIC_HTML_PREVIEW_PORT}' }, '*', [port2])
+  })()
+</script>`
 
 export const LocalHtmlPreviewRequestSchema = z
   .object({
@@ -39,6 +63,9 @@ export function blocksHtmlPreviewFrameNavigation(
   frameUrl: string | null | undefined,
   targetUrl: string
 ): boolean {
+  // The window already permits same-document fragment changes. A single-file
+  // document must never navigate to a disk-backed preview, even on this scheme.
+  if (frameUrl?.split('#', 1)[0] === STATIC_HTML_PREVIEW_URL) return true
   return isHtmlPreviewUrl(frameUrl) && !isHtmlPreviewUrl(targetUrl)
 }
 
@@ -116,6 +143,17 @@ export class LocalHtmlPreviewSites {
   async respond(request: Request): Promise<Response> {
     if (request.method !== 'GET' && request.method !== 'HEAD')
       return new Response(null, { status: 405 })
+    if (request.url === STATIC_HTML_PREVIEW_URL) {
+      return new Response(request.method === 'HEAD' ? null : STATIC_HTML_BOOTSTRAP, {
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Content-Security-Policy': `sandbox ${DESKTOP_STATIC_HTML_SANDBOX}; ${STATIC_HTML_PREVIEW_CONTENT_SECURITY_POLICY}`
+        }
+      })
+    }
     const url = new URL(request.url)
     const site = this.sites.get(url.hostname)
     if (!site) return new Response(null, { status: 404 })

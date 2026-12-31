@@ -1034,6 +1034,57 @@ it.each([
   }
 );
 
+it('creates the first passkey vault and uses it in the same command with only two passkey prompts', async () => {
+  const f = fixture();
+  const synthetic = syntheticPasskeyPort();
+  const prompts: string[] = [];
+  const passkey: E2eePasskeyPort = {
+    available: synthetic.available,
+    register: (input) => {
+      prompts.push('register');
+      return synthetic.register(input);
+    },
+    authenticate: (input) => {
+      prompts.push('authenticate');
+      return synthetic.authenticate(input);
+    },
+  };
+  const service = makeClientRecovery({ ...f.options, passkey });
+  let announced: string | undefined;
+  const used = await Effect.runPromise(
+    service.withVault(
+      {
+        createPasskey: '  Work   Mac ',
+        onCreated: (vaultId) => {
+          announced = vaultId;
+        },
+      },
+      true,
+      (vault) => Effect.map(vault.listPasskeys(), (rows) => ({ vaultId: vault.vaultId, rows }))
+    )
+  );
+  // Registration, then the assertion that proves PRF; no third prompt to reopen the vault.
+  expect(prompts).toEqual(['register', 'authenticate']);
+  expect(used.vaultId).toBe(f.vaultId());
+  expect(announced).toBe(used.vaultId);
+  expect(used.rows.map((row) => row.label)).toEqual(['Work Mac']);
+  // A later unlock opens that same vault with the passkey just registered.
+  prompts.length = 0;
+  const reopened = await Effect.runPromise(
+    service.withVault('passkey', false, (vault) => Effect.succeed(vault.vaultId))
+  );
+  expect(reopened).toBe(used.vaultId);
+  expect(prompts).toEqual(['authenticate']);
+  // An account that already has a vault is refused before any prompt.
+  prompts.length = 0;
+  await expect(
+    Effect.runPromise(
+      service.withVault({ createPasskey: 'Another' }, false, () => Effect.succeed(null))
+    )
+  ).rejects.toThrow('e2ee_recovery_exists');
+  expect(prompts).toEqual([]);
+});
+
 it('forwards passkey signalUnknown through makeClientRecovery on pre-write failure', async () => {
   const f = fixture();
   const signaled: Array<{ rpId: string; credentialId: string }> = [];
@@ -1119,4 +1170,47 @@ it('fails plan with e2ee_recovery_storage when local entry pins cannot be read',
   } finally {
     spy.mockRestore();
   }
+});
+
+it('keeps a passkey vault the port created when the backup step that follows cannot run', async () => {
+  // The vault exists once both prompts finished; a later failure (here the workspace list)
+  // must not report the creation as failed, or a retry would only hit `exists`.
+  const engine = {
+    createWithPasskeyAndSetup: (
+      _label: string,
+      _ids: readonly string[],
+      _observe: unknown,
+      onCreated?: (vaultId: string) => void
+    ) =>
+      Effect.flatMap(
+        Effect.sync(() => onCreated?.('vault-1')),
+        () => Effect.fail(new Error('e2ee_recovery_unavailable'))
+      ),
+  };
+  const port = recoveryWorkspacesPort({
+    engine: async () => engine as never,
+    run: (program) => Effect.runPromise(program),
+    chooseFile: () => Promise.resolve(null),
+    defaultLabel: async () => 'Browser',
+    saveFile: async (bytes) => bytes.slice(),
+  });
+  expect(await port.createWithPasskey!('Work Mac', 'here')).toEqual({
+    outcome: 'created',
+    vaultId: 'vault-1',
+    backup: { outcome: 'Failed', recoverable: false },
+  });
+  // Before the vault exists, a failure is still the person's error to see.
+  const failing = recoveryWorkspacesPort({
+    engine: async () =>
+      ({
+        createWithPasskeyAndSetup: () => Effect.fail(new Error('e2ee_recovery_unavailable')),
+      }) as never,
+    run: (program) => Effect.runPromise(program),
+    chooseFile: () => Promise.resolve(null),
+    defaultLabel: async () => 'Browser',
+    saveFile: async (bytes) => bytes.slice(),
+  });
+  await expect(failing.createWithPasskey!('Work Mac', 'here')).rejects.toThrow(
+    'e2ee_recovery_unavailable'
+  );
 });

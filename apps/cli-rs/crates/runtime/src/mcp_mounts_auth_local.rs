@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use zeroize::Zeroizing;
 
-const MCP_AUTH_DIR_NAME: &str = "mcp-auth";
+pub(crate) const MCP_AUTH_DIR_NAME: &str = "mcp-auth";
 
 /// Read-only access to the local private file store shared with the TypeScript MCP authentication service.
 pub(crate) trait LocalMcpCredentialResolver: Send + Sync {
@@ -21,13 +21,21 @@ pub(super) struct SystemMcpCredentialResolver<'a> {
     pub(super) verified: OnceLock<bool>,
 }
 
-impl LocalMcpCredentialResolver for SystemMcpCredentialResolver<'_> {
-    fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
-        if !self.verified.get_or_init(|| {
+impl SystemMcpCredentialResolver<'_> {
+    pub(super) fn verify_owner(&self) -> Result<(), CredentialFailure> {
+        if *self.verified.get_or_init(|| {
             matches!(self.backend.authenticated_user_id(), Ok(Some(owner)) if &owner == self.account)
         }) {
-            return Err(CredentialFailure::AccountUnverified);
+            Ok(())
+        } else {
+            Err(CredentialFailure::AccountUnverified)
         }
+    }
+}
+
+impl LocalMcpCredentialResolver for SystemMcpCredentialResolver<'_> {
+    fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
+        self.verify_owner()?;
         let dir = self
             .data_dir
             .as_deref()
@@ -166,7 +174,7 @@ pub(crate) mod file_vault {
         }
     }
 
-    #[cfg(all(windows, test))]
+    #[cfg(windows)]
     fn dir_is_empty(dir: &Path) -> Result<bool, CredentialFailure> {
         let mut entries = fs::read_dir(dir).map_err(|_| CredentialFailure::Unavailable)?;
         Ok(entries.next().is_none())
@@ -254,7 +262,6 @@ pub(crate) mod file_vault {
         Ok(true)
     }
 
-    #[cfg(test)]
     fn ensure_private_dir(dir: &Path) -> Result<(), CredentialFailure> {
         #[cfg(unix)]
         use std::os::unix::fs::DirBuilderExt;
@@ -287,7 +294,7 @@ pub(crate) mod file_vault {
         Ok(())
     }
 
-    pub(super) fn read(
+    pub(crate) fn read(
         dir: &Path,
         key: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
@@ -336,8 +343,7 @@ pub(crate) mod file_vault {
         Ok(Some(raw))
     }
 
-    #[cfg(test)]
-    pub(super) fn write(dir: &Path, key: &str, value: &[u8]) -> Result<(), CredentialFailure> {
+    pub(crate) fn write(dir: &Path, key: &str, value: &[u8]) -> Result<(), CredentialFailure> {
         use std::io::Write;
 
         if value.len() > MAX_SECRET_BYTES {
@@ -396,8 +402,7 @@ pub(crate) mod file_vault {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn remove(dir: &Path, key: &str) -> Result<(), CredentialFailure> {
+    pub(crate) fn remove(dir: &Path, key: &str) -> Result<(), CredentialFailure> {
         if !validate_existing_dir(dir)? {
             return Ok(());
         }
@@ -463,37 +468,65 @@ impl CredentialFailure {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredCredential {
-    target: String,
-    settings: Settings,
-    tokens: Option<OAuthToken>,
-    expires_at: Option<f64>,
+pub(crate) struct StoredCredential {
+    pub(crate) target: String,
+    pub(crate) settings: Settings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) client: Option<OAuthClientInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tokens: Option<OAuthToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expires_at: Option<f64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Settings {
-    mode: AuthMode,
-    bearer_token: Option<String>,
-    #[serde(default)]
-    headers: BTreeMap<String, String>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
+pub(crate) struct Settings {
+    pub(crate) mode: AuthMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bearer_token: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) client_secret: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum AuthMode {
+pub(crate) enum AuthMode {
     Manual,
     OAuth,
 }
 
-#[derive(Deserialize)]
-struct OAuthToken {
-    access_token: String,
-    token_type: String,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct OAuthClientInfo {
+    pub(crate) client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) client_secret_expires_at: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct OAuthToken {
+    pub(crate) access_token: String,
+    pub(crate) token_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expires_in: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) issuer: Option<String>,
 }
 
 pub(super) enum Credential {
@@ -528,24 +561,32 @@ impl LocalAuth<'_> {
             .ok_or(CredentialFailure::Missing)?;
         let record: StoredCredential =
             serde_json::from_slice(&raw).map_err(|_| CredentialFailure::Invalid)?;
-        let stored_target: serde_json::Value =
+        let mut stored_target: serde_json::Value =
             serde_json::from_str(&record.target).map_err(|_| CredentialFailure::Invalid)?;
+        if let Some(obj) = stored_target.as_object_mut()
+            && obj.get("transport").and_then(serde_json::Value::as_str) == Some("stdio")
+            && !obj.contains_key("args")
+        {
+            obj.insert("args".to_string(), serde_json::Value::Array(Vec::new()));
+        }
         if &stored_target != target {
             return Err(CredentialFailure::Missing);
         }
-        let settings = record.settings;
         if transport == "stdio" {
+            let settings = record.settings;
             return match settings.mode {
                 AuthMode::Manual if !settings.env.is_empty() => Ok(Credential::Stdio(settings.env)),
                 _ => Err(CredentialFailure::Missing),
             };
         }
+        let now_ms = (self.now_ms)();
+        let settings = record.settings;
         let bearer_token = match settings.mode {
             AuthMode::Manual => settings.bearer_token,
             AuthMode::OAuth => {
                 if record
                     .expires_at
-                    .is_some_and(|expiry| expiry <= (self.now_ms)() as f64)
+                    .is_some_and(|expiry| expiry <= now_ms as f64)
                 {
                     return Err(CredentialFailure::Expired);
                 }

@@ -1,13 +1,17 @@
+import { Kbd } from '@lody/ui/kbd';
 import { PluginSidebar } from '../plugins/shell-surfaces';
-import { duration, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { avatar as avatarTokens } from '@lody/ui/avatar/avatar.tokens.stylex';
 import { EncryptedWorkspaceMark } from '@/components/e2ee/encrypted-workspace-mark';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
+import { useLatestRef } from '@/hooks/use-latest-ref';
 import { useTranslation } from 'react-i18next';
 import { isElectronRenderer, isMacOSElectronRenderer } from '@/lib/electron';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { isNewWindowClick, openDesktopWindow } from '@/lib/desktop-window';
+import { PinSectionNameDialog, type SidebarPinSectionMenu } from './pin-section-menu';
+import { pinSectionKey } from './pinned-rows-dnd';
 import {
   type ComponentPropsWithoutRef,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -16,6 +20,7 @@ import {
   forwardRef,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -24,7 +29,10 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { useAtomValue, useStore } from 'jotai';
+import { createPortal } from 'react-dom';
+import { useAtomValue, useSetAtom, useStore } from 'jotai';
+import { showNavigationSidebarAtom } from '@/atoms/layout-state';
+import { RailHeaderContext } from './workspace-frame';
 import { cn } from '@lody/views/lib/cn';
 import {
   BOOT_SHELL_SIDEBAR_WIDTH,
@@ -32,7 +40,9 @@ import {
   isMobileSidebarDevice,
 } from '@/lib/boot-shell-script';
 import { sidebarScrollTopByWorkspaceAtom } from '@/atoms/sidebar-state';
+import type { CustomizableSidebarNavItem } from '@/atoms/settings';
 import {
+  RAIL_HEADER_STYLE,
   WINDOW_DRAG_EXEMPT_CLASS,
   WINDOW_DRAG_HEADER_STYLE,
   useMacTrafficLightRowPadStyle,
@@ -56,31 +66,54 @@ import { SidebarBindingPill } from '@/components/sidebar-shortcut-pill';
 import { sidebarShortcutOverlayActiveAtom } from '@/atoms/sidebar-shortcuts';
 import { Tooltip } from '@lody/ui/tooltip';
 import { WorkingGrid } from '@/ui/working-grid';
-import { commands, type ShortcutCommandId } from '@/lib/commands';
+import { commands, formatKeyBinding, type ShortcutCommandId } from '@/lib/commands';
 import { setCommandPaletteOpen } from '@/lib/commands/palette-state';
 import { Menu } from '@/ui/menu';
 import { ScrollArea } from '@lody/ui/scroll-area';
+import { BotSidebarAvatar } from '@/components/bot/lody-bot-icon';
+import { LodyBotIcon } from '@/components/bot/bot-icon-svg';
+import type { NavigationSection } from '@/atoms/navigation-section';
+import {
+  NAVIGATION_RAIL_WIDTH,
+  NavigationRail,
+  NavigationRailButton,
+  navigationRailButtonStyles,
+  type NavigationRailItem,
+} from './navigation-rail';
 import {
   AppWindow,
   Archive,
   CircleHelp,
+  CirclePlus,
+  FolderPlus,
+  Cpu,
+  UserPlus,
+  SquarePen,
   BookOpen,
+  Droplet,
   Bug,
   CalendarDays,
   ClipboardList,
+  EyeOff,
   ListTodo,
   Github,
+  GitPullRequest,
   Link2,
+  ListX,
   ListFilter,
   MessageSquareMore,
-  ArrowLeft,
   Plus,
   Search,
   Settings,
+  SlidersHorizontal,
   Users,
 } from 'lucide-react';
 import { MynauiEditOne } from '@lody/ui';
-import { SidebarHistoryControls, useNavigationAvailability } from './sidebar-history-controls';
+import {
+  HistoryButtons,
+  SidebarHistoryControls,
+  useNavigationAvailability,
+} from './sidebar-history-controls';
 import {
   SessionList,
   type SessionListProps,
@@ -107,6 +140,7 @@ import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useSessionDragAutoScroll } from '@/hooks/use-session-drag-auto-scroll';
 import { useStableNow } from '@/hooks/use-stable-now';
+import { loadArchiveView, loadPrOverviewView, loadTodayPage } from '@/lib/workspace-route-code';
 import {
   SIDEBAR_ROW_TEXT_CLASS,
   SIDEBAR_CAPTION_TEXT_CLASS,
@@ -152,6 +186,36 @@ const shellStyles = stylex.create({
     alignItems: 'center',
     gap: 'calc(var(--spacing) * 1.5)',
   },
+  railToolbar: {
+    display: 'flex',
+    alignItems: 'center',
+    boxSizing: 'border-box',
+    gap: themeSpace[0.5],
+    paddingInline: space[2],
+    justifyContent: 'space-between',
+    pointerEvents: 'none',
+  },
+  toolbarAction: { pointerEvents: 'auto' },
+
+  workspaceMenu: { width: 292 },
+  railAvatar: { fontSize: text.captionSize, [avatarTokens.sizeMedium]: themeSpace[7] },
+  railWorkspaceActiveRing: {
+    boxShadow: {
+      default: 'inset 0 0 0 1.5px hsl(var(--primary) / 0.85)',
+      ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))',
+    },
+  },
+  railStatusDot: {
+    position: 'absolute',
+    right: 2,
+    bottom: 2,
+    width: 7,
+    height: 7,
+    borderRadius: radius.full,
+    boxShadow: '0 0 0 1.5px hsl(var(--sidebar-background))',
+  },
+  railStatusDotOffline: { backgroundColor: themeColors.statusDanger },
+  railStatusDotSyncing: { backgroundColor: themeColors.statusWarning },
   switcherAvatar: { fontSize: '9px', [avatarTokens.sizeMedium]: 'calc(var(--spacing) * 4)' },
   switcherMenuAvatar: { fontSize: '10px', [avatarTokens.sizeMedium]: 'calc(var(--spacing) * 5)' },
   switcherMenu: { width: 'calc(var(--spacing) * 64)' },
@@ -274,6 +338,25 @@ const shellStyles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
+  /** Right-aligned circular unread badge on navigation rows (e.g. Bot). */
+  navUnreadBadge: {
+    marginLeft: 'auto',
+    flexShrink: 0,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minWidth: '18px',
+    height: '18px',
+    paddingInline: '5px',
+    borderRadius: themeRadius.full,
+    backgroundColor: themeColors.primary,
+    color: themeColors.primaryForeground,
+    fontSize: text.captionSize,
+    fontWeight: themeFontWeight.semibold,
+    lineHeight: 1,
+    fontVariantNumeric: 'tabular-nums',
+    userSelect: 'none',
+  },
   /** The sidebar's own plane. */
   shell: {
     position: 'relative',
@@ -298,7 +381,13 @@ const shellStyles = stylex.create({
     justifyContent: 'space-between',
     gap: themeSpace[2],
   },
+  headerHidden: { display: 'none' },
   headerDesktop: { height: themeSpace[11], paddingInline: themeSpace[1.5] },
+  headerDesktopRail: {
+    boxSizing: 'border-box',
+    height: themeSpace[11],
+    flexShrink: 0,
+  },
   headerMobile: {
     paddingTop: 'calc(12px + var(--safe-area-top))',
     paddingInlineStart: 'calc(12px + var(--safe-area-left))',
@@ -325,6 +414,7 @@ const shellStyles = stylex.create({
   /** The navigation rows' column. */
   navColumn: { display: 'flex', flexDirection: 'column', gap: '1px' },
   navColumnDesktop: { paddingInline: themeSpace[1.5] },
+  navColumnAboveFilter: { marginBottom: themeSpace[1.5] },
   navColumnMobile: {
     marginTop: themeSpace[2],
     paddingInlineStart: 'calc(12px + var(--safe-area-left))',
@@ -341,6 +431,7 @@ const shellStyles = stylex.create({
     isolation: 'isolate',
   },
   scrollColumnDesktop: { marginTop: themeSpace[3] },
+  railScrollColumn: { marginTop: themeSpace[1] },
   scrollColumnMobile: {
     marginTop: themeSpace[4],
     paddingBottom: 'calc(12px + env(safe-area-inset-bottom, 0px))',
@@ -373,11 +464,13 @@ const shellStyles = stylex.create({
     maxWidth: '220px',
     fontWeight: themeFontWeight.medium,
     color: themeColors.sidebarForeground,
+    textWrap: 'balance',
   },
   emptyDescription: {
     marginTop: themeSpace[0.5],
     maxWidth: '220px',
     color: themeColors.sidebarForegroundMuted,
+    textWrap: 'pretty',
   },
   /** A floating panel above the bottom dock. */
   floating: {
@@ -390,6 +483,7 @@ const shellStyles = stylex.create({
     left: 'calc(16px + var(--safe-area-left))',
   },
   floatingDesktop: { bottom: '44px', left: themeSpace[3], right: themeSpace[3] },
+  floatingDesktopRail: { bottom: themeSpace[3], left: themeSpace[3], right: themeSpace[3] },
   floatingContent: { pointerEvents: 'auto' },
   /** The workspace identity row on mobile. */
   identityMobile: {
@@ -455,6 +549,7 @@ const shellStyles = stylex.create({
   repoAge: { flexShrink: 0, color: themeColors.sidebarForegroundMuted },
   /** The pinned section's own column. */
   pinnedStack: { paddingTop: themeSpace[1] },
+  firstPinnedStack: { paddingTop: 0 },
   pinnedStackCollapsed: { paddingTop: themeSpace[1], paddingBottom: themeSpace[1] },
   pinnedStackOpen: { paddingTop: themeSpace[1], paddingBottom: themeSpace[3] },
   /** The floating content's own box. */
@@ -463,6 +558,7 @@ const shellStyles = stylex.create({
   glyph16: { width: themeSpace[4], height: themeSpace[4] },
   glyph12: { width: themeSpace[3], height: themeSpace[3] },
   glyph14Spaced: { width: themeSpace[3.5], height: themeSpace[3.5], marginRight: themeSpace[1.5] },
+  railGlyph: { width: themeSpace[5], height: themeSpace[5] },
   glyphBox16: {
     display: 'flex',
     width: themeSpace[4],
@@ -477,26 +573,7 @@ const shellStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  /** The archive glyph, and the arrow that replaces it while hovered. */
   glyphFull: { width: '100%', height: '100%' },
-  archiveRest: {
-    display: {
-      default: 'block',
-      '@media (hover: hover)': {
-        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 'none',
-      },
-      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]: 'none',
-    },
-  },
-  archiveBack: {
-    display: {
-      default: 'none',
-      '@media (hover: hover)': {
-        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 'block',
-      },
-      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]: 'block',
-    },
-  },
   /** The desktop workspace row. */
   desktopIdentity: {
     display: 'flex',
@@ -514,11 +591,19 @@ const shellStyles = stylex.create({
   },
   /** The mobile workspace row's hover. */
   identityMobileHover: {
-    backgroundColor: { default: 'transparent', ':hover': themeColors.sidebarHover },
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': themeColors.sidebarHover,
+      ':is([aria-expanded="true"])': themeColors.sidebarHover,
+    },
     color: {
       default: themeColors.sidebarForeground,
       [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--sidebar-foreground) / 1) 75%, transparent)',
       ':hover': {
+        default: themeColors.sidebarHoverForeground,
+        [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--sidebar-foreground) / 1) 75%, transparent)',
+      },
+      ':is([aria-expanded="true"])': {
         default: themeColors.sidebarHoverForeground,
         [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--sidebar-foreground) / 1) 75%, transparent)',
       },
@@ -568,7 +653,7 @@ const shellStyles = stylex.create({
   pinnedBottom: { paddingBottom: themeSpace[1] },
 });
 
-export type LoroSidebarNavKey = 'home' | 'archive' | 'schedules' | 'today';
+export type LoroSidebarNavKey = 'home' | 'bot' | 'archive' | 'schedules' | 'today' | 'prs';
 
 export type LoroSidebarChatScope = 'my' | 'team';
 export type LoroSidebarOrganizeMode = SidebarOrganizeMode;
@@ -584,6 +669,10 @@ export type LoroSidebarWorkspace = {
   memberCount?: number | null;
   /** Listed as end-to-end encrypted: a lock beside the name, explained on hover. */
   encrypted?: boolean;
+  /** Where the workspace lives or why it cannot open, in place of its plan. */
+  note?: string;
+  /** Takes the workspace off the list, from its right-click menu. Its files stay. */
+  onRemove?: () => void;
 };
 
 export type LoroSidebarRepoItemDelta = {
@@ -655,6 +744,10 @@ export interface LoroSidebarProps {
    * affordance.
    */
   workspaceSwitcherEnabled?: boolean;
+  /** Items of the workspace menu below the list, before the cloud ones. */
+  workspaceMenuItems?: ReactNode;
+  /** Off where no cloud workspace is open: hides invite and repository linking. */
+  workspaceCloudActionsEnabled?: boolean;
   connectionUiState?: 'online' | 'loading' | 'offline' | 'reconnecting';
   /** Hover text for the Offline mark, supplied as a leaf so its clock never
    * re-renders the sidebar. */
@@ -673,7 +766,18 @@ export interface LoroSidebarProps {
 
   activeNav?: LoroSidebarNavKey | null;
 
+  deviceRequestsBanner?: ReactNode;
   topContent?: ReactNode;
+  /** Trailing attention badge count on the standalone Bot nav entry. */
+  botBadge?: number;
+  /** Whether the user has completed Bot onboarding in this workspace. */
+  hasBot?: boolean;
+  /** User-chosen name of their Bot; replaces "Bot" in the sidebar once created. */
+  botName?: string | null;
+  /** Optional custom circular avatar URL/data URL for the user's Bot. */
+  botAvatarUrl?: string | null;
+  /** Collapsible specialist Bots section rendered at the top of the scrolling list. */
+  specialistBotsSlot?: ReactNode;
   /** The filter trigger element rendered in-flow on the first visible section
       header. Caller-owned so its open state survives remounting between slots. */
   desktopFilterAction?: ReactNode;
@@ -687,12 +791,18 @@ export interface LoroSidebarProps {
   /**
    * In-flow content rendered after {@link sessionListProps} inside the scroll
    * viewport (workspace mode only). LoroAppSidebar uses this to place the Chats
-   * section below the GitHub Worktrees list so Chats reads as the last section.
+   * section below the Repositories list so Chats reads as the last section.
    * When present without top or pinned content, that section owns the desktop
    * filter action; the preceding list must not mount a second fallback action.
    */
   afterSessionListContent?: ReactNode;
   bottomFloatingContent?: ReactNode;
+  /**
+   * Optional desktop-only control replacing the footer Help menu button (used
+   * for the persistent downloaded-update restart action). Mobile always keeps
+   * the Help menu.
+   */
+  footerLeadingAction?: ReactNode;
 
   repoSections?: LoroSidebarRepoSection[];
   chats?: LoroSidebarChatItem[];
@@ -700,7 +810,7 @@ export interface LoroSidebarProps {
 
   /**
    * How sidebar contents are grouped. 'workspace' (default) keeps the existing Chats /
-   * Local Projects / GitHub Worktrees layout. 'updated' renders {@link updatedItems} as
+   * Local Projects / Repositories layout. 'updated' renders {@link updatedItems} as
    * a single flat recency-sorted "Chats" list; 'status' renders the same items split
    * into status groups. In either, {@link topContent} and {@link sessionListProps}
    * are not rendered.
@@ -714,12 +824,13 @@ export interface LoroSidebarProps {
   onClearNarrowedFilters?: () => void;
   /**
    * Items rendered when {@link organizeMode} is 'updated' or 'status', and the
-   * source of the Settled section every organize mode ends with.
+   * source of the Later and Settled sections every organize mode ends with.
    */
   updatedItems?: SidebarUpdatedItem[];
   /**
    * The shared layout's Focus, Later and Settled rows: the Status view renders
-   * them as laid out, and the other organize modes end with its Settled section.
+   * them as laid out, and the other organize modes end with its Later and
+   * Settled sections.
    */
   statusTiers?: SidebarStatusTiers;
   /** Pinned sessions rendered as a dedicated section above every organize mode. */
@@ -743,6 +854,10 @@ export interface LoroSidebarProps {
   /** Pin sections hidden on this device, by `pinSectionKey(section.id)`. */
   hiddenPinSectionKeys?: Readonly<Record<string, boolean>>;
   onSetPinSectionHidden?: (sectionKey: string, hidden: boolean) => void;
+  /** Extra top-level rows revealed per pin section, keyed by `pinSectionKey(section.id)`. */
+  pinnedRevealedRows?: Readonly<Record<string, number>>;
+  onShowMorePinSection?: (sectionKey: string) => void;
+  onShowLessPinSection?: (sectionKey: string) => void;
   /** Create, rename, delete and move between pin sections; absent hides those controls. */
   pinSectionActions?: SidebarPinSectionActions;
   /** Selected item id used to highlight a row in 'updated' mode. */
@@ -826,11 +941,23 @@ export interface LoroSidebarProps {
   onInviteClicked?: () => void;
   onLinkRepoClicked?: () => void;
   onHomeClicked?: () => void;
+  /** Opens the workspace's standalone Bot main interface. */
+  onBotClicked?: () => void;
   onArchiveClicked?: () => void;
+  /** Shows "Since you came" in the help menu; absent out of its season. */
+  onAnnualReviewClicked?: (from: Element | undefined) => void;
   /** Shows the Schedules entry; absent where there is nowhere to go. */
   onSchedulesClicked?: () => void;
   /** Shows the Today entry (specs/today-outline.md). */
   onTodayClicked?: () => void;
+  /** Shows the Pull Requests overview entry. */
+  onPullRequestsClicked?: () => void;
+  /** Optional navigation entries hidden by the user on this device. */
+  hiddenNavItems?: readonly CustomizableSidebarNavItem[];
+  /** Hides an optional navigation entry from the sidebar via its context menu. */
+  onHideNavItem?: (item: CustomizableSidebarNavItem) => void;
+  /** Opens Sidebar navigation customization in Preferences. */
+  onCustomizeSidebarNav?: () => void;
   onSettingsClicked?: () => void;
   onSettingsIntent?: () => void;
   settingsIcon?: ReactNode;
@@ -858,6 +985,28 @@ export interface LoroSidebarProps {
    * unlike `isMobile`, which swaps in touch chrome and safe-area insets.
    */
   overlay?: boolean;
+  /**
+   * Desktop with Bots: the first navigation level stands in its own column and
+   * this one holds only the list it chose. Absent keeps every entry here.
+   */
+  rail?: LoroSidebarRail;
+}
+
+export interface LoroSidebarRail {
+  /** Where the first level mounts; it outlives this column being collapsed. */
+  readonly container: HTMLElement;
+  /** The list shown in this column. */
+  readonly section: NavigationSection;
+  /** Whether the page on screen belongs to that list, or stands beside it. */
+  readonly sectionIsCurrent: boolean;
+  readonly onSectionClicked: (section: NavigationSection) => void;
+  /** Unread messages and tasks waiting for the user, over every Bot. */
+  readonly botBadge: number;
+  readonly botList: ReactNode;
+  readonly onCreateBot: () => void;
+  readonly onAddProvider: () => void;
+  readonly onConnectFolder?: () => void;
+  readonly onConnectGithub?: () => void;
 }
 
 /**
@@ -1210,14 +1359,26 @@ function useCommandBinding(id: ShortcutCommandId): string | null {
   return binding || null;
 }
 
+const preloadTodayRoute = () => {
+  void loadTodayPage().catch(() => {});
+};
+const preloadPrsRoute = () => {
+  void loadPrOverviewView().catch(() => {});
+};
+const preloadArchiveRoute = () => {
+  void loadArchiveView().catch(() => {});
+};
+
 export function NavButton({
   active,
   isMobile,
   label,
   icon,
   onClick,
-  badge,
+  onPointerEnter,
+  onFocus,
   action,
+  badge,
   shortcut,
 }: {
   active: boolean;
@@ -1225,14 +1386,16 @@ export function NavButton({
   label: ReactNode;
   icon: ReactNode;
   onClick?: () => void;
+  onPointerEnter?: () => void;
+  onFocus?: () => void;
+  /** Unread/attention count badge rendered next to the label. */
+  badge?: number;
   /**
    * The row's command binding (registry syntax), shown as key caps at the row's
    * end while it is hovered or focused, so the resting sidebar stays quiet.
    * Follows the live binding, so a rebound key is what it teaches.
    */
   shortcut?: string | null;
-  /** Optional trailing count. Omitted (not zero-rendered) when there is nothing to report. */
-  badge?: number;
   /**
    * Trailing control (e.g. Tasks' quick-add `+`). A sibling of the row button,
    * never a child: a button inside a button is invalid markup, and the browser
@@ -1245,6 +1408,8 @@ export function NavButton({
       <button
         type="button"
         onClick={onClick}
+        onPointerEnter={onPointerEnter}
+        onFocus={onFocus}
         className={cn(
           // Same size as the session titles below: a smaller label reads as
           // undersized next to its 16px icon.
@@ -1285,12 +1450,7 @@ export function NavButton({
         </span>
         <span {...stylex.props(shellStyles.navLabel)}>{label}</span>
         {badge !== undefined && badge > 0 ? (
-          <span
-            className={cn(
-              SIDEBAR_CAPTION_TEXT_CLASS,
-              stylex.props(shellStyles.switcherMeta).className
-            )}
-          >
+          <span data-nav-unread-badge="" {...stylex.props(shellStyles.navUnreadBadge)}>
             {badge > 99 ? '99+' : badge}
           </span>
         ) : null}
@@ -1318,6 +1478,13 @@ export function getLoroSidebarFooterClassName(isMobile: boolean): string {
 }
 
 export const DEFAULT_DESKTOP_SIDEBAR_WIDTH = 300;
+
+/** Share the navigation width with the rail while preserving a usable list. */
+export function getDefaultSidebarWidth(withRail: boolean) {
+  return getNavigationSidebarDefaultWidth(
+    DEFAULT_DESKTOP_SIDEBAR_WIDTH - (withRail ? NAVIGATION_RAIL_WIDTH : 0)
+  );
+}
 export const MIN_DESKTOP_SIDEBAR_WIDTH = BOOT_SHELL_SIDEBAR_WIDTH.min;
 export const MAX_DESKTOP_SIDEBAR_WIDTH = BOOT_SHELL_SIDEBAR_WIDTH.max;
 
@@ -1330,21 +1497,30 @@ export const LoroSidebar = memo(function LoroSidebar({
   currentWorkspaceId,
   scrollStateKey,
   workspaceSwitcherEnabled = true,
+  workspaceMenuItems,
+  workspaceCloudActionsEnabled = true,
   connectionUiState,
   offlineDetail,
   workspaceSyncing = false,
   isElectron = false,
-  isElectronMacOS: _isElectronMacOS = false,
+  isElectronMacOS = false,
   defaultWidth,
   minWidth,
   maxWidth = MAX_DESKTOP_SIDEBAR_WIDTH,
   activeNav = null,
+  deviceRequestsBanner,
   topContent,
+  botBadge,
+  hasBot = false,
+  botName,
+  botAvatarUrl,
+  specialistBotsSlot,
   desktopFilterAction,
   desktopFilterBar,
   onFilterShortcut,
   afterSessionListContent,
   bottomFloatingContent,
+  footerLeadingAction = null,
   repoSections = defaultRepoSections,
   chats = defaultChats,
   sessionListProps,
@@ -1362,6 +1538,9 @@ export const LoroSidebar = memo(function LoroSidebar({
   onTogglePinSection,
   hiddenPinSectionKeys,
   onSetPinSectionHidden,
+  pinnedRevealedRows,
+  onShowMorePinSection,
+  onShowLessPinSection,
   pinSectionActions,
   updatedSelectedItemId,
   updatedBucketsCollapsed,
@@ -1404,9 +1583,15 @@ export const LoroSidebar = memo(function LoroSidebar({
   onInviteClicked,
   onLinkRepoClicked,
   onHomeClicked,
+  onBotClicked,
   onArchiveClicked,
+  onAnnualReviewClicked,
   onSchedulesClicked,
   onTodayClicked,
+  onPullRequestsClicked,
+  hiddenNavItems,
+  onHideNavItem,
+  onCustomizeSidebarNav,
   onSettingsClicked,
   onSettingsIntent,
   settingsIcon,
@@ -1419,9 +1604,11 @@ export const LoroSidebar = memo(function LoroSidebar({
   collapsed = false,
   onRequestCollapse,
   overlay = false,
+  rail,
 }: LoroSidebarProps) {
   const schedulesAllowed = useWorkspaceFeature('schedules');
   const isMobile = useIsMobile();
+  const helpButtonRef = useRef<HTMLButtonElement>(null);
   const isElectronFullscreen = useElectronFullscreen();
   const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({ includeDesktopWeb: true });
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
@@ -1444,6 +1631,36 @@ export const LoroSidebar = memo(function LoroSidebar({
   const newChatBinding = useCommandBinding('session.new');
   const searchBinding = useCommandBinding('palette.toggle');
   const todayBinding = useCommandBinding('today.open');
+  const prsBinding = useCommandBinding('prs.open');
+  const hiddenNavSet = useMemo(() => new Set(hiddenNavItems ?? []), [hiddenNavItems]);
+  const wrapNavItem = (
+    itemKey: CustomizableSidebarNavItem | null,
+    button: ReactNode
+  ): ReactNode => {
+    const canHide = itemKey !== null && Boolean(onHideNavItem);
+    const canCustomize = Boolean(onCustomizeSidebarNav);
+    if (isMobile || (!canHide && !canCustomize)) return button;
+    return (
+      <ContextMenu.Root>
+        <ContextMenu.Trigger>{button}</ContextMenu.Trigger>
+        <ContextMenu.Content>
+          {canHide && itemKey && onHideNavItem ? (
+            <ContextMenu.Item icon={EyeOff} onClick={() => onHideNavItem(itemKey)}>
+              {t('sidebar.nav.hideFromSidebar', 'Hide from sidebar')}
+            </ContextMenu.Item>
+          ) : null}
+          {canHide && canCustomize ? <ContextMenu.Separator /> : null}
+          {canCustomize && onCustomizeSidebarNav ? (
+            <ContextMenu.Item icon={SlidersHorizontal} onClick={onCustomizeSidebarNav}>
+              {t('sidebar.nav.customizeSidebar', 'Customize sidebar…')}
+            </ContextMenu.Item>
+          ) : null}
+        </ContextMenu.Content>
+      </ContextMenu.Root>
+    );
+  };
+  const toolbar = useContext(RailHeaderContext);
+  const showSidebar = useSetAtom(showNavigationSidebarAtom);
   const { canGoBack } = useNavigationAvailability();
   const mergedFilterLabels = useMemo(
     () => ({ ...defaultLabels.filter, ...(labels?.filter ?? {}) }),
@@ -1470,8 +1687,7 @@ export const LoroSidebar = memo(function LoroSidebar({
     () => Math.max(resolvedMinWidth + 40, maxWidth),
     [resolvedMinWidth, maxWidth]
   );
-  const resolvedDefaultWidth =
-    defaultWidth ?? getNavigationSidebarDefaultWidth(DEFAULT_DESKTOP_SIDEBAR_WIDTH);
+  const resolvedDefaultWidth = defaultWidth ?? getDefaultSidebarWidth(Boolean(rail));
   const [sidebarWidth, setSidebarWidth] = useState(() =>
     clamp(resolvedDefaultWidth, resolvedMinWidth, resolvedMaxWidth)
   );
@@ -1581,6 +1797,54 @@ export const LoroSidebar = memo(function LoroSidebar({
     () => pinnedSections ?? [{ id: null, name: '', items: pinnedItems ?? [] }],
     [pinnedItems, pinnedSections]
   );
+  const [createSectionMoveItemId, setCreateSectionMoveItemId] = useState<string | null>(null);
+  const hiddenPinSectionKeysRef = useLatestRef(hiddenPinSectionKeys);
+  const userSectionHeadsKey = resolvedPinnedSections
+    .filter((section) => section.id !== null)
+    .map((section) => `${section.id}\u0000${section.name}`)
+    .join('\u0001');
+  const userSectionHeads = useMemo(
+    () =>
+      userSectionHeadsKey
+        ? userSectionHeadsKey.split('\u0001').map((entry) => {
+            const sep = entry.indexOf('\u0000');
+            return { id: entry.slice(0, sep), name: entry.slice(sep + 1) };
+          })
+        : [],
+    [userSectionHeadsKey]
+  );
+  const onDropPinnedItem = pinSectionActions?.onDropItem;
+  const moveToSectionFromRow = useCallback(
+    (itemId: string, sectionId: string | null) => {
+      const key = pinSectionKey(sectionId);
+      if (hiddenPinSectionKeysRef.current?.[key]) onSetPinSectionHidden?.(key, false);
+      onDropPinnedItem?.(itemId, sectionId, 0);
+    },
+    [hiddenPinSectionKeysRef, onDropPinnedItem, onSetPinSectionHidden]
+  );
+  const openCreateSectionForRow = useCallback((itemId: string) => {
+    setCreateSectionMoveItemId(itemId);
+  }, []);
+  const unpinnedPinSectionMenu = useMemo<SidebarPinSectionMenu | undefined>(() => {
+    if (!onDropPinnedItem) return undefined;
+    return {
+      sections: [{ id: null, name: mergedLabels.pinned }, ...userSectionHeads],
+      currentSectionId: undefined,
+      onMove: moveToSectionFromRow,
+      onCreate: openCreateSectionForRow,
+      labels: {
+        moveToSection: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+        newSection: t('sidebar.pinSections.newSection', 'New Section…'),
+      },
+    };
+  }, [
+    mergedLabels.pinned,
+    moveToSectionFromRow,
+    onDropPinnedItem,
+    openCreateSectionForRow,
+    t,
+    userSectionHeads,
+  ]);
   const pinnedListProps = useMemo(
     () => ({
       now,
@@ -1594,6 +1858,8 @@ export const LoroSidebar = memo(function LoroSidebar({
       onRenameItem: onRenameUpdatedItem,
       onSetItemParentConversation: onSetUpdatedItemParentConversation,
       onTogglePinItem: onToggleUpdatedItemPinned,
+      onMoveItemToFocus: onMoveUpdatedItemToFocus,
+      onSnoozeItem: onSnoozeUpdatedItem,
       onCopyItemUrl: onCopyUpdatedItemUrl,
       onShareItemWithTeam: onShareUpdatedItemWithTeam,
       onOpenPullRequest: onOpenUpdatedItemPullRequest,
@@ -1612,6 +1878,8 @@ export const LoroSidebar = memo(function LoroSidebar({
       onRenameUpdatedItem,
       onSetUpdatedItemParentConversation,
       onToggleUpdatedItemPinned,
+      onMoveUpdatedItemToFocus,
+      onSnoozeUpdatedItem,
       onCopyUpdatedItemUrl,
       onShareUpdatedItemWithTeam,
       onOpenUpdatedItemPullRequest,
@@ -1658,6 +1926,8 @@ export const LoroSidebar = memo(function LoroSidebar({
     !topContent &&
     !hasPinnedItems &&
     !afterSessionListContent &&
+    !statusTiers?.later.length &&
+    !statusTiers?.settled.length &&
     !sessionListProps?.isLoading;
   const chatScopeIsFiltered = chatScope === 'my' || chatScopeNarrowed;
   const workspaceEmptyState = isWorkspaceEmpty ? (
@@ -1799,55 +2069,51 @@ export const LoroSidebar = memo(function LoroSidebar({
   const newWindowHint = t('workspace.openInNewWindowHint', {
     key: isMacOSElectronRenderer() ? '⌘' : 'Ctrl',
   });
-  const renderWorkspaceControl = (menuSide: 'top' | 'bottom') =>
-    workspaceSwitcherEnabled ? (
-      <Menu.Root modal={!isMobile}>
-        <div {...stylex.props(shellStyles.identityBox)}>
-          <Menu.Trigger
-            render={
-              isMobile ? (
-                <button
-                  type="button"
-                  className={cn(
-                    mobileWorkspaceIdentityClassName,
-                    windowDrag && WINDOW_DRAG_EXEMPT_CLASS
-                  )}
-                  data-testid={workspaceSyncing ? undefined : 'workspace-ready'}
-                  data-workspace-switcher-trigger
-                  data-workspace-syncing={workspaceSyncing ? 'true' : 'false'}
-                  aria-busy={workspaceSyncing || undefined}
-                >
-                  {workspaceIdentity}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className={cn(
-                    desktopWorkspaceRowClassName(true),
-                    windowDrag && WINDOW_DRAG_EXEMPT_CLASS
-                  )}
-                  data-testid={workspaceSyncing ? undefined : 'workspace-ready'}
-                  data-workspace-switcher-trigger
-                  data-workspace-syncing={workspaceSyncing ? 'true' : 'false'}
-                  aria-busy={workspaceSyncing || undefined}
-                >
-                  {desktopWorkspaceIdentity}
-                </button>
-              )
-            }
-          />
-        </div>
-        <Menu.Content align="start" side={menuSide} {...stylex.props(shellStyles.switcherMenu)}>
-          <Menu.GroupLabel
-            className={cn(
-              SIDEBAR_HELPER_TEXT_CLASS,
-              stylex.props(shellStyles.groupLabelType).className
-            )}
-          >
-            {userEmail}
-          </Menu.GroupLabel>
-          <Menu.Separator />
+  const renderHelpMenuItems = () => (
+    <>
+      <Menu.Item icon={BookOpen} onClick={() => onDocsClicked?.()}>
+        {mergedLabels.docs}
+      </Menu.Item>
+      <Menu.Item icon={Github} onClick={() => onGithubClicked?.()}>
+        {t('sidebar.github', 'GitHub')}
+      </Menu.Item>
+      <Menu.Item icon={Users} onClick={() => onJoinCommunityClicked?.()}>
+        {mergedLabels.joinCommunity}
+      </Menu.Item>
+      <Menu.Item icon={MessageSquareMore} onClick={() => onFeedbackClicked?.()}>
+        {mergedLabels.feedback}
+      </Menu.Item>
+      <Menu.Item icon={Bug} onClick={() => onBugReportClicked?.()}>
+        {mergedLabels.bugReport}
+      </Menu.Item>
+      {onAnnualReviewClicked ? (
+        <Menu.Item
+          icon={Droplet}
+          onClick={() => onAnnualReviewClicked(helpButtonRef.current ?? undefined)}
+        >
+          {t('annualReview.entry', 'Since you came')}
+        </Menu.Item>
+      ) : null}
+    </>
+  );
 
+  const renderWorkspaceMenuItems = ({
+    includeArchiveAndSettings = false,
+  }: { includeArchiveAndSettings?: boolean } = {}) => (
+    <>
+      <Menu.GroupLabel
+        className={cn(
+          SIDEBAR_HELPER_TEXT_CLASS,
+          stylex.props(shellStyles.groupLabelType).className
+        )}
+      >
+        {userEmail ||
+          (workspaceSwitcherEnabled ? workspaceName : t('localWorkspace.menu.thisComputer'))}
+      </Menu.GroupLabel>
+      <Menu.Separator />
+
+      {workspaceSwitcherEnabled ? (
+        <>
           {workspaces.length > 0 ? (
             <>
               <Menu.GroupLabel
@@ -1901,6 +2167,11 @@ export const LoroSidebar = memo(function LoroSidebar({
                                   >
                                     {t('workspace.openInNewWindow')}
                                   </ContextMenu.Item>
+                                  {ws.onRemove ? (
+                                    <ContextMenu.Item icon={ListX} onClick={ws.onRemove}>
+                                      {t('localWorkspace.menu.remove')}
+                                    </ContextMenu.Item>
+                                  ) : null}
                                 </ContextMenu.Content>
                               </ContextMenu.Root>
                             )
@@ -1938,7 +2209,17 @@ export const LoroSidebar = memo(function LoroSidebar({
                           }
                         }}
                         endContent={
-                          ws.id === currentWorkspaceId ? (
+                          ws.note ? (
+                            <span
+                              className={cn(
+                                SIDEBAR_CAPTION_TEXT_CLASS,
+                                stylex.props(shellStyles.switcherMeta).className,
+                                stylex.props(shellStyles.clipped).className
+                              )}
+                            >
+                              {ws.note}
+                            </span>
+                          ) : ws.id === currentWorkspaceId ? (
                             // The checked row is the current workspace — it
                             // carries the richer plan/members line that used to
                             // need a separate header card.
@@ -1993,6 +2274,7 @@ export const LoroSidebar = memo(function LoroSidebar({
 
           {/* Icon boxes match the radio rows' avatars, so both row kinds
               share one leading column and one text column. */}
+          {workspaceMenuItems}
           <Menu.Item
             xstyle={shellStyles.switcherGap}
             icon={Plus}
@@ -2000,20 +2282,109 @@ export const LoroSidebar = memo(function LoroSidebar({
           >
             {mergedLabels.createWorkspace}
           </Menu.Item>
+          {workspaceCloudActionsEnabled ? (
+            <>
+              <Menu.Item
+                xstyle={shellStyles.switcherGap}
+                icon={Users}
+                onClick={() => onInviteClicked?.()}
+              >
+                {mergedLabels.inviteMembers}
+              </Menu.Item>
+              <Menu.Item
+                xstyle={shellStyles.switcherGap}
+                icon={Link2}
+                onClick={() => onLinkRepoClicked?.()}
+              >
+                {mergedLabels.connectGithubRepo}
+              </Menu.Item>
+            </>
+          ) : null}
+        </>
+      ) : includeArchiveAndSettings ? (
+        <>
+          <Menu.GroupLabel className={stylex.props(shellStyles.switcherMenuHeading).className}>
+            {workspaceName}
+            {userEmail ? <> · {t('localWorkspace.menu.thisComputer')}</> : null}
+          </Menu.GroupLabel>
+          <Menu.Separator />
+        </>
+      ) : null}
+
+      {includeArchiveAndSettings ? (
+        <>
+          {workspaceSwitcherEnabled ? <Menu.Separator /> : null}
           <Menu.Item
             xstyle={shellStyles.switcherGap}
-            icon={Users}
-            onClick={() => onInviteClicked?.()}
+            icon={Archive}
+            data-rail-workspace-archive=""
+            onPointerEnter={preloadArchiveRoute}
+ onFocus={preloadArchiveRoute}
+ onClick={() => onArchiveClicked?.()}
           >
-            {mergedLabels.inviteMembers}
+            {t('archive.title', 'Archive')}
           </Menu.Item>
           <Menu.Item
             xstyle={shellStyles.switcherGap}
-            icon={Link2}
-            onClick={() => onLinkRepoClicked?.()}
+            icon={
+              settingsIcon ? (
+                <span {...stylex.props(shellStyles.glyphBox16)}>{settingsIcon}</span>
+              ) : (
+                Settings
+              )
+            }
+            data-rail-workspace-settings=""
+            onPointerEnter={onSettingsIntent}
+            onFocus={onSettingsIntent}
+            onClick={() => onSettingsClicked?.()}
           >
-            {mergedLabels.connectGithubRepo}
+            {t('settings.title', 'Settings')}
           </Menu.Item>
+        </>
+      ) : null}
+    </>
+  );
+
+  const renderWorkspaceControl = (menuSide: 'top' | 'bottom') =>
+    workspaceSwitcherEnabled ? (
+      <Menu.Root modal={!isMobile}>
+        <div {...stylex.props(shellStyles.identityBox)}>
+          <Menu.Trigger
+            render={
+              isMobile ? (
+                <button
+                  type="button"
+                  className={cn(
+                    mobileWorkspaceIdentityClassName,
+                    windowDrag && WINDOW_DRAG_EXEMPT_CLASS
+                  )}
+                  data-testid={workspaceSyncing ? undefined : 'workspace-ready'}
+                  data-workspace-switcher-trigger
+                  data-workspace-syncing={workspaceSyncing ? 'true' : 'false'}
+                  aria-busy={workspaceSyncing || undefined}
+                >
+                  {workspaceIdentity}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={cn(
+                    desktopWorkspaceRowClassName(true),
+                    windowDrag && WINDOW_DRAG_EXEMPT_CLASS
+                  )}
+                  data-testid={workspaceSyncing ? undefined : 'workspace-ready'}
+                  data-workspace-switcher-trigger
+                  data-workspace-syncing={workspaceSyncing ? 'true' : 'false'}
+                  aria-busy={workspaceSyncing || undefined}
+                >
+                  {desktopWorkspaceIdentity}
+                </button>
+              )
+            }
+          />
+        </div>
+        <Menu.Content align="start" side={menuSide} {...stylex.props(shellStyles.switcherMenu)}>
+          {renderWorkspaceMenuItems()}
         </Menu.Content>
       </Menu.Root>
     ) : (
@@ -2029,508 +2400,883 @@ export const LoroSidebar = memo(function LoroSidebar({
       </div>
     );
 
+  const railPages: NavigationRailItem[] = [
+    ...(onTodayClicked && !hiddenNavSet.has('today')
+      ? [
+          {
+            id: 'today' as const,
+            label: t('today.nav', 'Today'),
+            shortcut: todayBinding ? formatKeyBinding(todayBinding) : null,
+            onClick: onTodayClicked,
+            onPointerEnter: preloadTodayRoute,
+            onFocus: preloadTodayRoute,
+          },
+        ]
+      : []),
+    ...(onPullRequestsClicked && !hiddenNavSet.has('prs')
+      ? [
+          {
+            id: 'prs' as const,
+            label: t('prs.nav', 'Pull Requests'),
+            shortcut: prsBinding ? formatKeyBinding(prsBinding) : null,
+            onClick: onPullRequestsClicked,
+            onPointerEnter: preloadPrsRoute,
+            onFocus: preloadPrsRoute,
+          },
+        ]
+      : []),
+    ...(onSchedulesClicked && schedulesAllowed && !hiddenNavSet.has('schedules')
+      ? [
+          {
+            id: 'schedules' as const,
+            label: mergedLabels.schedules,
+            onClick: onSchedulesClicked,
+          },
+        ]
+      : []),
+  ].map((page) => ({ ...page, state: activeNav === page.id ? 'current' : undefined }));
+  const sectionLabels: Record<NavigationSection, string> = {
+    bot: t('bot.nav', 'Bot'),
+    session: t('sidebar.rail.sessions', 'Sessions'),
+  };
+  const sectionState = (section: NavigationSection): NavigationRailItem['state'] =>
+    rail?.section === section && rail.sectionIsCurrent ? 'current' : undefined;
+  const showsBots = rail?.section === 'bot';
+  const currentWorkspaceLogo = workspaces.find((ws) => ws.id === currentWorkspaceId)?.logo;
+  const railFooter = rail ? (
+    <>
+      {!isMobile && footerLeadingAction ? footerLeadingAction : null}
+      <NavigationRailButton
+        item={{
+          id: 'search',
+          label: t('common.search', 'Search'),
+          shortcut: searchBinding ? formatKeyBinding(searchBinding) : null,
+          onClick: () => setCommandPaletteOpen(true),
+        }}
+      />
+      <Menu.Root>
+        <Tooltip.Root>
+          <Tooltip.Trigger
+            delay={300}
+            render={
+              <Menu.Trigger
+                render={
+                  <button
+                    ref={helpButtonRef}
+                    type="button"
+                    aria-label={t('menu.help', 'Help')}
+                    data-navigation-rail-item="help"
+                    {...stylex.props(navigationRailButtonStyles.button)}
+                  >
+                    <CircleHelp {...stylex.props(shellStyles.railGlyph)} strokeWidth={1.6} />
+                  </button>
+                }
+              />
+            }
+          />
+          <Tooltip.Content side="right" sideOffset={8}>
+            {t('menu.help', 'Help')}
+          </Tooltip.Content>
+        </Tooltip.Root>
+        <Menu.Content side="right" align="end" sideOffset={8} minWidth={168}>
+          {renderHelpMenuItems()}
+        </Menu.Content>
+      </Menu.Root>
+      <Menu.Root modal={!isMobile}>
+        <Tooltip.Root>
+          <Tooltip.Trigger
+            delay={300}
+            render={
+              <Menu.Trigger
+                render={
+                  <button
+                    type="button"
+                    aria-label={workspaceName}
+                    data-testid={workspaceSyncing ? undefined : 'workspace-ready'}
+                    data-workspace-switcher-trigger
+                    data-navigation-rail-item="workspace"
+                    data-workspace-syncing={workspaceSyncing ? 'true' : 'false'}
+                    aria-busy={workspaceSyncing || undefined}
+                    onPointerEnter={onSettingsIntent}
+                    onFocus={onSettingsIntent}
+                    {...stylex.props(
+                      navigationRailButtonStyles.button,
+                      activeNav === 'archive' && shellStyles.railWorkspaceActiveRing
+                    )}
+                  >
+                    <WorkspaceAvatar
+                      workspace={{ name: workspaceName, logo: currentWorkspaceLogo }}
+                      className={stylex.props(shellStyles.railAvatar).className}
+                    />
+                    {workspaceIdentityStatus ? (
+                      <span
+                        aria-hidden="true"
+                        {...stylex.props(
+                          shellStyles.railStatusDot,
+                          workspaceIdentityStatus === 'offline'
+                            ? shellStyles.railStatusDotOffline
+                            : shellStyles.railStatusDotSyncing
+                        )}
+                      />
+                    ) : null}
+                  </button>
+                }
+              />
+            }
+          />
+          <Tooltip.Content side="right" sideOffset={8}>
+            {workspaceName}
+          </Tooltip.Content>
+        </Tooltip.Root>
+        <Menu.Content
+          align="end"
+          side="right"
+          sideOffset={8}
+          {...stylex.props(shellStyles.workspaceMenu)}
+        >
+          {renderWorkspaceMenuItems({ includeArchiveAndSettings: true })}
+        </Menu.Content>
+      </Menu.Root>
+    </>
+  ) : null;
+  const createMenu =
+    rail && (!toolbar || toolbar.mode === 'list') ? (
+      <Menu.Root>
+        <Menu.Trigger
+          render={
+            <button
+              type="button"
+              data-rail-create=""
+              aria-label={t('common.create')}
+              className={cn(
+                stylex.props(sidebarSurface.iconButton, shellStyles.toolbarAction).className,
+                WINDOW_DRAG_EXEMPT_CLASS
+              )}
+            >
+              <CirclePlus size={18} strokeWidth={1.65} />
+            </button>
+          }
+        />
+        <Menu.Content side="bottom" align="start" sideOffset={4} minWidth={204}>
+          {workspaceCloudActionsEnabled && onInviteClicked ? (
+            <Menu.Item icon={UserPlus} onClick={onInviteClicked}>
+              {mergedLabels.inviteMembers}
+            </Menu.Item>
+          ) : null}
+          <Menu.Item
+            icon={SquarePen}
+            onClick={onHomeClicked}
+            endContent={newChatBinding ? <Kbd>{formatKeyBinding(newChatBinding)}</Kbd> : undefined}
+          >
+            {t('sidebar.home', 'New chat')}
+          </Menu.Item>
+          {rail.onConnectFolder || rail.onConnectGithub ? <Menu.Separator /> : null}
+          {rail.onConnectFolder ? (
+            <Menu.Item icon={FolderPlus} onClick={rail.onConnectFolder}>
+              {t('sidebar.rail.connectFolder')}
+            </Menu.Item>
+          ) : null}
+          {rail.onConnectGithub ? (
+            <Menu.Item icon={Github} onClick={rail.onConnectGithub}>
+              {t('onboarding.projects.connectGitHubTitle')}
+            </Menu.Item>
+          ) : null}
+          <Menu.Separator />
+          <Menu.Item icon={<LodyBotIcon size={16} />} onClick={rail.onCreateBot}>
+            {t('bot.specialist.createBtn')}
+          </Menu.Item>
+          <Menu.Item icon={Cpu} onClick={rail.onAddProvider}>
+            {t('sidebar.rail.addProvider')}
+          </Menu.Item>
+        </Menu.Content>
+      </Menu.Root>
+    ) : null;
+  const railToolbar = rail ? (
+    <div
+      data-rail-toolbar={toolbar?.mode ?? 'list'}
+      {...stylex.props(shellStyles.railToolbar, RAIL_HEADER_STYLE)}
+      style={{
+        width: toolbar
+          ? toolbar.mode === 'list' && !toolbar.todayFirst
+            ? sidebarWidth
+            : undefined
+          : '100%',
+      }}
+    >
+      <HistoryButtons
+        rail
+        onToggleSidebar={
+          toolbar?.mode === 'page'
+            ? undefined
+            : toolbar?.mode === 'collapsed'
+              ? showSidebar
+              : onRequestCollapse
+        }
+        className={cn(stylex.props(shellStyles.toolbarAction).className, WINDOW_DRAG_EXEMPT_CLASS)}
+      />
+      {createMenu}
+    </div>
+  ) : null;
+
   const shellProps = stylex.props(shellStyles.shell, xstyle);
   return (
-    <div
-      // No overflow-hidden here: the resize sash extends past the right border
-      // so its hit area straddles the edge; the inner content div clips instead.
-      className={cn(shellProps.className, className)}
-      onKeyDown={
-        !isMobile && onFilterShortcut
-          ? (event) => {
-              if (event.key !== 'f' && event.key !== 'F') return;
-              if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-              const target = event.target as HTMLElement;
-              if (target.closest('input, textarea, select, [contenteditable="true"]')) return;
-              event.preventDefault();
-              onFilterShortcut();
-            }
-          : undefined
-      }
-      style={
-        canResize
-          ? {
-              ...shellProps.style,
-              width: sidebarWidth,
-              minWidth: resolvedMinWidth,
-              maxWidth: resolvedMaxWidth,
-            }
-          : shellProps.style
-      }
-    >
-      {canResize && (
-        <div
-          data-sidebar-resize-handle
-          {...(mobileResize && {
-            role: 'separator',
-            tabIndex: 0,
-            'aria-label': t('sidebar.resize', 'Resize navigation sidebar'),
-            'aria-orientation': 'vertical' as const,
-            'aria-controls': sidebarContentId,
-            'aria-valuemin': resolvedMinWidth,
-            'aria-valuemax': resolvedMaxWidth,
-            'aria-valuenow': Math.round(sidebarWidth),
-            onKeyDown: handleResizeKeyDown,
-          })}
-          {...stylex.props(resizeStyles.handle, isResizing && resizeStyles.dragging)}
-          onPointerDown={handleResizeStart}
-          onPointerMove={handleResizeMove}
-          onPointerUp={handleResizeEnd}
-          onPointerCancel={handleResizeEnd}
-          onLostPointerCapture={handleResizeEnd}
-        >
-          <div aria-hidden="true" {...stylex.props(resizeStyles.feedback)} />
-          {mobileResize && (
-            <div aria-hidden="true" {...stylex.props(resizeStyles.touchTarget)}>
-              <div {...stylex.props(resizeStyles.touchGrip)} />
-            </div>
-          )}
-        </div>
-      )}
+    <>
+      {toolbar && railToolbar ? createPortal(railToolbar, toolbar.host) : null}
+      {rail
+        ? createPortal(
+            <NavigationRail
+              windowControlsInset={isElectronMacOS}
+              sections={[
+                {
+                  id: 'bot',
+                  label: sectionLabels.bot,
+                  state: sectionState('bot'),
+                  badge: rail.botBadge,
+                  onClick: () => rail.onSectionClicked('bot'),
+                },
+                {
+                  id: 'session',
+                  label: sectionLabels.session,
+                  state: sectionState('session'),
+                  onClick: () => rail.onSectionClicked('session'),
+                },
+              ]}
+              pages={railPages}
+              footer={railFooter}
+              wrapPage={(id, button) => wrapNavItem(id as CustomizableSidebarNavItem, button)}
+            />,
+            rail.container
+          )
+        : null}
+      <div
+        // No overflow-hidden here: the resize sash extends past the right border
+        // so its hit area straddles the edge; the inner content div clips instead.
+        data-rail-list={rail ? rail.section : undefined}
+        aria-label={rail ? sectionLabels[rail.section] : undefined}
+        className={cn(shellProps.className, className)}
+        onKeyDown={
+          !isMobile && !showsBots && onFilterShortcut
+            ? (event) => {
+                if (event.key !== 'f' && event.key !== 'F') return;
+                if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+                const target = event.target as HTMLElement;
+                if (target.closest('input, textarea, select, [contenteditable="true"]')) return;
+                event.preventDefault();
+                onFilterShortcut();
+              }
+            : undefined
+        }
+        style={
+          canResize
+            ? {
+                ...shellProps.style,
+                width: sidebarWidth,
+                minWidth: resolvedMinWidth,
+                maxWidth: resolvedMaxWidth,
+              }
+            : shellProps.style
+        }
+      >
+        {canResize && (
+          <div
+            data-sidebar-resize-handle
+            {...(mobileResize && {
+              role: 'separator',
+              tabIndex: 0,
+              'aria-label': t('sidebar.resize', 'Resize navigation sidebar'),
+              'aria-orientation': 'vertical' as const,
+              'aria-controls': sidebarContentId,
+              'aria-valuemin': resolvedMinWidth,
+              'aria-valuemax': resolvedMaxWidth,
+              'aria-valuenow': Math.round(sidebarWidth),
+              onKeyDown: handleResizeKeyDown,
+            })}
+            {...stylex.props(resizeStyles.handle, isResizing && resizeStyles.dragging)}
+            onPointerDown={handleResizeStart}
+            onPointerMove={handleResizeMove}
+            onPointerUp={handleResizeEnd}
+            onPointerCancel={handleResizeEnd}
+            onLostPointerCapture={handleResizeEnd}
+          >
+            <div aria-hidden="true" {...stylex.props(resizeStyles.feedback)} />
+            {mobileResize && (
+              <div aria-hidden="true" {...stylex.props(resizeStyles.touchTarget)}>
+                <div {...stylex.props(resizeStyles.touchGrip)} />
+              </div>
+            )}
+          </div>
+        )}
 
-      <div id={mobileResize ? sidebarContentId : undefined} {...stylex.props(shellStyles.column)}>
-        <div
-          {...stylex.props(
-            shellStyles.header,
-            isMobile ? shellStyles.headerMobile : shellStyles.headerDesktop,
-            !isMobile && macTrafficLightRowPadStyle,
-            !isMobile && windowsCaptionRowPadStyle,
-            windowDrag && WINDOW_DRAG_HEADER_STYLE
-          )}
-        >
-          {isMobile ? (
-            <div {...stylex.props(footerStyles.workspace)}>
-              {renderWorkspaceControl('bottom')}
-              <AuthRecoveryEntrySlot />
-            </div>
-          ) : isElectron ? (
-            <span {...stylex.props(shellStyles.flexFill)} />
-          ) : (
-            <span
-              aria-label="Lody"
-              {...stylex.props(shellStyles.wordmark)}
-              style={{ fontFamily: 'var(--font-wordmark)' }}
-            >
-              Lody
-            </span>
-          )}
-          {!isMobile ? (
-            <SidebarHistoryControls
-              onToggleSidebar={onRequestCollapse}
+        <div id={mobileResize ? sidebarContentId : undefined} {...stylex.props(shellStyles.column)}>
+          <div
+            {...stylex.props(
+              shellStyles.header,
+              isMobile
+                ? shellStyles.headerMobile
+                : rail
+                  ? shellStyles.headerDesktopRail
+                  : shellStyles.headerDesktop,
+              !isMobile && macTrafficLightRowPadStyle,
+              !isMobile && windowsCaptionRowPadStyle,
+              rail && !overlay && RAIL_HEADER_STYLE,
+              windowDrag && WINDOW_DRAG_HEADER_STYLE,
+              toolbar?.todayFirst && shellStyles.headerHidden
+            )}
+          >
+            {isMobile ? (
+              <div {...stylex.props(footerStyles.workspace)}>
+                {renderWorkspaceControl('bottom')}
+                <AuthRecoveryEntrySlot />
+              </div>
+            ) : rail ? (
+              toolbar ? null : (
+                railToolbar
+              )
+            ) : isElectron ? (
+              <span {...stylex.props(shellStyles.flexFill)} />
+            ) : (
+              <span
+                aria-label="Lody"
+                {...stylex.props(shellStyles.wordmark)}
+                style={{ fontFamily: 'var(--font-wordmark)' }}
+              >
+                Lody
+              </span>
+            )}
+            {!isMobile && !rail ? (
+              <SidebarHistoryControls
+                onToggleSidebar={onRequestCollapse}
+                className={cn(
+                  stylex.props(shellStyles.headerActions).className,
+                  windowDrag && WINDOW_DRAG_EXEMPT_CLASS
+                )}
+              />
+            ) : null}
+          </div>
+
+          {rail ? null : (
+            <div
               className={cn(
-                stylex.props(shellStyles.headerActions).className,
-                windowDrag && WINDOW_DRAG_EXEMPT_CLASS
+                // `gap-px` keeps navigation rows from painting as one fused block
+                // when both are selected-adjacent or hover-highlighted.
+                stylex.props(
+                  shellStyles.navColumn,
+                  isMobile ? shellStyles.navColumnMobile : shellStyles.navColumnDesktop,
+                  !isMobile && Boolean(desktopFilterBar) && shellStyles.navColumnAboveFilter
+                ).className
               )}
-            />
-          ) : null}
-        </div>
-
-        <div
-          className={cn(
-            // `gap-px` keeps navigation rows from painting as one fused block
-            // when both are selected-adjacent or hover-highlighted.
-            stylex.props(
-              shellStyles.navColumn,
-              isMobile ? shellStyles.navColumnMobile : shellStyles.navColumnDesktop
-            ).className
-          )}
-        >
-          <NavButton
-            active={activeNav === 'home'}
-            isMobile={isMobile}
-            label={mergedLabels.home}
-            icon={<MynauiEditOne {...stylex.props(shellStyles.glyph16)} />}
-            onClick={onHomeClicked}
-            shortcut={newChatBinding}
-          />
-          {onTodayClicked && !isMobile ? (
-            <NavButton
-              active={activeNav === 'today'}
-              isMobile={isMobile}
-              label={t('today.nav', 'Today')}
-              icon={<CalendarDays {...stylex.props(themeStyles.glyph2)} strokeWidth={1.5} />}
-              onClick={onTodayClicked}
-              shortcut={todayBinding}
-            />
-          ) : null}
-          {onSchedulesClicked && schedulesAllowed ? (
-            <NavButton
-              active={activeNav === 'schedules'}
-              isMobile={isMobile}
-              label={mergedLabels.schedules}
-              icon={<ListTodo {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
-              onClick={onSchedulesClicked}
-            />
-          ) : null}
-          <NavButton
-            active={false}
-            isMobile={isMobile}
-            label={t('common.search', 'Search')}
-            icon={<Search {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
-            onClick={() => setCommandPaletteOpen(true)}
-            shortcut={searchBinding}
-          />
-        </div>
-
-        {!isMobile ? desktopFilterBar : null}
-        <ScrollArea
-          viewportRef={scrollViewportRef}
-          className={cn(
-            stylex.props(
-              shellStyles.scrollColumn,
-              isMobile ? shellStyles.scrollColumnMobile : shellStyles.scrollColumnDesktop
-            ).className
-          )}
-          // The horizontal gutter must live on the *viewport*, not the ScrollArea
-          // root. The viewport is the scroll/clip container; with rows at
-          // `w-full` and the gutter on the root, the selected row's 1px `outline`
-          // (painted outside the box) sits flush against the viewport's clip edge
-          // and gets shaved on the left/right — only the sides, since the viewport
-          // scrolls vertically. Padding the viewport insets the rows from that clip
-          // edge so the highlight outline renders fully. Geometry/scrollbar position
-          // are unchanged (the absolutely-positioned scrollbar tracks the root edge).
-          viewportClassName={
-            stylex.props(isMobile ? shellStyles.viewportMobile : shellStyles.viewportDesktop)
-              .className
-          }
-        >
-          <div {...stylex.props(shellStyles.relative)}>
-            <PluginSidebar
-              workspaceId={currentWorkspaceId}
-              activeSessionId={updatedSelectedItemId ?? sessionListProps?.selectedSessionId}
             >
-              {hasPinnedItems ? (
-                <div
-                  className={
-                    stylex.props(
-                      pinnedSectionCollapsed
-                        ? shellStyles.pinnedStackCollapsed
-                        : shellStyles.pinnedStackOpen
-                    ).className
-                  }
-                >
-                  <SidebarPinnedSections
-                    sections={resolvedPinnedSections}
-                    defaultLabel={mergedLabels.pinned}
-                    defaultCollapsed={pinnedSectionCollapsed}
-                    onToggleDefault={onTogglePinnedSection}
-                    collapsedSectionIds={collapsedPinSectionIds}
-                    hiddenCounts={pinnedHiddenCounts}
-                    onToggleSection={onTogglePinSection}
-                    hiddenSectionKeys={hiddenPinSectionKeys}
-                    onSetSectionHidden={onSetPinSectionHidden}
-                    headerAction={sectionHeaderFilterAction ?? undefined}
-                    actions={pinSectionActions}
-                    onDropIntoFocus={organizeMode === 'status' ? onDropFocusItem : undefined}
-                    onSettleSectionItem={
-                      organizeMode === 'status' ? onSettleUpdatedItem : undefined
-                    }
-                    emptyTitle={mergedLabels.updated.emptyTitle}
-                    emptyDescription={mergedLabels.updated.emptyDescription}
-                    listProps={pinnedListProps}
-                  />
-                </div>
-              ) : null}
-              {organizeMode !== 'workspace' ? (
-                // Organize-mode structure and action parity: README.md#sidebar-and-session-rows.
-                !hasPinnedItems || updatedIsLoading || Boolean(updatedItems?.length) ? (
-                  <div
-                    className={
-                      hasPinnedItems ? undefined : stylex.props(shellStyles.pinnedStack).className
-                    }
-                  >
-                    <SidebarUpdatedSessionList
-                      items={updatedItems ?? []}
-                      now={now}
+              {wrapNavItem(
+                null,
+                <NavButton
+                  active={activeNav === 'home'}
+                  isMobile={isMobile}
+                  label={mergedLabels.home}
+                  icon={<MynauiEditOne {...stylex.props(shellStyles.glyph16)} />}
+                  onClick={onHomeClicked}
+                  shortcut={newChatBinding}
+                />
+              )}
+              {onBotClicked && !hiddenNavSet.has('bot')
+                ? wrapNavItem(
+                    'bot',
+                    <NavButton
+                      active={activeNav === 'bot'}
                       isMobile={isMobile}
-                      isLoading={updatedIsLoading}
-                      grouping={organizeMode === 'status' ? 'status' : 'recency'}
-                      statusTiers={statusTiers}
-                      showProjectContext={showUpdatedProjectNames}
-                      selectedItemId={updatedSelectedItemId ?? null}
-                      labels={mergedLabels.updated}
-                      collapsedBuckets={updatedBucketsCollapsed}
-                      revealedRowsByBucket={updatedRevealedRows}
-                      onSelectItem={onSelectUpdatedItem}
-                      onToggleBucket={onToggleUpdatedBucket}
-                      onShowMore={onShowMoreUpdatedRows}
-                      onShowLess={onShowLessUpdatedRows}
-                      onMarkSectionRead={onMarkSectionRead}
-                      onArchiveSettled={onArchiveSettled}
-                      onArchiveItem={onArchiveUpdatedItem}
-                      onMarkItemUnread={onMarkUpdatedItemUnread}
-                      onRenameItem={onRenameUpdatedItem}
-                      onSetItemParentConversation={onSetUpdatedItemParentConversation}
-                      onTogglePinItem={onToggleUpdatedItemPinned}
-                      onSnoozeItem={onSnoozeUpdatedItem}
-                      onSettleItem={onSettleUpdatedItem}
-                      onMoveItemToFocus={onMoveUpdatedItemToFocus}
-                      onDropFocusSession={onDropFocusItem}
-                      onDropFocusIntoPinSection={pinSectionActions?.onDropItem}
-                      onCopyItemUrl={onCopyUpdatedItemUrl}
-                      onShareItemWithTeam={onShareUpdatedItemWithTeam}
-                      onOpenPullRequest={onOpenUpdatedItemPullRequest}
-                      getItemHref={getUpdatedItemHref}
-                      headerAction={
-                        hasPinnedItems ? undefined : (sectionHeaderFilterAction ?? undefined)
+                      label={hasBot && botName?.trim() ? botName.trim() : t('bot.nav', 'Bot')}
+                      icon={
+                        hasBot ? (
+                          <BotSidebarAvatar avatarUrl={botAvatarUrl} active={activeNav === 'bot'} />
+                        ) : (
+                          <LodyBotIcon {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />
+                        )
                       }
+                      badge={botBadge && botBadge > 0 ? botBadge : undefined}
+                      onClick={onBotClicked}
                     />
-                  </div>
-                ) : null
+                  )
+                : null}
+              {onTodayClicked && !isMobile && !hiddenNavSet.has('today')
+                ? wrapNavItem(
+                    'today',
+                    <NavButton
+                      active={activeNav === 'today'}
+                      isMobile={isMobile}
+                      label={t('today.nav', 'Today')}
+                      icon={
+                        <CalendarDays {...stylex.props(themeStyles.glyph2)} strokeWidth={1.5} />
+                      }
+                      onClick={onTodayClicked}
+                      onPointerEnter={preloadTodayRoute}
+                      onFocus={preloadTodayRoute}
+                      shortcut={todayBinding}
+                    />
+                  )
+                : null}
+              {onPullRequestsClicked && !hiddenNavSet.has('prs')
+                ? wrapNavItem(
+                    'prs',
+                    <NavButton
+                      active={activeNav === 'prs'}
+                      isMobile={isMobile}
+                      label={t('prs.nav', 'Pull Requests')}
+                      icon={
+                        <GitPullRequest {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />
+                      }
+                      onClick={onPullRequestsClicked}
+                      onPointerEnter={preloadPrsRoute}
+                      onFocus={preloadPrsRoute}
+                      shortcut={prsBinding}
+                    />
+                  )
+                : null}
+              {onSchedulesClicked && schedulesAllowed && !hiddenNavSet.has('schedules')
+                ? wrapNavItem(
+                    'schedules',
+                    <NavButton
+                      active={activeNav === 'schedules'}
+                      isMobile={isMobile}
+                      label={mergedLabels.schedules}
+                      icon={<ListTodo {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+                      onClick={onSchedulesClicked}
+                    />
+                  )
+                : null}
+              {wrapNavItem(
+                null,
+                <NavButton
+                  active={false}
+                  isMobile={isMobile}
+                  label={t('common.search', 'Search')}
+                  icon={<Search {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+                  onClick={() => setCommandPaletteOpen(true)}
+                  shortcut={searchBinding}
+                />
+              )}
+            </div>
+          )}
+
+          {!isMobile && !showsBots ? desktopFilterBar : null}
+          <ScrollArea
+            viewportRef={scrollViewportRef}
+            className={cn(
+              stylex.props(
+                shellStyles.scrollColumn,
+                isMobile
+                  ? shellStyles.scrollColumnMobile
+                  : rail
+                    ? shellStyles.railScrollColumn
+                    : shellStyles.scrollColumnDesktop
+              ).className
+            )}
+            // The horizontal gutter must live on the *viewport*, not the ScrollArea
+            // root. The viewport is the scroll/clip container; with rows at
+            // `w-full` and the gutter on the root, the selected row's 1px `outline`
+            // (painted outside the box) sits flush against the viewport's clip edge
+            // and gets shaved on the left/right — only the sides, since the viewport
+            // scrolls vertically. Padding the viewport insets the rows from that clip
+            // edge so the highlight outline renders fully. Geometry/scrollbar position
+            // are unchanged (the absolutely-positioned scrollbar tracks the root edge).
+            viewportClassName={
+              stylex.props(isMobile ? shellStyles.viewportMobile : shellStyles.viewportDesktop)
+                .className
+            }
+          >
+            <div {...stylex.props(shellStyles.relative)}>
+              {rail ? null : specialistBotsSlot}
+              {showsBots ? (
+                rail?.botList
               ) : (
-                <>
-                  {/* pb-1 (not pb-3): the GitHub Worktrees section, header and
-                  repo list, renders just below as the sibling SessionList. */}
-                  {topContent ? (
+                <PluginSidebar
+                  workspaceId={currentWorkspaceId}
+                  activeSessionId={updatedSelectedItemId ?? sessionListProps?.selectedSessionId}
+                >
+                  {hasPinnedItems ? (
                     <div
                       className={
                         stylex.props(
-                          hasPinnedItems ? shellStyles.pinnedBottom : shellStyles.pinnedStack
+                          pinnedSectionCollapsed
+                            ? shellStyles.pinnedStackCollapsed
+                            : shellStyles.pinnedStackOpen,
+                          rail && shellStyles.firstPinnedStack
                         ).className
                       }
                     >
-                      {topContent}
+                      <SidebarPinnedSections
+                        sections={resolvedPinnedSections}
+                        defaultLabel={mergedLabels.pinned}
+                        defaultCollapsed={pinnedSectionCollapsed}
+                        onToggleDefault={onTogglePinnedSection}
+                        collapsedSectionIds={collapsedPinSectionIds}
+                        hiddenCounts={pinnedHiddenCounts}
+                        onToggleSection={onTogglePinSection}
+                        hiddenSectionKeys={hiddenPinSectionKeys}
+                        onSetSectionHidden={onSetPinSectionHidden}
+                        revealedRowsBySection={pinnedRevealedRows}
+                        onShowMoreSection={onShowMorePinSection}
+                        onShowLessSection={onShowLessPinSection}
+                        headerAction={sectionHeaderFilterAction ?? undefined}
+                        actions={pinSectionActions}
+                        onDropIntoFocus={organizeMode === 'status' ? onDropFocusItem : undefined}
+                        onSettleSectionItem={onSettleUpdatedItem}
+                        emptyTitle={mergedLabels.updated.emptyTitle}
+                        emptyDescription={mergedLabels.updated.emptyDescription}
+                        listProps={pinnedListProps}
+                      />
                     </div>
                   ) : null}
-                  {sessionListProps ? (
-                    <SessionList
-                      {...sessionListProps}
-                      onMarkSectionRead={onMarkSectionRead}
-                      className={sessionListClassName}
-                      emptyState={workspaceEmptyState}
-                      headerAction={
-                        topContent || hasPinnedItems || afterSessionListContent
-                          ? sessionListProps.headerAction
-                          : (sessionListProps.headerAction ??
-                            sectionHeaderFilterAction ??
-                            undefined)
-                      }
-                    />
-                  ) : null}
-                  {afterSessionListContent}
-                  {statusTiers?.settled.length ? (
-                    // Settled conversations leave their groups for one section at the end.
-                    <SidebarUpdatedSessionList
-                      items={updatedItems ?? []}
-                      now={now}
-                      isMobile={isMobile}
-                      grouping="settled"
-                      statusTiers={statusTiers}
-                      selectedItemId={updatedSelectedItemId ?? null}
-                      labels={mergedLabels.updated}
-                      collapsedBuckets={updatedBucketsCollapsed}
-                      revealedRowsByBucket={updatedRevealedRows}
-                      onSelectItem={onSelectUpdatedItem}
-                      onToggleBucket={onToggleUpdatedBucket}
-                      onShowMore={onShowMoreUpdatedRows}
-                      onShowLess={onShowLessUpdatedRows}
-                      onMarkSectionRead={onMarkSectionRead}
-                      onArchiveSettled={onArchiveSettled}
-                      onArchiveItem={onArchiveUpdatedItem}
-                      onMarkItemUnread={onMarkUpdatedItemUnread}
-                      onRenameItem={onRenameUpdatedItem}
-                      onSetItemParentConversation={onSetUpdatedItemParentConversation}
-                      onTogglePinItem={onToggleUpdatedItemPinned}
-                      onSnoozeItem={onSnoozeUpdatedItem}
-                      onSettleItem={onSettleUpdatedItem}
-                      onMoveItemToFocus={onMoveUpdatedItemToFocus}
-                      onCopyItemUrl={onCopyUpdatedItemUrl}
-                      onShareItemWithTeam={onShareUpdatedItemWithTeam}
-                      onOpenPullRequest={onOpenUpdatedItemPullRequest}
-                      getItemHref={getUpdatedItemHref}
-                    />
-                  ) : null}
-                </>
-              )}
-              {organizeMode === 'workspace' && !topContent && !sessionListProps ? (
-                <div {...stylex.props(shellStyles.repoStack)}>
-                  {repoSections.map((section, sectionIndex) => (
-                    <div key={section.id} {...stylex.props(shellStyles.repoGroup)}>
+                  {organizeMode !== 'workspace' ? (
+                    // Organize-mode structure and action parity: README.md#sidebar-and-session-rows.
+                    statusTiers ||
+                    !hasPinnedItems ||
+                    updatedIsLoading ||
+                    Boolean(updatedItems?.length) ? (
                       <div
-                        className={cn(
-                          SIDEBAR_CONTROL_TEXT_CLASS,
-                          stylex.props(shellStyles.repoHeader).className
-                        )}
+                        className={
+                          hasPinnedItems
+                            ? undefined
+                            : stylex.props(shellStyles.pinnedStack).className
+                        }
                       >
-                        <Github {...stylex.props(shellStyles.repoHeaderGlyph)} />
-                        <span {...stylex.props(shellStyles.clipped)}>{section.repoFullName}</span>
-                        {sectionIndex === 0 && sectionHeaderFilterAction ? (
-                          <span {...stylex.props(shellStyles.repoHeaderAction)}>
-                            {sectionHeaderFilterAction}
-                          </span>
-                        ) : null}
+                        <SidebarUpdatedSessionList
+                          items={updatedItems ?? []}
+                          now={now}
+                          isMobile={isMobile}
+                          isLoading={updatedIsLoading}
+                          grouping={organizeMode === 'status' ? 'status' : 'recency'}
+                          statusTiers={statusTiers}
+                          showProjectContext={showUpdatedProjectNames}
+                          selectedItemId={updatedSelectedItemId ?? null}
+                          labels={mergedLabels.updated}
+                          collapsedBuckets={updatedBucketsCollapsed}
+                          revealedRowsByBucket={updatedRevealedRows}
+                          onSelectItem={onSelectUpdatedItem}
+                          onToggleBucket={onToggleUpdatedBucket}
+                          onShowMore={onShowMoreUpdatedRows}
+                          onShowLess={onShowLessUpdatedRows}
+                          onMarkSectionRead={onMarkSectionRead}
+                          onArchiveSettled={onArchiveSettled}
+                          onArchiveItem={onArchiveUpdatedItem}
+                          onMarkItemUnread={onMarkUpdatedItemUnread}
+                          onRenameItem={onRenameUpdatedItem}
+                          onSetItemParentConversation={onSetUpdatedItemParentConversation}
+                          onTogglePinItem={onToggleUpdatedItemPinned}
+                          onSnoozeItem={onSnoozeUpdatedItem}
+                          onSettleItem={onSettleUpdatedItem}
+                          onMoveItemToFocus={onMoveUpdatedItemToFocus}
+                          onDropFocusSession={onDropFocusItem}
+                          onDropFocusIntoPinSection={pinSectionActions?.onDropItem}
+                          pinSectionMenu={unpinnedPinSectionMenu}
+                          onCopyItemUrl={onCopyUpdatedItemUrl}
+                          onShareItemWithTeam={onShareUpdatedItemWithTeam}
+                          onOpenPullRequest={onOpenUpdatedItemPullRequest}
+                          getItemHref={getUpdatedItemHref}
+                          headerAction={
+                            hasPinnedItems ? undefined : (sectionHeaderFilterAction ?? undefined)
+                          }
+                        />
                       </div>
+                    ) : null
+                  ) : (
+                    <>
+                      {/* pb-1 (not pb-3): the Repositories section, header and
+                  repo list, renders just below as the sibling SessionList. */}
+                      {deviceRequestsBanner}
+                      {topContent ? (
+                        <div
+                          className={
+                            stylex.props(
+                              hasPinnedItems ? shellStyles.pinnedBottom : shellStyles.pinnedStack
+                            ).className
+                          }
+                        >
+                          {topContent}
+                        </div>
+                      ) : null}
+                      {(() => {
+                        const hasWorkspaceSessionGroups = Boolean(
+                          sessionListProps &&
+                          (sessionListProps.sessions.length > 0 ||
+                            (sessionListProps.projectGroups?.length ?? 0) > 0 ||
+                            sessionListProps.isLoading)
+                        );
+                        const assignWorkspaceFilterToTail = Boolean(
+                          statusTiers &&
+                          !topContent &&
+                          !hasPinnedItems &&
+                          !afterSessionListContent &&
+                          !hasWorkspaceSessionGroups
+                        );
+                        return (
+                          <>
+                            {sessionListProps ? (
+                              <SessionList
+                                {...sessionListProps}
+                                pinSectionMenu={
+                                  sessionListProps.pinSectionMenu ?? unpinnedPinSectionMenu
+                                }
+                                onMarkSectionRead={onMarkSectionRead}
+                                className={sessionListClassName}
+                                emptyState={workspaceEmptyState}
+                                headerAction={
+                                  topContent ||
+                                  hasPinnedItems ||
+                                  afterSessionListContent ||
+                                  assignWorkspaceFilterToTail
+                                    ? sessionListProps.headerAction
+                                    : (sessionListProps.headerAction ??
+                                      sectionHeaderFilterAction ??
+                                      undefined)
+                                }
+                              />
+                            ) : null}
+                            {afterSessionListContent}
+                            {statusTiers ? (
+                              // Snoozed and settled conversations leave their groups for sections at the end.
+                              <SidebarUpdatedSessionList
+                                items={updatedItems ?? []}
+                                now={now}
+                                isMobile={isMobile}
+                                grouping="status-tail"
+                                statusTiers={statusTiers}
+                                selectedItemId={updatedSelectedItemId ?? null}
+                                labels={mergedLabels.updated}
+                                collapsedBuckets={updatedBucketsCollapsed}
+                                revealedRowsByBucket={updatedRevealedRows}
+                                onSelectItem={onSelectUpdatedItem}
+                                onToggleBucket={onToggleUpdatedBucket}
+                                onShowMore={onShowMoreUpdatedRows}
+                                onShowLess={onShowLessUpdatedRows}
+                                onMarkSectionRead={onMarkSectionRead}
+                                onArchiveSettled={onArchiveSettled}
+                                onArchiveItem={onArchiveUpdatedItem}
+                                onMarkItemUnread={onMarkUpdatedItemUnread}
+                                onRenameItem={onRenameUpdatedItem}
+                                onSetItemParentConversation={onSetUpdatedItemParentConversation}
+                                onTogglePinItem={onToggleUpdatedItemPinned}
+                                onSnoozeItem={onSnoozeUpdatedItem}
+                                onSettleItem={onSettleUpdatedItem}
+                                onMoveItemToFocus={onMoveUpdatedItemToFocus}
+                                pinSectionMenu={unpinnedPinSectionMenu}
+                                onCopyItemUrl={onCopyUpdatedItemUrl}
+                                onShareItemWithTeam={onShareUpdatedItemWithTeam}
+                                onOpenPullRequest={onOpenUpdatedItemPullRequest}
+                                getItemHref={getUpdatedItemHref}
+                                headerAction={
+                                  assignWorkspaceFilterToTail
+                                    ? (sectionHeaderFilterAction ?? undefined)
+                                    : undefined
+                                }
+                              />
+                            ) : null}
+                          </>
+                        );
+                      })()}
+                    </>
+                  )}
+                  {organizeMode === 'workspace' && !topContent && !sessionListProps ? (
+                    <div {...stylex.props(shellStyles.repoStack)}>
+                      {repoSections.map((section, sectionIndex) => (
+                        <div key={section.id} {...stylex.props(shellStyles.repoGroup)}>
+                          <div
+                            className={cn(
+                              SIDEBAR_CONTROL_TEXT_CLASS,
+                              stylex.props(shellStyles.repoHeader).className
+                            )}
+                          >
+                            <Github {...stylex.props(shellStyles.repoHeaderGlyph)} />
+                            <span {...stylex.props(shellStyles.clipped)}>
+                              {section.repoFullName}
+                            </span>
+                            {sectionIndex === 0 && sectionHeaderFilterAction ? (
+                              <span {...stylex.props(shellStyles.repoHeaderAction)}>
+                                {sectionHeaderFilterAction}
+                              </span>
+                            ) : null}
+                          </div>
 
-                      {/* A project with no sessions yet is its header alone, not an empty tray. */}
-                      {section.items.length > 0 ? (
-                        <GlassSurface className={stylex.props(shellStyles.trayPadding).className}>
-                          <ul>
-                            {section.items.map((item) => (
-                              <li key={item.id} {...stylex.props(shellStyles.trayItem)}>
-                                <div
-                                  className={cn(
-                                    SIDEBAR_ROW_TEXT_CLASS,
-                                    stylex.props(
-                                      shellStyles.repoRow,
-                                      item.isSelected
-                                        ? shellStyles.repoRowSelected
-                                        : shellStyles.repoRowIdle
-                                    ).className
-                                  )}
-                                >
-                                  <span {...stylex.props(shellStyles.repoDot)} />
-                                  <span {...stylex.props(shellStyles.repoTitle)}>{item.title}</span>
-                                  {item.ageLabel ? (
-                                    <span
+                          {/* A project with no sessions yet is its header alone, not an empty tray. */}
+                          {section.items.length > 0 ? (
+                            <GlassSurface
+                              className={stylex.props(shellStyles.trayPadding).className}
+                            >
+                              <ul>
+                                {section.items.map((item) => (
+                                  <li key={item.id} {...stylex.props(shellStyles.trayItem)}>
+                                    <div
                                       className={cn(
-                                        SIDEBAR_CAPTION_TEXT_CLASS,
-                                        stylex.props(shellStyles.repoAge).className
+                                        SIDEBAR_ROW_TEXT_CLASS,
+                                        stylex.props(
+                                          shellStyles.repoRow,
+                                          item.isSelected
+                                            ? shellStyles.repoRowSelected
+                                            : shellStyles.repoRowIdle
+                                        ).className
                                       )}
                                     >
-                                      {item.ageLabel}
-                                    </span>
-                                  ) : null}
-                                </div>
-                              </li>
-                            ))}
-                          </ul>
-                        </GlassSurface>
-                      ) : null}
+                                      <span {...stylex.props(shellStyles.repoDot)} />
+                                      <span {...stylex.props(shellStyles.repoTitle)}>
+                                        {item.title}
+                                      </span>
+                                      {item.ageLabel ? (
+                                        <span
+                                          className={cn(
+                                            SIDEBAR_CAPTION_TEXT_CLASS,
+                                            stylex.props(shellStyles.repoAge).className
+                                          )}
+                                        >
+                                          {item.ageLabel}
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                  </li>
+                                ))}
+                              </ul>
+                            </GlassSurface>
+                          ) : null}
+                        </div>
+                      ))}
+
+                      <div {...stylex.props(shellStyles.chatsPadding)}>
+                        {resolvedChatsSessionListProps ? (
+                          <SessionList
+                            {...resolvedChatsSessionListProps}
+                            className={chatsSessionListClassName}
+                          />
+                        ) : null}
+                      </div>
                     </div>
-                  ))}
+                  ) : null}
+                </PluginSidebar>
+              )}
+            </div>
+          </ScrollArea>
 
-                  <div {...stylex.props(shellStyles.chatsPadding)}>
-                    {resolvedChatsSessionListProps ? (
-                      <SessionList
-                        {...resolvedChatsSessionListProps}
-                        className={chatsSessionListClassName}
-                      />
-                    ) : null}
-                  </div>
-                </div>
-              ) : null}
-            </PluginSidebar>
-          </div>
-        </ScrollArea>
-
-        {bottomFloatingContent ? (
-          <div
-            className={cn(
-              stylex.props(
-                shellStyles.floating,
-                isMobile ? shellStyles.floatingMobile : shellStyles.floatingDesktop
-              ).className
-            )}
-          >
-            <div {...stylex.props(shellStyles.floatingContent)}>{bottomFloatingContent}</div>
-          </div>
-        ) : null}
-
-        <div
-          className={cn(
-            getLoroSidebarFooterClassName(isMobile),
-            !isMobile && stylex.props(footerStyles.desktop).className
-          )}
-          data-sidebar-footer
-        >
-          {!isMobile ? (
-            <div {...stylex.props(footerStyles.workspace)}>
-              {renderWorkspaceControl('top')}
-              <AuthRecoveryEntrySlot />
+          {bottomFloatingContent ? (
+            <div
+              className={cn(
+                stylex.props(
+                  shellStyles.floating,
+                  isMobile
+                    ? shellStyles.floatingMobile
+                    : rail
+                      ? shellStyles.floatingDesktopRail
+                      : shellStyles.floatingDesktop
+                ).className
+              )}
+            >
+              <div {...stylex.props(shellStyles.floatingContent)}>{bottomFloatingContent}</div>
             </div>
           ) : null}
-          <div {...stylex.props(footerStyles.actions)}>
-            <Menu.Root>
-              <Menu.Trigger
-                render={
-                  <IconButton label={t('menu.help', 'Help')}>
-                    <CircleHelp {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
-                  </IconButton>
-                }
-              />
-              <Menu.Content side={isMobile ? 'top' : 'right'} align="end" minWidth={160}>
-                <Menu.Item icon={BookOpen} onClick={() => onDocsClicked?.()}>
-                  {mergedLabels.docs}
-                </Menu.Item>
-                <Menu.Item icon={Github} onClick={() => onGithubClicked?.()}>
-                  {t('sidebar.github', 'GitHub')}
-                </Menu.Item>
-                <Menu.Item icon={Users} onClick={() => onJoinCommunityClicked?.()}>
-                  {mergedLabels.joinCommunity}
-                </Menu.Item>
-                <Menu.Item icon={MessageSquareMore} onClick={() => onFeedbackClicked?.()}>
-                  {mergedLabels.feedback}
-                </Menu.Item>
-                <Menu.Item icon={Bug} onClick={() => onBugReportClicked?.()}>
-                  {mergedLabels.bugReport}
-                </Menu.Item>
-              </Menu.Content>
-            </Menu.Root>
 
-            {/* While Archive is open, its button returns to the previous page
-                (Home when there is no history). */}
-            {activeNav === 'archive' ? (
-              <IconButton
-                label={t('archive.leave', 'Leave Archive')}
-                title={t('archive.leave', 'Leave Archive')}
-                active
-                className={stylex.props(stylex.defaultMarker()).className}
-                onClick={() => {
-                  if (canGoBack && commands.execute('nav.back')) return;
-                  if (canGoBack) {
-                    window.history.back();
-                    return;
-                  }
-                  onHomeClicked?.();
-                }}
-              >
-                <Archive
-                  strokeWidth={1.5}
-                  className={stylex.props(shellStyles.glyphFull, shellStyles.archiveRest).className}
-                />
-                <ArrowLeft
-                  strokeWidth={1.5}
-                  className={stylex.props(shellStyles.glyphFull, shellStyles.archiveBack).className}
-                />
-              </IconButton>
-            ) : (
-              <IconButton label={t('archive.title', 'Archive')} onClick={onArchiveClicked}>
-                <Archive {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
-              </IconButton>
-            )}
-
-            <IconButton
-              label={t('settings.title', 'Settings')}
-              onClick={onSettingsClicked}
-              onPointerEnter={onSettingsIntent}
-              onFocus={onSettingsIntent}
-            >
-              {settingsIcon ?? (
-                <Settings {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+          {!rail || isMobile ? (
+            <div
+              className={cn(
+                getLoroSidebarFooterClassName(isMobile),
+                !isMobile && stylex.props(footerStyles.desktop).className
               )}
-            </IconButton>
-          </div>
+              data-sidebar-footer
+            >
+              {!isMobile ? (
+                <div {...stylex.props(footerStyles.workspace)}>
+                  {renderWorkspaceControl('top')}
+                  <AuthRecoveryEntrySlot />
+                </div>
+              ) : null}
+              <div {...stylex.props(footerStyles.actions)}>
+                {' '}
+                {!isMobile && footerLeadingAction ? (
+                  footerLeadingAction
+                ) : (
+                  <Menu.Root>
+                    <Menu.Trigger
+                      render={
+                        <IconButton ref={helpButtonRef} label={t('menu.help', 'Help')}>
+                          <CircleHelp {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+                        </IconButton>
+                      }
+                    />
+                    <Menu.Content side={isMobile ? 'top' : 'right'} align="end" minWidth={160}>
+                      {renderHelpMenuItems()}
+                    </Menu.Content>
+                  </Menu.Root>
+                )}
+                {/* Keep the Archive icon steady while active; WebArchiveScreen's
+                  header owns the explicit back affordance. Clicking the active
+                  icon still returns cleanly to the previous page or Home. */}
+                <IconButton
+                  label={
+                    activeNav === 'archive'
+                      ? t('archive.leave', 'Leave Archive')
+                      : t('archive.title', 'Archive')
+                  }
+                  title={activeNav === 'archive' ? t('archive.leave', 'Leave Archive') : undefined}
+                  active={activeNav === 'archive'}
+ onPointerEnter={preloadArchiveRoute}
+ onFocus={preloadArchiveRoute}
+                  onClick={
+                    activeNav === 'archive'
+                      ? () => {
+                          if (canGoBack && commands.execute('nav.back')) return;
+                          if (canGoBack) {
+                            window.history.back();
+                            return;
+                          }
+                          onHomeClicked?.();
+                        }
+                      : onArchiveClicked
+                  }
+                >
+                  <Archive {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+                </IconButton>
+                <IconButton
+                  label={t('settings.title', 'Settings')}
+                  onClick={onSettingsClicked}
+                  onPointerEnter={onSettingsIntent}
+                  onFocus={onSettingsIntent}
+                >
+                  {settingsIcon ?? (
+                    <Settings {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+                  )}
+                </IconButton>
+              </div>
 
-          {isMobile ? (
-            <SidebarFilterMenu
-              organize={organizeMode}
-              scope={chatScope}
-              onOrganizeChange={onOrganizeModeChange}
-              onScopeChange={onChatScopeChange}
-              showUpdatedProjectNames={showUpdatedProjectNames}
-              onShowUpdatedProjectNamesChange={onShowUpdatedProjectNamesChange}
-              showBranchNames={showBranchNames}
-              onShowBranchNamesChange={onShowBranchNamesChange}
-              hideEmptyProjects={hideEmptyProjects}
-              onHideEmptyProjectsChange={onHideEmptyProjectsChange}
-              onMarkAllRead={onMarkAllRead}
-              hasUnreadItems={hasUnreadItems}
-              labels={mergedLabels.filter}
-            />
+              {isMobile ? (
+                <SidebarFilterMenu
+                  organize={organizeMode}
+                  scope={chatScope}
+                  onOrganizeChange={onOrganizeModeChange}
+                  onScopeChange={onChatScopeChange}
+                  showUpdatedProjectNames={showUpdatedProjectNames}
+                  onShowUpdatedProjectNamesChange={onShowUpdatedProjectNamesChange}
+                  showBranchNames={showBranchNames}
+                  onShowBranchNamesChange={onShowBranchNamesChange}
+                  hideEmptyProjects={hideEmptyProjects}
+                  onHideEmptyProjectsChange={onHideEmptyProjectsChange}
+                  onMarkAllRead={onMarkAllRead}
+                  hasUnreadItems={hasUnreadItems}
+                  labels={mergedLabels.filter}
+                />
+              ) : null}
+            </div>
           ) : null}
         </div>
+        {pinSectionActions ? (
+          <PinSectionNameDialog
+            target={
+              createSectionMoveItemId !== null
+                ? { kind: 'create', moveItemId: createSectionMoveItemId }
+                : null
+            }
+            onClose={() => setCreateSectionMoveItemId(null)}
+            onSubmit={async (name) => {
+              if (createSectionMoveItemId === null) return;
+              await pinSectionActions.onCreateSection(name, createSectionMoveItemId);
+            }}
+          />
+        ) : null}
       </div>
-    </div>
+    </>
   );
 });
 

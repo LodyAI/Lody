@@ -10,7 +10,7 @@ import type {
   LocalMachineRpcResponse,
 } from '@lody/shared/local-machine-rpc';
 import {
-  createE2eeCodeCollabV3ReadAdapter,
+  createE2eeCodeCollabV3Adapter,
   type VerifiedE2eeMemberRole,
 } from '../src/providers/e2ee-code-collab-v3-adapter';
 import { createWorkspaceMachineRpcFacade } from '../src/providers/workspace-machine-rpc-facade';
@@ -25,8 +25,8 @@ function sha256(bytes: Uint8Array): CodeCollabV3Sha256Digest {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 }
 
-describe('createE2eeCodeCollabV3ReadAdapter (signed E2EE read client)', () => {
-  it('enables Browse, Files, DiffList, and Diff for owner while always disabling E2EE Save and plaintext Streams', async () => {
+describe('createE2eeCodeCollabV3Adapter', () => {
+  it('enables Browse, Files, DiffList, and Diff for owner with Save on the encrypted plane', async () => {
     const sampleBytes = new TextEncoder().encode('hello e2ee\n');
     const sampleDigest = sha256(sampleBytes);
     const sampleBlock = {
@@ -40,8 +40,10 @@ describe('createE2eeCodeCollabV3ReadAdapter (signed E2EE read client)', () => {
       data: encodeCodeCollabV3Base64(sampleBytes),
     };
 
+    let writable = true;
     const sentRequests: LocalMachineRpcRequest[] = [];
-    const adapter = createE2eeCodeCollabV3ReadAdapter({
+    const adapter = createE2eeCodeCollabV3Adapter({
+      canWrite: () => writable,
       workspaceId: WORKSPACE_ID,
       getMemberRole: () => 'owner',
       readMachineMeta: async () => ({
@@ -66,6 +68,8 @@ describe('createE2eeCodeCollabV3ReadAdapter (signed E2EE read client)', () => {
       }),
       requestEncryptedFeature: async (req): Promise<LocalMachineRpcResponse> => {
         sentRequests.push(req);
+        if (req.method === 'code-collab/v3-save')
+          return { ok: true, result: { status: 'unknown' } };
         if (req.method === 'code-collab/v3-query') {
           const p = req.params as { kind?: string };
           if (p.kind === 'file') {
@@ -178,6 +182,7 @@ describe('createE2eeCodeCollabV3ReadAdapter (signed E2EE read client)', () => {
         codeCollabV3E2eeFiles: 1,
         codeCollabV3E2eeDiffList: 1,
         codeCollabV3E2eeDiff: 1,
+        codeCollabV3E2eeSave: 1,
       },
     });
 
@@ -245,21 +250,24 @@ describe('createE2eeCodeCollabV3ReadAdapter (signed E2EE read client)', () => {
       })
     ).toMatchObject({ status: 'ok', nextIndex: null });
 
-    expect(
-      await facade.requestCodeCollabV3Save('e2ee', MACHINE_ID, {
+    const status = () =>
+      facade.requestCodeCollabV3Save('e2ee', MACHINE_ID, {
         sessionId: SESSION_ID,
         rootId: 'main',
         hostInstance: HOST_A,
         capabilityGeneration: 3,
         op: 'status',
         saveId: 'a'.repeat(32),
-      })
-    ).toBeNull();
+      });
+    expect(await status()).toEqual({ status: 'unknown' });
+    writable = false;
+    expect(await status()).toMatchObject({ status: 'error', code: 'permission_denied' });
     expect(sentRequests.map((r) => r.method)).toEqual([
       'code-collab/v3-query',
       'code-collab/v3-read',
       'code-collab/v3-diff',
       'code-collab/v3-diff-read',
+      'code-collab/v3-save',
     ]);
   });
 
@@ -309,7 +317,8 @@ describe('createE2eeCodeCollabV3ReadAdapter (signed E2EE read client)', () => {
       return { ok: false, code: 'e2ee_machine_not_owned', error: 'e2ee_machine_not_owned' };
     });
 
-    const adapter = createE2eeCodeCollabV3ReadAdapter({
+    const adapter = createE2eeCodeCollabV3Adapter({
+      canWrite: () => true,
       workspaceId: WORKSPACE_ID,
       getMemberRole: () => role,
       readMachineMeta: async () => ({
@@ -504,7 +513,8 @@ describe('createE2eeCodeCollabV3ReadAdapter (signed E2EE read client)', () => {
       };
     });
 
-    const adapter = createE2eeCodeCollabV3ReadAdapter({
+    const adapter = createE2eeCodeCollabV3Adapter({
+      canWrite: () => true,
       workspaceId: WORKSPACE_ID,
       getMemberRole: () => role,
       readMachineMeta: async () => meta,

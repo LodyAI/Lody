@@ -1,0 +1,120 @@
+---
+title: MCP 服务器
+description: 一键接入全部 15 个官方 MCP 集成或自定义 stdio / Streamable HTTP 服务器，支持本机与跨机 OAuth 授权及会话内按轮开关。
+---
+
+# MCP 服务器
+
+前往 **设置 → MCP** 即可为工作区统一管理 Model Context Protocol（MCP）服务器。服务器定义在工作区内共享，而登录态与访问令牌始终严格保存在每台执行机器的本地凭据库中。
+
+## 15 个官方一键集成
+
+<SettingsSpotlightPreview locale="zh" target="mcp" />
+
+打开 **设置 → MCP → 添加服务器 → Integrations（官方集成）**，或在终端执行 `lody mcp catalog` / `lody mcp add --official <id>`，即可一键添加以下 15 个预置 MCP 服务：
+
+| 官方集成 | CLI ID | 分类 | 传输方式 | 认证方式 |
+| --- | --- | --- | --- | --- |
+| **Context7** | `context7` | 文档 | Streamable HTTP | 无需认证 |
+| **DeepWiki** | `deepwiki` | 文档 | Streamable HTTP | 无需认证 |
+| **Microsoft Learn** | `microsoft-learn` | 文档 | Streamable HTTP | 无需认证 |
+| **Cloudflare Docs** | `cloudflare-docs` | 文档 | Streamable HTTP | 无需认证 |
+| **Exa** | `exa` | 搜索 | Streamable HTTP | 无需认证 |
+| **Linear** | `linear` | 效率 | Streamable HTTP | 本机 OAuth |
+| **Notion** | `notion` | 效率 | Streamable HTTP | 本机 OAuth |
+| **Sentry** | `sentry` | 开发 | Streamable HTTP | 本机 OAuth |
+| **Supabase** | `supabase` | 开发 | Streamable HTTP | 本机 OAuth |
+| **GitHub** | `github` | 开发 | Streamable HTTP | Token（`GITHUB_PERSONAL_ACCESS_TOKEN`） |
+| **Stripe** | `stripe` | 开发 | Streamable HTTP | 本机 OAuth |
+| **PostHog** | `posthog` | 开发 | Streamable HTTP | 本机 OAuth |
+| **Playwright** | `playwright` | 浏览器 | `stdio`（`npx -y @playwright/mcp@latest`） | 无需认证 |
+| **Chrome DevTools** | `chrome-devtools` | 浏览器 | `stdio`（`npx -y chrome-devtools-mcp@latest`） | 无需认证 |
+| **Figma** | `figma-desktop` | 设计 | Streamable HTTP（本机桌面端 `http://127.0.0.1:3845/mcp`） | 无需认证 |
+
+添加官方集成后会生成一条标准的工作区 MCP 记录，可自由改名、控制是否在新会话中默认勾选，并在统一列表中查看当前机器的工具数量与各台机器的就绪状态。
+
+## 自定义 MCP 服务器（仅支持 `stdio` 与 Streamable HTTP）
+
+在 **设置 → MCP → 添加服务器 → Custom（自定义）** 或通过 `lody mcp add` 添加自建 MCP 服务器：
+
+- **`stdio`**：在运行会话的机器上直接启动本地命令与参数（`--command`、可重复的 `--arg`、`--env KEY=VALUE` 与 `--env-passthrough KEY`）。
+- **Streamable HTTP（`http`）**：连接远程或本机回环 HTTP MCP 端点（`--url`、可选 `--bearer-token`、可重复的 `--header Name:value` 或本机 OAuth）。
+
+<Callout type="warn" title="仅支持 stdio 与 Streamable HTTP，不支持旧版 SSE">
+Lody 自定义 MCP 服务器**仅支持 `stdio` 与 Streamable HTTP（`http`）**，已明确排除旧版 HTTP+SSE 传输协议。
+</Callout>
+
+## 工作区共享定义与本机凭据边界
+
+Lody 将共享配置与敏感凭据彻底分层：
+
+- **工作区共享内容**：服务器名称、描述、传输类型（`stdio` 或 `http`）、URL 或启动命令参数，以及非敏感请求头或 `${VAR}` 占位符。
+- **仅留存在本机**：OAuth 令牌与个人访问 Token 以未加密的本地文件保存在该机器上，仅你的系统用户可读，绝不会同步到工作区或其他设备。
+- **安全复用环境变量**：可在共享配置中使用 `${VAR}`（例如在 Bearer Token 中填写 `${GITHUB_PERSONAL_ACCESS_TOKEN}`）或为 `stdio` 配置 `envPassthrough`，让每位成员自动读取各自机器上的环境变量。
+- **按机器展示状态**：**设置 → MCP** 中的每一行只向工作区汇总不含凭据的就绪摘要（已探测到的工具数量，或仍需登录 / 填写 Token）。
+
+## 本机 OAuth 与跨机回调 URL 粘贴授权
+
+需要 OAuth 或 Token 的 MCP 服务器需要在每台实际运行它的机器上分别完成授权：
+
+<Tabs items={['桌面端本机授权', '远程服务器 / 其他电脑浏览器']}>
+<Tab value="桌面端本机授权">
+
+1. 进入 **设置 → MCP**，选择目标机器并点击对应服务器的 **登录（Sign in）** 或 **填写 Token**。
+2. 在浏览器中完成授权，Lody 会自动接收本地回调并刷新可用工具数量。
+
+</Tab>
+<Tab value="远程服务器 / 其他电脑浏览器">
+
+给无桌面的远程服务器授权，或需要在另一台电脑的浏览器里登录时：
+
+- **在应用界面中**：点击授权弹窗里的 **在其他电脑的浏览器上授权？**，将链接复制到目标浏览器完成登录；跳转到 `http://127.0.0.1/...`（页面无法加载属于正常现象）后，复制浏览器地址栏中的完整回调 URL 粘贴回 Lody 即可完成。
+- **通过 SSH / CLI**：在目标机器运行 `lody mcp auth login <server>`，在任意浏览器打开打印出的链接，再把最终的 `http://127.0.0.1/...` 地址粘贴回终端。Token 类服务（如 GitHub）可执行 `lody mcp auth token <server>`，从标准输入隐藏录入 Token。
+
+</Tab>
+</Tabs>
+
+## 默认启用优先级与单轮开关
+
+### 默认优先级：`project > machine > workspace`
+
+新建会话时，Lody 按以下从细到粗的优先级决定默认启用哪些 MCP 服务器：
+
+1. **项目级默认（project）**（最高优先级）：针对特定仓库或本地项目的覆盖配置。
+2. **机器级默认（machine）**：针对单台机器的默认选择。
+3. **工作区级默认（workspace）**：MCP 条目本身的工作区默认开关。
+
+### 会话中随时按轮切换
+
+无需改动全局默认设置，可在对话输入框内临时为当前会话开关 MCP：
+
+- **桌面端**：在输入框输入 `/` → 选择 **MCP**，勾选或取消所需服务器后按 **`⌘Enter`**（Windows/Linux 为 `Ctrl+Enter`）确认。
+- **移动端**：点击输入框旁的 **`+`**，选择 **MCP** 切换。
+
+## 使用 CLI 管理 MCP
+
+在无头服务器或脚本中，可通过 `lody mcp` 查询官方目录、增删服务器与完成鉴权；完整子命令与参数见 [CLI：Agent、MCP、Today 与自动化](/zh/docs/cli-automation#lody-mcp)。
+
+```bash
+lody mcp catalog
+lody mcp add --official linear --default
+lody mcp auth login linear
+lody mcp auth status
+```
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/cli-automation" title="CLI：Agent、MCP、Today 与自动化">
+    查阅 `lody mcp` 与 `lody mcp auth` 的完整命令与参数。
+  </Card>
+  <Card href="/zh/docs/slash-commands" title="Slash Command Hub">
+    了解如何通过 `/` 在会话内即时切换 MCP、模型与角色。
+  </Card>
+  <Card href="/zh/docs/session-orchestration" title="Agent 会话控制">
+    了解 Lody 内置的跨会话 MCP 编排工具。
+  </Card>
+  <Card href="/zh/docs/ai-providers" title="AI Providers">
+    配置各机器上的编程 Agent 运行时与环境。
+  </Card>
+</Cards>

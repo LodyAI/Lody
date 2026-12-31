@@ -3,8 +3,6 @@ import {
   flattenStatusViewRows,
   getServerNow,
   isStatusTierCollapsedByDefault,
-  statusViewActivityAt,
-  statusViewIdle,
   statusViewTier,
   type SessionMeta,
   type SnoozePreset,
@@ -28,44 +26,33 @@ export function isSidebarBucketCollapsed(
 }
 
 /**
- * Conversations that draw the display-only idle mark. The Status view reads it
- * from the layout's Pinned and Focus rows; the other organize modes apply the
- * shared `statusViewIdle` rule to the same rows, which can never mark a Later
- * or Settled conversation.
+ * Conversations that draw the display-only idle mark. Every organize mode
+ * reads it from the shared layout's Pinned and Focus rows, so Later, Settled,
+ * and stale-snoozed active children following their parent never diverge.
  */
 export function sidebarIdleSessionIds(
   layout: StatusViewLayout,
-  sessions: readonly StatusViewSession[],
-  organizeMode: 'status' | 'workspace' | 'updated',
-  nowMs: number
+  _sessions: readonly StatusViewSession[],
+  _organizeMode: 'status' | 'workspace' | 'updated',
+  _nowMs: number
 ): Set<string> {
-  if (organizeMode === 'status') {
-    const rows = [
-      ...layout.pinned.flatMap((section) => flattenStatusViewRows(section.rows)),
-      ...flattenStatusViewRows(layout.focus),
-    ];
-    return new Set(rows.filter((row) => row.idle).map((row) => row.id));
-  }
-  const ids = new Set<string>();
-  for (const session of sessions) {
-    const idle = statusViewIdle(
-      {
-        activityAt: statusViewActivityAt(
-          session.activityAt ?? session.lastMessageAt,
-          session.snoozedUntil,
-          nowMs
-        ),
-        isWorking: session.isWorking,
-        isWaitingPermission: session.isWaitingPermission,
-        snoozedUntil: session.snoozedUntil,
-        settledAt: session.settledAt,
-        focusRestoredAt: session.focusRestoredAt,
-      },
-      nowMs
-    );
-    if (idle) ids.add(session.id);
-  }
-  return ids;
+  const rows = [
+    ...layout.pinned.flatMap((section) => flattenStatusViewRows(section.rows)),
+    ...flattenStatusViewRows(layout.focus),
+  ];
+  return new Set(rows.filter((row) => row.idle).map((row) => row.id));
+}
+
+/**
+ * Conversations that draw the quiet woken alarm mark (expired snooze within
+ * 24h, not yet opened, placed or restored). Same shared layout source as idle.
+ */
+export function sidebarWokenSessionIds(layout: StatusViewLayout): Set<string> {
+  const rows = [
+    ...layout.pinned.flatMap((section) => flattenStatusViewRows(section.rows)),
+    ...flattenStatusViewRows(layout.focus),
+  ];
+  return new Set(rows.filter((row) => row.woken).map((row) => row.id));
 }
 
 type SimpleTranslator = (key: string, defaultValue: string) => string;
@@ -93,14 +80,25 @@ export function buildLocalizedSnoozePresets(
   }));
 }
 
+export function isDefaultSessionPin(session: Pick<SessionMeta, 'isPinned' | 'pinSectionId'>) {
+  return session.isPinned === true && !session.pinSectionId;
+}
+
 export function resolveSessionStatusGroup(
   session: Pick<
     SessionMeta,
-    'lastMessageAt' | 'createdAt' | 'status' | 'snoozedUntil' | 'settledAt' | 'focusRestoredAt'
+    | 'lastMessageAt'
+    | 'createdAt'
+    | 'status'
+    | 'snoozedUntil'
+    | 'settledAt'
+    | 'focusRestoredAt'
+    | 'isPinned'
+    | 'pinSectionId'
   >,
   nowMs: number = getServerNow()
-): StatusViewTier {
-  return statusViewTier(
+): StatusViewTier | 'named' {
+  const tier = statusViewTier(
     {
       activityAt: session.lastMessageAt ?? (Date.parse(session.createdAt ?? '') || 0),
       isWorking: session.status?.type === 'running' || session.status?.type === 'initializing',
@@ -111,6 +109,7 @@ export function resolveSessionStatusGroup(
     },
     nowMs
   );
+  return tier === 'focus' && session.isPinned && session.pinSectionId ? 'named' : tier;
 }
 
 export function formatStatusGroupLabel(group: StatusViewTier, t: SimpleTranslator): string {

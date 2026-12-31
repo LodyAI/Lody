@@ -2,6 +2,12 @@ import type { Meta, StoryObj } from '@storybook/react';
 import { fn } from 'storybook/test';
 
 import { CreateWorkspacePage } from '@/components/pages/create-workspace-page';
+import referrerAvatar from './site-workspace/cat.webp';
+
+const storyAvatarUrl = () =>
+  typeof window === 'undefined'
+    ? 'https://example.com/avatar.png'
+    : new URL(referrerAvatar, window.location.href).href;
 
 const meta = {
   title: 'Pages/CreateWorkspacePage',
@@ -29,16 +35,16 @@ export const Empty: Story = {};
 
 export const Ready: Story = {
   args: {
-    workspaceName: 'Loro',
-    workspaceSlug: 'loro',
+    workspaceName: 'Lody',
+    workspaceSlug: 'lody',
     slugAvailable: true,
   },
 };
 
 export const WithBackButton: Story = {
   args: {
-    workspaceName: 'Loro',
-    workspaceSlug: 'loro',
+    workspaceName: 'Lody',
+    workspaceSlug: 'lody',
     slugAvailable: true,
     onBackToWorkspace: fn(),
   },
@@ -46,16 +52,16 @@ export const WithBackButton: Story = {
 
 export const CheckingSlug: Story = {
   args: {
-    workspaceName: 'Loro',
-    workspaceSlug: 'loro',
+    workspaceName: 'Lody',
+    workspaceSlug: 'lody',
     slugChecking: true,
   },
 };
 
 export const SlugError: Story = {
   args: {
-    workspaceName: 'Loro',
-    workspaceSlug: 'loro',
+    workspaceName: 'Lody',
+    workspaceSlug: 'lody',
     slugErrorType: 'unavailable',
     canResetSlug: true,
   },
@@ -63,8 +69,8 @@ export const SlugError: Story = {
 
 export const CreateError: Story = {
   args: {
-    workspaceName: 'Loro',
-    workspaceSlug: 'loro',
+    workspaceName: 'Lody',
+    workspaceSlug: 'lody',
     slugAvailable: true,
     error: 'Unable to find a workspace to open. Please try again or contact support.',
   },
@@ -72,8 +78,8 @@ export const CreateError: Story = {
 
 export const Creating: Story = {
   args: {
-    workspaceName: 'Loro',
-    workspaceSlug: 'loro',
+    workspaceName: 'Lody',
+    workspaceSlug: 'lody',
     slugAvailable: true,
     creating: true,
   },
@@ -87,6 +93,44 @@ export const PlusRequired: Story = {
     paidRequired: true,
     billingInterval: 'year',
     pricing: { monthlyAmountCents: 1000, yearlyAmountCents: 9600 },
+    onBillingIntervalChange: fn(),
+  },
+};
+
+export const PlusRequiredWithReferral: Story = {
+  args: {
+    workspaceName: 'New paid workspace',
+    workspaceSlug: 'new-paid-workspace',
+    slugAvailable: true,
+    paidRequired: true,
+    billingInterval: 'year',
+    pricing: { monthlyAmountCents: 1000, yearlyAmountCents: 9600 },
+    referralOffer: {
+      kind: 'eligible',
+      referrer: {
+        avatarUrl: storyAvatarUrl(),
+        maskedEmail: 'a***@lody.ai',
+      },
+      onRemove: fn(),
+    },
+    onBillingIntervalChange: fn(),
+  },
+};
+
+export const PlusRequiredWithSelfReferral: Story = {
+  args: {
+    workspaceName: 'New paid workspace',
+    workspaceSlug: 'new-paid-workspace',
+    slugAvailable: true,
+    paidRequired: true,
+    billingInterval: 'year',
+    pricing: { monthlyAmountCents: 1000, yearlyAmountCents: 9600 },
+    referralOffer: {
+      kind: 'status',
+      bound: false,
+      status: 'self',
+      onRemove: fn(),
+    },
     onBillingIntervalChange: fn(),
   },
 };

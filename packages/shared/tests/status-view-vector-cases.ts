@@ -66,7 +66,7 @@ export const LAYOUT_CASES: LayoutCase[] = [
   {
     name: 'focus-order-expired-snooze-floats-to-top',
     description:
-      'Expired snoozes lead Focus, latest wake-up first, and read as unread; keyed rows follow by key, then rows without orderKey by id.',
+      'Expired snoozes return quietly in manual order without floating or marking unread; keyed rows sort by key, then rows without orderKey by id, and nextChangeAt schedules the 24h woken fade.',
     input: layoutInput([
       session('keyed-late', { orderKey: K3 }),
       session('keyed-early', { orderKey: K1 }),
@@ -131,7 +131,7 @@ export const LAYOUT_CASES: LayoutCase[] = [
   {
     name: 'opener-and-children-across-tiers',
     description:
-      'An opened conversation nests under its opener only in the same tier; a grandchild attaches to the topmost visible opener; a child in another tier stands alone there.',
+      'An opened conversation follows its opener whatever it stored, and a grandchild attaches to the topmost visible opener; a settled child and a child whose opener is not visible place themselves.',
     input: layoutInput([
       session('opener', { orderKey: K2 }),
       session('child-focus', { openedById: 'opener', orderKey: K1 }),
@@ -149,9 +149,23 @@ export const LAYOUT_CASES: LayoutCase[] = [
     ]),
   },
   {
+    name: 'settled-rows-name-their-unsettled-parent',
+    description:
+      'Settled children of an unsettled parent name it and stay together at the newest of them; a grandchild names the row its parent is listed under; a row with a settled or unlisted parent names none.',
+    input: layoutInput([
+      session('parent', { orderKey: K1 }),
+      session('open-child', { openedById: 'parent' }),
+      session('newest', { openedById: 'parent', settledAt: NOW }),
+      session('unrelated', { settledAt: NOW - MINUTE }),
+      session('grandchild', { openedById: 'open-child', settledAt: NOW - 2 * MINUTE }),
+      session('under-newest', { openedById: 'newest', settledAt: NOW - 3 * MINUTE }),
+      session('orphan', { openedById: 'not-visible', settledAt: NOW - 4 * MINUTE }),
+    ]),
+  },
+  {
     name: 'pinned-sections-deleted-section-and-hidden-counts',
     description:
-      'Default section first, then sections by key; keyed rows by key, unkeyed by activity; a row naming a deleted section shows in the default one; an opened row follows its pinned opener; scope-hidden counts fold unknown sections into the default.',
+      'Default section first, then sections by key; keyed rows by key, unkeyed by activity; a deleted section releases its row to Focus; an opened row follows its opener into the section; deleted sections do not count toward the default.',
     input: layoutInput(
       [
         session('pin-keyed', { isPinned: true, orderKey: K2 }),
@@ -176,7 +190,7 @@ export const LAYOUT_CASES: LayoutCase[] = [
   {
     name: 'pinned-sections-not-loaded',
     description:
-      'Before the section rows are read, a row naming a section is held back rather than shown in the default section, and no hidden counts are reported.',
+      'Before the section rows are read, a row naming a section is held back rather than shown in the default section, together with the rows that follow it, and no hidden counts are reported.',
     input: layoutInput(
       [
         session('pin-default', { isPinned: true, orderKey: K2 }),
@@ -203,9 +217,8 @@ export const LAYOUT_CASES: LayoutCase[] = [
     ),
   },
   {
-    name: 'pinned-root-carries-opened-rows-at-any-depth',
-    description:
-      'A row opened by a row the pinned root opened follows the root into its section and nests under it, like the direct child.',
+    name: 'opened-rows-follow-a-pinned-root',
+    description: 'Every generation opened from a row in a section nests under it there.',
     input: layoutInput(
       [
         session('root', { isPinned: true, pinSectionId: 'work', orderKey: K1 }),
@@ -217,6 +230,37 @@ export const LAYOUT_CASES: LayoutCase[] = [
     ),
   },
   {
+    name: 'approval-surfaces-an-opened-row-from-a-later-root',
+    description:
+      'Under a Later root, a child waiting for approval stands in Focus, never in the section it stored; its quiet sibling stays.',
+    input: layoutInput(
+      [
+        session('later-root', { snoozedUntil: NOW + HOUR }),
+        session('asking', {
+          openedById: 'later-root',
+          isPinned: true,
+          pinSectionId: 'work',
+          isWaitingPermission: true,
+        }),
+        session('quiet', { openedById: 'later-root' }),
+      ],
+      { sections: [section('work', K2, 'Work')] }
+    ),
+  },
+  {
+    name: 'opened-rows-of-a-settled-root-sort-in-focus',
+    description:
+      'Children of a settled root place themselves; one without an orderKey sorts by the root’s.',
+    input: layoutInput([
+      session('above', { orderKey: K1 }),
+      session('settled-root', { orderKey: K2, settledAt: NOW }),
+      session('unkeyed', { openedById: 'settled-root' }),
+      session('below', { orderKey: K3 }),
+      session('keyed', { openedById: 'settled-root', orderKey: K4 }),
+      session('own-later', { openedById: 'settled-root', snoozedUntil: NOW + HOUR }),
+    ]),
+  },
+  {
     name: 'all-zero-order-key-reads-as-no-key',
     description:
       'An all-zero order key has no key before it, so Focus orders that row as unkeyed rather than failing later.',
@@ -225,7 +269,7 @@ export const LAYOUT_CASES: LayoutCase[] = [
   {
     name: 'placed-woken-row-keeps-unread-at-its-place',
     description:
-      'A woken row placed by a Focus reorder (focusRestoredAt at its wake-up, expired snoozedUntil kept) orders by its key and stays unread; an unplaced woken row still floats.',
+      'An expired snooze with focusRestoredAt at its wake-up clears its woken mark and orders by key; an unplaced woken row also orders by key (never floats) and carries woken: true without unread.',
     input: layoutInput([
       session('f1', { orderKey: K1 }),
       session('placed-woken', {
@@ -246,7 +290,7 @@ export const LAYOUT_CASES: LayoutCase[] = [
   {
     name: 'placed-woken-row-read-clears-unread',
     description:
-      'Opening the placed row moves the read receipt past its wake-up and clears unread.',
+      'Opening a woken row moves the read receipt past its wake-up, clearing the woken mark without marking unread.',
     input: layoutInput([
       session('placed-woken', {
         orderKey: K2,
@@ -260,7 +304,7 @@ export const LAYOUT_CASES: LayoutCase[] = [
   {
     name: 'placed-row-re-snoozed-floats-again',
     description:
-      'A placed row snoozed again wakes past its earlier placement, so it floats to the top again.',
+      'A placed row snoozed again wakes past its earlier placement and shows woken: true at its own orderKey without floating or marking unread.',
     input: layoutInput([
       session('f1', { orderKey: K1 }),
       session('re-woken', {
@@ -269,6 +313,31 @@ export const LAYOUT_CASES: LayoutCase[] = [
         lastReadAt: NOW - 2 * DAY,
         snoozedUntil: NOW - 10 * MINUTE,
         focusRestoredAt: NOW - 2 * DAY,
+      }),
+    ]),
+  },
+  {
+    name: 'woken-mark-fades-after-24h-and-clears-on-read',
+    description:
+      'The quiet woken mark fades automatically after 24 hours and clears immediately when lastReadAt reaches snoozedUntil; 7-day idle grace still counts from the expired snooze.',
+    input: layoutInput([
+      session('woken-fresh', {
+        orderKey: K1,
+        lastMessageAt: NOW - 10 * DAY,
+        lastReadAt: NOW - 10 * DAY,
+        snoozedUntil: NOW - 23 * HOUR,
+      }),
+      session('woken-expired', {
+        orderKey: K2,
+        lastMessageAt: NOW - 10 * DAY,
+        lastReadAt: NOW - 10 * DAY,
+        snoozedUntil: NOW - 24 * HOUR,
+      }),
+      session('woken-read', {
+        orderKey: K3,
+        lastMessageAt: NOW - 10 * DAY,
+        lastReadAt: NOW - 30 * MINUTE,
+        snoozedUntil: NOW - HOUR,
       }),
     ]),
   },
@@ -335,7 +404,7 @@ export const COMMAND_CASES: CommandCase[] = [
   {
     name: 'snooze-opened-tree',
     description:
-      'Including opened sub-conversations reaches only visible descendants in the same Status partition, leaving other tiers and hidden rows alone.',
+      'The sub-conversations follow their parent, so including them writes nothing more.',
     state: treeState,
     command: { type: 'snooze', sessionId: 'root', until: NOW + DAY, includeOpened: true },
   },
@@ -354,16 +423,47 @@ export const COMMAND_CASES: CommandCase[] = [
   {
     name: 'settle-tree-tolerates-clock-skew',
     description:
-      'settledAt is max(now, lastMessageAt) per visible same-partition target, leaving other tiers and hidden rows alone.',
+      'settledAt is max(now, lastMessageAt) per visible same-partition target, leaving settled and hidden rows alone.',
     state: treeState,
     command: { type: 'settle', sessionId: 'root', includeOpened: true },
   },
   {
     name: 'move-to-focus-only-this',
     description: 'Move to Focus clears snooze and settle and records focusRestoredAt.',
-    state: treeState,
-    command: { type: 'moveToFocus', sessionId: 'later-child', includeOpened: false },
+    state: state(focusList),
+    command: { type: 'moveToFocus', sessionId: 'later-row', includeOpened: false },
   },
+  {
+    name: 'move-to-focus-restores-a-settled-child',
+    description: 'A settled child of an active parent is restored, and follows it again.',
+    state: treeState,
+    command: { type: 'moveToFocus', sessionId: 'settled-child', includeOpened: false },
+  },
+  ...(
+    [
+      ['snooze', { type: 'snooze', sessionId: 'child', until: NOW + DAY, includeOpened: false }],
+      ['pin', { type: 'setPinned', sessionId: 'child', pinned: true }],
+      ['move-to-focus', { type: 'moveToFocus', sessionId: 'later-child', includeOpened: false }],
+      [
+        'move-in-focus',
+        { type: 'move', sessionId: 'child', to: { area: 'focus' }, beforeId: 'unrelated' },
+      ],
+      [
+        'move-to-pinned',
+        {
+          type: 'move',
+          sessionId: 'settled-child',
+          to: { area: 'pinned', sectionId: null },
+          beforeId: null,
+        },
+      ],
+    ] satisfies [string, StatusViewCommand][]
+  ).map(([name, command]) => ({
+    name: `${name}-on-a-following-child-is-refused`,
+    description: 'The parent places the row, so the command plans nothing.',
+    state: treeState,
+    command,
+  })),
   {
     name: 'pin-goes-to-top-of-default-section',
     description:
@@ -380,7 +480,7 @@ export const COMMAND_CASES: CommandCase[] = [
   {
     name: 'move-in-focus-materializes-expired-snoozes',
     description:
-      'Reordering Focus first keys the woken rows at the top, clearing their snooze and keeping focusRestoredAt, then keys unkeyed rows above the drop and the moved row.',
+      'Reordering Focus leaves untouched woken rows in place without rewriting their keys or snooze fields; only unkeyed rows above the drop and the moved row are keyed.',
     state: state(focusList),
     command: { type: 'move', sessionId: 'f1', to: { area: 'focus' }, beforeId: 'f4' },
   },
@@ -397,9 +497,8 @@ export const COMMAND_CASES: CommandCase[] = [
     command: { type: 'move', sessionId: 'f2', to: { area: 'focus' }, beforeId: 'gone' },
   },
   {
-    name: 'move-later-row-into-focus-restores-opened',
-    description:
-      'Dropping a Later row into Focus restores it and its opened sub-conversations; only the dropped row gets a key.',
+    name: 'move-later-row-into-focus-alone',
+    description: 'Dropping a Later row into Focus restores only that row.',
     state: state(focusList),
     command: { type: 'move', sessionId: 'later-row', to: { area: 'focus' }, beforeId: 'f1' },
   },
@@ -412,7 +511,7 @@ export const COMMAND_CASES: CommandCase[] = [
   {
     name: 'move-woken-row-keeps-its-wake-up',
     description:
-      'Dragging a woken row places it by key and records focusRestoredAt at its wake-up; its expired snoozedUntil stays, so it remains unread.',
+      'Dragging a woken row places it by key, clears its expired snoozedUntil, and records focusRestoredAt at nowMs to dismiss its woken mark.',
     state: state(focusList),
     command: { type: 'move', sessionId: 'woke-b', to: { area: 'focus' }, beforeId: 'f3' },
   },
@@ -434,7 +533,7 @@ export const COMMAND_CASES: CommandCase[] = [
   {
     name: 'pinned-woken-row-dropped-into-focus-keeps-its-wake-up',
     description:
-      'A pinned row with an expired snooze dropped into Focus is unpinned and placed without clearing the snooze, so it stays unread.',
+      'A pinned row with an expired snooze dropped into Focus is unpinned, placed, and cleared of snoozedUntil with focusRestoredAt at nowMs.',
     state: state([
       session('f1', { orderKey: K1 }),
       session('f2', { orderKey: K2 }),
@@ -448,9 +547,9 @@ export const COMMAND_CASES: CommandCase[] = [
     command: { type: 'move', sessionId: 'pinned-woken', to: { area: 'focus' }, beforeId: 'f2' },
   },
   {
-    name: 'drop-restores-opened-child-keeping-its-wake-up',
+    name: 'drop-writes-no-following-child',
     description:
-      'A Later row dropped into Focus restores its opened sub-conversations; a woken child keeps its expired snooze, so it stays unread, while a future snooze is cleared.',
+      'A Later row dropped into Focus brings its sub-conversations without writing them.',
     state: state([
       session('f1', { orderKey: K1 }),
       session('later-parent', { snoozedUntil: NOW + DAY }),
@@ -465,7 +564,7 @@ export const COMMAND_CASES: CommandCase[] = [
   {
     name: 'move-to-focus-tree-keeps-woken-child-wake-up',
     description:
-      'Move to Focus with its opened sub-conversations clears a future snooze and settle state but keeps an expired snooze on a woken child.',
+      'Move to Focus with its opened sub-conversations clears snoozedUntil (future or expired) and settledAt, and records focusRestoredAt at nowMs.',
     state: state([
       session('settled-parent', { settledAt: NOW - HOUR, lastMessageAt: NOW - 2 * HOUR }),
       session('woken-child', {
@@ -492,9 +591,8 @@ export const COMMAND_CASES: CommandCase[] = [
     command: { type: 'move', sessionId: 'f1', to: { area: 'focus' }, beforeId: 'zero' },
   },
   {
-    name: 'pin-lands-above-a-pin-whose-section-was-deleted',
-    description:
-      'A pin naming a deleted section shows in the default section, so a new pin is keyed above it too.',
+    name: 'pin-ignores-rows-from-deleted-sections',
+    description: 'A deleted section no longer affects default pin ordering.',
     state: state(
       [
         session('orphan', { isPinned: true, pinSectionId: 'deleted', orderKey: K1 }),
@@ -659,9 +757,9 @@ export const COMMAND_CASES: CommandCase[] = [
     command: { type: 'newSessionOrder', sessionId: 'opened' },
   },
   {
-    name: 'settle-skips-other-tier-and-hidden-children',
+    name: 'settle-skips-settled-and-hidden-children',
     description:
-      'When a Focus parent has no visible children in Focus (only Later, Settled, hidden, or a Focus grandchild behind a Later parent), settling with includeOpened touches only the parent.',
+      'Settling with includeOpened reaches every row that follows the parent, whatever it stored, but no settled or hidden one.',
     state: state(
       [
         session('root', { orderKey: K2 }),
@@ -676,9 +774,9 @@ export const COMMAND_CASES: CommandCase[] = [
     command: { type: 'settle', sessionId: 'root', includeOpened: true },
   },
   {
-    name: 'snooze-later-parent-only-affects-later-children',
+    name: 'snooze-again-writes-only-the-later-parent',
     description:
-      'Snoozing a Later parent with includeOpened affects only children visible under it in Later, leaving Focus and Settled children alone.',
+      'Children that follow a Later parent wake with it, so only the parent gets the new time.',
     state: state([
       session('later-root', { snoozedUntil: NOW + HOUR }),
       session('later-child', { openedById: 'later-root', snoozedUntil: NOW + 2 * HOUR }),
@@ -688,13 +786,32 @@ export const COMMAND_CASES: CommandCase[] = [
     command: { type: 'snooze', sessionId: 'later-root', until: NOW + DAY, includeOpened: true },
   },
   {
-    name: 'settle-pinned-parent-only-affects-same-section-children',
+    name: 'snooze-settled-tree-writes-its-settled-children',
     description:
-      'Settling a Pinned parent with includeOpened affects only sub-conversations rendered under it in the same pin section.',
+      'A settled child follows nobody, so Later with includeOpened restores it along with its settled parent.',
+    state: state([
+      session('settled-root', { settledAt: NOW - HOUR, lastMessageAt: NOW - 2 * HOUR }),
+      session('settled-child', {
+        openedById: 'settled-root',
+        settledAt: NOW - HOUR,
+        lastMessageAt: NOW - 2 * HOUR,
+      }),
+    ]),
+    command: { type: 'snooze', sessionId: 'settled-root', until: NOW + DAY, includeOpened: true },
+  },
+  {
+    name: 'settle-pinned-parent-takes-its-children-out-of-the-section',
+    description:
+      'Every sub-conversation rendered under a Pinned parent settles with it, whatever section it stored.',
     state: state(
       [
         session('pin-work', { isPinned: true, pinSectionId: 'work', orderKey: K1 }),
-        session('carried-child', { openedById: 'pin-work' }),
+        session('focus-child', { openedById: 'pin-work' }),
+        session('same-section-child', {
+          openedById: 'pin-work',
+          isPinned: true,
+          pinSectionId: 'work',
+        }),
         session('other-section-child', {
           isPinned: true,
           pinSectionId: 'home',

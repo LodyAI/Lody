@@ -17,4 +17,4 @@ The old preparation pool has been removed. Its retry/fencing policy and the reje
 
 ## Verification limits
 
-`packages/shared/tests/process.test.ts` covers injected process tables and clocks; `apps/cli/src/session/session-terminate-cleanup.test.ts` covers concurrent termination. Real Windows taskkill behavior and host-specific ps parsing remain separate acceptance.
+`packages/shared/tests/process.test.ts` covers injected process tables and clocks; `apps/cli/src/session/session-termination.test.ts` covers concurrent termination. Real Windows taskkill behavior and host-specific ps parsing remain separate acceptance.

@@ -7,9 +7,10 @@ import type { SessionDocStore, SessionDocUpdater } from '@/atoms/runtime';
  */
 export async function commitSessionState(
   store: Pick<SessionDocStore, 'setState' | 'commitState' | 'doc'>,
-  updater: SessionDocUpdater
+  updater: SessionDocUpdater,
+  options?: { optimistic?: boolean }
 ): Promise<{ frontiers: unknown }> {
-  if (store.commitState) return store.commitState(updater);
+  if (store.commitState) return store.commitState(updater, options);
   store.setState(updater);
   return { frontiers: store.doc?.frontiers() };
 }

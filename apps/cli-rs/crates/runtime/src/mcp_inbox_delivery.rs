@@ -60,6 +60,11 @@ impl DaemonRuntime {
                 || (meta.has_explicit_owner && meta.owner_user_id != op.requester_user_id)
                 || busy.contains(sid)
                 || fields[sid].get("queuePaused").and_then(Value::as_bool) == Some(true)
+                || self
+                    .deps
+                    .inbox
+                    .is_inbox_paused(ws, &SessionId(sid.clone()))
+                    .unwrap_or(false)
                 || has_collaboration_stopped(sid, &metas, &fields)
                 || has_waiter(sid, &op.operation_id)
             {

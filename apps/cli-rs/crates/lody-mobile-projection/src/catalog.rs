@@ -7,6 +7,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod placement;
+
+use placement::{
+    Placements, compare_manual_order, group_by_placeholder, placed_input, resolve_placements,
+    sv_woken, with_followers,
+};
+
 /// A single scanned Flock entry (`key` + optional `value`; `None` means deleted/absent).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlockRow {
@@ -327,6 +334,15 @@ pub struct StatusViewRow {
     pub idle: bool,
     pub can_manage: bool,
     pub can_prefer: bool,
+    /// The parent places this row: it takes no Later, Pin, section or Focus
+    /// order of its own.
+    #[serde(default)]
+    pub follows_parent: bool,
+    /// On a top-level Settled row whose parent is not settled: the parent's id.
+    /// The surface shows that parent as a placeholder above the consecutive rows
+    /// naming it.
+    #[serde(default)]
+    pub placeholder_parent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2217,6 +2233,8 @@ fn fallback_status_now_ms(sessions: &[Session]) -> u64 {
     best.max(0.0) as u64
 }
 
+const STATUS_VIEW_WOKEN_DURATION_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+
 fn expired_snooze_ts(snoozed_until: Option<f64>, now_ms: f64) -> Option<f64> {
     snoozed_until.filter(|u| u.is_finite() && *u <= now_ms)
 }
@@ -2225,35 +2243,36 @@ fn status_view_woken_at(
     snoozed_until: Option<f64>,
     focus_restored_at: Option<f64>,
     now_ms: f64,
+    last_read_at: Option<f64>,
 ) -> Option<f64> {
     let woke = expired_snooze_ts(snoozed_until, now_ms)?;
-    if woke > focus_restored_at.unwrap_or(0.0) {
-        Some(woke)
-    } else {
-        None
+    if now_ms - woke >= STATUS_VIEW_WOKEN_DURATION_MS {
+        return None;
     }
+    if woke <= focus_restored_at.unwrap_or(0.0) {
+        return None;
+    }
+    if last_read_at
+        .filter(|r| r.is_finite())
+        .is_some_and(|r| r >= woke)
+    {
+        return None;
+    }
+    Some(woke)
 }
 
-fn sv_row_activity(session: &StatusViewSessionInput, now_ms: f64) -> f64 {
-    let base = session.activity_at.max(0.0);
-    match expired_snooze_ts(session.snoozed_until, now_ms) {
-        Some(u) => base.max(u),
-        None => base,
-    }
+fn sv_row_activity(session: &StatusViewSessionInput, _now_ms: f64) -> f64 {
+    session.activity_at.max(0.0)
 }
 
-fn sv_unread(session: &StatusViewSessionInput, now_ms: f64) -> bool {
-    let message = match session.unread_message_at {
+fn sv_unread(session: &StatusViewSessionInput, _now_ms: f64) -> bool {
+    if session.opened_by_id.is_some() {
+        return false;
+    }
+    let effective = match session.unread_message_at {
         Some(None) => None,
         Some(Some(ts)) if ts.is_finite() => Some(ts),
         _ => session.last_message_at.filter(|n| n.is_finite()),
-    };
-    let woken = expired_snooze_ts(session.snoozed_until, now_ms);
-    let effective = match (message, woken) {
-        (Some(m), Some(w)) => Some(m.max(w)),
-        (Some(m), None) => Some(m),
-        (None, Some(w)) => Some(w),
-        (None, None) => None,
     };
     let Some(eff) = effective else {
         return false;
@@ -2274,7 +2293,10 @@ fn sv_tier(session: &StatusViewSessionInput, now_ms: f64) -> RawTier {
     {
         return RawTier::Later;
     }
-    let effective_msg = sv_row_activity(session, now_ms);
+    let effective_msg = session
+        .activity_at
+        .max(0.0)
+        .max(expired_snooze_ts(session.snoozed_until, now_ms).unwrap_or(0.0));
     if let Some(settled) = session.settled_at
         && settled.is_finite()
         && settled > 0.0
@@ -2286,7 +2308,11 @@ fn sv_tier(session: &StatusViewSessionInput, now_ms: f64) -> RawTier {
 }
 
 fn sv_attention_at(session: &StatusViewSessionInput, now_ms: f64) -> f64 {
-    sv_row_activity(session, now_ms).max(session.focus_restored_at.unwrap_or(0.0))
+    session
+        .activity_at
+        .max(0.0)
+        .max(expired_snooze_ts(session.snoozed_until, now_ms).unwrap_or(0.0))
+        .max(session.focus_restored_at.unwrap_or(0.0))
 }
 
 fn sv_idle(session: &StatusViewSessionInput, now_ms: f64) -> bool {
@@ -2307,18 +2333,30 @@ fn sv_tier_change_at(session: &StatusViewSessionInput, now_ms: f64) -> Option<f6
     {
         return Some(until);
     }
-    if session.is_waiting_permission || session.is_working {
-        return None;
-    }
     if sv_tier(session, now_ms) != RawTier::Focus {
         return None;
     }
-    let at = sv_attention_at(session, now_ms);
-    if at <= 0.0 {
-        return None;
+    let mut next: Option<f64> = None;
+    let mut consider = |at: f64| {
+        if at.is_finite() && at > now_ms && next.is_none_or(|cur| at < cur) {
+            next = Some(at);
+        }
+    };
+    if let Some(woke) = status_view_woken_at(
+        session.snoozed_until,
+        session.focus_restored_at,
+        now_ms,
+        session.last_read_at,
+    ) {
+        consider(woke + STATUS_VIEW_WOKEN_DURATION_MS);
     }
-    let idle_at = at + STATUS_VIEW_IDLE_AFTER_MS;
-    (idle_at > now_ms).then_some(idle_at)
+    if !session.is_waiting_permission && !session.is_working {
+        let at = sv_attention_at(session, now_ms);
+        if at > 0.0 {
+            consider(at + STATUS_VIEW_IDLE_AFTER_MS);
+        }
+    }
+    next
 }
 
 fn normalize_row_id(val: Option<&str>) -> Option<String> {
@@ -2374,6 +2412,7 @@ where
 fn tree_rows(
     ordered: &[&StatusViewSessionInput],
     tier: StatusViewRowTier,
+    placements: &Placements<'_>,
     now_ms: f64,
 ) -> Vec<StatusViewRow> {
     let mut index_by_id = HashMap::new();
@@ -2409,23 +2448,27 @@ fn tree_rows(
         opener_by_id.insert(*id, resolved);
     }
 
-    let make_row = |s: &StatusViewSessionInput| StatusViewRow {
-        id: s.id.clone(),
-        tier,
-        children: Vec::new(),
-        activity_at: sv_row_activity(s, now_ms),
-        unread: sv_unread(s, now_ms),
-        snoozed_until: if tier == StatusViewRowTier::Later {
-            s.snoozed_until
-        } else {
-            None
-        },
-        woken: tier == StatusViewRowTier::Focus
-            && status_view_woken_at(s.snoozed_until, s.focus_restored_at, now_ms).is_some(),
-        idle: matches!(tier, StatusViewRowTier::Focus | StatusViewRowTier::Pinned)
-            && sv_idle(s, now_ms),
-        can_manage: s.can_manage,
-        can_prefer: s.can_prefer,
+    let make_row = |s: &StatusViewSessionInput| {
+        let placement = &placements[s.id.as_str()];
+        StatusViewRow {
+            id: s.id.clone(),
+            tier,
+            children: Vec::new(),
+            activity_at: sv_row_activity(s, now_ms),
+            unread: sv_unread(s, now_ms),
+            snoozed_until: if tier == StatusViewRowTier::Later {
+                placement.owner.snoozed_until
+            } else {
+                None
+            },
+            woken: tier == StatusViewRowTier::Focus && sv_woken(s, placement, now_ms),
+            idle: matches!(tier, StatusViewRowTier::Focus | StatusViewRowTier::Pinned)
+                && sv_idle(&placed_input(s, placement, now_ms), now_ms),
+            can_manage: s.can_manage,
+            can_prefer: s.can_prefer,
+            follows_parent: placement.follows_parent,
+            placeholder_parent_id: None,
+        }
     };
 
     let mut children_by_root: HashMap<&str, Vec<StatusViewRow>> = HashMap::new();
@@ -2449,51 +2492,6 @@ fn tree_rows(
     roots
 }
 
-fn pinned_tree_ids(sessions: &[StatusViewSessionInput]) -> HashSet<&str> {
-    let by_id: HashMap<&str, &StatusViewSessionInput> =
-        sessions.iter().map(|s| (s.id.as_str(), s)).collect();
-    let mut pinned = HashSet::new();
-    for s in sessions {
-        let mut cursor = Some(s);
-        let mut seen = HashSet::new();
-        while let Some(c) = cursor {
-            if c.is_pinned {
-                pinned.insert(s.id.as_str());
-                break;
-            }
-            if !seen.insert(c.id.as_str()) {
-                break;
-            }
-            cursor = c
-                .opened_by_id
-                .as_deref()
-                .and_then(|pid| by_id.get(pid).copied());
-        }
-    }
-    pinned
-}
-
-fn pinned_owner<'a>(
-    session: &'a StatusViewSessionInput,
-    by_id: &HashMap<&str, &'a StatusViewSessionInput>,
-) -> Option<&'a StatusViewSessionInput> {
-    let mut cursor = Some(session);
-    let mut seen = HashSet::new();
-    while let Some(c) = cursor {
-        if c.is_pinned {
-            return Some(c);
-        }
-        if !seen.insert(c.id.as_str()) {
-            return None;
-        }
-        cursor = c
-            .opened_by_id
-            .as_deref()
-            .and_then(|pid| by_id.get(pid).copied());
-    }
-    None
-}
-
 fn build_status_view_layout_for_scope(
     sessions: &[StatusViewSessionInput],
     sections: &[PinSection],
@@ -2502,9 +2500,8 @@ fn build_status_view_layout_for_scope(
     scope_hidden_counts: &BTreeMap<String, usize>,
     now_ms: f64,
 ) -> StatusViewLayout {
-    let by_id: HashMap<&str, &StatusViewSessionInput> =
-        sessions.iter().map(|s| (s.id.as_str(), s)).collect();
-    let pinned_ids = pinned_tree_ids(sessions);
+    let placements = resolve_placements(sessions, now_ms);
+    let mut pinned_ids = HashSet::new();
     let mut ordered_sections: Vec<&PinSection> = sections.iter().collect();
     ordered_sections.sort_by(|a, b| {
         compare_fractional_indices(&a.order_key, &b.order_key).then_with(|| a.id.cmp(&b.id))
@@ -2523,19 +2520,32 @@ fn build_status_view_layout_for_scope(
         buckets.insert(Some(sec.id.as_str()), Vec::new());
     }
 
+    // Only a row that places itself holds a slot; the rows that follow it nest there.
+    let mut followers: HashMap<&str, Vec<&StatusViewSessionInput>> = HashMap::new();
     for s in sessions {
-        if !pinned_ids.contains(s.id.as_str()) {
+        let placement = &placements[s.id.as_str()];
+        let owner = placement.owner;
+        let places_itself = owner.id == s.id;
+        // A row standing apart from its parent is there to be answered in Focus.
+        if (places_itself && placement.follows_parent)
+            || !owner.is_pinned
+            || placement.tier != RawTier::Focus
+        {
             continue;
         }
-        let owner = pinned_owner(s, &by_id);
-        let raw_sec = owner.and_then(|o| o.pin_section_id.as_deref());
-        if !sections_loaded && raw_sec.is_some() {
+        let resolved_sec = owner.pin_section_id.as_deref();
+        if sections_loaded && resolved_sec.is_some_and(|id| !known_section_ids.contains(id)) {
             continue;
         }
-        let resolved_sec = raw_sec.filter(|sid| known_section_ids.contains(*sid));
-        let order_key = owner
-            .and_then(|o| o.order_key.as_deref())
-            .filter(|k| is_pin_order_key(k));
+        pinned_ids.insert(s.id.as_str());
+        if !places_itself {
+            followers.entry(owner.id.as_str()).or_default().push(s);
+            continue;
+        }
+        if !sections_loaded && resolved_sec.is_some() {
+            continue;
+        }
+        let order_key = s.order_key.as_deref().filter(|k| is_pin_order_key(k));
         let recency = sv_row_activity(s, now_ms);
         buckets
             .entry(resolved_sec)
@@ -2546,7 +2556,7 @@ fn build_status_view_layout_for_scope(
     let mut hidden: HashMap<Option<&str>, usize> = HashMap::new();
     if sections_loaded {
         for (key, count) in scope_hidden_counts {
-            if *count == 0 {
+            if *count == 0 || (!key.is_empty() && !known_section_ids.contains(key.as_str())) {
                 continue;
             }
             let sec_key = if !key.is_empty() && known_section_ids.contains(key.as_str()) {
@@ -2572,20 +2582,39 @@ fn build_status_view_layout_for_scope(
         entries.into_iter().map(|e| e.0).collect()
     }
 
+    for group in followers.values_mut() {
+        group.sort_by(|a, b| {
+            let key =
+                |s: &&StatusViewSessionInput| s.order_key.clone().filter(|k| is_pin_order_key(k));
+            compare_manual_order((key(a).as_deref(), &a.id), (key(b).as_deref(), &b.id))
+        });
+    }
+
     let mut pinned = Vec::with_capacity(ordered_sections.len() + 1);
-    let default_items = sort_pinned(buckets.remove(&None).unwrap_or_default());
+    let default_items = with_followers(
+        &followers,
+        sort_pinned(buckets.remove(&None).unwrap_or_default()),
+    );
     pinned.push(StatusViewPinnedSection {
         section_id: None,
         name: None,
-        rows: tree_rows(&default_items, StatusViewRowTier::Pinned, now_ms),
+        rows: tree_rows(
+            &default_items,
+            StatusViewRowTier::Pinned,
+            &placements,
+            now_ms,
+        ),
         hidden_count: *hidden.get(&None).unwrap_or(&0),
     });
     for sec in &ordered_sections {
-        let sec_items = sort_pinned(buckets.remove(&Some(sec.id.as_str())).unwrap_or_default());
+        let sec_items = with_followers(
+            &followers,
+            sort_pinned(buckets.remove(&Some(sec.id.as_str())).unwrap_or_default()),
+        );
         pinned.push(StatusViewPinnedSection {
             section_id: Some(sec.id.clone()),
             name: Some(sec.name.clone()),
-            rows: tree_rows(&sec_items, StatusViewRowTier::Pinned, now_ms),
+            rows: tree_rows(&sec_items, StatusViewRowTier::Pinned, &placements, now_ms),
             hidden_count: *hidden.get(&Some(sec.id.as_str())).unwrap_or(&0),
         });
     }
@@ -2597,44 +2626,29 @@ fn build_status_view_layout_for_scope(
         if pinned_ids.contains(s.id.as_str()) {
             continue;
         }
-        match sv_tier(s, now_ms) {
+        match placements[s.id.as_str()].tier {
             RawTier::Focus => focus_raw.push(s),
             RawTier::Later => later_raw.push(s),
             RawTier::Settled => settled_raw.push(s),
         }
     }
 
-    let mut woken: Vec<&StatusViewSessionInput> = Vec::new();
-    let mut regular: Vec<&StatusViewSessionInput> = Vec::new();
-    for s in focus_raw {
-        if status_view_woken_at(s.snoozed_until, s.focus_restored_at, now_ms).is_some() {
-            woken.push(s);
-        } else {
-            regular.push(s);
-        }
-    }
-    woken.sort_by(|a, b| {
-        b.snoozed_until
-            .unwrap_or(0.0)
-            .total_cmp(&a.snoozed_until.unwrap_or(0.0))
-            .then_with(|| a.id.cmp(&b.id))
+    focus_raw.sort_by(|a, b| {
+        compare_manual_order(
+            (placements[a.id.as_str()].order_key, &a.id),
+            (placements[b.id.as_str()].order_key, &b.id),
+        )
     });
-    regular.sort_by(|a, b| {
-        let lk = a.order_key.as_deref().filter(|k| is_pin_order_key(k));
-        let rk = b.order_key.as_deref().filter(|k| is_pin_order_key(k));
-        match (lk, rk) {
-            (Some(l), Some(r)) => compare_fractional_indices(l, r).then_with(|| a.id.cmp(&b.id)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.id.cmp(&b.id),
-        }
-    });
-    woken.extend(regular);
 
-    later_raw.sort_by(|a, b| {
-        a.snoozed_until
+    let later_until = |s: &StatusViewSessionInput| {
+        placements[s.id.as_str()]
+            .owner
+            .snoozed_until
             .unwrap_or(f64::MAX)
-            .total_cmp(&b.snoozed_until.unwrap_or(f64::MAX))
+    };
+    later_raw.sort_by(|a, b| {
+        later_until(a)
+            .total_cmp(&later_until(b))
             .then_with(|| a.id.cmp(&b.id))
     });
     settled_raw.sort_by(|a, b| {
@@ -2657,18 +2671,27 @@ fn build_status_view_layout_for_scope(
         }
     };
     for s in sessions {
-        if pinned_ids.contains(s.id.as_str()) {
-            consider(s.snoozed_until);
-        } else {
-            consider(sv_tier_change_at(s, now_ms));
+        consider(s.snoozed_until);
+        if !pinned_ids.contains(s.id.as_str()) {
+            let input = placed_input(s, &placements[s.id.as_str()], now_ms);
+            consider(sv_tier_change_at(&input, now_ms));
         }
     }
 
     StatusViewLayout {
         pinned,
-        focus: tree_rows(&woken, StatusViewRowTier::Focus, now_ms),
-        later: tree_rows(&later_raw, StatusViewRowTier::Later, now_ms),
-        settled: tree_rows(&settled_raw, StatusViewRowTier::Settled, now_ms),
+        focus: tree_rows(&focus_raw, StatusViewRowTier::Focus, &placements, now_ms),
+        later: tree_rows(&later_raw, StatusViewRowTier::Later, &placements, now_ms),
+        settled: group_by_placeholder(
+            tree_rows(
+                &settled_raw,
+                StatusViewRowTier::Settled,
+                &placements,
+                now_ms,
+            ),
+            sessions,
+            &placements,
+        ),
         can_manage_sections,
         next_change_at,
     }
@@ -2689,17 +2712,70 @@ pub fn build_catalog_status_view(
         .collect();
     let is_visible = |s: &Session| s.parent_session_id.is_none() && !s.archived;
 
+    let is_live_status = |st: &str| {
+        matches!(
+            st,
+            "running" | "initializing" | "processing" | "in_progress" | "queued"
+        )
+    };
+    let is_waiting_status = |st: &str, awaiting: Option<&Number>| {
+        matches!(st, "requestPermission" | "waiting") || awaiting.is_some()
+    };
+    let root_of_tab = |start: &Session| -> Option<String> {
+        let mut current = start;
+        let mut seen = HashSet::new();
+        seen.insert(start.id.as_str());
+        loop {
+            let Some(parent_id) = normalize_row_id(current.parent_session_id.as_deref()) else {
+                return Some(current.id.clone());
+            };
+            let parent = by_id.get(parent_id.as_str()).copied()?;
+            if !seen.insert(parent.id.as_str()) {
+                return Some(current.id.clone());
+            }
+            current = parent;
+        }
+    };
     let mut tab_max_by_owner: HashMap<String, f64> = HashMap::new();
+    let mut tab_live_by_owner: HashSet<String> = HashSet::new();
+    let mut tab_waiting_by_owner: HashSet<String> = HashSet::new();
     for s in &catalog.sessions {
         if s.archived {
             continue;
         }
-        if let Some(owner_id) = normalize_row_id(s.parent_session_id.as_deref())
-            && let Some(msg_at) = s.last_message_at.as_ref().and_then(|n| n.as_f64())
-        {
+        if let Some(owner_id) = normalize_row_id(s.parent_session_id.as_deref()) {
+            let msg_at = s
+                .last_message_at
+                .as_ref()
+                .and_then(|n| n.as_f64())
+                .unwrap_or_else(|| parse_session_created_ms(&s.created_at));
             let entry = tab_max_by_owner.entry(owner_id).or_insert(0.0);
             if msg_at > *entry {
                 *entry = msg_at;
+            }
+            if s.child_session_placement.as_deref() != Some("side-panel")
+                && let Some(root_id) = root_of_tab(s)
+                && let Some(owner) = by_id.get(root_id.as_str())
+                && is_visible(owner)
+                && owner.machine_id == s.machine_id
+            {
+                let live_banner = crate::session::resolve_session_presence_banner(
+                    ctx.presence_entries
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), Some(v))),
+                    &s.id,
+                    ctx.now_ms,
+                );
+                let tab_status = live_banner
+                    .as_ref()
+                    .map(|b| b.status_type.as_str())
+                    .unwrap_or(s.status.as_str());
+                let tab_live = is_live_status(tab_status);
+                if tab_live {
+                    tab_live_by_owner.insert(root_id);
+                } else if is_waiting_status(tab_status, s.awaiting_user_since.as_ref()) {
+                    tab_waiting_by_owner.insert(root_id);
+                }
             }
         }
     }
@@ -2707,7 +2783,7 @@ pub fn build_catalog_status_view(
     let mut parents = BTreeMap::new();
     let mut team_inputs = Vec::new();
     let mut mine_inputs = Vec::new();
-    let mut scope_hidden_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut mine_ids = HashSet::new();
 
     for s in &catalog.sessions {
         if !is_visible(s) {
@@ -2729,17 +2805,17 @@ pub fn build_catalog_status_view(
             .as_ref()
             .map(|b| b.status_type.as_str())
             .unwrap_or(s.status.as_str());
-        let is_waiting_permission = matches!(eff_status, "requestPermission" | "waiting");
-        let is_working = matches!(eff_status, "running" | "initializing");
+        let root_live = is_live_status(eff_status);
+        let root_waiting =
+            !root_live && is_waiting_status(eff_status, s.awaiting_user_since.as_ref());
+        let is_working = root_live || tab_live_by_owner.contains(&s.id);
+        let is_waiting_permission =
+            !is_working && (root_waiting || tab_waiting_by_owner.contains(&s.id));
 
         let last_msg = s.last_message_at.as_ref().and_then(|n| n.as_f64());
+        let own_base = last_msg.unwrap_or_else(|| parse_session_created_ms(&s.created_at));
         let tab_max = tab_max_by_owner.get(&s.id).copied();
-        let activity_at = match (last_msg, tab_max) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => parse_session_created_ms(&s.created_at),
-        };
+        let activity_at = tab_max.map_or(own_base, |t| own_base.max(t));
         let unread_message_at = match &s.unread_message_at {
             Some(None) => Some(None),
             Some(Some(n)) => Some(n.as_f64()),
@@ -2747,13 +2823,17 @@ pub fn build_catalog_status_view(
         };
         let is_mine = ctx
             .current_user_id
-            .is_none_or(|uid| s.user_id.as_deref().is_none_or(|owner| owner == uid));
+            .is_some_and(|uid| s.user_id.as_deref() == Some(uid));
 
         let row_input = StatusViewSessionInput {
             id: s.id.clone(),
             title: s.title.clone(),
             last_message_at: last_msg,
-            unread_message_at,
+            unread_message_at: if resolve_logical_parent_id(s).is_some() {
+                Some(None)
+            } else {
+                unread_message_at
+            },
             activity_at,
             last_read_at: s.last_read_at.as_ref().and_then(|n| n.as_f64()),
             is_pinned: s.pinned,
@@ -2769,23 +2849,13 @@ pub fn build_catalog_status_view(
             can_prefer: ctx.can_prefer,
         };
         if is_mine {
+            mine_ids.insert(s.id.clone());
             mine_inputs.push(row_input.clone());
-        } else if row_input.is_pinned {
-            let key = row_input.pin_section_id.clone().unwrap_or_default();
-            *scope_hidden_counts.entry(key).or_insert(0) += 1;
         }
         team_inputs.push(row_input);
     }
 
     let can_manage_sections = ctx.can_manage_workspace && ctx.sections_loaded;
-    let mine = build_status_view_layout_for_scope(
-        &mine_inputs,
-        sections,
-        ctx.sections_loaded,
-        can_manage_sections,
-        &scope_hidden_counts,
-        now_ms,
-    );
     let empty_hidden = BTreeMap::new();
     let team = build_status_view_layout_for_scope(
         &team_inputs,
@@ -2793,6 +2863,26 @@ pub fn build_catalog_status_view(
         ctx.sections_loaded,
         can_manage_sections,
         &empty_hidden,
+        now_ms,
+    );
+    let mut scope_hidden_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for section in &team.pinned {
+        let hidden = section
+            .rows
+            .iter()
+            .flat_map(|row| std::iter::once(row).chain(&row.children))
+            .filter(|row| !mine_ids.contains(&row.id))
+            .count();
+        if hidden > 0 {
+            scope_hidden_counts.insert(section.section_id.clone().unwrap_or_default(), hidden);
+        }
+    }
+    let mine = build_status_view_layout_for_scope(
+        &mine_inputs,
+        sections,
+        ctx.sections_loaded,
+        can_manage_sections,
+        &scope_hidden_counts,
         now_ms,
     );
 
@@ -2807,14 +2897,23 @@ pub fn build_catalog_status_view(
 
 /// Whether `session_id` appears in `layout` (as a root or nested child row).
 pub fn status_view_layout_contains(layout: &StatusViewLayout, session_id: &str) -> bool {
-    let in_rows = |rows: &[StatusViewRow]| {
-        rows.iter()
-            .any(|row| row.id == session_id || row.children.iter().any(|c| c.id == session_id))
-    };
-    layout.pinned.iter().any(|section| in_rows(&section.rows))
-        || in_rows(&layout.focus)
-        || in_rows(&layout.later)
-        || in_rows(&layout.settled)
+    status_view_layout_row(layout, session_id).is_some()
+}
+
+/// The row of `session_id` in `layout`, as a root or a nested child.
+pub fn status_view_layout_row<'a>(
+    layout: &'a StatusViewLayout,
+    session_id: &str,
+) -> Option<&'a StatusViewRow> {
+    layout
+        .pinned
+        .iter()
+        .flat_map(|section| &section.rows)
+        .chain(&layout.focus)
+        .chain(&layout.later)
+        .chain(&layout.settled)
+        .flat_map(|row| std::iter::once(row).chain(&row.children))
+        .find(|row| row.id == session_id)
 }
 
 /// Visible sub-conversation row ids rendered under `session_id` in the same
@@ -2842,45 +2941,5 @@ pub fn status_view_visible_child_ids(layout: &StatusViewLayout, session_id: &str
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn simulator_and_emulator_capabilities_never_project_available_in_rust() {
-        let meta_rows = vec![
-            FlockRow {
-                key: vec![json!("e"), json!("machine-mac")],
-                value: Some(json!(true)),
-            },
-            FlockRow {
-                key: vec![json!("m"), json!("machine-mac")],
-                value: Some(json!({
-                    "name": "Mac",
-                    "os": "darwin",
-                    "protocolCapabilities": {
-                        "iosSimulator": 1,
-                        "androidEmulator": 1,
-                    }
-                })),
-            },
-        ];
-        let cat = project_rows(&meta_rows, "meta", &CatalogLabels::default());
-        assert_ne!(
-            cat.machine_simulators
-                .as_ref()
-                .and_then(|m| m.get("machine-mac"))
-                .map(String::as_str),
-            Some("available"),
-            "machine_simulators must not project available before Rust supports iosSimulatorControl"
-        );
-        assert_ne!(
-            cat.machine_emulators
-                .as_ref()
-                .and_then(|m| m.get("machine-mac"))
-                .map(String::as_str),
-            Some("available"),
-            "machine_emulators must not project available before Rust supports androidEmulatorControl"
-        );
-    }
-}
+#[path = "catalog/tests.rs"]
+mod tests;

@@ -114,11 +114,14 @@ export function MachineSharingPanel({
     issue === 'retry' ||
     issue === 'notOwned' ||
     issue === 'notShared';
+  // A re-read with a view already on screen (focus, ledger change) is background work: it
+  // neither locks the switches nor shows progress, so the page does not flicker.
+  const firstLoad = !!loading && !view;
   const pending = !!view?.pendingRequest || (!!retryable && issue !== 'conflict');
   const effective = !pending && !unavailable && !view.removed && view.sharedWithTeam;
   const disabled =
     busy ||
-    loading ||
+    firstLoad ||
     unavailable ||
     !view?.canManage ||
     view?.removed ||
@@ -131,18 +134,26 @@ export function MachineSharingPanel({
   const rows = [...projects];
   for (const id of view?.projects ?? [])
     if (!rows.some((row) => row.id === id)) rows.push({ id, name: id });
-  const status =
-    loading && !view
-      ? 'loading'
-      : unavailable
-        ? 'unavailable'
-        : pending
-          ? 'pending'
-          : effective
-            ? 'shared'
-            : 'private';
+  const status = firstLoad
+    ? 'loading'
+    : unavailable
+      ? 'unavailable'
+      : pending
+        ? 'pending'
+        : effective
+          ? 'shared'
+          : 'private';
+  // A manual re-read is a diagnostic tool, kept in Technical details while the policy
+  // reads fine. When it cannot be read (an issue, or nothing loaded) it is the next step,
+  // so it stands next to the message that asks for it.
+  const refreshVisible = shownIssue === 'unavailable' || !view;
+  const refreshButton = (
+    <Button variant="secondary" size="small" onClick={onRefresh} disabled={busy || loading}>
+      {t('e2ee.machineSharing.refresh')}
+    </Button>
+  );
   return (
-    <div {...stylex.props(styles.root)} aria-busy={!!busy || !!loading}>
+    <div {...stylex.props(styles.root)} aria-busy={!!busy || firstLoad}>
       <CompactSection
         title={t('e2ee.machineSharing.title')}
         headerRight={
@@ -158,7 +169,10 @@ export function MachineSharingPanel({
           label={t('e2ee.machineSharing.team')}
           helper={t('e2ee.machineSharing.audience')}
         >
-          <Badge>{t(`e2ee.machineSharing.state.${status}`)}</Badge>
+          {/* The switch already says shared or private; the badge names the other states. */}
+          {!view?.canManage || (status !== 'shared' && status !== 'private') ? (
+            <Badge>{t(`e2ee.machineSharing.state.${status}`)}</Badge>
+          ) : null}
           {view?.canManage ? (
             <Switch
               checked={effective}
@@ -168,7 +182,7 @@ export function MachineSharingPanel({
               onCheckedChange={(checked) => onChange({ kind: 'machine', sharedWithTeam: checked })}
             />
           ) : null}
-          {busy || loading ? <Spinner size="small" /> : null}
+          {busy || firstLoad ? <Spinner size="small" /> : null}
         </CompactRow>
         {rows.map((project) => {
           const stored = view?.projects.includes(project.id) ?? false;
@@ -287,8 +301,9 @@ export function MachineSharingPanel({
               </Alert.Root>
             </div>
           ) : null}
-          {/* Version and signer help diagnose a sync problem; the switches are the page. */}
-          <Collapsible.Root>
+          {/* Version, signer and a manual re-read help diagnose a sync problem; the switches
+              are the page. */}
+          <Collapsible.Root data-testid="machine-sharing-details">
             <Collapsible.Trigger render={<Button variant="ghost" size="small" />}>
               {t('e2ee.machineSharing.details')}
               <ChevronDown size={14} aria-hidden="true" />
@@ -311,12 +326,11 @@ export function MachineSharingPanel({
                     : t('e2ee.machineSharing.noSigner')}
                 </dd>
               </dl>
+              {refreshVisible ? null : <div {...stylex.props(styles.actions)}>{refreshButton}</div>}
             </Collapsible.Panel>
           </Collapsible.Root>
           <div {...stylex.props(styles.actions)}>
-            <Button variant="secondary" size="small" onClick={onRefresh} disabled={busy || loading}>
-              {t('e2ee.machineSharing.refresh')}
-            </Button>
+            {refreshVisible ? refreshButton : null}
             {retryable && view?.canManage ? (
               <Button size="small" onClick={onRetry} disabled={busy || loading}>
                 {t('e2ee.machineSharing.retry')}

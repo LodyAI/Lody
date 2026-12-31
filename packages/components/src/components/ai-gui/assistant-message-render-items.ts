@@ -1,3 +1,4 @@
+import { displayItemHints } from '@lody/shared';
 import type { MessageContent } from '@lody/shared';
 
 type AssistantMessageRenderSeed = {
@@ -18,7 +19,8 @@ const isHiddenCompletedActivity = (item: MessageContent): boolean =>
   item.status !== 'in_progress';
 
 const isBlankThoughtItem = (item: MessageContent): boolean =>
-  item.type === 'thought' && item.text.trim().length === 0;
+  item.type === 'thought' &&
+  (displayItemHints(item)?.blankThought ?? item.text.trim().length === 0);
 
 const withDisplayIndexes = (
   items: readonly AssistantMessageRenderSeed[]

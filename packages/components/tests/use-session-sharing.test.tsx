@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { patchDocMetaByRoomIdAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
-import { act, useEffect, useSyncExternalStore } from 'react';
+import { act, useEffect, useSyncExternalStore, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,14 +14,18 @@ import { useWorkspaceMembers } from '../src/hooks/use-workspace-members';
 import { useSessionSharing } from '../src/hooks/use-session-sharing';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 
-vi.mock('../src/providers/convex-provider', () => ({
-  useAuthClient: () => ({
+vi.mock('../src/providers/convex-provider', () => {
+  const useMockAuthClient = () => ({
     useActiveOrganization: () => ({
       data: { members: [{ userId: 'stale', user: { name: 'Old cached name' } }] },
       isPending: false,
     }),
-  }),
-}));
+  });
+  return {
+    useAuthClient: useMockAuthClient,
+    useOptionalAuthClient: useMockAuthClient,
+  };
+});
 let directoryResult: {
   data: { userId: string; name: string | null; image: string | null }[] | undefined;
   error: Error | null;
@@ -104,7 +108,11 @@ async function render(
   mode: 'plaintext' | 'e2ee',
   records: SessionMeta[] = [session],
   userId = 'owner',
-  liveDirectory = false
+  liveDirectory = false,
+  overrides?: {
+    set?: NonNullable<PlatformProvider['sessionAccess']>['set'];
+    extraProbe?: ReactNode;
+  }
 ) {
   const store = createStore();
   store.set(
@@ -159,29 +167,37 @@ async function render(
       list: async () => [view],
       read: async () => view,
       subscribe: () => () => {},
-      set: async (input) => {
-        if (!view.canManage) throw new Error('session_access_not_owned');
-        if (!input.audience || input.audience === 'team')
-          view = { ...view, readSharedSessionIds: input.level === 'read' ? [input.sessionId] : [] };
-        else {
-          const userId = input.audience.userId;
-          const rows = (view.memberReadSharedSessions ?? []).filter(
-            (row) => row.userId !== userId || row.sessionId !== input.sessionId
-          );
-          view = {
-            ...view,
-            memberReadSharedSessions:
-              input.level === 'read' ? [...rows, { sessionId: input.sessionId, userId }] : rows,
-          };
-        }
-        return { status: 'saved' };
-      },
+      set:
+        overrides?.set ??
+        (async (input) => {
+          if (!view.canManage) throw new Error('session_access_not_owned');
+          if (!input.audience || input.audience === 'team')
+            view = {
+              ...view,
+              readSharedSessionIds: input.level === 'read' ? [input.sessionId] : [],
+            };
+          else {
+            const userId = input.audience.userId;
+            const rows = (view.memberReadSharedSessions ?? []).filter(
+              (row) => row.userId !== userId || row.sessionId !== input.sessionId
+            );
+            view = {
+              ...view,
+              memberReadSharedSessions:
+                input.level === 'read' ? [...rows, { sessionId: input.sessionId, userId }] : rows,
+            };
+          }
+          return { status: 'saved' };
+        }),
     },
   };
   await act(async () =>
     root.render(
       <PlatformContext.Provider value={platform}>
-        <Provider store={store}>{liveDirectory ? <DirectoryProbe /> : <Probe />}</Provider>
+        <Provider store={store}>
+          {liveDirectory ? <DirectoryProbe /> : <Probe />}
+          {overrides?.extraProbe}
+        </Provider>
       </PlatformContext.Provider>
     )
   );
@@ -286,6 +302,45 @@ describe.each(['plaintext', 'e2ee'] as const)('single-session sharing in %s', (m
     view = { ...view, canManage: false };
     await expect(result.shareWithTeam(retained)).rejects.toThrow('session_access_not_owned');
     expect(view.readSharedSessionIds).toEqual([]);
+  });
+
+  it('propagates optimistic read access immediately across consumers while keeping authoritative views unchanged', async () => {
+    let finishSet!: () => void;
+    let secondResult!: ReturnType<typeof useSessionSharing>;
+    function SecondProbe() {
+      const sharing = useSessionSharing();
+      useEffect(() => {
+        secondResult = sharing;
+      }, [sharing]);
+      return null;
+    }
+    await render(mode, [session], 'owner', false, {
+      extraProbe: <SecondProbe />,
+      set: (input) =>
+        new Promise((resolve) => {
+          finishSet = () => {
+            view = {
+              ...view,
+              readSharedSessionIds: input.level === 'read' ? [input.sessionId] : [],
+            };
+            resolve({ status: 'saved' });
+          };
+        }),
+    });
+
+    let pendingWrite!: Promise<void>;
+    await act(async () => {
+      pendingWrite = result.resolve(session).setReadAccess!('read');
+    });
+    expect(result.resolve(session)).toMatchObject({ visibility: 'team', access: 'read' });
+    expect(secondResult.resolve(session)).toMatchObject({ visibility: 'team', access: 'read' });
+    expect(result.sessionAccessViews.get(machineId)?.readSharedSessionIds).toEqual([]);
+
+    await act(async () => {
+      finishSet();
+      await pendingWrite;
+    });
+    expect(result.sessionAccessViews.get(machineId)?.readSharedSessionIds).toEqual(['root']);
   });
 });
 

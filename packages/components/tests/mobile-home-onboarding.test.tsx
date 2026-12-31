@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { getDefaultStore } from 'jotai';
 import { createElement, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { flushSync } from 'react-dom';
@@ -9,6 +10,9 @@ import {
   MobileHomeScreen,
 } from '../src/components/mobile/mobile-home-screen';
 import { MobileWorkspaceSwitcherSheet } from '../src/components/mobile/mobile-workspace-switcher-sheet';
+import { developerModeEnabledAtom, rustDaemonBetaEnabledAtom } from '../src/atoms/settings';
+import en from '../../../locales/en.json';
+import { createTestI18n, withTestI18n } from './test-i18n';
 import { initI18n } from '../src/i18n';
 import { buildDaemonInstallCommands } from '../src/lib/daemon-installation';
 
@@ -70,6 +74,22 @@ describe('mobile-home-onboarding', () => {
       // The phone never links out to the download page — the desktop path
       // only ever copies or shares the link for the computer.
       expect(container?.querySelector('a[href]')).toBeNull();
+    });
+
+    it('keeps the standard install command for first-run onboarding even with the Rust daemon switch on', () => {
+      // This command carries no credential: the installed daemon prints a sign-in link, which the
+      // Rust daemon does not do, so the machine would never come online.
+      const store = getDefaultStore();
+      try {
+        store.set(developerModeEnabledAtom, true);
+        store.set(rustDaemonBetaEnabledAtom, true);
+        renderOnboarding({ labels: {} });
+        expect(container?.textContent).toContain(buildDaemonInstallCommands().command);
+        expect(container?.textContent).not.toContain('--runtime');
+      } finally {
+        store.set(developerModeEnabledAtom, false);
+        store.set(rustDaemonBetaEnabledAtom, false);
+      }
     });
 
     it('copies the install command to the clipboard from the command pill', async () => {
@@ -240,7 +260,8 @@ describe('mobile-session-list-scroll-layer', () => {
             chats={Array.from({ length: 8 }, (_, i) => ({
               id: `${i}`,
               title: `Archive ${i}`,
-              isPinned: i < 2,
+              projectKey: i < 2 ? 'proj-a' : 'proj-b',
+              projectLabel: i < 2 ? 'Alpha' : 'Beta',
             }))}
           />
         );
@@ -505,5 +526,47 @@ describe('mobile-home-header-layout', () => {
     flushSync(() => scanButton.click());
     expect(onOpenChange).toHaveBeenCalledWith(false);
     expect(onScanToJoin).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses default i18n action copy and renders the encrypted mark only on encrypted workspaces', () => {
+    const i18n = createTestI18n({ language: 'en' });
+    i18n.addResourceBundle('en', 'translation', en);
+    const onOpenChange = vi.fn();
+    const onCreateWorkspace = vi.fn();
+    render(
+      withTestI18n(
+        <MobileWorkspaceSwitcherSheet
+          open
+          onOpenChange={onOpenChange}
+          workspaces={[
+            { id: 'ws-plain', name: 'Lody', isActive: true },
+            { id: 'ws-e2ee', name: 'Cipher Lab', encrypted: true },
+          ]}
+          onSelect={vi.fn()}
+          onScanToJoin={vi.fn()}
+          onCreateWorkspace={onCreateWorkspace}
+          onInviteMembers={vi.fn()}
+        />,
+        i18n
+      )
+    );
+
+    const buttons = Array.from(document.body.querySelectorAll('button'));
+    const labels = buttons.map((b) => b.textContent?.trim());
+    const scanIdx = labels.indexOf('Scan the code on your computer');
+    const createIdx = labels.indexOf('Create workspace');
+    const inviteIdx = labels.indexOf('Invite members');
+    expect(scanIdx).toBeGreaterThanOrEqual(0);
+    expect(createIdx).toBeGreaterThan(scanIdx);
+    expect(inviteIdx).toBeGreaterThan(createIdx);
+
+    const plainRow = buttons.find((b) => b.textContent?.includes('Lody'))!;
+    const encryptedRow = buttons.find((b) => b.textContent?.includes('Cipher Lab'))!;
+    expect(plainRow.querySelector('[role="img"]')).toBeNull();
+    expect(encryptedRow.querySelector('[role="img"]')).not.toBeNull();
+
+    flushSync(() => buttons[createIdx]!.click());
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(onCreateWorkspace).toHaveBeenCalledTimes(1);
   });
 });

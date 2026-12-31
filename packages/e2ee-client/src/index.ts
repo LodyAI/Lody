@@ -10,6 +10,7 @@ export {
   type PersonalExchangeResponse,
 } from './platform';
 export { PersonalHostError, PersonalRuntimeFailure } from './errors';
+export type { PrivateKeyPorts, PrivateKeyOriginal, PrivateState } from './private-sessions';
 export {
   PersonalPairingOfferSchema,
   decodePersonalRequest,

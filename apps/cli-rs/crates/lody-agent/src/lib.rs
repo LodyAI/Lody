@@ -3,16 +3,24 @@
 mod authentication;
 mod capabilities_probe;
 pub mod extensions;
+mod history_replay;
 pub mod launch;
+pub mod login_shell_env;
 mod managed_runtime;
 pub mod node_runtime;
 pub mod protocol;
 pub mod protocol_fsm;
 pub mod quirks;
+mod rate_limits;
 pub mod runtime_port;
 pub mod session;
 pub mod sorbet;
+pub mod sorbet_control;
+pub mod sorbet_data_dir;
+mod subagent_events;
+mod v2_subagents;
 
+pub use managed_runtime::{detect_node_version_for_env, pi_extensions_supported};
 pub use protocol::{ProtocolVersionCache, RpcId};
 pub use protocol_fsm::{AcpProtocolMachine, AcpProtocolPhase, AcpSessionOpenMethod};
 pub use quirks::{OpenPreference, ProviderId};
@@ -34,9 +42,9 @@ use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
     AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
     AcpEventSink, AcpForkRequest, AcpInboundEvent, AcpLauncherPort, AcpSessionArchiveOutcome,
-    AcpSessionPort, AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, ClockPort,
-    IdGeneratorPort, InstalledArtifact, ManagedArtifactSource, McpServerMount, PortError,
-    PortErrorKind, PortResult,
+    AcpSessionPort, AcpSpawnSpec, AgentConfigRecord, AgentHistoryListQuery, AgentHistoryReplay,
+    AgentHistorySession, ArtifactRegistryPort, ClockPort, IdGeneratorPort, InstalledArtifact,
+    ManagedArtifactSource, McpServerMount, PortError, PortErrorKind, PortResult,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -69,6 +77,7 @@ pub struct ManagedArtifactInstaller {
     install_root: PathBuf,
     launch_paths: BTreeMap<String, String>,
     proxy_url: Option<String>,
+    gh_shim_session_bin_root: Option<PathBuf>,
     in_flight: managed_runtime::InFlightRegistry,
     version_cache: Arc<protocol::ProtocolVersionCache>,
     auth_coordinator: authentication::AcpAuthCoordinator,
@@ -88,6 +97,7 @@ impl ManagedArtifactInstaller {
             install_root: install_root.into(),
             launch_paths: BTreeMap::new(),
             proxy_url: None,
+            gh_shim_session_bin_root: None,
             in_flight: managed_runtime::InFlightRegistry::default(),
             version_cache: Arc::new(protocol::ProtocolVersionCache::default()),
             auth_coordinator: authentication::AcpAuthCoordinator::default(),
@@ -112,6 +122,11 @@ impl ManagedArtifactInstaller {
 
     pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
         self.proxy_url = proxy_url;
+        self
+    }
+
+    pub fn with_gh_shim_session_bin_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.gh_shim_session_bin_root = Some(root.into());
         self
     }
 
@@ -296,6 +311,7 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
 
     fn acp_binary_status(&self, agent_type: &str) -> PortResult<AcpBinaryStatus> {
         Ok(managed_runtime::query_acp_binary_status(
+            &self.in_flight,
             &self.install_root,
             agent_type,
         ))
@@ -314,6 +330,37 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             agent_type,
             on_progress,
         ))
+    }
+
+    fn acp_binary_install_cancellable(
+        &self,
+        agent_type: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpBinaryInstallOutcome> {
+        Ok(managed_runtime::install_acp_binary_deduped_cancellable(
+            &self.in_flight,
+            &self.source,
+            &self.install_root,
+            self.proxy_url.as_deref(),
+            agent_type,
+            cancel,
+            on_progress,
+        ))
+    }
+
+    fn list_available_managed_runtime_updates(&self) -> Vec<(String, String)> {
+        managed_runtime::list_available_updates(&self.install_root)
+    }
+
+    fn prune_superseded_managed_runtime_versions(&self, agent_type: &str) -> PortResult<()> {
+        managed_runtime::prune_superseded_versions(&self.install_root, agent_type);
+        Ok(())
+    }
+
+    fn prepare_managed_runtime_cache(&self) -> PortResult<()> {
+        managed_runtime::prepare_cache(&self.install_root);
+        Ok(())
     }
 
     fn probe_acp_capabilities(
@@ -377,6 +424,7 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             &noop,
         );
         launch_req.cwd = Some(cwd);
+        launch_req.gh_shim_session_bin_root = self.gh_shim_session_bin_root.as_deref();
         let launch = launch::resolve(&launch_req).map_err(PortError::from)?;
         Ok(AcpSpawnSpec {
             adapter_id: format!("{}:{}", config.cli_type, config.agent_type),
@@ -388,6 +436,37 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             resume_session_id: None,
             session_config: None,
         })
+    }
+
+    fn discover_pi_extensions(
+        &self,
+        provider_env: Option<&BTreeMap<String, String>>,
+    ) -> PortResult<lody_ports::PiExtensionDiscovery> {
+        managed_runtime::discover_managed_pi_extensions(
+            &self.in_flight,
+            &self.source,
+            &self.install_root,
+            self.proxy_url.as_deref(),
+            &self.launch_paths,
+            provider_env,
+        )
+    }
+
+    fn query_acp_rate_limits(
+        &self,
+        config: &AgentConfigRecord,
+    ) -> PortResult<Vec<serde_json::Value>> {
+        let launch_paths = self.merged_launch_paths(config);
+        rate_limits::query_acp_rate_limits(
+            &self.in_flight,
+            &self.version_cache,
+            &self.source,
+            &self.install_root,
+            self.proxy_url.as_deref(),
+            config,
+            &launch_paths,
+        )
+        .map_err(PortError::from)
     }
 }
 
@@ -411,16 +490,6 @@ impl StdioAcpLauncher {
             cold_npx_handshake_timeout: launch::ACP_COLD_NPX_INIT_TIMEOUT,
             version_cache: Arc::new(protocol::ProtocolVersionCache::default()),
         }
-    }
-
-    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
-        self.handshake_timeout = timeout;
-        self
-    }
-
-    pub fn with_cold_npx_handshake_timeout(mut self, timeout: Duration) -> Self {
-        self.cold_npx_handshake_timeout = timeout;
-        self
     }
 
     pub fn with_version_cache(mut self, cache: Arc<protocol::ProtocolVersionCache>) -> Self {
@@ -520,9 +589,14 @@ impl AcpLauncherPort for StdioAcpLauncher {
             .tempdir()
             .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
 
+        let archive_args = if spec.adapter_id == "builtin/pi" {
+            strip_pi_extension_flags(&spec.args)
+        } else {
+            spec.args.clone()
+        };
         let (supervisor, stdout) = ProcessSupervisor::spawn(
             &spec.command,
-            &spec.args,
+            &archive_args,
             Some(temp_dir.path()),
             &spec.env,
             &spec.adapter_id,
@@ -552,6 +626,44 @@ impl AcpLauncherPort for StdioAcpLauncher {
         rpc.shutdown();
         outcome.map_err(PortError::from)
     }
+
+    fn list_history_sessions(
+        &self,
+        spec: &AcpSpawnSpec,
+        query: &AgentHistoryListQuery,
+    ) -> PortResult<Vec<AgentHistorySession>> {
+        history_replay::list_sessions(spec, query).map_err(PortError::from)
+    }
+
+    fn read_history_session(
+        &self,
+        spec: &AcpSpawnSpec,
+        session_id: &str,
+    ) -> PortResult<AgentHistoryReplay> {
+        history_replay::read_session(spec, session_id).map_err(PortError::from)
+    }
+}
+
+/// Strip `-e <path>` / `--extension <path>` flags from a builtin Pi launch spec
+/// for standalone `initialize`-only handshakes (such as session archive) that
+/// never start a session or load user extensions.
+fn strip_pi_extension_flags(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-e" || arg == "--extension" {
+            i = (i + 2).min(args.len());
+            continue;
+        }
+        if arg.starts_with("--extension=") {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -561,6 +673,28 @@ mod tests {
         AcpFailure, AcpPhase, AcpUserAction, ErrorDisposition, MissingRuntime, PermissionDecision,
     };
     use serde_json::json;
+
+    #[test]
+    fn strip_pi_extension_flags_omits_user_extensions_for_standalone_handshakes() {
+        let args = vec![
+            "/managed/pi/dist/index.js".to_string(),
+            "-e".to_string(),
+            "/user/ext-a.ts".to_string(),
+            "--model".to_string(),
+            "gpt-5".to_string(),
+            "--extension".to_string(),
+            "/user/ext-b.ts".to_string(),
+            "--extension=/user/ext-c.ts".to_string(),
+        ];
+        assert_eq!(
+            strip_pi_extension_flags(&args),
+            vec![
+                "/managed/pi/dist/index.js".to_string(),
+                "--model".to_string(),
+                "gpt-5".to_string(),
+            ]
+        );
+    }
 
     #[test]
     fn v2_initialize_params_carries_v1_client_info_for_steering_peers() {
@@ -968,6 +1102,7 @@ rl.on("line", (line) => {
             selected_option_id: None,
             cancelled: false,
             notes: None,
+            meta: None,
         };
         assert_eq!(
             AcpSessionPort::reply_permission(&session2, &bad)
@@ -1415,11 +1550,17 @@ rl.on("line", (line) => {{
       }}
     }}) + "\n");
   }} else if (msg.method === "session/load") {{
-    const code = mode === "not_found" ? -32001 : -32603;
+    const cases = {{
+      not_found: {{ code: -32001, message: "session missing" }},
+      resource_not_found_session: {{ code: -32002, message: "Session not found: missing-sid" }},
+      resource_not_found_file: {{ code: -32002, message: "Resource not found: /missing/file" }},
+      internal: {{ code: -32603, message: "transient internal error" }}
+    }};
+    const err = cases[mode] || cases.internal;
     process.stdout.write(JSON.stringify({{
       jsonrpc: "2.0",
       id: msg.id,
-      error: {{ code, message: mode === "not_found" ? "session missing" : "transient internal error" }}
+      error: err
     }}) + "\n");
   }} else if (msg.method === "session/new") {{
     process.stdout.write(JSON.stringify({{
@@ -1521,6 +1662,45 @@ rl.on("line", (line) => {{
             !calls3.lines().any(|l| l == "session/new"),
             "strict resume must never call session/new on -32001: calls={calls3:?}"
         );
+
+        let mut s4 = AcpSpawnSpec {
+            adapter_id: "custom:a04".into(),
+            command: PathBuf::from("node"),
+            args: vec![script.to_string_lossy().into_owned()],
+            cwd: temp.path().to_path_buf(),
+            env: BTreeMap::from([("LOAD_ERR_MODE".into(), "resource_not_found_session".into())]),
+            mcp_mounts: Vec::new(),
+            resume_session_id: Some("missing-sid".into()),
+            session_config: None,
+        };
+        let has_new = || {
+            fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .contains("session/new")
+        };
+        fs::write(&log_path, "").unwrap();
+        let (tx4, _rx4) = std::sync::mpsc::channel();
+        let e4 = launcher
+            .launch_session_strict_resume(&s4, Arc::new(ChannelEventSink(tx4)))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(e4.acp_failure(), Some(AcpFailure::SessionNotFound { session_id, .. }) if session_id == "missing-sid")
+                && !has_new()
+        );
+
+        s4.env
+            .insert("LOAD_ERR_MODE".into(), "resource_not_found_file".into());
+        fs::write(&log_path, "").unwrap();
+        let (tx5, _rx5) = std::sync::mpsc::channel();
+        let e5 = StdioAcpSession::spawn(
+            &s4,
+            Arc::new(ChannelEventSink(tx5)),
+            Duration::from_secs(10),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(e5, AcpFailure::AgentRpc { code: -32002, .. }) && !has_new());
     }
 
     #[test]

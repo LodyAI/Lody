@@ -10,7 +10,6 @@ import {
   decodeMachineSharingOuterCbor,
   encodeMachineSharingCbor,
   encodeMachineSharingOuterCbor,
-  MACHINE_SHARING_OUTER_MAX_BYTES,
 } from './foundation/cbor';
 import {
   CONTENT_OVERHEAD_BYTES,
@@ -93,7 +92,6 @@ const policies = new WeakMap<
   { policy: MachineSharingPolicy; ledger: LedgerView }
 >();
 const domain = () => new TextEncoder().encode('lody-e2ee/machine-sharing/v4\0');
-const MAX_POLICY_FRAME_BYTES = MACHINE_SHARING_OUTER_MAX_BYTES + CONTENT_OVERHEAD_BYTES;
 const fail = (code: string) => Result.fail(new ContentError({ code }));
 const mapped = <A, E>(value: Result.Result<A, E>, code = 'invalid-policy') =>
   Result.mapError(value, () => new ContentError({ code }));
@@ -113,7 +111,7 @@ const compareBytes = (a: Uint8Array, b: Uint8Array): number => {
 };
 function projectSet(projects: readonly string[]) {
   return Result.gen(function* () {
-    if (!Array.isArray(projects) || projects.length > 4096) return yield* fail('invalid-policy');
+    if (!Array.isArray(projects)) return yield* fail('invalid-policy');
     const rows: { text: string; bytes: Uint8Array }[] = [];
     for (const text of projects) {
       const bytes = yield* identity(text);
@@ -127,7 +125,7 @@ function projectSet(projects: readonly string[]) {
 }
 function sessionSet(sessions: MachineSharingState['sessions']) {
   return Result.gen(function* () {
-    if (!Array.isArray(sessions) || sessions.length > 4096) return yield* fail('invalid-policy');
+    if (!Array.isArray(sessions)) return yield* fail('invalid-policy');
     const rows: { text: string; bytes: Uint8Array; audience: 0 | Uint8Array; sortKey: string }[] =
       [];
     for (const row of sessions) {
@@ -375,9 +373,7 @@ export function machineSharingContentScope(
 }
 /** Digest exact original frame bytes for server CAS and local high-water pins; hashing alone proves no authority. */
 export function machineSharingDigest(frame: Uint8Array): Result.Result<string, ContentError> {
-  return frame instanceof Uint8Array &&
-    frame.length >= CONTENT_OVERHEAD_BYTES &&
-    frame.length <= MAX_POLICY_FRAME_BYTES
+  return frame instanceof Uint8Array && frame.length >= CONTENT_OVERHEAD_BYTES
     ? Result.succeed(keyId(sha256(frame)))
     : fail('invalid-policy-frame');
 }

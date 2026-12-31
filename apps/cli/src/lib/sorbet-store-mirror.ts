@@ -3,7 +3,6 @@
  * a client without Machine RPC can draw its Providers.
  */
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { openSorbetControl, type CustomProviderDefinition } from '@sorbetai/control';
 import '@/agent/sorbet-oauth-flows';
 import type {
@@ -12,9 +11,9 @@ import type {
   SorbetMirrorProvider,
   SorbetStoreMirror,
 } from '@lody/shared';
-import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 
 import type { LoroDocumentManager } from '@/lib/loro/doc';
+import { getSorbetDataDirectory } from './sorbet-data-directory';
 
 /**
  * How often a running daemon re-reads a store nothing asked about. Combined with
@@ -23,11 +22,6 @@ import type { LoroDocumentManager } from '@/lib/loro/doc';
  */
 export const SORBET_STORE_MIRROR_INTERVAL_MS = 5 * 60_000;
 
-/** The Sorbet data directory this daemon's store lives in; machine-wide, like the store. */
-export function getSorbetDataDirectory(): string {
-  return join(getLodyDataDir(), 'sorbet');
-}
-
 /** A stored endpoint as the mirror row carries it; curated model fields stay Sorbet's. */
 export function toSorbetMirrorProvider(provider: CustomProviderDefinition): SorbetMirrorProvider {
   return {
@@ -35,6 +29,9 @@ export function toSorbetMirrorProvider(provider: CustomProviderDefinition): Sorb
     name: provider.name,
     protocol: provider.protocol,
     baseUrl: provider.baseUrl,
+    ...(provider.authMode !== undefined ? { authMode: provider.authMode } : {}),
+    ...(provider.kind !== undefined ? { kind: provider.kind } : {}),
+    ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
     models: provider.models.map((model) => ({
       id: model.id,
       ...(model.name ? { name: model.name } : {}),
@@ -47,11 +44,14 @@ export function toSorbetMirrorProvider(provider: CustomProviderDefinition): Sorb
  * handle so a single read cannot interleave a Provider list with a catalog that
  * already includes a Provider it does not (or the other way round).
  */
-async function readSorbetStore(
-  dataDirectory: string,
+export async function readSorbetStore(
+  dataDirectory?: string,
   signal?: AbortSignal
 ): Promise<SorbetStoreMirror> {
-  const control = await openSorbetControl({ dataDirectory, signal });
+  const control = await openSorbetControl({
+    ...(dataDirectory !== undefined ? { dataDirectory } : {}),
+    signal,
+  });
   try {
     const credentials = await control.credentials.list({ signal });
     const providers = await control.providers.listCustom({ signal });
@@ -94,7 +94,8 @@ export function createSorbetStoreMirror(options: SorbetStoreMirrorOptions) {
     if (!existsSync(dataDirectory)) return false;
     let mirror: SorbetStoreMirror;
     try {
-      mirror = await readSorbetStore(dataDirectory, signal);
+      // Omit an explicit path for the real store: Sorbet resolves its own data directory.
+      mirror = await readSorbetStore(options.dataDirectory, signal);
     } catch (error) {
       options.logger?.warn(`Sorbet store mirror failed to read: ${String(error)}`);
       return false;
@@ -120,15 +121,62 @@ export function startSorbetStoreMirrorLoop(
   options: SorbetStoreMirrorOptions
 ): SorbetStoreMirrorLoop {
   const run = createSorbetStoreMirror(options);
-  let inFlight: Promise<boolean> | null = null;
+  type RefreshBatch = {
+    readStarted: boolean;
+    promise: Promise<boolean>;
+    resolve: (changed: boolean) => void;
+    reject: (error: unknown) => void;
+  };
+  let activeBatch: RefreshBatch | null = null;
+  let queuedBatch: RefreshBatch | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
 
-  const refresh = (): Promise<boolean> => {
-    if (inFlight) return inFlight;
-    inFlight = run().finally(() => {
-      inFlight = null;
+  const createBatch = (): RefreshBatch => {
+    let resolve!: (changed: boolean) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<boolean>((res, rej) => {
+      resolve = res;
+      reject = rej;
     });
-    return inFlight;
+    return { readStarted: false, promise, resolve, reject };
+  };
+
+  const pump = (initial: RefreshBatch): void => {
+    let current: RefreshBatch | null = initial;
+    activeBatch = initial;
+    void (async () => {
+      while (current) {
+        activeBatch = current;
+        // Coalesce same-tick callers before the store read actually starts; any
+        // caller arriving after `readStarted = true` gets a fresh post-mutation read.
+        await Promise.resolve();
+        current.readStarted = true;
+        try {
+          current.resolve(await run());
+        } catch (error) {
+          current.reject(error);
+        }
+        current = queuedBatch;
+        queuedBatch = null;
+      }
+    })().finally(() => {
+      activeBatch = null;
+    });
+  };
+
+  const refresh = (): Promise<boolean> => {
+    if (!activeBatch) {
+      const batch = createBatch();
+      pump(batch);
+      return batch.promise;
+    }
+    if (!activeBatch.readStarted) {
+      return activeBatch.promise;
+    }
+    if (!queuedBatch) {
+      queuedBatch = createBatch();
+    }
+    return queuedBatch.promise;
   };
 
   return {

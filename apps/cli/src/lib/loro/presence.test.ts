@@ -202,6 +202,22 @@ describe('presence replica and local-origin contracts', () => {
     }
   });
 
+  it('publishes and refreshes minimal presence for a legacy 32-hex machine ID', () => {
+    const machineId = '0123456789abcdef'.repeat(2) as MachineId;
+    const replica = new PresenceReplica(REMOTE_INSTANCE_ID, { minimal: true });
+    try {
+      replica.setMachineOnline(machineId, 0);
+      const readMachine = (now: number) =>
+        findFreshMachinePresenceState(replica.getPresenceStates(), machineId, now);
+      expect(readMachine(0)?.updatedAt).toBe(0);
+
+      replica.heartbeat(LODY_PRESENCE_HEARTBEAT_MS);
+      expect(readMachine(LODY_PRESENCE_HEARTBEAT_MS)?.updatedAt).toBe(LODY_PRESENCE_HEARTBEAT_MS);
+    } finally {
+      replica.destroy();
+    }
+  });
+
   it('discards invalid IDs throughout publish, heartbeat and clear without wire bytes', () => {
     for (const instance of [
       REMOTE_INSTANCE_ID,
@@ -212,6 +228,9 @@ describe('presence replica and local-origin contracts', () => {
       const detach = replica.store.subscribeLocalUpdates((bytes) => wire.push(bytes));
       try {
         replica.setMachineOnline('private machine /path' as MachineId, 100);
+        for (const invalid of ['a'.repeat(31), 'a'.repeat(33), 'A'.repeat(32), 'g'.repeat(32)]) {
+          replica.setMachineOnline(invalid as MachineId, 100);
+        }
         for (const sessionId of [
           'private session /path',
           '1790000000000-privateroadmap',
@@ -550,6 +569,41 @@ describe('native workspace presence ownership', () => {
           })
         );
       })
+  );
+
+  effectIt.effect('reports a clone only while its heartbeat keeps advancing', () =>
+    Effect.gen(function* () {
+      const fixture = yield* nativeFixture();
+      const room = yield* readyNative(fixture);
+      fixture.owner.replica.setMachineOnline(MACHINE_ID, 10);
+      const receive = (instanceId: string, updatedAt: number) => {
+        // Written directly: merging two encoded updates orders them by wall clock.
+        room.store.set(`machine:${MACHINE_ID}:${instanceId}`, {
+          kind: 'machine',
+          machineId: MACHINE_ID,
+          instanceId,
+          updatedAt,
+        });
+      };
+      const duplicateStages = () =>
+        fixture.events.flatMap(({ stage }) => (stage.startsWith('duplicate') ? [stage] : []));
+
+      receive('01020304-1111-4222-8333-0102030405aa', 5); // left by a crash
+      receive('01020304-1111-4222-8333-0102030405bb', 5);
+      yield* TestClock.adjust(LODY_PRESENCE_HEARTBEAT_MS * 2);
+      expect(duplicateStages()).toEqual([]);
+
+      receive('01020304-1111-4222-8333-0102030405bb', 6);
+      yield* TestClock.adjust(LODY_PRESENCE_HEARTBEAT_MS);
+      expect(duplicateStages()).toEqual(['duplicate-machine']);
+
+      yield* TestClock.adjust(LODY_PRESENCE_TTL_MS);
+      expect(duplicateStages()).toEqual(['duplicate-machine', 'duplicate-machine-cleared']);
+      yield* Deferred.succeed(room.released, undefined);
+      yield* fixture.owner.stop;
+
+      return undefined;
+    })
   );
 
   effectIt.effect('keeps origin partition and local heartbeat after cloud revoke', () =>

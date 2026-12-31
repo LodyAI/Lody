@@ -2,13 +2,10 @@ use crate::cloud_auth::{
     DaemonStartAuthPreflight, check_daemon_start_auth_preflight, login_with_credential_blocking,
     resolve_cloud_auth_endpoints,
 };
-use crate::cloud_bridge::registration::CloudRegistrationTracker;
 use crate::cloud_bridge::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
 use crate::cloud_config::{CloudCredentials, CloudEnvConfig, CloudSessionConfig};
-use crate::cloud_monitor::CloudMachineMonitor;
 use crate::convex_client::ConvexAsyncClient;
 use crate::loro_streams::StreamsHttpClient;
-use crate::roost_transport::RoostTransportCoordinator;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -35,8 +32,18 @@ use tokio_util::sync::CancellationToken;
 struct TrackingSyncPort {
     claims: Mutex<BTreeSet<String>>,
     registered_machines: Mutex<Vec<(String, String)>>,
-    exported_rooms: Mutex<Vec<(String, String)>>,
-    imported_rooms: Mutex<Vec<(String, String)>>,
+    rooms: crate::fake_rooms::FakeRooms,
+}
+
+impl TrackingSyncPort {
+    /// The Today document was fetched from and sent to the cloud.
+    fn assert_today_synced(&self, workspace_id: &str, doc_id: &str) {
+        let doc_id = doc_id.to_string();
+        let today = (workspace_id.to_string(), DataPlaneRoom::Doc { doc_id });
+        let log = self.rooms.log();
+        assert!(log.pulled.contains(&today), "{:?}", log.pulled);
+        assert!(log.pushed.contains(&today), "{:?}", log.pushed);
+    }
 }
 
 impl DataPlaneSyncPort for TrackingSyncPort {
@@ -55,38 +62,20 @@ impl DataPlaneSyncPort for TrackingSyncPort {
     }
     fn export_room_delta(
         &self,
-        workspace_id: &WorkspaceId,
-        room: &DataPlaneRoom,
-        _have_version: Option<&str>,
+        _: &WorkspaceId,
+        _: &DataPlaneRoom,
+        _: Option<&str>,
     ) -> PortResult<DataPlaneSyncResult> {
-        let label = format!("{room:?}");
-        self.exported_rooms
-            .lock()
-            .push((workspace_id.0.clone(), label));
-        let payload = match room {
-            DataPlaneRoom::Doc { doc_id } if doc_id.starts_with("today-") => {
-                Some(DataPlaneDelta::DocUpdate {
-                    data_base64: "AQID".to_string(),
-                })
-            }
-            _ => None,
-        };
-        Ok(DataPlaneSyncResult {
-            payload,
-            server_version: Some("1".to_string()),
-        })
+        unreachable!("the engine moves the data")
     }
 
     fn import_room_delta(
         &self,
-        workspace_id: &WorkspaceId,
-        room: &DataPlaneRoom,
-        _delta: DataPlaneDelta,
+        _: &WorkspaceId,
+        _: &DataPlaneRoom,
+        _: DataPlaneDelta,
     ) -> PortResult<Option<String>> {
-        self.imported_rooms
-            .lock()
-            .push((workspace_id.0.clone(), format!("{room:?}")));
-        Ok(None)
+        unreachable!("the engine moves the data")
     }
 
     fn register_local_machine(
@@ -159,11 +148,8 @@ struct FakeCloudState {
     registered: Mutex<BTreeSet<(String, String)>>,
     presence_attempts: Mutex<Vec<String>>,
     presence_posts: Mutex<Vec<String>>,
-    ds_gets: Mutex<Vec<String>>,
-    ds_posts: Mutex<Vec<String>>,
     pending_rpc_requests: Mutex<BTreeMap<String, Vec<u8>>>,
     rpc_responses: Mutex<Vec<Value>>,
-    today_payloads: Mutex<BTreeMap<String, Vec<u8>>>,
     validate_unavailable: AtomicBool,
     exchange_requests: Mutex<Vec<Value>>,
 }
@@ -370,7 +356,6 @@ async fn fake_ds_get(
     AxumPath(tail): AxumPath<String>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    st.ds_gets.lock().push(tail.clone());
     if tail.contains("rpc:req") {
         let matched_key = st
             .pending_rpc_requests
@@ -401,17 +386,10 @@ async fn fake_ds_get(
                 .into_response();
         }
     }
-    let body = st
-        .today_payloads
-        .lock()
-        .iter()
-        .find(|(k, _)| tail.contains(k.as_str()))
-        .map(|(_, v)| v.clone())
-        .unwrap_or_default();
     (
         StatusCode::OK,
         [("stream-next-offset", "1"), ("stream-up-to-date", "true")],
-        body,
+        Vec::<u8>::new(),
     )
         .into_response()
 }
@@ -450,7 +428,6 @@ async fn fake_ds_post(
         {
             st.rpc_responses.lock().push(val);
         }
-        st.ds_posts.lock().push(tail);
     }
     (StatusCode::NO_CONTENT, Vec::<u8>::new()).into_response()
 }
@@ -535,99 +512,58 @@ fn make_coordinator_with_clock(
     };
     let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).unwrap());
     let streams = StreamsHttpClient::new(&cfg.network).unwrap();
+    let rooms = sync_port.rooms.clone();
     let clock: Arc<dyn ClockPort> = clock;
     let root_cancel = CancellationToken::new();
-    let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-    let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-    let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
-    let roost = Arc::new(
-        RoostTransportCoordinator::new(
-            Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
-            Arc::clone(&clock) as Arc<dyn ClockPort>,
-            Arc::new(|_, _| {}),
-            Arc::new(NoopPushSink),
-            streams.clone(),
-            &cfg.network,
-            Arc::clone(&convex),
-            "m_reg".to_string(),
-        )
-        .unwrap(),
-    );
     let coord = Arc::new(CloudCoordinator {
-        ctx: RemoteSyncContext {
-            host_type: lody_ports::MachineHostType::User,
-            session_control: Some(Arc::new(|_, uid, method, params| {
-                Ok(json!([uid, method, params]))
-            })),
-            preview_control: None,
-            provider_check: None,
-            code_collab_rpc: None,
-            code_collab_streams_auth: None,
-            data_dir: data_dir.to_path_buf(),
-            machine_id: "m_reg".to_string(),
-            default_machine_name: "RegBox".to_string(),
-            cli_version: "0.1.0-test".to_string(),
-            os: "macos".to_string(),
-            bootstrap: RemoteCatalogBootstrap {
-                user_id: "u_reg".to_string(),
-                machine_name: Some("RegBox".to_string()),
-                workspaces: workspaces
-                    .iter()
-                    .map(|ws| RemoteCatalogWorkspace {
-                        workspace_id: (*ws).to_string(),
-                        name: (*ws).to_string(),
-                        slug: (*ws).to_string(),
-                        role: "owner".to_string(),
-                    })
-                    .collect(),
-            },
-            sync_port,
-            local_push_sink: Arc::new(NoopPushSink),
-            room_changed_notifier: Arc::new(|_, _| {}),
-            machine_monitor_sampler: None,
-            clock,
-            ids: Arc::new(SequentialIdGenerator::new(1)),
-        },
-        session: CloudSessionRuntime::new(convex, cfg, Some(env), None, data_dir.to_path_buf()),
-        streams,
-        roost,
-        monitor: CloudMachineMonitor::new(
-            "m_reg".to_string(),
-            None,
-            Arc::new(VirtualClock::new(1_760_000_000_000)),
-            StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap(),
-        ),
-        presence_instance_id: "pres-1".to_string(),
-        root_cancel: root_cancel.clone(),
-        auth_revoked: Arc::new(AtomicBool::new(false)),
-        e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
         cloud_user_id: Mutex::new("u_reg".to_string()),
-        workspace_links: Mutex::new(BTreeMap::new()),
-        sync_machines: Mutex::new(BTreeMap::new()),
-        rooms: Mutex::new(BTreeMap::new()),
-        synced_schedules: Mutex::new(BTreeSet::new()),
-        room_sync_generations: Mutex::new(BTreeMap::new()),
-        synced_remote_flocks: Mutex::new(BTreeSet::new()),
-        session_watchers: Mutex::new(BTreeMap::new()),
-        pending_offline_rooms: Mutex::new(BTreeMap::new()),
-        retained_observers: Mutex::new(BTreeMap::new()),
-        bootstrap_inflight: Mutex::new(BTreeSet::new()),
         known_cloud_workspaces: Mutex::new(
             workspaces
                 .iter()
                 .map(|ws| ((*ws).to_string(), "owner".to_string()))
                 .collect(),
         ),
-        e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
-        active_session_presence: Mutex::new(BTreeMap::new()),
-        presence_states: Mutex::new(BTreeMap::new()),
-        registration: CloudRegistrationTracker::default(),
-        registration_wakeup_tx,
-        _registration_wakeup_rx,
-        catalog_wakeup_tx,
-        _catalog_wakeup_rx,
-        link_ready_tx,
-        _link_ready_rx,
+        ..CloudCoordinator::new(
+            RemoteSyncContext {
+                host_type: lody_ports::MachineHostType::User,
+                session_control: Some(Arc::new(|_, uid, method, params| {
+                    Ok(json!([uid, method, params]))
+                })),
+                on_workspace_access_revoked: None,
+                preview_control: None,
+                provider_check: None,
+                code_collab_rpc: None,
+                code_collab_streams_auth: None,
+                data_dir: data_dir.to_path_buf(),
+                machine_id: "m_reg".to_string(),
+                default_machine_name: "RegBox".to_string(),
+                cli_version: "0.1.0-test".to_string(),
+                os: "macos".to_string(),
+                bootstrap: RemoteCatalogBootstrap {
+                    user_id: "u_reg".to_string(),
+                    machine_name: Some("RegBox".to_string()),
+                    workspaces: workspaces
+                        .iter()
+                        .map(|ws| RemoteCatalogWorkspace {
+                            workspace_id: (*ws).to_string(),
+                            name: (*ws).to_string(),
+                            slug: (*ws).to_string(),
+                            role: "owner".to_string(),
+                        })
+                        .collect(),
+                },
+                sync_port,
+                local_push_sink: Arc::new(NoopPushSink),
+                room_changed_notifier: Arc::new(|_, _| {}),
+                machine_monitor_sampler: None,
+                clock,
+                ids: Arc::new(SequentialIdGenerator::new(1)),
+            },
+            CloudSessionRuntime::new(convex, cfg, Some(env), None, data_dir.to_path_buf()),
+            streams,
+            Arc::new(rooms),
+            root_cancel.clone(),
+        )
     });
     let handle = Arc::new(CloudSyncHandle {
         coordinator: Arc::clone(&coord),
@@ -781,10 +717,6 @@ async fn single_workspace_upsert_500_unregistered_still_syncs_today_and_recovers
     st.upsert_server_error_workspaces
         .lock()
         .insert("ws_single".to_string());
-    st.today_payloads.lock().insert(
-        "ws_single:td:u_reg:2026-12-15".to_string(),
-        vec![9_u8, 8, 7],
-    );
     let base_url = spawn_fake_cloud(Arc::clone(&st)).await;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -845,30 +777,7 @@ async fn single_workspace_upsert_500_unregistered_still_syncs_today_and_recovers
     .await
     .unwrap();
 
-    assert!(
-        st.ds_gets
-            .lock()
-            .iter()
-            .any(|p| p.contains("ws_single:td:u_reg:2026-12-15")),
-        "expected Today GET stream sync during degraded registration: {:?}",
-        *st.ds_gets.lock()
-    );
-    assert!(
-        st.ds_posts
-            .lock()
-            .iter()
-            .any(|p| p.contains("ws_single:td:u_reg:2026-12-15")),
-        "expected Today POST stream flush during degraded registration: {:?}",
-        *st.ds_posts.lock()
-    );
-    assert!(
-        sync_port
-            .imported_rooms
-            .lock()
-            .iter()
-            .any(|(ws, r)| ws == "ws_single" && r.contains("today-u_reg-2026-12-15")),
-        "expected Today CRDT import while unregistered"
-    );
+    sync_port.assert_today_synced("ws_single", "today-u_reg-2026-12-15");
     assert!(
         st.presence_posts.lock().is_empty(),
         "Today sync must not trigger machine presence POST while unregistered"
@@ -1239,9 +1148,6 @@ async fn presence_initial_failure_degraded_retry_recovery_and_sustained_failure_
     st.presence_error_workspaces
         .lock()
         .insert("ws_pres".to_string());
-    st.today_payloads
-        .lock()
-        .insert("ws_pres:td:u_reg:2026-12-16".to_string(), vec![1_u8, 2, 3]);
     let base_url = spawn_fake_cloud(Arc::clone(&st)).await;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1317,18 +1223,7 @@ async fn presence_initial_failure_degraded_retry_recovery_and_sustained_failure_
     })
     .await
     .unwrap();
-    assert!(
-        st.ds_gets
-            .lock()
-            .iter()
-            .any(|p| p.contains("ws_pres:td:u_reg:2026-12-16"))
-    );
-    assert!(
-        st.ds_posts
-            .lock()
-            .iter()
-            .any(|p| p.contains("ws_pres:td:u_reg:2026-12-16"))
-    );
+    sync_port.assert_today_synced("ws_pres", "today-u_reg-2026-12-16");
 
     let rpc_req = serde_json::to_vec(&json!({
         "jsonrpc": "2.0",
@@ -1794,98 +1689,56 @@ async fn dual_domain_site_auth_convex_registration_and_selfhost_compatibility() 
     let convex_client = Arc::new(ConvexAsyncClient::new(session_cfg.clone()).unwrap());
     let streams = StreamsHttpClient::new(&session_cfg.network).unwrap();
     let clock_arc: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
-    let roost = Arc::new(
-        RoostTransportCoordinator::new(
-            Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
-            Arc::clone(&clock_arc),
-            Arc::new(|_, _| {}),
-            Arc::new(NoopPushSink),
-            streams.clone(),
-            &session_cfg.network,
-            Arc::clone(&convex_client),
-            "m-dual-1".to_string(),
-        )
-        .unwrap(),
-    );
     let (coord, handle) = {
         let root_cancel = CancellationToken::new();
-        let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-        let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-        let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
         let coord = Arc::new(CloudCoordinator {
-            ctx: RemoteSyncContext {
-                host_type: lody_ports::MachineHostType::User,
-                session_control: None,
-                preview_control: None,
-                provider_check: None,
-                code_collab_rpc: None,
-                code_collab_streams_auth: None,
-                data_dir: dual_tmp.path().to_path_buf(),
-                machine_id: "m-dual-1".to_string(),
-                default_machine_name: "DualHost".to_string(),
-                cli_version: "0.1.0-test".to_string(),
-                os: "macos".to_string(),
-                bootstrap: RemoteCatalogBootstrap {
-                    user_id: "u_dual_site".to_string(),
-                    machine_name: Some("DualHost".to_string()),
-                    workspaces: vec![RemoteCatalogWorkspace {
-                        workspace_id: "ws_dual".to_string(),
-                        name: "Dual".to_string(),
-                        slug: "dual".to_string(),
-                        role: "owner".to_string(),
-                    }],
-                },
-                sync_port: Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
-                local_push_sink: Arc::new(NoopPushSink),
-                room_changed_notifier: Arc::new(|_, _| {}),
-                machine_monitor_sampler: None,
-                clock: Arc::clone(&clock_arc),
-                ids: Arc::new(SequentialIdGenerator::new(1)),
-            },
-            session: CloudSessionRuntime::new(
-                convex_client,
-                session_cfg,
-                Some(dual_env.clone()),
-                None,
-                dual_tmp.path().to_path_buf(),
-            ),
-            streams,
-            roost,
-            monitor: CloudMachineMonitor::new(
-                "m-dual-1".to_string(),
-                None,
-                Arc::new(VirtualClock::new(1_760_000_000_000)),
-                StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap(),
-            ),
-            presence_instance_id: "pres-dual".to_string(),
-            root_cancel: root_cancel.clone(),
-            auth_revoked: Arc::new(AtomicBool::new(false)),
-            e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
             cloud_user_id: Mutex::new("u_dual_site".to_string()),
-            workspace_links: Mutex::new(BTreeMap::new()),
-            sync_machines: Mutex::new(BTreeMap::new()),
-            rooms: Mutex::new(BTreeMap::new()),
-            synced_schedules: Mutex::new(BTreeSet::new()),
-            room_sync_generations: Mutex::new(BTreeMap::new()),
-            synced_remote_flocks: Mutex::new(BTreeSet::new()),
-            session_watchers: Mutex::new(BTreeMap::new()),
-            pending_offline_rooms: Mutex::new(BTreeMap::new()),
-            retained_observers: Mutex::new(BTreeMap::new()),
-            bootstrap_inflight: Mutex::new(BTreeSet::new()),
             known_cloud_workspaces: Mutex::new(BTreeMap::from([(
                 "ws_dual".to_string(),
                 "owner".to_string(),
             )])),
-            e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
-            active_session_presence: Mutex::new(BTreeMap::new()),
-            presence_states: Mutex::new(BTreeMap::new()),
-            registration: CloudRegistrationTracker::default(),
-            registration_wakeup_tx,
-            _registration_wakeup_rx,
-            catalog_wakeup_tx,
-            _catalog_wakeup_rx,
-            link_ready_tx,
-            _link_ready_rx,
+            ..CloudCoordinator::new(
+                RemoteSyncContext {
+                    host_type: lody_ports::MachineHostType::User,
+                    session_control: None,
+                    on_workspace_access_revoked: None,
+                    preview_control: None,
+                    provider_check: None,
+                    code_collab_rpc: None,
+                    code_collab_streams_auth: None,
+                    data_dir: dual_tmp.path().to_path_buf(),
+                    machine_id: "m-dual-1".to_string(),
+                    default_machine_name: "DualHost".to_string(),
+                    cli_version: "0.1.0-test".to_string(),
+                    os: "macos".to_string(),
+                    bootstrap: RemoteCatalogBootstrap {
+                        user_id: "u_dual_site".to_string(),
+                        machine_name: Some("DualHost".to_string()),
+                        workspaces: vec![RemoteCatalogWorkspace {
+                            workspace_id: "ws_dual".to_string(),
+                            name: "Dual".to_string(),
+                            slug: "dual".to_string(),
+                            role: "owner".to_string(),
+                        }],
+                    },
+                    sync_port: Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+                    local_push_sink: Arc::new(NoopPushSink),
+                    room_changed_notifier: Arc::new(|_, _| {}),
+                    machine_monitor_sampler: None,
+                    clock: Arc::clone(&clock_arc),
+                    ids: Arc::new(SequentialIdGenerator::new(1)),
+                },
+                CloudSessionRuntime::new(
+                    convex_client,
+                    session_cfg,
+                    Some(dual_env.clone()),
+                    None,
+                    dual_tmp.path().to_path_buf(),
+                ),
+                streams,
+                Arc::new(crate::fake_rooms::FakeRooms::default()),
+                root_cancel.clone(),
+            )
         });
         let handle = Arc::new(CloudSyncHandle {
             coordinator: Arc::clone(&coord),
@@ -1982,8 +1835,8 @@ async fn dual_domain_site_auth_convex_registration_and_selfhost_compatibility() 
 async fn sync_bridge_live_reauth_refreshes_backend_port_and_attachment_client_after_500_upsert() {
     use crate::cloud_bridge::CloudSyncBridge;
     use lody_ports::{
-        MachineAccessCheck, MachineAccessDecision, MachineId, RemoteSyncBridge, SessionId,
-        UploadedSessionFile, UserId,
+        MachineAccessCheck, MachineAccessDecision, MachineId, SessionId, UploadedSessionFile,
+        UserId,
     };
 
     let tmp = tempfile::tempdir().unwrap();
@@ -2251,9 +2104,11 @@ async fn sync_bridge_live_reauth_refreshes_backend_port_and_attachment_client_af
 
     let sync_port = Arc::new(TrackingSyncPort::default());
     let handle = bridge
+        .with_rooms(Arc::new(crate::fake_rooms::FakeRooms::default()))
         .start(RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -2489,91 +2344,49 @@ async fn upsert_machine_registration_with_reload_recovers_from_500_when_credenti
     let streams = StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap();
     let sync_port = Arc::new(TrackingSyncPort::default());
     let clock_arc: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
-    let roost = Arc::new(
-        RoostTransportCoordinator::new(
-            Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
-            Arc::clone(&clock_arc),
-            Arc::new(|_, _| {}),
-            Arc::new(NoopPushSink),
-            streams.clone(),
-            &BackendNetworkPolicy::default(),
-            Arc::clone(&convex),
-            machine_id.to_string(),
-        )
-        .unwrap(),
-    );
-    let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-    let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-    let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
 
     let coord = CloudCoordinator {
-        ctx: RemoteSyncContext {
-            host_type: lody_ports::MachineHostType::User,
-            session_control: None,
-            preview_control: None,
-            provider_check: None,
-            code_collab_rpc: None,
-            code_collab_streams_auth: None,
-            data_dir: tmp.path().to_path_buf(),
-            machine_id: machine_id.to_string(),
-            default_machine_name: "Host".to_string(),
-            cli_version: "0.1.0-test".to_string(),
-            os: "macos".to_string(),
-            bootstrap: RemoteCatalogBootstrap {
-                user_id: user_id.to_string(),
-                machine_name: Some("Host".to_string()),
-                workspaces: vec![RemoteCatalogWorkspace {
-                    workspace_id: "ws_1".to_string(),
-                    name: "One".to_string(),
-                    slug: "one".to_string(),
-                    role: "owner".to_string(),
-                }],
-            },
-            sync_port,
-            local_push_sink: Arc::new(NoopPushSink),
-            room_changed_notifier: Arc::new(|_, _| {}),
-            machine_monitor_sampler: None,
-            clock: Arc::clone(&clock_arc),
-            ids: Arc::new(SequentialIdGenerator::new(1)),
-        },
-        session: CloudSessionRuntime::new(convex, cfg, Some(env), None, tmp.path().to_path_buf()),
-        streams,
-        roost,
-        monitor: CloudMachineMonitor::new(
-            machine_id.to_string(),
-            None,
-            Arc::clone(&clock_arc),
-            StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap(),
-        ),
-        presence_instance_id: "pres-500".to_string(),
-        root_cancel: CancellationToken::new(),
-        auth_revoked: Arc::new(AtomicBool::new(false)),
-        e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
         cloud_user_id: Mutex::new(user_id.to_string()),
-        workspace_links: Mutex::new(BTreeMap::new()),
-        sync_machines: Mutex::new(BTreeMap::new()),
-        rooms: Mutex::new(BTreeMap::new()),
-        synced_schedules: Mutex::new(BTreeSet::new()),
-        room_sync_generations: Mutex::new(BTreeMap::new()),
-        synced_remote_flocks: Mutex::new(BTreeSet::new()),
-        session_watchers: Mutex::new(BTreeMap::new()),
-        pending_offline_rooms: Mutex::new(BTreeMap::new()),
-        retained_observers: Mutex::new(BTreeMap::new()),
-        bootstrap_inflight: Mutex::new(BTreeSet::new()),
         known_cloud_workspaces: Mutex::new(BTreeMap::from([(
             "ws_1".to_string(),
             "owner".to_string(),
         )])),
-        e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
-        active_session_presence: Mutex::new(BTreeMap::new()),
-        presence_states: Mutex::new(BTreeMap::new()),
-        registration: CloudRegistrationTracker::default(),
-        registration_wakeup_tx,
-        _registration_wakeup_rx,
-        catalog_wakeup_tx,
-        _catalog_wakeup_rx,
-        link_ready_tx,
-        _link_ready_rx,
+        ..CloudCoordinator::new(
+            RemoteSyncContext {
+                host_type: lody_ports::MachineHostType::User,
+                session_control: None,
+                on_workspace_access_revoked: None,
+                preview_control: None,
+                provider_check: None,
+                code_collab_rpc: None,
+                code_collab_streams_auth: None,
+                data_dir: tmp.path().to_path_buf(),
+                machine_id: machine_id.to_string(),
+                default_machine_name: "Host".to_string(),
+                cli_version: "0.1.0-test".to_string(),
+                os: "macos".to_string(),
+                bootstrap: RemoteCatalogBootstrap {
+                    user_id: user_id.to_string(),
+                    machine_name: Some("Host".to_string()),
+                    workspaces: vec![RemoteCatalogWorkspace {
+                        workspace_id: "ws_1".to_string(),
+                        name: "One".to_string(),
+                        slug: "one".to_string(),
+                        role: "owner".to_string(),
+                    }],
+                },
+                sync_port,
+                local_push_sink: Arc::new(NoopPushSink),
+                room_changed_notifier: Arc::new(|_, _| {}),
+                machine_monitor_sampler: None,
+                clock: Arc::clone(&clock_arc),
+                ids: Arc::new(SequentialIdGenerator::new(1)),
+            },
+            CloudSessionRuntime::new(convex, cfg, Some(env), None, tmp.path().to_path_buf()),
+            streams,
+            Arc::new(crate::fake_rooms::FakeRooms::default()),
+            CancellationToken::new(),
+        )
     };
 
     coord
@@ -2599,17 +2412,27 @@ async fn ordinary_controls_bind_caller_target_and_turn_before_durable_claim() {
     let (coord, _handle) = make_coordinator(&origin, tmp.path(), "test", &["ws"], Arc::default());
     assert!(coord.try_bootstrap_workspace_once("ws").await.unwrap());
     let link = coord.workspace_links.lock()["ws"].clone();
-    for (index, method) in ["session/cancel", "session/steer", "session/withdraw-input"]
-        .iter()
-        .enumerate()
+    for (index, method) in [
+        "session/cancel",
+        "session/steer",
+        "session/withdraw-input",
+        "session/terminate",
+        "session/edit-and-resend",
+    ]
+    .iter()
+    .enumerate()
     {
         let params = match index {
             0 => json!({"sessionId":"target","turnId":"current"}),
             1 => {
                 json!({"sessionId":"target","expectedTurnId":"current","userTurnId":"next","userId":"u_reg","timestamp":"time","inputConfig":{"prompt":"new"}})
             }
-            _ => {
+            2 => {
                 json!({"sessionId":"target","userTurnId":"queued","userId":"u_reg","requesterSessionId":"author"})
+            }
+            3 => json!({"sessionId":"target"}),
+            _ => {
+                json!({"sessionId":"target","expectedUserTurnId":"current","replacementUserTurnId":"next","requestedByUserId":"u_reg","timestamp":"time","inputConfig":{"prompt":"new"}})
             }
         };
         let mut req = json!({"id":format!("rpc-{index}"),"workspaceId":"ws","machineId":"m_reg","method":method,"expiresAt":1_760_000_030_000u64,"replyTo":"ws:rpc:res:a","params":params});
@@ -2654,6 +2477,14 @@ async fn ordinary_controls_bind_caller_target_and_turn_before_durable_claim() {
                 .await
                 .is_none()
         );
+        let mut spoofed_author = plain.clone();
+        spoofed_author["params"]["requestedByUserId"] = json!("other");
+        assert!(
+            coord
+                .run_owner_session_control(&link, &spoofed_author)
+                .await
+                .is_none()
+        );
         let mut foreign = plain.clone();
         foreign["params"]["sessionId"] = json!("author");
         assert!(
@@ -2684,4 +2515,62 @@ async fn ordinary_controls_bind_caller_target_and_turn_before_durable_claim() {
         );
     }
     coord.root_cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_probe_backoff_leaves_capacity_for_other_sessions() {
+    use crate::cloud_bridge::SessionWatcherDemand;
+    use crate::cloud_link::{
+        E2eeWorkspaceAccessProvider, SecretString, TokenSnapshot, WorkspaceStreamMode,
+    };
+    use crate::convex_client::LoroStreamsAuthToken;
+    use lody_ports::PortError;
+
+    struct Throttled(tokio::sync::Notify);
+    #[async_trait::async_trait]
+    impl E2eeWorkspaceAccessProvider for Throttled {
+        fn workspace_stream_mode(&self, _: &str) -> WorkspaceStreamMode {
+            WorkspaceStreamMode::Encrypted
+        }
+        fn allows_remote_pulls(&self, _: &str) -> PortResult<bool> {
+            self.0.notify_one();
+            Err(PortError::retryable("temporary hold", Some(180_000)))
+        }
+        async fn fetch_e2ee_content_streams_token(
+            &self,
+            _: &str,
+        ) -> PortResult<LoroStreamsAuthToken> {
+            unreachable!()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let url = "https://127.0.0.1:1";
+    let (coord, _handle) = make_coordinator(url, tmp.path(), "synthetic", &["ws"], Arc::default());
+    let gate = Arc::new(Throttled(tokio::sync::Notify::new()));
+    *coord.e2ee_provider.write() = Some(gate.clone());
+    let link = coord.get_or_create_workspace_link(
+        "ws",
+        TokenSnapshot {
+            token: SecretString::new("synthetic"),
+            gateway_base_url: url.into(),
+            generation: 1,
+            exp_ms: u64::MAX,
+        },
+    );
+    // The fifth session must reach admission before any of the four retries.
+    for i in 0..5 {
+        coord.request_session_watcher(
+            link.clone(),
+            format!("s{i}"),
+            SessionWatcherDemand::QueueProbe(1),
+        );
+        tokio::time::timeout(Duration::from_secs(1), gate.0.notified())
+            .await
+            .expect("a sleeping retry blocked an independent session");
+    }
+    assert!(link.queue_bootstraps.read().is_empty());
+    assert_eq!(link.queue_pulls.available_permits(), 4);
+    link.shutdown();
+    link.wait_closed().await;
 }

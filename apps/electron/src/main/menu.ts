@@ -9,64 +9,19 @@ import {
   type WindowShortcutMode
 } from './window-shortcuts'
 import type { AppUpdaterService } from './services/app-updater-service'
+import { toSiteLocalePrefix, type SupportedLanguage } from '@lody/shared/language'
 import {
-  normalizeSupportedLanguage,
-  toSiteLocalePrefix,
-  type SupportedLanguage
-} from '@lody/shared/language'
-import en from '../../../../locales/en.json'
+  getAppLanguage,
+  onAppLanguageChange,
+  setAppLanguage,
+  translateAppText,
+  translateMenu
+} from './app-language'
 
 type SupportedLocale = SupportedLanguage
 
-const localeResources: Partial<Record<SupportedLocale, Record<string, string>>> = {
-  en: en as Record<string, string>
-}
-
-const DEFERRED_LOCALE_LOADERS: Record<
-  Exclude<SupportedLocale, 'en'>,
-  () => Promise<{ default: Record<string, string> }>
-> = {
-  zh_CN: () =>
-    import('../../../../locales/zh_CN.json') as Promise<{ default: Record<string, string> }>,
-  zh_Hant: () =>
-    import('../../../../locales/zh_Hant.json') as Promise<{ default: Record<string, string> }>,
-  ja: () => import('../../../../locales/ja.json') as Promise<{ default: Record<string, string> }>,
-  ko: () => import('../../../../locales/ko.json') as Promise<{ default: Record<string, string> }>,
-  es: () => import('../../../../locales/es.json') as Promise<{ default: Record<string, string> }>,
-  fr: () => import('../../../../locales/fr.json') as Promise<{ default: Record<string, string> }>,
-  ru: () => import('../../../../locales/ru.json') as Promise<{ default: Record<string, string> }>
-}
-
-const localeLoadPromises = new Map<SupportedLocale, Promise<void>>()
-
-function ensureMenuLocaleLoaded(locale: SupportedLocale): Promise<void> {
-  if (localeResources[locale]) {
-    return Promise.resolve()
-  }
-  let pending = localeLoadPromises.get(locale)
-  if (!pending) {
-    pending = (async () => {
-      const loader = locale === 'en' ? undefined : DEFERRED_LOCALE_LOADERS[locale]
-      if (!loader) return
-      const mod = await loader()
-      localeResources[locale] = mod.default
-    })()
-    localeLoadPromises.set(locale, pending)
-    pending.catch(() => localeLoadPromises.delete(locale))
-  }
-  return pending
-}
-
-function t(locale: SupportedLocale, key: string, vars?: Record<string, string>): string {
-  const resources = localeResources[locale] ?? localeResources.en!
-  let value = resources[key] ?? localeResources.en![key] ?? key
-  if (vars) {
-    for (const [k, v] of Object.entries(vars)) {
-      value = value.replace(`{{${k}}}`, v)
-    }
-  }
-  return value
-}
+// Menus are drawn in the product language main currently speaks (`app-language.ts`).
+export { translateAppText, translateMenu }
 
 type SetupApplicationMenuOptions = {
   appUpdaterService: AppUpdaterService
@@ -74,8 +29,6 @@ type SetupApplicationMenuOptions = {
   openOrFocusMainWindow: () => BrowserWindow
 }
 
-let currentLocale: SupportedLocale = 'en'
-let latestMenuLocaleRequest = 0
 let menuOptions: SetupApplicationMenuOptions | null = null
 let cachedNormalMenu: Menu | null = null
 let cachedPassthroughMenu: Menu | null = null
@@ -124,44 +77,46 @@ function resolveMenuTargetWindow(window?: Electron.BaseWindow): BrowserWindow | 
   return window instanceof BrowserWindow ? window : BrowserWindow.getFocusedWindow()
 }
 
-const PASSTHROUGH_ROLE_ACTIONS: PassthroughRoleActions = {
-  toggleDevTools: {
-    label: 'Toggle Developer Tools',
-    click: (_item, window) => {
-      resolveMenuTargetWindow(window)?.webContents.toggleDevTools()
-    }
-  },
-  resetZoom: {
-    label: 'Actual Size',
-    click: (_item, window) => {
-      resolveMenuTargetWindow(window)?.webContents.setZoomLevel(0)
-    }
-  },
-  zoomIn: {
-    label: 'Zoom In',
-    click: (_item, window) => {
-      const target = resolveMenuTargetWindow(window)
-      if (target) target.webContents.setZoomLevel(target.webContents.getZoomLevel() + 0.5)
-    }
-  },
-  zoomOut: {
-    label: 'Zoom Out',
-    click: (_item, window) => {
-      const target = resolveMenuTargetWindow(window)
-      if (target) target.webContents.setZoomLevel(target.webContents.getZoomLevel() - 0.5)
-    }
-  },
-  togglefullscreen: {
-    label: 'Toggle Full Screen',
-    click: (_item, window) => {
-      const target = resolveMenuTargetWindow(window)
-      if (target) target.setFullScreen(!target.isFullScreen())
-    }
-  },
-  minimize: {
-    label: 'Minimize',
-    click: (_item, window) => {
-      resolveMenuTargetWindow(window)?.minimize()
+function passthroughRoleActions(): PassthroughRoleActions {
+  return {
+    toggleDevTools: {
+      label: translateAppText('desktop.menu.toggleDevTools'),
+      click: (_item, window) => {
+        resolveMenuTargetWindow(window)?.webContents.toggleDevTools()
+      }
+    },
+    resetZoom: {
+      label: translateAppText('desktop.menu.actualSize'),
+      click: (_item, window) => {
+        resolveMenuTargetWindow(window)?.webContents.setZoomLevel(0)
+      }
+    },
+    zoomIn: {
+      label: translateAppText('desktop.menu.zoomIn'),
+      click: (_item, window) => {
+        const target = resolveMenuTargetWindow(window)
+        if (target) target.webContents.setZoomLevel(target.webContents.getZoomLevel() + 0.5)
+      }
+    },
+    zoomOut: {
+      label: translateAppText('desktop.menu.zoomOut'),
+      click: (_item, window) => {
+        const target = resolveMenuTargetWindow(window)
+        if (target) target.webContents.setZoomLevel(target.webContents.getZoomLevel() - 0.5)
+      }
+    },
+    togglefullscreen: {
+      label: translateAppText('desktop.menu.toggleFullScreen'),
+      click: (_item, window) => {
+        const target = resolveMenuTargetWindow(window)
+        if (target) target.setFullScreen(!target.isFullScreen())
+      }
+    },
+    minimize: {
+      label: translateAppText('desktop.menu.minimize'),
+      click: (_item, window) => {
+        resolveMenuTargetWindow(window)?.minimize()
+      }
     }
   }
 }
@@ -182,12 +137,12 @@ function buildMenuTemplate(
             label: appName,
             submenu: [
               {
-                label: t(locale, 'menu.about', { appName }),
+                label: translateAppText('menu.about', { appName }),
                 click: () => sendMenuAction('about')
               },
               { type: 'separator' as const },
               {
-                label: t(locale, 'menu.settings'),
+                label: translateAppText('menu.settings'),
                 accelerator: 'CmdOrCtrl+,' as const,
                 // Show ⌘, in the menu but don't register the accelerator — the renderer's
                 // command registry owns the binding (so it shows + is rebindable in the
@@ -196,7 +151,7 @@ function buildMenuTemplate(
                 click: () => sendMenuAction('settings')
               },
               {
-                label: t(locale, 'menu.checkForUpdates'),
+                label: translateAppText('menu.checkForUpdates'),
                 click: () => {
                   void appUpdaterService.checkForUpdates()
                   sendMenuAction('check-updates')
@@ -217,20 +172,20 @@ function buildMenuTemplate(
 
     // File menu
     {
-      label: t(locale, 'menu.file'),
+      label: translateAppText('menu.file'),
       submenu: [
         {
-          label: t(locale, 'menu.openProject'),
+          label: translateAppText('menu.openProject'),
           accelerator: 'CmdOrCtrl+O',
           click: () => sendMenuAction('import-project')
         },
         {
-          label: t(locale, 'menu.newSession'),
+          label: translateAppText('menu.newSession'),
           accelerator: 'CmdOrCtrl+N',
           click: () => sendMenuAction('new-session')
         },
         {
-          label: t(locale, 'menu.close'),
+          label: translateAppText('menu.close'),
           accelerator: 'CmdOrCtrl+W',
           click: (_item, targetWindow) => handleCloseFocusedTabOrWindow(targetWindow)
         },
@@ -239,7 +194,7 @@ function buildMenuTemplate(
           : [
               { type: 'separator' as const },
               {
-                label: t(locale, 'menu.settings'),
+                label: translateAppText('menu.settings'),
                 accelerator: 'CmdOrCtrl+,' as const,
                 // See the macOS Settings item above — display ⌘, but let the renderer
                 // command registry own the binding.
@@ -247,7 +202,7 @@ function buildMenuTemplate(
                 click: () => sendMenuAction('settings')
               },
               {
-                label: t(locale, 'menu.checkForUpdates'),
+                label: translateAppText('menu.checkForUpdates'),
                 click: () => {
                   void appUpdaterService.checkForUpdates()
                   sendMenuAction('check-updates')
@@ -261,7 +216,7 @@ function buildMenuTemplate(
 
     // Edit menu
     {
-      label: t(locale, 'menu.edit'),
+      label: translateAppText('menu.edit'),
       submenu: [
         { role: 'undo' },
         { role: 'redo' },
@@ -276,7 +231,7 @@ function buildMenuTemplate(
           ? [
               { type: 'separator' as const },
               {
-                label: 'Speech',
+                label: translateAppText('desktop.menu.speech'),
                 submenu: [{ role: 'startSpeaking' as const }, { role: 'stopSpeaking' as const }]
               }
             ]
@@ -286,17 +241,17 @@ function buildMenuTemplate(
 
     // View menu
     {
-      label: t(locale, 'menu.view'),
+      label: translateAppText('menu.view'),
       submenu: [
         {
-          label: t(locale, 'menu.reload'),
+          label: translateAppText('menu.reload'),
           accelerator: 'CmdOrCtrl+R',
           click: (_item, window) => {
             if (window instanceof BrowserWindow) requestRendererReload(window)
           }
         },
         {
-          label: t(locale, 'menu.forceReload'),
+          label: translateAppText('menu.forceReload'),
           accelerator: 'CmdOrCtrl+Shift+R',
           click: (_item, window) => {
             if (window instanceof BrowserWindow)
@@ -315,7 +270,7 @@ function buildMenuTemplate(
 
     // Window menu
     {
-      label: t(locale, 'menu.window'),
+      label: translateAppText('menu.window'),
       submenu: [
         { role: 'minimize' },
         { role: 'zoom' },
@@ -328,7 +283,7 @@ function buildMenuTemplate(
             ]
           : [
               {
-                label: t(locale, 'menu.closeWindow'),
+                label: translateAppText('menu.closeWindow'),
                 click: (_item: Electron.MenuItem, target?: Electron.BaseWindow) =>
                   (target ?? BrowserWindow.getFocusedWindow())?.close()
               }
@@ -338,20 +293,18 @@ function buildMenuTemplate(
 
     // Help menu
     {
-      label: t(locale, 'menu.help'),
+      label: translateAppText('menu.help'),
       role: 'help' as const,
       submenu: [
         {
-          label: t(locale, 'menu.documentation'),
+          label: translateAppText('menu.documentation'),
           click: () => {
             void shell.openExternal(`https://lody.ai${toSiteLocalePrefix(locale)}/docs`)
           }
         },
         {
-          label: t(locale, 'menu.feedback'),
-          click: () => {
-            void shell.openExternal('https://feedback.lody.ai')
-          }
+          label: translateAppText('menu.feedback'),
+          click: () => sendMenuAction('feedback')
         }
       ]
     }
@@ -369,10 +322,10 @@ function buildAndSetMenu(): void {
   if (!menuOptions) {
     return
   }
-  const normalTemplate = buildMenuTemplate(menuOptions, currentLocale)
+  const normalTemplate = buildMenuTemplate(menuOptions, getAppLanguage())
   cachedNormalMenu = Menu.buildFromTemplate(normalTemplate)
   cachedPassthroughMenu = Menu.buildFromTemplate(
-    toPassthroughMenuTemplate(normalTemplate, PASSTHROUGH_ROLE_ACTIONS)
+    toPassthroughMenuTemplate(normalTemplate, passthroughRoleActions())
   )
   applyApplicationMenuMode(windowShortcuts.getActiveMenuMode(), true)
 }
@@ -382,40 +335,12 @@ export function setupApplicationMenu(options: SetupApplicationMenuOptions): void
   if (!menuModeSubscriptionInstalled) {
     menuModeSubscriptionInstalled = true
     windowShortcuts.subscribeActiveMenuMode((mode) => applyApplicationMenuMode(mode))
+    onAppLanguageChange(() => buildAndSetMenu())
   }
   buildAndSetMenu()
 }
 
-/**
- * Translate into the product language the menus are currently drawn in. Exposed
- * so the window context menu (`context-menu.ts`) speaks that same language
- * without owning a second copy of the locale state.
- */
-export function translateMenu(key: string, fallback: string): string {
-  const resources = localeResources[currentLocale] ?? localeResources.en!
-  return resources[key] ?? localeResources.en![key] ?? fallback
-}
-
+/** The renderer's chosen product language; every main-process surface redraws in it. */
 export function setMenuLanguage(locale: string): void {
-  const requestId = ++latestMenuLocaleRequest
-  const nextLocale = normalizeSupportedLanguage(locale) ?? 'en'
-  currentLocale = nextLocale
-  if (localeResources[nextLocale]) {
-    buildAndSetMenu()
-    return
-  }
-  buildAndSetMenu()
-  void ensureMenuLocaleLoaded(nextLocale)
-    .then(() => {
-      if (requestId === latestMenuLocaleRequest) {
-        buildAndSetMenu()
-      }
-    })
-    .catch((error: unknown) => {
-      console.warn(`[menu] Failed to load locale ${nextLocale}:`, error)
-    })
-}
-
-export function translateAppText(key: string): string {
-  return t(currentLocale, key)
+  setAppLanguage(locale)
 }

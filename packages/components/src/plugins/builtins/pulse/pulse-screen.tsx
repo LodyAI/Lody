@@ -30,11 +30,7 @@ import {
   resolveRangeStartMs,
   type ActiveFleetNode,
 } from './model';
-import {
-  readPulsePreferences,
-  subscribePulsePreferences,
-  type PulseRange,
-} from './preferences';
+import { readPulsePreferences, subscribePulsePreferences, type PulseRange } from './preferences';
 import { TraceInspector } from './trace-inspector';
 import { usePulseTurnSampler } from './use-pulse-sampler';
 
@@ -522,11 +518,13 @@ function FleetNodeRows({
           <div {...stylex.props(styles.fleetTitleLine)}>
             {session.status === 'waiting' ? (
               <Badge tone="warning">
-                {copy.activeFleet.waitingBadge(
-                  node.waitingDurationMs !== undefined
-                    ? formatDurationCompact(node.waitingDurationMs)
-                    : ''
-                ).trim()}
+                {copy.activeFleet
+                  .waitingBadge(
+                    node.waitingDurationMs !== undefined
+                      ? formatDurationCompact(node.waitingDurationMs)
+                      : ''
+                  )
+                  .trim()}
               </Badge>
             ) : (
               <Badge tone="running">{copy.activeFleet.runningBadge}</Badge>
@@ -683,9 +681,11 @@ export function PulseScreen({ workspace, activeSession, params }: ScreenProps) {
         schedules: schedulesQuery.status === 'ready' ? schedulesQuery.data.items : [],
         range,
         nowMs,
+        labels: copy.modelLabels,
       }),
     [
       allSessions,
+      copy.modelLabels,
       machinesQuery,
       nowMs,
       projectsQuery,
@@ -1050,9 +1050,7 @@ export function PulseScreen({ workspace, activeSession, params }: ScreenProps) {
                             />
                           </div>
                           <span {...stylex.props(styles.rowValue)}>
-                            {row.runtimeMs > 0
-                              ? `${formatDurationCompact(row.runtimeMs)} · `
-                              : ''}
+                            {row.runtimeMs > 0 ? `${formatDurationCompact(row.runtimeMs)} · ` : ''}
                             {copy.models.runsLabel(row.turns, row.sessions)}
                           </span>
                         </div>
@@ -1151,17 +1149,12 @@ export function PulseScreen({ workspace, activeSession, params }: ScreenProps) {
                   </Card.Header>
 
                   {model.diagnostics.contextHealth.highPressureSessions.length === 0 ? (
-                    <p {...stylex.props(styles.emptyText)}>
-                      {copy.diagnostics.noContextPressure}
-                    </p>
+                    <p {...stylex.props(styles.emptyText)}>{copy.diagnostics.noContextPressure}</p>
                   ) : (
                     <div {...stylex.props(styles.diagList)}>
                       {model.diagnostics.contextHealth.highPressureSessions.map(
                         ({ session, pct }) => (
-                          <div
-                            key={session.session.sessionId}
-                            {...stylex.props(styles.diagRow)}
-                          >
+                          <div key={session.session.sessionId} {...stylex.props(styles.diagRow)}>
                             <span {...stylex.props(styles.rowPrimary)}>
                               {session.title || session.session.sessionId.slice(0, 8)}
                             </span>
@@ -1240,9 +1233,7 @@ export function PulseScreen({ workspace, activeSession, params }: ScreenProps) {
 
               <div {...stylex.props(styles.methodology)}>
                 <p {...stylex.props(styles.methodologyText)}>
-                  <span {...stylex.props(styles.methodologyLead)}>
-                    {copy.methodology.title}:{' '}
-                  </span>
+                  <span {...stylex.props(styles.methodologyLead)}>{copy.methodology.title}: </span>
                   {copy.methodology.body(
                     model.headline.sampledSessionCount,
                     model.headline.totalSessionsInRange,

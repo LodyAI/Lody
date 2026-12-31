@@ -548,6 +548,14 @@ export async function createNativeRemoteSessionStore(options: {
       },
       readMetadata: () => roost.readMetadata(),
       readLatestDirectoryPage: (limit) => roost.readPage({ direction: 'latest', limit }),
+      readAppend: async (appendTurnId) => {
+        const { appendTurn, ...page } = await roost.readPage({
+          direction: 'latest',
+          limit: 2,
+          appendTurnId,
+        });
+        return { page, turn: appendTurn };
+      },
       readOlderDirectoryPage: (cursor, limit) =>
         roost.readPage({ direction: 'older', cursor, limit }),
       readOldestDirectoryPage: (limit) => roost.readPage({ direction: 'oldest', limit }),
@@ -793,7 +801,7 @@ export async function createNativeRemoteSessionStore(options: {
         console.warn(`[${sessionId}] Remote Session write failed`, error);
       });
     },
-    commitState: (updater) => control.update(updater as never),
+    commitState: (updater, options) => control.update(updater as never, options),
     subscribe: (listener) => control.subscribe(() => listener(getState())),
     history,
     sessionData,

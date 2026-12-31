@@ -1,7 +1,7 @@
+import { useIsLocalComposition } from '@/lib/app-composition';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { useStore } from 'jotai';
 import { docMetaSubscriptionAtom } from '@/atoms/doc-meta';
-import { isLocalAppPlatform } from '@/lib/app-platform';
 import { useTranslation } from 'react-i18next';
 import { buildSessionLink } from '@lody/shared/session-link';
 import { revealTodayWindow } from '@/lib/desktop-window';
@@ -25,13 +25,14 @@ export function TodayWindow(props: { memberId?: string; anchorDate?: string; bin
     date: props.anchorDate,
   });
   const store = useStore();
+  const isLocal = useIsLocalComposition();
   const [dayReady, setDayReady] = useState(false);
   const onDayReady = useCallback(() => {
     revealTodayWindow(props.bindingId);
     setDayReady(true);
   }, [props.bindingId]);
   useEffect(() => {
-    if (!dayReady || !isLocalAppPlatform()) return undefined;
+    if (!dayReady || !isLocal) return undefined;
     let unsubscribe: (() => void) | undefined;
     let frame = requestAnimationFrame(() => {
       frame = requestAnimationFrame(() => {
@@ -42,7 +43,7 @@ export function TodayWindow(props: { memberId?: string; anchorDate?: string; bin
       cancelAnimationFrame(frame);
       unsubscribe?.();
     };
-  }, [dayReady, store]);
+  }, [dayReady, isLocal, store]);
   const [onTop, setOnTop] = useState(false);
   useEffect(() => {
     let current = true;

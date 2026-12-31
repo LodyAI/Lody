@@ -54,7 +54,8 @@ uses durable session statistics. Project Member selection retains its Member sco
 
 Scheduled-message drafts must not add an info-bar item. Their state is the
 composer's secondary action beside Send; the bar only carries machine, status,
-goal, schedule, and context. This is distinct from the pending Agent task countdown
+goal, schedule, and context. Sent reservations are machine-owned Schedules shown in the
+queue's Scheduled section ([decision](../notes/implemented/feature/2026-10-27-scheduled-messages.md)). This is distinct from the pending Agent task countdown
 and the schedule that created the conversation.
 With the compact mobile control, a private-access label collapses to its lock icon
 at container widths up to 420px, leaving room for repository actions. Its full
@@ -80,9 +81,14 @@ sharing when permitted.
   cluster│stage divider alone conveys activation); stage SUMMARY + resting ↗
   = the item's single detail surface (popover or action). The deliberate
   multi-action exception is the context stage: its PR marker opens PR details,
-  branch text copies `SessionMeta.branchName`, and ±diff selects the fixed All Changes
-  side-panel tab (it must never create a duplicate `diff:all-changes` viewer tab); the
-  repository name stays inert. A session with an on-disk location also renders
+  branch text copies `SessionMeta.branchName` (preceded by a quiet 12px
+  `GitBranch` icon whenever the leading slot is not already the fallback branch
+  glyph, hidden below 480px container width so narrow panes keep branch text
+  legible), and ±diff selects the fixed All Changes side-panel tab (it must
+  never create a duplicate `diff:all-changes` viewer tab); the repository name
+  stays inert and yields when a primary PR, an on-disk `LocationControl`, and a
+  branch are all visible (still surfaced in `LocationControl`'s tooltip and
+  accessible name). A session with an on-disk location also renders
   its location glyph as a `LocationControl` copy button (StageChip
   `iconOverride` when no PR, else in the `leading` slot). The glyph reflects the
   session's identity, NOT just its on-disk layout: a GitHub session
@@ -112,10 +118,13 @@ labelClassName`) so the stage diffstat never clips. Wired from
   `EmptyNotSyncingHidden` stories.
   The control has a HOVER bg only (not persistent) and never relayouts, so it
   respects the no-collapse spirit while adding the copy affordance. CI is NOT its own
-  cluster item: the `PrCiPill` (a "CI" text pill tinted by verdict, "done/
-  total" while running) rides inside the context item's expanded stage
-  content, right after the PR number, so it is only visible when the PR is
-  expanded; one click toggles its check-run popover (`PrCiRun[]` is
+  cluster item: the `PrCiPill` (a "CI" verdict icon, plus "done/total" while
+  running) rides inside the context stage's unified concentric `PR · CI` capsule
+  right beside the PR number (no vertical divider; at ≥420px while `PrCiPill`
+  is shown, `SessionPrIcon` omits its duplicate corner CI badge, while below
+  420px where `PrCiPill` hides, the compact `SessionPrIcon` retains the metadata
+  verdict), so it is only visible when the PR is expanded; one click toggles its
+  check-run popover (`PrCiRun[]` is
   presentational; production maps the active PR's live GitHub check-run fetch
   into it via `mapGitHubCheckRunToPrCiRun`; live runs only list checks, while the
   PR status mark, CI verdict and action gating read session metadata through the
@@ -186,7 +195,7 @@ labelClassName`) so the stage diffstat never clips. Wired from
   upward-opening menu. A DEMOTED merge action must stay in that menu (as one item that
   performs the already-selected method) instead of being filtered out — dropping it
   would make Merge unreachable on exactly the dirty sessions that rank
-  Commit & Push first. Regression coverage: `tests/session-info-bar-actions.test.tsx`
+  Commit & Push first. Regression coverage: `tests/session-info-action-state.test.ts`
   - the `DirtyWorktreeOutranksMerge` story. The primary action + chevron form one subtle, borderless background
     surface with a low-contrast internal divider (single actions use the same surface without the chevron). Neither half
     leaves an external focus outline/ring; keyboard focus stays visible as an internal background tint.
@@ -296,7 +305,10 @@ offline non-merged `SessionMeta.autoDelivery` remains fallback evidence that it 
 on). Selecting Auto delivery opens `AutoDeliveryDialog`, which detects whether
 an open or draft PR/MR is linked and shows neutral guidance to create one (or make
 changes first) when none is linked, or lets the user retune or turn off an active
-delivery. Intent: [Spec](../../specs/session-auto-delivery.md).
+delivery. The dialog closes on the click: `useLocalSessionContinuation` overlays the
+unconfirmed setting until the owning Host answers, and `useAutoDeliveryDisplay` shows
+"Starting…" (or hides the status line after turning off) until the Host publishes
+`SessionMeta.autoDelivery`. A failed change rolls both back and reports a toast. Intent: [Spec](../../specs/session-auto-delivery.md).
 
 ## Repositories panel and the active repository
 
@@ -331,4 +343,4 @@ person wrote. Do not add a Tailwind size utility or a `text-[Npx]` here: both ig
 the Appearance setting, and a caption step one pixel under the footnote reads as noise.
 A role sets size and leading only; an element takes one role. Hierarchy rules:
 [Workspace visual hierarchy](../../specs/workspace-visual-hierarchy.md) (draft);
-decision: [note](../notes/proposed/architecture/2026-10-16-workspace-visual-hierarchy.md).
+decision: [note](../notes/implemented/architecture/2026-10-16-workspace-visual-hierarchy.md).

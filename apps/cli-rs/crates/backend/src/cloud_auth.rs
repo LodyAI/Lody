@@ -164,6 +164,81 @@ fn format_utc_rfc3339_ms(epoch_ms: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
+pub(crate) fn parse_rfc3339_epoch_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 20 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let sep = *bytes.get(10)?;
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return None;
+    }
+    if bytes.get(13) != Some(&b':') || bytes.get(16) != Some(&b':') {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: u32 = s.get(11..13)?.parse().ok()?;
+    let minute: u32 = s.get(14..16)?.parse().ok()?;
+    let second: u32 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut rest = s.get(19..)?;
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..digits_len];
+        let mut scale = 100i64;
+        for b in frac.bytes().take(3) {
+            millis += i64::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        rest = &after_dot[digits_len..];
+    }
+    let offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6
+        && (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign = if rest.starts_with('+') { 1i64 } else { -1i64 };
+        let oh: i64 = rest.get(1..3)?.parse().ok()?;
+        let om: i64 = rest.get(4..6)?.parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign * (oh * 3_600 + om * 60)
+    } else {
+        return None;
+    };
+    // Howard Hinnant days-from-civil algorithm (UTC).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))?
+        .checked_sub(offset_secs)?;
+    let epoch_ms = total_secs.checked_mul(1_000)?.checked_add(millis)?;
+    u64::try_from(epoch_ms).ok()
+}
+
 /// Resolves standalone login / pairing / auth-preflight endpoints while preserving server-profile
 /// scoping and proxy/CA settings.
 pub fn resolve_cloud_auth_endpoints(
@@ -681,5 +756,171 @@ pub fn check_daemon_start_auth_preflight(
                 ),
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogoutOutcome {
+    pub removed_credentials: bool,
+    pub removed_server_profile: bool,
+    pub user_email: Option<String>,
+}
+
+impl LogoutOutcome {
+    pub fn removed(&self) -> bool {
+        self.removed_credentials || self.removed_server_profile
+    }
+}
+
+/// Clears saved CLI authentication (`credentials.json` and `server-profile.json`) while
+/// preserving `machine-id` (re-persisting it from `credentials.json` before deletion, matching
+/// TS `AuthClient.logout`), `workspace-catalog.json`, local session state, and any running daemon.
+pub fn logout_credentials(
+    base_data_dir: &Path,
+    effective_data_dir: &Path,
+) -> PortResult<LogoutOutcome> {
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    for dir in [
+        effective_data_dir.to_path_buf(),
+        base_data_dir.to_path_buf(),
+    ] {
+        if !candidate_dirs.contains(&dir) {
+            candidate_dirs.push(dir);
+        }
+    }
+    if let Ok(Some(profile)) = load_server_profile(base_data_dir) {
+        let scoped = profile.scoped_data_dir(base_data_dir);
+        if !candidate_dirs.contains(&scoped) {
+            candidate_dirs.push(scoped);
+        }
+    }
+
+    let mut removed_credentials = false;
+    let mut user_email: Option<String> = None;
+
+    for dir in candidate_dirs {
+        let creds_path = dir.join("credentials.json");
+        if !creds_path.exists() {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&creds_path)
+            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        {
+            if let Some(machine_id) = parsed
+                .pointer("/machine/machineId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                let machine_id_path = dir.join("machine-id");
+                atomic_write_private_file(&machine_id_path, machine_id.as_bytes())?;
+            }
+            if user_email.is_none() {
+                user_email = parsed
+                    .pointer("/user/email")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|email| !email.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+        }
+        std::fs::remove_file(&creds_path).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Unavailable,
+                format!("failed to remove credentials file: {e}"),
+                e,
+            )
+        })?;
+        removed_credentials = true;
+    }
+
+    let removed_server_profile = lody_core::profile::clear_server_profile(base_data_dir)?;
+    Ok(LogoutOutcome {
+        removed_credentials,
+        removed_server_profile,
+        user_email,
+    })
+}
+
+#[cfg(test)]
+mod logout_tests {
+    use super::*;
+    use lody_core::BackendCapabilities;
+    use lody_core::profile::{ServerId, WellKnownDiscoveryDoc};
+    use lody_ports::AuthMethodDescriptor;
+
+    #[test]
+    fn logout_credentials_removes_tokens_and_profile_while_preserving_machine_id_and_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path();
+
+        let profile = ServerProfile {
+            server_id: ServerId("selfhosted-test".to_string()),
+            server_origin: "https://lody.example.test".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-1".to_string(),
+                control_api_url: "https://lody.example.test/api".to_string(),
+                auth_issuer_url: "https://lody.example.test".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::BrowserTokenExchange],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        save_server_profile(base_dir, &profile).unwrap();
+        let scoped_dir = profile.scoped_data_dir(base_dir);
+        std::fs::create_dir_all(&scoped_dir).unwrap();
+
+        let creds = json!({
+            "version": 3,
+            "token": "cli_secret_token",
+            "user": { "id": "u_1", "email": "alice@example.test", "name": "Alice" },
+            "machine": { "machineId": "m_keep_123", "machineName": "MacBook" },
+        });
+        std::fs::write(
+            base_dir.join("credentials.json"),
+            serde_json::to_vec(&creds).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            scoped_dir.join("credentials.json"),
+            serde_json::to_vec(&creds).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            base_dir.join("workspace-catalog.json"),
+            r#"{"version":1,"workspaces":[]}"#,
+        )
+        .unwrap();
+
+        let outcome = logout_credentials(base_dir, &scoped_dir).unwrap();
+        assert!(outcome.removed());
+        assert!(outcome.removed_credentials);
+        assert!(outcome.removed_server_profile);
+        assert_eq!(outcome.user_email.as_deref(), Some("alice@example.test"));
+        assert!(!base_dir.join("credentials.json").exists());
+        assert!(!scoped_dir.join("credentials.json").exists());
+        assert!(load_server_profile(base_dir).unwrap().is_none());
+        assert_eq!(
+            std::fs::read_to_string(base_dir.join("machine-id")).unwrap(),
+            "m_keep_123"
+        );
+        assert_eq!(
+            std::fs::read_to_string(scoped_dir.join("machine-id")).unwrap(),
+            "m_keep_123"
+        );
+        assert!(base_dir.join("workspace-catalog.json").exists());
+
+        // Second logout when already signed out succeeds cleanly with removed == false.
+        let second = logout_credentials(base_dir, &scoped_dir).unwrap();
+        assert!(!second.removed());
+        assert!(!second.removed_credentials);
+        assert!(!second.removed_server_profile);
     }
 }

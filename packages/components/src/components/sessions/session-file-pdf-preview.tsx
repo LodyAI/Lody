@@ -46,6 +46,8 @@ import { SessionFileNoticeCard } from './session-file-error-state';
 import { SessionFilePdfThumbnails } from './session-file-pdf-thumbnails';
 
 const MAX_CANVAS_PIXELS = 8 * 1024 * 1024;
+// PDF.js `FindState.NOT_FOUND` (numeric value in pdf_viewer.mjs; omitted from shipped .d.mts).
+const FIND_STATE_NOT_FOUND = 1;
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 3;
 const ZOOM_STEP = 0.1;
@@ -76,26 +78,49 @@ const styles = stylex.create({
     flex: '0 0 auto',
     flexWrap: 'nowrap',
     alignItems: 'center',
-    gap: space[1],
+    minHeight: '38px',
+    boxSizing: 'border-box',
+    gap: space[1.5],
     paddingInline: space[2],
     paddingBlock: space[1],
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
+    backgroundColor: colors.background,
   },
   group: { display: 'inline-flex', alignItems: 'center', gap: space[1], flexShrink: 0 },
+  divider: {
+    width: '1px',
+    height: '14px',
+    backgroundColor: colors.separator,
+    flexShrink: 0,
+  },
   spacer: { flex: '1 1 auto' },
   pageInputWell: { width: '2.75rem' },
-  zoomSelect: { width: '6.25rem' },
+  pageInput: {
+    textAlign: 'center',
+    fontVariantNumeric: 'tabular-nums',
+    paddingInline: space[1],
+    appearance: 'textfield',
+    '::-webkit-inner-spin-button': { appearance: 'none', margin: 0 },
+    '::-webkit-outer-spin-button': { appearance: 'none', margin: 0 },
+  },
+  zoomSelect: { width: '6.25rem', fontVariantNumeric: 'tabular-nums' },
   zoomStep: {
     display: { default: 'inline-flex', '@container pdf-reader (width < 480px)': 'none' },
   },
-  pageCount: { flexShrink: 0, color: colors.secondaryLabel, fontSize: '0.75rem' },
+  pageCount: {
+    flexShrink: 0,
+    color: colors.secondaryLabel,
+    fontSize: '0.75rem',
+    fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
+  },
   findGroup: {
     display: 'flex',
     position: 'absolute',
     zIndex: 5,
-    top: 'calc(28px + 12px)',
+    top: space[2],
     right: space[2],
     width: 'min(380px, calc(100% - 16px))',
     minHeight: '28px',
@@ -109,10 +134,15 @@ const styles = stylex.create({
   },
   findInputWell: { minWidth: '8rem', flex: '1 1 auto' },
   matches: {
-    minWidth: '2rem',
+    minWidth: '2.25rem',
     color: colors.secondaryLabel,
     fontSize: '0.75rem',
+    fontVariantNumeric: 'tabular-nums',
     textAlign: 'center',
+    whiteSpace: 'nowrap',
+  },
+  matchesEmpty: {
+    color: colors.warning,
   },
   body: { display: 'flex', flex: '1 1 auto', minHeight: 0, minWidth: 0 },
   documentArea: { position: 'relative', flex: '1 1 auto', minHeight: 0, minWidth: 0 },
@@ -160,6 +190,10 @@ interface FindMatchesCountEvent {
   readonly matchesCount: { readonly current: number; readonly total: number };
 }
 
+interface FindControlStateEvent extends FindMatchesCountEvent {
+  readonly state: number;
+}
+
 export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePdfPreviewProps) {
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -176,6 +210,8 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
   const [pdfDocument, setPdfDocument] = useState<PDFDocumentProxy | null>(null);
   const [pagesOpen, setPagesOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchNotFound, setSearchNotFound] = useState(false);
   const [matchesCount, setMatchesCount] = useState({ current: 0, total: 0 });
   const [loading, setLoading] = useState(true);
   const source = bytes ?? url;
@@ -251,15 +287,21 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
       setPageCount(pdfViewer.pagesCount);
       fitToContainer();
     };
-    const handleFindMatchesCount = (event: FindMatchesCountEvent) =>
+    const handleFindMatchesCount = (event: FindMatchesCountEvent) => {
       setMatchesCount(event.matchesCount);
+      if (event.matchesCount.total > 0) setSearchNotFound(false);
+    };
+    const handleFindControlState = (event: FindControlStateEvent) => {
+      setMatchesCount(event.matchesCount);
+      setSearchNotFound(event.state === FIND_STATE_NOT_FOUND && event.matchesCount.total === 0);
+    };
 
     eventBus.on('pagechanging', handlePageChanging);
     eventBus.on('scalechanging', handleScaleChanging);
     eventBus.on('rotationchanging', handleRotationChanging);
     eventBus.on('pagesinit', handlePagesInit);
     eventBus.on('updatefindmatchescount', handleFindMatchesCount);
-    eventBus.on('updatefindcontrolstate', handleFindMatchesCount);
+    eventBus.on('updatefindcontrolstate', handleFindControlState);
 
     setFailedSource(undefined);
     setLoading(true);
@@ -270,6 +312,8 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     setZoomValue('page-width');
     setRotation(0);
     setPdfDocument(null);
+    setSearchQuery('');
+    setSearchNotFound(false);
     setMatchesCount({ current: 0, total: 0 });
 
     void (async () => {
@@ -319,7 +363,7 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
       eventBus.off('rotationchanging', handleRotationChanging);
       eventBus.off('pagesinit', handlePagesInit);
       eventBus.off('updatefindmatchescount', handleFindMatchesCount);
-      eventBus.off('updatefindcontrolstate', handleFindMatchesCount);
+      eventBus.off('updatefindcontrolstate', handleFindControlState);
       // cleanup() only trims unfinished page renders. Clearing the document
       // also retires its event/annotation owners before the viewer lifetime ends.
       // Its runtime accepts null to detach; the shipped declaration omits null.
@@ -377,8 +421,12 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     viewer.currentPageNumber = currentPage;
   };
 
-  const dispatchFind = (type: 'find' | 'again', findPrevious = false) => {
-    const query = findInputRef.current?.value.trim() ?? '';
+  const dispatchFind = (type: 'find' | 'again', findPrevious = false, explicitQuery?: string) => {
+    const query = (explicitQuery ?? searchQuery).trim();
+    if (type === 'find') {
+      setSearchNotFound(false);
+      if (query.length === 0) setMatchesCount({ current: 0, total: 0 });
+    }
     const eventBus = eventBusRef.current;
     if (!eventBus || (type === 'again' && query.length === 0)) return;
     eventBus.dispatch('find', {
@@ -394,8 +442,9 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
   };
 
   const closeSearch = () => {
-    if (findInputRef.current) findInputRef.current.value = '';
-    dispatchFind('find');
+    setSearchQuery('');
+    setSearchNotFound(false);
+    dispatchFind('find', false, '');
     setMatchesCount({ current: 0, total: 0 });
     setSearchOpen(false);
   };
@@ -425,6 +474,13 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
     zoomOptions.push({ value: zoomValue, label: `${zoomValue}%` });
   }
 
+  const hasEmptySearchResult =
+    searchQuery.trim().length > 0 && searchNotFound && matchesCount.total === 0;
+  const moreControlsLabel = t('sessions.fileViewer.pdf.more', 'More document controls');
+  const previousMatchLabel = t('sessions.fileViewer.pdf.previousMatch', 'Previous match');
+  const nextMatchLabel = t('sessions.fileViewer.pdf.nextMatch', 'Next match');
+  const closeSearchLabel = t('sessions.fileViewer.pdf.closeSearch', 'Close search');
+
   return (
     <section
       {...stylex.props(styles.root)}
@@ -433,24 +489,26 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
         if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
           event.preventDefault();
           setSearchOpen(true);
+          findInputRef.current?.focus();
         }
       }}
     >
       <div {...stylex.props(styles.toolbar)} data-document-toolbar>
+        <Button
+          type="button"
+          variant={pagesOpen ? 'secondary' : 'ghost'}
+          size="mini"
+          icon
+          aria-label={t('sessions.fileViewer.pdf.pagesSidebar', 'Pages sidebar')}
+          title={t('sessions.fileViewer.pdf.pagesSidebar', 'Pages sidebar')}
+          aria-pressed={pagesOpen}
+          disabled={pageCount === 0}
+          onClick={() => setPagesOpen((open) => !open)}
+        >
+          <PanelLeft size={16} aria-hidden />
+        </Button>
+        <span {...stylex.props(styles.divider)} aria-hidden="true" />
         <div {...stylex.props(styles.group)}>
-          <Button
-            type="button"
-            variant="ghost"
-            size="mini"
-            icon
-            aria-label={t('sessions.fileViewer.pdf.pagesSidebar', 'Pages sidebar')}
-            title={t('sessions.fileViewer.pdf.pagesSidebar', 'Pages sidebar')}
-            aria-pressed={pagesOpen}
-            disabled={pageCount === 0}
-            onClick={() => setPagesOpen((open) => !open)}
-          >
-            <PanelLeft size={16} aria-hidden />
-          </Button>
           <Button
             type="button"
             variant="ghost"
@@ -471,6 +529,7 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
               size="small"
               min={1}
               max={pageCount || undefined}
+              xstyle={styles.pageInput}
               value={pageInput}
               disabled={pageCount === 0}
               aria-label={t('sessions.fileViewer.pdf.pageNumber', 'Page number')}
@@ -501,6 +560,7 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
             <ChevronRight size={16} aria-hidden />
           </Button>
         </div>
+        <span {...stylex.props(styles.divider)} aria-hidden="true" />
         <div {...stylex.props(styles.group)}>
           <span {...stylex.props(styles.zoomStep)}>
             <Button
@@ -556,119 +616,61 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
           </span>
         </div>
         <span {...stylex.props(styles.spacer)} />
-        <DocumentCaptureButton />
-        <Button
-          type="button"
-          variant="ghost"
-          size="mini"
-          icon
-          aria-label={t('sessions.fileViewer.pdf.search', 'Search document')}
-          title={t('sessions.fileViewer.pdf.search', 'Search document')}
-          aria-expanded={searchOpen}
-          disabled={pageCount === 0}
-          onClick={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
-        >
-          <Search size={16} aria-hidden />
-        </Button>
-        <Menu.Root>
-          <Menu.Trigger
-            render={
-              <Button
-                size="mini"
-                variant="ghost"
-                icon
-                aria-label={t('sessions.fileViewer.pdf.more', 'More document controls')}
-              />
-            }
+        <div {...stylex.props(styles.group)}>
+          <DocumentCaptureButton />
+          <Button
+            type="button"
+            variant={searchOpen ? 'secondary' : 'ghost'}
+            size="mini"
+            icon
+            aria-label={t('sessions.fileViewer.pdf.search', 'Search document')}
+            title={t('sessions.fileViewer.pdf.search', 'Search document')}
+            aria-expanded={searchOpen}
+            disabled={pageCount === 0}
+            onClick={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
           >
-            <MoreHorizontal size={16} aria-hidden />
-          </Menu.Trigger>
-          <Menu.Content align="end">
-            <Menu.Item icon={RotateCcw} disabled={pageCount === 0} onClick={() => rotate(-90)}>
-              {t('sessions.fileViewer.pdf.rotateLeft', 'Rotate counterclockwise')}
-            </Menu.Item>
-            <Menu.Item icon={RotateCw} disabled={pageCount === 0} onClick={() => rotate(90)}>
-              {t('sessions.fileViewer.pdf.rotateRight', 'Rotate clockwise')}
-            </Menu.Item>
-            <Menu.Separator />
-            <Menu.Item
-              icon={ZoomOut}
-              disabled={zoom === null || zoom <= MIN_ZOOM}
-              onClick={() => changeZoom(-ZOOM_STEP)}
+            <Search size={16} aria-hidden />
+          </Button>
+          <Menu.Root>
+            <Menu.Trigger
+              render={
+                <Button
+                  type="button"
+                  size="mini"
+                  variant="ghost"
+                  icon
+                  aria-label={moreControlsLabel}
+                  title={moreControlsLabel}
+                />
+              }
             >
-              {t('sessions.fileViewer.pdf.zoomOut', 'Zoom out')}
-            </Menu.Item>
-            <Menu.Item
-              icon={ZoomIn}
-              disabled={zoom === null || zoom >= MAX_ZOOM}
-              onClick={() => changeZoom(ZOOM_STEP)}
-            >
-              {t('sessions.fileViewer.pdf.zoomIn', 'Zoom in')}
-            </Menu.Item>
-          </Menu.Content>
-        </Menu.Root>
-        {searchOpen ? (
-          <form
-            {...stylex.props(styles.findGroup)}
-            onSubmit={(event) => {
-              event.preventDefault();
-              dispatchFind('find');
-            }}
-          >
-            <span {...stylex.props(styles.findInputWell)}>
-              <Input
-                ref={findInputRef}
-                type="search"
-                size="small"
-                placeholder={t('sessions.fileViewer.pdf.find', 'Find in document')}
-                aria-label={t('sessions.fileViewer.pdf.find', 'Find in document')}
-                disabled={pageCount === 0}
-                onChange={() => dispatchFind('find')}
-                onKeyDown={(event) => {
-                  if (event.key === 'Escape') {
-                    event.preventDefault();
-                    closeSearch();
-                  }
-                }}
-              />
-            </span>
-            <span {...stylex.props(styles.matches)} aria-live="polite">
-              {matchesCount.total > 0 ? `${matchesCount.current}/${matchesCount.total}` : ''}
-            </span>
-            <Button
-              type="button"
-              variant="ghost"
-              size="mini"
-              icon
-              aria-label={t('sessions.fileViewer.pdf.previousMatch', 'Previous match')}
-              disabled={matchesCount.total === 0}
-              onClick={() => dispatchFind('again', true)}
-            >
-              <ArrowUp size={16} aria-hidden />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="mini"
-              icon
-              aria-label={t('sessions.fileViewer.pdf.nextMatch', 'Next match')}
-              disabled={matchesCount.total === 0}
-              onClick={() => dispatchFind('again')}
-            >
-              <ArrowDown size={16} aria-hidden />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="mini"
-              icon
-              aria-label={t('sessions.fileViewer.pdf.closeSearch', 'Close search')}
-              onClick={closeSearch}
-            >
-              <X size={16} aria-hidden />
-            </Button>
-          </form>
-        ) : null}
+              <MoreHorizontal size={16} aria-hidden />
+            </Menu.Trigger>
+            <Menu.Content align="end">
+              <Menu.Item icon={RotateCcw} disabled={pageCount === 0} onClick={() => rotate(-90)}>
+                {t('sessions.fileViewer.pdf.rotateLeft', 'Rotate counterclockwise')}
+              </Menu.Item>
+              <Menu.Item icon={RotateCw} disabled={pageCount === 0} onClick={() => rotate(90)}>
+                {t('sessions.fileViewer.pdf.rotateRight', 'Rotate clockwise')}
+              </Menu.Item>
+              <Menu.Separator />
+              <Menu.Item
+                icon={ZoomOut}
+                disabled={zoom === null || zoom <= MIN_ZOOM}
+                onClick={() => changeZoom(-ZOOM_STEP)}
+              >
+                {t('sessions.fileViewer.pdf.zoomOut', 'Zoom out')}
+              </Menu.Item>
+              <Menu.Item
+                icon={ZoomIn}
+                disabled={zoom === null || zoom >= MAX_ZOOM}
+                onClick={() => changeZoom(ZOOM_STEP)}
+              >
+                {t('sessions.fileViewer.pdf.zoomIn', 'Zoom in')}
+              </Menu.Item>
+            </Menu.Content>
+          </Menu.Root>
+        </div>
       </div>
       <div {...stylex.props(styles.body)}>
         {pagesOpen && pdfDocument && pageCount > 0 ? (
@@ -690,6 +692,90 @@ export function SessionFilePdfPreview({ bytes, url, fileActions }: SessionFilePd
               data-text-selectable
             />
           </div>
+          {searchOpen ? (
+            <form
+              {...stylex.props(styles.findGroup)}
+              onSubmit={(event) => {
+                event.preventDefault();
+                dispatchFind('again');
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  closeSearch();
+                }
+              }}
+            >
+              <span {...stylex.props(styles.findInputWell)}>
+                <Input
+                  ref={findInputRef}
+                  type="text"
+                  role="searchbox"
+                  size="small"
+                  value={searchQuery}
+                  placeholder={t('sessions.fileViewer.pdf.find', 'Find in document')}
+                  aria-label={t('sessions.fileViewer.pdf.find', 'Find in document')}
+                  disabled={pageCount === 0}
+                  onChange={(event) => {
+                    const next = event.currentTarget.value;
+                    setSearchQuery(next);
+                    dispatchFind('find', false, next);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      dispatchFind('again', event.shiftKey);
+                    }
+                  }}
+                />
+              </span>
+              <span
+                {...stylex.props(styles.matches, hasEmptySearchResult && styles.matchesEmpty)}
+                aria-live="polite"
+              >
+                {matchesCount.total > 0
+                  ? `${matchesCount.current}/${matchesCount.total}`
+                  : hasEmptySearchResult
+                    ? '0/0'
+                    : ''}
+              </span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={previousMatchLabel}
+                title={previousMatchLabel}
+                disabled={matchesCount.total === 0}
+                onClick={() => dispatchFind('again', true)}
+              >
+                <ArrowUp size={16} aria-hidden />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={nextMatchLabel}
+                title={nextMatchLabel}
+                disabled={matchesCount.total === 0}
+                onClick={() => dispatchFind('again')}
+              >
+                <ArrowDown size={16} aria-hidden />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                icon
+                aria-label={closeSearchLabel}
+                title={closeSearchLabel}
+                onClick={closeSearch}
+              >
+                <X size={16} aria-hidden />
+              </Button>
+            </form>
+          ) : null}
           {loading ? (
             <div {...stylex.props(styles.loading)} role="status">
               <span {...stylex.props(styles.spinner)}>

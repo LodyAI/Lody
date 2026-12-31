@@ -132,13 +132,13 @@ the sender uses its receipt, without history readback or second dispatch RPC.
 Guide handoff needs an owner receipt. Archive/delete cancel durable work beyond local
 snapshots and join leases (archive after committing; restore retries unconfirmed cleanup).
 Unready Blobs stay in memory; uncertain steers never replay.
-[Decision](../../../../.agents/notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md).
+[Decision](../../../../.agents/notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md).
 
 - Protected leases retain the captured account/reader through confirmed close. Preallocate leases
   to fence cold opens. Start native fencing with renderer cleanup. Retain incomplete owners
   in full. Only overlapping custody bindings or Repo namespaces wait. Device replacement
   shares its account/workspace/genesis writer.
 
-- Initial encrypted admission awaits a usable epoch. Recheck 1s, 2s and 4s after
-  completed checks. Access loss or account/workspace retirement cancels automatic rechecks.
-  The original route’s waiting notice offers a manual check after exhaustion.
+- Initial encrypted admission awaits a usable epoch. Recheck 1/1.5/2/3/5/8s
+  after completed checks, then every 10s. Access loss or account/workspace
+  retirement cancels automatic rechecks. The original route’s waiting notice offers a manual check.

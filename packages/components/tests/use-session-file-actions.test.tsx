@@ -405,6 +405,26 @@ describe('local-host actions vs a resolvable host path', () => {
     }
   );
 
+  it('explains that Lody will not run a program through its default app', async () => {
+    openLocalPath.mockResolvedValueOnce({ opened: false, error: 'unsupported_file_type' });
+    const actions = await resolveActions();
+    const open = actions
+      .buildMarkdownLinkMenuItems('/tmp/build/setup.command')
+      .find((item) => item.id === 'open-file');
+    if (!open || open.kind !== 'action') throw new Error('Missing open-file action');
+    await act(async () => {
+      open.run();
+      await Promise.resolve();
+    });
+    expect(toastError).toHaveBeenLastCalledWith(
+      'Could not open that file.',
+      expect.objectContaining({
+        description:
+          'Opening programs, installers and scripts with their default app would run them, so Lody does not. Reveal the file in your file manager instead.',
+      })
+    );
+  });
+
   it('offers only Copy Path for Markdown links outside the local Electron boundary', async () => {
     probePathLaunchers.mockClear();
     localMachineId = 'another-machine';

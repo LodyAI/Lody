@@ -211,6 +211,21 @@ void Fill(Outcome *outcome, ASAuthorization *authorization) {
   }
 }
 
+// The dedicated "not configured" error is unavailable on macOS 15.
+// Keep its normal picker so people can still use a nearby device.
+bool PreferLocalRegistration(bool requested) {
+  if (@available(macOS 26.0, *)) return requested;
+  return false;
+}
+
+const char *CeremonyError(NSError *error, bool localRegistration) {
+  if (![error.domain isEqualToString:ASAuthorizationErrorDomain]) return "ceremony-failed";
+  if (error.code == ASAuthorizationErrorCanceled) return "cancelled";
+  // ASAuthorizationErrorDeviceNotConfiguredForPasskeyCreation is absent in older SDKs.
+  if (localRegistration && error.code == 1010) return "passkey-not-configured";
+  return "ceremony-failed";
+}
+
 napi_value Run(napi_env env, napi_callback_info info, bool registration) {
   size_t argc = 1;
   napi_value input = nullptr, promise;
@@ -225,7 +240,11 @@ napi_value Run(napi_env env, napi_callback_info info, bool registration) {
   if (!salt) return InvalidInput(env);
   NSString *userName = nil;
   NSData *userHandle = nil;
+  bool preferLocal = false;
   if (registration) {
+    napi_value preference = Property(env, input, "preferLocalRegistration");
+    if (!preference || napi_get_value_bool(env, preference, &preferLocal) != napi_ok)
+      return InvalidInput(env);
     userName = StringOf(env, Property(env, input, "userName"));
     if (!userName) return InvalidInput(env);
     userHandle = DataOf(env, Property(env, input, "userHandle"));
@@ -310,10 +329,10 @@ napi_value Run(napi_env env, napi_callback_info info, bool registration) {
     ceremony.controller.delegate = ceremony;
     ceremony.controller.presentationContextProvider = ceremony;
     outcome->ceremony = ceremony;
+    const bool localRegistration = PreferLocalRegistration(preferLocal);
     ceremony.finish = ^(ASAuthorization *authorization, NSError *error) {
       if (error) {
-        outcome->errorCode =
-            error.code == ASAuthorizationErrorCanceled ? "cancelled" : "ceremony-failed";
+        outcome->errorCode = CeremonyError(error, localRegistration);
       } else {
         Fill(outcome, authorization);
       }
@@ -322,7 +341,12 @@ napi_value Run(napi_env env, napi_callback_info info, bool registration) {
         delete outcome;
       napi_release_threadsafe_function(settle, napi_tsfn_release);
     };
-    [ceremony.controller performRequests];
+    if (localRegistration) {
+      [ceremony.controller performRequestsWithOptions:
+          ASAuthorizationControllerRequestOptionPreferImmediatelyAvailableCredentials];
+    } else {
+      [ceremony.controller performRequests];
+    }
     return promise;
   }
   return reject("unavailable");

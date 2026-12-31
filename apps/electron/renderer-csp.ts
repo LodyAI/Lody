@@ -163,14 +163,11 @@ export function cloudRendererCspHtmlPlugin(options: { env: CloudRendererEnvironm
     toWebSocketOrigin(convexDeployOrigin),
     serverOrigin,
     ...HOSTED_LORO_STREAMS_CONNECT_SOURCES,
-    ...(options.env.VITE_LODY_STREAMS_PILOT === '1'
-      ? [
-          'https://tokyo-streams.lody.ai',
-          'wss://tokyo-streams.lody.ai',
-          'https://streams-api.loro.dev',
-          'wss://streams-api.loro.dev'
-        ]
-      : []),
+    // Streams grants may offer these routes (`tokyo`, `gcp`); CSP is fixed at build time.
+    'https://tokyo-streams.lody.ai',
+    'wss://tokyo-streams.lody.ai',
+    'https://streams-api.loro.dev',
+    'wss://streams-api.loro.dev',
     ...GITHUB_API_CONNECT_SOURCES,
     ...REMOTE_AVATAR_SOURCES,
     ...QUICK_TUNNEL_ORIGINS,

@@ -715,7 +715,7 @@ if [ -S "${HOLD_SOCKET}" ]; then
   curl --unix-socket "${HOLD_SOCKET}" -sf -m 5 -X PUT \
     -H "Host: tonbo" \
     -H "Content-Type: application/json" \
-    -d '{"seconds":300}' \
+    -d '{"seconds":600}' \
     "http://tonbo/holds/lody-wake-warmup" >/dev/null 2>&1 || true
 fi
 

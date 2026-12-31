@@ -55,7 +55,8 @@ Android 下载使用 `android-version.json`，其两个文件列表必须包含�
 ## 证据与限制
 
 `desktop-bootstrap.ts`、`index.ts` 与 `application.ts` 分别负责早期配置、所有权门控和
-应用生命周期。启动 bundle 测试覆盖延迟导入边界与早期回调，租约测试覆盖竞争、崩溃释放和
+应用生命周期。桌面身份与共用的本机执行 profile 分开解析
+（[决策](../.agents/notes/implemented/architecture/2026-09-23-desktop-channel-identity.zh.md)）。启动 bundle 测试覆盖延迟导入边界与早期回调，租约测试覆盖竞争、崩溃释放和
 退出失败。Host 冲突与 Supervisor 停止/重启测试覆盖执行预约；这些测试不证明打包后的
 系统分发或旧版兼容。打包启动验收、
 支持版本下限与共享数据兼容仍是推出通道前必须完成的事项。

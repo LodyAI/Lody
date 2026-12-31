@@ -1,4 +1,5 @@
-import { Fragment, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Check, Plus, ScanLine, Users } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 
@@ -82,7 +83,6 @@ const styles = stylex.create({
     paddingBottom: themeSpace[1],
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.semibold,
-    letterSpacing: '0.025em',
     color: themeColors.mutedForeground,
   },
   /** The list of workspaces. */
@@ -103,6 +103,7 @@ const styles = stylex.create({
   row: {
     display: 'flex',
     width: '100%',
+    minHeight: themeSpace[12],
     alignItems: 'center',
     gap: themeSpace[3],
     paddingInline: themeSpace[2],
@@ -135,6 +136,7 @@ const styles = stylex.create({
     flexShrink: 1,
     flexBasis: '0%',
     alignItems: 'center',
+    gap: themeSpace[1.5],
   },
   /** The row's name. */
   rowLabel: {
@@ -182,13 +184,17 @@ export function MobileWorkspaceSwitcherSheet({
   onInviteMembers,
   labels = {},
 }: MobileWorkspaceSwitcherSheetProps) {
+  const { t } = useTranslation();
   const maxHeight = useFoldAwareSheetHeight(80);
-  const title = labels.title ?? '工作空间';
+  const title = labels.title ?? t('organization.switchWorkspace', 'Switch workspace');
   const description = labels.description;
-  const workspacesHeading = labels.workspacesHeading ?? 'Workspaces';
-  const scanToJoinLabel = labels.scanToJoin ?? 'Scan to join';
-  const createWorkspaceLabel = labels.createWorkspace ?? 'Create Workspace';
-  const inviteMembersLabel = labels.inviteMembers ?? 'Invite members';
+  const workspacesHeading = labels.workspacesHeading ?? t('organization.workspaces', 'Workspaces');
+  const scanToJoinLabel =
+    labels.scanToJoin ?? t('e2ee.scanJoin.action', 'Scan the code on your computer');
+  const createWorkspaceLabel =
+    labels.createWorkspace ?? t('organization.createNew', 'Create workspace');
+  const inviteMembersLabel =
+    labels.inviteMembers ?? t('organization.inviteMembers', 'Invite members');
 
   return (
     <Drawer open={open} onOpenChange={onOpenChange} repositionInputs={false}>
@@ -252,25 +258,23 @@ export function MobileWorkspaceSwitcherSheet({
                   </SheetRow>
                 ) : null}
                 {onCreateWorkspace ? (
-                  <Fragment>
-                    <SheetRow
-                      onClick={() => {
-                        onOpenChange(false);
-                        onCreateWorkspace();
-                      }}
-                      leading={
-                        <span {...stylex.props(styles.actionGlyph)}>
-                          <Plus
-                            {...stylex.props(sheetSurface.glyph16)}
-                            strokeWidth={1.8}
-                            aria-hidden="true"
-                          />
-                        </span>
-                      }
-                    >
-                      <span {...stylex.props(styles.rowLabel)}>{createWorkspaceLabel}</span>
-                    </SheetRow>
-                  </Fragment>
+                  <SheetRow
+                    onClick={() => {
+                      onOpenChange(false);
+                      onCreateWorkspace();
+                    }}
+                    leading={
+                      <span {...stylex.props(styles.actionGlyph)}>
+                        <Plus
+                          {...stylex.props(sheetSurface.glyph16)}
+                          strokeWidth={1.8}
+                          aria-hidden="true"
+                        />
+                      </span>
+                    }
+                  >
+                    <span {...stylex.props(styles.rowLabel)}>{createWorkspaceLabel}</span>
+                  </SheetRow>
                 ) : null}
                 {onInviteMembers ? (
                   <SheetRow
@@ -297,7 +301,9 @@ export function MobileWorkspaceSwitcherSheet({
 
           {/* Trap a hidden close target for keyboard / accessibility — the
              sheet's primary dismissal is the backdrop tap on vaul. */}
-          <DrawerClose {...stylex.props(sheetSurface.srOnly)}>Close</DrawerClose>
+          <DrawerClose {...stylex.props(sheetSurface.srOnly)}>
+            {t('common.close', 'Close')}
+          </DrawerClose>
         </div>
       </DrawerContent>
     </Drawer>

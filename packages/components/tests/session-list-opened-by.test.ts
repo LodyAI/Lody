@@ -253,7 +253,7 @@ describe('SessionList opened-by rendering', () => {
   // A pinned section header sticks only within its parent box, so that box must hold the rows.
   it.each([
     { state: 'loaded', sessions: [makeRow({ sessionId: 'opener' })], props: {} },
-    // Folded: GitHub Worktrees hands the list no rows or repos.
+    // Folded: Repositories hands the list no rows or repos.
     { state: 'folded', sessions: [], props: { repos: [] } },
     { state: 'loading', sessions: [], props: { repos: [], isLoading: true } },
   ])('keeps its section header in the list root while $state', ({ sessions, props }) => {
@@ -309,11 +309,11 @@ describe('SessionList opened-by rendering', () => {
       ?.querySelector('[data-session-row-leading-slot]');
     expect(openerLeading?.querySelectorAll('button')).toHaveLength(1);
     expect(openerLeading?.querySelector('[data-session-opened-by-toggle]')).not.toBeNull();
-    // A child keeps both connectors there instead.
+    // A child keeps its connector there instead.
     const childLeading = container
       ?.querySelector('[data-sidebar-session-id="opened-1"]')
       ?.querySelector('[data-session-row-leading-slot]');
-    expect(childLeading?.querySelectorAll('[data-session-tree-connector]')).toHaveLength(2);
+    expect(childLeading?.querySelector('[data-session-tree-connector="trunk"]')).not.toBeNull();
   });
 
   it('lets the disclosure toggle own keyboard activation without navigating', () => {
@@ -590,6 +590,35 @@ describe('Workspace placement under openers across groups', () => {
     // A hidden project (or a pinned opener, absent from every Workspace group)
     // cannot host the row, so it stays where it was.
     expect(place(natural, [opener], () => false)).toBe(natural);
+  });
+
+  it('merges GitHub repository groups whose names differ only by casing and displays the newest casing', () => {
+    const legacyLower = makeRow({
+      sessionId: 'legacy-lower',
+      repoFullName: 'LodyAI/lody',
+      latestMessageAt: 100,
+    });
+    const currentUpper = makeRow({
+      sessionId: 'current-upper',
+      repoFullName: 'LodyAI/Lody',
+      latestMessageAt: 200,
+    });
+
+    const groups = buildGroups(
+      [legacyLower, currentUpper],
+      [
+        { repoFullName: 'LodyAI/lody', collapsed: true },
+        { repoFullName: 'LodyAI/Lody', collapsed: false },
+      ],
+      false
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.repoFullName).toBe('LodyAI/Lody');
+    expect(groups[0]?.collapsed).toBe(true);
+    expect(groups[0]?.sessions.map((row) => row.sessionId)).toEqual([
+      'current-upper',
+      'legacy-lower',
+    ]);
   });
 });
 

@@ -1,8 +1,10 @@
 'use client';
 
 import { useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { MousePointer2, X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import type { VisualAnnotationReferencePayload } from '@lody/shared';
 import { truncateCommentBody } from '@lody/shared';
 import { themeColors } from '../../style/theme-colors.stylex';
@@ -104,7 +106,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '10px',
+    fontSize: text.captionSize,
     color: themeColors.mutedForeground,
   },
 });
@@ -120,6 +122,7 @@ export function VisualAnnotationReferenceChip({
   revealRemoveOnClick = false,
   className,
 }: VisualAnnotationReferenceChipProps) {
+  const { t } = useTranslation();
   const { reference } = item;
   const preview = truncateCommentBody(reference.body, 40);
   const target = reference.anchor.target;
@@ -158,7 +161,10 @@ export function VisualAnnotationReferenceChip({
             }}
             className={removeClassName}
             style={removeStyle.style}
-            aria-label="Remove visual annotation reference"
+            aria-label={t(
+              'chat.references.removeVisualAnnotation',
+              'Remove visual annotation reference'
+            )}
           >
             <X className={stylex.props(styles.removeGlyph).className} />
           </button>

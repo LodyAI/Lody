@@ -12,7 +12,7 @@ vi.mock('../src/agent/managed-agent-runtime', () => ({
     ensureCurrentRuntime: async () => ({ command: runtime.command }),
   }),
 }));
-import { discoverManagedPiExtensions } from '../src/agent/pi-extensions';
+import { discoverManagedPiExtensions, resolvePiExtensionPath } from '../src/agent/pi-extensions';
 
 let directory: string;
 afterEach(async () => {
@@ -50,4 +50,14 @@ it('runs only the fixed discovery command with profile environment, not arbitrar
   await expect(discoverManagedPiExtensions()).rejects.toThrow('Pi extension scan failed');
   runtime.supported = false;
   await expect(discoverManagedPiExtensions()).rejects.toThrow('does not support extension listing');
+});
+
+it('expands leading ~/ and ~\\ in resolvePiExtensionPath against the configured home directory', () => {
+  expect(resolvePiExtensionPath('~/extensions/demo.ts', '/Users/alice')).toBe(
+    '/Users/alice/extensions/demo.ts'
+  );
+  expect(resolvePiExtensionPath('~\\extensions\\demo.ts', '/Users/alice')).toBe(
+    '/Users/alice/extensions/demo.ts'
+  );
+  expect(resolvePiExtensionPath('/opt/pi/ext.ts', '/Users/alice')).toBe('/opt/pi/ext.ts');
 });

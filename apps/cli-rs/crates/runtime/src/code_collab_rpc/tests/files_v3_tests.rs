@@ -285,11 +285,13 @@ fn v3_query_file_and_read_cover_inline_gzip_known_keys_refresh_and_revocation() 
     assert_eq!(bin_ok.file.kind, CodeCollabV3FileKind::Binary);
     assert!(bin_ok.file.format.is_none());
 
-    // Invalid UTF-8 and missing file classified separately.
-    assert!(matches!(
-        h.query_file(&host, default_file_params("bad.utf8")),
-        CodeCollabV3QueryResponse::Error(err) if err.code == CodeCollabV3ErrorCode::InvalidEncoding
-    ));
+    // Non-UTF-8 without NUL (e.g. standard PDF header) classifies as binary rather than InvalidEncoding.
+    let bad_utf8_resp = h.query_file(&host, default_file_params("bad.utf8"));
+    let CodeCollabV3QueryResponse::FileOk(bad_utf8_ok) = bad_utf8_resp else {
+        panic!("expected FileOk(Binary) for bad.utf8, got {bad_utf8_resp:?}");
+    };
+    assert_eq!(bad_utf8_ok.file.kind, CodeCollabV3FileKind::Binary);
+    assert!(bad_utf8_ok.file.format.is_none());
     assert!(matches!(
         h.query_file(&host, default_file_params("nope.txt")),
         CodeCollabV3QueryResponse::Error(err) if err.code == CodeCollabV3ErrorCode::FileNotFound
@@ -2356,4 +2358,291 @@ fn v3_streams_save_protects_sensitive_paths_and_rechecks_authority_under_lock_an
         .unwrap()
         .insert("isArchived".into(), json!(true));
     assert_eq!(invoke(&status, &|| true), denied);
+}
+
+#[test]
+fn v3_chunked_large_binary_handles_entitlement_and_100_mib_ceiling() {
+    use lody_ports::{
+        BackendNetworkPolicy, BackendPort, CapabilitySet, ControlPlanePort, EntitlementPort,
+        EntitlementStatus, PlatformCapability, ProfileId, ProjectStorePort,
+        WellKnownDiscoveryDocument,
+    };
+    use std::io::{Seek, SeekFrom, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StaticEntitlement(Arc<AtomicBool>);
+    impl EntitlementPort for StaticEntitlement {
+        fn workspace_entitlement(&self, _: &WorkspaceId) -> PortResult<EntitlementStatus> {
+            Ok(EntitlementStatus::Active)
+        }
+        fn allows_large_file_download(&self, _: &WorkspaceId) -> PortResult<bool> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+    }
+    struct StaticBackend {
+        profile: lody_ports::BackendProfile,
+        control: crate::test_support::NoopControlPlane,
+        entitlement: StaticEntitlement,
+    }
+    impl BackendPort for StaticBackend {
+        fn profile(&self) -> &lody_ports::BackendProfile {
+            &self.profile
+        }
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            &self.control
+        }
+        fn entitlement(&self) -> Option<&dyn EntitlementPort> {
+            Some(&self.entitlement)
+        }
+    }
+
+    let paid = Arc::new(AtomicBool::new(false));
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let decoy_home = temp.path().join("decoy-home");
+    std::fs::create_dir_all(&decoy_home).unwrap();
+    let repo_dir = temp.path().join("project");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let projects = Arc::new(ScopedMemoryProjects::new());
+    projects.insert(
+        "ws_a",
+        LocalProjectRecord {
+            project_id: lody_app::LocalProjectId("proj-1".to_string()),
+            name: "project".to_string(),
+            root_path: repo_dir.clone(),
+            git_summary: None,
+        },
+    );
+    let dp = Arc::new(TestDataPlane::default());
+    dp.metas.lock().insert(
+        ("ws_a".to_string(), "s_main".to_string()),
+        meta_map(vec![
+            ("machineId", json!("m_here")),
+            (
+                "project",
+                json!({ "kind": "local", "localProjectId": "proj-1", "useWorktree": false }),
+            ),
+        ]),
+    );
+
+    let backend: Arc<dyn BackendPort> = Arc::new(StaticBackend {
+        profile: lody_ports::BackendProfile {
+            profile_id: ProfileId("test".into()),
+            server_origin: "https://example.invalid".into(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "test".into(),
+                control_api_url: "https://example.invalid".into(),
+                auth_issuer_url: "https://example.invalid".into(),
+                site_origin: None,
+                auth_methods: vec![],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::new([PlatformCapability::Billing]),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        control: crate::test_support::NoopControlPlane,
+        entitlement: StaticEntitlement(Arc::clone(&paid)),
+    });
+    let repos_root = data_dir.join("repos");
+    let store = lody_worktree::LocalTurnDiffStore::new(&data_dir);
+    let mut deps = crate::test_support::noop_deps(lody_app::MachineId("m_here".to_string()));
+    deps.default_cwd = decoy_home.clone();
+    deps.projects = Arc::clone(&projects) as Arc<dyn ProjectStorePort>;
+    deps.diff_store = Arc::new(store);
+    deps.worktree = Arc::new(lody_worktree::GitWorktreeManager::new(repos_root));
+    deps.backend = Some(backend);
+    let runtime =
+        crate::DaemonRuntime::with_settling_timeout(deps, std::time::Duration::from_millis(50))
+            .with_data_dir(data_dir)
+            .with_data_plane(dp);
+    let rpc = RuntimeCodeCollabRpc::new(runtime);
+    let ws = WorkspaceId("ws_a".to_string());
+    let local_caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(42),
+        account_id: None,
+    };
+    let local_ctx = CodeCollabCallContext {
+        caller: &local_caller,
+        workspace_id: &ws,
+        owner_session_id_hint: Some("s_main"),
+    };
+    let host = match rpc
+        .v3_context(
+            local_ctx,
+            &CodeCollabV3ContextRequest {
+                session_id: "s_main".to_string(),
+            },
+        )
+        .unwrap()
+    {
+        CodeCollabV3ContextResponse::Ok(ok) => ok.host_instance,
+        other => panic!("expected ok context, got {other:?}"),
+    };
+
+    // 6 MiB binary file (> 5 MiB preview limit, <= 100 MiB chunked limit) + 100 MiB + 1 oversized file + sensitive .npmrc.
+    let six_mib_len = 6 * 1024 * 1024u64;
+    {
+        let mut f = std::fs::File::create(repo_dir.join("movie.mp4")).unwrap();
+        f.write_all(b"\x00\x00\x00\x18ftypisom").unwrap();
+        f.seek(SeekFrom::Start(six_mib_len - 8)).unwrap();
+        f.write_all(b"TAIL_MP4").unwrap();
+    }
+    {
+        let f = std::fs::File::create(repo_dir.join("over100m.bin")).unwrap();
+        f.set_len(lody_app::CODE_COLLAB_V3_MAX_FILE_READ_BYTES + 1)
+            .unwrap();
+    }
+    {
+        let f = std::fs::File::create(repo_dir.join(".npmrc")).unwrap();
+        f.set_len(six_mib_len).unwrap();
+    }
+
+    let make_q = |path: &str, require_digest: Option<bool>| CodeCollabV3QueryRequest {
+        common: CodeCollabV3CommonParams {
+            session_id: "s_main".to_string(),
+            root_id: "main".to_string(),
+            host_instance: host.clone(),
+            capability_generation: 1,
+            limit: None,
+            cursor: None,
+            if_revision: None,
+        },
+        kind: CodeCollabV3QueryKind::File(Box::new(CodeCollabV3QueryFileParams {
+            require_digest,
+            ..default_file_params(path)
+        })),
+    };
+
+    // Local preview (requireDigest omitted or true) still rejects > 5 MiB binary with TooLarge.
+    for flag in [None, Some(true)] {
+        assert!(matches!(
+            rpc.v3_query(local_ctx, &make_q("movie.mp4", flag), CodeCollabV3MessageBudget::LOCAL_IPC).unwrap(),
+            CodeCollabV3QueryResponse::Error(err) if err.code == CodeCollabV3ErrorCode::TooLarge
+        ));
+    }
+
+    // Local chunked read (requireDigest: false) issues handle without full digest, even when unpaid.
+    let CodeCollabV3QueryResponse::FileOk(local_ok) = rpc
+        .v3_query(
+            local_ctx,
+            &make_q("movie.mp4", Some(false)),
+            CodeCollabV3MessageBudget::LOCAL_IPC,
+        )
+        .unwrap()
+    else {
+        panic!("expected FileOk for local 6 MiB chunked read");
+    };
+    assert_eq!(local_ok.file.kind, CodeCollabV3FileKind::Binary);
+    assert_eq!(local_ok.file.raw_bytes, six_mib_len);
+    assert!(local_ok.file.digest.is_none());
+
+    let CodeCollabV3ReadResponse::Ok(tail_read) = rpc
+        .v3_read(
+            local_ctx,
+            &CodeCollabV3ReadRequest {
+                session_id: "s_main".to_string(),
+                root_id: "main".to_string(),
+                host_instance: host.clone(),
+                capability_generation: 1,
+                handle: local_ok.file.handle,
+                offset: six_mib_len - 8,
+                length: 8,
+                accept_encodings: None,
+            },
+            CodeCollabV3MessageBudget::LOCAL_IPC,
+        )
+        .unwrap()
+    else {
+        panic!("expected tail read ok");
+    };
+    assert_eq!(
+        BASE64_STANDARD.decode(&tail_read.blocks[0].data).unwrap(),
+        b"TAIL_MP4"
+    );
+
+    // > 100 MiB is rejected locally even with requireDigest: false.
+    assert!(matches!(
+        rpc.v3_query(
+            local_ctx,
+            &make_q("over100m.bin", Some(false)),
+            CodeCollabV3MessageBudget::LOCAL_IPC,
+        )
+        .unwrap(),
+        CodeCollabV3QueryResponse::Error(err) if err.code == CodeCollabV3ErrorCode::TooLarge
+    ));
+
+    // Remote Streams caller: unpaid workspace fails closed with TooLarge.
+    let streams_caller = lody_app::CodeCollabV3VerifiedStreamsCaller {
+        scope: lody_app::CodeCollabV3StreamsAuthKind::SessionRead,
+        workspace_id: ws.clone(),
+        machine_id: "m_here".to_string(),
+        session_id: "s_main".to_string(),
+        owner_session_id: "s_main".to_string(),
+        subject_user_id: lody_app::UserId("user_1".to_string()),
+        caller_device_id: "dev_1".to_string(),
+        auth_generation: "gen_1".to_string(),
+        expires_at_ms: u64::MAX,
+    };
+    let streams_budget = CodeCollabV3MessageBudget::plain_streams(320);
+    assert!(matches!(
+        rpc.v3_streams_query(&streams_caller, &make_q("movie.mp4", Some(false)), streams_budget)
+            .unwrap(),
+        CodeCollabV3QueryResponse::Error(err) if err.code == CodeCollabV3ErrorCode::TooLarge
+    ));
+
+    // Paid remote workspace allows 6 MiB chunked handle + v3_streams_read, rejects > 100 MiB and .npmrc.
+    paid.store(true, Ordering::SeqCst);
+    let CodeCollabV3QueryResponse::FileOk(remote_ok) = rpc
+        .v3_streams_query(
+            &streams_caller,
+            &make_q("movie.mp4", Some(false)),
+            streams_budget,
+        )
+        .unwrap()
+    else {
+        panic!("expected FileOk for paid remote 6 MiB chunked read");
+    };
+    assert_eq!(remote_ok.file.raw_bytes, six_mib_len);
+    assert!(remote_ok.file.digest.is_none());
+    let CodeCollabV3ReadResponse::Ok(remote_head) = rpc
+        .v3_streams_read(
+            &streams_caller,
+            &CodeCollabV3ReadRequest {
+                session_id: "s_main".to_string(),
+                root_id: "main".to_string(),
+                host_instance: host.clone(),
+                capability_generation: 1,
+                handle: remote_ok.file.handle,
+                offset: 0,
+                length: 12,
+                accept_encodings: None,
+            },
+            streams_budget,
+        )
+        .unwrap()
+    else {
+        panic!("expected remote streams v3-read ok");
+    };
+    assert_eq!(
+        BASE64_STANDARD.decode(&remote_head.blocks[0].data).unwrap(),
+        b"\x00\x00\x00\x18ftypisom"
+    );
+
+    assert!(matches!(
+        rpc.v3_streams_query(&streams_caller, &make_q("over100m.bin", Some(false)), streams_budget)
+            .unwrap(),
+        CodeCollabV3QueryResponse::Error(err) if err.code == CodeCollabV3ErrorCode::TooLarge
+    ));
+    assert!(matches!(
+        rpc.v3_streams_query(&streams_caller, &make_q(".npmrc", Some(false)), streams_budget)
+            .unwrap(),
+        CodeCollabV3QueryResponse::Error(err) if err.code == CodeCollabV3ErrorCode::PermissionDenied
+    ));
 }

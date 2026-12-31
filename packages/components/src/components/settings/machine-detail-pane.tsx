@@ -71,6 +71,7 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { duplicateMachineIdsAtom } from '@/atoms/presence';
 import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useMachineActionState } from '@/hooks/use-machine-action-state';
@@ -98,7 +99,6 @@ import {
   WorkspaceMachineOwnerAvatar,
   type WorkspaceMachineAccordionMeta,
 } from './workspace-machine-accordion';
-import { settingsType as type } from './type.stylex';
 import { useVisibleSettingsTabs } from './settings-tabs';
 
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
@@ -107,7 +107,7 @@ const styles = stylex.create({
   quietLine: {
     margin: 0,
     fontSize: uiText.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
     textAlign: 'center',
   },
@@ -166,7 +166,12 @@ const styles = stylex.create({
     textAlign: 'center',
   },
   emptyIcon: { width: '24px', height: '24px', color: colors.tertiaryLabel },
-  emptyCopy: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  emptyCopy: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
   pane: {
     display: 'flex',
     flexDirection: 'column',
@@ -220,14 +225,26 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '1em',
+    fontSize: uiText.bodySize,
+    lineHeight: uiText.bodyLeading,
     fontWeight: 400,
     color: colors.label,
   },
-  titleMobile: { fontSize: '1.125em', textAlign: 'center' },
+  titleMobile: {
+    fontSize: uiText.headlineSize,
+    lineHeight: uiText.headlineLeading,
+    letterSpacing: uiText.headingTracking,
+    textAlign: 'center',
+  },
   ping: { display: 'flex', flexShrink: 0, alignItems: 'center', gap: space[1.5] },
   pushEnd: { marginInlineStart: 'auto' },
-  latency: { fontFamily: MONO, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  latency: {
+    fontFamily: MONO,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
+  },
   share: {
     display: 'flex',
     flexShrink: 0,
@@ -236,7 +253,12 @@ const styles = stylex.create({
     marginInlineStart: 'auto',
     paddingInlineStart: space[2],
   },
-  shareLabel: { whiteSpace: 'nowrap', fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  shareLabel: {
+    whiteSpace: 'nowrap',
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
   /** Between the management actions and the destructive ones: one structural line. */
   groupRule: {
     flexShrink: 0,
@@ -279,8 +301,18 @@ const styles = stylex.create({
     gap: space[2],
     marginInlineStart: 'auto',
   },
-  updateTitle: { fontSize: uiText.footnoteSize, color: colors.label },
-  updateVersion: { fontFamily: MONO, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  updateTitle: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.label,
+  },
+  updateVersion: {
+    fontFamily: MONO,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
+  },
   body: { flexGrow: 1, minHeight: 0, overflowY: 'auto' },
   bodyInAccordion: { overflowY: 'visible' },
 
@@ -312,6 +344,7 @@ const styles = stylex.create({
     fontSize: uiText.titleSize,
     fontWeight: 600,
     lineHeight: uiText.titleLeading,
+    letterSpacing: uiText.headingTracking,
     color: colors.label,
   },
   nestedMeta: {
@@ -321,12 +354,19 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   nestedHeroActions: { display: 'flex', flexShrink: 0, alignItems: 'center', gap: space[2] },
   nestedPingOk: {
-    color: colors.success,
-    backgroundColor: `color-mix(in oklab, ${colors.success} 12%, transparent)`,
+    color: {
+      default: `color-mix(in oklab, ${colors.success} 82%, ${colors.label})`,
+      ':disabled': colors.secondaryLabel,
+    },
+    backgroundColor: {
+      default: `color-mix(in oklab, ${colors.raisedBackground} 90%, ${colors.success})`,
+      ':hover': `color-mix(in oklab, ${colors.raisedBackground} 84%, ${colors.success})`,
+    },
     fontVariantNumeric: 'tabular-nums',
   },
   /** One continuous page: every block is set apart by the same page gap. */
@@ -335,12 +375,6 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: space[6],
     minWidth: 0,
-  },
-  nestedRenameRow: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[2],
-    minWidth: '220px',
   },
 });
 
@@ -541,8 +575,7 @@ export type MachineDetailPaneProps = {
   onRestoreIdentity?: (source: MachineId, target: MachineId) => Promise<void>;
   restoreIdentityCandidates?: MachineViewMeta[];
   canRevokeCredentials?: boolean;
-  /** Must reject on failure so the confirm dialog stays open; the callback owns
-   *  surfacing the error (toast) exactly once. */
+  /** Runs after the confirm dialog has closed; the callback surfaces its own failure once. */
   onRevokeCredentials?: () => Promise<void>;
   monitorSnapshot?: MachineMonitorSnapshot | null;
   monitorState?: MachineMonitorViewState;
@@ -637,6 +670,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
     contentMode.descriptor.contentMode !== 'e2ee';
   const isMobile = useIsMobile();
   const inSettingsPane = useInSettingsPane();
+  const hasDuplicate = useAtomValue(duplicateMachineIdsAtom).has(machine.id);
   const monitoredOnline = useMachineOnlineStatus(machine.id) === 'online';
   // The accordion list already owns the workspace-wide presence snapshot. Reuse
   // it so collapsing and expanding a row cannot briefly change the status dot.
@@ -1053,7 +1087,10 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
 
           <div {...stylex.props(styles.nestedTabBody)}>
             {daemonUpdateStatus ? (
-              <div role="status" {...stylex.props(surface.formBlock, styles.update)}>
+              <div
+                role="status"
+                {...stylex.props(surface.formBlock, styles.update, styles.updateNested)}
+              >
                 {t(`settings.agent.machineLifecycle.phase.${daemonUpdateStatus.phase}`, {
                   defaultValue: {
                     preparing: 'Downloading and checking update',
@@ -1229,8 +1266,10 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                         'settings.devices.credentials.disconnect',
                         'Revoke machine access'
                       )}
+                      disabled={revoking}
                       onClick={() => setRevokeOpen(true)}
                     >
+                      {revoking ? <Spinner size="small" /> : null}
                       {t('settings.devices.credentials.disconnect', 'Revoke machine access')}
                     </Button>
                   </CompactRow>
@@ -1259,9 +1298,10 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                         'workspace.machines.removeFromWorkspace',
                         'Remove from workspace'
                       )}
-                      disabled={!canDelete}
+                      disabled={!canDelete || deleting}
                       onClick={() => setDeleteOpen(true)}
                     >
+                      {deleting ? <Spinner size="small" /> : null}
                       {t('workspace.machines.removeAction', 'Remove')}
                     </Button>
                   </CompactRow>
@@ -1440,9 +1480,14 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                               'settings.devices.credentials.disconnect',
                               'Revoke machine access'
                             )}
+                            disabled={revoking}
                             onClick={() => setRevokeOpen(true)}
                           >
-                            <Unplug {...stylex.props(styles.iconFill)} />
+                            {revoking ? (
+                              <Spinner size="small" />
+                            ) : (
+                              <Unplug {...stylex.props(styles.iconFill)} />
+                            )}
                           </Button>
                         }
                       />
@@ -1464,10 +1509,14 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                                 'workspace.machines.removeFromWorkspace',
                                 'Remove from workspace'
                               )}
-                              disabled={!canDelete}
+                              disabled={!canDelete || deleting}
                               onClick={() => setDeleteOpen(true)}
                             >
-                              <LogOut {...stylex.props(styles.icon14)} />
+                              {deleting ? (
+                                <Spinner size="small" />
+                              ) : (
+                                <LogOut {...stylex.props(styles.icon14)} />
+                              )}
                               {t('workspace.machines.removeFromWorkspace', 'Remove from workspace')}
                             </Button>
                           </span>
@@ -1604,7 +1653,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
                               onClick={() => {
                                 setDeleteOpen(true);
                               }}
-                              disabled={!canDelete}
+                              disabled={!canDelete || deleting}
                               tone="destructive"
                               icon={LogOut}
                             >
@@ -1655,6 +1704,14 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
               ) : !isMobile ? (
                 <div {...stylex.props(styles.metaRow)}>{metaBadges}</div>
               ) : null}
+              {hasDuplicate && (
+                <div role="status" {...stylex.props(surface.formBlock, styles.update)}>
+                  {t(
+                    'settings.machines.duplicateId',
+                    'Two computers are running Lody as this machine and may run the same tasks. Quit Lody on one of them.'
+                  )}
+                </div>
+              )}
               {daemonUpdateStatus && (
                 <div role="status" {...stylex.props(surface.formBlock, styles.update)}>
                   {t(`settings.agent.machineLifecycle.phase.${daemonUpdateStatus.phase}`, {
@@ -1815,17 +1872,13 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={deleting}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
             <Button
-              disabled={deleting}
               onClick={() => {
                 void handleDelete();
               }}
               variant="destructive"
             >
-              {deleting && <Spinner size="small" />}
               {t('workspace.machines.removeAction', 'Remove')}
             </Button>
           </AlertDialog.Footer>
@@ -1847,24 +1900,18 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={revoking}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
             <Button
-              disabled={revoking}
               onClick={() => {
+                setRevokeOpen(false);
                 setRevoking(true);
+                // A failure is reported by the callback itself.
                 void onRevokeCredentials?.()
-                  .then(() => setRevokeOpen(false))
-                  .catch(() => {
-                    // Failure: the callback surfaces the error toast itself;
-                    // keep the dialog open so "still not revoked" stays visible.
-                  })
+                  .catch(() => undefined)
                   .finally(() => setRevoking(false));
               }}
               variant="destructive"
             >
-              {revoking ? <Spinner size="small" /> : null}
               {t('settings.devices.credentials.disconnect', 'Revoke machine access')}
             </Button>
           </AlertDialog.Footer>

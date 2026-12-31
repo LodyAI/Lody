@@ -68,6 +68,15 @@ void test('recovery reload awaits IPC rejection and falls back to document reloa
       '@lody/components/lib/boot-failure': {
         renderBootFailure: (_root, _error, value) => {
           options = value
+        },
+        resolveBootFailureLanguage: () => 'en'
+      },
+      './recovery-copy': {
+        RECOVERY_PAGE_COPY: {
+          en: {
+            documentTitle: 'Lody — Recovery',
+            fallbackMessage: 'Lody could not load the main window.'
+          }
         }
       },
       '@lody/components/lib/electron-ipc-client': {

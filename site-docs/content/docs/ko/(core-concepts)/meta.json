@@ -2,15 +2,11 @@
   "title": "핵심 개념",
   "pages": [
     "concepts",
+    "machines",
     "session",
-    "session-tabs",
     "local-project",
-    "cloud-machine",
     "github",
     "gitlab",
-    "worktrees",
-    "encrypted-workspaces",
-    "encrypted-workspaces-ledger",
-    "encrypted-workspaces-security-code"
+    "worktrees"
   ]
 }

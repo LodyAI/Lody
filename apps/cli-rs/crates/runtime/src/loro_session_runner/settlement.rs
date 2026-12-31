@@ -18,6 +18,7 @@ pub(crate) struct LoroTurnSettlement {
     pub cancelled: bool,
     pub user_stop: bool,
     pub error_message: Option<String>,
+    pub latest_usage: Option<serde_json::Value>,
 }
 
 impl LoroTurnSettlement {
@@ -37,6 +38,7 @@ impl LoroTurnSettlement {
             cancelled: false,
             user_stop: false,
             error_message: Some(error_message.into()),
+            latest_usage: None,
         }
     }
 
@@ -57,6 +59,7 @@ impl LoroTurnSettlement {
             cancelled: true,
             user_stop,
             error_message: Some(reason.to_string()),
+            latest_usage: None,
         }
     }
 }
@@ -109,10 +112,15 @@ impl LoroSessionRunner {
         error_message: Option<String>,
         slot: &Arc<Mutex<SessionSlot>>,
     ) {
-        let (was_interrupt, ownership_lost) = {
+        let (was_interrupt, ownership_lost, port) = {
             let guard = slot.lock();
-            (guard.interrupt_cancel, guard.ownership_lost)
+            (
+                guard.interrupt_cancel,
+                guard.ownership_lost,
+                guard.warm.as_ref().map(|w| Arc::clone(&w.port)),
+            )
         };
+        let latest_usage = port.and_then(|p| p.latest_usage());
         let turn_ids = take_settled_turn_ids(slot, turn_id);
         if !ownership_lost {
             let (status, failed) = match outcome {
@@ -135,6 +143,7 @@ impl LoroSessionRunner {
             cancelled: matches!(outcome, TurnOutcome::Canceled),
             user_stop: matches!(outcome, TurnOutcome::Canceled) && !was_interrupt,
             error_message,
+            latest_usage,
         });
     }
 

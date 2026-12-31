@@ -16,7 +16,7 @@ this is not a measurement of a complete installer.
 
 ## Decision and boundaries
 
-`scripts/cli-native-deps.mjs` owns the CLI payload. Its clean staging pass selects
+`apps/electron/scripts/cli-native-deps.mjs` owns the CLI payload. Its clean staging pass selects
 the Node distribution explicitly instead of copying browser, bundler, web and
 base64 variants. The package metadata remains unchanged so Node conditional
 exports and `require.resolve` continue to work. The renderer builds its browser

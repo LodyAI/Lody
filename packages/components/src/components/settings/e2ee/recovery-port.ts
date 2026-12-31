@@ -27,11 +27,24 @@ export type RecoveryPort = {
   readonly create:
     | (() => Promise<RecoveryCancelled | { readonly outcome: 'created'; readonly vaultId: string }>)
     | null;
-  /** Create the account's vault directly with a passkey ceremony when supported. */
+  /** Create the account's vault directly with a passkey ceremony when supported. A host
+   * that can also back up `backupWorkspaceId` from the vault it just opened reports that
+   * setup as `backup`, which saves the person a third passkey prompt; a host that cannot
+   * omits `backup`, and the section sets the workspace up afterwards. Only a person
+   * choosing a nearby device after local creation was unavailable opts into its picker. */
   readonly createWithPasskey?:
     | ((
-        label?: string
-      ) => Promise<RecoveryCancelled | { readonly outcome: 'created'; readonly vaultId: string }>)
+        label?: string,
+        backupWorkspaceId?: string,
+        options?: { readonly allowOtherDevice: true }
+      ) => Promise<
+        | RecoveryCancelled
+        | {
+            readonly outcome: 'created';
+            readonly vaultId: string;
+            readonly backup?: RecoverySetupResult;
+          }
+      >)
     | null;
   /** Create the account's vault directly with an Argon2id password wrap when supported. */
   readonly createWithPassword?:
@@ -154,8 +167,9 @@ export type RecoveryReplacementPort = {
     readonly compromised: boolean;
     readonly options?: RecoveryUnlockOptions;
   }) => Promise<RecoveryCancelled | RecoveryReplacementResult>;
-  /** Give up an unfinished replacement. */
-  readonly abandon: () => Promise<RecoveryReplacementResult>;
+  /** Give up an unfinished replacement. `unconfirmed`: this device could not tell whether
+   * the new vault's recovery access was cut off, as when another device started it. */
+  readonly abandon: () => Promise<RecoveryReplacementResult & { readonly unconfirmed?: true }>;
 };
 
 export type RecoveryUnlockMethod = 'file' | 'passkey' | 'password';

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import {
@@ -9,8 +10,11 @@ import {
   selectPrimaryIncompatibleWorkspace
 } from '../../shared/rust-e2ee-incompatibility.ts'
 import {
-  formatRepairWizardError,
+  REPAIR_WIZARD_ACTION_KEYS,
   readRepairErrorCode,
+  repairWizardDescriptionKeys,
+  repairWizardErrorKey,
+  repairWizardTitleKey,
   runIncompatibleE2eeAdmit,
   runIncompatibleE2eeResetAndPrepare
 } from './local-e2ee-repair-wizard-core.ts'
@@ -258,8 +262,14 @@ void test('runIncompatibleE2eeResetAndPrepare + runIncompatibleE2eeAdmit run ful
   assert.deepEqual(fallbackOutcome, { outcome: 'reset_only_done', openedForRepair: false })
   assert.deepEqual(cliOnlyCalls, [{ workspaceId: 'ws-2', resetId: 'reset-uuid-2' }])
 
-  assert.match(formatRepairWizardError('e2ee_machine_binding_conflict', false), /conflicts/)
-  assert.match(formatRepairWizardError('e2ee_account_unavailable', true), /账号/)
+  assert.equal(
+    repairWizardErrorKey('e2ee_machine_binding_conflict'),
+    'desktop.e2eeRepair.error.bindingConflict'
+  )
+  assert.equal(
+    repairWizardErrorKey('e2ee_account_unavailable'),
+    'desktop.e2eeRepair.error.accountUnavailable'
+  )
 
   assert.equal(
     readRepairErrorCode(
@@ -396,17 +406,23 @@ void test('runIncompatibleE2eeResetAndPrepare + runIncompatibleE2eeAdmit run ful
   )
   assert.equal(conflictCliResetCalled, false)
 
-  const genericEn = formatRepairWizardError('e2ee_local_agent_unavailable', false)
-  assert.notEqual(formatRepairWizardError('e2ee_custody_locked', false), genericEn)
-  assert.notEqual(formatRepairWizardError('e2ee_storage', false), genericEn)
-  assert.notEqual(formatRepairWizardError('e2ee_permissions', false), genericEn)
-  assert.notEqual(formatRepairWizardError('e2ee_upgrade-required', false), genericEn)
-  assert.match(formatRepairWizardError('e2ee_custody_locked', false), /keychain/i)
-  assert.match(formatRepairWizardError('e2ee_storage', false), /storage|disk/i)
-  assert.match(formatRepairWizardError('e2ee_permissions', false), /permissions/i)
-  assert.match(formatRepairWizardError('e2ee_upgrade-required', false), /Update/i)
-  assert.match(formatRepairWizardError('e2ee_conflict', false), /security codes/i)
-  assert.match(formatRepairWizardError('e2ee_conflict', true), /安全码/)
+  const english = readLocale('en')
+  const generic = repairWizardErrorKey('e2ee_local_agent_unavailable')
+  assert.equal(repairWizardErrorKey('something_new'), generic)
+  for (const code of [
+    'e2ee_custody_locked',
+    'e2ee_storage',
+    'e2ee_permissions',
+    'e2ee_upgrade-required'
+  ]) {
+    assert.notEqual(repairWizardErrorKey(code), generic)
+  }
+  assert.match(english[repairWizardErrorKey('e2ee_custody_locked')], /keychain/i)
+  assert.match(english[repairWizardErrorKey('e2ee_storage')], /storage|disk/i)
+  assert.match(english[repairWizardErrorKey('e2ee_permissions')], /permissions/i)
+  assert.match(english[repairWizardErrorKey('e2ee_upgrade-required')], /Update/i)
+  assert.match(english[repairWizardErrorKey('e2ee_conflict')], /security codes/i)
+  assert.match(readLocale('zh_CN')[repairWizardErrorKey('e2ee_conflict')], /安全码/)
 })
 
 void test('runIncompatibleE2eeResetAndPrepare releases repair-opened reader on later failure without closing pre-existing readers', async () => {
@@ -550,4 +566,64 @@ void test('runIncompatibleE2eeResetAndPrepare releases repair-opened reader on l
     /e2ee_custody_locked/
   )
   assert.deepEqual(closedPreexisting, [])
+})
+
+const LOCALES = ['en', 'zh_CN', 'zh_Hant', 'ja', 'ko', 'es', 'fr', 'ru']
+
+function readLocale(language) {
+  return JSON.parse(
+    readFileSync(new URL(`../../../../../locales/${language}.json`, import.meta.url), 'utf8')
+  )
+}
+
+void test('repair wizard copy follows the step and is translated in every product language', () => {
+  assert.equal(repairWizardTitleKey('detected'), 'desktop.e2eeRepair.title.detected')
+  assert.equal(repairWizardTitleKey('waiting_keys'), 'desktop.e2eeRepair.title.waiting')
+  assert.deepEqual(repairWizardDescriptionKeys('confirm_pair', 'os-keystore'), [
+    'desktop.e2eeRepair.description.confirm'
+  ])
+  // A machine without an OS keystore is told its keys are files.
+  assert.deepEqual(repairWizardDescriptionKeys('confirm_pair', 'file'), [
+    'desktop.e2eeRepair.description.confirm',
+    'desktop.e2eeRepair.description.fileProtection'
+  ])
+  // The error step keeps the detected explanation; the error line says what failed.
+  assert.deepEqual(repairWizardDescriptionKeys('error', null), [
+    'desktop.e2eeRepair.description.detected'
+  ])
+
+  const steps = ['detected', 'resetting', 'confirm_pair', 'pairing', 'waiting_keys']
+  const keys = new Set([
+    ...[...steps, 'reset_only_done', 'done', 'error'].map(repairWizardTitleKey),
+    ...[...steps, 'reset_only_done', 'done'].flatMap((step) =>
+      repairWizardDescriptionKeys(step, 'file')
+    ),
+    ...[
+      'e2ee_account_unavailable',
+      'e2ee_local_agent_pending',
+      'e2ee_custody_locked',
+      'e2ee_storage',
+      'e2ee_permissions',
+      'e2ee_upgrade-required',
+      'e2ee_conflict',
+      'e2ee_binding_conflict',
+      'e2ee_local_agent_unavailable'
+    ].map(repairWizardErrorKey),
+    ...Object.values(REPAIR_WIZARD_ACTION_KEYS)
+  ])
+  const english = readLocale('en')
+  for (const language of LOCALES) {
+    const resources = readLocale(language)
+    for (const key of keys) {
+      assert.equal(typeof resources[key], 'string', `${language} lacks ${key}`)
+      assert.notEqual(resources[key].trim(), '', `${language} ${key} is empty`)
+      if (language !== 'en') {
+        // Every translated language states its own words rather than English ones.
+        assert.notEqual(resources[key], english[key], `${language} ${key} is untranslated`)
+      }
+    }
+  }
+  // Traditional Chinese is its own text, not the Simplified table.
+  const title = repairWizardTitleKey('detected')
+  assert.notEqual(readLocale('zh_Hant')[title], readLocale('zh_CN')[title])
 })

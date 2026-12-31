@@ -801,3 +801,90 @@ pub(crate) fn list_active_operations(conn: &Connection) -> PortResult<Vec<Stored
     }
     Ok(out)
 }
+
+/// Deletes all requester-private operation rows (and cascaded items/receipts/watches)
+/// plus `operation_retired_ids` for a permanently deleted session.
+/// Deletes from `operations` before `operation_retired_ids` because the `AFTER DELETE`
+/// trigger on `operations` inserts into `operation_retired_ids`.
+pub(crate) fn delete_requester_session_operations(
+    conn: &mut Connection,
+    requester_session_id: &str,
+) -> PortResult<usize> {
+    if requester_session_id.trim().is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.transaction().map_err(map_sql_err)?;
+    let deleted_ops = tx
+        .execute(
+            "DELETE FROM operations WHERE requester_session_id = ?1",
+            params![requester_session_id],
+        )
+        .map_err(map_sql_err)?;
+    let deleted_retired = tx
+        .execute(
+            "DELETE FROM operation_retired_ids WHERE requester_session_id = ?1",
+            params![requester_session_id],
+        )
+        .map_err(map_sql_err)?;
+    tx.commit().map_err(map_sql_err)?;
+    Ok(deleted_ops + deleted_retired)
+}
+
+#[cfg(test)]
+mod delete_session_tests {
+    use super::*;
+
+    #[test]
+    fn delete_requester_session_operations_removes_ops_and_retired_ids_only_for_target_session() {
+        use lody_ports::InboxStorePort as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            crate::SqliteStore::open(crate::SqliteDataLayout::new(dir.path())).expect("open store");
+        {
+            let conn = store.conn.lock();
+            for (sid, op_id) in [("sess-del", "op-1"), ("sess-keep", "op-2")] {
+                conn.execute(
+                    "INSERT INTO operations (
+                        workspace_id, owner_machine_id, requester_session_id, requester_user_id,
+                        operation_id, kind, fingerprint, canonical_command_json, frozen_config_json,
+                        initiator_chain_depth, created_at, deadline_at, state, items_json
+                    ) VALUES ('ws', 'm1', ?1, 'u1', ?2, 'chat', 'fp', '{}', '{}', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:10:00Z', 'active', '[]')",
+                    params![sid, op_id],
+                )
+                .expect("insert op");
+            }
+        }
+
+        let removed = store
+            .delete_requester_session_operations("sess-del")
+            .expect("delete ops");
+        assert!(removed >= 1);
+
+        let conn = store.conn.lock();
+        let count_ops: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE requester_session_id = 'sess-del'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count ops");
+        let count_retired: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM operation_retired_ids WHERE requester_session_id = 'sess-del'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count retired");
+        let count_keep: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE requester_session_id = 'sess-keep'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count keep");
+        assert_eq!(count_ops, 0);
+        assert_eq!(count_retired, 0);
+        assert_eq!(count_keep, 1);
+    }
+}

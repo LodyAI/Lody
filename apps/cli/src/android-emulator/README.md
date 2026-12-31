@@ -34,7 +34,7 @@ avcC/AVCC at this adapter. Android requires WebCodecs H.264 and has no MJPEG fal
 
 ## Runtime release boundary
 
-scrcpy-server 3.3.3 is pinned by exact size and SHA-256 in `runtime.ts`. Cache hits
+scrcpy-server 3.3.3 is pinned by exact size and SHA-256 in `connection.ts`. Cache hits
 are verified; downloads use the injected public managed-runtime base URL. No PATH
 scrcpy, npm executable, latest-version resolution or unsigned fallback is used.
 Tango versions are locked; stream-extra is deduplicated because Consumable uses

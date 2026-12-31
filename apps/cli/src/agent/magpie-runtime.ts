@@ -3,9 +3,15 @@ import { homedir } from 'node:os';
 import { magpieProfileDirectory, syncCodexMagpieSkills, writeMagpieFile } from './magpie-profile';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { MAGPIE_TOKEN, normalizeMagpieGateway } from '@lody/shared';
+import {
+  MAGPIE_TOKEN,
+  normalizeMagpieGateway,
+  SESSION_IMAGE_ALLOWED_MIME_TYPES,
+} from '@lody/shared';
 import { mergeLoopbackNoProxy } from '@lody/shared/proxy-env';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+
+import type { DeepSeekHarnessCatalogModel } from '@/agent/deepseek-harness-runtime';
 
 const modelSchema = z.object({
   id: z
@@ -28,9 +34,13 @@ const modelSchema = z.object({
 const catalogSchema = z.object({ data: z.array(z.unknown()).min(1).max(2048) });
 export type MagpieModel = z.infer<typeof modelSchema>;
 
+// Magpie relays vendor modality labels, which may be the `image` shorthand or
+// image MIME types (image/jpeg, image/png, image/gif, image/webp).
+const IMAGE_INPUT_MODALITIES = new Set<string>(['image', ...SESSION_IMAGE_ALLOWED_MIME_TYPES]);
+
 /** Missing capability metadata falls back to text-only, never to an image claim. */
 const acceptsImageInput = (model: MagpieModel) =>
-  model.modalities?.input?.includes('image') ?? false;
+  model.modalities?.input?.some((modality) => IMAGE_INPUT_MODALITIES.has(modality)) ?? false;
 
 /** Validate each entry separately so one bad model names itself instead of the catalog. */
 function parseMagpieCatalog(payload: unknown): MagpieModel[] {
@@ -103,6 +113,27 @@ export async function readMagpieModels(
   return models;
 }
 
+/**
+ * Map Magpie's advisory catalog onto the Harness `llm-deepseek.models` schema.
+ *
+ * The Harness reads model capabilities only from this configured catalog: its
+ * endpoint discovery yields bare ids, so a gateway catalog alone always
+ * resolves text-only and cannot advertise ACP image prompts.
+ */
+export function buildDeepSeekHarnessModels(
+  models: readonly MagpieModel[]
+): DeepSeekHarnessCatalogModel[] {
+  return models.map((m) => ({
+    id: m.id,
+    name: m.display_name ?? m.id,
+    // Report only what the catalog states; the Harness defaults stay in charge
+    // of anything Magpie leaves out, exactly as they do without this catalog.
+    ...(m.context_window ? { contextWindow: m.context_window } : {}),
+    ...(m.max_output_tokens ? { maxTokens: m.max_output_tokens } : {}),
+    inputModalities: acceptsImageInput(m) ? (['text', 'image'] as const) : (['text'] as const),
+  }));
+}
+
 export function buildMagpiePiCatalog(gateway: string, models: readonly MagpieModel[]) {
   return {
     providers: {
@@ -126,7 +157,14 @@ export function buildMagpiePiCatalog(gateway: string, models: readonly MagpieMod
 
 // JSON string escaping is also valid for TOML basic strings. Catalog text is
 // always quoted, including table keys, so model IDs cannot inject configuration.
-const quoted = (value: string) => JSON.stringify(value).replace(/\u007f/g, '\\u007f');
+// Replace lone UTF-16 surrogates with U+FFFD before JSON.stringify so TOML never receives illegal \ud800..\udfff escapes.
+const toWellFormedUtf16 = (value: string): string =>
+  value.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    '\uFFFD'
+  );
+const quoted = (value: string) =>
+  JSON.stringify(toWellFormedUtf16(value)).replace(/\u007f/g, '\\u007f');
 const stringArray = (values: readonly string[]) => `[${values.map(quoted).join(', ')}]`;
 
 export function buildMagpieKimiConfig(gateway: string, models: readonly MagpieModel[]): string {
@@ -204,7 +242,15 @@ export async function prepareMagpieRuntime(
   root = join(getLodyDataDir(), 'magpie'),
   fetcher: typeof fetch = fetch,
   home = homedir()
-): Promise<{ env: Record<string, string>; args: string[] }> {
+): Promise<{
+  env: Record<string, string>;
+  args: string[];
+  /**
+   * The DeepSeek Harness needs the catalog in its own profile, not only in the
+   * environment: without it the provider cannot resolve image support.
+   */
+  modelCatalog?: DeepSeekHarnessCatalogModel[];
+}> {
   const base = normalizeMagpieGateway(gateway);
   if (!['claude', 'codex', 'pi', 'deepseek', 'kimi', 'grok', 'bub'].includes(agentType))
     throw new Error('Unsupported Magpie runtime');
@@ -223,7 +269,11 @@ export async function prepareMagpieRuntime(
       },
     };
   if (agentType === 'deepseek')
-    return { args: [], env: { DEEPSEEK_BASE_URL: `${base}/v1`, DEEPSEEK_API_KEY: MAGPIE_TOKEN } };
+    return {
+      args: [],
+      env: { DEEPSEEK_BASE_URL: `${base}/v1`, DEEPSEEK_API_KEY: MAGPIE_TOKEN },
+      modelCatalog: buildDeepSeekHarnessModels(models),
+    };
   if (agentType === 'bub') {
     // Python HTTP clients can inherit macOS system proxies even without HTTP_PROXY.
     const bypass = mergeLoopbackNoProxy(process.env.NO_PROXY, process.env.no_proxy);

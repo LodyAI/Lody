@@ -10,31 +10,44 @@ pub mod control_backend;
 pub mod convex_auth;
 pub mod convex_client;
 pub mod e2ee_backend;
+mod e2ee_ledger_read;
 pub mod e2ee_machine_backend;
 pub mod e2ee_machine_controller;
 pub mod e2ee_mount_fsm;
-mod e2ee_streams_crypto;
 pub mod e2ee_streams_rpc;
+#[cfg(test)]
+#[path = "../tests/support/fake_rooms.rs"]
+mod fake_rooms;
 mod github_catalog;
+pub mod identity_restore;
 pub mod loro_streams;
-pub mod roost_transport;
+mod notifications;
+pub mod roost_watchers;
+pub mod rpc_streams_http;
+pub mod server_clock;
 pub mod sync_fsm;
 
 pub use cloud_attachments::{
-    CloudAttachmentClient, attach_cloud_uploader, is_text_previewable, resolve_allowed_image_mime,
-    resolve_file_mime_type,
+    CloudAttachmentClient, attach_cloud_uploader, is_text_previewable, resolve_file_mime_type,
 };
 pub use cloud_auth::{
-    CloudAuthEndpoints, DaemonStartAuthPreflight, MACHINE_PAIRING_TOKEN_PREFIX,
+    CloudAuthEndpoints, DaemonStartAuthPreflight, LogoutOutcome, MACHINE_PAIRING_TOKEN_PREFIX,
     StandaloneAuthOutcome, ValidateCliTokenOutcome, ValidatedUser,
     check_daemon_start_auth_preflight, exchange_machine_pairing_token_blocking,
-    is_machine_pairing_credential, login_with_credential_blocking, resolve_cloud_auth_endpoints,
-    validate_cli_token_blocking, write_credentials_v3,
+    is_machine_pairing_credential, login_with_credential_blocking, logout_credentials,
+    resolve_cloud_auth_endpoints, validate_cli_token_blocking, write_credentials_v3,
 };
-pub use cloud_bridge::CloudSyncBridge;
+pub use cloud_bridge::{
+    AuthRevokedHook, CloudSyncBridge, InMemoryCredentialReloader, PrepareManagedUpgradeHook,
+    PreparedManagedUpgrade, ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook,
+    RemoteAutomationControlHook, WorkspaceOnlineHook, current_rust_daemon_platform,
+};
 pub use cloud_config::{
-    CloudEnvConfig, ElectronSessionBootstrap, bootstrap_credentials_from_electron_session_blocking,
-    read_cloud_credentials,
+    CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,
+    RejectedCredentialCleanupResult, bootstrap_credentials_from_electron_session_blocking,
+    canonical_http_origin, clear_rejected_cloud_credentials,
+    mint_in_memory_credentials_from_electron_session_blocking, read_cloud_credentials,
+    validate_in_memory_cli_api_key_blocking,
 };
 pub use cloud_link::{
     AuthCell, AuthState, E2eeWorkspaceAccessProvider, SecretString, StreamBackoff, TokenSnapshot,
@@ -42,7 +55,7 @@ pub use cloud_link::{
 };
 pub use control_backend::{
     ControlBackendPortAdapter, ConvexControlBackend, discover_server_profile,
-    discover_server_profile_blocking,
+    discover_server_profile_blocking, discover_server_profile_blocking_no_redirect,
 };
 pub use convex_auth::{
     BrokeredConvexAuth, ConvexAuthProvider, ConvexJwtBroker, HostAuthTokenSource,
@@ -60,9 +73,11 @@ pub use e2ee_machine_backend::{
 };
 pub use e2ee_machine_controller::{
     ControllerCustodyMode, E2eeKeyringBridgePort, E2eeMachineControllerConfig,
-    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eeRemovedTombstone, E2eeWipeFencePort,
-    LocalFsE2eeWipeFence, NoopE2eeKeyringBridge, PairingConfirmation, PairingEvent,
-    VerifiedWorkspaceLedgerSnapshot,
+    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eePluginCustodyHook,
+    E2eeRemovedTombstone, E2eeWipeFencePort, LocalFsE2eeWipeFence, NoopE2eeKeyringBridge,
+    PairingConfirmation, PairingEvent, VerifiedWorkspaceLedgerSnapshot, is_loopback_http_url_str,
+    validate_discovered_pairing_profile_transport, validate_offer_endpoints_against_profile,
+    validate_pairing_origin_transport,
 };
 pub use e2ee_mount_fsm::{
     E2eeMountEffect, E2eeMountEvent, E2eeWorkspaceMountState, transition as transition_e2ee_mount,
@@ -73,10 +88,18 @@ pub use e2ee_streams_rpc::{
     WorkspaceAccessRpcTokenSource, e2ee_rpc_req_stream_id, e2ee_rpc_req_stream_url,
     e2ee_rpc_res_stream_id, e2ee_rpc_res_stream_url, validate_e2ee_rpc_stream_url,
 };
+pub use identity_restore::{
+    CLI_EXIT_CODE_AUTH_FAILURE, CLI_EXIT_CODE_RETRYABLE_STARTUP,
+    MACHINE_IDENTITY_RESTORE_INTENT_FILE, MachineIdentityRestoreError,
+    MachineIdentityRestoreIntent, apply_pending_machine_identity_restore,
+    cancel_prepared_machine_identity_restore, prepare_machine_identity_restore,
+};
 pub use lody_core::ServerProfile;
 pub use lody_core::profile::{
-    clear_server_profile, load_server_bearer_token, load_server_profile, save_server_profile,
+    clear_server_profile, load_server_bearer_token, load_server_bearer_token_for_flat_layout,
+    load_server_profile, save_server_profile,
 };
+pub use rpc_streams_http::ReqwestRpcStreamsHttp;
 pub use sync_fsm::{CloudSyncEffect, CloudSyncMachine, CloudSyncPhase};
 
 use lody_ports::{BackendNetworkPolicy, PortError, PortErrorKind, PortResult};
@@ -88,6 +111,13 @@ const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 20_000;
 
 pub(crate) fn build_http_client(network: &BackendNetworkPolicy) -> PortResult<Client> {
+    build_http_client_with_redirect(network, true)
+}
+
+pub(crate) fn build_http_client_with_redirect(
+    network: &BackendNetworkPolicy,
+    follow_redirects: bool,
+) -> PortResult<Client> {
     let connect_timeout = Duration::from_millis(
         network
             .connect_timeout_ms
@@ -98,6 +128,9 @@ pub(crate) fn build_http_client(network: &BackendNetworkPolicy) -> PortResult<Cl
         .connect_timeout(connect_timeout)
         .timeout(Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS))
         .user_agent("lody-cli-rs");
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
     builder = builder.proxy(convex_client::build_http_proxy(network)?);
     for cert in convex_client::load_custom_ca_certificates(network)? {
         builder = builder.add_root_certificate(cert);

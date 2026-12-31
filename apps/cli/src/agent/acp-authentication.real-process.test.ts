@@ -1,10 +1,10 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import type { MachineAcpAuthenticationForm } from '@lody/shared';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { Logger } from '@/utils/logger';
 import { AcpAuthenticationManager } from './acp-authentication';
@@ -33,7 +33,7 @@ function createDeferred<T>() {
   return { promise, resolve };
 }
 
-describe('Custom ACP authentication real process', () => {
+describe('ACP authentication real process', () => {
   it('keeps the machine-wide slot across manager replacement until the child exits', async () => {
     const scratchDir = await mkdtemp(path.join(tmpdir(), 'lody-acp-auth-fence-'));
     const marker = path.join(scratchDir, 'terminated');
@@ -169,6 +169,90 @@ describe('Custom ACP authentication real process', () => {
     } finally {
       if (previousTerm === undefined) delete process.env.TERM;
       else process.env.TERM = previousTerm;
+      await rm(scratchDir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it('suppresses host browser launching in spawned builtin login processes and cleans up the shim dir', async () => {
+    const scratchDir = await mkdtemp(path.join(tmpdir(), 'lody-acp-auth-nobrowser-'));
+    const spyBinDir = path.join(scratchDir, 'spy-bin');
+    const spyLogPath = path.join(scratchDir, 'browser-opened.log');
+    const envReportPath = path.join(scratchDir, 'child-env.json');
+    const loginScriptPath = path.join(scratchDir, 'fake-login.mjs');
+    const spyOpenerPath = path.join(spyBinDir, process.platform === 'darwin' ? 'open' : 'xdg-open');
+
+    try {
+      await mkdir(spyBinDir, { recursive: true });
+      await writeFile(spyOpenerPath, `#!/bin/sh\necho "$*" >> ${JSON.stringify(spyLogPath)}\n`, {
+        mode: 0o700,
+      });
+      await chmod(spyOpenerPath, 0o700);
+      await writeFile(
+        loginScriptPath,
+        `import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+const url = 'https://accounts.google.com/o/oauth2/auth?client_id=test&state=synthetic';
+const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
+writeFileSync(${JSON.stringify(envReportPath)}, JSON.stringify({
+  BROWSER: process.env.BROWSER ?? null,
+  DISPLAY: process.env.DISPLAY ?? null,
+  DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS ?? null,
+  firstPathEntry: (process.env.PATH ?? '').split(${JSON.stringify(path.delimiter)})[0] ?? '',
+  openerStatus: spawnSync(opener, [url], { stdio: 'ignore' }).status,
+}));
+process.stdout.write('Open ' + url + '\\n');
+`
+      );
+
+      vi.stubEnv('PATH', `${spyBinDir}${path.delimiter}${process.env.PATH ?? ''}`);
+      vi.stubEnv('BROWSER', spyOpenerPath);
+      vi.stubEnv('DISPLAY', ':0');
+      vi.stubEnv('DBUS_SESSION_BUS_ADDRESS', 'unix:path=/run/user/1000/bus');
+
+      const authorizationUrls: string[] = [];
+      const manager = new AcpAuthenticationManager(createSilentLogger(), {
+        resolveLoginShellEnv: async () => ({ BROWSER: spyOpenerPath, DISPLAY: ':0' }),
+        resolveAuthenticationProcessLaunch: async () => ({
+          command: process.execPath,
+          args: [loginScriptPath],
+          env: {},
+        }),
+      });
+
+      await expect(
+        manager.authenticate({
+          requestId: 'real-process-nobrowser',
+          cliType: 'builtin',
+          agentType: 'antigravity',
+          onProgress: (event) => {
+            if (event.status === 'authorization') authorizationUrls.push(event.authorizationUrl);
+          },
+        })
+      ).resolves.toEqual({ success: true, disposition: 'authenticated' });
+
+      expect(authorizationUrls).toEqual([
+        'https://accounts.google.com/o/oauth2/auth?client_id=test&state=synthetic',
+      ]);
+      await expect(access(spyLogPath)).rejects.toThrow();
+
+      const report = JSON.parse(await readFile(envReportPath, 'utf8')) as {
+        BROWSER: string | null;
+        DISPLAY: string | null;
+        DBUS_SESSION_BUS_ADDRESS: string | null;
+        firstPathEntry: string;
+        openerStatus: number | null;
+      };
+      expect(report.BROWSER).toBe('none');
+      expect(report.DBUS_SESSION_BUS_ADDRESS).toBe('unix:path=/run/user/1000/bus');
+      if (process.platform === 'linux') expect(report.DISPLAY).toBeNull();
+      if (process.platform === 'linux' || process.platform === 'darwin') {
+        expect(report.openerStatus).toBe(1);
+        expect(report.firstPathEntry).not.toBe('');
+        expect(report.firstPathEntry).not.toBe(spyBinDir);
+        await expect(access(report.firstPathEntry)).rejects.toThrow();
+      }
+    } finally {
+      vi.unstubAllEnvs();
       await rm(scratchDir, { recursive: true, force: true });
     }
   }, 15_000);

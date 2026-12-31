@@ -1,24 +1,25 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Effect, Exit, Result, Scope } from 'effect';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import { PrivateSessions as P } from '@lody/e2ee-core';
 import { Bytes, type DeviceKeySigner } from '@lody/e2ee-core/protocol';
 import { makeRoostTestLedger } from '../../e2ee-core/test/ledger-devices';
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
 import { Identity, StoreError } from '@loro-dev/roost';
-import {
-  fromApplicationJson,
-  stateSegmentId,
-  type LodyHistory,
-} from '@loro-dev/roost/lody-history';
+import { fromApplicationJson, LodyHistory, stateSegmentId } from '@loro-dev/roost/lody-history';
+import { logicalWorkScope } from '@loro-dev/roost/sync';
 import {
   E2EE_INTENT_KIND,
+  LORO_STREAMS_BUCKET_ID,
   LoroStreamsTokenAuthError,
   RoostCloudHistoryRequestError,
   RoostCloudHistoryTransportError,
+  createLoroStreamUrl,
   decodeRoostStreamItems,
   encodeE2eeIntentRecord,
   encodeRoostStreamItems,
+  getLoroSessionHistoryStreamId,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -29,6 +30,16 @@ import {
   resetRoostDeviceIdentityCacheForTests,
   type RoostHistoryReplicaOptions,
 } from '../src/lib/roost-history-replica';
+import {
+  BACKWARD_STATE_TABLE,
+  EXPLICIT_CURSOR_TABLE,
+  acquireDatabase,
+  computeRemoteId,
+  getOrCreateRoostDeviceIdentity,
+  readIndexJson,
+  writeIndexJson,
+  type DatabaseLease,
+} from '../src/lib/roost-replica/storage';
 import {
   backwardHistoryPage,
   createFakeLockManager,
@@ -62,6 +73,9 @@ function createMockRoostStreamsServer() {
     push: (body: Uint8Array, updatedOffset: string) => void;
   }>();
   let forwardReadCount = 0;
+  const forwardOffsets: (string | null)[] = [];
+  let heldFrom: number | null = null;
+  let reportHeld = () => {};
 
   const appendItems = (items: readonly Uint8Array[]) => {
     streamExists = true;
@@ -170,6 +184,7 @@ function createMockRoostStreamsServer() {
     }
 
     forwardReadCount += 1;
+    forwardOffsets.push(url.searchParams.get('offset'));
     if (url.searchParams.get('live') === 'sse') {
       const sseOffset = url.searchParams.get('offset');
       const requestedSse =
@@ -190,7 +205,20 @@ function createMockRoostStreamsServer() {
 
     const offsetParam = url.searchParams.get('offset');
     const requestedFrom = offsetParam && offsetParam !== '-1' ? Number(offsetParam) : 0;
-    const pending = chunks.filter((chunk) => chunk.startOffset >= requestedFrom);
+    if (heldFrom !== null && requestedFrom >= heldFrom) {
+      reportHeld();
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(new DOMException('Aborted', 'AbortError')),
+          { once: true }
+        );
+      });
+    }
+    const pending = chunks
+      .filter((chunk) => chunk.startOffset >= requestedFrom)
+      .slice(0, heldFrom === null ? undefined : 1);
+    const nextOffset = heldFrom === null ? totalBytes : pending.at(-1)!.endOffset;
     const body = new Uint8Array(pending.reduce((sum, chunk) => sum + chunk.body.byteLength, 0));
     let pos = 0;
     for (const chunk of pending) {
@@ -201,8 +229,8 @@ function createMockRoostStreamsServer() {
       status: 200,
       headers: {
         'content-type': 'application/octet-stream',
-        'stream-next-offset': streamOffset(totalBytes),
-        'stream-up-to-date': 'true',
+        'stream-next-offset': streamOffset(nextOffset),
+        ...(nextOffset >= totalBytes ? { 'stream-up-to-date': 'true' } : {}),
       },
     });
   };
@@ -210,6 +238,15 @@ function createMockRoostStreamsServer() {
   return {
     fetch: fetchImpl,
     appendItems,
+    chunks,
+    forwardOffsets,
+    /** Serves one chunk per read and holds reads from `offset` until `null`; resolves once one is held. */
+    holdReadsFrom(offset: number | null) {
+      heldFrom = offset;
+      return new Promise<void>((resolve) => {
+        reportHeld = resolve;
+      });
+    },
     backwardRequests,
     postedBatches,
     postedRawBodies,
@@ -341,6 +378,20 @@ afterEach(() => {
   resetRoostDeviceIdentityCacheForTests();
 });
 
+it('writes the public key of the seed a browser already stores, and keeps that seed', () => {
+  // RFC 8032 test vector 1.
+  const seed = '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60';
+  const stored = new Map([['lody:roost-device-identity-v1', seed]]);
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => stored.set(key, value),
+  });
+  expect(Buffer.from(getOrCreateRoostDeviceIdentity().owner()).toString('hex')).toBe(
+    'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
+  );
+  expect([...stored.values()]).toEqual([seed]);
+});
+
 describe('createRoostHistoryReplica (M4)', () => {
   it(
     'stops tail-join once 40 visible primaries arrive, pages older chunks on demand, and backfills all on readPublishedSnapshot',
@@ -406,6 +457,165 @@ describe('createRoostHistoryReplica (M4)', () => {
       }
     }
   );
+
+  it(
+    'fills the holes Roost 0.4.0 left in a cached stream once, across a crash, and uploads unsent turns',
+    { timeout: 15_000 },
+    async () => {
+      const workspaceId = 'ws-upgrade' as WorkspaceId;
+      const sessionId = 'sess-upgrade' as SessionId;
+      const seedByte = 27;
+      const dbName = 'lody-roost-replica-v2:upgrade';
+      const server = createMockRoostStreamsServer();
+      await seedUserTurnChunks(server, workspaceId, sessionId, 17, [5, 20, 20, 3, 1], 'turn-', 'm');
+      const { chunks } = server;
+
+      // 0.4.0 cached the newest window (chunks 1 and 2), skipped chunk 3 and applied chunk 4.
+      Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+      const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+      const remoteId = await computeRemoteId(LORO_STREAMS_BUCKET_ID, physicalStreamId);
+      const lease = await acquireDatabase(dbName);
+      const stream = lease.store.stream(physicalStreamId);
+      const scope = logicalWorkScope(remoteId, physicalStreamId);
+      for (const index of [1, 2, 4]) {
+        const items = decodeRoostStreamItems(chunks[index]!.body);
+        await lease.explicitSync.importRemoteBatch(stream, scope, items, true);
+      }
+      const unsent = new LodyHistory(
+        stream,
+        getOrCreateRoostDeviceIdentity(new Uint8Array(32).fill(seedByte))
+      );
+      await unsent.accept(
+        {
+          kind: 'message',
+          businessId: 'unsent',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson(makeUserTurn('unsent', 'written offline', 59)),
+        },
+        { seal: true }
+      );
+      const streamUrl = createLoroStreamUrl({
+        bucketId: LORO_STREAMS_BUCKET_ID,
+        streamId: physicalStreamId,
+        baseUrl: BASE_URL,
+      });
+      await writeIndexJson(stream, EXPLICIT_CURSOR_TABLE, remoteId, {
+        version: 1,
+        streamUrl,
+        nextOffset: streamOffset(chunks[4]!.endOffset),
+        updatedAtMs: 1,
+      });
+      await writeIndexJson(stream, BACKWARD_STATE_TABLE, remoteId, {
+        version: 1,
+        streamUrl,
+        initialized: true,
+        reachedStart: false,
+        beforeOffset: streamOffset(chunks[1]!.startOffset),
+      });
+      await lease.release();
+
+      const open = () => {
+        server.forwardOffsets.length = 0;
+        return makeReplica({
+          workspaceId,
+          sessionId,
+          dbSuffix: 'upgrade',
+          seedByte,
+          disableWebLocks: true,
+          fetch: server.fetch,
+        });
+      };
+
+      const held = server.holdReadsFrom(chunks[2]!.startOffset);
+      const crashed = open();
+      const interrupted = crashed.prepareLatestWindow().catch(() => {});
+      await held;
+      expect(server.forwardOffsets[0]).toBe('-1');
+      crashed.dispose();
+      await interrupted;
+      void server.holdReadsFrom(null);
+
+      const recovered = open();
+      try {
+        const all = await recovered.readPublishedSnapshot();
+        expect(all.map((turn) => turn.id).toSorted()).toEqual([
+          ...Array.from({ length: 49 }, (_, i) => `turn-${String(i).padStart(2, '0')}`),
+          'unsent',
+        ]);
+        expect(server.forwardOffsets[0]).toBe(streamOffset(chunks[2]!.startOffset));
+        expect(server.backwardRequests).toEqual([]);
+        await vi.waitFor(() => expect(server.postedBatches).toHaveLength(1));
+      } finally {
+        await recovered.suspendSync();
+        recovered.dispose();
+      }
+
+      const restarted = open();
+      try {
+        expect(await restarted.readPublishedSnapshot()).toHaveLength(50);
+        expect(server.forwardOffsets).not.toContain('-1');
+        expect(Number(server.forwardOffsets[0])).toBeGreaterThanOrEqual(chunks[4]!.endOffset);
+        expect(server.backwardRequests).toEqual([]);
+        expect(server.postedBatches).toHaveLength(1);
+      } finally {
+        restarted.dispose();
+      }
+    }
+  );
+
+  it('reads history an older build skipped, ignoring the progress that build saved', async () => {
+    const workspaceId = 'ws-progress' as WorkspaceId;
+    const sessionId = 'sess-progress' as SessionId;
+    const server = createMockRoostStreamsServer();
+    await seedUserTurnChunks(server, workspaceId, sessionId, 12, [3], 'skipped-', 'msg-');
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+
+    const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+    const remoteId = await computeRemoteId(LORO_STREAMS_BUCKET_ID, physicalStreamId);
+    const withIndex = async <T>(
+      dbSuffix: string,
+      run: (stream: ReturnType<DatabaseLease['store']['stream']>) => Promise<T>
+    ) => {
+      const lease = await acquireDatabase(`lody-roost-replica-v2:${dbSuffix}`);
+      try {
+        return await run(lease.store.stream(physicalStreamId));
+      } finally {
+        await lease.release();
+      }
+    };
+    const readAll = async (dbSuffix: string) => {
+      const replica = makeReplica({
+        workspaceId,
+        sessionId,
+        dbSuffix,
+        seedByte: 23,
+        disableWebLocks: true,
+        fetch: server.fetch,
+      });
+      try {
+        await replica.prepareLatestWindow();
+        return (await replica.readPublishedSnapshot()).map((turn) => turn.id);
+      } finally {
+        replica.dispose();
+      }
+    };
+
+    const expected = ['skipped-00', 'skipped-01', 'skipped-02'];
+    expect(await readAll('complete')).toEqual(expected);
+    const tables = [EXPLICIT_CURSOR_TABLE, BACKWARD_STATE_TABLE];
+    const progress = await withIndex('complete', (stream) =>
+      Promise.all(tables.map((table) => readIndexJson<object>(stream, table, remoteId)))
+    );
+    expect(progress).not.toContain(undefined);
+
+    // The older build dropped every frame it could not read but recorded the stream as read.
+    await withIndex('skipped', async (stream) => {
+      for (const [index, table] of tables.entries())
+        await writeIndexJson(stream, table, remoteId, { ...progress[index], version: 1 });
+    });
+    expect(await readAll('skipped')).toEqual(expected);
+  });
 
   it(
     'automatically backfills missing same-turn sequence prefixes across backward page boundaries',
@@ -1612,12 +1822,7 @@ describe('createRoostHistoryReplica (M4)', () => {
     }
   });
 
-  it('syncs encrypted Roost over lody-ec, enforces write access, and recovers pending writes after a Streams refusal', async () => {
-    const idbFactory = new IDBFactory();
-    Object.assign(globalThis, { indexedDB: idbFactory, IDBKeyRange });
-    const server = createMockRoostStreamsServer();
-    const workspaceId = 'ws-e2ee-replica' as WorkspaceId;
-    const sessionId = 'sess-e2ee-replica' as SessionId;
+  async function encryptedProviders(workspaceId: WorkspaceId) {
     const epochKeyBytes = new Uint8Array(32).fill(0x66);
     const { owner, peer, genesis, ledger, view } = await Effect.runPromise(
       makeRoostTestLedger(20, epochKeyBytes, 21)
@@ -1625,12 +1830,14 @@ describe('createRoostHistoryReplica (M4)', () => {
     const scope = Effect.runSync(Scope.make());
     const makeProvider = (
       signer: DeviceKeySigner,
-      targetSessionId: SessionId = sessionId
+      targetSessionId: SessionId,
+      privateSession?: P.PrivateSessionKeyring
     ): PayloadProtectionProvider => {
       const descriptor = encryptedRoostHistoryRoom(workspaceId, targetSessionId);
       const binding = Effect.runSync(
         makeStreamsUpdateBinding({
           genesis,
+          privateSession,
           resource: descriptor.resource,
           model: descriptor.model,
           writeEpoch: 0,
@@ -1649,9 +1856,92 @@ describe('createRoostHistoryReplica (M4)', () => {
       };
     };
 
-    const ownerProvider = makeProvider(owner.ledgerSigner);
-    const peerProvider = makeProvider(peer!.ledgerSigner);
+    return { genesis, owner, peer: peer!, view, scope, makeProvider };
+  }
 
+  it('reopens only previously accepted private history when the next batch needs an unavailable key', async () => {
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    const server = createMockRoostStreamsServer();
+    const workspaceId = 'ws-private' as WorkspaceId;
+    const { genesis, owner, peer, scope, makeProvider } = await encryptedProviders(workspaceId);
+    const secret = Result.getOrThrow(
+      P.createUserSecret(Buffer.from(genesis.toBytes()).toString('hex'), '14'.repeat(16))
+    );
+    const pair = Result.getOrThrow(P.forMachine(secret, 'ab'.repeat(32)));
+    const sessionId = Result.getOrThrow(P.newSessionId(pair.scope)) as SessionId;
+    const key = Result.getOrThrow(P.forSession(pair, sessionId));
+    const next = Result.getOrThrow(P.forSession(pair, sessionId, '11'.repeat(16)));
+    const writerRing = Result.getOrThrow(P.keyring(key, 0));
+    const readerRing = Result.getOrThrow(P.keyring(key, 0));
+    const ownerProvider = makeProvider(owner.ledgerSigner, sessionId, writerRing);
+    const peerProvider = makeProvider(peer.ledgerSigner, sessionId, readerRing);
+    const common = {
+      workspaceId,
+      sessionId,
+      disableWebLocks: true,
+      fetch: server.fetch,
+      resolveBucketId: () => 'lody-ec',
+      resolveStreamsTransport: async () => ({
+        gatewayBaseUrl: BASE_URL,
+        token: 'test',
+        bucketId: 'lody-ec',
+      }),
+    };
+    const writer = makeReplica({
+      ...common,
+      dbSuffix: 'writer',
+      seedByte: 100,
+      canWrite: () => true,
+      e2ee: { provider: ownerProvider },
+    });
+    const open = (authorized: boolean, provider: PayloadProtectionProvider) =>
+      makeReplica({
+        ...common,
+        dbSuffix: 'reader',
+        seedByte: 101,
+        canWrite: () => false,
+        e2ee: { provider, canReadRetainedPrivateHistory: async () => authorized },
+      });
+    const send = async (id: string, index: number) => {
+      const accepted = await writer.acceptUserTurn(makeUserTurn(id, id, index));
+      expect(await accepted.waitForUploadAck(5000)).toBe(true);
+    };
+    let reader;
+    try {
+      await send('old', 1);
+      reader = open(true, peerProvider);
+      expect((await reader.history.readAll()).map((row) => row.id)).toEqual(['old']);
+      await reader.close();
+      Result.getOrThrow(P.install(writerRing, next, 1));
+      await send('new', 2);
+      reader = open(true, peerProvider);
+      expect((await reader.history.readAll()).map((row) => row.id)).toEqual(['old']);
+      expect(await reader.history.readTurn('old')).toMatchObject({ state: 'ready' });
+      expect(reader.syncStatus().phase).toBe('retrying');
+      await reader.close();
+      reader = open(false, peerProvider);
+      await expect(reader.history.readAll()).rejects.toThrow();
+      await reader.close();
+      server.setRefuseStatus(403);
+      reader = open(true, peerProvider);
+      await expect(reader.history.readAll()).rejects.toMatchObject({ status: 403 });
+    } finally {
+      await reader?.close();
+      await writer.close();
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+      for (const item of [next, key, pair, secret]) P.dispose(item);
+    }
+  });
+
+  it('syncs encrypted Roost over lody-ec, enforces write access, and recovers pending writes after a Streams refusal', async () => {
+    const idbFactory = new IDBFactory();
+    Object.assign(globalThis, { indexedDB: idbFactory, IDBKeyRange });
+    const server = createMockRoostStreamsServer();
+    const workspaceId = 'ws-e2ee-replica' as WorkspaceId;
+    const sessionId = 'sess-e2ee-replica' as SessionId;
+    const { owner, peer, view, scope, makeProvider } = await encryptedProviders(workspaceId);
+    const ownerProvider = makeProvider(owner.ledgerSigner, sessionId);
+    const peerProvider = makeProvider(peer.ledgerSigner, sessionId);
     try {
       const badBucketReplica = makeReplica({
         workspaceId,
@@ -2418,8 +2708,7 @@ describe('createRoostHistoryReplica (M4)', () => {
       expect(recoveryServer.postedRawBodies).toHaveLength(0);
       obsRo = roTab.history.observe(() => {
         observerReads.push(
-          roTab.history
-            .readLatestDirectoryPage!(40)
+          roTab.history.readLatestDirectoryPage!(40)
             .then(() => undefined)
             .catch((error) => {
               observerErrors.push(error);
@@ -2428,8 +2717,7 @@ describe('createRoostHistoryReplica (M4)', () => {
       });
       obsRw = rwTab.history.observe(() => {
         observerReads.push(
-          rwTab.history
-            .readLatestDirectoryPage!(40)
+          rwTab.history.readLatestDirectoryPage!(40)
             .then(() => undefined)
             .catch((error) => {
               observerErrors.push(error);
@@ -2467,8 +2755,8 @@ describe('createRoostHistoryReplica (M4)', () => {
         initialClockMs: 1_700_000_005_000n,
       });
       try {
-        const ownerA = Identity.fromSeed(new Uint8Array(32).fill(130)).owner();
-        const ownerB = Identity.fromSeed(new Uint8Array(32).fill(131)).owner();
+        const ownerA = Identity.fromLegacySeed(new Uint8Array(32).fill(130)).owner();
+        const ownerB = Identity.fromLegacySeed(new Uint8Array(32).fill(131)).owner();
         let unsealedPrimaryTurnId!: Uint8Array;
         const baseUser = makeUserTurn('unsealed-u1', 'initial-unsealed', 1);
         await authorA.runWithIdb(async () => {
@@ -2749,7 +3037,7 @@ describe('createRoostHistoryReplica (M4)', () => {
           );
           machineItems = await machineProducer.pullChunk();
         });
-        const peerAttackerOwner = Identity.fromSeed(new Uint8Array(32).fill(134)).owner();
+        const peerAttackerOwner = Identity.fromLegacySeed(new Uint8Array(32).fill(134)).owner();
         await peerAttacker.runWithIdb(async () => {
           await peerAttacker.history.accept(
             {
@@ -3496,9 +3784,13 @@ describe('createRoostHistoryReplica (M4)', () => {
             reject(new DOMException('Aborted', 'AbortError'));
             return;
           }
-          signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
-            once: true,
-          });
+          signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            {
+              once: true,
+            }
+          );
         });
       }
       return server.fetch(input, init);

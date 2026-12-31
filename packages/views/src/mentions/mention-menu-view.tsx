@@ -182,7 +182,7 @@ export function MentionMenuView({
 
   const activeCategory = categories.find((cat) => cat.id === activeCategoryId) ?? categories[0];
 
-  const trimmed = query.trim();
+  const trimmed = query.trim().replace(/^[@$￥¥]+/u, '');
   const visibleItems = activeCategory
     ? trimmed
       ? activeCategory.items.filter((item) => {

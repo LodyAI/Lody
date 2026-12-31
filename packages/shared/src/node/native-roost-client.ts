@@ -16,6 +16,7 @@ import {
   type NativeRoostFieldSelector,
   type NativeRoostParentRef,
   type NativeRoostPathSegment,
+  type NativeRoostOwner,
   type NativeRoostRepoClient,
   type NativeRoostV04Query,
 } from './native-repo';
@@ -377,6 +378,14 @@ function unsupportedExplicitSync(method: string): never {
   );
 }
 
+/**
+ * The owner that wire v1 derived from a stored Ed25519 seed. Hosts keep that seed on disk so their
+ * earlier turns stay theirs and an older build can still open the same data.
+ */
+export const nativeRoostOwnerFromLegacySeed = (seed: Uint8Array): NativeRoostOwner => ({
+  ownerId: Identity.fromLegacySeed(seed).owner(),
+});
+
 export class RepoRoostNodeStream {
   readonly fieldReads = true;
   readonly exclusiveBatches = true;
@@ -386,7 +395,7 @@ export class RepoRoostNodeStream {
     private readonly client: NativeRoostRepoClient,
     private readonly namespace: string,
     readonly streamId: string,
-    private readonly writerSeed: Uint8Array,
+    private readonly writerOwner: NativeRoostOwner,
     private readonly closeSignal: AbortSignal,
     private readonly ensureRoom: (forceRecreate?: boolean) => Promise<void>,
     private readonly isClosedOrHalted: () => 'closed' | 'halted' | null,
@@ -530,7 +539,7 @@ export class RepoRoostNodeStream {
         return this.client.roostWriteBatch(
           this.namespace,
           this.room,
-          this.writerSeed,
+          this.writerOwner,
           convertedWrites,
           {
             ...(options?.indexPuts?.length ? { indexPuts: options.indexPuts } : {}),
@@ -1199,10 +1208,10 @@ export class RepoRoostNativeClient {
   constructor(
     readonly repoClient: NativeRoostRepoClient,
     readonly namespace: string,
-    private readonly writerSeed: Uint8Array,
+    private readonly writerOwner: NativeRoostOwner,
     private readonly options?: RepoRoostNativeClientOptions
   ) {
-    this.owner = Identity.fromSeed(writerSeed).owner();
+    this.owner = Identity.fromOwner(writerOwner.ownerId).owner();
     this.offHalt = onNativeNamespaceReceiveHalt(this.repoClient, this.namespace, async (halted) => {
       if (this.closed) return;
       if (halted) {
@@ -1347,7 +1356,7 @@ export class RepoRoostNativeClient {
         this.repoClient,
         this.namespace,
         id,
-        this.writerSeed,
+        this.writerOwner,
         this.closeController.signal,
         (force) => this.ensureRoom(id, force),
         () => this.closedOrHaltedState(),

@@ -52,7 +52,7 @@ recorded support includes main-agent task snapshots and final-tail output, not l
 child deltas. Classification needs no new provider-name exception. See the
 [shared reducer](../../../../packages/shared/src/acp/history-apply.ts),
 [attachment materialization](../../../../apps/cli/src/lib/acp-agent-attachments.ts)
-and [provider evidence](../../proposed/architecture/2026-09-26-subagent-events.md).
+and [provider evidence](../architecture/2026-09-26-subagent-events.md).
 
 ## Ownership and containment
 

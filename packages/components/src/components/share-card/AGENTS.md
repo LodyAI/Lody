@@ -12,7 +12,7 @@ WebKit export sharpness: [rendering decision](../../../../../.agents/notes/imple
   message order at their natural aspect, from resolved data URLs only — the card
   never fetches, never renders a placeholder, and never shows a partial image.
   Resolution, the display-height budget and the memory ceilings live in
-  `../lib/share-card-images.ts` (wired by `../hooks/use-share-card-images.ts`);
+  `../../lib/share-card-images.ts` (wired by `../../hooks/use-share-card-images.ts`);
   `use-share-card-images.ts` binds to `sourceRuntime` (never live global workspace
   atoms), and `share-card-images.ts` decodes and validates images directly from
   blobs or `data:` URLs without `fetch('data:...')` (preserving Electron

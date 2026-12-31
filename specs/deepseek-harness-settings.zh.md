@@ -20,7 +20,7 @@ Translation: current
 Provider；需要的自定义项由用户迁入显示的路径。Magpie 默认的全局 DSH 扫描不会自动发现
 这些私有 home，Lody 导入仍直接配置 Provider 环境变量。
 
-Harness 0.2 ACP 组合将旧 `llm-deepseek`、`llm-pi-ai` 节传入对应原生 provider
+Harness 0.3 ACP 组合将旧 `llm-deepseek`、`llm-pi-ai` 节传入对应原生 provider
 Config schema，并保留 `agent-presets.default` 与 `.agent-presets` 下的用户预置身份。
 组合不能执行上游自动设置迁移：将共享文档改名并导入生成的 profile，会让持久配置
 在 profile 升级时丢失。没有设置时使用默认值；格式错误时拒绝 ACP 初始化，保持

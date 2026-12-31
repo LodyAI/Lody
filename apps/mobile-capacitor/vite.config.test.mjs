@@ -80,24 +80,6 @@ void test('every supported mobile build mode injects the cloud platform', async 
   }
 });
 
-void test('Streams pilot requires explicit opt-in on the production mobile build', async (t) => {
-  const previous = { ...process.env };
-  t.after(() => {
-    process.env = previous;
-  });
-  delete process.env.VITE_LODY_PLATFORM;
-  const flag = async (mode) =>
-    (await loadMobileConfig(mode)).define?.['import.meta.env.VITE_LODY_STREAMS_PILOT'];
-  process.env.LODY_ENV = 'production';
-  process.env.LODY_STREAMS_PILOT = '0';
-  assert.equal(await flag('prod'), '"0"');
-  process.env.LODY_STREAMS_PILOT = '1';
-  for (const mode of ['prod', 'production']) assert.equal(await flag(mode), '"1"');
-  for (const mode of ['dev', 'staging']) assert.equal(await flag(mode), '"0"');
-  process.env.LODY_ENV = 'staging';
-  assert.equal(await flag('prod'), '"0"');
-});
-
 void test('mobile serves and builds the bundled emoji picker dataset', async () => {
   delete process.env.VITE_LODY_PLATFORM;
 

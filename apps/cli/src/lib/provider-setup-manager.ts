@@ -9,9 +9,11 @@ import {
   getServerNow,
   hasBuiltinRuntimeOverrideValues,
   hasEmptyModelSelectOption,
+  hasManagedAccountProfile,
   isManagedBuiltinAgentType,
   machineFlockKeys,
   readMachineFlockRowsFromFlock,
+  sanitizeProviderSetupFailureDetail,
   supportsBuiltinProviderSetup,
   writeMachineFlockRowToFlock,
   type AgentConfigId,
@@ -32,7 +34,7 @@ import { reconcileWorkspaceProfiles, resolveProfileForProvider } from '@/agent/m
 
 type ProviderSetupExecution = Pick<
   SessionExecutionService,
-  'getMachineAcpBinaryStatus' | 'installMachineAcpBinary' | 'refreshMachineAcpCapabilities'
+  'getMachineAcpBinaryStatus' | 'refreshMachineAcpCapabilities'
 >;
 
 type ProviderSetupSyncScheduler = {
@@ -94,6 +96,8 @@ const isMissingMiniMaxRuntimeError = (error: string | undefined): boolean => {
  * System tools an agent may spawn while starting (sandbox/runtime deps).
  * Missing from PATH deterministically, so retrying on the same machine
  * cannot succeed: classify as runtime-unavailable, not verification-failed.
+ * Sorbet is not asked: it starts without a sandbox when these are missing and
+ * reports that on stderr, so their names in its error never explain the failure.
  */
 // Bare 'rg' is excluded: it appears inside unrelated words ('target'); the spawn-ENOENT check above still catches `spawn rg ENOENT`.
 const SYSTEM_RUNTIME_DEPENDENCIES = ['bubblewrap', 'bwrap', 'socat', 'ripgrep'] as const;
@@ -126,7 +130,6 @@ export class ProviderSetupManager {
   private drainPromise: Promise<void> | null = null;
   private drainRequested = false;
   private stopped = false;
-  private readonly runtimeCancellation = new AbortController();
   private cleanupRetry: ReturnType<typeof setTimeout> | undefined;
 
   constructor(options: ProviderSetupManagerOptions) {
@@ -158,7 +161,6 @@ export class ProviderSetupManager {
 
   stop(): void {
     this.stopped = true;
-    this.runtimeCancellation.abort();
     this.drainRequested = false;
     clearTimeout(this.cleanupRetry);
     this.cleanupRetry = undefined;
@@ -168,7 +170,7 @@ export class ProviderSetupManager {
     if (this.stopped) return;
     const setup = await this.readSetup(setupId);
     if (!setup || setup.status !== 'awaiting-auth') return;
-    const { failureCode: _failureCode, ...base } = setup;
+    const { failureCode: _failureCode, failureDetail: _failureDetail, ...base } = setup;
     await this.writeSetup({
       ...base,
       status: 'queued',
@@ -224,22 +226,26 @@ export class ProviderSetupManager {
         !supportsBuiltinProviderSetup(setup.config.agentType) ||
         hasBuiltinRuntimeOverrideValues(setup.config.runtimeOverrides)
       ) {
-        await this.fail(setup.id, attempt, 'runtime-unavailable');
+        await this.fail(
+          setup.id,
+          attempt,
+          'runtime-unavailable',
+          'This Agent configuration cannot be set up on this machine.'
+        );
         return;
       }
 
-      // Non-managed builtins prepare their command during the live probe:
-      // Bub and Dimcode are user-installed. Keep the config
-      // unpublished until that ACP process passes verification.
+      // Adding an agent never downloads its runtime: the first real run does. A runtime
+      // that is not here yet cannot be probed, so the config is published unverified.
+      // Account-bound configs still verify, because an unfinished sign-in is reported
+      // before anything launches.
+      let publishUnverified = false;
       if (isManagedBuiltinAgentType(setup.config.agentType)) {
-        const preparing = await this.updateStatus(setup.id, attempt, 'preparing-runtime');
-        if (!preparing || this.stopped) return;
-
         const binaryStatus = await this.execution.getMachineAcpBinaryStatus({
           type: 'machine/acp-binary-status',
           machineId: this.machineId,
           workspaceId: this.workspaceId,
-          agentType: preparing.config.agentType,
+          agentType: setup.config.agentType,
         });
         if (
           !binaryStatus.success ||
@@ -247,38 +253,32 @@ export class ProviderSetupManager {
           binaryStatus.status === 'incompatible-host' ||
           binaryStatus.status === 'error'
         ) {
-          await this.fail(setup.id, attempt, 'runtime-unavailable');
+          await this.fail(
+            setup.id,
+            attempt,
+            'runtime-unavailable',
+            binaryStatus.error ?? `Runtime status: ${binaryStatus.status}`
+          );
           return;
         }
-        if (binaryStatus.status !== 'installed' && binaryStatus.status !== 'not-applicable') {
-          unexpectedFailureCode = 'runtime-install-failed';
-          const install = await this.execution.installMachineAcpBinary(
-            {
-              type: 'machine/acp-binary-install',
-              machineId: this.machineId,
-              workspaceId: this.workspaceId,
-              agentType: preparing.config.agentType,
-            },
-            { signal: this.runtimeCancellation.signal }
-          );
-          if (!install.success) {
-            await this.fail(setup.id, attempt, 'runtime-install-failed');
-            return;
-          }
-        }
+        publishUnverified =
+          binaryStatus.status === 'not-installed' && !hasManagedAccountProfile(setup.config);
       }
 
       unexpectedFailureCode = 'verification-failed';
       const verifying = await this.updateStatus(setup.id, attempt, 'verifying');
       if (!verifying || this.stopped) return;
+      if (publishUnverified) {
+        await this.publishConfig(verifying.id, attempt);
+        return;
+      }
       const response = await this.execution.refreshMachineAcpCapabilities({
         type: 'machine/acp-capabilities-refresh',
         machineId: this.machineId,
         workspaceId: this.workspaceId,
         configId: verifying.config.id,
-        // Provider setup publishes a config only after the runtime it just
-        // installed answered session/new, so this verification never accepts a
-        // cached entry from an earlier install.
+        // Verification means the installed runtime answered session/new just now,
+        // so it never accepts a cached entry from an earlier install.
         force: true,
       });
       if (response.success) {
@@ -286,10 +286,15 @@ export class ProviderSetupManager {
           // The agent answered but its model catalog is empty: the provider is
           // degraded, not verified. Do not publish it as a working config — a
           // later setup attempt can verify again once the catalog heals.
-          await this.fail(verifying.id, attempt, 'verification-failed');
+          await this.fail(
+            verifying.id,
+            attempt,
+            'verification-failed',
+            'The agent started but returned an empty model catalog.'
+          );
           return;
         }
-        await this.publishVerifiedConfig(verifying.id, attempt);
+        await this.publishConfig(verifying.id, attempt);
         return;
       }
       if (response.authRequired) {
@@ -304,13 +309,16 @@ export class ProviderSetupManager {
             isMissingDimcodeRuntimeError(response.error)) ||
           (verifying.config.agentType === 'minimax' &&
             isMissingMiniMaxRuntimeError(response.error)) ||
-          isMissingSystemDependencyError(response.error)
+          (verifying.config.agentType !== 'sorbet' &&
+            isMissingSystemDependencyError(response.error))
           ? 'runtime-unavailable'
-          : 'verification-failed'
+          : 'verification-failed',
+        response.error
       );
     } catch (error) {
-      this.logger.debug(`[provider-setup] Failed setup ${setup.id}: ${formatErrorMessage(error)}`);
-      await this.fail(setup.id, attempt, unexpectedFailureCode).catch(() => undefined);
+      const detail = formatErrorMessage(error);
+      this.logger.debug(`[provider-setup] Failed setup ${setup.id}: ${detail}`);
+      await this.fail(setup.id, attempt, unexpectedFailureCode, detail).catch(() => undefined);
     }
   }
 
@@ -406,7 +414,7 @@ export class ProviderSetupManager {
   ): Promise<ProviderSetupTask | undefined> {
     const current = await this.readSetup(setupId);
     if (!current || current.attempt !== attempt) return undefined;
-    const { failureCode: _failureCode, ...base } = current;
+    const { failureCode: _failureCode, failureDetail: _failureDetail, ...base } = current;
     const next: ProviderSetupTask = {
       ...base,
       status,
@@ -419,14 +427,18 @@ export class ProviderSetupManager {
   private async fail(
     setupId: AgentConfigId,
     attempt: number,
-    failureCode: ProviderSetupFailureCode
+    failureCode: ProviderSetupFailureCode,
+    rawDetail?: string
   ): Promise<void> {
     const current = await this.readSetup(setupId);
     if (!current || current.attempt !== attempt) return;
+    const failureDetail = sanitizeProviderSetupFailureDetail(rawDetail);
+    const { failureDetail: _oldDetail, ...base } = current;
     await this.writeSetup({
-      ...current,
+      ...base,
       status: 'failed',
       failureCode,
+      ...(failureDetail ? { failureDetail } : {}),
       updatedAt: getServerNow(),
     });
   }
@@ -458,7 +470,7 @@ export class ProviderSetupManager {
     this.sync.markMachineFlockDocDirty(this.machineId, { reason: 'provider-setup-delete' });
   }
 
-  private async publishVerifiedConfig(setupId: AgentConfigId, attempt: number): Promise<void> {
+  private async publishConfig(setupId: AgentConfigId, attempt: number): Promise<void> {
     const handle = await openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
     const rows = readMachineFlockRowsFromFlock(handle.flock, {
       prefixes: [

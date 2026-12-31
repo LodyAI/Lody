@@ -425,6 +425,18 @@ const storyCallbacks = {
     // eslint-disable-next-line no-console
     console.log('[story] mark ready for review');
   },
+  onPreferExternalBrowser: () => {
+    // eslint-disable-next-line no-console
+    console.log('[story] prefer external browser');
+  },
+  onOpenGitHostSettings: () => {
+    // eslint-disable-next-line no-console
+    console.log('[story] open git host settings');
+  },
+  onOpenLinkSettings: () => {
+    // eslint-disable-next-line no-console
+    console.log('[story] open link settings');
+  },
   mergeMethod: 'merge' as const,
 };
 
@@ -651,6 +663,19 @@ export const ErrorState: Story = {
     state: 'error',
     data: null,
     error: 'GitHub request failed: 404 Not Found',
+    ...storyCallbacks,
+  },
+};
+
+export const ErrorUnlinkedExternalLink: Story = {
+  args: {
+    repoFullName: 'recall-org/Recall',
+    prNumber: 661,
+    isAssociated: false,
+    state: 'error',
+    data: null,
+    error:
+      'Repository "recall-org/Recall" is not linked to your workspace. Add it in Settings → Integrations → GitHub.',
     ...storyCallbacks,
   },
 };

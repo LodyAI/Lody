@@ -386,7 +386,7 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
     to task · Open" toast.
   - Native iOS reuses the `loro-crdt` WASM already bundled in `DataRuntime` together with the shared `today-outline`
     rich-text, tree and undo logic, paired with a single active editor and generation-fenced SQLite page snapshots
-    for offline read/write; until native E2EE ships, it stays gated to verified plaintext workspaces (Web and
+    for offline read/write; an encrypted workspace must be unlocked on the device first (Web and
     Capacitor support encrypted workspaces automatically).
 
 ## Data ownership
@@ -439,8 +439,8 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
   The page model keeps its snapshot incrementally: typing updates only the edited rows, and a structural change
   rebuilds the visible rows from a JS mirror of the tree without reading every node from the document. The
   `Today/Stress` story holds the benchmark outline.
-- The sidebar's pinned-row pointer drag bridge currently delivers only on release; it needs a hover callback to
-  draw the insertion line. The change runs through pinned-section dragging and needs regression coverage there.
+- The sidebar's pinned-row pointer drag bridge has a hover callback that draws the insertion line. It runs through
+  pinned-section dragging and needs regression coverage there.
 - Add the deep link `lody://today/<userId>/<date>?workspace=<workspaceId>[&focus=<encodedFocus>]` and register it in
   [deep links](deep-links.md); its `userId` and optional `focus` (`day` or `<counter>@<peer>`) accept normalized `%XX`
   encoding, a deliberate exception to session links. Chat Markdown renders these links as clickable chips in live
@@ -461,7 +461,6 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
 - Moving to tomorrow or to a chosen date in CLI/MCP (`move` is same-page only in v1); CLI `convert` to task; a backlog
   area; rolling unfinished items over automatically.
 - Remote cursors and presence, restricting edits to the page owner.
-- Today in encrypted workspaces on native iOS (ships with native E2EE).
 
 ## Open question
 

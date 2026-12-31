@@ -3,6 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import type { ReactNode } from 'react';
 import { Button } from '../button/button';
 import { appendClassName } from '../internal/class-name';
+import { useUiLabels } from '../labels/labels';
 import { CrossGlyph } from '../internal/glyphs';
 import { useForcedThemeClassNames } from '../theme/theme';
 import { feedbackSurface as surface, isHidden } from './surface';
@@ -31,8 +32,11 @@ export interface ToastProviderProps {
 
 export interface ToastViewportProps {
   className?: string;
+  xstyle?: stylex.StyleXStyles;
   closeLabel?: string;
   label?: string;
+  /** Custom toast items; replaces the default design-system `ToastList` when provided. */
+  children?: ReactNode;
 }
 
 /** A tone a toast was added with, read off the `type` the manager carries. */
@@ -45,18 +49,39 @@ function toneOf(type: string | undefined): FeedbackTone {
  * same block an Alert is: the tone's mark, a title, the sentence under it, and
  * whatever answers it.
  */
-function ToastList({ closeLabel = 'Close' }: { closeLabel?: string }) {
+function ToastList({ closeLabel: explicitCloseLabel }: { closeLabel?: string }) {
+  const labels = useUiLabels();
+  const closeLabel = explicitCloseLabel ?? labels.close;
   const { toasts } = BaseToast.useToastManager();
   return (
     <>
       {toasts.map((toast) => {
         const tone = toneOf(toast.type);
+        const hasDescription =
+          toast.description != null && toast.description !== false && toast.description !== '';
+        const inlineAction = toast.actionProps != null && !hasDescription;
         const Mark = TONE_GLYPHS[tone];
         const mark = stylex.props(surface.mark, TONE_MARKS[tone]);
         const body = stylex.props(surface.body);
         const title = stylex.props(surface.title, surface.toastTitle);
         const description = stylex.props(surface.description);
         const actions = stylex.props(surface.actions);
+        const trailing = stylex.props(surface.toastTrailing);
+        const close = (
+          <BaseToast.Close
+            render={
+              <Button
+                variant="ghost"
+                size="small"
+                icon
+                aria-label={closeLabel}
+                {...stylex.props(surface.toastClose)}
+              >
+                <CrossGlyph />
+              </Button>
+            }
+          />
+        );
         return (
           <BaseToast.Root
             key={toast.id}
@@ -81,31 +106,30 @@ function ToastList({ closeLabel = 'Close' }: { closeLabel?: string }) {
               {toast.title != null ? (
                 <BaseToast.Title className={title.className} style={title.style} />
               ) : null}
-              {toast.description != null ? (
+              {hasDescription ? (
                 <BaseToast.Description
                   className={description.className}
                   style={description.style}
                 />
               ) : null}
-              {toast.actionProps ? (
+              {toast.actionProps && !inlineAction ? (
                 <div className={actions.className} style={actions.style}>
                   <BaseToast.Action render={<Button variant="secondary" size="small" />} />
                 </div>
               ) : null}
             </div>
-            <BaseToast.Close
-              render={
-                <Button
-                  variant="ghost"
-                  size="small"
-                  icon
-                  aria-label={closeLabel}
-                  {...stylex.props(surface.toastClose)}
-                >
-                  <CrossGlyph />
-                </Button>
-              }
-            />
+            {inlineAction ? (
+              <div className={trailing.className} style={trailing.style}>
+                <BaseToast.Action
+                  render={
+                    <Button variant="secondary" size="small" xstyle={surface.toastInlineAction} />
+                  }
+                />
+                {close}
+              </div>
+            ) : (
+              close
+            )}
           </BaseToast.Root>
         );
       })}
@@ -118,11 +142,20 @@ function ToastList({ closeLabel = 'Close' }: { closeLabel?: string }) {
  * area, above every popup. It takes no pointer, so the page under it stays
  * usable while a message is showing, and each toast takes its own back.
  */
-export function ToastViewport({ className, closeLabel, label }: ToastViewportProps) {
+export function ToastViewport({
+  className,
+  xstyle,
+  closeLabel,
+  label,
+  children,
+}: ToastViewportProps) {
   // A portalled viewport leaves the subtree whose palette it should be using,
   // so the classes that declare that palette travel with it.
   const palette = useForcedThemeClassNames();
-  const sx = stylex.props(surface.viewport);
+  const sx =
+    children !== undefined && xstyle !== undefined
+      ? stylex.props(xstyle)
+      : stylex.props(surface.viewport, xstyle);
   return (
     <BaseToast.Portal>
       <BaseToast.Viewport
@@ -168,7 +201,7 @@ export function ToastViewport({ className, closeLabel, label }: ToastViewportPro
         className={[appendClassName(sx.className, className), ...palette].filter(Boolean).join(' ')}
         style={sx.style}
       >
-        <ToastList closeLabel={closeLabel} />
+        {children ?? <ToastList closeLabel={closeLabel} />}
       </BaseToast.Viewport>
     </BaseToast.Portal>
   );
@@ -209,7 +242,14 @@ export function ToastProvider({
  */
 export const Toast = {
   Provider: ToastProvider,
+  /** Headless provider without the default top-center viewport; pair with a custom `Toast.Viewport`. */
+  BaseProvider: BaseToast.Provider,
   Viewport: ToastViewport,
+  Root: BaseToast.Root,
+  Title: BaseToast.Title,
+  Description: BaseToast.Description,
+  Action: BaseToast.Action,
+  Close: BaseToast.Close,
   /** A handle for code that reports from outside React. */
   createManager: BaseToast.createToastManager,
   /** The same handle inside it, plus the list a surface may read. */

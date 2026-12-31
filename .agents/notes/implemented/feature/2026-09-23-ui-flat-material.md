@@ -105,13 +105,10 @@ containers, which contradict "depth without lines":
   real surfaces.
 
 The prototype changes the shared settings containers rather than individual
-pages, so every page using them moves together (16 files use `CompactSection`,
-5 use `SETTINGS_ROW_CARD_CLASS`):
+pages, so every page using them moves together:
 
-- `CompactSection` and `SETTINGS_ROW_CARD_CLASS` are borderless 14px cards whose
-  edge is `shadow.card`, restated in Tailwind because this layer does not
-  compile StyleX. The two must be kept in step until a `@lody/ui` grouped-list
-  primitive replaces them. A section's title sits above its card, rows split by
+- `CompactSection` draws the borderless `settingsSurface.card` (`settings/surface.ts`),
+  whose fill, edge and radius come from `settings/material.stylex.ts`. A section's title sits above its card, rows split by
   a line, and the danger zone marks itself with a destructive hairline ring.
 - The `form-primitives` `Section` draws no box. A form is one surface, and its
   groups are set apart by space. The Role form's two note rows take the region

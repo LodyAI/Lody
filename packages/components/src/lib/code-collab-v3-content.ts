@@ -9,6 +9,7 @@ import {
   CODE_COLLAB_V3_MAX_DIFF_BATCH_PATHS,
   CODE_COLLAB_V3_MAX_DIFF_BLOB_BYTES,
   CODE_COLLAB_V3_MAX_DIFF_READS,
+  CODE_COLLAB_V3_MAX_FILE_READ_BYTES,
   CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
   CODE_COLLAB_V3_MAX_READ_LENGTH,
   CODE_COLLAB_V3_MAX_READ_WINDOWS,
@@ -299,7 +300,7 @@ export async function readV3FileRange(input: {
   const { client, sessionId, rootId, handle, expectedVersion, expectedTotalBytes, signal } = input;
   if (
     expectedTotalBytes < 0 ||
-    expectedTotalBytes > CODE_COLLAB_V3_MAX_TEXT_BYTES ||
+    expectedTotalBytes > CODE_COLLAB_V3_MAX_FILE_READ_BYTES ||
     input.length <= 0 ||
     input.length > CODE_COLLAB_V3_MAX_READ_LENGTH
   ) {
@@ -637,6 +638,7 @@ export async function openV3File(input: {
   readonly mounts: SessionFileRootMounts;
   readonly knownDigest?: CodeCollabV3Sha256Digest;
   readonly requireDigest?: boolean;
+  readonly maxBytes?: number;
   readonly inlineBudgetBytes?: number;
   readonly inlineRange?: CodeCollabV3InlineRange;
   readonly acceptEncodings?: CodeCollabV3AcceptEncodings;
@@ -679,10 +681,14 @@ export async function openV3File(input: {
 
   const queryEpoch = input.client.getContextEpoch();
   const file = queryRes.file;
-  const maxAllowedBytes =
+  const defaultMaxBytes =
     file.kind === 'binary'
-      ? CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES
+      ? input.requireDigest === false
+        ? CODE_COLLAB_V3_MAX_FILE_READ_BYTES
+        : CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES
       : CODE_COLLAB_V3_MAX_TEXT_BYTES;
+  const maxAllowedBytes =
+    input.maxBytes === undefined ? defaultMaxBytes : Math.min(defaultMaxBytes, input.maxBytes);
   if (file.rawBytes > maxAllowedBytes) {
     return { status: 'error', code: 'too_large' };
   }
@@ -718,10 +724,14 @@ export async function openV3File(input: {
       CODE_COLLAB_V3_MAX_READ_LENGTH,
       Math.max(file.blockBytes, CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES)
     );
+    const maxWindows = Math.max(
+      CODE_COLLAB_V3_MAX_READ_WINDOWS,
+      Math.ceil(maxAllowedBytes / windowSize)
+    );
     const windows: Array<{ readonly offset: number; readonly length: number }> = [];
     for (let off = loadedOffset; off < totalBytes; off += windowSize) {
       windows.push({ offset: off, length: Math.min(windowSize, totalBytes - off) });
-      if (windows.length > CODE_COLLAB_V3_MAX_READ_WINDOWS) {
+      if (windows.length > maxWindows) {
         return { status: 'error', code: 'too_large' };
       }
     }
@@ -770,6 +780,16 @@ export async function openV3File(input: {
     }
   }
 
+  if (file.kind === 'binary' && file.digest === undefined && input.requireDigest === false) {
+    return {
+      status: 'ok',
+      rootId: target.rootId,
+      relativePath: target.path,
+      file,
+      bytes: fullBuffer,
+    };
+  }
+
   const computedDigest = await sha256V3Digest(fullBuffer);
   if (file.digest !== undefined && computedDigest !== file.digest) {
     return { status: 'error', code: 'digest_mismatch' };
@@ -798,6 +818,16 @@ export async function openV3File(input: {
       text,
     };
   } catch {
+    if (input.requireDigest === false) {
+      return {
+        status: 'ok',
+        rootId: target.rootId,
+        relativePath: target.path,
+        file: { ...file, kind: 'binary', format: undefined },
+        bytes: fullBuffer,
+        digest: file.digest ?? computedDigest,
+      };
+    }
     return { status: 'error', code: 'invalid_utf8' };
   }
 }
@@ -1491,8 +1521,8 @@ export async function saveV3Text(input: {
   const target = resolveV3FileTarget(input.filePath, input.mounts);
   const saveId = input.saveId ?? generateCodeCollabV3SaveId();
   const startEpoch = input.client.getContextEpoch();
-  const streamsContextChanged = () =>
-    input.client.getPlane() === 'streams' &&
+  const remoteContextChanged = () =>
+    input.client.getPlane() !== 'local' &&
     (input.client.getContextEpoch() !== startEpoch || !input.client.hasFeature('save'));
   const rawBytesBuffer = encodeV3TextBytes(input.text, input.format);
   const rawBytes = rawBytesBuffer.byteLength;
@@ -1500,7 +1530,7 @@ export async function saveV3Text(input: {
     return { status: 'error', code: 'too_large', saveId };
   }
   const newDigest = await sha256V3Digest(rawBytesBuffer);
-  if (streamsContextChanged()) return { status: 'error', code: 'context_mismatch', saveId };
+  if (remoteContextChanged()) return { status: 'error', code: 'context_mismatch', saveId };
   const envelopeOverhead =
     input.outerEnvelopeOverheadBytes ?? CODE_COLLAB_V3_DEFAULT_OUTER_ENVELOPE_OVERHEAD_BYTES;
   const maxPayloadBytes = CODE_COLLAB_V3_MAX_MESSAGE_BYTES - envelopeOverhead;
@@ -1554,7 +1584,7 @@ export async function saveV3Text(input: {
         const start = blockIndex * blockBytes;
         const slice = rawBytesBuffer.subarray(start, Math.min(rawBytes, start + blockBytes));
         const blockDigest = await sha256V3Digest(slice);
-        if (streamsContextChanged()) {
+        if (remoteContextChanged()) {
           needsReconcile = true;
           return;
         }
@@ -1709,10 +1739,10 @@ export async function saveV3Text(input: {
         ) {
           continue;
         }
-        // A Streams timeout can surface as an authenticated busy/unavailable reply
+        // A remote timeout can surface as an authenticated busy/unavailable reply
         // or a transport error. Neither proves that a lost commit did not land.
         if (
-          input.client.getPlane() === 'streams' &&
+          input.client.getPlane() !== 'local' &&
           (statusRes.code === 'busy' ||
             statusRes.code === 'unavailable' ||
             statusRes.code === 'context_mismatch')
@@ -1725,7 +1755,7 @@ export async function saveV3Text(input: {
         continue;
       }
       if (statusRes.status === 'uploading') {
-        if (!allowResumeUpload || streamsContextChanged()) {
+        if (!allowResumeUpload || remoteContextChanged()) {
           return { status: 'unknown', saveId };
         }
         if (
@@ -1874,7 +1904,7 @@ export async function saveV3Text(input: {
     return await reconcile(true);
   }
 
-  if (streamsContextChanged()) return { status: 'unknown', saveId };
+  if (remoteContextChanged()) return { status: 'unknown', saveId };
   activeUploadId = beginRes.uploadId;
   activeBlockBytes = beginRes.blockBytes;
   const uploadEpoch = input.client.getContextEpoch();

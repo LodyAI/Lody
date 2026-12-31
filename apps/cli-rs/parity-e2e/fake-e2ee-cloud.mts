@@ -161,6 +161,15 @@ type WorkspaceListingOverride = { contentMode: 'plaintext' | 'e2ee'; genesisHash
 
 type Mailbox = Effect.Success<ReturnType<typeof makeSqliteKeyMailbox>>;
 
+type PrivateKeyRow = {
+  membershipId: string;
+  version: string;
+  recipient: string;
+  sender: string;
+  frameHex: string;
+  head: boolean;
+};
+type PrivatePolicy = { request: string; previous: string; audience: string[]; cuts: string[] };
 type WorkspaceState = {
   workspaceId: string;
   ownerUserId: string;
@@ -178,6 +187,9 @@ type WorkspaceState = {
   credentialHashes: Map<string, string>;
   groups: Map<string, { group: StageEpochGroupRequest['group']; committed: boolean }>;
   sharing: Map<string, E2eeMachineSharingVersion[]>;
+  privateKeys: PrivateKeyRow[];
+  privatePolicies: Map<string, PrivatePolicy>;
+  privateGrants: Map<string, { request: string; sender: string; frames: string[] }>;
   pairings: Map<
     string,
     {
@@ -256,6 +268,11 @@ export async function startFakeE2eeCloud(options: {
     return true;
   };
   const failures: { pattern: string | RegExp; status: number }[] = [];
+  const persistentFailures: {
+    pattern: string | RegExp;
+    status: number;
+    methods?: ReadonlySet<string>;
+  }[] = [];
   const modifications: (string | RegExp)[] = [];
   const holds: {
     pattern: string | RegExp;
@@ -264,6 +281,7 @@ export async function startFakeE2eeCloud(options: {
     gate: Promise<void>;
     release: () => void;
   }[] = [];
+  const unpaid = new Set<string>();
   const tokens = new Map<string, { workspaceId: string; device: string; expiresAt: number }>();
   const attachmentTokens = new Map<
     string,
@@ -536,6 +554,100 @@ export async function startFakeE2eeCloud(options: {
     }
   }
 
+  /** Storage rules of `e2eePrivateKeys.ts`; clients verify every signature themselves. */
+  function privateKeysCall(method: string, input: E2eeDeviceAccess & Record<string, unknown>) {
+    const { ws, device } = identify(input);
+    const anchor = Result.getOrThrow(Bytes.genesisHash(raw(ws.genesisHash)));
+    const { devices } = Result.getOrThrow(viewOf(ws, anchor)).inspectState();
+    const own = [...devices].find(([id]) => id === device)?.[1] ?? fail('e2ee_unauthorized');
+    const membershipId = hex(own.membershipId.toBytes());
+    const personal = own.kind === 'personal';
+    const session = input.session as string;
+    const grantKey = (recipient: string) => `${session}/${recipient}`;
+    switch (method) {
+      case 'read': {
+        const rows = ws.privateKeys.filter((row) => row.membershipId === input.membershipId);
+        const version = input.version ?? rows.find((row) => row.head)?.version;
+        if (!version) return null;
+        const row = rows.find((row) => row.version === version && row.recipient === device);
+        if (!row) return personal ? { version, delivery: null } : null;
+        return { version, delivery: { sender: row.sender, frameHex: row.frameHex } };
+      }
+      case 'put': {
+        const { version, recipient, frameHex, expectedVersion } = input as unknown as {
+          version: string;
+          recipient: string;
+          frameHex: string;
+          expectedVersion?: string | null;
+        };
+        const creating = expectedVersion !== undefined;
+        const rows = ws.privateKeys.filter((row) => row.membershipId === membershipId);
+        const latest = rows.find((row) => row.head);
+        const current = latest?.version ?? null;
+        const prior = rows.find((row) => row.version === version && row.recipient === recipient);
+        if (prior)
+          return { status: prior.frameHex === frameHex ? 'replayed' : 'conflict', current };
+        if (creating ? current !== expectedVersion : current !== version)
+          return { status: 'conflict', current };
+        if (creating && latest) latest.head = false;
+        ws.privateKeys.push({
+          membershipId,
+          version,
+          recipient,
+          sender: device,
+          frameHex,
+          head: creating,
+        });
+        return { status: 'stored', current: version };
+      }
+      case 'directory':
+        return {
+          heads: [...ws.privatePolicies]
+            .filter(
+              ([id, { audience }]) =>
+                !personal ||
+                id.slice(4, 36) === membershipId ||
+                audience.includes('workspace') ||
+                audience.includes(membershipId)
+            )
+            .map(([id, { request }]) => ({ session: id, request })),
+          next: null,
+        };
+      case 'policy': {
+        const policy = ws.privatePolicies.get(session);
+        if (!policy) return null;
+        const recipient = policy.audience.includes('workspace') ? 'workspace' : device;
+        const grant = personal ? ws.privateGrants.get(grantKey(recipient)) : undefined;
+        return {
+          policy,
+          grant:
+            grant?.request === policy.request
+              ? { sender: grant.sender, frames: grant.frames }
+              : null,
+        };
+      }
+      case 'change': {
+        const policy = input.policy as PrivatePolicy;
+        const old = ws.privatePolicies.get(session);
+        if (old?.request === policy.request) return true;
+        if (policy.previous !== (old?.request ?? '0'.repeat(32))) return false;
+        ws.privatePolicies.set(session, policy);
+        return true;
+      }
+      case 'release': {
+        if (ws.privatePolicies.get(session)?.request !== input.request) return false;
+        ws.privateGrants.set(grantKey(input.recipient as string), {
+          request: input.request as string,
+          sender: device,
+          frames: input.frames as string[],
+        });
+        return true;
+      }
+      default:
+        return fail('e2ee_unknown_private_method');
+    }
+  }
+
   const bootstrap = (input: E2eeDeviceAccess) => {
     const { ws } = identify(input);
     return {
@@ -569,6 +681,7 @@ export async function startFakeE2eeCloud(options: {
     offsetMs = 0;
     streamsFaults.length = 0;
     failures.length = 0;
+    persistentFailures.length = 0;
     modifications.length = 0;
     holds.length = 0;
     tokens.clear();
@@ -603,6 +716,9 @@ export async function startFakeE2eeCloud(options: {
       kept.credentialHashes.set(seed.credentialHash, seed.deviceId);
       kept.groups.clear();
       kept.sharing.clear();
+      kept.privateKeys.length = 0;
+      kept.privatePolicies.clear();
+      kept.privateGrants.clear();
       kept.pairings.clear();
       if (kept.mailboxDirty) {
         const anchor = Result.getOrThrow(Bytes.genesisHash(raw(seed.genesisHash)));
@@ -726,6 +842,11 @@ export async function startFakeE2eeCloud(options: {
         if (url.pathname.startsWith(`/ds/${bucketId}/`) && takeStreamsFault(503)) {
           return json(503, { error: 'injected_streams_failure' });
         }
+        const persistentFault = persistentFailures.find(
+          ({ pattern, methods }) =>
+            (!methods || methods.has((req.method ?? 'GET').toUpperCase())) &&
+            (matches(pattern, url.pathname) || matches(pattern, convexPath))
+        );
         const faultIndex = failures.findIndex(
           ({ pattern }) => matches(pattern, url.pathname) || matches(pattern, convexPath)
         );
@@ -742,13 +863,18 @@ export async function startFakeE2eeCloud(options: {
             if (res.destroyed || req.destroyed) return null;
           }
         }
+        if (persistentFault) return json(persistentFault.status, { error: 'injected_failure' });
         if (faultIndex >= 0)
           return json(failures.splice(faultIndex, 1)[0]!.status, { error: 'injected_failure' });
         if (url.pathname === '/api/time' && req.method === 'GET') {
           const t = now();
           return json(200, { now: t, timestamp: t, serverTimeMs: t });
         }
-        if (url.pathname === '/api/e2ee/machine-pairing/claim' && req.method === 'POST') {
+        if (
+          (url.pathname === '/api/e2ee/machine-pairing/claim' ||
+            url.pathname === '/api/e2ee/machine-pairing/describe') &&
+          req.method === 'POST'
+        ) {
           const input = JSON.parse(body.toString('utf8')) as E2eeMachinePairingRequests['claim'];
           const ws = workspaces.get(input.workspaceId);
           const session = ws?.pairings.get(input.pairingSessionId);
@@ -759,6 +885,14 @@ export async function startFakeE2eeCloud(options: {
             return json(410, { code: 'e2ee_pairing_expired_create_new_command' });
           if (state.status === 'cancelled')
             return json(409, { code: 'e2ee_pairing_conflict_create_new_command' });
+          if (url.pathname === '/api/e2ee/machine-pairing/describe') {
+            res.setHeader('X-Lody-E2EE-Content-Bucket', bucketId);
+            return json(200, {
+              pairingSessionId: input.pairingSessionId,
+              accountEmail: null,
+              workspaceName: null,
+            });
+          }
           if (state.status === 'pending')
             session.state = {
               ...state,
@@ -939,6 +1073,9 @@ export async function startFakeE2eeCloud(options: {
               credentialHashes: new Map(),
               groups: new Map(),
               sharing: new Map(),
+              privateKeys: [],
+              privatePolicies: new Map(),
+              privateGrants: new Map(),
               pairings: new Map(),
             };
             const create = createMailboxForWorkspace(ws, anchor).then((createdMailbox) => {
@@ -1095,6 +1232,7 @@ export async function startFakeE2eeCloud(options: {
           }
           case 'e2eeContent:contentStreamsToken': {
             const { ws, device } = identify(wire as E2eeContentTokenRequest);
+            if (unpaid.has(ws.workspaceId)) fail('workspace_checkout_pending');
             const expiresIn = 300;
             const expiresAt = now() + expiresIn * 1000;
             const token = randomBytes(32).toString('hex');
@@ -1206,6 +1344,11 @@ export async function startFakeE2eeCloud(options: {
             path.slice('e2eeMailbox:'.length),
             wire as E2eeMailboxRequests[keyof E2eeMailboxRequests]
           );
+        if (path.startsWith('e2eePrivateKeys:'))
+          return privateKeysCall(
+            path.slice('e2eePrivateKeys:'.length),
+            wire as E2eeDeviceAccess & Record<string, unknown>
+          );
         if (path.startsWith('e2eeMachineSharing:'))
           return sharingCall(
             path.slice('e2eeMachineSharing:'.length),
@@ -1278,6 +1421,13 @@ export async function startFakeE2eeCloud(options: {
       encryptedAttachmentStats.filesDownloaded = 0;
     },
     todayAssets,
+    /** An unpaid workspace gives out no access to content. */
+    setCheckoutPending(workspaceId: string, pending: boolean) {
+      if (!pending) return void unpaid.delete(workspaceId);
+      unpaid.add(workspaceId);
+      for (const [token, grant] of tokens)
+        if (grant.workspaceId === workspaceId) tokens.delete(token);
+    },
     listAttachments: () => [...attachments.keys()],
     getAttachmentBytes: (fileId: string) => attachments.get(fileId),
     getEncryptedAttachmentStats: () => ({ ...encryptedAttachmentStats }),
@@ -1380,6 +1530,24 @@ export async function startFakeE2eeCloud(options: {
     },
     failOnce(pathPattern: string | RegExp, status: number) {
       failures.push({ pattern: pathPattern, status });
+    },
+    failWhile(
+      pathPattern: string | RegExp,
+      status: number,
+      options?: { methods?: readonly string[] }
+    ) {
+      const rule = {
+        pattern: pathPattern,
+        status,
+        methods: options?.methods
+          ? new Set(options.methods.map((method) => method.toUpperCase()))
+          : undefined,
+      };
+      persistentFailures.push(rule);
+      return () => {
+        const index = persistentFailures.indexOf(rule);
+        if (index >= 0) persistentFailures.splice(index, 1);
+      };
     },
     tamperNextCiphertext(streamPattern: string | RegExp) {
       modifications.push(streamPattern);

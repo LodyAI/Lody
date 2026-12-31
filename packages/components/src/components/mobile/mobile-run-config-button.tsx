@@ -1,4 +1,5 @@
 import { useMemo, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { ListChecks, Zap } from 'lucide-react';
 import { ACP_FAST_MODE_VALUE_ULTRAFAST, classifyPermissionModeFace } from '@lody/shared';
@@ -195,9 +196,10 @@ export function MobileRunConfigButton({
   agentIcon,
   onOpen,
   disabled,
-  ariaLabel = 'Run configuration',
+  ariaLabel,
   ...faceProps
 }: MobileRunConfigButtonProps) {
+  const { t } = useTranslation();
   const { modelLabel, thinkingLabel, modeId, planOn, fastOn, ultrafastOn } =
     useRunConfigFace(faceProps);
   const hasToggle = planOn || fastOn;
@@ -210,7 +212,7 @@ export function MobileRunConfigButton({
       type="button"
       disabled={disabled}
       onClick={onOpen}
-      aria-label={ariaLabel}
+      aria-label={ariaLabel ?? t('chat.runConfig.buttonAriaLabel', 'Run configuration')}
       {...stylex.props(composerSurface.trigger, styles.button)}
     >
       <span {...stylex.props(styles.identity)}>

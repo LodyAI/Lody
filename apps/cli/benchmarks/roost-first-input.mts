@@ -4,7 +4,7 @@
  * TSX_TSCONFIG_PATH=tsconfig.json node --experimental-wasm-modules --import ./node_modules/tsx/dist/loader.mjs benchmarks/roost-first-input.mts
  * BENCH_PHASE=prepare writes fixtures; measure is the default. BENCH_VARIANT is
  * a report label, never an alternate implementation. No network or ACP runs.
- * Typecheck: pnpm exec tsgo --noEmit -p benchmarks/tsconfig.first-input.json
+ * Typecheck: pnpm exec tsrs --noEmit --fast -p benchmarks/tsconfig.first-input.json
  * Timing is reported, never asserted; Roost includes SQLite durability while
  * the Loro control uses an in-memory Repo restored from a snapshot.
  */

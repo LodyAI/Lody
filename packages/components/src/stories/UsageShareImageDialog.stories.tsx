@@ -105,7 +105,7 @@ export const Default: Story = {
     calendar: CALENDAR,
     timeline: buildTimeline(3),
     range: 'month',
-    workspaceName: 'Loro',
+    workspaceName: 'Lody',
   },
   render: renderDialog,
 };

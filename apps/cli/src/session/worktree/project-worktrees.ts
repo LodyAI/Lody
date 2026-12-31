@@ -63,6 +63,25 @@ export type ProjectRepositoryResolutionOptions = {
   allowManagedClone?: boolean;
 };
 
+/**
+ * The real path of an existing Project group session directory, or null when it is missing
+ * or resolves outside `<data dir>/repos/<root>/worktrees/<sessionId>`.
+ */
+export async function containedProjectGroupWorkdir(
+  run: SessionProjectRun,
+  sessionId: string
+): Promise<string | null> {
+  const root = await realpath(path.join(projectGroupDirectory(run), 'worktrees', sessionId)).catch(
+    () => null
+  );
+  if (!root) return null;
+  const reposRoot = await realpath(path.join(getLodyDataDir(), 'repos'));
+  return resolveSessionFilePath([{ id: 'repos', absolutePath: reposRoot }], root)?.relativePath ===
+    `${run.root}/worktrees/${sessionId}`
+    ? root
+    : null;
+}
+
 export async function resolveProjectGroupRepositories(
   run: SessionProjectRun,
   options: ProjectRepositoryResolutionOptions
@@ -215,13 +234,8 @@ export async function materializeProjectGroup(
       throw new Error('Invalid session ID');
     const workdir = path.join(projectGroupDirectory(run), 'worktrees', options.sessionId);
     await mkdir(workdir, { recursive: true });
-    const root = await realpath(workdir);
-    const reposRoot = await realpath(path.join(getLodyDataDir(), 'repos'));
-    if (
-      resolveSessionFilePath([{ id: 'repos', absolutePath: reposRoot }], root)?.relativePath !==
-      `${run.root}/worktrees/${options.sessionId}`
-    )
-      throw new Error('Project group directory escaped its storage root');
+    const root = await containedProjectGroupWorkdir(run, options.sessionId);
+    if (!root) throw new Error('Project group directory escaped its storage root');
     options.onProgress?.(encodeProjectPreparationProgress({ step: 'resolve' }));
     const resolved = await resolveProjectGroupRepositories(run, options);
     // Commit the selected store before creating branches, so retries never repick a copy.
@@ -314,13 +328,16 @@ export async function materializeProjectGroup(
           let existed = false;
           if (member.placement.kind === 'root') {
             existed = manager.hasWorktree(options.sessionId);
-            const info = await manager.createWorktree(
-              options.sessionId,
-              member.base,
-              member.branch,
-              undefined,
-              auth
-            );
+            const info = await manager.createWorktree(options.sessionId, {
+              target: member.branch
+                ? {
+                    kind: 'restore',
+                    branchName: member.branch,
+                    fallbackBaseBranch: member.base,
+                  }
+                : { kind: 'fresh', baseBranch: member.base },
+              auth,
+            });
             if (member.base === 'HEAD') {
               // Keep a named root base for PR targets; detached/recovered receipts pin the commit.
               const base = info.baseRef;
@@ -431,6 +448,7 @@ function publicProjectFailureReason(cause: unknown): string | undefined {
     )
   )
     return 'branch not found';
+  if (/^BRANCH_ALREADY_EXISTS:/.test(message)) return 'branch already exists';
   if (message.includes('Local repository has no commit')) return 'repository has no commits';
   if (/ENAMETOOLONG|filename too long/i.test(message)) return 'path too long';
   if (/EACCES|EPERM|permission denied/i.test(message)) return 'permission denied';

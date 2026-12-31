@@ -19,7 +19,7 @@ requires correction in the build that produced it.
 
 ## Cause and ownership
 
-The [account-profile decision](../../proposed/architecture/2026-09-26-codex-account-profiles.md)
+The [account-profile decision](../architecture/2026-09-26-codex-account-profiles.md)
 and [draft Spec](../../../../specs/codex-account-profiles.md) require host-owned
 system-vault API-key generations. Commit `df03b280c`
 ([#1027](https://github.com/LodyAI/Lody/pull/1027)) introduced the

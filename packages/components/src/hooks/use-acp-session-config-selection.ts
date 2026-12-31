@@ -1,5 +1,6 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { atom, useAtomValue, useStore } from 'jotai';
+import { useTranslation } from 'react-i18next';
 import type { AcpConfigOptionValue } from '@lody/shared';
 import {
   applyAcpSessionUserConfigEdit,
@@ -23,6 +24,7 @@ import {
   type ResolvedAcpSessionConfigSelection,
 } from '@/lib/acp-session-config-selection';
 import type { AcpSelectorTarget } from '@/components/shared/acp-selector-options';
+import { localizeAcpConfigOptionSelectors } from '@/lib/acp-selector-i18n';
 import {
   chatLandingRunConfigDraftsAtom,
   readChatLandingRunConfigEdits,
@@ -111,8 +113,12 @@ export type AcpSessionConfigSelectionHandle = {
   /** Whether the current run config contains an unsent user edit. */
   hasUserEdits: boolean;
   selectMode: (value: string | null) => void;
-  selectModel: (value: string | null) => void;
-  selectConfigOption: (configId: string, value: AcpConfigOptionValue) => void;
+  selectModel: (value: string | null, options?: { preserveUnlisted?: boolean }) => void;
+  selectConfigOption: (
+    configId: string,
+    value: AcpConfigOptionValue,
+    options?: { preserveUnlisted?: boolean }
+  ) => void;
   captureForSend: (inputConfig: AcpSessionConfigPreferences) => (() => void) | undefined;
 };
 
@@ -353,12 +359,22 @@ export function useAcpSessionConfigSelectionState({
     [applyEdit]
   );
   const selectModel = useCallback(
-    (value: string | null) => applyEdit({ type: 'model', value }),
+    (value: string | null, options?: { preserveUnlisted?: boolean }) =>
+      applyEdit({
+        type: 'model',
+        value,
+        ...(options?.preserveUnlisted ? { preserveUnlisted: true } : {}),
+      }),
     [applyEdit]
   );
   const selectConfigOption = useCallback(
-    (configId: string, value: AcpConfigOptionValue) =>
-      applyEdit({ type: 'config', configId, value }),
+    (configId: string, value: AcpConfigOptionValue, options?: { preserveUnlisted?: boolean }) =>
+      applyEdit({
+        type: 'config',
+        configId,
+        value,
+        ...(options?.preserveUnlisted ? { preserveUnlisted: true } : {}),
+      }),
     [applyEdit]
   );
   const captureForSend = useCallback(
@@ -409,10 +425,21 @@ export function useResolvedAcpSessionConfigSelection(
 ): ResolvedAcpSessionConfigSelection {
   const cliType = target?.cliType ?? null;
   const agentType = target?.agentType ?? null;
-  const resolved = useMemo(
-    () => resolveAcpSessionConfigSelection(selection, selectorOptions, { cliType, agentType }),
-    [agentType, cliType, selection, selectorOptions]
-  );
+  const { t } = useTranslation();
+  const resolved = useMemo(() => {
+    const target = { cliType, agentType };
+    const selected = resolveAcpSessionConfigSelection(selection, selectorOptions, target);
+    // Per-model normalization rebuilds effort and speed controls with Lody's
+    // English defaults; localize after it, by id.
+    return {
+      ...selected,
+      configOptionSelectors: localizeAcpConfigOptionSelectors(
+        selected.configOptionSelectors,
+        t,
+        target
+      ),
+    };
+  }, [agentType, cliType, selection, selectorOptions, t]);
   const hintSlot = resolvedHintBySelection.get(selection);
   if (hintSlot) {
     const genericModel = findGenericModelSelector(

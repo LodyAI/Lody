@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { useRailPageHeader } from '../workspace-frame';
 import { Check, CheckCircle2, ChevronRight, Circle, MoreHorizontal, Plus } from 'lucide-react';
 import {
   Fragment,
@@ -11,6 +12,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type MouseEvent,
   type ReactNode,
 } from 'react';
 import { flushSync } from 'react-dom';
@@ -132,9 +134,10 @@ const styles = stylex.create({
   // (the `::before`) reaches 6px further left into the empty margin and stops
   // 2px short of the bullet, whose own hit area is inset 1px: a 3px dead gap
   // between the two. Only the glyph rotates, so an open toggle's box never
-  // turns sideways over the bullet. It shows only
-  // while its line is hovered, focused from the keyboard or being edited; a
-  // folded node keeps its ringed dot as the resting cue.
+  // turns sideways over the bullet. On plain rows it shows only while its line
+  // is hovered, focused from the keyboard or being edited (a folded plain node
+  // keeps its ringed dot as the resting cue); a folded to-do has no bullet, so
+  // its toggle stays visible at rest.
   fold: {
     position: 'relative',
     width: 12,
@@ -218,6 +221,15 @@ const styles = stylex.create({
     opacity: {
       default: 0,
       [stylex.when.ancestor(':hover', todaySurfaceMarker)]: 1,
+      '@media (hover: none)': 1,
+    },
+    transitionProperty: 'opacity, background-color',
+  },
+  addNodePlus: {
+    color: { default: colors.tertiaryLabel, ':hover': colors.secondaryLabel },
+    opacity: {
+      default: 0,
+      [stylex.when.ancestor(':hover')]: 1,
       '@media (hover: none)': 1,
     },
     transitionProperty: 'opacity, background-color',
@@ -368,7 +380,7 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   mobileText: {
-    fontSize: '16px',
+    fontSize: text.headlineSize,
     minHeight: todayOutline.mobileRow,
     boxSizing: 'border-box',
     lineHeight: todayOutline.mobileLineHeight,
@@ -412,6 +424,7 @@ export function TodayDaySection(props: {
   onOpenDay?: (date: TodayDate) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const railHeader = useRailPageHeader();
   const ref = useRef<HTMLElement | null>(null);
   const page = useNearViewportPage(
     ref,
@@ -437,7 +450,11 @@ export function TodayDaySection(props: {
   return (
     <section
       ref={ref}
-      {...stylex.props(styles.section, mobile && styles.sectionMobile)}
+      {...stylex.props(
+        styles.section,
+        mobile && styles.sectionMobile,
+        props.isTop && !mobile && railHeader?.firstRow
+      )}
       data-today-date={props.date}
     >
       {props.zoomRoot ? null : (
@@ -658,12 +675,16 @@ function TodayAddChild(props: { store: TodayPageStore; parentId: TodayNodeId }) 
   );
 }
 
-/** A "+" in a bullet's place, shown while the surface is hovered; a click adds that node. */
+/**
+ * A "+" in a bullet's place; a click adds that node. A zoomed node's first-child
+ * prompt shows while the surface is hovered; a day's trailing "+" shows only while
+ * its own row is hovered.
+ */
 function TodayAddRow(props: { label: string; child?: boolean; onAdd: () => void }) {
   return (
     <button
       type="button"
-      {...stylex.props(styles.row, styles.addChild)}
+      {...stylex.props(stylex.defaultMarker(), styles.row, styles.addChild)}
       aria-label={props.label}
       tabIndex={-1}
       data-today-add-child={props.child ? '' : undefined}
@@ -673,7 +694,9 @@ function TodayAddRow(props: { label: string; child?: boolean; onAdd: () => void 
     >
       <span {...stylex.props(styles.foldSpace)} />
       <span {...stylex.props(styles.bullet)}>
-        <span {...stylex.props(styles.halo, styles.addChildPlus)}>
+        <span
+          {...stylex.props(styles.halo, props.child ? styles.addChildPlus : styles.addNodePlus)}
+        >
           <Plus size={12} strokeWidth={2.5} />
         </span>
       </span>
@@ -828,6 +851,7 @@ const TodayRow = memo(function TodayRow(props: {
   const mobile = useContext(TodayMobileContext);
   const done = node?.todo === 'done';
   const block = title ? undefined : node?.block;
+  const todoNode = node?.todo && !block ? node : null;
   const blank =
     !!node && !node.text.trim() && !node.hasChildren && !node.todo && !block && !node.image;
   const nodeText = node?.text;
@@ -918,6 +942,29 @@ const TodayRow = memo(function TodayRow(props: {
     suppressNextClickRef.current = false;
     return true;
   };
+  const suppressDragClickRef = useRef(false);
+  const dragClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearDragClickSuppression = useCallback(() => {
+    if (dragClickTimerRef.current) {
+      clearTimeout(dragClickTimerRef.current);
+      dragClickTimerRef.current = null;
+    }
+    suppressDragClickRef.current = false;
+  }, []);
+  const suppressTrailingDragClick = () => {
+    clearDragClickSuppression();
+    suppressDragClickRef.current = true;
+    // Clear after the pointerup/click event turn so an off-target drop never eats a later activation.
+    dragClickTimerRef.current = setTimeout(() => {
+      dragClickTimerRef.current = null;
+      suppressDragClickRef.current = false;
+    }, 0);
+  };
+  const consumeDragClick = () => {
+    if (!suppressDragClickRef.current) return false;
+    clearDragClickSuppression();
+    return true;
+  };
 
   const clearHold = useCallback(() => {
     const state = holdRef.current;
@@ -925,7 +972,13 @@ const TodayRow = memo(function TodayRow(props: {
     holdRef.current = null;
   }, []);
 
-  useEffect(() => clearHold, [clearHold]);
+  useEffect(
+    () => () => {
+      clearHold();
+      clearDragClickSuppression();
+    },
+    [clearHold, clearDragClickSuppression]
+  );
 
   const indentPx = mobile
     ? todayMobileIndentPx(node?.depth ?? 0)
@@ -963,6 +1016,7 @@ const TodayRow = memo(function TodayRow(props: {
         aria-selected={selected || undefined}
         aria-expanded={node?.hasChildren ? !node.collapsed : undefined}
         data-today-node={node?.id}
+        data-today-empty-row={node ? undefined : ''}
         onPointerDown={(event) => {
           if (active || title || !node || selectionMode || !controller) return;
           if (event.pointerType === 'mouse' && event.button !== 0) return;
@@ -1082,7 +1136,7 @@ const TodayRow = memo(function TodayRow(props: {
               {...stylex.props(styles.mobileTreeGlyph, !node.collapsed && styles.foldOpen)}
             />
           </button>
-        ) : (
+        ) : todoNode ? null : (
           <button
             type="button"
             {...stylex.props(styles.mobileGutterBtn, depth === 0 && styles.mobileGutterBtnEdge)}
@@ -1106,9 +1160,13 @@ const TodayRow = memo(function TodayRow(props: {
           </button>
         )}
 
-        {!title && node?.todo && !block ? (
+        {!title && todoNode ? (
           <span
-            {...stylex.props(styles.mobileGutterBtn, styles.mobileTodoSlot)}
+            {...stylex.props(
+              styles.mobileGutterBtn,
+              styles.mobileTodoSlot,
+              !selectionMode && !parent && depth === 0 && styles.mobileGutterBtnEdge
+            )}
             role="checkbox"
             aria-checked={done}
             aria-label={t('today.todo.done', 'Done')}
@@ -1116,7 +1174,7 @@ const TodayRow = memo(function TodayRow(props: {
             onClick={(event) => {
               event.stopPropagation();
               if (controller?.readOnly) return;
-              controller?.toggleDone(store, node.id);
+              controller?.toggleDone(store, todoNode.id);
             }}
           >
             <span {...stylex.props(styles.mobileCheckBox, done && styles.mobileCheckBoxDone)}>
@@ -1240,6 +1298,11 @@ const TodayRow = memo(function TodayRow(props: {
         }}
       />
     ) : null;
+  const onHandleContextMenu = (event: MouseEvent) => {
+    if (!controller?.onNodeMenu || !node) return;
+    event.preventDefault();
+    controller.onNodeMenu(store, node.id, { x: event.clientX, y: event.clientY });
+  };
   return (
     <div
       {...stylex.props(
@@ -1258,6 +1321,7 @@ const TodayRow = memo(function TodayRow(props: {
       aria-selected={selected || undefined}
       aria-expanded={node?.hasChildren ? !node.collapsed : undefined}
       data-today-node={node?.id}
+      data-today-empty-row={node ? undefined : ''}
       onPointerDown={(event) => {
         // The gaps between controls are inert: they must not take focus from the editor.
         if (event.target === event.currentTarget) event.preventDefault();
@@ -1283,7 +1347,7 @@ const TodayRow = memo(function TodayRow(props: {
           type="button"
           {...stylex.props(
             styles.fold,
-            active && styles.foldShown,
+            (active || (todoNode?.hasChildren && todoNode.collapsed)) && styles.foldShown,
             !node?.hasChildren && styles.foldHidden
           )}
           aria-label={
@@ -1302,7 +1366,32 @@ const TodayRow = memo(function TodayRow(props: {
           />
         </button>
       )}
-      {title ? null : (
+      {todoNode ? (
+        <span
+          {...stylex.props(styles.check, !title && styles.handle)}
+          role="checkbox"
+          aria-checked={done}
+          aria-label={t('today.todo.done', 'Done')}
+          onPointerDown={(event) => {
+            event.preventDefault();
+            clearDragClickSuppression();
+            if (title || !controller || event.button !== 0) return;
+            controller.beginNodeDrag(store, todoNode.id, event.currentTarget, event, {
+              onClick: 'none',
+              onDragged: suppressTrailingDragClick,
+            });
+          }}
+          onClick={() => {
+            if (consumeDragClick()) return;
+            if (!controller?.readOnly) controller?.toggleDone(store, todoNode.id);
+          }}
+          onContextMenu={title ? undefined : onHandleContextMenu}
+        >
+          <span {...stylex.props(styles.checkBox, done && styles.checkBoxDone)}>
+            {done ? <Check size={10} strokeWidth={3.5} /> : null}
+          </span>
+        </span>
+      ) : title ? null : (
         <span
           {...stylex.props(styles.bullet, styles.handle)}
           data-today-bullet
@@ -1311,11 +1400,7 @@ const TodayRow = memo(function TodayRow(props: {
             event.preventDefault();
             controller.beginNodeDrag(store, node.id, event.currentTarget, event);
           }}
-          onContextMenu={(event) => {
-            if (!controller?.onNodeMenu || !node) return;
-            event.preventDefault();
-            controller.onNodeMenu(store, node.id, { x: event.clientX, y: event.clientY });
-          }}
+          onContextMenu={onHandleContextMenu}
         >
           <span {...stylex.props(styles.halo)}>
             <span
@@ -1329,22 +1414,6 @@ const TodayRow = memo(function TodayRow(props: {
           </span>
         </span>
       )}
-      {node?.todo && !block ? (
-        <span
-          {...stylex.props(styles.check)}
-          role="checkbox"
-          aria-checked={done}
-          aria-label={t('today.todo.done', 'Done')}
-          onPointerDown={(event) => event.preventDefault()}
-          onClick={() => {
-            if (!controller?.readOnly) controller?.toggleDone(store, node.id);
-          }}
-        >
-          <span {...stylex.props(styles.checkBox, done && styles.checkBoxDone)}>
-            {done ? <Check size={10} strokeWidth={3.5} /> : null}
-          </span>
-        </span>
-      ) : null}
       <div {...stylex.props(styles.body)}>
         {active && controller && !controller.readOnly ? (
           <>
@@ -1483,7 +1552,9 @@ function useNearViewportPage(
   docId: string,
   eager: boolean
 ): { store: TodayPageStore | undefined; failed: boolean; retry: () => void } {
-  const [near, setNear] = useState(() => typeof IntersectionObserver === 'undefined');
+  const [near, setNear] = useState(
+    () => typeof IntersectionObserver === 'undefined' || Boolean(cache.peek(docId))
+  );
   const shouldAcquire = eager || near;
   const [leased, setLeased] = useState<{
     cache: TodayPageStoreCache;

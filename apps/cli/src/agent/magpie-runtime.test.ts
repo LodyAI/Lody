@@ -268,6 +268,12 @@ describe('Magpie runtime preparation', () => {
               { id: 'output-only/model', modalities: { output: ['text'] } },
               { id: 'bare/model' },
               { id: 'vision/model', modalities: { input: ['text', 'image'] } },
+              {
+                id: 'mime-vision/model',
+                modalities: {
+                  input: ['image/jpeg', 'image/png', 'image/gif', 'image/webp'],
+                },
+              },
             ],
           })
         : fetcher(input, init);
@@ -276,6 +282,7 @@ describe('Magpie runtime preparation', () => {
       'output-only/model',
       'bare/model',
       'vision/model',
+      'mime-vision/model',
     ]);
     const codex = await prepareMagpieRuntime(
       'codex',
@@ -297,6 +304,7 @@ describe('Magpie runtime preparation', () => {
       ['text'],
       ['text'],
       ['text', 'image'],
+      ['text', 'image'],
     ]);
     const kimi = await prepareMagpieRuntime('kimi', gateway, undefined, directory, mixed);
     const k = parseToml(await readFile(join(kimi.env.KIMI_CODE_HOME!, 'config.toml'), 'utf8'));
@@ -304,14 +312,64 @@ describe('Magpie runtime preparation', () => {
       models: {
         'magpie/output-only/model': { capabilities: ['tool_use'] },
         'magpie/vision/model': { capabilities: ['tool_use', 'image_in'] },
+        'magpie/mime-vision/model': { capabilities: ['tool_use', 'image_in'] },
       },
     });
     const grok = await prepareMagpieRuntime('grok', gateway, undefined, directory, mixed);
     const g = parseToml(await readFile(join(grok.env.GROK_HOME!, 'config.toml'), 'utf8'));
     expect(g).toMatchObject({ models: { image_description: 'magpie/vision/model' } });
+    // The Harness resolves image support only from this catalog, so the gateway
+    // modalities must reach the launch, not just the deepseek environment.
+    const dsh = await prepareMagpieRuntime('deepseek', gateway, undefined, directory, mixed);
+    expect(dsh.modelCatalog).toEqual([
+      { id: 'declared-text/model', name: 'declared-text/model', inputModalities: ['text'] },
+      { id: 'output-only/model', name: 'output-only/model', inputModalities: ['text'] },
+      { id: 'bare/model', name: 'bare/model', inputModalities: ['text'] },
+      { id: 'vision/model', name: 'vision/model', inputModalities: ['text', 'image'] },
+      {
+        id: 'mime-vision/model',
+        name: 'mime-vision/model',
+        inputModalities: ['text', 'image'],
+      },
+    ]);
   });
   it('rejects an oversized response without accepting a partial catalog', async () => {
     const oversized: typeof fetch = async () => new Response('x'.repeat(2 * 1024 * 1024 + 1));
     await expect(readMagpieModels(gateway, undefined, oversized)).rejects.toThrow('too large');
+  });
+
+  it('sanitizes lone UTF-16 surrogates in vendor display names into valid TOML', async () => {
+    const directory = await root();
+    const surrogateCatalog: typeof fetch = async (input, init) =>
+      String(input).endsWith('/models')
+        ? Response.json({
+            data: [{ ...models[0], id: 'vendor/surrogate', display_name: 'Broken \uD83D emoji' }],
+          })
+        : fetcher(input, init);
+    const kimi = await prepareMagpieRuntime(
+      'kimi',
+      gateway,
+      undefined,
+      directory,
+      surrogateCatalog
+    );
+    const grok = await prepareMagpieRuntime(
+      'grok',
+      gateway,
+      undefined,
+      directory,
+      surrogateCatalog
+    );
+    const parsedKimi = parseToml(
+      await readFile(join(kimi.env.KIMI_CODE_HOME!, 'config.toml'), 'utf8')
+    );
+    const parsedGrok = parseToml(await readFile(join(grok.env.GROK_HOME!, 'config.toml'), 'utf8'));
+    expect(
+      (parsedKimi.models as Record<string, { display_name: string }>)['magpie/vendor/surrogate']
+        ?.display_name
+    ).toBe('Broken \uFFFD emoji');
+    expect(
+      (parsedGrok.model as Record<string, { name: string }>)['magpie/vendor/surrogate']?.name
+    ).toBe('Broken \uFFFD emoji');
   });
 });

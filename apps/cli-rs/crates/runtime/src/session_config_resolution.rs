@@ -71,6 +71,40 @@ pub(crate) fn machine_flock_agent_configs(bundle: &Value) -> PortResult<BTreeMap
     Ok(configs)
 }
 
+/// Reads all live Machine Flock provider rows (`agentConfig` including `needsReview`
+/// plus pending `providerSetup` rows) for managed-profile reconciliation.
+#[allow(dead_code)]
+pub(crate) fn machine_flock_live_provider_configs(
+    bundle: &Value,
+) -> PortResult<BTreeMap<String, Value>> {
+    let mut configs = BTreeMap::new();
+    let mut setups = BTreeMap::new();
+    for (key, value) in export_entries(bundle)? {
+        if key.len() != 2 {
+            continue;
+        }
+        let config_id = key[1].trim();
+        if config_id.is_empty() {
+            continue;
+        }
+        match key[0].as_str() {
+            "agentConfig" if value.is_object() => {
+                configs.insert(config_id.to_string(), value);
+            }
+            "providerSetup" => {
+                if let Some(cfg) = value.get("config").filter(|v| v.is_object()) {
+                    setups.insert(config_id.to_string(), cfg.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    for (id, cfg) in setups {
+        configs.entry(id).or_insert(cfg);
+    }
+    Ok(configs)
+}
+
 /// Reads active legacy `agent-*` metadata rows, excluding deleted documents.
 pub(crate) fn legacy_meta_agent_configs(bundle: &Value) -> PortResult<BTreeMap<String, Value>> {
     let mut active_doc_ids = BTreeSet::new();

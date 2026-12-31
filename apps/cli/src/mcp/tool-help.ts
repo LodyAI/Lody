@@ -258,22 +258,27 @@ function inputWithHelp<T extends z.ZodObject>(
   schema: T,
   name: string,
   actions: Record<string, LodyToolAction> | undefined,
-  includeHelpReminder = true
+  options?: { exemptFromHelp?: boolean; includeHelpReminder?: boolean }
 ): StandardSchemaWithJSON<
   StandardSchemaWithJSON.InferInput<T>,
   StandardSchemaWithJSON.InferOutput<T>
 > {
+  const exemptFromHelp = options?.exemptFromHelp ?? false;
+  const includeHelpReminder = !exemptFromHelp && (options?.includeHelpReminder ?? true);
   const standard = schema['~standard'];
   return {
     '~standard': {
       ...standard,
       jsonSchema: {
-        input: (options) => eagerInputJsonSchema(standard.jsonSchema.input(options)),
-        output: (options) => standard.jsonSchema.output(options),
+        input: (jsonOptions) =>
+          exemptFromHelp
+            ? standard.jsonSchema.input(jsonOptions)
+            : eagerInputJsonSchema(standard.jsonSchema.input(jsonOptions)),
+        output: (jsonOptions) => standard.jsonSchema.output(jsonOptions),
       },
-      validate: async (value, options) => {
+      validate: async (value, validateOptions) => {
         const normalized = normalizeToolInput(schema, value, actions);
-        const result = await standard.validate(normalized, options);
+        const result = await standard.validate(normalized, validateOptions);
         return result.issues && includeHelpReminder
           ? {
               issues: [
@@ -379,6 +384,8 @@ export type LodyToolConfig<T extends z.ZodObject> = {
   annotations?: ToolAnnotations;
   /** Action tools: per-action documentation served by `lody_help({command, action})`. */
   actions?: Record<string, LodyToolAction>;
+  /** Simple coordinator UI tools include complete documentation inline without a help preflight. */
+  exemptFromHelp?: boolean;
   /**
    * Guidance served only by `lody_help({command, section})`, beside the fields marked
    * with that section; the default help and the full signature omit legacy.
@@ -528,7 +535,9 @@ export function createToolHelpServer(server: McpServer): LodyToolServer {
       title: 'Read Lody command help',
       description:
         'Command semantics on demand; detail:"full" adds the complete signature; section:"batch"/"legacy" read those parts.',
-      inputSchema: inputWithHelp(helpInputSchema, 'lody_help', undefined, false),
+      inputSchema: inputWithHelp(helpInputSchema, 'lody_help', undefined, {
+        includeHelpReminder: false,
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
     async ({ command, action, detail, section }) => {
@@ -563,11 +572,11 @@ export function createToolHelpServer(server: McpServer): LodyToolServer {
   );
 
   return {
-    registerTool(name, { summary, actions, sections, ...config }, callback) {
-      const inputSchema = inputWithHelp(config.inputSchema, name, actions);
+    registerTool(name, { summary, actions, sections, exemptFromHelp, ...config }, callback) {
+      const inputSchema = inputWithHelp(config.inputSchema, name, actions, { exemptFromHelp });
       const execute: ToolCallback<typeof inputSchema> = async (args, context) => {
         const result = await callback(args, context);
-        return isFailedToolResult(result)
+        return !exemptFromHelp && isFailedToolResult(result)
           ? {
               ...result,
               content: [
@@ -585,7 +594,7 @@ export function createToolHelpServer(server: McpServer): LodyToolServer {
           inputSchema,
           // The help rule lives once in the server instructions and the first-turn Lody prompt,
           // and every failure appends commandHelpReminder; repeating it per tool cost ~4 KB.
-          description: summary,
+          description: exemptFromHelp ? (config.description ?? summary) : summary,
         },
         execute
       );

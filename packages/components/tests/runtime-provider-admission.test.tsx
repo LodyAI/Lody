@@ -147,6 +147,7 @@ vi.mock('@/atoms/doc-meta', () => ({
 }));
 vi.mock('@/atoms/presence', () => ({
   clearLodyPresenceStatesAtom: atom(null, () => {}),
+  setDuplicateMachineIdsAtom: atom(null, () => {}),
   setLodyPresenceNowMsAtom: atom(null, () => {}),
   setLodyPresenceStatesAtom: atom(null, () => {}),
   setLodyPresenceSyncStateAtom: atom(null, () => {}),
@@ -193,7 +194,7 @@ vi.mock('@/hooks/use-visible-machine-metas', () => ({
   useVisibleMachineMetas: () => ({ isLoading: true }),
 }));
 vi.mock('@/providers/local-platform-provider', () => ({
-  useImplicitLocalWorkspace: () => environment.workspace,
+  useLocalWorkspace: () => environment.workspace,
   getLocalWorkspaceSlug: (workspace: { slug: string }) => workspace.slug,
 }));
 // Keep visual recovery diagnostics out of this router/provider boundary test.

@@ -8,7 +8,7 @@
   by resolved icon within that scope and must release the cache when it changes.
   Keep built-in mappings as the fallback for viewers without a plugin host.
 
-- `mappings.ts` resolves icon names by direct SVG basename through
+- `asset-url.ts` resolves icon names by direct SVG basename through
   `new URL("./files/${name}.svg", import.meta.url)` and
   `new URL("./folders/${name}.svg", import.meta.url)`.
 - Every icon name used by `compoundExtensionMap`, `extensionMap`, `fileNameMap`,

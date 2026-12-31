@@ -170,7 +170,7 @@ it('shows what changes, keeps an edited resource by default, and applies a chose
   }
 });
 
-it('requires plaintext copy confirmation before exporting workflow.zip from an E2EE workspace', async () => {
+it('exports workflow.zip from an E2EE workspace in one action', async () => {
   const repo = await LoroRepo.create({});
   const shortcuts = new PromptShortcutRuntime(
     await LocalShortcutStore.open({ repo, workspaceId: 'ws-e2ee', userId: 'owner' })
@@ -267,16 +267,6 @@ it('requires plaintext copy confirmation before exporting workflow.zip from an E
       input!.dispatchEvent(new Event('input', { bubbles: true }));
     });
     await act(async () => button('Export current resources')?.click());
-    await waitFor(() => document.body.textContent?.includes('Create a decrypted copy?') ?? false);
-    expect(createObjectUrl).not.toHaveBeenCalled();
-
-    await act(async () => button('Cancel')?.click());
-    await flush();
-    expect(createObjectUrl).not.toHaveBeenCalled();
-
-    await act(async () => button('Export current resources')?.click());
-    await waitFor(() => document.body.textContent?.includes('Create a decrypted copy?') ?? false);
-    await act(async () => button('Create decrypted copy')?.click());
     await waitFor(() => createObjectUrl.mock.calls.length === 1);
     expect(anchorClick).toHaveBeenCalledTimes(1);
     expect(revokeObjectUrl).toHaveBeenCalledWith('blob:workflow');

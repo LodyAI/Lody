@@ -109,7 +109,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '14px',
+    fontSize: uiText.bodySize,
     fontWeight: type.headingWeight,
     color: colors.label,
   },
@@ -118,7 +118,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '12px',
+    fontSize: uiText.footnoteSize,
     color: colors.secondaryLabel,
   },
   skeletonBody: {
@@ -136,11 +136,11 @@ const styles = stylex.create({
     justifyContent: 'space-between',
     gap: space[4],
     paddingBlock: space[1.5],
-    fontSize: '12px',
+    fontSize: uiText.footnoteSize,
   },
   detailLabel: { flexShrink: 0, color: colors.secondaryLabel },
   detailValue: { minWidth: 0, textAlign: 'end', color: colors.label },
-  linkNote: { margin: 0, fontSize: '12px', color: colors.secondaryLabel },
+  linkNote: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
   actions: { display: 'flex', flexWrap: 'wrap', gap: space[2] },
   list: { margin: 0, padding: 0, listStyleType: 'none' },
 });
@@ -167,7 +167,7 @@ export function formatSharePublishedAt(at: Date, now: Date): string {
 }
 
 function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024) return `${bytes}\u00A0B`;
   const units = ['KB', 'MB', 'GB'];
   let value = bytes / 1024;
   let unit = 0;
@@ -175,7 +175,7 @@ function formatBytes(bytes: number): string {
     value /= 1024;
     unit += 1;
   }
-  return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
+  return `${value < 10 ? value.toFixed(1) : Math.round(value)}\u00A0${units[unit]}`;
 }
 
 export function ShareManagementSetting() {

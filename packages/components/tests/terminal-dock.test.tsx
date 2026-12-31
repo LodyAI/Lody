@@ -7,11 +7,20 @@ import {
   getSessionRoomId,
   type ElectronCliState,
   type CliRuntimeState,
+  type LocalProjectId,
+  type LocalProjectMeta,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
 import { TerminalDock } from '../src/components/terminal/terminal-dock';
-import { TerminalDockHost } from '../src/components/terminal-dock-host';
+import {
+  isOpaqueTerminalTitle,
+  resolveTerminalTabTitle,
+} from '../src/components/terminal/terminal-tab-title';
+import {
+  TerminalDockHost,
+  buildSessionTerminalDefaultTitle,
+} from '../src/components/terminal-dock-host';
 import {
   terminalControllerAtom,
   terminalDockCanCreateAtom,
@@ -225,6 +234,165 @@ describe('TerminalDock', () => {
     await flushReact();
     expect(hasOpenPanel(container)).toBe(true);
     expectActiveTerminal(container, 'beta');
+  });
+
+  it('replaces opaque UUID and shell titles with readable labels and hover titles', async () => {
+    const sessionId = '3cf80b7a-40f3-4274-b9d1-8a4f2c1e9012';
+    const channel = new StaticTerminalChannel({
+      [sessionId]: [
+        { terminalId: 't-uuid', title: sessionId },
+        { terminalId: 't-shell', title: 'shell' },
+        {
+          terminalId: 't-worktree-path',
+          title: `dev@workstation: ~/.lody/worktrees/lody/${sessionId}`,
+        },
+        { terminalId: 't-t3', title: 't3-01234567-89abcdef01234567' },
+        { terminalId: 't-cmd', title: 'vitest --watch' },
+      ],
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <TerminalDock
+          channel={channel}
+          sessionId={sessionId}
+          defaultTitle="lody · fix/terminal-tab-material"
+          defaultView="terminal"
+        />
+      );
+    });
+    await flushReact();
+    await flushReact();
+
+    const tabButtons = [...container.querySelectorAll('[data-terminal-tab] button:first-child')];
+    expect(tabButtons.map((btn) => btn.textContent?.trim())).toEqual([
+      'lody · fix/terminal-tab-material',
+      'lody · fix/terminal-tab-material',
+      'lody · fix/terminal-tab-material',
+      'lody · fix/terminal-tab-material',
+      'vitest --watch',
+    ]);
+    expect(tabButtons.map((btn) => btn.getAttribute('title'))).toEqual([
+      'lody · fix/terminal-tab-material',
+      'lody · fix/terminal-tab-material',
+      'lody · fix/terminal-tab-material',
+      'lody · fix/terminal-tab-material',
+      'vitest --watch',
+    ]);
+  });
+
+  it('falls back to localized Terminal label when no readable defaultTitle exists', async () => {
+    const sessionId = '3cf80b7a-40f3-4274-b9d1-8a4f2c1e9012';
+    const channel = new StaticTerminalChannel({
+      [sessionId]: [{ terminalId: 't-uuid', title: sessionId }],
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(<TerminalDock channel={channel} sessionId={sessionId} defaultView="terminal" />);
+    });
+    await flushReact();
+    await flushReact();
+
+    const tabButton = container.querySelector('[data-terminal-tab] button:first-child');
+    expect(tabButton?.textContent?.trim()).toBe('Terminal');
+    expect(tabButton?.getAttribute('title')).toBe('Terminal');
+  });
+
+  it('classifies opaque terminal titles without rejecting human-readable commands', () => {
+    expect(isOpaqueTerminalTitle('shell')).toBe(true);
+    expect(isOpaqueTerminalTitle('3cf80b7a-40f3-4274-b9d1-8a4f2c1e9012')).toBe(true);
+    expect(isOpaqueTerminalTitle('t3-01234567-89abcdef01234567')).toBe(true);
+    expect(isOpaqueTerminalTitle('session_abcdef0123456789')).toBe(true);
+    expect(isOpaqueTerminalTitle('my-custom-session', 'my-custom-session')).toBe(true);
+    expect(isOpaqueTerminalTitle('pnpm dev')).toBe(false);
+    expect(isOpaqueTerminalTitle('lody · main')).toBe(false);
+
+    expect(
+      resolveTerminalTabTitle('shell', {
+        sessionId: '3cf80b7a-40f3-4274-b9d1-8a4f2c1e9012',
+        defaultTitle: '3cf80b7a-40f3-4274-b9d1-8a4f2c1e9012',
+        fallbackLabel: '终端',
+      })
+    ).toBe('终端');
+  });
+});
+
+describe('buildSessionTerminalDefaultTitle', () => {
+  it('derives repo · branch for GitHub and GitLab sessions and strips opaque temp branches', () => {
+    expect(
+      buildSessionTerminalDefaultTitle({
+        id: '3cf80b7a-40f3-4274-b9d1-8a4f2c1e9012' as SessionId,
+        repoFullName: 'LodyAI/lody',
+        branchName: 'fix/terminal-tab-material',
+      } as SessionMeta)
+    ).toBe('lody · fix/terminal-tab-material');
+
+    expect(
+      buildSessionTerminalDefaultTitle({
+        id: '3cf80b7a-40f3-4274-b9d1-8a4f2c1e9012' as SessionId,
+        project: {
+          kind: 'gitlab',
+          remoteRepo: {
+            provider: 'gitlab',
+            baseUrl: 'https://gitlab.example.com',
+            repoPath: 'team/sub/web-app',
+          },
+        },
+        branchName: 'feat/dock',
+      } as SessionMeta)
+    ).toBe('web-app · feat/dock');
+
+    expect(
+      buildSessionTerminalDefaultTitle({
+        id: '3cf80b7a-40f3-4274-b9d1-8a4f2c1e9012' as SessionId,
+        repoFullName: 'LodyAI/lody',
+        branchName: 'session/3cf80b7a-40f3-4274-b9d1-8a4f2c1e9012',
+      } as SessionMeta)
+    ).toBe('lody');
+  });
+
+  it('derives local project name or rootPath basename for local sessions', () => {
+    const localProjectId = 'proj-1' as LocalProjectId;
+    const localProjects = {
+      [localProjectId]: {
+        id: localProjectId,
+        name: 'Design System',
+        rootPath: '/Users/dev/design-system',
+      } as LocalProjectMeta,
+    };
+
+    expect(
+      buildSessionTerminalDefaultTitle(
+        {
+          id: 'sess-local-1' as SessionId,
+          project: { kind: 'local', localProjectId },
+          branchName: 'main',
+        } as SessionMeta,
+        localProjects
+      )
+    ).toBe('Design System · main');
+
+    expect(
+      buildSessionTerminalDefaultTitle(
+        {
+          id: 'sess-local-2' as SessionId,
+          project: { kind: 'local', localProjectId },
+        } as SessionMeta,
+        {
+          [localProjectId]: {
+            id: localProjectId,
+            name: '',
+            rootPath: '/Users/dev/my-tool/',
+          } as LocalProjectMeta,
+        }
+      )
+    ).toBe('my-tool');
   });
 });
 
@@ -446,5 +614,22 @@ describe('TerminalDockHost workspace readiness', () => {
     expect(store.get(terminalDockCanCreateAtom)).toBe(false);
     await toggleDock();
     expect(openedSessions).toEqual([]);
+  });
+
+  it('passes derived repo · branch defaultTitle to TerminalDock for newly opened terminals', async () => {
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(route.sessionId as SessionId)]: {
+        id: route.sessionId,
+        machineId: 'machine-local',
+        acpSessionId: 'synthetic-acp-session',
+        repoFullName: 'LodyAI/lody',
+        branchName: 'fix/terminal-tab-material',
+      } as SessionMeta,
+    });
+    await mount();
+    await toggleDock();
+    const tabButton = container.querySelector('[data-terminal-tab] button:first-child');
+    expect(tabButton?.textContent?.trim()).toBe('lody · fix/terminal-tab-material');
+    expect(tabButton?.getAttribute('title')).toBe('lody · fix/terminal-tab-material');
   });
 });

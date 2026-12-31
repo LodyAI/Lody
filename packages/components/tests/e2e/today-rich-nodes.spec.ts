@@ -166,6 +166,45 @@ test('Turn into › Table makes an empty node a 2×2 table editing its first hea
   await expect(row).toContainText('| Owner | Due |');
 });
 
+test('clicking another cell in the same table keeps the current edit and Escape cancels only the active cell', async ({
+  page,
+}) => {
+  await open(page);
+  const add = page.locator('[data-today-add-node]');
+  await add.scrollIntoViewIfNeeded();
+  await add.click();
+  const row = page.locator('[data-today-date] [data-today-node]').last();
+  await page.keyboard.press('Escape');
+  await turnInto(page, row, 'Table');
+  await expect(row.locator('[data-today-table-cell="0:0"] textarea')).toBeFocused();
+  await page.keyboard.type('Owner');
+
+  // Click the second header cell without pressing Enter or Tab.
+  await row.locator('[data-today-table-cell="0:1"]').click();
+  await expect(row.locator('[data-today-table-cell="0:1"] textarea')).toBeFocused();
+  await expect(row.locator('[data-today-table-cell="0:0"]')).toHaveText('Owner');
+
+  await page.keyboard.type('Due');
+  await page.keyboard.press('Enter');
+  await expect(row.locator('[data-today-table-cell="0:0"]')).toHaveText('Owner');
+  await expect(row.locator('[data-today-table-cell="0:1"]')).toHaveText('Due');
+
+  // Clicking back confirms the edit stayed; Escape cancels only the active cell.
+  await row.locator('[data-today-table-cell="0:0"]').click();
+  await expect(row.locator('[data-today-table-cell="0:0"] textarea')).toHaveValue('Owner');
+  await row.locator('[data-today-table-cell="0:1"]').click();
+  await expect(row.locator('[data-today-table-cell="0:1"] textarea')).toBeFocused();
+  await page.keyboard.type(' extra');
+  await page.keyboard.press('Escape');
+  await expect(row.locator('[data-today-table] textarea')).toHaveCount(0);
+  await expect(row.locator('[data-today-table-cell="0:0"]')).toHaveText('Owner');
+  await expect(row.locator('[data-today-table-cell="0:1"]')).toHaveText('Due');
+
+  await turnInto(page, row, 'Text');
+  await expect(row.locator('[data-today-table]')).toHaveCount(0);
+  await expect(row).toContainText('| Owner | Due |');
+});
+
 test('Turn into › Table takes GFM text as the table, and other text as its first header cell', async ({
   page,
 }) => {

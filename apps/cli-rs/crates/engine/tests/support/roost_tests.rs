@@ -1,6 +1,5 @@
 use super::*;
 use lody_ports::MachineId;
-use loro::LoroMap;
 use std::path::Path;
 
 fn export_roost_room_batches_b64(
@@ -107,6 +106,17 @@ fn sync_roost_room_via_export_import(
             writer: None,
         })
         .expect("import room updates into dst"),
+    );
+}
+
+/// The expected value comes from Node's `crypto`: the Ed25519 public key of
+/// `sha256("lody/roost-writer-seed/v1\0machine-1")`, which wire v1 daemons wrote as owner.
+#[test]
+fn daemon_roost_owner_stays_the_wire_v1_public_key() {
+    let hub = LoroEngineHub::in_memory(MachineId("machine-1".to_string()));
+    assert_eq!(
+        roost_owner_hex(hub.roost_owner_b64()).expect("owner hex"),
+        "90fe79b7e08ab1772af2a81183bb0bf83f1abb04ee36c0ad3fff0d4f327c58df"
     );
 }
 
@@ -315,138 +325,6 @@ fn ts_3878436b5_real_fixture_projects_identically_in_rust() {
 }
 
 #[test]
-fn legacy_session_history_and_completed_queued_turn_are_retained_without_redispatch() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let ws = WorkspaceId("ws-legacy-up".to_string());
-    let sid = "sess-legacy-up";
-    let queued_turn_id = "u-legacy-completed";
-
-    {
-        let hub_old = LoroEngineHub::open_dir(dir.path(), MachineId("m_old_rs".to_string()))
-            .expect("open old hub");
-        super::super::write_session_meta_entry(&hub_old, &ws, sid, true, &BTreeMap::new())
-            .expect("seed session meta");
-
-        // Pre-upgrade Rust wrote Roost history into legacy `session-{sid}` room.
-        let legacy_room = legacy_roost_room(sid);
-        hub_old
-            .ensure_room(&ws, &legacy_room, BTreeMap::new())
-            .expect("ensure legacy room");
-        let old_seed = hub_old.roost_writer_seed_b64().to_string();
-
-        let old_user = json!({
-            "id": queued_turn_id,
-            "role": "user",
-            "status": "handled",
-            "timestamp": "2026-12-13T00:00:00Z",
-            "items": [{ "type": "text", "text": "already executed before crash" }],
-        });
-        let old_asst = json!({
-            "id": "a-legacy-1",
-            "role": "assistant",
-            "userTurnId": queued_turn_id,
-            "finished": true,
-            "endedAt": 1_765_584_001_000i64,
-            "timestamp": "2026-12-13T00:00:01Z",
-            "items": [{ "type": "text", "text": "legacy answer" }],
-        });
-        execute_batch(
-            &hub_old,
-            &ws,
-            &legacy_room,
-            &old_seed,
-            vec![RoostBatchWrite::Create {
-                parents: Vec::new(),
-                content_json: json!({ "rawEntry": old_user }).to_string(),
-            }],
-        )
-        .expect("seed old user turn");
-        execute_batch(
-            &hub_old,
-            &ws,
-            &legacy_room,
-            &old_seed,
-            vec![RoostBatchWrite::Create {
-                parents: Vec::new(),
-                content_json: json!({ "rawEntry": old_asst }).to_string(),
-            }],
-        )
-        .expect("seed old assistant turn");
-
-        // Crash left the already-executed queued draft still sitting in `SessionDoc` `mq`.
-        let (doc_room, doc) = super::super::load_session_doc(&hub_old, &ws, sid).expect("load doc");
-        let before_vv = doc.oplog_vv();
-        let mq = doc.get_movable_list("mq");
-        let item = mq.push_container(LoroMap::new()).expect("push mq item");
-        item.insert(
-            "userTurnId",
-            super::super::json_to_loro_value(&json!(queued_turn_id)),
-        )
-        .expect("set userTurnId");
-        item.insert(
-            "task",
-            super::super::json_to_loro_value(&json!("already executed before crash")),
-        )
-        .expect("set task");
-        super::super::commit_session_doc_delta(&hub_old, &ws, &doc_room, &doc, &before_vv)
-            .expect("commit mq item");
-    }
-
-    let hub_new =
-        LoroEngineHub::open_dir(dir.path(), MachineId("m_old_rs".to_string())).expect("reopen hub");
-
-    let read_back = roost_read_raw_entries(&hub_new, &ws, sid).expect("read legacy history");
-    assert_eq!(read_back.len(), 2);
-    assert_eq!(read_back[0]["id"], queued_turn_id);
-    assert_eq!(read_back[1]["id"], "a-legacy-1");
-
-    let q_state = roost_find_queued_turn_status(&hub_new, &ws, sid, queued_turn_id)
-        .expect("query queued state in legacy room");
-    assert!(
-        q_state.2 || (q_state.0 && q_state.1.as_deref() == Some("handled")),
-        "completed turn in legacy room must be detected"
-    );
-
-    let promoted = super::super::queue::promote_first_queued_message(
-        &hub_new,
-        &ws,
-        sid,
-        true,
-        "fallback-dup-id",
-        "2026-12-13T00:01:00Z",
-        Some(2_000),
-    )
-    .expect("promote check");
-    assert_eq!(promoted, None, "settled legacy queued turn must not replay");
-
-    roost_append_raw_entry(
-        &hub_new,
-        &ws,
-        sid,
-        &json!({
-            "id": "u-after-upgrade",
-            "role": "user",
-            "status": "pending",
-            "timestamp": "2026-12-13T00:02:00Z",
-            "items": [{ "type": "text", "text": "new prompt" }],
-        }),
-    )
-    .expect("append followup after upgrade");
-
-    let unified = roost_read_raw_entries(&hub_new, &ws, sid).expect("unified history");
-    assert_eq!(unified.len(), 3);
-    assert_eq!(unified[0]["id"], queued_turn_id);
-    assert_eq!(unified[1]["id"], "a-legacy-1");
-    assert_eq!(unified[2]["id"], "u-after-upgrade");
-
-    let canonical = canonical_roost_room(&ws, sid).expect("canonical room");
-    assert!(
-        !roost_room_exists(&hub_new, &ws, &canonical).expect("check canonical absent"),
-        "legacy session must not double-write or split across canonical room"
-    );
-}
-
-#[test]
 fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
     let hub_a = LoroEngineHub::in_memory(MachineId("m_peer_a".to_string()));
     let hub_b = LoroEngineHub::in_memory(MachineId("m_peer_b".to_string()));
@@ -458,8 +336,8 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
     hub_a
         .ensure_room(&ws, &room, BTreeMap::new())
         .expect("ensure peer a room");
-    let seed_a = hub_a.roost_writer_seed_b64().to_string();
-    let owner_a_hex = derive_roost_owner_hex(&seed_a).expect("peer a owner");
+    let owner_b64_a = hub_a.roost_owner_b64().to_string();
+    let owner_a_hex = roost_owner_hex(&owner_b64_a).expect("peer a owner");
 
     let user_entry = json!({
         "id": "u-a-1",
@@ -473,7 +351,7 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
         hub: &hub_a,
         workspace_id: &ws,
         room: &room,
-        seed: &seed_a,
+        owner_b64: &owner_b64_a,
     };
     let (u_turn_id, _, u_sealed) =
         create_lody_turn(writer_a, "u-a-1", "primary", Vec::new(), &user_entry, true)
@@ -522,7 +400,7 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
         &hub_a,
         &ws,
         &room,
-        &seed_a,
+        &owner_b64_a,
         vec![
             RoostBatchWrite::CreateOnce {
                 key_b64: perm_key.clone(),
@@ -635,7 +513,7 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
         &hub_a,
         &ws,
         &room,
-        &seed_a,
+        &owner_b64_a,
         vec![
             RoostBatchWrite::CreateOnce {
                 key_b64: sup_key.clone(),
@@ -964,7 +842,7 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
     hub_src
         .ensure_room(&ws, &room, BTreeMap::new())
         .expect("ensure src room");
-    let seed = hub_src.roost_writer_seed_b64().to_string();
+    let owner_b64 = hub_src.roost_owner_b64().to_string();
 
     let mut primary_writes = Vec::with_capacity(550 * 2);
     for i in 0..550usize {
@@ -988,7 +866,7 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
             expected_next_seq: 1,
         });
     }
-    execute_batch(&hub_src, &ws, &room, &seed, primary_writes).expect("seed 550 primaries");
+    execute_batch(&hub_src, &ws, &room, &owner_b64, primary_writes).expect("seed 550 primaries");
 
     let sealed_primaries = collect_room_sealed_primaries(&hub_src, &ws, &room);
     assert_eq!(sealed_primaries.len(), 550);
@@ -1026,7 +904,7 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
             expected_next_seq: 1,
         });
     }
-    execute_batch(&hub_src, &ws, &room, &seed, sup_writes).expect("seed 40 supersessions");
+    execute_batch(&hub_src, &ws, &room, &owner_b64, sup_writes).expect("seed 40 supersessions");
 
     sync_roost_room_via_export_import(&hub_src, &hub_dst, &ws, &room);
     assert!(matches!(
@@ -1096,7 +974,7 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
     hub_big_src
         .ensure_room(&big_ws, &big_room, BTreeMap::new())
         .expect("ensure big src room");
-    let big_seed = hub_big_src.roost_writer_seed_b64().to_string();
+    let big_owner_b64 = hub_big_src.roost_owner_b64().to_string();
 
     let mut big_primaries = Vec::with_capacity(520 * 2);
     for i in 0..520usize {
@@ -1120,8 +998,14 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
             expected_next_seq: 1,
         });
     }
-    execute_batch(&hub_big_src, &big_ws, &big_room, &big_seed, big_primaries)
-        .expect("seed 520 big primaries");
+    execute_batch(
+        &hub_big_src,
+        &big_ws,
+        &big_room,
+        &big_owner_b64,
+        big_primaries,
+    )
+    .expect("seed 520 big primaries");
     let big_sealed = collect_room_sealed_primaries(&hub_big_src, &big_ws, &big_room);
     assert_eq!(big_sealed.len(), 520);
 
@@ -1148,7 +1032,7 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
         &hub_big_src,
         &big_ws,
         &big_room,
-        &big_seed,
+        &big_owner_b64,
         vec![
             RoostBatchWrite::CreateOnce {
                 key_b64: giant_key.clone(),
@@ -1209,13 +1093,13 @@ fn envelope_primary_without_content_id_projects_business_id_across_state_permiss
     hub_a
         .ensure_room(&ws, &room, BTreeMap::new())
         .expect("ensure room a");
-    let seed_a = hub_a.roost_writer_seed_b64().to_string();
-    let owner_a_hex = derive_roost_owner_hex(&seed_a).expect("owner a hex");
+    let owner_b64_a = hub_a.roost_owner_b64().to_string();
+    let owner_a_hex = roost_owner_hex(&owner_b64_a).expect("owner a hex");
     let writer_a = RoostRoomWriter {
         hub: &hub_a,
         workspace_id: &ws,
         room: &room,
-        seed: &seed_a,
+        owner_b64: &owner_b64_a,
     };
 
     // Native/TS primaries omit `id` in envelope content and store it on `lodyHistory.businessId`.
@@ -1284,7 +1168,7 @@ fn envelope_primary_without_content_id_projects_business_id_across_state_permiss
         &hub_a,
         &ws,
         &room,
-        &seed_a,
+        &owner_b64_a,
         vec![
             RoostBatchWrite::CreateOnce {
                 key_b64: perm_key.clone(),
@@ -1520,8 +1404,8 @@ fn non_envelope_legacy_lody_turn_id_preserves_state_updates_across_projection_an
     hub.ensure_room(&ws, &room, BTreeMap::new())
         .expect("ensure canonical room");
 
-    let seed = hub.roost_writer_seed_b64().to_string();
-    let owner_hex = derive_roost_owner_hex(&seed).expect("owner hex");
+    let owner_b64 = hub.roost_owner_b64().to_string();
+    let owner_hex = roost_owner_hex(&owner_b64).expect("owner hex");
     let legacy_raw = json!({
         "lodyTurnId": "legacy-lody-1",
         "role": "user",
@@ -1534,7 +1418,7 @@ fn non_envelope_legacy_lody_turn_id_preserves_state_updates_across_projection_an
         &hub,
         &ws,
         &room,
-        &seed,
+        &owner_b64,
         vec![RoostBatchWrite::Create {
             parents: Vec::new(),
             content_json: legacy_raw.to_string(),
@@ -1546,7 +1430,7 @@ fn non_envelope_legacy_lody_turn_id_preserves_state_updates_across_projection_an
             hub: &hub,
             workspace_id: &ws,
             room: &room,
-            seed: &seed,
+            owner_b64: &owner_b64,
         },
         &legacy_turn_id,
         seq_1,
@@ -1587,7 +1471,7 @@ fn non_envelope_legacy_lody_turn_id_preserves_state_updates_across_projection_an
             hub: &hub,
             workspace_id: &ws,
             room: &room,
-            seed: &seed,
+            owner_b64: &owner_b64,
         },
         "legacy-lody-1",
         &format!("state:{legacy_turn_id}:{owner_hex}:bad"),

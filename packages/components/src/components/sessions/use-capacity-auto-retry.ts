@@ -138,7 +138,8 @@ export function resolveCapacityRetryRunConfig(args: {
     }
   }
   const matchingTurns = matchingReversed.reverse();
-  const frozen = matchingTurns.length > 0 ? resolveSessionConversationConfig(matchingTurns, []) : {};
+  const frozen =
+    matchingTurns.length > 0 ? resolveSessionConversationConfig(matchingTurns, []) : {};
   const agentRole: SessionTurnAgentRoleSelection =
     frozen.agentRoleId && typeof frozen.agentRoleRevision === 'number'
       ? {

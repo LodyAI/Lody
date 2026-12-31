@@ -342,17 +342,11 @@ export async function applyAcpSessionRunConfig(args: {
   );
   const availableCommands = agentClient.getAvailableCommands();
   if (availableCommands !== undefined) runtimeConfigPatch.availableCommands = availableCommands;
-  if (confirmedLegacyModeId) {
-    runtimeConfigPatch.modeId = confirmedLegacyModeId;
-    if (
-      !isSensitiveAcpConfigOptionId(modeConfigId) &&
-      agentConfigOptions.some((option) => option.id === modeConfigId)
-    ) {
-      runtimeConfigPatch.configOptionValues = {
-        ...runtimeConfigPatch.configOptionValues,
-        [modeConfigId]: confirmedLegacyModeId,
-      };
-    }
+  if (confirmedLegacyModeId && !runtimeConfigPatch.modeId) {
+    const liveCurrentModeId = (
+      agentClient as { getCurrentModeId?: () => string | undefined }
+    ).getCurrentModeId?.();
+    runtimeConfigPatch.modeId = liveCurrentModeId ?? confirmedLegacyModeId;
   }
   if (confirmedLegacyModelId && !runtimeConfigPatch.modelId) {
     runtimeConfigPatch.modelId = confirmedLegacyModelId;

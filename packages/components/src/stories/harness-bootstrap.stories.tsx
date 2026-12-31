@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from '@storybook/react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Provider, createStore } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
 import {
@@ -20,6 +20,7 @@ import { SettingsPaneHeaderProvider } from '@/components/settings/settings-page-
 import { settingsSurface } from '@/components/settings/surface';
 import { Harness } from '@/components/harness';
 import { machineMetaCacheAtom } from '@/atoms/doc-meta';
+import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
 import { localProbeResultAtom } from '@/atoms/local-probe';
 import { machineFlockRowsByWorkspaceAtom } from '@/atoms/machine-flock';
 import { runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
@@ -77,11 +78,23 @@ type Phase =
   | 'review'
   | 'custom-endpoint'
   | 'configured'
+  | 'first-connected'
+  | 'plugins'
   | 'remote-loading'
   | 'remote-error';
 
-function HeaderHarness() {
+function HeaderHarness({
+  initialPage,
+  backToFirstStep = false,
+}: {
+  initialPage?: 'providers' | 'plugins';
+  backToFirstStep?: boolean;
+}) {
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
+  // The wizard stays open once it has started, also after going back.
+  useEffect(() => {
+    if (backToFirstStep) harness.step(0);
+  }, [backToFirstStep]);
   return (
     <>
       <header
@@ -96,7 +109,7 @@ function HeaderHarness() {
         <div ref={setActions} />
       </header>
       <SettingsPaneHeaderProvider value={{ actions, lead: null, pane: null }}>
-        <Harness />
+        <Harness initialPage={initialPage} />
       </SettingsPaneHeaderProvider>
     </>
   );
@@ -106,8 +119,13 @@ function Preview({ phase }: { phase: Phase }) {
   const [store] = useState(() => {
     harness.reset();
     if (phase === 'review') harness.step(4);
+    if (phase === 'first-connected') harness.step(1);
+    const hasConnection = phase === 'configured' || phase === 'first-connected';
     const isSettingsPhase =
-      phase === 'configured' || phase === 'remote-loading' || phase === 'remote-error';
+      phase === 'configured' ||
+      phase === 'plugins' ||
+      phase === 'remote-loading' ||
+      phase === 'remote-error';
     if (isSettingsPhase) harness.finish();
     const store = createStore();
     store.set(currentWorkspaceIdAtom, workspaceId);
@@ -135,7 +153,8 @@ function Preview({ phase }: { phase: Phase }) {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
         sorbetProviders: 3,
-        sorbetHostSettings: 2,
+        sorbetHostSettings: 4,
+        sorbetPlugins: 2,
       },
       acpCapabilities: {
         [agentConfigId]: {
@@ -175,7 +194,8 @@ function Preview({ phase }: { phase: Phase }) {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
         sorbetProviders: 3,
-        sorbetHostSettings: 2,
+        sorbetHostSettings: 4,
+        sorbetPlugins: 2,
       },
     } as MachineMeta;
 
@@ -184,6 +204,12 @@ function Preview({ phase }: { phase: Phase }) {
       ...(isSettingsPhase ? { [getMachineRoomId(secondMachineId)]: secondaryMachine } : {}),
     });
     store.set(localProbeResultAtom, { ok: true, machineId });
+    if (phase === 'first-connected') {
+      store.set(lodyPresenceNowMsAtom, 1);
+      store.set(lodyPresenceStatesAtom, {
+        preview: { kind: 'machine', machineId, updatedAt: 1 },
+      } as never);
+    }
 
     const agentConfig = {
       id: agentConfigId,
@@ -212,7 +238,10 @@ function Preview({ phase }: { phase: Phase }) {
       status:
         phase === 'custom-endpoint'
           ? 'awaiting-auth'
-          : phase === 'no-config' || phase === 'review' || isSettingsPhase
+          : phase === 'no-config' ||
+              phase === 'review' ||
+              phase === 'first-connected' ||
+              isSettingsPhase
             ? 'queued'
             : phase,
       attempt: 1,
@@ -246,17 +275,16 @@ function Preview({ phase }: { phase: Phase }) {
         if (phase === 'remote-error') throw new Error('Remote machine stream timed out');
         return {
           type: 'sorbet/credentials-list',
-          credentials:
-            phase === 'configured'
-              ? [
-                  { providerId: 'anthropic', type: 'oauth' },
-                  { providerId: custom.id, type: 'api-key' },
-                ]
-              : [],
+          credentials: hasConnection
+            ? [
+                { providerId: 'anthropic', type: 'oauth' },
+                { providerId: custom.id, type: 'api-key' },
+              ]
+            : [],
           authenticationMethods:
             phase === 'custom-endpoint'
               ? [customMethod]
-              : phase === 'configured'
+              : hasConnection
                 ? [...authenticationMethods, customMethod]
                 : authenticationMethods,
         };
@@ -267,39 +295,38 @@ function Preview({ phase }: { phase: Phase }) {
         return request.method === 'sorbet/providers-list'
           ? {
               type: request.method,
-              providers: phase === 'custom-endpoint' || phase === 'configured' ? [custom] : [],
+              providers: phase === 'custom-endpoint' || hasConnection ? [custom] : [],
             }
           : {
               type: 'sorbet/models-list',
-              models:
-                phase === 'configured'
-                  ? [
-                      {
-                        selector: 'anthropic/claude-opus-4-6',
-                        providerId: 'anthropic',
-                        modelId: 'claude-opus-4-6',
-                        displayName: 'Claude Opus 4.6',
-                      },
-                      {
-                        selector: 'anthropic/claude-sonnet-4-6',
-                        providerId: 'anthropic',
-                        modelId: 'claude-sonnet-4-6',
-                        displayName: 'Claude Sonnet 4.6',
-                      },
-                      {
-                        selector: 'first-gateway/qwen-3-coder',
-                        providerId: custom.id,
-                        modelId: 'qwen-3-coder',
-                        displayName: 'Qwen 3 Coder Plus',
-                      },
-                      {
-                        selector: 'first-gateway/deepseek-r1',
-                        providerId: custom.id,
-                        modelId: 'deepseek-r1',
-                        displayName: 'DeepSeek R1 671B',
-                      },
-                    ]
-                  : [],
+              models: hasConnection
+                ? [
+                    {
+                      selector: 'anthropic/claude-opus-4-6',
+                      providerId: 'anthropic',
+                      modelId: 'claude-opus-4-6',
+                      displayName: 'Claude Opus 4.6',
+                    },
+                    {
+                      selector: 'anthropic/claude-sonnet-4-6',
+                      providerId: 'anthropic',
+                      modelId: 'claude-sonnet-4-6',
+                      displayName: 'Claude Sonnet 4.6',
+                    },
+                    {
+                      selector: 'first-gateway/qwen-3-coder',
+                      providerId: custom.id,
+                      modelId: 'qwen-3-coder',
+                      displayName: 'Qwen 3 Coder Plus',
+                    },
+                    {
+                      selector: 'first-gateway/deepseek-r1',
+                      providerId: custom.id,
+                      modelId: 'deepseek-r1',
+                      displayName: 'DeepSeek R1 671B',
+                    },
+                  ]
+                : [],
             };
       },
       requestLocalSorbetHostSettings: async () => {
@@ -314,6 +341,160 @@ function Preview({ phase }: { phase: Phase }) {
           },
         };
       },
+      requestLocalSorbetPlugins: async (_id: MachineId, req: { method: string }) => {
+        if (req.method === 'sorbet/plugins-scan') {
+          return {
+            type: 'sorbet/plugins-scan',
+            scan: {
+              dataDirectory: '/Users/demo/.lody/sorbet',
+              config: { discovery: { piUser: true, piWorkspace: true } },
+              sources: [
+                {
+                  id: 'primary',
+                  kind: 'primary',
+                  ecosystem: 'sorbet',
+                  entryPrefix: 'sorbet:',
+                  path: '/Users/demo/.lody/sorbet/plugins',
+                  canonicalPath: '/Users/demo/.lody/sorbet/plugins',
+                  enabled: true,
+                  exists: true,
+                },
+                {
+                  id: 'pi-user',
+                  kind: 'pi-user',
+                  ecosystem: 'pi',
+                  entryPrefix: 'pi:user:',
+                  path: '/Users/demo/.pi/agent/extensions',
+                  canonicalPath: '/Users/demo/.pi/agent/extensions',
+                  enabled: true,
+                  exists: true,
+                },
+              ],
+              entries: [
+                {
+                  entryId: 'sorbet:repo-checks',
+                  sourceId: 'primary',
+                  ecosystem: 'sorbet',
+                  format: 'sorbet-directory',
+                  name: 'repo-checks',
+                  version: '1.1.0',
+                  description: 'Runs repository lint and typecheck hooks after edits.',
+                  path: '/Users/demo/.lody/sorbet/plugins/repo-checks',
+                  entrypoints: ['index.js'],
+                  skillDirectories: [],
+                  hasLocalNodeModules: false,
+                  effectiveEnabled: true,
+                  status: 'ready',
+                  diagnostics: [],
+                },
+                {
+                  entryId: 'pi:user:tui-dashboard',
+                  sourceId: 'pi-user',
+                  ecosystem: 'pi',
+                  format: 'pi-package',
+                  name: 'tui-dashboard',
+                  version: '2.3.1',
+                  description: 'Adds live terminal widgets and custom slash panels.',
+                  path: '/Users/demo/.pi/agent/extensions/tui-dashboard',
+                  entrypoints: ['index.ts'],
+                  skillDirectories: [],
+                  hasLocalNodeModules: true,
+                  effectiveEnabled: true,
+                  status: 'degraded',
+                  compatibility: {
+                    source: 'static',
+                    degradedSurfaces: [
+                      {
+                        namespace: 'ctx.ui',
+                        member: 'setWidget',
+                        surface: 'ctx.ui.setWidget',
+                        code: 'pi_degraded_ui',
+                        message: 'Custom terminal widgets are ignored outside the Pi TUI.',
+                        filePath: '/Users/demo/.pi/agent/extensions/tui-dashboard/src/widget.ts',
+                      },
+                      {
+                        namespace: 'ctx.ui',
+                        member: 'setFooter',
+                        surface: 'ctx.ui.setFooter',
+                        code: 'pi_degraded_ui',
+                        message: 'Footer status bars are omitted in headless agent sessions.',
+                        filePath: '/Users/demo/.pi/agent/extensions/tui-dashboard/src/footer.ts',
+                      },
+                    ],
+                    unverifiedReasons: [
+                      'Computed property access on ctx.ui could not be resolved statically.',
+                    ],
+                  },
+                  diagnostics: [
+                    {
+                      severity: 'warning',
+                      code: 'pi_degraded_ui',
+                      message: 'Custom terminal widgets are ignored outside the Pi TUI.',
+                      sourceId: 'pi-user',
+                      entryId: 'pi:user:tui-dashboard',
+                    },
+                  ],
+                },
+                {
+                  entryId: 'pi:user:session-notifier',
+                  sourceId: 'pi-user',
+                  ecosystem: 'pi',
+                  format: 'pi-single-file',
+                  name: 'session-notifier',
+                  version: '0.8.0',
+                  description: 'Sends desktop notifications when long tool loops finish.',
+                  path: '/Users/demo/.pi/agent/extensions/session-notifier.ts',
+                  entrypoints: ['session-notifier.ts'],
+                  skillDirectories: [],
+                  hasLocalNodeModules: false,
+                  effectiveEnabled: true,
+                  status: 'degraded',
+                  compatibility: {
+                    source: 'observed',
+                    degradedSurfaces: [
+                      {
+                        namespace: 'ctx.ui',
+                        member: 'notify',
+                        surface: 'ctx.ui.notify',
+                        code: 'pi_degraded_notify',
+                        message: 'Host client does not advertise session UI notifications.',
+                      },
+                    ],
+                    unverifiedReasons: [],
+                  },
+                  diagnostics: [],
+                },
+                {
+                  entryId: 'pi:user:legacy-shell',
+                  sourceId: 'pi-user',
+                  ecosystem: 'pi',
+                  format: 'pi-bare-directory',
+                  name: 'legacy-shell',
+                  version: '0.2.0',
+                  description: 'Spawns unmanaged shell sub-processes directly.',
+                  path: '/Users/demo/.pi/agent/extensions/legacy-shell',
+                  entrypoints: ['index.ts'],
+                  skillDirectories: [],
+                  hasLocalNodeModules: false,
+                  effectiveEnabled: false,
+                  status: 'invalid',
+                  diagnostics: [
+                    {
+                      severity: 'error',
+                      code: 'unsupported_import',
+                      message: 'Imports disallowed module node:cluster outside the plugin sandbox.',
+                      sourceId: 'pi-user',
+                      entryId: 'pi:user:legacy-shell',
+                    },
+                  ],
+                },
+              ],
+              diagnostics: [],
+            },
+          };
+        }
+        return { type: 'sorbet/plugins-config-get', config: {} };
+      },
       getMachineAcpBinaryProgress: () => null,
       subscribeMachineAcpBinaryProgress: () => () => {},
       subscribeMachineAcpAuthenticationProgress: () => () => {},
@@ -326,7 +507,7 @@ function Preview({ phase }: { phase: Phase }) {
       },
     } as unknown as WorkspaceRuntime);
 
-    if (isSettingsPhase) {
+    if (isSettingsPhase || phase === 'first-connected') {
       const capabilityEntry: AcpCapabilityCacheEntry = {
         cliType: 'builtin',
         agentType: 'sorbet',
@@ -393,7 +574,10 @@ function Preview({ phase }: { phase: Phase }) {
       <SettingsStoryProviders>
         <RoutedStory>
           <div {...stylex.props(styles.frame)}>
-            <HeaderHarness />
+            <HeaderHarness
+              initialPage={phase === 'plugins' ? 'plugins' : 'providers'}
+              backToFirstStep={phase === 'first-connected'}
+            />
           </div>
         </RoutedStory>
       </SettingsStoryProviders>
@@ -415,6 +599,9 @@ export const PreparingRuntime: Story = { args: { phase: 'preparing-runtime' } };
 export const Failed: Story = { args: { phase: 'failed' } };
 export const Review: Story = { args: { phase: 'review' } };
 export const CustomEndpoint: Story = { args: { phase: 'custom-endpoint' } };
+/** The first sign-in is done: a chat is one press away, the other steps are optional. */
+export const FirstConnected: Story = { args: { phase: 'first-connected' } };
 export const ConfiguredSettings: Story = { args: { phase: 'configured' } };
+export const ExternalPlugins: Story = { args: { phase: 'plugins' } };
 export const RemoteLoading: Story = { args: { phase: 'remote-loading' } };
 export const RemoteError: Story = { args: { phase: 'remote-error' } };

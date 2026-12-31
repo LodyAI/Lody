@@ -1,10 +1,13 @@
 import type {
   GitHostKind,
+  LineChange,
   PrStatus,
   SessionAutoDeliveryState,
   SessionPullRequestCiState,
   SessionPullRequestMergeState,
 } from '@lody/shared';
+import type { SessionProjectMemberRow } from '@/lib/session-project-members';
+import type { WorkspaceLocationKind } from './session-info-chips';
 
 export type SessionInfoBarGitHubActionId =
   | 'create-pr'
@@ -47,6 +50,7 @@ export function resolveSessionInfoBarGitHubActionIds({
   prQueuedForMerge = false,
   prAutoMergeEnabled = false,
   canEnableAutoMerge = false,
+  isReadySettling = false,
 }: {
   canShowGitHubActions: boolean;
   /** Direct GitHub mutation API is available, independently of summary observation. */
@@ -73,6 +77,8 @@ export function resolveSessionInfoBarGitHubActionIds({
   prAutoMergeEnabled?: boolean;
   /** Viewer can enable GitHub auto-merge ("Merge when ready") on this PR. */
   canEnableAutoMerge?: boolean;
+  /** Ready-for-review write is in flight or waiting for post-draft mergeability. */
+  isReadySettling?: boolean;
 }): SessionInfoBarGitHubActionId[] {
   if (!canShowGitHubActions || isAgentBusy) return [];
 
@@ -123,6 +129,9 @@ export function resolveSessionInfoBarGitHubActionIds({
       } else if (canEnableAutoMerge && (prMergeState === 'b' || prMergeState === 'h')) {
         actions.push('merge-when-ready');
       }
+    }
+    if (isReadySettling && canMutatePr && actions.length === 0) {
+      actions.push('ready-for-review');
     }
     return actions;
   }
@@ -199,4 +208,75 @@ export function resolveSessionInfoBarAutoDeliveryAction({
     return { available: false, active, disabledReason: 'machine-unreachable' };
   }
   return { available: true, active };
+}
+
+export type SessionInfoBarContextProjection = {
+  projectName: string | null;
+  branch: string | null;
+  workspaceLocation: { kind: WorkspaceLocationKind; path?: string | null } | null;
+  diffStat: LineChange | null;
+};
+
+/**
+ * Shared projection of project, branch, on-disk workspace location, and diff
+ * summary for `SessionInfoBar` across main, promoted child, and draft child tabs.
+ */
+export function resolveSessionInfoBarContext({
+  isProjectRun,
+  selectedProjectMemberRow,
+  repoFullName,
+  isGitLabContext,
+  isWorktree,
+  workspacePath,
+  localProjectName,
+  branchName,
+  changesDiffStat,
+}: {
+  isProjectRun: boolean;
+  selectedProjectMemberRow?: SessionProjectMemberRow | null;
+  repoFullName?: string | null;
+  isGitLabContext: boolean;
+  isWorktree?: boolean;
+  workspacePath?: string | null;
+  localProjectName?: string | null;
+  branchName?: string | null;
+  changesDiffStat?: LineChange | null;
+}): SessionInfoBarContextProjection {
+  const selectedMemberInPlace =
+    selectedProjectMemberRow?.access === 'additional' ||
+    selectedProjectMemberRow?.access === 'link';
+  const projectName = isProjectRun
+    ? repoFullName || selectedProjectMemberRow?.path || null
+    : repoFullName || localProjectName || null;
+  const branch = isProjectRun ? (selectedProjectMemberRow?.branch ?? null) : branchName || null;
+
+  let workspaceLocation: { kind: WorkspaceLocationKind; path?: string | null } | null = null;
+  if (isProjectRun && selectedProjectMemberRow) {
+    const base = workspacePath?.replace(/[\\/]+$/, '');
+    workspaceLocation = {
+      kind: selectedMemberInPlace
+        ? 'folder'
+        : repoFullName && !isGitLabContext
+          ? 'github-worktree'
+          : 'worktree',
+      // A Member used in place lives outside the conversation's main directory;
+      // the snapshot does not carry its host path, so do not pretend the mount
+      // path is copyable.
+      path: selectedMemberInPlace || !base ? null : `${base}/${selectedProjectMemberRow.path}`,
+    };
+  } else if (isWorktree) {
+    workspaceLocation = {
+      kind: repoFullName && !isGitLabContext ? 'github-worktree' : 'worktree',
+      path: workspacePath,
+    };
+  } else if (localProjectName) {
+    workspaceLocation = { kind: 'folder', path: workspacePath };
+  }
+
+  return {
+    projectName,
+    branch,
+    workspaceLocation,
+    diffStat: isProjectRun ? (selectedProjectMemberRow?.diff ?? null) : (changesDiffStat ?? null),
+  };
 }

@@ -5,7 +5,7 @@ Translation: current
 
 [中文](workspace-streams-content.zh.md)
 
-An ordinary workspace continues using the existing transport factory while a future
+An ordinary workspace continues using the existing transport factory while a
 protected caller can supply content handling. This seam does not enable E2EE, discover
 a persisted workspace mode, or establish device permissions.
 
@@ -33,7 +33,7 @@ a persisted workspace mode, or establish device permissions.
 
 Whether a document verification failure stops one document or the whole workspace remains
 undecided. Persisted mode discovery, legacy-client exclusion, real missing-key states,
-cryptography and server snapshot admission are separate work. The current SDK sanitizes
+cryptography and server snapshot admission are outside this seam. The current SDK sanitizes
 provider errors and retains `payload_protection_error` in the repository error message,
 but maps its repository error code to `internal`.
 

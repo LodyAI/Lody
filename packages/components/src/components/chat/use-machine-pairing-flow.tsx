@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { getServerNow, type MachineId, type MachinePairingStatus } from '@lody/shared';
 import { useCloudAction, useCloudMutation, useCloudQuery, usePlatform } from '@lody/platform/react';
 import { activeWorkspaceRuntimeAtom, authTokenAtom } from '@/atoms/runtime';
-import { requestMachinePairingDialogAtom } from '@/atoms/settings';
+import { requestMachinePairingDialogAtom, rustDaemonDeveloperGateAtom } from '@/atoms/settings';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useOrganization } from '@/hooks/useOrganization';
@@ -197,7 +197,10 @@ function useStartMachinePairingRequest() {
         creating: false,
         request: {
           requestId: request.id,
-          ...buildDaemonInstallCommands({ auth: token }),
+          ...buildDaemonInstallCommands({
+            auth: token,
+            rustDaemon: store.get(rustDaemonDeveloperGateAtom),
+          }),
           expiresAt: request.expiresAt,
         },
       }));

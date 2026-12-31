@@ -1,5 +1,6 @@
 import { BrowserWindow, dialog } from 'electron'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
+import { translateAppText } from '../../app-language'
 import { z } from 'zod'
 import { ProductWindowIpcService } from '../product-window-ipc-service'
 import { getIpcServiceDeps } from '../ipc-service-deps'
@@ -8,7 +9,12 @@ import {
   type WorkspaceBundleService
 } from '../../services/workspace-bundle-service'
 
-const BUNDLE_FILTERS = [{ name: 'Lody workspace bundle', extensions: ['lodybundle'] }]
+// Built when the dialog opens so the filter name follows the current language.
+function bundleFilters() {
+  return [
+    { name: translateAppText('desktop.fileFilter.workspaceBundle'), extensions: ['lodybundle'] }
+  ]
+}
 const WorkspaceInputSchema = z
   .object({ workspaceId: z.string().min(1).max(200), workspaceName: z.string().max(500) })
   .strict()
@@ -38,14 +44,14 @@ function bundleService(): WorkspaceBundleService {
     chooseSavePath: async (defaultName) => {
       const result = await forRequestingWindow(dialog.showSaveDialog, {
         defaultPath: defaultName,
-        filters: BUNDLE_FILTERS
+        filters: bundleFilters()
       })
       return result.canceled || !result.filePath ? null : result.filePath
     },
     chooseOpenPath: async () => {
       const result = await forRequestingWindow(dialog.showOpenDialog, {
         properties: ['openFile'],
-        filters: BUNDLE_FILTERS
+        filters: bundleFilters()
       })
       return result.canceled ? null : (result.filePaths[0] ?? null)
     }

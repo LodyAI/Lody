@@ -25,8 +25,8 @@ The caller supplies a borrowed `DeviceKeySigner` and a synchronized verified-vie
 lookup. Each view must be genuine full replay or explicitly qualified endorsed
 state, with its provenance preserved. Later lookups must extend the first verified
 prefix; known rollback/forks fail. Sealing binds
-the caller's genesis, resource, purpose and a verified published epoch no later
-than the current one. Active non-Guest personal/machine devices may keep sealing
+the caller's genesis, resource, purpose and a verified published, non-abandoned epoch
+no later than the current one. Active non-Guest personal/machine devices may keep sealing
 with retained keys while manual rotation or current-key reception is pending. It checks
 before encryption and after asynchronous signing, and always verifies signer
 output with the fixed strict verifier. No injected verifier/authority can accept
@@ -50,10 +50,10 @@ cleanup after use. Host admission must independently enforce current permissions
 
 Non-document generic content, published-SDK protection/admission, recovery and Lab
 composition remain separate migration owners. Canonical epoch history and ordinary
-ledger signing now have their own public subentries. Presence/RPC machine-operation scope requires its
+ledger signing are exported through `@lody/e2ee-core/protocol`. Presence/RPC machine-operation scope requires its
 own decision. This module does not enable product E2EE or publish a package.
 
-`realtime.ts` composes the v1 content cryptography with fixed purpose 7/8/9
+`realtime.ts` composes the v1 content cryptography with fixed purpose 7/8/9/11
 entrypoints. It is a primitive beside the ledger-bound document workflow, not a
 machine-operation authorization workflow. It accepts an independently supplied
 resource and expected signer (deviceId and its registered P-384 key), with opaque application bytes; it selects no RPC
@@ -62,6 +62,8 @@ captured at Effect execution before signing, derived leaves and plaintext scratc
 are released on every exit, and borrowed epoch/signer capabilities stay with their
 owner. Open verifies the exact expected signer and context before deriving a key
 or decrypting. A successful open returns caller-owned plaintext, not permission.
+The [primitive decision](../../../../../.agents/notes/implemented/architecture/2026-10-26-e2ee-realtime-content-primitives.md)
+records why it stays separate from the document workflow.
 The caller must still check body semantics, target binding, request correlation,
 TTL/freshness, membership, epoch selection and journal requirements.
 
@@ -79,12 +81,15 @@ admission, awaits active operations and rejects late output. The independently
 selected Org/resource/model and fixed signer are captured once. A numeric
 `writeEpoch` remains fixed; explicit `writeEpoch: 'current'` selects the genuine
 current epoch for each seal, then binds that operation through its final authority
-check. An epoch advance during signing retains that operation's selected published epoch; current device/member revocation still fails. Each
+check. Only when the current key is genuinely missing does it fall back to the newest
+installed, non-abandoned earlier epoch, and only while
+`VerifiedLedger.canWriteRetainedEpoch` allows (fifteen minutes at most); otherwise the seal
+fails `key-update-required`. An epoch advance during signing retains that operation's selected published epoch; current device/member revocation still fails. Each
 key read must transfer a fresh owned opaque epoch key; the codec verifies its real
 ledger commitment before deriving a scoped leaf and clears both after use.
 Historical signatures are checked before untrusted frame epochs can request keys.
-Content snapshots also require a current non-Guest personal/machine writer before
-key lookup and after decryption. Both snapshot and update opens reuse their owned
+Snapshot and update opens both authenticate the historically admitted author and do not
+require that author to be a current writer. Both snapshot and update opens reuse their owned
 authenticated frame for AEAD via `openAuthenticatedDocument` and recheck continuation
 against a genuine extending ledger (`requireLedgerContinuation`); they do not repeat
 signature verification on unchanged bytes. The product's native-snapshot MVP
@@ -108,10 +113,10 @@ Host consumers use `admitDocument` to upload already sealed originals. The genui
 current view must grant `mayWriteDocument` to the externally authenticated device
 (its Ed25519 transport key until credentials move to deviceIds), which must be the
 frame's signer, and the frame epoch must have a verified history packet and be no later
-than that view's current epoch. A required rotation or a later tag7/tag8 publication
+than that view's current epoch. A required rotation or a later epoch publication (tag 7, 8, 11, 12 or 16)
 does not invalidate an active writer's earlier sealed bytes. New `sealDocument`
 and streams-binding seals require current `mayWriteDocument` and a verified
-published epoch no later than current, before encryption and after asynchronous signing. Revoked,
+published, non-abandoned epoch no later than current, before encryption and after asynchronous signing. Revoked,
 removed, Guest or Recovery writers still cannot upload; historical
 `authenticateDocument` remains separate and grants no upload permission.
 `admitStreamsUpdateBatchEffect` checks released streams-crdt at the current catalog version framing and header3 for `loro`, `flock`, and `roost` (`roost-update`, purpose code 10),
@@ -121,7 +126,8 @@ published epochs; retries never reseal an older frame.
 `admitStreamsSnapshotEffect` checks the released kind2 envelope,
 fixed provider header4 and position-bound content frame for `loro` and `flock` only (rejecting `roost`), exact authenticated submitting device and current
 write permission and a verified published epoch no later than the current one.
-Both admission paths recheck after native work at the host.
+Each function checks the one view it is given; the host must recheck against its current
+view after native work.
 They do not decrypt or prove ciphertext usability; readers still verify AEAD.
 
 `makeSqliteSnapshotPublication` (`@lody/e2ee-core/adapters/node-sqlite`) is the single-host reference publication journal.
@@ -135,7 +141,7 @@ audit on each operation. Different bytes at an existing position conflict. Accep
 or pointer write; native HEAD/tail selection is external, never opaque-offset
 arithmetic. The gateway reserves and reads the original before native PUT, then
 compares actual readback before accepting. Uncertain outcomes remain Pending and
-block new snapshots; `resumeSnapshot` only confirms exact native readback. This is
+block new snapshots; the Lab gateway's `resumeSnapshot` only confirms exact native readback. This is
 an explicit host recovery capability, not transparent SDK re-encryption/retry.
 
 The one resource/model gateway must own serialized native writes through actual

@@ -350,6 +350,14 @@ const SENT_ROWS: ChatStreamItem[] = (
     { text: '一条很长的中文引导消息，用来检查气泡在不同宽度下的位置。'.repeat(10) },
     { text: `https://example.com/${'unbreakable'.repeat(40)}` },
     { text: MIXED.text, spans: MIXED.spans },
+    {
+      text: [
+        'Review **rich-text rendering** and `src/components/example.ts`.',
+        '',
+        '- Open [Issue #3612](https://github.com/LodyAI/Lody/issues/3612).',
+        '- Visit https://example.com/docs for details.',
+      ].join('\n'),
+    },
   ] satisfies { text: string; spans?: MessageTextSpan[] }[]
 ).map((item, index) => ({
   type: 'message',

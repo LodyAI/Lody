@@ -350,8 +350,8 @@ impl CloudMachineMonitor {
         link: &WorkspaceCloudLink,
         refresher: &dyn WorkspaceTokenRefresher,
     ) -> bool {
-        let s = Arc::clone(sampler);
-        let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(move || s.sample()).await else {
+        let (s, ws) = (Arc::clone(sampler), workspace_id.to_string());
+        let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(move || s.sample(&ws)).await else {
             return true;
         };
         let Ok(val) = serde_json::to_value(&snapshot) else {

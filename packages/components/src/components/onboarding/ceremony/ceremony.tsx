@@ -10,6 +10,7 @@ const styles = stylex.create({
     inset: 0,
     zIndex: 10,
     overflow: 'hidden',
+    backgroundColor: '#f4f7f8',
     color: 'var(--color-slate-950)',
   },
 });

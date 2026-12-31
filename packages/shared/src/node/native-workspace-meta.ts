@@ -64,8 +64,11 @@ function nextConnection(client: RepoClient, ms: number) {
   });
 }
 
-type DocState = { exists?: boolean; meta: JsonObject };
+type DocState = { exists?: boolean; legacyMeta: JsonObject; fieldMeta: JsonObject };
 type FlockState = { exists?: boolean; expiresAtMs?: number };
+
+const isPlainRecord = (value: unknown): value is JsonObject =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** Incremental projection; each entry touches one doc or Flock row. */
 class Projection {
@@ -79,10 +82,19 @@ class Projection {
         const doc = this.doc(id);
         doc.exists = !entry.deleted && typeof entry.value === 'boolean' ? entry.value : undefined;
         docIds.add(id);
+      } else if (family === 'm' && entry.key.length === 2) {
+        const doc = this.doc(id);
+        doc.legacyMeta = Object.create(null) as JsonObject;
+        if (!entry.deleted && isPlainRecord(entry.value)) {
+          for (const [k, v] of Object.entries(entry.value)) {
+            if (v !== undefined) doc.legacyMeta[k] = v;
+          }
+        }
+        docIds.add(id);
       } else if (family === 'm' && entry.key.length === 3 && typeof field === 'string') {
         const doc = this.doc(id);
-        if (entry.deleted) delete doc.meta[field];
-        else doc.meta[field] = entry.value as JsonObject[string];
+        if (entry.deleted) delete doc.fieldMeta[field];
+        else doc.fieldMeta[field] = entry.value as JsonObject[string];
         docIds.add(id);
       } else if (family === 'ef' && entry.key.length === 2) {
         this.flock(id).exists =
@@ -100,7 +112,14 @@ class Projection {
   }
   private doc(id: string) {
     let doc = this.docs.get(id);
-    if (!doc) this.docs.set(id, (doc = { meta: Object.create(null) as JsonObject }));
+    if (!doc)
+      this.docs.set(
+        id,
+        (doc = {
+          legacyMeta: Object.create(null) as JsonObject,
+          fieldMeta: Object.create(null) as JsonObject,
+        })
+      );
     return doc;
   }
   private flock(id: string) {
@@ -111,7 +130,7 @@ class Projection {
   docRow(id: string): RepoDocMeta<JsonObject> | undefined {
     const doc = this.docs.get(id);
     if (doc?.exists === undefined) return undefined;
-    return { docId: id, deleted: !doc.exists, meta: { ...doc.meta } };
+    return { docId: id, deleted: !doc.exists, meta: { ...doc.legacyMeta, ...doc.fieldMeta } };
   }
   flockRow(id: string): RepoFlockDocMeta | undefined {
     const flock = this.flocks.get(id);
@@ -240,8 +259,17 @@ function opsFor(
           const current = live(results[index + 1]);
           if (value === undefined) {
             if (current) ops.push({ op: 'delete', key: ['m', id, field] });
-          } else if (!current || JSON.stringify(current.value) !== JSON.stringify(value)) {
-            ops.push({ op: 'put', key: ['m', id, field], value: value as JsonValue });
+          } else {
+            // Top-level undefined deletes the register. Nested optional fields must
+            // follow JSON encoding before entering the native patch encoder.
+            const encoded = JSON.stringify(value);
+            if (!current || JSON.stringify(current.value) !== encoded) {
+              ops.push({
+                op: 'put',
+                key: ['m', id, field],
+                value: JSON.parse(encoded) as JsonValue,
+              });
+            }
           }
         });
         return ops;

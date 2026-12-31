@@ -8,6 +8,7 @@ use lody_app::{
 };
 use lody_ports::encode_uri_component;
 use lody_ports::format_iso_millis;
+use lody_ports::is_sensitive_acp_config_id;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -426,20 +427,6 @@ where
     Ok(None)
 }
 
-pub(super) fn is_sensitive_acp_config_option_id(config_id: &str) -> bool {
-    let lower = config_id.to_ascii_lowercase();
-    lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.contains("apikey")
-        || lower.contains("auth")
-        || lower.contains("bearer")
-        || lower.contains("credential")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("secret")
-        || lower.contains("token")
-}
-
 fn runtime_override_source_version_suffix(runtime_overrides: Option<&Value>) -> Option<String> {
     let overrides = runtime_overrides.and_then(Value::as_object)?;
     if overrides.is_empty() {
@@ -534,7 +521,7 @@ fn summarize_run_config_capabilities(capability: Option<&Value>) -> Value {
             let Some(id) = opt.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            if is_sensitive_acp_config_option_id(id) {
+            if is_sensitive_acp_config_id(id) {
                 continue;
             }
             let Some(name) = opt.get("name").and_then(Value::as_str) else {
@@ -879,7 +866,7 @@ pub(super) fn sanitize_role_run_config(raw: Option<&Value>) -> Value {
     if let Some(vals) = obj.get("configOptionValues").and_then(Value::as_object) {
         let mut clean = Map::new();
         for (k, v) in vals {
-            if !is_sensitive_acp_config_option_id(k) && (v.is_string() || v.is_boolean()) {
+            if !is_sensitive_acp_config_id(k) && (v.is_string() || v.is_boolean()) {
                 clean.insert(k.clone(), v.clone());
             }
         }
@@ -1024,44 +1011,32 @@ pub(super) fn find_agent_role_run_config_issue(
     capability: &Value,
 ) -> Option<&'static str> {
     let rc = run_config.as_object()?;
-    let summary = summarize_run_config_capabilities(Some(capability));
-    if let Some(model_id) = rc.get("modelId").and_then(Value::as_str) {
-        let model_ok = summary
-            .get("models")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|m| m.get("id").and_then(Value::as_str) == Some(model_id))
-            });
-        if !model_ok {
-            return Some("model_unavailable");
-        }
-    }
     if let Some(mode_id) = rc.get("modeId").and_then(Value::as_str) {
         let cap_opts = capability.get("configOptions").and_then(Value::as_array);
         let mode_opt = cap_opts.and_then(|arr| {
             arr.iter()
                 .find(|o| o.get("category").and_then(Value::as_str) == Some("mode"))
         });
-        let mode_ok = if let Some(opt) = mode_opt {
-            opt.get("options")
-                .and_then(Value::as_array)
-                .is_some_and(|choices| {
-                    choices
-                        .iter()
-                        .any(|c| c.get("value").and_then(Value::as_str) == Some(mode_id))
-                })
+        let (lists_modes, mode_ok) = if let Some(opt) = mode_opt {
+            let choices = opt.get("options").and_then(Value::as_array);
+            (
+                choices.is_some_and(|c| !c.is_empty()),
+                choices.is_some_and(|c| {
+                    c.iter()
+                        .any(|item| item.get("value").and_then(Value::as_str) == Some(mode_id))
+                }),
+            )
         } else {
-            capability
-                .get("modes")
-                .and_then(Value::as_array)
-                .is_some_and(|modes| {
-                    modes
-                        .iter()
-                        .any(|m| m.get("id").and_then(Value::as_str) == Some(mode_id))
-                })
+            let modes = capability.get("modes").and_then(Value::as_array);
+            (
+                modes.is_some_and(|m| !m.is_empty()),
+                modes.is_some_and(|m| {
+                    m.iter()
+                        .any(|item| item.get("id").and_then(Value::as_str) == Some(mode_id))
+                }),
+            )
         };
-        if !mode_ok {
+        if lists_modes && !mode_ok {
             return Some("mode_unavailable");
         }
     }
@@ -1078,11 +1053,14 @@ pub(super) fn find_agent_role_run_config_issue(
             let Some(val) = vals.get(opt_id) else {
                 continue;
             };
-            let ok = opt
+            let Some(choices) = opt
                 .get("options")
                 .and_then(Value::as_array)
-                .is_some_and(|choices| choices.iter().any(|c| c.get("value") == Some(val)));
-            if !ok {
+                .filter(|c| !c.is_empty())
+            else {
+                continue;
+            };
+            if !choices.iter().any(|c| c.get("value") == Some(val)) {
                 return Some("mode_unavailable");
             }
         }
@@ -1322,4 +1300,45 @@ pub(super) fn resolve_agent_role_selector(
     };
 
     Ok((role.id.clone(), preferred_machine))
+}
+
+#[cfg(test)]
+mod run_config_issue_tests {
+    use super::*;
+
+    #[test]
+    fn find_agent_role_run_config_issue_ignores_models_and_flags_retired_modes() {
+        let cap = json!({
+            "modes": [{ "id": "mode-new" }],
+            "models": [{ "modelId": "model-new" }],
+            "configOptions": [{
+                "id": "permission_mode",
+                "category": "_permission",
+                "options": [{ "value": "ask" }]
+            }]
+        });
+        assert_eq!(
+            find_agent_role_run_config_issue(&json!({ "modelId": "model-old" }), &cap),
+            None
+        );
+        assert_eq!(
+            find_agent_role_run_config_issue(&json!({ "modeId": "mode-old" }), &cap),
+            Some("mode_unavailable")
+        );
+        assert_eq!(
+            find_agent_role_run_config_issue(
+                &json!({ "configOptionValues": { "permission_mode": "yolo" } }),
+                &cap
+            ),
+            Some("mode_unavailable")
+        );
+        let no_modes_cap = json!({
+            "modes": [],
+            "models": [{ "modelId": "model-new" }]
+        });
+        assert_eq!(
+            find_agent_role_run_config_issue(&json!({ "modeId": "mode-old" }), &no_modes_cap),
+            None
+        );
+    }
 }

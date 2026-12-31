@@ -2,6 +2,8 @@
 import { createElement, act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Spinner } from '@lody/ui/spinner';
+import { PasswordInput } from '@lody/ui/password-input';
+import { Pagination } from '@lody/ui/pagination';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   detectBrowserLanguage,
@@ -182,6 +184,47 @@ it('updates mounted product spinner announcements when language changes', async 
       await setAppLanguage('zh_CN');
     });
     expect(container.querySelector('svg')?.getAttribute('aria-label')).toBe('加载中...');
+  } finally {
+    await act(async () => {
+      root.unmount();
+      await setAppLanguage('en');
+    });
+    container.remove();
+  }
+});
+
+it('localizes the built-in words of mounted @lody/ui primitives when language changes', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const names = () =>
+    [...container.querySelectorAll('[aria-label]')].map((node) => node.getAttribute('aria-label'));
+  try {
+    await act(async () => {
+      await setAppLanguage('en');
+      root.render(
+        createElement(LanguageProvider, {
+          children: [
+            createElement(PasswordInput, { key: 'secret', 'aria-label': 'Secret' }),
+            createElement(Pagination, {
+              key: 'pager',
+              layout: 'compact',
+              page: 2,
+              pages: 9,
+              onPageChange: () => {},
+            }),
+          ],
+        })
+      );
+    });
+    expect(names()).toEqual(
+      expect.arrayContaining(['Show password', 'Pagination', 'Previous page', 'Next page'])
+    );
+    await act(async () => {
+      await setAppLanguage('zh_Hant');
+    });
+    expect(names()).toEqual(expect.arrayContaining(['顯示密碼', '分頁', '上一頁', '下一頁']));
+    expect(container.textContent).toContain('第 2 頁，共 9 頁');
   } finally {
     await act(async () => {
       root.unmount();

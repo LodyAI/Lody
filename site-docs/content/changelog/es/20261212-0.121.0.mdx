@@ -1,0 +1,21 @@
+---
+title: '20261212-0.121.0'
+version: 0.121.0
+date: 2026-12-12
+description: Añade un teléfono con un código QR, gestiona el cifrado del espacio de trabajo en Ajustes, conecta GitLab e inicia sesiones desde la hoja de compartir de Android.
+---
+
+Versión 0.121.0
+
+### Nuevas funciones
+
+- **Añade un teléfono y gestiona el cifrado del espacio de trabajo.** En tu ordenador, abre Ajustes → Cifrado y escanea el código QR con tu teléfono para añadirlo. También puedes comprobar tu copia de seguridad, verificar el código de seguridad y reemplazar la clave del espacio de trabajo desde allí. Los ajustes de cifrado se aplican a los espacios de trabajo que ya cuentan con cifrado de extremo a extremo (E2EE).
+- **Conecta GitLab.** En Ajustes → Integraciones de Git, conecta GitLab.com o una instancia autoalojada de GitLab para cada máquina. Luego podrás seguir las solicitudes de fusión y el estado de los pipelines en tus sesiones.
+- **Usa múltiples cuentas para un agente.** Claude, Grok y MiniMax admiten perfiles de cuenta independientes. Elige la cuenta que desees al iniciar una sesión.
+- **Inicia una sesión desde la hoja de compartir de Android.** Comparte un enlace, texto, imagen o archivo con Lody para abrir una pantalla de Nueva sesión prellenada. En dispositivos Android 16 compatibles con Live Updates, también puedes ver el estado de la sesión en la notificación del sistema.
+
+### Mejoras y correcciones
+
+- Los dispositivos autorizados pueden seguir usando los datos cifrados del espacio de trabajo disponibles localmente sin conexión. La aplicación de escritorio ahora muestra el resultado cuando un teléfono se empareja, y un escritorio conectado puede reenviar una clave de espacio de trabajo faltante.
+- «Marcar todo como leído» ahora incluye proyectos locales, conversaciones que regresan de posponer y pestañas de sesiones hijas. Haz clic en una cita para saltar al mensaje original. Se corrigieron problemas de estilo e interacción en ventanas separadas de escritorio.
+- Se actualizaron los runtimes empaquetados de Codex, Claude, Grok, Antigravity, Devin y Pi, y se mejoraron los mensajes de error cuando un agente falla al iniciarse.

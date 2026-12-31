@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import semver from 'semver'
-import { validateNightlyBuildIdentity } from './nightly-candidate.mjs'
-import { validateNightlyVersion } from './nightly-version.mjs'
+import { resolveNightlyBuildProfile } from './nightly-version.mjs'
 
 /** Build and packaging use the same inputs; none of these values are runtime overrides. */
 export function resolveElectronReleaseProfile({ environment, baseVersion, env = process.env }) {
@@ -17,15 +16,7 @@ export function resolveElectronReleaseProfile({ environment, baseVersion, env = 
   if (!semver.valid(baseVersion)) throw new Error('Invalid Electron base version')
   if (channel !== 'nightly') return { channel, version: baseVersion }
 
-  const buildNumber = env.LODY_NIGHTLY_BUILD_NUMBER
-  const sourceSha = env.LODY_SOURCE_SHA
-  const builtAt = env.LODY_BUILD_TIMESTAMP
-  const runId = env.LODY_BUILD_RUN_ID
-  validateNightlyBuildIdentity({ buildNumber, sourceSha, builtAt, runId })
-  const version = validateNightlyVersion(env.LODY_NIGHTLY_VERSION)
-  const number = Number(buildNumber)
-  const nativeVersion = `${1 + Math.floor(number / 10000)}.${Math.floor(number / 100) % 100}.${number % 100}`
-  return { channel, version, buildNumber, nativeVersion, sourceSha, builtAt, runId }
+  return resolveNightlyBuildProfile(env)
 }
 
 export function assertBuiltReleaseProfile(expected, actual) {

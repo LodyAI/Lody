@@ -145,6 +145,10 @@ settles. A lost response does not authorize repeating an uncertain execution.
   RPC wiring, local project control, session file upload/send, and the turn cloud
   side-effect gate. Turn execution itself lives in
   `../session/session-execution-service.ts`.
+  Each ACP group owns its original turn target and the number of updates already
+  committed or explicitly rejected. If an attachment write fails after text was
+  committed, the retry keeps the uploaded file and skips that text. Filtering the
+  original queue preserves ordering across targets and ahead of new arrivals.
   Context occupancy writes to workspace metadata show the first valid value
   immediately, then at most once per 10 seconds when capacity changes or usage
   differs from the last queued value by at least `max(1024 tokens, 1% of capacity)`.
@@ -154,14 +158,10 @@ settles. A lost response does not authorize repeating an uncertain execution.
   when Intl exposes no zone name, named zoneinfo paths and fixed whole-hour
   POSIX zones such as `HKT-8` are resolved before the legacy UTC fallback.
   See the [timezone decision](../../../../.agents/notes/implemented/bug-fix/2026-10-18-linux-schedule-timezone.md).
-- `machine-runtime.ts` — machine runtime bootstrap; still hosts the DEPRECATED hosted
-  WS control-plane listener, and serializes remote bridge attach/detach/revoke through
-  `runBridgeTransition`.
-- `machine-lifecycle.ts` — remote lifecycle verification and upgrade intents; runs the
-  fixed npm install through the shared process layer’s `startProcessLegacy` so Windows `npm.cmd` shims use the command
-  interpreter. It resolves the installed package through that npm's global root
-  and verifies its entry/version. `../commands/daemon-runner.ts` owns restart and
-  handoff to that explicit entry, including matching-version readiness.
+- `machine-runtime.ts` — machine runtime bootstrap; serializes remote bridge
+  attach/detach/revoke through `runBridgeTransition`.
+- `machine-lifecycle.ts` — remote lifecycle verification, capabilities and exit codes.
+  `../commands/daemon-runner.ts` owns restart.
 - `cloud-cli-port.ts` — the sole official-build composition root for cloud clients,
   endpoint-derived adapters, and their lifecycle. `start.ts` validates
   identity/deployment configuration once and injects the resulting `CloudPort` through
@@ -230,7 +230,7 @@ provides LocalProjects. See the [decision](../../../../.agents/notes/implemented
   separate configurations; legacy transcript identifiers remain stable.
 - `local-project-removal.ts` — local project deletion, session archiving, and optional
   Lody-created worktree cleanup.
-- `provider-setup-manager.ts` — durable builtin provider setup; managed runtimes are installed before verification, while user-installed Bub is only published after a successful live probe.
+- `provider-setup-manager.ts` — durable builtin provider setup; managed runtimes are verified only when already installed and otherwise published for download on first run, while user-installed Bub is only published after a successful live probe.
 
 ## Subdirectories
 
@@ -246,17 +246,16 @@ provides LocalProjects. See the [decision](../../../../.agents/notes/implemented
   `presence-replica.ts` keeps synchronous origin-partitioned CRDT state and
   `presence-legacy.ts` is its application-runtime execution door. Product doc/bridge
   consumers borrow the CLI application registry and one native
-  token provider; the platform adapter uses streams-crdt 0.17.0. See the
+  token provider; the platform adapter uses streams-crdt. See the
   [owning scope](../../../../.agents/notes/implemented/architecture/2026-10-12-effect-workspace-presence.md).
 - `loro/` — Loro repo/runtime layer, presence, machine flock rooms, and connection
   recovery ([AGENTS.md](loro/AGENTS.md)). `session-model-summary.ts` projects actual
   assistant models through shallow scalar/count reads of already-open documents.
   It compares current catalog metadata on each reconciliation so stale overwrites
   are repaired on the next history change or flush.
-  At startup the daemon configures Loro's WASM-wide budget. Reclamation starts
-  at 200 MiB of live allocations and aims for 160 MiB. Loro checks a 512 MiB
-  hard limit on live allocations and a separate 2 GiB limit on linear memory,
-  which stays reserved until exit. The daemon logs both. Pressure and
+  At startup the daemon configures Loro's WASM-wide budget from effective host/cgroup
+  memory: a hard limit on live allocations between 512 MiB and 2.5 GiB and a separate
+  2 to 3 GiB limit on linear memory, which stays reserved until exit. The daemon logs both. Pressure and
   global-budget rejections unload idle docs at once; past either hard limit a
   supervised daemon drains turns and restarts, and foreground `lody start` keeps running degraded
   ([memory pressure](../../../../.agents/docs/cli-lib-memory-pressure.md#loros-webassembly-heap)).
@@ -297,7 +296,7 @@ those leases before closing documents. See the [presence guide](../../../../.age
 
 ## Managed daemon updates
 
-`managed-daemon-release.ts` verifies product/distribution signatures, bounds and
+`managed-daemon-release.ts` verifies product/distribution and SHA-256, bounds and
 resumes downloads, and owns versioned installations and per-operation records.
 `managed-daemon-ipc.ts` carries preparation over existing private supervisor IPC.
 `managed-process-observation.ts` records owned process groups and refuses a clean

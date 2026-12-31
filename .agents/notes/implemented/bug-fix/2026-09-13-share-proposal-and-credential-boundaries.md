@@ -14,7 +14,7 @@ publication saves and verifies its reader credential before upload and commit,
 so server completion no longer depends on a mounted dialog. Storage failure
 stops publication rather than silently relying on temporary component state.
 
-The [static sharing design](../../proposed/architecture/2026-09-12-static-session-sharing.md)
+The [static sharing design](../architecture/2026-09-12-static-session-sharing.md)
 otherwise remains unchanged. Only `system_notice/task_proposal` is excluded;
 subagent records, text, and opaque tool payloads remain reference data. Projection
 and read validation share one display-container traversal. Original history is

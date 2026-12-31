@@ -69,6 +69,10 @@ impl RoostHistoryService {
         *self.push_sink.write() = Some(sink);
     }
 
+    pub(crate) fn clear_push_sink(&self) {
+        *self.push_sink.write() = None;
+    }
+
     pub(crate) fn attach_dispatch_notifier(&self, notifier: DispatchNotifier) {
         *self.dispatch_notifier.write() = Some(notifier);
     }
@@ -1267,10 +1271,13 @@ mod tests {
                 use_worktree: false,
                 is_worktree: false,
                 project_branch: None,
+                project_new_branch: None,
                 base_branch: None,
                 branch_name: None,
                 parent_session_id: None,
                 repo_full_name: None,
+                gitlab_base_url: None,
+                gitlab_repo_path: None,
                 acp_session_id: None,
                 history_backend: Some("roost".to_string()),
                 message_queue_updated_at: None,

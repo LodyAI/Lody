@@ -106,14 +106,15 @@ import {
   validateV3PatchSegment,
   type V3LocateLineResult,
 } from './code-collab-v3-content';
-import type {
-  CodeCollabV3DiffFileDetail,
-  CodeCollabV3DiffPatchSegmentDescriptor,
-  CodeCollabV3ErrorCode,
-  CodeCollabV3SaveConflictDiskRef,
-  CodeCollabV3SaveConflictDiskState,
-  CodeCollabV3SaveConflictReason,
-  CodeCollabV3Sha256Digest,
+import {
+  CodeCollabV3RelativePathSchema,
+  type CodeCollabV3DiffFileDetail,
+  type CodeCollabV3DiffPatchSegmentDescriptor,
+  type CodeCollabV3ErrorCode,
+  type CodeCollabV3SaveConflictDiskRef,
+  type CodeCollabV3SaveConflictDiskState,
+  type CodeCollabV3SaveConflictReason,
+  type CodeCollabV3Sha256Digest,
 } from '@lody/shared/code-collab-v3';
 
 const CODE_COLLAB_V2_UNAVAILABLE_MESSAGE = 'Code Collab v2 file browsing is unavailable.';
@@ -453,7 +454,9 @@ function estimateOpenCacheEntryBytes(entry: CodeCollabSessionOpenTextCacheEntry)
 }
 
 export class CodeCollabSessionFileProvider implements SessionFileProvider {
+  private static nextInstanceId = 0;
   readonly kind = 'code-collab';
+  readonly instanceId = `code-collab:${++CodeCollabSessionFileProvider.nextInstanceId}`;
   // The first negotiated blob read needs a signal. If negotiation selects the
   // legacy RPC, the hook retains its valid in-flight result even after abort.
   private blobReadsSupported = true;
@@ -481,7 +484,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     const client = this.v3Runtime?.client;
     return Boolean(
       client?.hasFeature('save') &&
-      (client.getPlane() !== 'streams' || this.role === 'write' || this.role === 'host')
+      (client.getPlane() === 'local' || this.role === 'write' || this.role === 'host')
     );
   }
   get supportsOnDemandQueries(): boolean {
@@ -769,6 +772,18 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     };
   }
 
+  getCachedFiles(): readonly SessionFileProviderEntry[] | null {
+    if (
+      this.effectiveFiles.length === 0 &&
+      this.supportsOnDemandQueries &&
+      this.v3DirStates.size === 0 &&
+      this.onDemandDirEntries.size === 0
+    ) {
+      return null;
+    }
+    return this.effectiveFiles;
+  }
+
   async listFiles(): Promise<readonly SessionFileProviderEntry[]> {
     return this.effectiveFiles;
   }
@@ -992,9 +1007,36 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   }
 
   async downloadFile(path: string, signal?: AbortSignal): Promise<Uint8Array | null> {
+    const resolvedPath = this.resolvePath(path);
+    if (this.canUseV3FileRead(resolvedPath) && this.v3Runtime && this.runtime) {
+      const startV3 = this.v3Runtime;
+      const startEpoch = startV3.client.getContextEpoch();
+      const result = await openV3File({
+        client: startV3.client,
+        sessionId: this.runtime.sessionId,
+        filePath: resolvedPath,
+        mounts: startV3.mounts,
+        requireDigest: false,
+        maxBytes: FILE_DOWNLOAD_MAX_BYTES,
+        signal,
+      });
+      signal?.throwIfAborted();
+      if (
+        this.v3Runtime !== startV3 ||
+        startV3.client.getContextEpoch() !== startEpoch ||
+        !startV3.client.hasFeature('files')
+      ) {
+        return null;
+      }
+      if (result?.status === 'ok') return result.bytes;
+      if (result?.status === 'error' && result.code === 'permission_denied') {
+        this.resetV3Caches({ clearOpenContent: true });
+      }
+      return null;
+    }
     const read = this.runtime?.readFileChunk;
     if (!read) return null;
-    const result = await collectFileDownload((range) => read(path, range), { signal });
+    const result = await collectFileDownload((range) => read(resolvedPath, range), { signal });
     return result.status === 'ok' ? result.bytes : null;
   }
 
@@ -1026,7 +1068,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     }
 
     const cached = this.openCache.get(path);
-    if (this.supportsV3Files && this.v3Runtime) {
+    if (this.canUseV3FileRead(path)) {
       return await this.openV3SessionFile(
         path,
         indexed,
@@ -1530,7 +1572,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       };
     }
 
-    if (this.supportsV3Files && this.v3Runtime) {
+    if (this.canUseV3FileRead(path)) {
       return await this.checkV3TextChanged(path, cached);
     }
 
@@ -1949,11 +1991,72 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       if (!preview) {
         return unavailable(indexed, 'transient-io', 'Code Collab v3 file request timed out.');
       }
+      const evictAliases = () => {
+        for (const alias of this.openCache.get(path)?.cacheKeys ?? [path]) {
+          this.openCache.delete(alias);
+        }
+      };
+
       if (preview.status === 'error') {
         if (preview.code === 'permission_denied') {
           this.resetV3Caches({ clearOpenContent: true });
         }
-        return unavailable(indexed, this.v3ErrorCodeToContentReason(preview.code), preview.code);
+        const budget = binaryPreviewBudget(path);
+        if (preview.code === 'too_large' && signal && budget !== undefined) {
+          const fullBinary = await openV3File({
+            client: startV3.client,
+            sessionId: runtime.sessionId,
+            filePath: path,
+            mounts: startV3.mounts,
+            requireDigest: false,
+            maxBytes: budget,
+            signal,
+          });
+          signal.throwIfAborted();
+          if (
+            this.v3Runtime !== startV3 ||
+            startV3.client.getContextEpoch() !== startEpoch ||
+            !startV3.client.hasFeature('files')
+          ) {
+            return unavailable(indexed, 'transient-io', 'Code Collab context changed.');
+          }
+          if (fullBinary?.status === 'ok' && fullBinary.file.kind === 'binary') {
+            evictAliases();
+            return {
+              status: 'ready',
+              entry: {
+                ...indexed,
+                path,
+                fileId: path,
+                kind: 'binary',
+                sizeBytes: fullBinary.file.rawBytes,
+                readonly: true,
+              },
+              snapshot: { kind: 'binary', bytes: fullBinary.bytes },
+            };
+          }
+          if (fullBinary?.status === 'error') {
+            if (fullBinary.code === 'permission_denied') {
+              this.resetV3Caches({ clearOpenContent: true });
+            }
+            if (fullBinary.code === 'too_large') {
+              return unavailable(indexed, 'blob-too-large', 'Binary preview exceeds budget.');
+            }
+            return unavailable(
+              indexed,
+              this.v3ErrorCodeToContentReason(fullBinary.code),
+              fullBinary.code
+            );
+          }
+          return unavailable(indexed, 'transient-io', 'Code Collab v3 file request timed out.');
+        }
+        return unavailable(
+          indexed,
+          preview.code === 'too_large' && budget !== undefined
+            ? 'blob-too-large'
+            : this.v3ErrorCodeToContentReason(preview.code),
+          preview.code
+        );
       }
       if (preview.status === 'unchanged') {
         // Never adopt a new baseline for a dirty/conflicted or unknown-save draft.
@@ -1978,7 +2081,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       }
       if (preview.status === 'paged') {
         // A truncated/paged preview must never be saved as full text.
-        this.openCache.delete(path);
+        evictAliases();
         if (preview.file.kind === 'binary') {
           const budget = binaryPreviewBudget(path);
           if (budget !== undefined && preview.file.rawBytes <= budget) {
@@ -1988,6 +2091,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
               filePath: path,
               mounts: startV3.mounts,
               requireDigest: false,
+              maxBytes: budget,
               signal,
             });
             signal?.throwIfAborted();
@@ -2011,6 +2115,10 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 },
                 snapshot: { kind: 'binary', bytes: fullBinary.bytes },
               };
+            }
+            if (fullBinary?.status === 'error' && fullBinary.code === 'permission_denied') {
+              this.resetV3Caches({ clearOpenContent: true });
+              return unavailable(indexed, 'permission-denied', fullBinary.code);
             }
           }
           return unavailable(indexed, 'blob-too-large', 'Binary preview exceeds budget.');
@@ -2191,18 +2299,30 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     };
   }
 
+  private canUseV3FileRead(path: string): boolean {
+    if (!this.supportsV3Files || !this.v3Runtime) return false;
+    const trimmed = path.trim();
+    // `CodeCollabV3RelativePathSchema` rejects absolute/drive/UNC/backslash paths;
+    // keep the explicit `~` guard because `~` is a valid POSIX segment name.
+    if (!trimmed || /^~(?:[\\/]|$)/u.test(trimmed)) return false;
+    const target = resolveV3FileTarget(trimmed, this.v3Runtime.mounts);
+    return CodeCollabV3RelativePathSchema.safeParse(target.path).success;
+  }
+
   async locateFileLine(
     pathOrFileId: string,
     line: number,
     signal?: AbortSignal
   ): Promise<V3LocateLineResult> {
-    if (!this.supportsV3Files || !this.v3Runtime || !this.runtime) return null;
+    const v3 = this.v3Runtime;
+    if (!this.runtime || !v3) return null;
     const path = this.resolvePath(pathOrFileId);
+    if (!this.canUseV3FileRead(path)) return null;
     return await locateV3FileLine({
-      client: this.v3Runtime.client,
+      client: v3.client,
       sessionId: this.runtime.sessionId,
       filePath: path,
-      mounts: this.v3Runtime.mounts,
+      mounts: v3.mounts,
       line,
       signal,
     });
@@ -2360,7 +2480,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     });
     if (
       this.v3Runtime !== startV3 ||
-      (startV3.client.getPlane() === 'streams' &&
+      (startV3.client.getPlane() !== 'local' &&
         (startEpoch !== startV3.client.getContextEpoch() || !this.supportsV3Save))
     ) {
       return unavailable(entry, 'transient-io', 'Code Collab context changed.');
@@ -2667,7 +2787,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     });
     if (
       this.v3Runtime !== startV3 ||
-      (startV3.client.getPlane() === 'streams' &&
+      (startV3.client.getPlane() !== 'local' &&
         (startEpoch !== startV3.client.getContextEpoch() || !this.supportsV3Save))
     ) {
       throw new Error('Code Collab context changed.');
@@ -3004,13 +3124,20 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         startV3.client.getContextEpoch() !== startEpoch ||
         !startV3.client.hasFeature('diff')
       ) {
-        return { status: 'unavailable', path, reason: 'transient-io', message: 'Context changed.' };
+        return {
+          status: 'unavailable',
+          path,
+          reason: 'transient-io',
+          messageCode: 'context-changed',
+          message: 'Context changed.',
+        };
       }
       if (!opened) {
         return {
           status: 'unavailable',
           path,
           reason: 'transient-io',
+          messageCode: 'request-timed-out',
           message: 'Diff request timed out.',
         };
       }
@@ -3042,6 +3169,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         status: 'unavailable',
         path,
         reason: 'transient-io',
+        messageCode: 'diff-unavailable',
         message: 'Diff is unavailable.',
       };
     }
@@ -3050,6 +3178,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         status: 'unavailable',
         path,
         reason: 'metadata-only',
+        messageCode: 'no-changed-content',
         message: 'No changed content is available.',
       };
     }
@@ -3160,6 +3289,8 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
           status: 'unavailable',
           path,
           reason: activeDetail.patch.status === 'too_large' ? 'text-too-large' : 'transient-io',
+          messageCode:
+            activeDetail.patch.status === 'too_large' ? 'diff-too-large' : 'diff-unavailable',
           message:
             activeDetail.patch.status === 'too_large'
               ? 'Diff patch exceeds size budget.'
@@ -3191,6 +3322,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
           status: 'unavailable',
           path,
           reason: this.v3ErrorCodeToContentReason(seg0Check.code),
+          messageCode: 'invalid-diff-data',
           message: `Invalid diff patch segment 0 (${seg0Check.code}).`,
         };
       }
@@ -3208,13 +3340,20 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         startV3.client.getContextEpoch() !== startEpoch ||
         !startV3.client.hasFeature('diff')
       ) {
-        return { status: 'unavailable', path, reason: 'transient-io', message: 'Context changed.' };
+        return {
+          status: 'unavailable',
+          path,
+          reason: 'transient-io',
+          messageCode: 'context-changed',
+          message: 'Context changed.',
+        };
       }
       if (!segBytes) {
         return {
           status: 'unavailable',
           path,
           reason: 'transient-io',
+          messageCode: 'request-timed-out',
           message: 'Diff patch read timed out.',
         };
       }
@@ -3254,6 +3393,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
               status: 'unavailable',
               path,
               reason: 'transient-io',
+              messageCode: 'context-changed',
               message: 'Diff context changed. Reload to continue.',
             };
           }
@@ -3263,6 +3403,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 status: 'unavailable',
                 path,
                 reason: 'transient-io',
+                messageCode: 'diff-unavailable',
                 message: 'Remaining diff patch segments are unavailable.',
               };
             }
@@ -3288,6 +3429,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 status: 'unavailable',
                 path,
                 reason: 'transient-io',
+                messageCode: 'context-changed',
                 message: 'Diff context changed. Reload to continue.',
               };
             }
@@ -3296,6 +3438,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 status: 'unavailable',
                 path,
                 reason: 'transient-io',
+                messageCode: 'request-timed-out',
                 message: 'Diff continuation timed out.',
               };
             }
@@ -3321,6 +3464,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 status: 'unavailable',
                 path,
                 reason: 'transient-io',
+                messageCode: 'changed-across-pages',
                 message: 'Diff changed across pages. Reload to view updated changes.',
               };
             }
@@ -3334,6 +3478,8 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 path,
                 reason:
                   cont.detail.patch?.status === 'too_large' ? 'text-too-large' : 'transient-io',
+                messageCode:
+                  cont.detail.patch?.status === 'too_large' ? 'diff-too-large' : 'diff-unavailable',
                 message:
                   cont.detail.patch?.status === 'too_large'
                     ? 'Diff continuation exceeds budget.'
@@ -3346,6 +3492,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 status: 'unavailable',
                 path,
                 reason: 'transient-io',
+                messageCode: 'invalid-diff-data',
                 message: 'Diff continuation cursor did not advance.',
               };
             }
@@ -3364,6 +3511,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
               status: 'unavailable',
               path,
               reason: this.v3ErrorCodeToContentReason(segCheck.code),
+              messageCode: 'invalid-diff-data',
               message: `Invalid diff patch segment ${loadedSegments} (${segCheck.code}).`,
             };
           }
@@ -3386,6 +3534,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
               status: 'unavailable',
               path,
               reason: 'transient-io',
+              messageCode: 'context-changed',
               message: 'Diff context changed. Reload to continue.',
             };
           }
@@ -3394,6 +3543,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
               status: 'unavailable',
               path,
               reason: 'transient-io',
+              messageCode: 'request-timed-out',
               message: 'Diff segment read timed out.',
             };
           }
@@ -3424,6 +3574,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
               status: 'unavailable',
               path,
               reason: 'transient-io',
+              messageCode: 'invalid-diff-data',
               message: 'Unable to parse continued diff patch.',
             };
           }
@@ -3558,6 +3709,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         status: 'unavailable',
         path,
         reason: 'transient-io',
+        messageCode: 'request-timed-out',
         message: 'Code Collab current diff request timed out.',
       };
     }
@@ -3803,6 +3955,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         status: 'unavailable',
         path,
         reason: 'transient-io',
+        messageCode: 'request-timed-out',
         message: 'Code Collab turn diff request timed out.',
       };
     }
@@ -4120,6 +4273,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         return {
           status: 'unavailable',
           reason: 'transient-io',
+          messageCode: 'context-changed',
           message: 'Code Collab diff context changed.',
         };
       }
@@ -4137,6 +4291,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         return {
           status: 'unavailable',
           reason: 'transient-io',
+          messageCode: 'context-changed',
           message: 'Code Collab diff context changed.',
         };
       }
@@ -4148,6 +4303,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         return {
           status: 'unavailable',
           reason: 'transient-io',
+          messageCode: 'request-aborted',
           message: 'Diff request aborted.',
         };
       }
@@ -4164,7 +4320,12 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
             for (const listener of this.changedFileSubscribers) listener();
           }
         }
-        return { status: 'unavailable', reason: 'transient-io', message };
+        return {
+          status: 'unavailable',
+          reason: 'transient-io',
+          messageCode: 'request-timed-out',
+          message,
+        };
       }
 
       if (response.status === 'unchanged') {
@@ -4319,6 +4480,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       return {
         status: 'unavailable',
         reason: 'transient-io',
+        messageCode: 'request-timed-out',
         message: 'Code Collab All Changes diff request timed out.',
       };
     }

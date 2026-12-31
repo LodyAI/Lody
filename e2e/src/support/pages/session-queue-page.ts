@@ -73,8 +73,9 @@ export class QueueSessionPage {
     await expect(this.queueItem(CANCELLED_PROMPT)).toBeVisible();
     await expect(this.queueItem(RETAINED_PROMPT)).toBeVisible();
     await this.queueItem(CANCELLED_PROMPT)
-      .getByRole('button', { name: /^(Remove from queue|从队列移除)$/u })
+      .getByRole('button', { name: /^(More|更多)$/u })
       .click();
+    await this.page.getByRole('menuitem', { name: /^(Delete|删除)$/u }).click();
     await expect(this.page.getByText(CANCELLED_PROMPT, { exact: true })).toBeHidden({
       timeout: 30_000,
     });
@@ -101,10 +102,7 @@ export class QueueSessionPage {
   }
 
   private queueItem(prompt: string): Locator {
-    return this.page
-      .getByRole('button', { name: /^(Remove from queue|从队列移除)$/u })
-      .locator('../..')
-      .filter({ hasText: prompt });
+    return this.page.locator('[data-message-queue-row]').filter({ hasText: prompt });
   }
 
   private async openSettings(): Promise<Locator> {

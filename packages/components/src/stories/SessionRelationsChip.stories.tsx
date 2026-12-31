@@ -13,6 +13,7 @@ import {
 } from '@lody/shared';
 import { lodyPresenceStatesAtom } from '@/atoms/presence';
 import { SessionInfoBar } from '@/components/sessions/session-info-bar';
+import { SubConversationList } from '@/components/sessions/sub-conversations-panel';
 import { SessionRelationsChip } from '@/components/sessions/session-relations-chip';
 import { buildSessionRelationTree } from '@/lib/session-relation-tree';
 const storyLayoutStyles = stylex.create({
@@ -198,4 +199,33 @@ export const CollaborationStopped: Story = {
 
 export const NarrowTabRow: Story = {
   args: { currentSessionId: 'relations-story', defaultOpen: true, width: 360 },
+};
+
+export const SubConversations: Story = {
+  args: { currentSessionId: 'plan' },
+  render: ({ currentSessionId }) => {
+    const store = createStore();
+    store.set(lodyPresenceStatesAtom, buildPresenceStates());
+    const openedBySessionId = currentSessionId as SessionId;
+    return (
+      <Provider store={store}>
+        <div style={{ width: 320, height: 480 }}>
+          <SubConversationList
+            sessionId={openedBySessionId}
+            sessions={[
+              ...SESSIONS,
+              session('design', 'Compare navigation options', 'codex', { openedBySessionId }),
+              session('copy', 'Check translations', 'claude', {
+                openedBySessionId,
+                lastMessageAt: NOW,
+                lastReadAt: NOW,
+                settledAt: NOW,
+              }),
+            ]}
+            onOpenSession={fn()}
+          />
+        </div>
+      </Provider>
+    );
+  },
 };

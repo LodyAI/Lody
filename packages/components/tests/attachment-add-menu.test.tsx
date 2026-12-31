@@ -50,6 +50,10 @@ describe('AttachmentAddMenu', () => {
       'button[aria-label="Add attachment"]'
     );
     expect(trigger).not.toBeNull();
+    expect(trigger?.getAttribute('data-variant')).toBe('ghost');
+    expect(trigger?.getAttribute('data-size')).toBe('small');
+    expect(trigger?.querySelector('button')).toBeNull();
+    expect(trigger?.querySelector('svg')?.getAttribute('stroke-width')).toBe('1.5');
     await act(async () => {
       trigger!.dispatchEvent(
         new TestPointerEvent('mousedown', {
@@ -64,6 +68,7 @@ describe('AttachmentAddMenu', () => {
     const items = document.body.querySelectorAll<HTMLElement>('[role="menuitem"]');
     expect(items).toHaveLength(1);
     expect(items[0]?.textContent).toContain('Add attachment');
+    expect(items[0]?.querySelector('svg')?.getAttribute('stroke-width')).toBe('1.5');
     expect(document.body.textContent).not.toContain('Upload image');
     expect(document.body.textContent).not.toContain('Upload file');
 

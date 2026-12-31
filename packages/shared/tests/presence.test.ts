@@ -110,7 +110,7 @@ describe('presence helpers', () => {
       },
       {
         sessionId: '019a0d00-0000-7000-8000-000000000002',
-        machineId: '01020304-1111-4222-8333-010203040509',
+        machineId: '0123456789abcdef'.repeat(2),
         instanceId: '01020304-1111-4222-8333-010203040507',
         userId: '019a0d00-0000-7000-8000-000000000001',
       },
@@ -413,7 +413,7 @@ describe('presence helpers', () => {
     expect([...viewed]).toEqual([sessionId]);
   });
 
-  it('suppresses a mobile push only for a fresh focused desktop of the same user, in any hosted workspace', () => {
+  it('suppresses a mobile push only for a fresh open desktop of the same user, in any hosted workspace', () => {
     const userId = 'Abcdef0123456789Abcdef0123456789';
     const nowMs = 1_790_000_000_000;
     const desktop = (forUser: string, updatedAt: number) => ({

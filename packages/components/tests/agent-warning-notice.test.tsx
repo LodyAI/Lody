@@ -39,7 +39,6 @@ describe('AgentWarningNotice', () => {
       'check what already ran and continue in a new session',
     ],
     ['sessionTerminationFailed', 'Could not stop the task', 'The task may still be running'],
-    ['sandboxUnavailable', 'Sandbox unavailable', 'running without a sandbox'],
   ])('keeps %s visible with its raw error and recovery guidance', (source, title, guidance) => {
     const error =
       source === 'sessionStopTimedOut' ? 'ACP prompt cancellation timed out' : RAW_MESSAGE;
@@ -67,5 +66,60 @@ describe('AgentWarningNotice', () => {
     expect(alert?.textContent).toContain(guidance);
     expect(alert?.textContent).toContain(error);
     expect(alert?.querySelector('dialog, details')).toBeNull();
+  });
+
+  it('keeps a rejected model choice of this conversation in the open', () => {
+    act(() => {
+      root.render(
+        createElement(MessageRowView, {
+          sessionId: 'rejected-model-session' as SessionId,
+          message: {
+            id: 'rejected-model',
+            role: 'system',
+            timestamp: '2026-10-29T00:00:00.000Z',
+            items: [
+              {
+                type: 'system_notice',
+                name: 'agent_warning',
+                meta: { source: 'configWarning', message: RAW_MESSAGE },
+              },
+            ],
+          },
+        })
+      );
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(RAW_MESSAGE);
+    expect(container.querySelector('details')).toBeNull();
+  });
+
+  it.each([
+    [{ source: 'sandboxUnavailable' }, 'No sandbox on this machine', 'You can keep working'],
+    [{ source: 'configWarning', machineCondition: true }, 'Setup note', RAW_MESSAGE],
+  ])('keeps the machine condition %j to one closed line', (meta, title, detail) => {
+    act(() => {
+      root.render(
+        createElement(MessageRowView, {
+          sessionId: 'setup-notice-session' as SessionId,
+          message: {
+            id: 'setup-notice',
+            role: 'system',
+            timestamp: '2026-10-29T00:00:00.000Z',
+            items: [
+              {
+                type: 'system_notice',
+                name: 'agent_warning',
+                meta: { ...meta, message: RAW_MESSAGE },
+              },
+            ],
+          },
+        })
+      );
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    const notice = container.querySelector('details');
+    expect(notice?.open).toBe(false);
+    expect(notice?.querySelector('summary')?.textContent).toContain(title);
+    expect(notice?.textContent).toContain(detail);
+    expect(notice?.textContent).toContain(RAW_MESSAGE);
   });
 });

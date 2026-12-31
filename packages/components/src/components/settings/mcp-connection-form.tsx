@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { KeyRound, Plus, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
@@ -30,7 +30,13 @@ import { CollapsibleSection, Field, FormMessage, Section } from './form-primitiv
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 
 const styles = stylex.create({
-  list: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: space[1.5] },
+  list: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: space[1.5],
+    width: '100%',
+  },
   listRow: { display: 'flex', alignItems: 'center', gap: space[1.5], width: '100%' },
   keyValueRow: {
     display: 'grid',
@@ -44,7 +50,7 @@ const styles = stylex.create({
 
 type KeyValueDraft = { key: string; value: string };
 
-type McpConnectionFormDraft = {
+export type McpConnectionFormDraft = {
   name: string;
   description: string;
   transport: McpTransport;
@@ -199,6 +205,7 @@ export function mcpEditorAccess(
 
 export function McpConnectionForm({
   initialEntry,
+  initialDraft,
   initialDefaultEnabled,
   defaultMachineName,
   defaultDisabled = false,
@@ -213,6 +220,8 @@ export function McpConnectionForm({
   machineFirst = false,
 }: {
   initialEntry?: WorkspaceMcpServerMeta;
+  /** What was typed before a failed save; `initialEntry` stays the saved baseline. */
+  initialDraft?: McpConnectionFormDraft;
   /** Overrides `initialEntry.enabledByDefault` when editing defaults for a specific machine. */
   initialDefaultEnabled?: boolean;
   /** When set, labels the default switch as applying to this machine. */
@@ -221,7 +230,7 @@ export function McpConnectionForm({
   defaultDisabled?: boolean;
   submitting?: boolean;
   error?: string;
-  onSubmit: (value: McpConnectionFormValue) => void | Promise<void>;
+  onSubmit: (value: McpConnectionFormValue, draft: McpConnectionFormDraft) => void | Promise<void>;
   onCancel: () => void;
   className?: string;
   xstyle?: stylex.StyleXStyles;
@@ -240,6 +249,11 @@ export function McpConnectionForm({
 }) {
   const { t } = useTranslation();
   const fieldId = useId();
+  const nameRef = useRef<HTMLInputElement>(null);
+  const pendingNameFocusRef = useRef(false);
+  const [submitted, setSubmitted] = useState(false);
+  const [nameTouched, setNameTouched] = useState(false);
+  const [sharedConfigOpen, setSharedConfigOpen] = useState(false);
   const [access] = useState(() => mcpEditorAccess(official, initialEntry));
   const hideDescription = Boolean(official);
   const advancedCredentials = Boolean(official);
@@ -250,8 +264,8 @@ export function McpConnectionForm({
           interpolation: { escapeValue: false },
         })
       : undefined;
-  const [draft, setDraft] = useState(() =>
-    createMcpConnectionFormDraft(initialEntry, initialDefaultEnabled)
+  const [draft, setDraft] = useState(
+    () => initialDraft ?? createMcpConnectionFormDraft(initialEntry, initialDefaultEnabled)
   );
   const setTransport = (transport: McpTransport) => {
     setDraft((current) => ({
@@ -262,9 +276,26 @@ export function McpConnectionForm({
       ...emptyConnectionFields(transport),
     }));
   };
+  const nameMissing = draft.name.trim().length === 0;
+  const showNameRequired = nameMissing && (submitted || nameTouched);
+  useEffect(() => {
+    if (!sharedConfigOpen || !pendingNameFocusRef.current) return;
+    pendingNameFocusRef.current = false;
+    nameRef.current?.focus();
+  }, [sharedConfigOpen]);
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    void onSubmit(buildMcpConnectionFormValue(draft, initialEntry));
+    if (nameMissing) {
+      setSubmitted(true);
+      if (machineFirst && !sharedConfigOpen) {
+        pendingNameFocusRef.current = true;
+        setSharedConfigOpen(true);
+      } else {
+        nameRef.current?.focus();
+      }
+      return;
+    }
+    void onSubmit(buildMcpConnectionFormValue(draft, initialEntry), draft);
   };
   const isStdio = draft.transport === 'stdio';
   const dirty =
@@ -302,13 +333,25 @@ export function McpConnectionForm({
   const identitySection = (
     <>
       <Section title={t('settings.mcp.form.sectionIdentity')}>
-        <Field htmlFor={`${fieldId}-name`} label={t('settings.mcp.form.name')}>
+        <Field
+          htmlFor={`${fieldId}-name`}
+          label={t('settings.mcp.form.name')}
+          errorId={`${fieldId}-name-error`}
+          error={
+            showNameRequired
+              ? t('settings.mcp.errors.nameRequired', 'Give this server a name.')
+              : undefined
+          }
+        >
           <Input
+            ref={nameRef}
             id={`${fieldId}-name`}
-            required
             autoComplete="off"
             placeholder={t('settings.mcp.form.namePlaceholder')}
+            aria-invalid={showNameRequired || undefined}
+            aria-describedby={showNameRequired ? `${fieldId}-name-error` : undefined}
             value={draft.name}
+            onBlur={() => setNameTouched(true)}
             onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))}
           />
         </Field>
@@ -421,12 +464,20 @@ export function McpConnectionForm({
   );
 
   return (
-    <form {...withClassName(stylex.props(catalog.editorForm, xstyle), className)} onSubmit={submit}>
+    <form
+      {...withClassName(stylex.props(catalog.editorForm, xstyle), className)}
+      noValidate
+      onSubmit={submit}
+    >
       <div {...withClassName(stylex.props(catalog.editorBody), 'scrollbar-pro')}>
         {machineFirst ? (
           <>
             {authentication?.(dirty, draft.transport)}
-            <CollapsibleSection title={t('settings.mcp.form.sharedConfig')}>
+            <CollapsibleSection
+              title={t('settings.mcp.form.sharedConfig')}
+              open={sharedConfigOpen}
+              onOpenChange={setSharedConfigOpen}
+            >
               <p {...stylex.props(catalog.blockHint)}>{t('settings.mcp.sharedScope')}</p>
               {identitySection}
               {connectionSection}
@@ -473,7 +524,7 @@ export function McpConnectionForm({
         <Button type="button" variant="secondary" disabled={submitting} onClick={onCancel}>
           {t('common.close')}
         </Button>
-        <Button type="submit" disabled={submitting || draft.name.trim().length === 0}>
+        <Button type="submit" disabled={submitting}>
           {submitting ? <Spinner size="small" aria-hidden="true" /> : null}
           {submitting
             ? t('settings.mcp.form.saving')
@@ -583,7 +634,7 @@ function StringListEditor({
             placeholder={placeholder}
             autoComplete="off"
             spellCheck={false}
-            className={stylex.props(styles.grow).className}
+            xstyle={styles.grow}
             onChange={(event) =>
               onChange(
                 values.map((item, itemIndex) => (itemIndex === index ? event.target.value : item))

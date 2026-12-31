@@ -10,7 +10,7 @@ import {
   APP_SERVER_BRIDGE_ACQUIRE_CHANNEL,
   APP_SERVER_BRIDGE_PORT_CHANNEL,
   APP_SERVER_BRIDGE_REISSUE_CHANNEL
-} from '../../shared/app-server-wire.ts'
+} from '@lody/shared/app-server-wire'
 
 const require = createRequire(import.meta.url)
 
@@ -34,7 +34,7 @@ async function loadBridgeManagerModule() {
     },
     '../ipc/product-renderer-url': await import('../ipc/product-renderer-url.ts'),
     '../window-state': { productWindows: new Set() },
-    '../../shared/app-server-wire': await import('../../shared/app-server-wire.ts')
+    '@lody/shared/app-server-wire': await import('@lody/shared/app-server-wire')
   }
   runInNewContext(
     ts.transpileModule(
@@ -99,6 +99,8 @@ function makeSender(id, options = {}) {
       sentMessages.push({ channel, message, transfer })
     },
     on: (ev, fn) => emitter.on(ev, fn),
+    removeListener: (ev, fn) => emitter.removeListener(ev, fn),
+    listenerCount: (ev) => emitter.listenerCount(ev),
     emit: (ev, ...args) => emitter.emit(ev, ...args),
     sentMessages
   }
@@ -563,7 +565,6 @@ void test('bridge:disconnected marks isReady false, triggers reconnect, fires on
 
   let activeEpoch = 1
   const manager = new loaded.AppServerBridgeManager({
-    reconnectDelayMs: 50,
     shutdownGraceMs: 20,
     senderValidation: { allowedOrigins: new Set(['http://127.0.0.1:5173']) },
     resolveConfig: () => ({
@@ -583,19 +584,12 @@ void test('bridge:disconnected marks isReady false, triggers reconnect, fires on
     }
   })
 
-  const unregisterBroker = loaded.registerBridgePortBroker(
-    manager,
-    async () => ({
-      accountId: 'acc-1',
-      workspaceIds: ['ws-1'],
-      accountEpoch: 1,
-      workspaceEpoch: 1
-    }),
-    {
-      allowedOrigins: new Set(['http://127.0.0.1:5173']),
-      revalidateAcquire: ({ currentScope }) => currentScope.accountId === 'acc-1'
-    }
-  )
+  const unregisterBroker = loaded.registerBridgePortBroker(manager, async () => ({
+    accountId: 'acc-1',
+    workspaceIds: ['ws-1'],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }))
 
   try {
     const startPromise = manager.start()
@@ -621,16 +615,22 @@ void test('bridge:disconnected marks isReady false, triggers reconnect, fires on
     assert.equal(sender.sentMessages.length, 1)
     assert.equal(sender.sentMessages[0].channel, APP_SERVER_BRIDGE_PORT_CHANNEL)
 
+    const configureMessages = () =>
+      children[0].posted.filter((p) => p.message.type === 'bridge:configure')
+    assert.equal(configureMessages().length, 1)
+
     children[0].emit('message', { type: 'bridge:disconnected', reason: 'uds_eof' })
     assert.equal(manager.isReady, false)
 
-    t.mock.timers.tick(50)
+    t.mock.timers.tick(249)
     await Promise.resolve()
     await Promise.resolve()
-    assert.equal(
-      children[0].posted.some((p) => p.message.type === 'bridge:configure'),
-      true
-    )
+    assert.equal(configureMessages().length, 1)
+
+    t.mock.timers.tick(1)
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(configureMessages().length, 2)
 
     activeEpoch = 2
     children[0].emit('message', {
@@ -721,6 +721,379 @@ void test('acquireWindowPort aborts and invalidates when account or renderer sta
     assert.equal(sender.sentMessages.length, 0)
   } finally {
     unregister()
+    await manager.shutdown()
+  }
+})
+
+void test('bridge:window-disconnected keeps bridge ready and reissues only the affected window port', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  const loaded = await loadBridgeManagerModule()
+  const child = new FakeUtilityChild(9200)
+  const manager = new loaded.AppServerBridgeManager({
+    shutdownGraceMs: 20,
+    senderValidation: { allowedOrigins: new Set(['http://127.0.0.1:5173']) },
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-per-win.sock',
+      uiToken: 'tok-per-win',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => child,
+    createMessageChannel: () => makeFakePortPair(),
+    subscribeChildProcessGone: () => () => {}
+  })
+
+  try {
+    const startPromise = manager.start()
+    child.emit('message', { type: 'bridge:ipc-ready' })
+    await Promise.resolve()
+    child.emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 0,
+      assignedConnectionId: 'app-server-bridge'
+    })
+    await startPromise
+
+    const sender1 = makeSender(61, { url: 'http://127.0.0.1:5173/' })
+    const sender2 = makeSender(62, { url: 'http://127.0.0.1:5173/' })
+    const scope = { accountId: 'acc-1', workspaceIds: ['*'], accountEpoch: 1, workspaceEpoch: 1 }
+    await manager.acquireWindowPort(
+      { sender: sender1, senderFrame: sender1.mainFrame },
+      'nonce-61',
+      scope
+    )
+    await manager.acquireWindowPort(
+      { sender: sender2, senderFrame: sender2.mainFrame },
+      'nonce-62',
+      scope
+    )
+
+    const attach1 = child.posted.find(
+      (p) => p.message.type === 'attach-window' && p.message.windowId === 61
+    )
+    assert.ok(attach1)
+
+    child.emit('message', {
+      type: 'bridge:window-disconnected',
+      windowId: 61,
+      portLeaseId: attach1.message.portLeaseId,
+      reason: 'socket_closed'
+    })
+    assert.equal(manager.isReady, true, 'single-window disconnect must keep bridgeReady true')
+
+    t.mock.timers.tick(250)
+    await Promise.resolve()
+    await Promise.resolve()
+
+    assert.equal(sender1.sentMessages.length, 2, 'window 1 should receive a reissued port')
+    assert.equal(sender1.sentMessages[1].channel, APP_SERVER_BRIDGE_REISSUE_CHANNEL)
+    assert.equal(sender2.sentMessages.length, 1, 'window 2 must not be reissued')
+  } finally {
+    t.mock.timers.reset()
+    await manager.shutdown()
+  }
+})
+
+test('retryRecovery resets tripped circuit breaker, spawns fresh bridge, and triggers restart callback', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const loaded = await loadBridgeManagerModule()
+  const children = []
+  const recoveryEvents = []
+  let restartedCount = 0
+
+  const manager = new loaded.AppServerBridgeManager({
+    shutdownGraceMs: 20,
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-retry.sock',
+      uiToken: 'tok-retry',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => {
+      const child = new FakeUtilityChild(9300 + children.length)
+      children.push(child)
+      return child
+    },
+    subscribeChildProcessGone: () => () => {},
+    onRecoveryRequired: (ev) => recoveryEvents.push(ev),
+    onBridgeRestarted: () => {
+      restartedCount += 1
+    }
+  })
+
+  try {
+    const startPromise = manager.start()
+    children[0].emit('message', { type: 'bridge:ipc-ready' })
+    await Promise.resolve()
+    children[0].emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 1,
+      assignedConnectionId: 'c1'
+    })
+    await startPromise
+
+    children[0].emit('exit', 1)
+    t.mock.timers.tick(250)
+    children[1].emit('exit', 1)
+    t.mock.timers.tick(1000)
+    children[2].emit('exit', 1)
+
+    assert.equal(manager.isCircuitBreakerTripped, true)
+    assert.equal(recoveryEvents.length, 1)
+
+    const retryPromise = manager.retryRecovery()
+    assert.equal(manager.isCircuitBreakerTripped, false)
+    assert.equal(children.length, 4)
+    children[3].emit('message', { type: 'bridge:ipc-ready' })
+    await Promise.resolve()
+    children[3].emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 2,
+      assignedConnectionId: 'c2'
+    })
+    await retryPromise
+
+    assert.equal(manager.isReady, true)
+    assert.equal(restartedCount, 1)
+  } finally {
+    t.mock.timers.reset()
+    await manager.shutdown()
+  }
+})
+
+void test('bridge:ready with connectionEpoch 0 does not reset socket reconnect backoff; bridge:window-ready resets it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const loaded = await loadBridgeManagerModule()
+  const children = []
+  const manager = new loaded.AppServerBridgeManager({
+    shutdownGraceMs: 20,
+    senderValidation: { allowedOrigins: new Set(['http://127.0.0.1:5173']) },
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-backoff.sock',
+      uiToken: 'tok-backoff',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => {
+      const child = new FakeUtilityChild(9400 + children.length)
+      children.push(child)
+      return child
+    },
+    createMessageChannel: () => makeFakePortPair(),
+    subscribeChildProcessGone: () => () => {}
+  })
+  const sender = makeSender(71, { url: 'http://127.0.0.1:5173/' })
+
+  try {
+    const startPromise = manager.start()
+    const child = children[0]
+    const configureCount = () =>
+      child.posted.filter((p) => p.message.type === 'bridge:configure').length
+    child.emit('message', { type: 'bridge:ipc-ready' })
+    await Promise.resolve()
+    assert.equal(configureCount(), 1)
+    child.emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 0,
+      assignedConnectionId: 'app-server-bridge'
+    })
+    await startPromise
+
+    await manager.acquireWindowPort({ sender, senderFrame: sender.mainFrame }, 'nonce-71', {
+      accountId: 'acc-1',
+      workspaceIds: ['*'],
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    })
+    const attach = child.posted.find((p) => p.message.type === 'attach-window')
+    assert.ok(attach)
+
+    // First disconnect -> 250ms backoff
+    child.emit('message', { type: 'bridge:disconnected', reason: 'uds_eof' })
+    t.mock.timers.tick(250)
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(configureCount(), 2)
+
+    // Epoch 0 bridge:ready (before actual socket handshake) must NOT reset reconnectAttempts.
+    child.emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 0,
+      assignedConnectionId: 'app-server-bridge'
+    })
+    child.emit('message', { type: 'bridge:disconnected', reason: 'uds_eof' })
+    t.mock.timers.tick(250)
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(configureCount(), 2)
+    t.mock.timers.tick(750)
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(configureCount(), 3)
+
+    // Real window connection resets backoff back to 250ms.
+    child.emit('message', {
+      type: 'bridge:window-ready',
+      windowId: 71,
+      portLeaseId: attach.message.portLeaseId,
+      connectionEpoch: 1
+    })
+    child.emit('message', { type: 'bridge:disconnected', reason: 'uds_eof' })
+    t.mock.timers.tick(250)
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(configureCount(), 4)
+  } finally {
+    t.mock.timers.reset()
+    await manager.shutdown()
+  }
+})
+
+void test('shutdown detaches window listeners and clears instancesByServiceName on exit and shutdown', async () => {
+  const loaded = await loadBridgeManagerModule()
+  const children = []
+  const goneEmitter = new EventEmitter()
+  const manager = new loaded.AppServerBridgeManager({
+    shutdownGraceMs: 20,
+    zombieProbeDelayMs: 0,
+    senderValidation: { allowedOrigins: new Set(['http://127.0.0.1:5173']) },
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-cleanup.sock',
+      uiToken: 'tok-cleanup',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => {
+      const child = new FakeUtilityChild(9500 + children.length)
+      children.push(child)
+      return child
+    },
+    createMessageChannel: () => makeFakePortPair(),
+    subscribeChildProcessGone: (listener) => {
+      goneEmitter.on('gone', listener)
+      return () => goneEmitter.off('gone', listener)
+    }
+  })
+
+  const startPromise = manager.start()
+  children[0].emit('message', { type: 'bridge:ipc-ready' })
+  await Promise.resolve()
+  children[0].emit('message', {
+    type: 'bridge:ready',
+    connectionEpoch: 1,
+    assignedConnectionId: 'c1'
+  })
+  await startPromise
+
+  const sender = makeSender(81, { url: 'http://127.0.0.1:5173/' })
+  await manager.acquireWindowPort({ sender, senderFrame: sender.mainFrame }, 'nonce-81', {
+    accountId: 'acc-1',
+    workspaceIds: ['*'],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  assert.equal(sender.listenerCount('did-navigate'), 1)
+  assert.equal(sender.listenerCount('render-process-gone'), 1)
+  assert.equal(sender.listenerCount('destroyed'), 1)
+
+  // Fatal child-process-gone correlates and removes the instance entry.
+  assert.equal(manager.instancesByServiceName.size, 1)
+  goneEmitter.emit('gone', {
+    type: 'Utility',
+    reason: 'launch-failed',
+    exitCode: 1,
+    serviceName: 'lody-app-server-bridge-1'
+  })
+  assert.equal(manager.instancesByServiceName.size, 0)
+
+  await manager.shutdown()
+  assert.equal(sender.listenerCount('did-navigate'), 0)
+  assert.equal(sender.listenerCount('render-process-gone'), 0)
+  assert.equal(sender.listenerCount('destroyed'), 0)
+  assert.equal(manager.activeWindows.size, 0)
+  assert.equal(manager.instancesByServiceName.size, 0)
+})
+
+void test('workspace-scoped updateAccessFence reissues only fenced windows from bridge:access-fence-applied', async () => {
+  const loaded = await loadBridgeManagerModule()
+  loaded.electronMock.MessageChannelMain = class {
+    constructor() {
+      const p = makeFakePortPair()
+      this.port1 = p.port1
+      this.port2 = p.port2
+    }
+  }
+  const child = new FakeUtilityChild(9600)
+  const manager = new loaded.AppServerBridgeManager({
+    shutdownGraceMs: 20,
+    senderValidation: { allowedOrigins: new Set(['http://127.0.0.1:5173']) },
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-scoped-fence.sock',
+      uiToken: 'tok-scoped-fence',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => child,
+    subscribeChildProcessGone: () => () => {}
+  })
+
+  try {
+    const startPromise = manager.start()
+    child.emit('message', { type: 'bridge:ipc-ready' })
+    await Promise.resolve()
+    child.emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 1,
+      assignedConnectionId: 'c-scoped'
+    })
+    await startPromise
+
+    const senderA = makeSender(101, { url: 'http://127.0.0.1:5173/' })
+    const senderB = makeSender(102, { url: 'http://127.0.0.1:5173/' })
+    await manager.acquireWindowPort({ sender: senderA, senderFrame: senderA.mainFrame }, 'n-101', {
+      accountId: 'acc-1',
+      workspaceIds: ['*'],
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    })
+    await manager.acquireWindowPort({ sender: senderB, senderFrame: senderB.mainFrame }, 'n-102', {
+      accountId: 'acc-1',
+      workspaceIds: ['*'],
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    })
+    assert.equal(senderA.sentMessages.length, 1)
+    assert.equal(senderB.sentMessages.length, 1)
+
+    manager.updateAccessFence(1, 2, 'member_removed', 'ws-a')
+    const fenceMsg = child.posted.find((p) => p.message.type === 'bridge:access-fence')
+    assert.deepEqual(
+      { ...fenceMsg?.message },
+      {
+        type: 'bridge:access-fence',
+        accountEpoch: 1,
+        workspaceEpoch: 2,
+        reason: 'member_removed',
+        workspaceId: 'ws-a'
+      }
+    )
+    assert.equal(manager.activeWindows.get(101).scope.workspaceEpoch, 2)
+    assert.equal(manager.activeWindows.get(102).scope.workspaceEpoch, 2)
+
+    child.emit('message', {
+      type: 'bridge:access-fence-applied',
+      accountEpoch: 1,
+      workspaceEpoch: 2,
+      fencedWindowIds: [101],
+      workspaceId: 'ws-a',
+      reason: 'member_removed'
+    })
+    await new Promise((r) => setImmediate(r))
+
+    assert.equal(senderA.sentMessages.length, 2)
+    assert.equal(senderA.sentMessages[1].channel, APP_SERVER_BRIDGE_REISSUE_CHANNEL)
+    assert.equal(senderB.sentMessages.length, 1, 'unaffected window must not get replacement port')
+  } finally {
     await manager.shutdown()
   }
 })

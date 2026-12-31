@@ -1,3 +1,4 @@
+import { text } from '@lody/ui/tokens/scales.stylex';
 import {
   Fragment,
   useCallback,
@@ -386,7 +387,11 @@ const styles = stylex.create({
     flexDirection: 'column',
     overflowY: 'auto',
   },
-  description: { fontSize: '12px', lineHeight: '16px', color: themeColors.mutedForeground },
+  description: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: themeColors.mutedForeground,
+  },
   summarySpacer: { minHeight: '24px', flex: '1 1 0%' },
   summaryBottom: { height: '24px', flexShrink: 0 },
   closeGlyph: { width: 18, height: 18 },

@@ -1279,7 +1279,7 @@ pub(super) fn append_indexed_entry(
         hub,
         workspace_id,
         room,
-        seed: hub.roost_writer_seed_b64(),
+        owner_b64: hub.roost_owner_b64(),
     };
     append_indexed_entry_inner(writer, state, None, entry, seal, None)
 }
@@ -1297,7 +1297,7 @@ pub(super) fn append_indexed_entry_with_preloaded_biz(
         hub,
         workspace_id,
         room,
-        seed: hub.roost_writer_seed_b64(),
+        owner_b64: hub.roost_owner_b64(),
     };
     append_indexed_entry_inner(writer, state, preloaded_biz, entry, seal, None)
 }
@@ -1316,7 +1316,7 @@ pub(super) fn append_indexed_entry_with_interleave(
         hub,
         workspace_id,
         room,
-        seed: hub.roost_writer_seed_b64(),
+        owner_b64: hub.roost_owner_b64(),
     };
     append_indexed_entry_inner(writer, state, None, entry, seal, Some(after_create))
 }
@@ -1341,7 +1341,7 @@ fn append_indexed_entry_inner(
             "Roost turn entry must be a JSON object",
         ));
     }
-    let local_owner_hex = derive_roost_owner_hex(writer.seed)?;
+    let local_owner_hex = roost_owner_hex(writer.owner_b64)?;
     let target_id = entry_business_id(entry);
 
     if let Some(tid) = target_id
@@ -1391,7 +1391,7 @@ fn append_indexed_entry_inner(
                 writer.hub,
                 writer.workspace_id,
                 writer.room,
-                writer.seed,
+                writer.owner_b64,
                 vec![RoostBatchWrite::Create {
                     parents,
                     content_json,

@@ -6,6 +6,7 @@ import { Button } from '@lody/ui/button';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { E2eeManagementState } from '@lody/platform';
+import type { E2eeWorkspaceMemberProfiles } from '@lody/cloud-api';
 import { shortE2eeDeviceId } from '@lody/shared/e2ee-device-notes';
 import { useE2eeDeviceNotes } from '@/hooks/use-e2ee-device-notes';
 import { safeStorage } from '@/lib/e2ee-actionable-failure';
@@ -23,11 +24,14 @@ export function E2eeNewDeviceNotice({
   workspaceId,
   accountId,
   runtime,
+  memberProfiles,
   onReview,
 }: {
   workspaceId: string;
   accountId: string;
   runtime?: { managementState?(workspaceId: string): Promise<E2eeManagementState> };
+  /** Optional display names for another member's devices; never decides what is alerted. */
+  memberProfiles?: (input: { workspaceId: string }) => Promise<E2eeWorkspaceMemberProfiles>;
   onReview: () => void;
 }) {
   const { t, i18n } = useTranslation();
@@ -61,15 +65,56 @@ export function E2eeNewDeviceNotice({
   useEffect(() => {
     setAlerts(devices ? newE2eeDeviceAlerts(safeStorage(), accountId, workspaceId, devices) : []);
   }, [devices, accountId, workspaceId, revision]);
-  const visibleAlerts = alerts.filter((alert) => !dismissedIds.has(alert.deviceId));
+  const waiting = alerts.filter((alert) => !dismissedIds.has(alert.deviceId));
+  // One kind at a time, the viewer's own devices first: "That's me" answers only for those,
+  // and another member's devices are acknowledged on their own.
+  const own = waiting.some((alert) => alert.own);
+  const visibleAlerts = waiting.filter((alert) => alert.own === own);
   const dismiss = useCallback(() => {
     const ids = visibleAlerts.map((alert) => alert.deviceId);
     dismissE2eeDeviceAlerts(safeStorage(), accountId, workspaceId, ids);
     setDismissedIds((prev) => new Set([...prev, ...ids]));
     setRevision((n) => n + 1);
   }, [visibleAlerts, accountId, workspaceId]);
+  // The members behind the waiting alerts, from the verified ledger rows.
+  const ownerIds = [
+    ...new Set(
+      visibleAlerts.flatMap((alert) => {
+        const user = devices?.find((device) => device.deviceId === alert.deviceId)?.cryptoUserId;
+        return user ? [user] : [];
+      })
+    ),
+  ];
+  // Names are fetched only when another member's devices are waiting: an admin sees who
+  // added them, while the viewer's own alerts need no server read. A member who appears
+  // later (a new burst while the notice shows) triggers another read.
+  const ownerKey = own ? '' : ownerIds.join(',');
+  const [names, setNames] = useState<{ scope: string; value: Map<string, string> }>();
+  const scope = `${accountId}:${workspaceId}`;
+  useEffect(() => {
+    if (!ownerKey || !memberProfiles) return undefined;
+    let active = true;
+    memberProfiles({ workspaceId }).then(
+      (reply) => {
+        if (!active || reply.workspaceId !== workspaceId) return;
+        const value = new Map<string, string>();
+        for (const profile of reply.profiles) {
+          const name = profile.name?.trim();
+          if (name) value.set(profile.cryptoUserId, name);
+        }
+        setNames({ scope, value });
+      },
+      () => {
+        /* Names are optional; the notice still stands on ledger facts. */
+      }
+    );
+    return () => {
+      active = false;
+    };
+  }, [ownerKey, memberProfiles, workspaceId, scope]);
   const first = visibleAlerts[0];
   if (!first) return null;
+  const count = visibleAlerts.length;
   const note = notes.get(first.deviceId);
   const time = note?.approvedAt
     ? new Intl.DateTimeFormat(toIntlLocaleOrEn(i18n.language), {
@@ -77,9 +122,32 @@ export function E2eeNewDeviceNotice({
         timeStyle: 'short',
       }).format(note.approvedAt)
     : undefined;
-  const detail = [note?.label ?? shortE2eeDeviceId(first.deviceId), time]
+  const deviceDetail = [note?.label ?? shortE2eeDeviceId(first.deviceId), time]
     .filter(Boolean)
     .join(' · ');
+  // Another member's devices are named by their owners so a burst reads as one line.
+  // Up to three members are named; beyond that two are named and the rest, including any
+  // member whose name is unknown, are counted, so nobody silently drops out of the line.
+  const known = names?.scope === scope ? names.value : undefined;
+  const named = ownerIds.flatMap((user) => {
+    const name = known?.get(user);
+    return name ? [name] : [];
+  });
+  const listed =
+    named.length === ownerIds.length && ownerIds.length <= 3 ? named : named.slice(0, 2);
+  const rest = ownerIds.length - listed.length;
+  const memberDetail =
+    !first.own && listed.length > 0
+      ? new Intl.ListFormat(toIntlLocaleOrEn(i18n.language), {
+          style: 'long',
+          type: 'conjunction',
+        }).format(rest > 0 ? [...listed, t('e2ee.newDevice.moreMembers', { count: rest })] : listed)
+      : undefined;
+  // A single device keeps its own label and time after the member's name.
+  const detail =
+    memberDetail && count === 1
+      ? `${memberDetail} · ${deviceDetail}`
+      : (memberDetail ?? deviceDetail);
   return (
     <section
       role="status"
@@ -91,12 +159,16 @@ export function E2eeNewDeviceNotice({
       <div {...stylex.props(styles.body)}>
         <div {...stylex.props(styles.copy)}>
           <p id="e2ee-new-device-notice-title" {...stylex.props(styles.title)}>
-            {t(first.own ? 'e2ee.newDevice.titleOwn' : 'e2ee.newDevice.titleOther')}
+            {count > 1
+              ? t(first.own ? 'e2ee.newDevice.titleOwnMany' : 'e2ee.newDevice.titleOtherMany', {
+                  count,
+                })
+              : t(first.own ? 'e2ee.newDevice.titleOwn' : 'e2ee.newDevice.titleOther')}
           </p>
           <p {...stylex.props(styles.message)}>
             {detail}
-            {visibleAlerts.length > 1
-              ? ` · ${t('e2ee.newDevice.more', { count: visibleAlerts.length - 1 })}`
+            {count > 1 && !memberDetail
+              ? ` · ${t('e2ee.newDevice.more', { count: count - 1 })}`
               : ''}
           </p>
         </div>
@@ -107,7 +179,9 @@ export function E2eeNewDeviceNotice({
           data-testid="e2ee-new-device-notice-ok"
           onClick={dismiss}
         >
-          {t('e2ee.newDevice.ack')}
+          {/* Only the viewer's own device can be confirmed as "me"; another member's is
+              acknowledged, and reviewed in the device list. */}
+          {t(first.own ? 'e2ee.newDevice.ack' : 'e2ee.newDevice.ackOther')}
         </Button>
         <Button
           size="small"
@@ -119,7 +193,7 @@ export function E2eeNewDeviceNotice({
             onReview();
           }}
         >
-          {t('e2ee.newDevice.review')}
+          {t(first.own ? 'e2ee.newDevice.review' : 'e2ee.newDevice.reviewOther')}
         </Button>
       </div>
     </section>

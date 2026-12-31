@@ -100,4 +100,4 @@ Translation: current
   [角色 token](../packages/ui/src/tokens/scales.stylex.ts)、
   [侧栏先例](../.agents/notes/implemented/feature/2026-10-16-interface-latin-font-first.md)。
 - 已执行：无。环境没有 Node，未运行类型检查、测试或视觉检查。
-- 决策：[工作台层级笔记](../.agents/notes/proposed/architecture/2026-10-16-workspace-visual-hierarchy.zh.md)。
+- 决策：[工作台层级笔记](../.agents/notes/implemented/architecture/2026-10-16-workspace-visual-hierarchy.zh.md)。

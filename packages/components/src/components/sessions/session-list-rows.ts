@@ -3,13 +3,13 @@ import {
   isSessionInTaskMachineFilter,
   isSessionInTaskOwnerFilter,
 } from '@/lib/session-visibility';
-import {
-  getEffectiveSessionLastMessageAt,
-  sessionHasUnreadMessages,
-} from '@/lib/session-read-receipt';
+import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import {
   getServerNow,
   hasUnseenFailedLatestTurn,
+  isAttachedConversation,
+  isBotSession,
+  resolveSessionEffectiveUnreadAt,
   resolveSessionPrimaryPullRequest,
 } from '@lody/shared';
 import type {
@@ -22,8 +22,9 @@ import type {
   SessionMeta,
   SessionStatus,
 } from '@lody/shared';
-import { resolveProjectRepoLabel, resolveSessionHistoryBackendKind } from '@lody/shared';
+import { resolveSessionHistoryBackendKind } from '@lody/shared';
 import type { SessionListRow, SessionListRowOwner } from '@/components/session-list';
+import { resolveSessionRepoIdentity } from '@/lib/session-repo';
 import { getLineChangeDeltaForScope, type LineChangeScope } from '@/lib/file-change-category';
 import {
   buildSidebarParentLookup,
@@ -45,10 +46,11 @@ export function selectSidebarTaskSessions(
 ): SessionMeta[] {
   return sessions.filter(
     (session) =>
-      session.project?.kind !== 'local' ||
-      session.projectRun !== undefined ||
-      (workspaceHistoryReadable &&
-        !visibleLocalProjects.has(`${session.machineId}:${session.project.localProjectId}`))
+      !isBotSession(session) &&
+      (session.project?.kind !== 'local' ||
+        session.projectRun !== undefined ||
+        (workspaceHistoryReadable &&
+          !visibleLocalProjects.has(`${session.machineId}:${session.project.localProjectId}`)))
   );
 }
 
@@ -74,6 +76,7 @@ export type BuildSessionListRowsOptions = {
   members?: WorkspaceMember[];
   lineChangeScope?: LineChangeScope;
   liveSessionStatuses?: ReadonlyMap<string, SessionStatus>;
+  nowMs?: number;
   /**
    * Precise opener id → sidebar row id to nest under. The sidebar already
    * memoizes one over the same `allSessions` for its other lists and the
@@ -202,7 +205,8 @@ export function buildSidebarOpenerRowResolver(
  */
 export function getEffectiveLatestMessageAt(
   session: SessionMeta,
-  childSessionsByParent?: Map<string, SessionMeta[]>
+  childSessionsByParent?: Map<string, SessionMeta[]>,
+  _nowMs: number = getServerNow()
 ): number {
   let maxMs = parseTimestamp(session.lastMessageAt) ?? parseTimestamp(session.createdAt) ?? 0;
   const children = childSessionsByParent?.get(session.id);
@@ -267,7 +271,7 @@ export function getEffectiveSessionActivitySummary(
   return {
     isWorking,
     isWaitingPermission,
-    hasUnreadMessages,
+    hasUnreadMessages: !isAttachedConversation(session) && hasUnreadMessages,
     hasFailedTurn,
     latestMessageAt,
   };
@@ -278,21 +282,21 @@ export type SidebarMarkReadTarget = {
   lastMessageAt: number | null;
 };
 
-function resolveSessionReadWatermark(session: SessionMeta, nowMs: number): number | null {
-  return getEffectiveSessionLastMessageAt(
-    {
-      lastMessageAt: parseTimestamp(session.lastMessageAt),
-      unreadMessageAt:
-        session.unreadMessageAt === null ? null : parseTimestamp(session.unreadMessageAt),
-      snoozedUntil: parseTimestamp(session.snoozedUntil),
-    },
-    nowMs
-  );
+function resolveSessionReadWatermark(session: SessionMeta, _nowMs: number): number | null {
+  return resolveSessionEffectiveUnreadAt({
+    lastMessageAt: parseTimestamp(session.lastMessageAt),
+    unreadMessageAt:
+      session.unreadMessageAt === null
+        ? null
+        : session.unreadMessageAt === undefined
+          ? undefined
+          : (parseTimestamp(session.unreadMessageAt) ?? undefined),
+  });
 }
 
 /**
  * Builds per-row read-receipt chains for "Mark all as read" across every
- * sidebar organize mode (Chats, GitHub Worktrees, Project groups, Local
+ * sidebar organize mode (Chats, Repositories, Project groups, Local
  * Projects, Pinned, Updated, and Status).
  *
  * Each returned chain belongs to one unread sidebar row, ordering any unread
@@ -316,6 +320,8 @@ export function planSidebarMarkAllRead(
     seenRowIds.add(item.id);
 
     const chain: SidebarMarkReadTarget[] = [];
+    const meta = sessionById.get(item.id);
+    if (meta && isAttachedConversation(meta)) continue;
     const children = childSessionsByParent?.get(item.id);
     if (children) {
       for (const child of children) {
@@ -327,7 +333,6 @@ export function planSidebarMarkAllRead(
       }
     }
 
-    const meta = sessionById.get(item.id);
     if (meta) {
       if (sessionHasUnreadMessages(meta, nowMs)) {
         chain.push({
@@ -399,20 +404,22 @@ export function mapSessionMetaToSessionListRow(
    */
   resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null,
   /** Relation records for the shared parent rule; see {@link buildSidebarParentLookup}. */
-  parentLookup?: SidebarParentLookup
+  parentLookup?: SidebarParentLookup,
+  nowMs: number = getServerNow()
 ): SessionListRow {
   const title = normalizeString(session.title) || defaultTitle;
   // Align with the info bar (`getSessionGitHubState`): the repository identity
   // lives on `session.project` for current writes (GitHub, GitLab, or local
   // linked remote); legacy top-level `repoFullName` is only a fallback.
-  const repoFullNameRaw = resolveProjectRepoLabel(session.project, session.repoFullName) ?? '';
+  const repoIdentity = resolveSessionRepoIdentity(session.project, session.repoFullName);
   const branchName = normalizeString(session.branchName);
-  const latestMessageAt =
+  const rawLatestMessageAt =
     typeof session.lastMessageAt === 'number'
       ? session.lastMessageAt
       : normalizeString(typeof session.lastMessageAt === 'string' ? session.lastMessageAt : '') ||
         session.createdAt;
-  const hasUnreadMessages = sessionHasUnreadMessages(session);
+  const latestMessageAt = rawLatestMessageAt;
+  const hasUnreadMessages = sessionHasUnreadMessages(session, nowMs);
 
   // A session is offline if we have online machine tracking and its machine is not in the set
   const isOffline = onlineMachineIds ? !onlineMachineIds.has(session.machineId) : false;
@@ -439,7 +446,9 @@ export function mapSessionMetaToSessionListRow(
     openedByRowSessionId: resolveSidebarLogicalParentRowId(session, parentLookup),
     machineId: session.machineId,
     historyBackend: resolveSessionHistoryBackendKind(session),
-    repoFullName: repoFullNameRaw ? repoFullNameRaw : null,
+    repoFullName: repoIdentity?.fullName ?? null,
+    repoProvider: repoIdentity?.provider ?? null,
+    repoBaseUrl: repoIdentity?.provider === 'gitlab' ? (repoIdentity.baseUrl ?? null) : null,
     branchName,
     prUrl: prInfo.url,
     prNumber: prInfo.number,
@@ -456,6 +465,14 @@ export function mapSessionMetaToSessionListRow(
     hasFailedTurn: hasUnseenFailedLatestTurn(session),
     deliveryStalled: session.autoDelivery?.state === 'stalled',
     isPinned: Boolean(session.isPinned),
+    ...(typeof session.snoozedUntil === 'number' && Number.isFinite(session.snoozedUntil)
+      ? { snoozedUntil: session.snoozedUntil }
+      : {}),
+    ...(typeof session.settledAt === 'number' && Number.isFinite(session.settledAt)
+      ? { settledAt: session.settledAt }
+      : {}),
+    lastReadAt: parseTimestamp(session.lastReadAt),
+    focusRestoredAt: parseTimestamp(session.focusRestoredAt),
     isWorktree: Boolean(session.isWorktree),
     externalHistoryProvider,
     owner,
@@ -475,14 +492,16 @@ function aggregateChildStatus(
   session: SessionMeta,
   task: SessionListRow,
   childSessionsByParent: Map<string, SessionMeta[]>,
-  liveSessionStatuses?: ReadonlyMap<string, SessionStatus>
+  liveSessionStatuses?: ReadonlyMap<string, SessionStatus>,
+  nowMs: number = getServerNow()
 ): SessionListRow {
   if (!childSessionsByParent.has(session.id)) return task;
 
   const activity = getEffectiveSessionActivitySummary(
     session,
     childSessionsByParent,
-    liveSessionStatuses
+    liveSessionStatuses,
+    nowMs
   );
   const taskLatestMessageAtMs = parseTimestamp(task.latestMessageAt) ?? 0;
   const latestMessageAt =
@@ -525,6 +544,7 @@ export function buildSessionListRows(
     members,
     lineChangeScope = 'all',
     liveSessionStatuses,
+    nowMs = getServerNow(),
   } = options;
 
   // Build child session lookup for status aggregation
@@ -570,9 +590,10 @@ export function buildSessionListRows(
       lineChangeScope,
       liveSessionStatuses?.get(session.id) ?? null,
       resolveOpenerRowId,
-      parentLookup
+      parentLookup,
+      nowMs
     );
-    return aggregateChildStatus(session, task, childSessionsByParent, liveSessionStatuses);
+    return aggregateChildStatus(session, task, childSessionsByParent, liveSessionStatuses, nowMs);
   };
 
   if (scope === 'my') {
@@ -596,6 +617,42 @@ export function buildSessionListRows(
         isSessionInTaskMachineFilter(session, machineIds ?? null)
     )
     .map((session) => mapAndAggregate(session, getOwner(session.userId)));
+}
+
+/**
+ * Splits Workspace-mode repository rows between machine groups and the
+ * cross-machine Repositories section. A row goes where the top of its opener
+ * tree runs, so one tree is never split across groups. Order is preserved.
+ */
+export function partitionRepoSessionsByMachine(
+  rows: readonly SessionListRow[],
+  machineHasGroup: (machineId: MachineId) => boolean
+): { byMachine: Map<MachineId, SessionListRow[]>; rest: SessionListRow[] } {
+  const byId = new Map(rows.map((row) => [row.sessionId, row]));
+  const treeTop = (row: SessionListRow): SessionListRow => {
+    const seen = new Set([row.sessionId]);
+    let top = row;
+    for (;;) {
+      const parentId = resolveSidebarRowParentId(top);
+      const parent = parentId ? byId.get(parentId) : undefined;
+      if (!parent || seen.has(parent.sessionId)) return top;
+      seen.add(parent.sessionId);
+      top = parent;
+    }
+  };
+  const byMachine = new Map<MachineId, SessionListRow[]>();
+  const rest: SessionListRow[] = [];
+  for (const row of rows) {
+    const machineId = treeTop(row).machineId;
+    if (!machineId || !machineHasGroup(machineId)) {
+      rest.push(row);
+      continue;
+    }
+    const list = byMachine.get(machineId);
+    if (list) list.push(row);
+    else byMachine.set(machineId, [row]);
+  }
+  return { byMachine, rest };
 }
 
 /** The unpinned rows each Workspace-mode sidebar group renders. */
@@ -631,20 +688,25 @@ export function placeWorkspaceSessionsWithOpeners(
 ): WorkspaceSidebarGroups {
   const groupBySessionId = new Map<string, string>();
   const openerRowBySessionId = new Map<string, string | null>();
-  const taskGroupFields = new Map<string, Pick<SessionListRow, 'repoFullName' | 'projectGroup'>>();
+  const taskGroupFields = new Map<
+    string,
+    Pick<SessionListRow, 'repoFullName' | 'repoProvider' | 'repoBaseUrl' | 'projectGroup'>
+  >();
   const addTask = (task: SessionListRow, groupKey: string) => {
     groupBySessionId.set(task.sessionId, groupKey);
     openerRowBySessionId.set(task.sessionId, resolveSidebarRowParentId(task));
     if (!taskGroupFields.has(groupKey)) {
       taskGroupFields.set(groupKey, {
         repoFullName: task.repoFullName ?? null,
+        repoProvider: task.repoProvider ?? null,
+        repoBaseUrl: task.repoBaseUrl ?? null,
         projectGroup: task.projectGroup ?? null,
       });
     }
   };
   for (const task of natural.chatSessions) addTask(task, 'chats');
   for (const task of natural.repoSessions)
-    addTask(task, `repo:${(task.repoFullName ?? '').trim()}`);
+    addTask(task, `repo:${(task.repoFullName ?? '').trim().toLowerCase()}`);
   for (const task of natural.projectGroupSessions)
     addTask(task, `group:${task.projectGroup?.id ?? ''}`);
   const sessionById = new Map<string, SessionMeta>();

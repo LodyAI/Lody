@@ -128,7 +128,7 @@ link>, label: <snapshot text>}`. The `mention` mark on its U+FFFC stores all thr
 
 ## 3. Image assets
 
-Cloud protocol (DTOs, paths and the HTTP transport in `packages/cloud-api/today-assets`;
+Cloud protocol (DTOs, paths and the HTTP transport in `packages/cloud-api/src/today-assets.ts`;
 paths below are relative to the API's `/api` prefix, as session images are). The hosted service keeps
 Today assets in storage separate from session attachments and never reclaims them
 on the session-attachment schedule; that service is not in this repository. Any
@@ -382,7 +382,7 @@ Read node JSON adds `kind` (`'text' | 'code' | 'table'`), `lang`, `image`
   each op's page rules: `move` and `add` anchors must land on one page; `todo` and `rm`
   may span pages.
 
-Details the Node implementation (`apps/cli`, unit E) fixed; the Rust daemon follows them:
+Details the Node implementation (`apps/cli`) fixed; the Rust daemon follows them:
 
 - `markdown` is a boolean: `text` holds the Markdown. On `edit` it must describe exactly
   one node without children (a fence makes it a code node). `kind` and `lang` accept
@@ -423,17 +423,3 @@ Details the Node implementation (`apps/cli`, unit E) fixed; the Rust daemon foll
   `today-cloud-sync-and-e2ee.test.mts` compares the image actions on an encrypted one.
   Read `markdown` still differs: the Node CLI tags every node with its `[id]`, the daemon
   does not.
-
-## 7. Work split
-
-| Unit | Repo / area                                                                           | Depends on |
-| ---- | ------------------------------------------------------------------------------------- | ---------- |
-| A    | Contract: shared TS types, link builders/parsers, Markdown parser + fixtures, Spec    | —          |
-| B    | Hosted backend: Today asset storage and routes (private repo)                         | §3         |
-| C    | Web/desktop: row-menu link copy, paste-to-mention, code + table nodes, Markdown paste | A          |
-| D    | Web/desktop images: upload, render, resize, viewer, encrypted path                    | A, B       |
-| E    | Node CLI/MCP (`apps/cli`)                                                             | A, B       |
-| F    | Rust: `lody_client` model + parser + assets, daemon MCP, UniFFI rows                  | A, B       |
-| G    | iOS rendering (`lody-ios` + LodyKit)                                                  | F          |
-| H    | Android rendering (`lody-android`)                                                    | F          |
-| I    | Docs: `site-docs` en/zh, built-in MCP skill, `LodyAI/skills`                          | C–F        |

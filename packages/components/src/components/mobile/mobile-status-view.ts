@@ -1,6 +1,7 @@
 import {
   buildStatusViewLayout,
   flattenStatusViewRows,
+  isAttachedConversation,
   normalizeUnreadMessageAt,
   type PinSection,
   type SessionMeta,
@@ -19,6 +20,9 @@ import type { MobileConversationItem } from './mobile-project-screen';
 export function mobileStatusFieldsOf(
   meta: Pick<
     SessionMeta,
+    | 'parentSessionId'
+    | 'parentConversationId'
+    | 'openedBySessionId'
     | 'lastMessageAt'
     | 'unreadMessageAt'
     | 'lastReadAt'
@@ -37,7 +41,9 @@ export function mobileStatusFieldsOf(
 > {
   const finite = (value: unknown) =>
     typeof value === 'number' && Number.isFinite(value) ? value : null;
-  const unreadMessageAt = normalizeUnreadMessageAt(meta.unreadMessageAt);
+  const unreadMessageAt = isAttachedConversation(meta)
+    ? null
+    : normalizeUnreadMessageAt(meta.unreadMessageAt);
   return {
     lastMessageAt: finite(meta.lastMessageAt),
     ...(unreadMessageAt !== undefined ? { unreadMessageAt } : {}),
@@ -197,14 +203,15 @@ export function applyStatusViewMove(layout: StatusViewLayout, move: MoveCommand)
   const from = findStatusViewEntry(layout, move.sessionId);
   if (!from) return layout;
   const tier = move.to.area === 'focus' ? 'focus' : 'pinned';
-  // A nested row leaves its opener alone and lands as a row of its own.
-  const landed: StatusViewRow = {
-    ...from.row,
-    ...(from.nested ? { children: [] } : {}),
+  const place = (row: StatusViewRow): StatusViewRow => ({
+    ...row,
+    // Nested rows follow their parent, as the write planner moves them.
+    children: row.children.map(place),
     tier,
     snoozedUntil: null,
     woken: false,
-  };
+  });
+  const landed = place(from.row);
   const remove = (rows: readonly StatusViewRow[]) =>
     rows
       .filter((row) => row.id !== move.sessionId)

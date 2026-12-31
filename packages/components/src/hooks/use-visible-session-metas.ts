@@ -1,4 +1,5 @@
-import { useMemo, useRef } from 'react';
+import { usePlatform } from '@lody/platform/react';
+import { useMemo, useRef, useEffect, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import type { MachineId, SessionMeta, WorkspaceId } from '@lody/shared';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
@@ -57,6 +58,37 @@ type WorkspaceVisibilityOptions = {
   enabled?: boolean;
 };
 
+const emptyPrivate = new Set<string>();
+/** Discovery is a hint only. SessionHistoryAccessBoundary requires a verified
+ * grant before showing history, even to the owner of the target machine. */
+function usePrivateReaders(workspace: string | null, account: string | null, hasPrivate: boolean) {
+  const host = usePlatform().e2eeWorkspaces?.runtime;
+  const [last, setLast] = useState<{ workspace: string; account: string; ids: Set<string> }>();
+  useEffect(() => {
+    if (!workspace || !account || !host?.privateDirectory || !hasPrivate) return;
+    let retired = false;
+    const read = () =>
+      void host.privateDirectory!(workspace).then(
+        ({ member, sessions }) => {
+          if (retired) return;
+          const ids = new Set(sessions.filter((id) => id.slice(4, 36) !== member));
+          setLast((old) =>
+            old?.workspace === workspace && old.account === account && areSetsEqual(old.ids, ids)
+              ? old
+              : { workspace, account, ids }
+          );
+        },
+        () => {}
+      );
+    read();
+    const timer = setInterval(read, 60000);
+    return () => {
+      retired = true;
+      clearInterval(timer);
+    };
+  }, [host, workspace, account, hasPrivate]);
+  return last?.workspace === workspace && last.account === account ? last.ids : emptyPrivate;
+}
 /** Read grants do not add machine or management authority. */
 function useHistoryOnlySessionIds(
   sessions: readonly SessionMeta[],
@@ -68,25 +100,27 @@ function useHistoryOnlySessionIds(
   openLocalProjectMachineIds: ReadonlySet<MachineId>,
   readSharedSessions: ReadonlyMap<string, SessionAccessView>,
   sessionsById: ReadonlyMap<string, SessionMeta>,
-  workspaceId: string | null
+  workspaceId: string | null,
+  privateReaders: ReadonlySet<string>
 ) {
   const previous = useRef(new Set<string>());
   return useMemo(() => {
     const next = new Set(
       sessions
-        .filter(
-          (session) =>
-            (isSessionReadShared(session, readSharedSessions, sessionsById, accountId) ||
-              (!!accountId && session.userId === accountId) ||
-              isImportedIntoWorkspace(session, workspaceId, accountId)) &&
-            !isSessionEditableToUser(
-              session,
-              machines,
-              projects,
-              accountId,
-              ownedMachineIds,
-              openLocalProjectMachineIds
-            )
+        .filter((session) =>
+          session.id.startsWith('ps1_')
+            ? privateReaders.has(session.id)
+            : (isSessionReadShared(session, readSharedSessions, sessionsById, accountId) ||
+                (!!accountId && session.userId === accountId) ||
+                isImportedIntoWorkspace(session, workspaceId, accountId)) &&
+              !isSessionEditableToUser(
+                session,
+                machines,
+                projects,
+                accountId,
+                ownedMachineIds,
+                openLocalProjectMachineIds
+              )
         )
         .map((session) => session.id)
     );
@@ -94,6 +128,7 @@ function useHistoryOnlySessionIds(
     previous.current = next;
     return next;
   }, [
+    privateReaders,
     sessions,
     machines,
     projects,
@@ -232,6 +267,11 @@ export function useVisibleSessionMetas(
   const currentUserIdValue = useWorkspaceLocalAccountId();
   const currentUserId = enabled ? currentUserIdValue : null;
   const isLoading = machineLoading || localProjectLoading || sessionAccessLoading;
+  const privateReaders = usePrivateReaders(
+    scope.workspaceId,
+    currentUserId,
+    allActiveSessions.some((s) => s.id.startsWith('ps1_'))
+  );
   const historyOnlySessionIds = useHistoryOnlySessionIds(
     allActiveSessions,
     visibleMachineIds,
@@ -242,7 +282,8 @@ export function useVisibleSessionMetas(
     openLocalProjectMachineIds,
     readSharedSessions,
     sessionsById,
-    scope.workspaceId
+    scope.workspaceId,
+    privateReaders
   );
 
   const visibleSessions = useMemo(
@@ -259,7 +300,8 @@ export function useVisibleSessionMetas(
             readSharedSessions,
             sessionsById,
             scope.workspaceId,
-            openLocalProjectMachineIds
+            openLocalProjectMachineIds,
+            privateReaders
           )
         : [],
     [
@@ -275,6 +317,7 @@ export function useVisibleSessionMetas(
       readSharedSessions,
       sessionsById,
       scope.workspaceId,
+      privateReaders,
     ]
   );
   const visibleAllActiveSessions = useMemo(
@@ -291,7 +334,8 @@ export function useVisibleSessionMetas(
             readSharedSessions,
             sessionsById,
             scope.workspaceId,
-            openLocalProjectMachineIds
+            openLocalProjectMachineIds,
+            privateReaders
           )
         : [],
     [
@@ -307,6 +351,7 @@ export function useVisibleSessionMetas(
       readSharedSessions,
       sessionsById,
       scope.workspaceId,
+      privateReaders,
     ]
   );
 
@@ -344,6 +389,11 @@ export function useVisibleArchivedSessionMetas(
   const currentUserIdValue = useWorkspaceLocalAccountId();
   const currentUserId = scope.enabled ? currentUserIdValue : null;
   const isLoading = machineLoading || localProjectLoading || sessionAccessLoading;
+  const privateReaders = usePrivateReaders(
+    scope.workspaceId,
+    currentUserId,
+    archivedSessions.some((s) => s.id.startsWith('ps1_'))
+  );
   const historyOnlySessionIds = useHistoryOnlySessionIds(
     archivedSessions,
     visibleMachineIds,
@@ -354,7 +404,8 @@ export function useVisibleArchivedSessionMetas(
     openLocalProjectMachineIds,
     readSharedSessions,
     sessionsById,
-    scope.workspaceId
+    scope.workspaceId,
+    privateReaders
   );
 
   const visibleArchivedSessions = useMemo(
@@ -371,7 +422,8 @@ export function useVisibleArchivedSessionMetas(
             readSharedSessions,
             sessionsById,
             scope.workspaceId,
-            openLocalProjectMachineIds
+            openLocalProjectMachineIds,
+            privateReaders
           )
         : [],
     [
@@ -387,6 +439,7 @@ export function useVisibleArchivedSessionMetas(
       readSharedSessions,
       sessionsById,
       scope.workspaceId,
+      privateReaders,
     ]
   );
 

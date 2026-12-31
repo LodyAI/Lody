@@ -18,17 +18,19 @@ pub use automation::{
     WaitTransitionDecision, automation_identity, compute_automation_error_backoff_ms,
     decide_continuation_gate, decide_wait_transition, evaluate_capacity_observation,
     format_managed_run_summary, next_supervisor_wake_deadline_ms, parse_github_pr_url,
-    pull_request_checkpoint_id, workflow_checkpoint_id,
+    parse_pull_request_url, pull_request_checkpoint_id, workflow_checkpoint_id,
 };
 pub use delivery::{
-    AutoDeliverOptions, DELIVERY_EVENT_SOURCE, DELIVERY_EVENT_TYPE, DecideDeliveryInput,
-    DeliveryDecision, DeliveryGuardNoReason, DeliveryGuardOutcome, DeliveryGuardUnknownReason,
-    DeliveryLastStep, DeliveryPrAttempts, DeliveryProgress, DeliveryState, DeliveryStatus,
-    DeliveryStepDecision, DeliveryStepKind, PrCheckStatus, PrMergeability, PrProvider, PrStatus,
+    AutoDeliverOptions, DELIVERY_EVENT_SOURCE, DELIVERY_EVENT_TYPE,
+    DELIVERY_LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON, DecideDeliveryInput, DeliveryDecision,
+    DeliveryGuardNoReason, DeliveryGuardOutcome, DeliveryGuardUnknownReason, DeliveryLastStep,
+    DeliveryPrAttempts, DeliveryProgress, DeliveryState, DeliveryStatus, DeliveryStepDecision,
+    DeliveryStepKind, PrCheckStatus, PrMergeability, PrProvider, PrStatus,
     PullRequestMergeQueueFailure, PullRequestSnapshot, StepOutcome, UnreportedCi,
     build_delivery_request_prompt, build_delivery_step_event_id, decide_delivery,
-    delivery_checkpoint_id, delivery_step_current, is_session_busy_block_reason,
-    is_transient_delivery_block_reason, reconcile_selected_pr_urls,
+    delivery_checkpoint_id, delivery_step_current, is_delivery_step_allowed_by_options,
+    is_session_busy_block_reason, is_transient_delivery_block_reason, reconcile_selected_pr_urls,
+    rollback_delivery_step_attempts,
 };
 pub use error::KernelError;
 pub use inbox::{InboxAdmitOutcome, InboxEntry, InboxState};
@@ -70,5 +72,5 @@ pub use types::{
     LATE_STREAM_ACTIVITY_TTL_MS, MAX_BATCHED_RECEIPTS_PER_WAKE, MAX_CHILD_DELEGATION_DEPTH,
     MAX_STALE_ACP_RETRIES_PER_TURN, NativeSessionActivity, PresencePublishReason, RetainedTurn,
     SteerOutcome, SubmissionFence, TurnSourceKind, TurnTerminalReason, WarmAgentHandle,
-    classify_turn_failure,
+    WarmAgentReusePolicy, classify_turn_failure,
 };

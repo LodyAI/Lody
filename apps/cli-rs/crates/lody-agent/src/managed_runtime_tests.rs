@@ -274,14 +274,14 @@ fn status_and_offline_install_use_musl_cache_slot_without_glibc_cross_contaminat
     .unwrap();
 
     // A musl host must NOT reuse the glibc installation.
+    let reg = InFlightRegistry::default();
     let musl_status =
-        query_acp_binary_status_with_host(&install_root, "claude", linux_host("x64", true));
+        query_acp_binary_status_with_host(&reg, &install_root, "claude", linux_host("x64", true));
     assert_eq!(musl_status.status, "not-installed");
     assert_eq!(musl_status.platform_arch.as_deref(), Some("linux-x64-musl"));
 
     // Offline bundle lookup on musl must demand `linux-x64-musl/<fileName>`.
     let bundle_dir = temp.path().join("offline-bundle");
-    let reg = InFlightRegistry::default();
     let outcome = install_acp_binary_deduped_with_host(
         &reg,
         &ManagedArtifactSource::OfflineBundle {
@@ -291,6 +291,7 @@ fn status_and_offline_install_use_musl_cache_slot_without_glibc_cross_contaminat
         None,
         "claude",
         linux_host("x64", true),
+        None,
         &|_| {},
     );
     assert!(!outcome.success);
@@ -324,7 +325,7 @@ fn status_and_offline_install_use_musl_cache_slot_without_glibc_cross_contaminat
     .unwrap();
 
     let musl_installed =
-        query_acp_binary_status_with_host(&install_root, "claude", linux_host("x64", true));
+        query_acp_binary_status_with_host(&reg, &install_root, "claude", linux_host("x64", true));
     assert_eq!(musl_installed.status, "installed");
     assert_eq!(
         musl_installed.platform_arch.as_deref(),
@@ -344,6 +345,7 @@ fn status_and_offline_install_use_musl_cache_slot_without_glibc_cross_contaminat
         None,
         "claude",
         linux_host("riscv64", true),
+        None,
         &|ev| events.lock().expect("events lock").push(ev),
     );
     assert!(!unsupported_out.success);
@@ -351,4 +353,582 @@ fn status_and_offline_install_use_musl_cache_slot_without_glibc_cross_contaminat
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status, "unsupported-platform");
     assert_eq!(events[0].platform_arch.as_deref(), Some("linux-riscv64"));
+}
+
+#[test]
+fn managed_runtime_update_tracks_available_in_flight_failed_and_preserves_installed_fallback() {
+    let manifest: MultiPlatformManifest =
+        serde_json::from_str(CLAUDE_MANIFEST_JSON).expect("parse claude manifest");
+    let host = linux_host("x64", false);
+    let temp = tempfile::tempdir().expect("tempdir");
+    let install_root = temp.path().join("agent-binaries");
+    let reg = InFlightRegistry::default();
+
+    // 1. Not installed -> runtime_update is available for target version.
+    let missing = query_acp_binary_status_with_host(&reg, &install_root, "claude", host);
+    assert_eq!(missing.status, "not-installed");
+    let ru = missing
+        .runtime_update
+        .expect("not-installed reports runtime_update");
+    assert_eq!(ru.target_version, manifest.version);
+    assert_eq!(ru.phase, "available");
+    assert_eq!(ru.percent, None);
+
+    // 2. Seed an older reusable version: installed stays on the old version, update is available.
+    let old_version = "0.0.1-prev";
+    let old_dir = install_root
+        .join("claude-code")
+        .join(old_version)
+        .join("linux-x64");
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::write(old_dir.join("claude"), b"old-claude-bin").unwrap();
+    fs::write(old_dir.join(COMPLETE_MARKER), b"").unwrap();
+    fs::write(
+        old_dir.join("metadata.json"),
+        serde_json::to_vec(&InstallMetadataV1 {
+            schema_version: 1,
+            runtime_name: "claude-code".to_string(),
+            runtime_version: old_version.to_string(),
+            platform_arch: "linux-x64".to_string(),
+            command: "claude".to_string(),
+            min_node_version: None,
+            archive_sha256: "0".repeat(64),
+            archive_size: 14,
+            installed_at: "2026-01-01T00:00:00Z".to_string(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let with_old = query_acp_binary_status_with_host(&reg, &install_root, "claude", host);
+    assert_eq!(with_old.status, "installed");
+    assert_eq!(with_old.version.as_deref(), Some(old_version));
+    let old_cmd = old_dir.join("claude").to_string_lossy().into_owned();
+    assert_eq!(with_old.command.as_deref(), Some(old_cmd.as_str()));
+    let ru = with_old
+        .runtime_update
+        .expect("outdated installed reports runtime_update");
+    assert_eq!(ru.target_version, manifest.version);
+    assert_eq!(ru.phase, "available");
+
+    // 3. Failed install leaves the installed old version working and reports phase = "failed".
+    let failed = install_acp_binary_deduped_with_host(
+        &reg,
+        &ManagedArtifactSource::OfflineBundle {
+            bundle_dir: temp.path().join("missing-bundle"),
+        },
+        &install_root,
+        None,
+        "claude",
+        host,
+        None,
+        &|_| {},
+    );
+    assert!(!failed.success);
+    assert!(old_dir.join("claude").exists());
+
+    let after_fail = query_acp_binary_status_with_host(&reg, &install_root, "claude", host);
+    assert_eq!(after_fail.status, "installed");
+    assert_eq!(after_fail.version.as_deref(), Some(old_version));
+    assert_eq!(after_fail.command.as_deref(), Some(old_cmd.as_str()));
+    let ru = after_fail
+        .runtime_update
+        .expect("failed install keeps runtime_update");
+    assert_eq!(ru.target_version, manifest.version);
+    assert_eq!(ru.phase, "failed");
+
+    // 4. Active in-flight update reports live phase and percent.
+    let key = format!("claude-code:{}:linux-x64", manifest.version);
+    let slot = Arc::new((
+        Mutex::new(InFlightState {
+            done: false,
+            outcome: None,
+            listeners: Vec::new(),
+            phase: "downloading".to_string(),
+            percent: Some(42),
+        }),
+        Condvar::new(),
+    ));
+    reg.entries
+        .lock()
+        .expect("entries")
+        .insert(key.clone(), slot);
+    let in_flight = query_acp_binary_status_with_host(&reg, &install_root, "claude", host);
+    assert_eq!(in_flight.status, "installed");
+    assert_eq!(in_flight.version.as_deref(), Some(old_version));
+    let ru = in_flight
+        .runtime_update
+        .expect("in-flight update reports runtime_update");
+    assert_eq!(ru.target_version, manifest.version);
+    assert_eq!(ru.phase, "downloading");
+    assert_eq!(ru.percent, Some(42));
+    reg.entries.lock().expect("entries").remove(&key);
+
+    // 5. Once current target version is installed, runtime_update is None.
+    let entry = manifest
+        .artifacts
+        .get("linux-x64")
+        .expect("linux-x64 entry");
+    let cur_dir = install_root
+        .join("claude-code")
+        .join(&manifest.version)
+        .join("linux-x64");
+    fs::create_dir_all(&cur_dir).unwrap();
+    fs::write(cur_dir.join("claude"), b"new-claude-bin").unwrap();
+    fs::write(cur_dir.join(COMPLETE_MARKER), b"").unwrap();
+    fs::write(
+        cur_dir.join("metadata.json"),
+        serde_json::to_vec(&InstallMetadataV1 {
+            schema_version: 1,
+            runtime_name: "claude-code".to_string(),
+            runtime_version: manifest.version.clone(),
+            platform_arch: "linux-x64".to_string(),
+            command: "claude".to_string(),
+            min_node_version: None,
+            archive_sha256: entry.sha256.clone(),
+            archive_size: entry.size,
+            installed_at: "2026-01-02T00:00:00Z".to_string(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let up_to_date = query_acp_binary_status_with_host(&reg, &install_root, "claude", host);
+    assert_eq!(up_to_date.status, "installed");
+    assert_eq!(
+        up_to_date.version.as_deref(),
+        Some(manifest.version.as_str())
+    );
+    assert_eq!(up_to_date.runtime_update, None);
+
+    // 6. Unsupported platform has no runtime_update.
+    let unsupported = query_acp_binary_status_with_host(
+        &reg,
+        &install_root,
+        "claude",
+        linux_host("riscv64", true),
+    );
+    assert_eq!(unsupported.status, "unsupported-platform");
+    assert_eq!(unsupported.runtime_update, None);
+}
+
+fn seed_claude_install(
+    install_root: &Path,
+    version: &str,
+    platform_arch: &str,
+    installed_at: &str,
+    sha256: &str,
+    size: u64,
+) -> PathBuf {
+    let dir = install_root
+        .join("claude-code")
+        .join(version)
+        .join(platform_arch);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("claude"), b"bin").unwrap();
+    fs::write(dir.join(COMPLETE_MARKER), b"").unwrap();
+    fs::write(
+        dir.join("metadata.json"),
+        serde_json::to_vec(&InstallMetadataV1 {
+            schema_version: 1,
+            runtime_name: "claude-code".to_string(),
+            runtime_version: version.to_string(),
+            platform_arch: platform_arch.to_string(),
+            command: "claude".to_string(),
+            min_node_version: None,
+            archive_sha256: sha256.to_string(),
+            archive_size: size,
+            installed_at: installed_at.to_string(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn list_available_updates_returns_only_installed_stale_runtimes() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_root = temp.path().join("runtimes");
+    let host = linux_host("x64", false);
+
+    // Nothing installed -> no updates.
+    assert!(list_available_updates_with_host(&install_root, host).is_empty());
+
+    // Install an older claude-code version -> reported as available update.
+    let manifest: MultiPlatformManifest = serde_json::from_str(CLAUDE_MANIFEST_JSON).unwrap();
+    let entry = &manifest.artifacts["linux-x64"];
+    seed_claude_install(
+        &install_root,
+        "0.0.1-old",
+        "linux-x64",
+        "2026-01-01T00:00:00Z",
+        "0000000000000000000000000000000000000000000000000000000000000001",
+        3,
+    );
+    let updates = list_available_updates_with_host(&install_root, host);
+    assert_eq!(
+        updates,
+        vec![("claude-code".to_string(), manifest.version.clone())]
+    );
+
+    // Once target version is installed -> no longer listed.
+    seed_claude_install(
+        &install_root,
+        &manifest.version,
+        "linux-x64",
+        "2026-01-02T00:00:00Z",
+        &entry.sha256,
+        entry.size,
+    );
+    assert!(list_available_updates_with_host(&install_root, host).is_empty());
+}
+
+#[test]
+fn prune_superseded_versions_keeps_target_fallback_repair_and_corrupt_dirs() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_root = temp.path().join("runtimes");
+    let host = linux_host("x64", false);
+    let manifest: MultiPlatformManifest = serde_json::from_str(CLAUDE_MANIFEST_JSON).unwrap();
+    let entry = &manifest.artifacts["linux-x64"];
+
+    // Target (current), newest previous (fallback), and an older superseded version.
+    seed_claude_install(
+        &install_root,
+        &manifest.version,
+        "linux-x64",
+        "2026-01-03T00:00:00Z",
+        &entry.sha256,
+        entry.size,
+    );
+    seed_claude_install(
+        &install_root,
+        "0.0.2-prev",
+        "linux-x64",
+        "2026-01-02T00:00:00Z",
+        "0000000000000000000000000000000000000000000000000000000000000002",
+        3,
+    );
+    seed_claude_install(
+        &install_root,
+        "0.0.1-oldest",
+        "linux-x64",
+        "2026-01-01T00:00:00Z",
+        "0000000000000000000000000000000000000000000000000000000000000001",
+        3,
+    );
+
+    // A version dir containing a `.gen-*` repair tree must not be pruned.
+    let repair_ver = install_root.join("claude-code").join("0.0.0-repair");
+    fs::create_dir_all(repair_ver.join("linux-x64.gen-abc")).unwrap();
+
+    // A corrupt/unreadable version dir without valid metadata must not be pruned.
+    let corrupt_ver = install_root.join("claude-code").join("0.0.0-corrupt");
+    fs::create_dir_all(corrupt_ver.join("linux-x64")).unwrap();
+    fs::write(corrupt_ver.join("linux-x64").join("metadata.json"), b"{").unwrap();
+
+    prune_superseded_versions_with_host(&install_root, "claude-code", host);
+
+    let root = install_root.join("claude-code");
+    assert!(root.join(&manifest.version).exists(), "target must remain");
+    assert!(
+        root.join("0.0.2-prev").exists(),
+        "most-recent fallback must remain to protect running sessions"
+    );
+    assert!(
+        !root.join("0.0.1-oldest").exists(),
+        "older superseded valid version must be pruned"
+    );
+    assert!(repair_ver.exists(), "repair tree must not be pruned");
+    assert!(corrupt_ver.exists(), "corrupt dir must not be pruned");
+}
+
+#[test]
+fn install_cancellable_aborts_immediately_when_cancelled_and_preserves_existing() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_root = temp.path().join("runtimes");
+    let host = linux_host("x64", false);
+    seed_claude_install(
+        &install_root,
+        "0.0.1-old",
+        "linux-x64",
+        "2026-01-01T00:00:00Z",
+        "0000000000000000000000000000000000000000000000000000000000000001",
+        3,
+    );
+
+    let reg = InFlightRegistry::default();
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let outcome = install_acp_binary_deduped_with_host(
+        &reg,
+        &ManagedArtifactSource::Disabled,
+        &install_root,
+        None,
+        "claude-code",
+        host,
+        Some(&cancel),
+        &|_| {},
+    );
+    assert!(!outcome.success);
+    assert!(
+        install_root.join("claude-code").join("0.0.1-old").exists(),
+        "existing installation must remain intact after cancelled update"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn detect_node_version_for_env_uses_login_shell_path_when_system_path_lacks_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let empty_sys_bin = temp.path().join("sys-bin");
+    let shell_bin = temp.path().join("shell-bin");
+    fs::create_dir_all(&empty_sys_bin).unwrap();
+    fs::create_dir_all(&shell_bin).unwrap();
+
+    let fake_node = shell_bin.join("node");
+    write_executable_script(&fake_node, "echo v22.19.0");
+
+    let mut base_env = BTreeMap::new();
+    base_env.insert("PATH".to_string(), empty_sys_bin.display().to_string());
+
+    // System PATH without node returns None (and does not poison later calls).
+    assert_eq!(detect_node_version_for_env(&base_env, None), None);
+
+    // Login-shell PATH with a new enough node resolves its version.
+    let mut shell_env = BTreeMap::new();
+    shell_env.insert("PATH".to_string(), shell_bin.display().to_string());
+    assert_eq!(
+        detect_node_version_for_env(&base_env, Some(&shell_env)),
+        Some("22.19.0".to_string())
+    );
+}
+
+#[cfg(unix)]
+fn write_executable_script(path: &Path, body: &str) {
+    // Write and chmod inside a waited-on child so the test process never holds
+    // a writable fd that a parallel fork() could inherit and trigger ETXTBSY on Linux.
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "PATH=/usr/bin:/bin:$PATH; cat > \"$1.tmp\" && chmod 0755 \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\"",
+            "sh",
+        ])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn script writer");
+    {
+        let mut stdin = child.stdin.take().expect("script writer stdin");
+        stdin
+            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .expect("write script body");
+    }
+    let output = child.wait_with_output().expect("wait script writer");
+    assert!(
+        output.status.success(),
+        "script writer failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+fn shim_path_with_system_bins(shim_bin: &Path) -> String {
+    format!("{}:/usr/bin:/bin", shim_bin.display())
+}
+
+#[cfg(unix)]
+fn read_pid_file(pid_file: &Path, label: &str) -> u32 {
+    fs::read_to_string(pid_file)
+        .unwrap_or_else(|e| panic!("read {label} pid file {}: {e}", pid_file.display()))
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("parse {label} pid from {}: {e}", pid_file.display()))
+}
+
+#[cfg(unix)]
+fn assert_pid_reaped_immediately(pid: u32, label: &str) {
+    let raw_pid = rustix::process::Pid::from_raw(i32::try_from(pid).expect("pid fits i32"))
+        .expect("non-zero pid");
+    assert_eq!(
+        rustix::process::test_kill_process(raw_pid),
+        Err(rustix::io::Errno::SRCH),
+        "{label} child {pid} must be killed and reaped (no zombie)"
+    );
+}
+
+#[cfg(unix)]
+fn assert_pid_and_pgid_gone_bounded(pgid: u32, extra_pid: Option<u32>) {
+    let extra_raw = extra_pid
+        .map(|p| rustix::process::Pid::from_raw(i32::try_from(p).expect("pid fits i32")).unwrap());
+    let mut pgid_dead = false;
+    let mut extra_dead = extra_raw.is_none();
+    for _ in 0..100 {
+        pgid_dead = !crate::session::process::pgid_alive(pgid);
+        extra_dead = match extra_raw {
+            Some(raw) => rustix::process::test_kill_process(raw) == Err(rustix::io::Errno::SRCH),
+            None => true,
+        };
+        if pgid_dead && extra_dead {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        pgid_dead,
+        "timed-out node probe process group {pgid} must have no surviving grandchildren"
+    );
+    if let Some(pid) = extra_pid {
+        assert!(
+            extra_dead,
+            "timed-out node probe grandchild {pid} must be killed"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn detect_node_version_for_env_times_out_and_reaps_hanging_node_shim() {
+    let temp = tempfile::tempdir().unwrap();
+    let shim_bin = temp.path().join("shim-bin");
+    fs::create_dir_all(&shim_bin).unwrap();
+    let pid_file = temp.path().join("hang.pid");
+    let fake_node = shim_bin.join("node");
+    write_executable_script(
+        &fake_node,
+        &format!("printf '%s\\n' \"$$\" > '{}'\nsleep 60", pid_file.display()),
+    );
+
+    let mut base_env = BTreeMap::new();
+    base_env.insert("PATH".to_string(), shim_path_with_system_bins(&shim_bin));
+
+    let started = std::time::Instant::now();
+    let result = detect_node_version_for_env_with_timeout_and_ready_file(
+        &base_env,
+        None,
+        Duration::from_millis(300),
+        Some(&pid_file),
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(result, None);
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "expected real timeout (not early exit): {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "hanging node probe took too long: {elapsed:?}"
+    );
+    let pid = read_pid_file(&pid_file, "hanging node shim");
+    assert_pid_reaped_immediately(pid, "hanging node shim");
+    assert_pid_and_pgid_gone_bounded(pid, None);
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn detect_node_version_for_env_reaps_shim_that_closes_stdout_without_exiting() {
+    let temp = tempfile::tempdir().unwrap();
+    let shim_bin = temp.path().join("shim-bin");
+    fs::create_dir_all(&shim_bin).unwrap();
+    let pid_file = temp.path().join("closed.pid");
+    let fake_node = shim_bin.join("node");
+    write_executable_script(
+        &fake_node,
+        &format!(
+            "printf '%s\\n' \"$$\" > '{}'\nexec >/dev/null\nsleep 60",
+            pid_file.display()
+        ),
+    );
+
+    let mut base_env = BTreeMap::new();
+    base_env.insert("PATH".to_string(), shim_path_with_system_bins(&shim_bin));
+
+    let started = std::time::Instant::now();
+    let result = detect_node_version_for_env_with_timeout(&base_env, None, Duration::from_secs(10));
+    let elapsed = started.elapsed();
+
+    assert_eq!(result, None);
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "expected exit-grace timeout (not early exit): {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "closed-stdout shim waited past exit grace: {elapsed:?}"
+    );
+    let pid = read_pid_file(&pid_file, "closed-stdout node shim");
+    assert_pid_reaped_immediately(pid, "closed-stdout node shim");
+    assert_pid_and_pgid_gone_bounded(pid, None);
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn detect_node_version_for_env_times_out_and_kills_grandchild_holding_stdout_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let shim_bin = temp.path().join("shim-bin");
+    fs::create_dir_all(&shim_bin).unwrap();
+    let parent_pid_file = temp.path().join("parent.pid");
+    let grandchild_pid_file = temp.path().join("grandchild.pid");
+    let fake_node = shim_bin.join("node");
+    write_executable_script(
+        &fake_node,
+        &format!(
+            "printf '%s\\n' \"$$\" > '{}'\nsleep 60 &\nprintf '%s\\n' \"$!\" > '{}'\nprintf 'v24.22.1\\n'\nexit 0",
+            parent_pid_file.display(),
+            grandchild_pid_file.display()
+        ),
+    );
+
+    let mut base_env = BTreeMap::new();
+    base_env.insert("PATH".to_string(), shim_path_with_system_bins(&shim_bin));
+
+    let started = std::time::Instant::now();
+    let result = detect_node_version_for_env_with_timeout_and_ready_file(
+        &base_env,
+        None,
+        Duration::from_millis(300),
+        Some(&grandchild_pid_file),
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(result, None);
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "expected reader to block on grandchild stdout until timeout: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "grandchild-holding-stdout probe hung past timeout: {elapsed:?}"
+    );
+    let parent_pid = read_pid_file(&parent_pid_file, "exited parent shim");
+    let grandchild_pid = read_pid_file(&grandchild_pid_file, "grandchild sleep");
+    assert_pid_reaped_immediately(parent_pid, "exited parent shim");
+    assert_pid_and_pgid_gone_bounded(parent_pid, Some(grandchild_pid));
+}
+
+#[cfg(unix)]
+#[test]
+fn detect_node_version_for_env_returns_parsed_semver_for_fast_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let shim_bin = temp.path().join("shim-bin");
+    fs::create_dir_all(&shim_bin).unwrap();
+    let fake_node = shim_bin.join("node");
+    write_executable_script(&fake_node, "echo v24.22.1");
+
+    let mut base_env = BTreeMap::new();
+    base_env.insert("PATH".to_string(), shim_bin.display().to_string());
+
+    assert_eq!(
+        detect_node_version_for_env(&base_env, None),
+        Some("24.22.1".to_string())
+    );
+    assert_eq!(parse_semver_triple("24.22.1"), Some((24, 22, 1)));
+
+    write_executable_script(&fake_node, "exit 1");
+    assert_eq!(detect_node_version_for_env(&base_env, None), None);
 }

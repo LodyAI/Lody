@@ -73,19 +73,29 @@ function renderPlainTrigger(
   props: AnyProps & { render?: RenderProp },
   ref: React.Ref<HTMLElement>,
   defaultTag: 'button' | 'div',
-  extra?: AnyProps
+  extra?: AnyProps,
+  afterClick?: (event: React.MouseEvent<HTMLElement>) => void
 ): React.ReactElement {
   const { render, ...rest } = props;
-  const own: AnyProps = { ...extra, ...rest, ref };
+  const own: AnyProps = { ...rest, ref };
   for (const key of TRIGGER_ONLY_PROPS) delete own[key];
   if (typeof own.className === 'function') own.className = own.className(CLOSED_STATE);
   if (typeof own.style === 'function') own.style = own.style(CLOSED_STATE);
-  if (typeof render === 'function') return render(own, CLOSED_STATE);
+  if (typeof render === 'function') {
+    const merged: AnyProps = { ...extra, ...own };
+    if (afterClick) merged.onClick = composeHandlers(merged.onClick, afterClick);
+    return render(merged, CLOSED_STATE);
+  }
   if (React.isValidElement<AnyProps>(render)) {
-    return React.cloneElement(render, mergeTriggerProps(render.props, own));
+    // Keep `extra` below `render.props` to match Base UI's armed prop precedence.
+    const merged = mergeTriggerProps({ ...extra, ...render.props }, own);
+    if (afterClick) merged.onClick = composeHandlers(merged.onClick, afterClick);
+    return React.cloneElement(render, merged);
   }
   const Tag = defaultTag;
-  return defaultTag === 'button' ? <Tag type="button" {...own} /> : <Tag {...own} />;
+  const merged: AnyProps = { ...extra, ...own };
+  if (afterClick) merged.onClick = composeHandlers(merged.onClick, afterClick);
+  return defaultTag === 'button' ? <Tag type="button" {...merged} /> : <Tag {...merged} />;
 }
 
 /** A root opened by its owner rather than an interaction mounts for real. */
@@ -93,23 +103,69 @@ function isOwnerOpened(props: AnyProps): boolean {
   return props.open === true || props.defaultOpen === true;
 }
 
+/**
+ * Lets an unarmed click-opened trigger (`Popover.Trigger`, `Menu.Trigger`)
+ * forward its first click to its enclosing root so a press without prior hover
+ * opens the overlay on the first click rather than swallowing it.
+ */
+const ArmedOpenContext = React.createContext<(() => void) | null>(null);
+
 // Each wrapper keeps the exact type of the part it wraps.
 // oxlint-disable-next-line typescript/no-explicit-any
 type AnyComponent = React.ComponentType<any>;
 
-function armedRoot<C extends AnyComponent>(Ui: C, name: string): C {
+function armedRoot<C extends AnyComponent>(
+  Ui: C,
+  name: string,
+  options?: { openOnUnarmedClick?: boolean }
+): C {
   const UiRoot = Ui as React.ComponentType<AnyProps>;
+  const openOnUnarmedClick = Boolean(options?.openOnUnarmedClick);
+
   function ArmedRoot(props: AnyProps & { children?: React.ReactNode }) {
     const armed = useInteractionArmed();
-    if (armed) return <UiRoot {...props} />;
-    if (isOwnerOpened(props)) {
+    const [openedWhileUnarmed, setOpenedWhileUnarmed] = React.useState(false);
+    const mountedInProviderRef = React.useRef(false);
+    const propsRef = React.useRef(props);
+    propsRef.current = props;
+
+    const requestOpen = React.useCallback(() => {
+      const current = propsRef.current;
+      if (current.disabled) return;
+      if (current.open !== undefined) {
+        if (!current.open && typeof current.onOpenChange === 'function') {
+          (current.onOpenChange as (open: boolean) => void)(true);
+        }
+        return;
+      }
+      setOpenedWhileUnarmed(true);
+    }, []);
+
+    const shouldMount = armed || isOwnerOpened(props) || openedWhileUnarmed;
+    if (!shouldMount) {
+      mountedInProviderRef.current = false;
+      return openOnUnarmedClick ? (
+        <ArmedOpenContext.Provider value={requestOpen}>{props.children}</ArmedOpenContext.Provider>
+      ) : (
+        <>{props.children}</>
+      );
+    }
+
+    const rootProps =
+      openedWhileUnarmed && props.open === undefined ? { ...props, defaultOpen: true } : props;
+
+    // Once mounted through the unarmed-open wrapper, keep that wrapper shape
+    // after the row arms so `UiRoot` never unmounts and closes the overlay.
+    if (!armed || mountedInProviderRef.current) {
+      mountedInProviderRef.current = true;
       return (
         <InteractionArmedProvider value>
-          <UiRoot {...props} />
+          <UiRoot {...rootProps} />
         </InteractionArmedProvider>
       );
     }
-    return <>{props.children}</>;
+
+    return <UiRoot {...rootProps} />;
   }
   ArmedRoot.displayName = `Armed${name}`;
   return ArmedRoot as unknown as C;
@@ -130,13 +186,24 @@ function armedTrigger<C extends AnyComponent>(
   Ui: C,
   name: string,
   defaultTag: 'button' | 'div',
-  extra?: AnyProps
+  extra?: AnyProps,
+  options?: { openOnUnarmedClick?: boolean }
 ): C {
   const UiTrigger = Ui as React.ComponentType<AnyProps>;
+  const openOnUnarmedClick = Boolean(options?.openOnUnarmedClick);
+
   const ArmedTrigger = React.forwardRef<HTMLElement, AnyProps>((props, ref) => {
     const armed = useInteractionArmed();
+    const requestOpen = React.useContext(ArmedOpenContext);
     if (armed) return <UiTrigger {...props} ref={ref} />;
-    return renderPlainTrigger(props, ref, defaultTag, extra);
+    const handleUnarmedClick =
+      openOnUnarmedClick && requestOpen
+        ? (event: React.MouseEvent<HTMLElement>) => {
+            if (event.defaultPrevented || props.disabled) return;
+            requestOpen();
+          }
+        : undefined;
+    return renderPlainTrigger(props, ref, defaultTag, extra, handleUnarmedClick);
   });
   ArmedTrigger.displayName = `Armed${name}`;
   return ArmedTrigger as unknown as C;
@@ -152,14 +219,22 @@ export const Tooltip = {
   ...UiTooltip,
   Provider: ArmedTooltipProvider,
   Root: armedRoot(UiTooltip.Root, 'TooltipRoot'),
-  Trigger: armedTrigger(UiTooltip.Trigger, 'TooltipTrigger', 'button'),
+  Trigger: armedTrigger(UiTooltip.Trigger, 'TooltipTrigger', 'button', {
+    'data-armed-tooltip-trigger': '',
+  }),
   Content: armedContent(UiTooltip.Content, 'TooltipContent'),
 };
 
 export const Popover = {
   ...UiPopover,
-  Root: armedRoot(UiPopover.Root, 'PopoverRoot'),
-  Trigger: armedTrigger(UiPopover.Trigger, 'PopoverTrigger', 'button'),
+  Root: armedRoot(UiPopover.Root, 'PopoverRoot', { openOnUnarmedClick: true }),
+  Trigger: armedTrigger(
+    UiPopover.Trigger,
+    'PopoverTrigger',
+    'button',
+    { 'data-popup-trigger': '' },
+    { openOnUnarmedClick: true }
+  ),
   Content: armedContent(UiPopover.Content, 'PopoverContent'),
 };
 
@@ -291,6 +366,8 @@ const LazyContextMenuTrigger = React.forwardRef<
     (event: React.MouseEvent<HTMLElement>) => {
       onContextMenu?.(event);
       if (event.defaultPrevented || !ctx || ctx.disabled) return;
+      // Ignore synthetic events bubbling out of portalled descendants (e.g. an open dropdown menu).
+      if (event.target instanceof Node && !event.currentTarget.contains(event.target)) return;
       event.preventDefault();
       ctx.openAt(event.clientX, event.clientY);
     },
@@ -335,7 +412,13 @@ export const ContextMenu = {
 
 export const Menu = {
   ...UiMenu,
-  Root: armedRoot(UiMenu.Root, 'MenuRoot'),
-  Trigger: armedTrigger(UiMenu.Trigger, 'MenuTrigger', 'button'),
+  Root: armedRoot(UiMenu.Root, 'MenuRoot', { openOnUnarmedClick: true }),
+  Trigger: armedTrigger(
+    UiMenu.Trigger,
+    'MenuTrigger',
+    'button',
+    { 'data-popup-trigger': '' },
+    { openOnUnarmedClick: true }
+  ),
   Content: armedContent(UiMenu.Content, 'MenuContent'),
 };

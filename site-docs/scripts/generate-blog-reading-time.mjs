@@ -1,7 +1,7 @@
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SITE_LOCALES } from './site-paths.mjs';
+import { listMdxFiles, SITE_LOCALES, slugFromMdxFile } from './site-paths.mjs';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outFile = path.join(packageRoot, 'lib', 'blog-reading-time.generated.ts');
@@ -43,12 +43,8 @@ const table = {};
 for (const locale of SITE_LOCALES) {
   const dir = path.join(packageRoot, 'content', 'blog', locale);
   table[locale] = {};
-  if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
-
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isFile() || !entry.name.endsWith('.mdx')) continue;
-    const slug = entry.name.slice(0, -4);
-    table[locale][slug] = readingMinutes(readFileSync(path.join(dir, entry.name), 'utf8'));
+  for (const file of listMdxFiles(dir)) {
+    table[locale][slugFromMdxFile(file, dir)] = readingMinutes(readFileSync(file, 'utf8'));
   }
 }
 

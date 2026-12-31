@@ -113,7 +113,7 @@ production. CLI owns registry/token Scopes; workspace token users share one kern
 
 ## Device resources use `machine-monitor.ts`
 
-Local renderer observer/snapshot state crosses protocol-v6 `machine-monitor` frames
+Local renderer observer/snapshot state crosses protocol-v7 `machine-monitor` frames
 and MUST sample without a cloud transport. Cloud observers/snapshots attach only after
 the authorized remote bridge attaches, and detach on offline/revocation. Sampling is
 observer-lease driven; never start OS probes permanently or persist snapshots.

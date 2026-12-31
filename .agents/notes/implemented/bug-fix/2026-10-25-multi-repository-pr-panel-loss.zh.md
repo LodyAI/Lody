@@ -57,7 +57,7 @@ workspace 删除、旧调用、首次生命周期初始化、过期轮询、真�
 不收录用户记录、日志或对话，不宣称已部署生产或验证重新构建的已安装桌面端。
 
 保留现有轮询生命周期和已发布的 Promise Repo 边界，不新增 Effect 服务、恢复 owner、
-时钟循环或迁移单元。本记录补充[多仓库设计](../../proposed/architecture/2026-10-16-multi-repo-projects.md)，
+时钟循环或迁移单元。本记录补充[多仓库设计](../architecture/2026-10-16-multi-repo-projects.md)，
 不改变其更广的 Project/worktree 契约。
 
 ## 终态 discovery 的重新激活

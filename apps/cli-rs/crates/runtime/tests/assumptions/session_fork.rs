@@ -6,7 +6,8 @@ use super::*;
 use lody_app::ApplicationService as _;
 use lody_engine::{FlockProjectStore, LoroEngineHub, RepoEngineClient};
 use lody_ports::{
-    AcpForkRequest, AcpInboundEvent, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation,
+    AcpForkRequest, AcpInboundEvent, AcpProtocolVersion, AgentHistoryListQuery, AgentHistoryReplay,
+    AgentHistorySession, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation,
     SessionForkDisposition, SessionForkErrorCode, SessionForkResponse, SessionForkSpec,
 };
 use lody_worktree::GitWorktreeManager;
@@ -14,7 +15,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::process::Command;
 
-const MID: &str = "m-fork";
+pub(super) const MID: &str = "m-fork";
 const SOURCE_ADAPTER_TURN: &str = "adapter-turn-src-1";
 
 struct NoArtifacts;
@@ -46,15 +47,31 @@ impl ArtifactRegistryPort for NoArtifacts {
 }
 
 #[derive(Default)]
-struct ForkAcpState {
+pub(super) struct ForkAcpState {
     /// `(fork request, cwd)` for every native `session/fork` launch.
-    forks: Mutex<Vec<(AcpForkRequest, PathBuf)>>,
-    fresh_launches: AtomicUsize,
+    pub(super) forks: Mutex<Vec<(AcpForkRequest, PathBuf)>>,
+    pub(super) launched_mcp_names: Mutex<Vec<Vec<String>>>,
+    pub(super) fresh_launches: AtomicUsize,
+    /// Every prompt as `(ACP session id, text)`.
+    pub(super) prompts: Mutex<Vec<(String, String)>>,
+    pub(super) terminated: Mutex<Vec<String>>,
+    /// While set, a prompt is accepted and never finishes.
+    pub(super) hold_prompts: std::sync::atomic::AtomicBool,
+    pub(super) fail_forks: std::sync::atomic::AtomicBool,
+    /// Holds the next agent interrupt, so a stop stays in progress until released.
+    pub(super) cancel_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// Conversations the agent held before Lody knew it.
+    pub(super) history: Mutex<Vec<(AgentHistorySession, Vec<Value>)>>,
+    /// When set, the next prompt emits a permission request `(request_id, tool_call_id)`
+    /// and waits for `reply_permission` before finishing.
+    pub(super) permission_prompts: Mutex<std::collections::VecDeque<(String, String)>>,
+    pub(super) permission_replies: Mutex<Vec<PermissionDecision>>,
 }
 
 struct ForkAcpSession {
     acp_sid: String,
     sink: Arc<dyn AcpEventSink>,
+    state: Arc<ForkAcpState>,
 }
 
 impl AcpSessionPort for ForkAcpSession {
@@ -62,6 +79,37 @@ impl AcpSessionPort for ForkAcpSession {
         &self.acp_sid
     }
     fn send_prompt(&self, prompt: &str) -> PortResult<()> {
+        self.state
+            .prompts
+            .lock()
+            .expect("prompts")
+            .push((self.acp_sid.clone(), prompt.to_string()));
+        if self.state.hold_prompts.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if let Some((request_id, tool_call_id)) = self
+            .state
+            .permission_prompts
+            .lock()
+            .expect("permission_prompts")
+            .pop_front()
+        {
+            let sink = Arc::clone(&self.sink);
+            tokio::spawn(async move {
+                sink.on_acp_event(AcpInboundEvent::PermissionRequest {
+                    request_id,
+                    tool_call_id,
+                    title: "Run shell command".to_string(),
+                    options: vec![json!({
+                        "optionId": "allow_once",
+                        "name": "Allow once",
+                        "kind": "allow_once",
+                    })],
+                    meta: None,
+                });
+            });
+            return Ok(());
+        }
         let sink = Arc::clone(&self.sink);
         let reply = format!("ok:{prompt}");
         tokio::spawn(async move {
@@ -75,13 +123,39 @@ impl AcpSessionPort for ForkAcpSession {
     fn steer(&self, _prompt: &str) -> PortResult<SteerVerdict> {
         Ok(SteerVerdict::Applied)
     }
-    fn reply_permission(&self, _decision: &PermissionDecision) -> PortResult<()> {
+    fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()> {
+        self.state
+            .permission_replies
+            .lock()
+            .expect("permission_replies")
+            .push(decision.clone());
+        let sink = Arc::clone(&self.sink);
+        tokio::spawn(async move {
+            sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                text: "permission-accepted".to_string(),
+            });
+            sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".to_string(),
+            });
+        });
         Ok(())
     }
     fn cancel_turn(&self) -> PortResult<()> {
+        let gate = self.state.cancel_gate.lock().expect("cancel gate").take();
+        if let Some(gate) = gate {
+            assert!(gate.recv().is_ok());
+        }
         Ok(())
     }
+    fn process_id(&self) -> Option<u32> {
+        Some(std::process::id())
+    }
     fn terminate(&self) -> PortResult<()> {
+        self.state
+            .terminated
+            .lock()
+            .expect("terminated")
+            .push(self.acp_sid.clone());
         Ok(())
     }
     fn last_adapter_turn_id(&self) -> Option<String> {
@@ -102,6 +176,11 @@ impl AcpLauncherPort for ForkAcpLauncher {
         spec: &AcpSpawnSpec,
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
+        self.state
+            .launched_mcp_names
+            .lock()
+            .expect("mcp names")
+            .push(spec.mcp_mounts.iter().map(|m| m.name.clone()).collect());
         let n = self.state.fresh_launches.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(ForkAcpSession {
             acp_sid: spec
@@ -109,7 +188,32 @@ impl AcpLauncherPort for ForkAcpLauncher {
                 .clone()
                 .unwrap_or_else(|| format!("acp-src-{n}")),
             sink,
+            state: Arc::clone(&self.state),
         }))
+    }
+    fn list_history_sessions(
+        &self,
+        _spec: &AcpSpawnSpec,
+        _query: &AgentHistoryListQuery,
+    ) -> PortResult<Vec<AgentHistorySession>> {
+        let history = self.state.history.lock().expect("history");
+        Ok(history.iter().map(|(info, _)| info.clone()).collect())
+    }
+    fn read_history_session(
+        &self,
+        _spec: &AcpSpawnSpec,
+        session_id: &str,
+    ) -> PortResult<AgentHistoryReplay> {
+        let history = self.state.history.lock().expect("history");
+        let (_, updates) = history
+            .iter()
+            .find(|(info, _)| info.session_id == session_id)
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "no such conversation"))?;
+        Ok(AgentHistoryReplay {
+            protocol_version: AcpProtocolVersion::V1,
+            updates: updates.clone(),
+            config_options: None,
+        })
     }
     fn launch_session_fork(
         &self,
@@ -117,11 +221,20 @@ impl AcpLauncherPort for ForkAcpLauncher {
         fork: &AcpForkRequest,
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
+        self.state
+            .launched_mcp_names
+            .lock()
+            .expect("mcp names")
+            .push(spec.mcp_mounts.iter().map(|m| m.name.clone()).collect());
         let mut forks = self.state.forks.lock().expect("forks");
         forks.push((fork.clone(), spec.cwd.clone()));
+        if self.state.fail_forks.load(Ordering::SeqCst) {
+            return Err(PortError::new(PortErrorKind::Internal, "fork refused"));
+        }
         Ok(Box::new(ForkAcpSession {
             acp_sid: format!("acp-fork-{}", forks.len()),
             sink,
+            state: Arc::clone(&self.state),
         }))
     }
 }
@@ -145,18 +258,26 @@ fn init_repo(dir: &Path) {
     run_git(dir, &["commit", "-m", "init"]);
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     _temp: tempfile::TempDir,
-    hub: Arc<LoroEngineHub>,
-    runtime: DaemonRuntime,
-    acp: Arc<ForkAcpState>,
+    pub(super) hub: Arc<LoroEngineHub>,
+    pub(super) runtime: DaemonRuntime,
+    pub(super) acp: Arc<ForkAcpState>,
     repos_root: PathBuf,
-    project_id: String,
-    ws: WorkspaceId,
+    pub(super) project_id: String,
+    pub(super) ws: WorkspaceId,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
+        Self::build(false)
+    }
+
+    pub(super) fn new_with_sqlite_inbox() -> Self {
+        Self::build(true)
+    }
+
+    fn build(use_sqlite_inbox: bool) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let data_dir = temp.path().join("data");
         let repos_root = temp.path().join("repos");
@@ -184,38 +305,32 @@ impl Fixture {
             &[(&["agentConfig", "cfg-fork"], &cfg)],
         )
         .expect("seed agent config");
+        let inbox: Arc<dyn InboxStorePort> = if use_sqlite_inbox {
+            Arc::new(
+                lody_sqlite::SqliteStore::open(lody_sqlite::SqliteDataLayout::with_machine_id(
+                    &data_dir, MID,
+                ))
+                .expect("sqlite inbox"),
+            )
+        } else {
+            Arc::new(MemoryInbox::default())
+        };
         let acp = Arc::new(ForkAcpState::default());
         let mid = MachineId(MID.to_string());
         let runtime = DaemonRuntime::with_settling_timeout(
             DaemonDependencies {
-                machine_id: mid.clone(),
-                identity: Arc::new(StaticMachineIdentity(mid)),
                 default_cwd: home,
-                shell_command: ("/bin/sh".to_string(), Vec::new()),
-                agent_env_builder: Arc::new(|_| BTreeMap::new()),
-                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-                storage_lease_mode: StorageLeaseMode::OnlineHost,
-                storage_lease: None,
                 engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
                 history: Arc::new(lody_engine::RoostHistoryStore::new(Arc::clone(&hub))),
-                inbox: Arc::new(MemoryInbox::default()),
+                inbox,
                 projects: Arc::new(FlockProjectStore::local(Arc::clone(&hub))),
-                schedule_repo: Arc::new(UnavailableScheduleRepo),
-                schedule_ledger: Arc::new(UnavailableScheduleLedger),
-                automation_store: Arc::new(UnavailableAutomationStore),
-                automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-                pr_poller_store: Arc::new(UnavailablePrPollerStore),
-                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
                 diff_store: Arc::new(RecordingDiff::default()),
                 artifacts: Arc::new(NoArtifacts),
                 acp: Arc::new(ForkAcpLauncher {
                     state: Arc::clone(&acp),
                 }),
-                pty: Arc::new(lody_ports::UnavailablePtyPort),
                 worktree: Arc::new(GitWorktreeManager::new(&repos_root)),
-                backend: None,
-                clock: Arc::new(SystemClock::new()),
-                ids: Arc::new(SystemIdGenerator::new()),
+                ..crate::support::noop_deps(mid.clone())
             },
             Duration::from_millis(40),
         )
@@ -232,7 +347,7 @@ impl Fixture {
         }
     }
 
-    fn seed_session_meta(&self, sid: &str, backend: &str, extra: Vec<(&str, Value)>) {
+    pub(super) fn seed_session_meta(&self, sid: &str, backend: &str, extra: Vec<(&str, Value)>) {
         let mut meta = BTreeMap::from([
             ("id".to_string(), json!(sid)),
             ("machineId".to_string(), json!(MID)),
@@ -255,7 +370,7 @@ impl Fixture {
             .expect("seed meta");
     }
 
-    async fn fork(&self, params: Value) -> SessionForkResponse {
+    pub(super) async fn fork(&self, params: Value) -> SessionForkResponse {
         let port = self.runtime.session_fork().expect("fork port");
         let ws = self.ws.clone();
         let spec = SessionForkSpec::parse(&params).expect("valid spec");
@@ -280,7 +395,7 @@ impl Fixture {
             .expect("worktree path")
     }
 
-    fn notify_doc(&self, sid: &str) {
+    pub(super) fn notify_doc(&self, sid: &str) {
         self.runtime.notify_data_plane_room_changed(
             &self.ws,
             &DataPlaneRoom::Doc {
@@ -289,7 +404,29 @@ impl Fixture {
         );
     }
 
-    async fn wait_until(&self, what: &str, mut ready: impl FnMut() -> bool) {
+    /// The message arriving in the daemon's copy of the history, as a client sync does.
+    pub(super) fn sync_user_message(&self, sid: &str, turn_id: &str) {
+        self.hub
+            .mutate_loro_session_doc(
+                &self.ws,
+                sid,
+                false,
+                &LoroSessionDocMutation::AppendUserTurn {
+                    turn_id: turn_id.to_string(),
+                    user_id: "user-local".to_string(),
+                    author: None,
+                    status: "pending".to_string(),
+                    timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                    text: turn_id.to_string(),
+                    items: None,
+                    input_config: json!({ "prompt": turn_id }),
+                },
+            )
+            .expect("sync message");
+        self.notify_doc(sid);
+    }
+
+    pub(super) async fn wait_until(&self, what: &str, mut ready: impl FnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(15), async {
             while !ready() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -299,7 +436,7 @@ impl Fixture {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 
-    async fn wait_roost_turn_handled(&self, sid: &str, turn_id: &str) {
+    pub(super) async fn wait_roost_turn_handled(&self, sid: &str, turn_id: &str) {
         let (hub, ws) = (Arc::clone(&self.hub), self.ws.clone());
         self.wait_until(&format!("{sid}/{turn_id} handled"), || {
             hub.read_session_meta_entry(&ws, sid)
@@ -579,5 +716,209 @@ async fn loro_fork_truncates_at_exact_turn_and_rejects_unforkable_boundaries() {
     );
     assert_eq!(dirty.reason.as_deref(), Some("SOURCE_WORKTREE_DIRTY"));
 
+    fx.runtime.shutdown().await;
+}
+
+#[derive(Default)]
+struct AnnouncedRooms(Mutex<Vec<DataPlaneRoom>>);
+
+impl lody_ports::DataPlanePushSink for AnnouncedRooms {
+    fn notify_room_updated(&self, _workspace_id: &str, room: DataPlaneRoom) {
+        self.0.lock().expect("rooms").push(room);
+    }
+    fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+}
+
+/// The client opens a fork's room as soon as it asks for the fork, and receives only
+/// writes that are announced. An unannounced copy leaves a side chat at "Finishing fork…".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_announces_the_history_and_meta_it_writes() {
+    let fx = Fixture::new();
+    let source = "sess-announce-src";
+    fx.seed_session_meta(source, "loro", Vec::new());
+    fx.sync_user_message(source, "u1");
+    fx.wait_roost_turn_handled(source, "u1").await;
+    let announced = Arc::new(AnnouncedRooms::default());
+    fx.runtime.set_data_plane_push_sink(announced.clone());
+
+    let target = "sess-announce-side";
+    let response = fx
+        .fork(json!({
+            "sourceSessionId": source, "sourceTurnId": "assistant-u1",
+            "targetSessionId": target, "requestedByUserId": "user-local",
+            "targetPlacement": "side-panel",
+        }))
+        .await;
+    assert!(response.success, "{response:?}");
+
+    let rooms = announced.0.lock().expect("rooms").clone();
+    let child = DataPlaneRoom::Doc {
+        doc_id: format!("session-{target}"),
+    };
+    for room in [child, DataPlaneRoom::Meta] {
+        assert!(rooms.contains(&room), "{room:?} not announced: {rooms:?}");
+    }
+}
+
+/// A non-worktree session can fork into a standalone top-level session without a
+/// `parentSessionId`: a pure Chat gets its own `<data>/chats/<target>` directory, a
+/// non-worktree local directory (even a Git repo) shares the same local directory without
+/// creating a worktree, and worktree-backed sources (or their child tabs) are rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_new_session_fork_creates_root_for_chat_and_rejects_worktree_sources() {
+    let fx = Fixture::new();
+    let chat_source = "sess-standalone-chat-src";
+    fx.hub
+        .create_loro_session_meta(
+            &fx.ws,
+            chat_source,
+            &BTreeMap::from([
+                ("id".to_string(), json!(chat_source)),
+                ("machineId".to_string(), json!(MID)),
+                ("userId".to_string(), json!("user-local")),
+                ("agentConfigId".to_string(), json!("cfg-fork")),
+                ("cliType".to_string(), json!("custom")),
+                ("agentType".to_string(), json!("ok")),
+                ("historyBackend".to_string(), json!("loro")),
+                ("title".to_string(), json!("Pure chat")),
+            ]),
+        )
+        .expect("seed pure chat meta");
+    fx.sync_user_message(chat_source, "u1");
+    fx.wait_roost_turn_handled(chat_source, "u1").await;
+
+    let chat_target = "sess-standalone-chat-target";
+    let ok = fx
+        .fork(json!({
+            "sourceSessionId": chat_source,
+            "sourceTurnId": "assistant-u1",
+            "targetSessionId": chat_target,
+            "requestedByUserId": "user-local",
+            "targetContext": { "kind": "new-session" },
+        }))
+        .await;
+    assert!(ok.success, "{ok:?}");
+    let target_meta = fx
+        .hub
+        .read_session_meta_fields_map(&fx.ws, chat_target)
+        .expect("read target meta")
+        .expect("target meta present");
+    assert!(target_meta.get("parentSessionId").is_none());
+    assert!(target_meta.get("isWorktree").is_none());
+    assert!(target_meta.get("childSessionPlacement").is_none());
+
+    // First turn in the standalone chat fork opens native `session/fork` in its OWN
+    // `<data>/chats/<chat_target>` directory, isolated from `<chat_source>`.
+    fx.sync_user_message(chat_target, "u-chat-followup");
+    fx.wait_roost_turn_handled(chat_target, "u-chat-followup")
+        .await;
+    let chat_fork_cwd = fx
+        .acp
+        .forks
+        .lock()
+        .expect("forks")
+        .last()
+        .map(|(_, cwd)| cwd.clone())
+        .expect("chat fork launched");
+    assert!(
+        chat_fork_cwd.ends_with(format!("chats/{chat_target}")),
+        "expected isolated chat dir ending with chats/{chat_target}, got {}",
+        chat_fork_cwd.display()
+    );
+    assert!(!chat_fork_cwd.ends_with(format!("chats/{chat_source}")));
+
+    // Local Git repo WITHOUT worktree enabled shares the local directory across both roots.
+    let local_source = "sess-standalone-local-src";
+    fx.seed_session_meta(
+        local_source,
+        "loro",
+        vec![
+            ("isWorktree", json!(false)),
+            (
+                "project",
+                json!({
+                    "kind": "local",
+                    "localProjectId": fx.project_id,
+                    "name": "project",
+                    "useWorktree": false,
+                }),
+            ),
+        ],
+    );
+    fx.sync_user_message(local_source, "u1");
+    fx.wait_roost_turn_handled(local_source, "u1").await;
+
+    let local_target = "sess-standalone-local-target";
+    let local_ok = fx
+        .fork(json!({
+            "sourceSessionId": local_source,
+            "sourceTurnId": "assistant-u1",
+            "targetSessionId": local_target,
+            "requestedByUserId": "user-local",
+            "targetContext": { "kind": "new-session" },
+        }))
+        .await;
+    assert!(local_ok.success, "{local_ok:?}");
+    let local_meta = fx
+        .hub
+        .read_session_meta_fields_map(&fx.ws, local_target)
+        .expect("read local target meta")
+        .expect("local target meta present");
+    assert!(local_meta.get("parentSessionId").is_none());
+    assert!(local_meta.get("isWorktree").is_none());
+    assert_eq!(
+        local_meta
+            .get("project")
+            .and_then(|p| p.get("localProjectId"))
+            .and_then(Value::as_str),
+        Some(fx.project_id.as_str())
+    );
+    fx.sync_user_message(local_target, "u-local-followup");
+    fx.wait_roost_turn_handled(local_target, "u-local-followup")
+        .await;
+    let local_fork_cwd = fx
+        .acp
+        .forks
+        .lock()
+        .expect("forks")
+        .last()
+        .map(|(_, cwd)| cwd.clone())
+        .expect("local fork launched");
+    assert!(
+        local_fork_cwd.ends_with("project"),
+        "expected shared local project root ending with /project, got {}",
+        local_fork_cwd.display()
+    );
+
+    let worktree_source = "sess-standalone-wt-src";
+    fx.seed_session_meta(
+        worktree_source,
+        "loro",
+        vec![
+            ("isWorktree", json!(true)),
+            (
+                "project",
+                json!({ "kind": "github", "repoFullName": "acme/demo", "branch": "main" }),
+            ),
+            ("repoFullName", json!("acme/demo")),
+        ],
+    );
+    fx.sync_user_message(worktree_source, "u1");
+    fx.wait_roost_turn_handled(worktree_source, "u1").await;
+
+    let rejected = fx
+        .fork(json!({
+            "sourceSessionId": worktree_source,
+            "sourceTurnId": "assistant-u1",
+            "targetSessionId": "sess-standalone-wt-target",
+            "requestedByUserId": "user-local",
+            "targetContext": { "kind": "new-session" },
+        }))
+        .await;
+    assert!(!rejected.success, "{rejected:?}");
+    assert_eq!(
+        rejected.error.as_ref().map(|e| e.code),
+        Some(SessionForkErrorCode::ForkUnavailable)
+    );
     fx.runtime.shutdown().await;
 }

@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
-import { buildNotificationPermission } from './build-notification-permission.mjs'
+import { buildNotificationPermission, buildWindowButtons } from './build-mac-addons.mjs'
 
 import {
   stagedRoostBindingPath,
@@ -19,6 +19,10 @@ import {
   shouldInjectSparklePublicKey,
   sparkleInfoPlistPath
 } from './sparkle-packaging.mjs'
+import {
+  assertPackagedAppServerBinary,
+  resolveBuilderReleaseChannel
+} from './app-server-packaging.mjs'
 import {
   assertPackagedRustCliBinary,
   defaultInheritEntitlementsPath,
@@ -71,6 +75,52 @@ export function prepareAndVerifyPackagedRustCli({
   return rustCheck
 }
 
+/**
+ * `lody-app-server` rides along in Nightly/Canary builds only. Verify it where it ships,
+ * sign it like the bundled `lody`, and fail when any other build carries a copy.
+ */
+export function prepareAndVerifyPackagedAppServer({
+  packedCliDir,
+  resourcesDir,
+  platform,
+  archName,
+  channel,
+  entitlementsPath = defaultInheritEntitlementsPath,
+  hasSigningCredentials = hasCodeSigningCredentials(process.env),
+  hostPlatform = process.platform,
+  env = process.env,
+  fsImpl = fs,
+  spawn = spawnSync
+}) {
+  const appServerCheck = assertPackagedAppServerBinary({
+    packedCliDir,
+    resourcesDir,
+    platform,
+    arch: archName,
+    channel,
+    hostPlatform,
+    fsImpl,
+    spawn
+  })
+  if (appServerCheck.present) {
+    console.log(`[app-server] verified packaged binary at ${appServerCheck.binaryPath}`)
+    if ((platform === 'darwin' || platform === 'mas') && hostPlatform === 'darwin') {
+      const signInfo = signMacPackagedRustCliBinary({
+        binaryPath: appServerCheck.binaryPath,
+        entitlementsPath,
+        hasSigningCredentials,
+        env,
+        fsImpl,
+        spawn
+      })
+      console.log(
+        `[app-server] codesigned macOS binary with hardened runtime (identity=${signInfo.identity})`
+      )
+    }
+  }
+  return appServerCheck
+}
+
 const ARCH_NAMES = { 0: 'ia32', 1: 'x64', 2: 'armv7l', 3: 'arm64', 4: 'universal' }
 const SMOKE_TIMEOUT_MS = 120_000
 const DEEPSEEK_PACKAGED_ASSETS = [
@@ -118,6 +168,7 @@ export default async function afterPack(context) {
     resourcesDir = path.join(appDir, 'Contents', 'Resources')
     // Compile for this target before the app and its nested binaries are signed.
     buildNotificationPermission(resourcesDir, archName)
+    buildWindowButtons(resourcesDir, archName)
   } else {
     const executableName =
       context.packager.platformSpecificBuildOptions?.executableName ?? productFilename
@@ -161,6 +212,18 @@ export default async function afterPack(context) {
   const cliEntry = path.join(packedCliDir, 'index.js')
   if (!fs.existsSync(cliEntry)) {
     throw new Error(`[embedded-cli] missing expected path: ${cliEntry}`)
+  }
+  const packedCliManifest = JSON.parse(
+    fs.readFileSync(path.join(packedCliDir, 'package.json'), 'utf8')
+  )
+  const expectedCliVersion =
+    typeof packedCliManifest?.version === 'string' ? packedCliManifest.version.trim() : ''
+  const desktopBuildVersion = context.packager.config?.extraMetadata?.lodyBuild?.version
+  if (!expectedCliVersion || (desktopBuildVersion && expectedCliVersion !== desktopBuildVersion)) {
+    throw new Error(
+      `[embedded-cli] packaged package.json version (${expectedCliVersion || 'missing'}) ` +
+        `does not match expected desktop build version (${desktopBuildVersion ?? 'non-empty'})`
+    )
   }
   assertPackagedDeepSeekAssets(packedCliDir)
   // beforePack staged both native bindings for this exact target, so mirror their
@@ -240,6 +303,13 @@ export default async function afterPack(context) {
     platform,
     archName
   })
+  const appServerCheck = prepareAndVerifyPackagedAppServer({
+    packedCliDir,
+    resourcesDir,
+    platform,
+    archName,
+    channel: resolveBuilderReleaseChannel(context.packager.config)
+  })
 
   if (
     shouldAdHocSignSparkleApp({
@@ -260,6 +330,18 @@ export default async function afterPack(context) {
       if (postAdHocVerify.error || postAdHocVerify.status !== 0) {
         throw new Error(
           `[rust-cli] codesign verification failed after ad-hoc app signing: ${postAdHocVerify.error?.message ?? postAdHocVerify.stderr}`
+        )
+      }
+    }
+    if (appServerCheck.present && process.platform === 'darwin') {
+      const postAdHocVerify = spawnSync(
+        'codesign',
+        ['--verify', '--strict', appServerCheck.binaryPath],
+        { encoding: 'utf8' }
+      )
+      if (postAdHocVerify.error || postAdHocVerify.status !== 0) {
+        throw new Error(
+          `[app-server] codesign verification failed after ad-hoc app signing: ${postAdHocVerify.error?.message ?? postAdHocVerify.stderr}`
         )
       }
     }
@@ -320,6 +402,29 @@ export default async function afterPack(context) {
     )
   }
 
+  const versionSmoke = spawnSync(cliRuntimePath, [cliEntry, '--version'], {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    encoding: 'utf8',
+    timeout: SMOKE_TIMEOUT_MS,
+    windowsHide: true
+  })
+  const reportedCliVersion = (versionSmoke.stdout ?? '').trim()
+  if (
+    versionSmoke.error ||
+    versionSmoke.status !== 0 ||
+    reportedCliVersion !== expectedCliVersion
+  ) {
+    const detail = [versionSmoke.error?.message, versionSmoke.stderr, versionSmoke.stdout]
+      .filter(Boolean)
+      .join('\n')
+      .slice(-4000)
+    throw new Error(
+      `[embedded-cli-smoke] embedded CLI --version mismatch or failure ` +
+        `(exit ${String(versionSmoke.status)}, reported ${JSON.stringify(reportedCliVersion)}, expected ${JSON.stringify(expectedCliVersion)}).\n${detail}`
+    )
+  }
+  console.log(`[embedded-cli-smoke] packaged CLI --version OK (${reportedCliVersion})`)
+
   if (rustCheck.present) {
     const rustSmoke = spawnSync(rustCheck.binaryPath, ['--version'], {
       env: { ...process.env, LODY_DISABLE_SHELL_ENV: '1' },
@@ -337,6 +442,27 @@ export default async function afterPack(context) {
       )
     }
     console.log(`[rust-cli-smoke] packaged Rust CLI --version OK (${rustSmoke.stdout.trim()})`)
+  }
+
+  if (appServerCheck.present) {
+    const appServerSmoke = spawnSync(appServerCheck.binaryPath, ['--version'], {
+      env: { ...process.env, LODY_DISABLE_SHELL_ENV: '1' },
+      encoding: 'utf8',
+      timeout: SMOKE_TIMEOUT_MS,
+      windowsHide: true
+    })
+    if (appServerSmoke.error || appServerSmoke.status !== 0) {
+      const detail = [appServerSmoke.error?.message, appServerSmoke.stderr, appServerSmoke.stdout]
+        .filter(Boolean)
+        .join('\n')
+        .slice(-4000)
+      throw new Error(
+        `[app-server-smoke] packaged lody-app-server failed --version (exit ${String(appServerSmoke.status)}).\n${detail}`
+      )
+    }
+    console.log(
+      `[app-server-smoke] packaged lody-app-server --version OK (${appServerSmoke.stdout.trim()})`
+    )
   }
 
   const roostProbe = spawnSync(
@@ -676,6 +802,7 @@ function assertPackagedSorbetRuntime(packedSorbetDir, { platform, arch }) {
     path.join('dist', 'acp-service.js'),
     path.join('dist', 'build-id'),
     path.join('dist', 'filesystem-worker.js'),
+    path.join('dist', 'image-worker.js'),
     path.join('dist', 'isolate-worker.mjs'),
     path.join('dist', 'plugin', 'codemode.js'),
     path.join('dist', 'plugin', 'runtime.js'),

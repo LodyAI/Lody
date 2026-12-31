@@ -58,7 +58,11 @@ import { Toggle } from '@lody/ui/toggle';
 import { Tooltip } from '@lody/ui/tooltip';
 import { userAtom } from '@/atoms';
 import { navigationSidebarVisibleAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
-import { isElectronRenderer, isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import {
+  useMacWindowControls,
+  useMacWindowControlsOverPage,
+} from '@/hooks/use-mac-window-controls';
+import { isElectronRenderer } from '@/lib/electron';
 import { openTodayWindow } from '@/lib/desktop-window';
 import { currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { isNativeAppShell } from '@/lib/native-platform';
@@ -70,6 +74,7 @@ import {
   useWindowsCaptionPadStyle,
   useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
+import { RailHeaderContext, useRailPageHeader } from '../workspace-frame';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { authTokenAtom, runtimeAtom } from '@/atoms/runtime';
@@ -199,6 +204,9 @@ const styles = stylex.create({
   // the traffic lights and the sidebar header's controls at y=23.
   toolbarOnTrafficLightLine: { marginTop: -1 },
   controls: { display: 'flex', alignItems: 'center', gap: space[1] },
+  pinnedToolbar: { paddingInlineEnd: space[2], columnGap: space[1] },
+  pinnedControls: { marginInlineStart: 'auto' },
+  pinnedTitle: { flex: 'none', paddingInline: space[4], paddingBlock: space[1] },
   pinIcon: {
     transform: 'rotate(0deg)',
     transitionProperty: {
@@ -291,6 +299,7 @@ const styles = stylex.create({
     background: 'none',
     color: colors.label,
     fontSize: text.footnoteSize,
+    fontVariantNumeric: 'tabular-nums',
     cursor: 'pointer',
     ':hover': { backgroundColor: colors.hoverFill },
   },
@@ -342,6 +351,7 @@ export function TodayView(props: {
   const userId = props.target.member ?? self;
   const today = useTodayClock(undefined, props.ownerWindow);
   const sidebarVisible = useAtomValue(navigationSidebarVisibleAtom);
+  const rail = useContext(RailHeaderContext);
   const anchor = props.target.date ? (parseTodayDate(props.target.date) ?? undefined) : undefined;
   const [registered, setRegistered] = useState<readonly TodayDate[]>([]);
   const [fullWidth, setFullWidth] = useAtom(todayFullWidthAtom);
@@ -780,7 +790,7 @@ export function TodayView(props: {
                     : standalone
                       ? 'pinned'
                       : pinnedColumn
-                        ? sidebarVisible
+                        ? sidebarVisible && !rail?.todayFirst
                           ? 'pinned'
                           : 'pinnedAtWindowEdge'
                         : 'page'
@@ -897,7 +907,8 @@ export function TodayToolbar(props: {
 }) {
   const sidebarVisible = useAtomValue(navigationSidebarVisibleAtom);
   const showSidebar = useSetAtom(showNavigationSidebarAtom);
-  const fullscreen = useElectronFullscreen();
+  const macWindowControls = useMacWindowControls();
+  const macWindowControlsOverPage = useMacWindowControlsOverPage();
   const dragStyle = useWindowDragRegionStyle();
   const captionPadStyle = useWindowsCaptionPadStyle();
   const captionRowPadStyle = useWindowsCaptionRowPadStyle();
@@ -905,43 +916,59 @@ export function TodayToolbar(props: {
     insideWorkspaceFrame: true,
     includeDesktopWeb: true,
   });
+  const { t } = useTranslation();
+  const railHeader = useRailPageHeader();
   const surface = props.surface ?? 'page';
   const standalone = surface === 'standalone';
+  const leading = surface === 'pinned' && railHeader?.todayFirst;
   const exemptClassName = dragStyle ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
-  const besideTrafficLights =
-    (standalone || !sidebarVisible) &&
-    !isNativeAppShell() &&
-    isMacOSElectronRenderer() &&
-    !fullscreen;
-  return (
-    <div
-      {...stylex.props(
-        styles.toolbar,
-        styles.windowRowToolbar,
-        besideTrafficLights && styles.toolbarBesideTrafficLights,
-        trafficLightRowPadStyle !== undefined && styles.toolbarOnTrafficLightLine,
-        dragStyle,
-        surface === 'pinned' ? undefined : captionPadStyle,
-        captionRowPadStyle,
-        trafficLightRowPadStyle
-      )}
-      data-testid="today-toolbar"
-    >
-      {/* With the sidebar hidden, Today (page or pinned column) is the window's
-          leftmost surface and carries the sidebar toggle and Back/Forward. */}
-      {!sidebarVisible && !standalone ? (
-        <SidebarHistoryControls onToggleSidebar={showSidebar} className={exemptClassName} />
-      ) : null}
+  const besideTrafficLights = standalone
+    ? macWindowControls
+    : !sidebarVisible && macWindowControlsOverPage;
+  const title =
+    leading && !props.title ? null : (
       <span
         {...withClassName(
-          stylex.props(styles.title),
+          stylex.props(styles.title, railHeader?.title, leading && styles.pinnedTitle),
           props.interactiveTitle ? exemptClassName : undefined
         )}
       >
-        {props.title}
+        {props.title ?? (railHeader ? t('today.nav') : null)}
       </span>
-      <div {...withClassName(stylex.props(styles.controls), exemptClassName)}>{props.children}</div>
-    </div>
+    );
+  return (
+    <>
+      <div
+        {...stylex.props(
+          styles.toolbar,
+          styles.windowRowToolbar,
+          besideTrafficLights && styles.toolbarBesideTrafficLights,
+          trafficLightRowPadStyle !== undefined && styles.toolbarOnTrafficLightLine,
+          dragStyle,
+          surface === 'pinned' ? undefined : captionPadStyle,
+          captionRowPadStyle,
+          trafficLightRowPadStyle,
+          !standalone && railHeader?.header,
+          leading && styles.pinnedToolbar
+        )}
+        data-testid="today-toolbar"
+      >
+        {/* Reserve the shared navigation controls whenever Today leads the frame. */}
+        {(leading || !sidebarVisible) && !standalone ? (
+          <SidebarHistoryControls onToggleSidebar={showSidebar} className={exemptClassName} />
+        ) : null}
+        {!leading && title}
+        <div
+          {...withClassName(
+            stylex.props(styles.controls, leading && styles.pinnedControls),
+            exemptClassName
+          )}
+        >
+          {props.children}
+        </div>
+      </div>
+      {leading && title}
+    </>
   );
 }
 
@@ -1467,7 +1494,7 @@ function TodayDragLayer() {
                 marginInlineStart: 6,
                 padding: '1px 5px',
                 borderRadius: 999,
-                fontSize: 11,
+                fontSize: text.captionSize,
                 fontWeight: 600,
                 backgroundColor: 'var(--accent)',
                 color: 'var(--accent-foreground)',

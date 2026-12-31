@@ -108,9 +108,7 @@ range）没有变化。
 
 ## 验证
 
-- Storybook 明暗两套、中英文：`Mentions/MentionTwoLevelMenu` 的每个状态，以及新增的 `FloatingAtCaret`
-  story——它在真实 textarea 上挂载真正的 `MentionTwoLevelMenu`，输入 `@`、`/`、`$`、`@role:`，覆盖了
-  光标上下两侧的定位、高亮、窄输入框下的详情栏，以及 390px 的移动端停靠条。
+- Storybook 明暗两套、中英文：`Mentions/MentionTwoLevelMenu` 的每个状态。
 - `tests/mention-registry.test.ts` 覆盖文件名/目录拆分（嵌套、根目录、目录）和命令的 `hint`；
   `tests/mention-two-level-menu.test.tsx` 断言详情栏在行旁边而不是某一行；
   `tests/combined-mention-textarea-activation.test.tsx` 按新的“文件名+目录”文本查找文件行。九个

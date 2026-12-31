@@ -7,6 +7,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -42,7 +43,15 @@ import {
 } from '@lody/shared';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { getIpcServices } from '@/lib/electron-ipc-client';
-import { useWindowClipboard } from '@/lib/popup-window-context';
+import { usePopupWindow, useWindowClipboard } from '@/lib/popup-window-context';
+import {
+  clearFileViewerUnsavedDraft,
+  getFileViewerViewStateEpoch,
+  peekFileViewerUnsavedDraft,
+  readFileViewerScrollTop,
+  saveFileViewerScrollTop,
+  saveFileViewerUnsavedDraft,
+} from './side-panel/file-viewer-view-state-cache';
 import { useActiveVSCodeTheme, useResolvedTheme } from '../../theme-provider';
 import {
   conversationFontSizeAtom,
@@ -60,11 +69,7 @@ import {
   resolveSessionLocalProjectRootPath,
 } from '@/lib/session-local-file-source';
 import { useSessionFileActions } from '@/hooks/use-session-file-actions';
-import {
-  LocalHtmlPreviewConsentDialog,
-  LocalHtmlPreviewFrame,
-  useLocalHtmlPreview,
-} from './local-html-preview';
+import { LocalHtmlPreviewFrame, useLocalHtmlPreview } from './local-html-preview';
 import { chooseSessionFileSurfaceSource } from '@/lib/session-file-source-selection';
 import { resolveEffectiveCodeCollabWorkspaceId } from '@/lib/code-collab-workspace-id';
 import {
@@ -120,6 +125,7 @@ import {
 } from '@/hooks/use-code-collab-save-text';
 import { Button } from '@lody/ui/button';
 import { Tooltip } from '@lody/ui/tooltip';
+import { DiffFileViewModeTabs } from './session-panel-segmented-tabs';
 import { useCodeCollabLsp, type CodeCollabLspState } from '@/hooks/use-code-collab-lsp';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import {
@@ -234,25 +240,44 @@ const styles = stylex.create({
     flexDirection: 'column',
     overflow: 'hidden',
   },
-  /* The surface's own edge (the side-panel tab strip, the mobile drawer header)
-     already separates it; the bar is the same surface as the body, not a frame. */
   toolbar: {
     display: 'flex',
-    height: '2rem',
+    width: '100%',
+    height: '36px',
+    minHeight: '36px',
     flexShrink: 0,
     alignItems: 'center',
-    gap: '4px',
+    gap: '12px',
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'color-mix(in oklab, hsl(var(--border)) 60%, transparent)',
     backgroundColor: 'hsl(var(--background))',
-    paddingInline: '8px',
+    paddingInline: '12px',
   },
-  toolbarActions: { display: 'flex', marginInlineStart: 'auto', alignItems: 'center', gap: '4px' },
+  toolbarPath: {
+    minWidth: 0,
+    flex: '1 1 0%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: 'hsl(var(--muted-foreground))',
+  },
+  toolbarActions: {
+    display: 'flex',
+    marginInlineStart: 'auto',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: '2px',
+  },
   toolButton: {
     display: 'flex',
-    width: '24px',
-    height: '24px',
+    width: '26px',
+    height: '26px',
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: '4px',
+    borderRadius: '6px',
     color: {
       default: 'hsl(var(--muted-foreground))',
       ':hover': 'hsl(var(--foreground))',
@@ -261,7 +286,7 @@ const styles = stylex.create({
     transitionDuration: '150ms',
     backgroundColor: {
       default: null,
-      ':hover': 'hsl(var(--accent))',
+      ':hover': 'hsl(var(--hover))',
     },
     cursor: {
       default: null,
@@ -343,7 +368,7 @@ const styles = stylex.create({
     borderTopColor: 'hsl(var(--border) / 0.5)',
     backgroundColor: 'hsl(var(--background))',
     paddingInline: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: text.captionLeading,
     color: 'hsl(var(--muted-foreground))',
   },
@@ -394,7 +419,7 @@ const styles = stylex.create({
     backgroundColor: 'rgb(245 158 11 / 0.1)',
     paddingBlock: '4px',
     paddingInline: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: {
       default: '#92400e',
       ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
@@ -555,6 +580,8 @@ export type SessionFileContentViewProps = {
     readonly line?: number;
     readonly character?: number;
   }) => void;
+  /** Switch to the diff view for this file when it has workspace changes. */
+  onOpenDiff?: (filePath: string) => void;
   visualAnnotationReferenceKeys?: readonly string[];
   onAddVisualAnnotationToChat?: (reference: VisualAnnotationReferencePayload) => boolean | void;
   onAddSelectionToChat?: (selection: DocumentSelection) => boolean;
@@ -600,6 +627,7 @@ function SessionFileContentViewImpl({
   fileProviderRole,
   onSaveStateChange,
   onOpenFile,
+  onOpenDiff,
   visualAnnotationReferenceKeys,
   onAddVisualAnnotationToChat,
   onAddSelectionToChat,
@@ -1274,6 +1302,10 @@ function SessionFileContentViewImpl({
     });
   }, [liveFileId, liveTextUpdate, normalizedPath, sessionId]);
 
+  const openedSnapshotTextRef = useRef<string | undefined>(undefined);
+  openedSnapshotTextRef.current =
+    data.status === 'ready' && data.snapshot.kind === 'text' ? data.snapshot.text : undefined;
+
   const handleProviderEditorContentChange = useCallback(
     (text: string) => {
       if (latestEditorTextRef.current === text) return;
@@ -1284,10 +1316,24 @@ function SessionFileContentViewImpl({
       hasAcceptedLocalContentChangeRef.current = true;
       latestEditorTextRef.current = text;
       recentLocalTextEchoTrackerRef.current.remember(text);
+      const baseText = openedSnapshotTextRef.current;
+      if (effectiveWorkspaceId && baseText !== undefined) {
+        if (text === baseText) {
+          clearFileViewerUnsavedDraft(sessionId, normalizedPath);
+        } else {
+          saveFileViewerUnsavedDraft({
+            workspaceId: effectiveWorkspaceId,
+            sessionId,
+            filePath: normalizedPath,
+            baseText,
+            text,
+          });
+        }
+      }
       providerEditorDirtyRef.current = true;
       handleEditorContentChange(text);
     },
-    [handleEditorContentChange, openedLiveText]
+    [effectiveWorkspaceId, handleEditorContentChange, normalizedPath, openedLiveText, sessionId]
   );
 
   const handleExternalTextUpdateApplied = useCallback(
@@ -1411,13 +1457,24 @@ function SessionFileContentViewImpl({
       if (hasAcceptedLocalContentChangeRef.current || isProviderEditorDirty) {
         return latestEditorTextRef.current ?? snapshot.text;
       }
+      if (isProviderFileWritable && effectiveWorkspaceId) {
+        const cachedDraft = peekFileViewerUnsavedDraft(
+          effectiveWorkspaceId,
+          sessionId,
+          normalizedPath,
+          snapshot.text
+        );
+        if (cachedDraft !== null) {
+          return cachedDraft;
+        }
+      }
       const acked = lastAckedExternalTextRef.current;
       if (acked && acked.snapshot === snapshot) {
         return acked.text;
       }
       return snapshot.text;
     },
-    [isProviderEditorDirty]
+    [effectiveWorkspaceId, isProviderEditorDirty, isProviderFileWritable, normalizedPath, sessionId]
   );
   const htmlScriptSupport = getExecutableHtmlPreviewSupport();
   const isHtmlFile = isHtmlPath(normalizedPath);
@@ -1438,8 +1495,8 @@ function SessionFileContentViewImpl({
   const supportsHtmlPreview =
     htmlScriptSupport === 'automatic' || (htmlScriptSupport === 'opt-in' && htmlScriptsOptedIn);
   // Desktop + file on this machine: serve the real file from its own isolated
-  // origin so relative assets load, after a per-entry consent that decides
-  // JavaScript. Everything else keeps the inline srcdoc preview below.
+  // origin with scripts enabled so relative assets load directly. Everything
+  // else keeps the inline srcdoc preview below.
   const [localHtmlUnavailablePath, setLocalHtmlUnavailablePath] = useState<string | null>(null);
   const localHtmlHostPath =
     localHtmlUnavailablePath !== normalizedPath && sessionFileActions.localHost
@@ -1453,7 +1510,6 @@ function SessionFileContentViewImpl({
       data.snapshot.kind === 'paged-text');
   const showHtmlRendered =
     !fileEditor && isActiveSurface && canPreviewHtml && htmlRenderMode === 'rendered';
-  const handleLocalHtmlCancel = useCallback(() => setHtmlRenderMode('code'), []);
   const handleLocalHtmlUnavailable = useCallback(
     () => setLocalHtmlUnavailablePath(normalizedPath),
     [normalizedPath]
@@ -1462,7 +1518,6 @@ function SessionFileContentViewImpl({
     active: showHtmlRendered,
     machineId: session.machineId,
     hostPath: localHtmlHostPath,
-    onCancel: handleLocalHtmlCancel,
     onUnavailable: handleLocalHtmlUnavailable,
   });
   const useLocalHtml = localHtmlPreview.enabled;
@@ -1513,7 +1568,49 @@ function SessionFileContentViewImpl({
   markProviderConflictPendingRef.current = markProviderConflictPending;
   useEffect(() => {
     providerEditorDirtyRef.current = isProviderEditorDirty;
-  }, [isProviderEditorDirty]);
+    if (saveStatus.kind === 'saved') {
+      clearFileViewerUnsavedDraft(sessionId, normalizedPath);
+    }
+  }, [isProviderEditorDirty, normalizedPath, saveStatus.kind, sessionId]);
+  const restoredDraftTargetKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      !isProviderFileWritable ||
+      !effectiveWorkspaceId ||
+      data.status !== 'ready' ||
+      data.snapshot.kind !== 'text' ||
+      restoredDraftTargetKeyRef.current === contentTargetKey
+    ) {
+      return;
+    }
+    const cachedDraft = peekFileViewerUnsavedDraft(
+      effectiveWorkspaceId,
+      sessionId,
+      normalizedPath,
+      data.snapshot.text
+    );
+    restoredDraftTargetKeyRef.current = contentTargetKey;
+    if (cachedDraft === null) return;
+    if (cachedDraft === data.snapshot.text) {
+      clearFileViewerUnsavedDraft(sessionId, normalizedPath);
+      return;
+    }
+    handleProviderEditorContentChange(cachedDraft);
+    preservePendingOnNextExternalTextAppliedRef.current = true;
+    externalSeqRef.current += 1;
+    setExternalTextUpdate({
+      seq: externalSeqRef.current,
+      text: cachedDraft,
+    });
+  }, [
+    contentTargetKey,
+    data,
+    effectiveWorkspaceId,
+    handleProviderEditorContentChange,
+    isProviderFileWritable,
+    normalizedPath,
+    sessionId,
+  ]);
   const canSaveProviderEditor =
     isActiveSurface &&
     shouldUseProviderFileContent &&
@@ -2121,12 +2218,124 @@ function SessionFileContentViewImpl({
 
   // PDF and Office own their scrollports and need a definite height; the outer
   // ScrollArea content wrapper sizes itself from its children instead.
+  const popupWindow = usePopupWindow();
+  const scrollViewportRef = useRef<HTMLDivElement | null>(null);
+  const restoredScrollKeyRef = useRef<string | null>(null);
   const bodyUsesNativeScrolling =
     useLocalHtml ||
     (isTextFileReady && !showSvgRendered && !showMarkdownRendered) ||
     (data.status === 'ready' &&
       data.snapshot.kind === 'binary' &&
       (isPdfFilePath(normalizedPath) || getOfficePreviewKind(normalizedPath) !== null));
+
+  useEffect(() => {
+    if (bodyUsesNativeScrolling || data.status !== 'ready' || !effectiveWorkspaceId) {
+      return undefined;
+    }
+    const viewport = scrollViewportRef.current;
+    if (!viewport) return undefined;
+    const mountEpoch = getFileViewerViewStateEpoch();
+    const onScroll = () => {
+      saveFileViewerScrollTop(effectiveWorkspaceId, sessionId, normalizedPath, viewport.scrollTop);
+    };
+    viewport.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      viewport.removeEventListener('scroll', onScroll);
+      if (viewport.scrollTop > 0) {
+        saveFileViewerScrollTop(
+          effectiveWorkspaceId,
+          sessionId,
+          normalizedPath,
+          viewport.scrollTop,
+          mountEpoch
+        );
+      }
+    };
+  }, [bodyUsesNativeScrolling, data.status, effectiveWorkspaceId, normalizedPath, sessionId]);
+
+  useLayoutEffect(() => {
+    if (
+      bodyUsesNativeScrolling ||
+      data.status !== 'ready' ||
+      startLine != null ||
+      !effectiveWorkspaceId
+    ) {
+      return undefined;
+    }
+    const viewport = scrollViewportRef.current;
+    if (!viewport) return undefined;
+    const scrollRestoreKey = `${contentTargetKey}:${showMarkdownRendered ? 'md' : 'other'}`;
+    if (restoredScrollKeyRef.current === scrollRestoreKey) return undefined;
+    const savedScrollTop = readFileViewerScrollTop(effectiveWorkspaceId, sessionId, normalizedPath);
+    if (savedScrollTop === undefined || savedScrollTop <= 0) {
+      restoredScrollKeyRef.current = scrollRestoreKey;
+      return undefined;
+    }
+    const apply = () => {
+      const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+      if (maxScroll <= 0) return false;
+      viewport.scrollTop = Math.min(savedScrollTop, maxScroll);
+      restoredScrollKeyRef.current = scrollRestoreKey;
+      return true;
+    };
+    if (apply()) {
+      return undefined;
+    }
+    const ownerWindow = popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
+    if (!ownerWindow) return undefined;
+    let disposed = false;
+    let rafId: number | null = null;
+    let settleTimer: ReturnType<typeof ownerWindow.setTimeout> | null = null;
+    let observer: ResizeObserver | null = null;
+    const cleanup = () => {
+      if (disposed) return;
+      disposed = true;
+      if (rafId !== null) {
+        ownerWindow.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (settleTimer !== null) {
+        ownerWindow.clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      observer?.disconnect();
+      observer = null;
+      viewport.removeEventListener('wheel', cleanup);
+      viewport.removeEventListener('pointerdown', cleanup);
+    };
+    const tryApply = () => {
+      if (disposed) return;
+      if (apply()) cleanup();
+    };
+    viewport.addEventListener('wheel', cleanup, { passive: true, once: true });
+    viewport.addEventListener('pointerdown', cleanup, { passive: true, once: true });
+    settleTimer = ownerWindow.setTimeout(cleanup, 1500);
+    rafId = ownerWindow.requestAnimationFrame(() => {
+      rafId = null;
+      tryApply();
+    });
+    const ResizeObserverCtor = (
+      ownerWindow as Window & { readonly ResizeObserver?: typeof ResizeObserver }
+    ).ResizeObserver;
+    if (typeof ResizeObserverCtor === 'function') {
+      const nextObserver = new ResizeObserverCtor(tryApply);
+      observer = nextObserver;
+      nextObserver.observe(viewport);
+      const firstChild = viewport.firstElementChild;
+      if (firstChild) nextObserver.observe(firstChild);
+    }
+    return cleanup;
+  }, [
+    bodyUsesNativeScrolling,
+    contentTargetKey,
+    data.status,
+    effectiveWorkspaceId,
+    normalizedPath,
+    popupWindow,
+    sessionId,
+    showMarkdownRendered,
+    startLine,
+  ]);
   const showRealtimeStatusBar = shouldUseProviderFileContent || shouldWaitForFileProvider;
   // Top toolbar controls. The render-mode toggle moved here from the bottom
   // status bar (which now only carries save/live/offline state). The search
@@ -2153,6 +2362,7 @@ function SessionFileContentViewImpl({
     (editingEnabled || isProviderEditorDirty);
   const showRefreshButton = isProviderContentSurface && isTextFileReady && !showHtmlRendered;
   const showViewerTopBar =
+    Boolean(onOpenDiff) ||
     showPreviewToggle ||
     isMarkdownTextFile ||
     (isHtmlFile && isTextFileReady) ||
@@ -2166,6 +2376,14 @@ function SessionFileContentViewImpl({
     <div className={[viewerRootClassName, className].filter(Boolean).join(' ')}>
       {showViewerTopBar ? (
         <div {...stylex.props(styles.toolbar)}>
+          {onOpenDiff ? (
+            <>
+              <DiffFileViewModeTabs value="file" onSelectDiff={() => onOpenDiff(normalizedPath)} />
+              <span {...stylex.props(styles.toolbarPath)} title={normalizedPath}>
+                {normalizedPath}
+              </span>
+            </>
+          ) : null}
           <div {...stylex.props(styles.toolbarActions)}>
             {showPreviewToggle ? (
               <FilePreviewToggle
@@ -2195,8 +2413,7 @@ function SessionFileContentViewImpl({
                 showLabel={
                   !fileEditor &&
                   canPreviewHtml &&
-                  !localHtmlHostPath &&
-                  htmlScriptSupport === 'automatic'
+                  (localHtmlHostPath !== null || htmlScriptSupport === 'automatic')
                     ? t('sessions.fileViewer.htmlPreview.show', 'Preview HTML (runs scripts)')
                     : t('sessions.fileViewer.preview.show', 'Preview')
                 }
@@ -2413,7 +2630,7 @@ function SessionFileContentViewImpl({
         {bodyUsesNativeScrolling ? (
           <div {...stylex.props(styles.fullSize)}>{body}</div>
         ) : (
-          <ScrollArea {...stylex.props(styles.fullSize)}>
+          <ScrollArea viewportRef={scrollViewportRef} {...stylex.props(styles.fullSize)}>
             <div {...stylex.props(styles.fullMinContent)}>{body}</div>
           </ScrollArea>
         )}
@@ -2432,15 +2649,6 @@ function SessionFileContentViewImpl({
               : false
           }
           t={t}
-        />
-      ) : null}
-      {useLocalHtml && localHtmlPreview.state.status === 'confirming' ? (
-        <LocalHtmlPreviewConsentDialog
-          key={localHtmlHostPath}
-          open
-          fileName={normalizedPath.split('/').pop() ?? normalizedPath}
-          onConfirm={localHtmlPreview.confirm}
-          onCancel={localHtmlPreview.cancel}
         />
       ) : null}
     </div>
@@ -2726,7 +2934,7 @@ function saveStatusItem(
       return {
         key: 'save',
         label: t('sessions.fileSave.compactError', 'Save failed'),
-        title: `${t('sessions.fileSave.compactError', 'Save failed')}: ${status.message}`,
+        title: `${t('sessions.fileSave.compactError', 'Save failed')}: ${saveErrorDetail(status, t)}`,
         tone: 'danger',
       };
     case 'conflict_pending':
@@ -2744,6 +2952,28 @@ function saveStatusItem(
       };
   }
   return assertNever(status);
+}
+
+function saveErrorDetail(
+  status: Extract<SessionFileSaveStatus, { kind: 'error' }>,
+  t: SessionFileContentViewTranslation
+): string {
+  switch (status.messageCode) {
+    case 'save-unavailable':
+      return t('sessions.fileSave.unavailable', 'The file could not be saved right now.');
+    case 'conflict-resolution-unsupported':
+      return t(
+        'sessions.fileSave.conflictResolutionUnsupported',
+        'This file source cannot resolve save conflicts.'
+      );
+    case 'conflict-id-missing':
+      return t(
+        'sessions.fileSave.conflictIdMissing',
+        'The save conflict changed. Save again to see the latest conflict.'
+      );
+    case undefined:
+      return status.message;
+  }
 }
 
 function liveStatusItem(
@@ -2765,7 +2995,10 @@ function liveStatusItem(
       return {
         key: 'live-sync',
         label: t('sessions.fileLiveSync.compactDelayed', 'Live sync delayed'),
-        title: status.message,
+        title: t(
+          'sessions.fileLiveSync.delayedDetail',
+          'Realtime sync is delayed; disk save will still retry.'
+        ),
         tone: 'warning',
       };
   }

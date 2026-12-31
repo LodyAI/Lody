@@ -225,7 +225,7 @@ fn find_roost_notice_in_turns_picks_authoritative_primary_over_later_duplicate_i
         local_owner_hex: Some("22".repeat(32)),
         ..Default::default()
     };
-    let found = find_roost_notice_in_turns(&turns, "sys-dup-1", "item-1", &opts)
+    let found = find_roost_notice_in_turns(&turns, "sys-dup-1", "item-1", &opts, 0)
         .expect("must locate authoritative primary");
     assert_eq!(found.primary_turn_id, auth_tid);
     assert_eq!(found.meta["roleId"], json!("r-auth"));

@@ -1,15 +1,22 @@
 import type { Meta, StoryObj } from '@storybook/react';
 import { useMemo, useState, type ComponentProps } from 'react';
+import * as stylex from '@stylexjs/stylex';
 import { gzipSync } from 'fflate';
 import { CodeCollabSessionFileProvider } from '@/lib/code-collab-session-file-provider';
 import { useSessionDiffSummary } from '@/components/sessions/use-session-diff-summary';
 import { useTranslation } from 'react-i18next';
 import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
-import type { CodeCollabDiffManifestEntry, SessionId } from '@lody/shared';
+import type { CodeCollabDiffManifestEntry, MachineId, SessionId, SessionMeta } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { DesktopSessionDetailLayout } from '@/components/sessions/desktop-session-detail-layout';
+import { SessionChangesSidebar } from '@/components/sessions/session-changes-sidebar';
 import { SessionConversationDiffPanel } from '@/components/sessions/session-conversation-diff-panel';
+import { SessionFileContentView } from '@/components/sessions/session-file-content-view';
+import {
+  SessionSidePanelTabBar,
+  type SessionSidePanelTabItem,
+} from '@/components/sessions/session-side-panel-tab-bar';
 import {
   createFakeSessionFileProvider,
   type SessionFileDiffResult,
@@ -295,4 +302,198 @@ export const RemoteHunksChangingBase: Story = {
 export const RemoteHunksRetainedState: Story = {
   args: { ...RemoteHunksChangingBase.args },
   render: (args) => <RemoteHunksHarness {...args} retainOthers />,
+};
+
+const AUTH_OLD_TEXT = `export interface AuthSession {
+  userId: string;
+  token: string;
+}
+
+export function verifyToken(token: string): boolean {
+  return token.length > 0;
+}
+
+export function getAuthHeader(session: AuthSession): string {
+  return \`Bearer \${session.token}\`;
+}
+`;
+
+const AUTH_NEW_TEXT = `export interface AuthSession {
+  userId: string;
+  token: string;
+  expiresAt: number;
+}
+
+export function isSessionExpired(session: AuthSession, now = Date.now()): boolean {
+  return session.expiresAt <= now;
+}
+
+export function verifyToken(token: string): boolean {
+  return token.trim().length >= 16;
+}
+
+export function getAuthHeader(session: AuthSession): string {
+  if (isSessionExpired(session)) {
+    throw new Error('Auth session expired');
+  }
+  return \`Bearer \${session.token}\`;
+}
+`;
+
+const AUTH_WORKFLOW_SESSION: SessionMeta = {
+  id: 'synthetic-auth-workflow' as SessionId,
+  machineId: 'machine-1' as MachineId,
+  userId: 'user-1',
+  createdAt: '2026-08-01T00:00:00.000Z',
+  cliType: 'builtin',
+  agentType: 'codex',
+  status: { type: 'idle' },
+};
+
+const authWorkflowDiff: SessionFileDiffResult = {
+  status: 'ready',
+  path: 'src/auth.ts',
+  oldSnapshot: { kind: 'text', text: AUTH_OLD_TEXT },
+  newSnapshot: { kind: 'text', text: AUTH_NEW_TEXT },
+};
+
+const authWorkflowProvider = createFakeSessionFileProvider({
+  files: [{ path: 'src/auth.ts', kind: 'text', sourceState: 'live-collaborative' }],
+  snapshots: { 'src/auth.ts': { kind: 'text', text: AUTH_NEW_TEXT } },
+  diffs: { 'src/auth.ts': authWorkflowDiff },
+});
+authWorkflowProvider.getAllChangesDiff = async () => ({
+  status: 'ready',
+  base: 'abcdef1234567890abcdef1234567890abcdef12',
+  truncated: false,
+  entries: [{ path: 'src/auth.ts', diff: authWorkflowDiff }],
+});
+
+const authStoryStyles = stylex.create({
+  tabBar: {
+    height: '44px',
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'hsl(var(--border) / 0.5)',
+    flexShrink: 0,
+  },
+});
+
+function AuthChangesToDiffHarness({ withScope = false }: { withScope?: boolean }) {
+  const session: SessionMeta = withScope
+    ? {
+        ...AUTH_WORKFLOW_SESSION,
+        isWorktree: true,
+        baseBranch: 'main',
+      }
+    : AUTH_WORKFLOW_SESSION;
+  const [activeTabId, setActiveTabId] = useState<
+    'changes' | 'diff:all-changes' | 'file:src/auth.ts'
+  >('changes');
+  const [tabs, setTabs] = useState<SessionSidePanelTabItem[]>([
+    { id: 'changes', label: 'All Changes', kind: 'changes', closeable: true },
+    { id: 'files', label: 'Files', kind: 'files', closeable: true },
+  ]);
+
+  const openDiff = (filePath: string) => {
+    setTabs((current) =>
+      current.some((t) => t.id === 'diff:all-changes')
+        ? current
+        : [
+            ...current,
+            {
+              id: 'diff:all-changes',
+              label: 'All changes',
+              kind: 'diff',
+              filePath,
+              closeable: true,
+            },
+          ]
+    );
+    setActiveTabId('diff:all-changes');
+  };
+
+  const openFile = (filePath: string) => {
+    setTabs((current) =>
+      current.some((t) => t.id === 'file:src/auth.ts')
+        ? current
+        : [
+            ...current,
+            {
+              id: 'file:src/auth.ts',
+              label: 'auth.ts',
+              kind: 'file',
+              filePath,
+              closeable: true,
+            },
+          ]
+    );
+    setActiveTabId('file:src/auth.ts');
+  };
+
+  return (
+    <div
+      style={{
+        display: 'flex',
+        height: '100%',
+        flexDirection: 'column',
+        backgroundColor: 'hsl(var(--background))',
+      }}
+    >
+      <SessionSidePanelTabBar
+        scopeKey="story-conversation-diff"
+        tabs={tabs}
+        activeTabId={activeTabId}
+        onTabSelect={(id) => {
+          if (id === 'changes' || id === 'diff:all-changes' || id === 'file:src/auth.ts') {
+            setActiveTabId(id);
+          }
+        }}
+        onTabClose={() => {}}
+        closeTabLabel={(label) => `Close ${label}`}
+        xstyle={authStoryStyles.tabBar}
+      />
+      <div style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+        {activeTabId === 'changes' ? (
+          <SessionChangesSidebar
+            ready
+            synced
+            changeEntries={[{ filePath: 'src/auth.ts', add: 24, del: 11 }]}
+            changeFilePaths={['src/auth.ts']}
+            onOpenChangesDiff={(filePath) => openDiff(filePath)}
+          />
+        ) : activeTabId === 'diff:all-changes' ? (
+          <SessionConversationDiffPanel
+            active
+            sessionId={session.id}
+            turnId="all-changes"
+            mode="base"
+            allChangesScopeSupported
+            filePaths={['src/auth.ts']}
+            focusFilePath="src/auth.ts"
+            session={session}
+            fileProvider={authWorkflowProvider}
+            onOpenFile={(filePath) => openFile(filePath)}
+          />
+        ) : (
+          <SessionFileContentView
+            active
+            sessionId={session.id}
+            session={session}
+            filePath="src/auth.ts"
+            fileProvider={authWorkflowProvider}
+            onOpenDiff={(filePath) => openDiff(filePath)}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+export const AuthDiffWorkflow: Story = {
+  render: () => <AuthChangesToDiffHarness />,
+};
+
+export const AuthDiffWorkflowWithScope: Story = {
+  render: () => <AuthChangesToDiffHarness withScope />,
 };

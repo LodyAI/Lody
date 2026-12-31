@@ -10,7 +10,7 @@ import type { Logger } from '@/utils/logger';
 import { SessionDocument } from '@/lib/loro/doc';
 import { composeTestSessionDoc } from '../../tests/session-doc-fixture';
 import { createSessionBackend } from '@/session/session-backend';
-import { getSessionRoomId, type SessionId } from '@lody/shared';
+import { getSessionRoomId, type AcpCommandSummary, type SessionId } from '@lody/shared';
 import {
   remoteAutomationSecretEnvelopeSchema,
   type AutomationInvocation,
@@ -52,6 +52,8 @@ async function workspaceFixture(
     agentType?: string;
     latestUserMsgId?: string;
     acpSessionId?: string;
+    agentConfigId?: string;
+    contextWindowUsage?: { used: number; size: number };
   } = { id: 'session-a', machineId: 'machine', userId: 'user', collaborationStopped: false },
   existingRoot?: string,
   verifyRemoteControl?: (input: {
@@ -88,6 +90,7 @@ async function workspaceFixture(
     | undefined;
   let rewriteBarrier = false;
   let beforeArchiveAdmission: (() => Promise<void> | void) | undefined;
+  let acpCapabilities: { availableCommands?: AcpCommandSummary[] } | undefined;
   const editors = new Set(['user']);
   const authors = new Map([['session-a', 'user']]);
   const authority = {
@@ -170,6 +173,7 @@ async function workspaceFixture(
         signMachineInput: async () => undefined,
         getOrCreateSessionDoc: async () => doc,
         getAgentConfigForMachineLaunch: async () => quota?.config,
+        getAcpCapabilities: async () => acpCapabilities,
       },
       hasAutomationSessionWork: () => false,
       resolveAutomationWorkdir: async () => root,
@@ -204,6 +208,9 @@ async function workspaceFixture(
       hook: (() => Promise<{ value: 'yes' | 'no' | 'unknown'; reason: string }>) | undefined
     ) => {
       settledOverride = hook;
+    },
+    testSetAcpCapabilities: (value: { availableCommands?: AcpCommandSummary[] } | undefined) => {
+      acpCapabilities = value;
     },
     testBeforeArchiveAdmission: (hook: (() => Promise<void> | void) | undefined) => {
       beforeArchiveAdmission = hook;
@@ -932,7 +939,7 @@ describe('Automation control authority', () => {
     expect(await backend.getMessageQueue()).toHaveLength(1);
     expect(meta.autoDelivery).toMatchObject({ state: 'merge', prUrl });
   });
-  it('defers a queued mark_ready request when unpushed commits arrive before idle and resumes after push', async () => {
+  it('dispatches a queued mark_ready request even when the local workspace is dirty or unpushed', async () => {
     vi.useFakeTimers();
     const prUrl = 'https://gitlab.com/team/service/-/merge_requests/11';
     const meta = {
@@ -942,6 +949,7 @@ describe('Automation control authority', () => {
       cliType: 'builtin',
       agentType: 'antigravity',
       collaborationStopped: false,
+      workspaceDirty: false,
       workspaceUnpushed: false,
       pullRequests: [{ url: prUrl, status: 'draft' as const }],
       autoDelivery: undefined as Record<string, unknown> | null | undefined,
@@ -977,35 +985,21 @@ describe('Automation control authority', () => {
     expect(receiptsBefore).toHaveLength(1);
     expect(receiptsBefore[0]).toMatchObject({ state: 'blocked', reason: 'session_work_active' });
 
-    // Agent finishes turn with an unpushed commit before the mark_ready receipt dispatches.
+    // Local dirty/unpushed flags (e.g. submodule updates or another repo checkout) do not block delivery.
+    meta.workspaceDirty = true;
     meta.workspaceUnpushed = true;
     host.testSetSettled(async () => ({ value: 'yes', reason: 'group_settled' }));
     host.testNotifyIdle('session-a' as SessionId);
     await vi.advanceTimersByTimeAsync(1);
 
     const backend = await createSessionBackend(host.testDocument);
-    expect(await backend.getMessageQueue()).toHaveLength(0);
-    expect(host.ledger.receipt(receiptsBefore[0].id)).toMatchObject({
-      state: 'blocked',
-      reason: 'guard:delivery_workspace_unpushed',
-    });
-    expect(meta.autoDelivery).toMatchObject({
-      state: 'stalled',
-      reason: 'workspace_unpushed',
-      prUrl,
-    });
-
-    // After pushing, the same mark_ready receipt dispatches without burning a second attempt.
-    meta.workspaceUnpushed = false;
-    await host.wake();
-    await vi.advanceTimersByTimeAsync(1);
     expect(await backend.getMessageQueue()).toHaveLength(1);
     expect(
       host.ledger.activities().filter((receipt) => receipt.event.source === 'lody/auto-delivery')
     ).toHaveLength(1);
     expect(meta.autoDelivery).toMatchObject({ state: 'pr', prUrl });
   });
-  it('re-checks freshness and CI before resuming a deferred merge request after workspace recovery', async () => {
+  it('re-checks CI preconditions before dispatching a deferred merge request and ignores dirty local workspaces', async () => {
     vi.useFakeTimers();
     const prUrl = 'https://github.com/owner/project/pull/88';
     const head1 = 'a'.repeat(40);
@@ -1016,7 +1010,8 @@ describe('Automation control authority', () => {
       cliType: 'builtin',
       agentType: 'antigravity',
       collaborationStopped: false,
-      workspaceUnpushed: false,
+      workspaceDirty: true,
+      workspaceUnpushed: true,
       pullRequests: [{ url: prUrl, status: 'open' as const }],
       autoDelivery: undefined as Record<string, unknown> | null | undefined,
     };
@@ -1051,8 +1046,8 @@ describe('Automation control authority', () => {
       host.ledger.activities().find((receipt) => receipt.event.source === 'lody/auto-delivery')
     );
 
-    // Unpushed work appears before idle -> merge defers on guard:delivery_workspace_unpushed.
-    meta.workspaceUnpushed = true;
+    // 1. CI begins re-running on head1 before idle -> merge defers on guard:delivery_ci_pending.
+    await observe('p');
     host.testSetSettled(async () => ({ value: 'yes', reason: 'group_settled' }));
     host.testNotifyIdle('session-a' as SessionId);
     await vi.advanceTimersByTimeAsync(1);
@@ -1060,27 +1055,11 @@ describe('Automation control authority', () => {
     expect(await backend.getMessageQueue()).toHaveLength(0);
     expect(host.ledger.receipt(mergeReceipt.id)).toMatchObject({
       state: 'blocked',
-      reason: 'guard:delivery_workspace_unpushed',
-    });
-
-    // 1. Workspace clears with NO fresh PR observation yet -> still must NOT merge stale head1.
-    meta.workspaceUnpushed = false;
-    await host.wake();
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(await backend.getMessageQueue()).toHaveLength(0);
-    expect(meta.autoDelivery).toMatchObject({ state: 'ci', prUrl });
-
-    // 2. Fresh observation shows same head1 with CI re-running (pending) -> still must NOT merge.
-    await observe('p');
-    await host.wake();
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(await backend.getMessageQueue()).toHaveLength(0);
-    expect(host.ledger.receipt(mergeReceipt.id)).toMatchObject({
-      state: 'blocked',
       reason: 'guard:delivery_ci_pending',
     });
+    expect(meta.autoDelivery).toMatchObject({ state: 'ci', prUrl });
 
-    // 3. Fresh observation shows same head1 with CI failed -> old merge supersedes and fix_ci dispatches instead.
+    // 2. Fresh observation shows same head1 with CI failed -> old merge supersedes and fix_ci dispatches instead.
     await observe('f');
     await host.wake();
     await vi.advanceTimersByTimeAsync(1);
@@ -1485,6 +1464,66 @@ describe('Automation control authority', () => {
     ]);
     expect(await host.command({ type: 'settings', sessionId: 'session-a' })).toMatchObject({
       recoverCapacity: true,
+    });
+  });
+  it('reports detected compact facts on settings and configure responses', async () => {
+    const host = await workspaceFixture({
+      id: 'session-a',
+      machineId: 'machine',
+      userId: 'user',
+      collaborationStopped: false,
+      agentConfigId: 'config',
+      contextWindowUsage: { used: 120_000, size: 200_000 },
+    });
+    host.testSetAcpCapabilities({ availableCommands: [{ name: '/compact' }] });
+    host.ledger.publish({
+      id: 'event-1',
+      source: 'session/session-a',
+      type: 'session.turn.finalized',
+      version: 1,
+      subject: 'turn-1',
+      observedAt: 1_000_000,
+      scope: { workspaceId: 'workspace', sessionId: 'session-a' },
+      data: {
+        turnId: 'turn-1',
+        outcome: 'completed',
+        released: true,
+        finalized: true,
+        context: { used: 110_000, size: 200_000 },
+        promptCache: {
+          retention: 'short',
+          ttlMs: 300_000,
+          warm: true,
+          lastSettledAtUnixMs: 1_000_000,
+          expiresAtUnixMs: 1_300_000,
+          compactedSince: false,
+        },
+      },
+      provenance: 'callback',
+      completeness: 'observed',
+      depth: 0,
+    });
+    expect(await host.command({ type: 'settings', sessionId: 'session-a' })).toMatchObject({
+      compactWhenIdleDetection: {
+        nativeCompact: 'supported',
+        context: { used: 120_000, size: 200_000 },
+        promptCache: { ttlMs: 300_000, warm: true, observedAt: 1_000_000 },
+      },
+    });
+    expect(
+      await host.command({
+        type: 'configure',
+        sessionId: 'session-a',
+        settings: {
+          compactWhenIdle: { contextTokens: 160_000, cacheTtlMs: 300_000, leadTimeMs: 60_000 },
+        },
+      })
+    ).toMatchObject({
+      compactWhenIdle: { contextTokens: 160_000, cacheTtlMs: 300_000, leadTimeMs: 60_000 },
+      compactWhenIdleDetection: {
+        nativeCompact: 'supported',
+        promptCache: { ttlMs: 300_000, observedAt: 1_000_000 },
+      },
     });
   });
   it('rejects a proof when the response recipient is substituted', async () => {

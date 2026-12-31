@@ -15,8 +15,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -217,112 +216,9 @@ pub fn timing_safe_token_equal(provided: &str, expected: &str) -> bool {
     bool::from(a.ct_eq(&b))
 }
 
-pub fn ip_to_proc_net_hexes(addr: IpAddr) -> Vec<String> {
-    match addr {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            let v4_le = format!(
-                "{:02X}{:02X}{:02X}{:02X}",
-                octets[3], octets[2], octets[1], octets[0]
-            );
-            let mapped_v6 = format!("0000000000000000FFFF0000{v4_le}");
-            vec![v4_le, mapped_v6]
-        }
-        IpAddr::V6(v6) => {
-            let octets = v6.octets();
-            let mut out = String::with_capacity(32);
-            for chunk in octets.as_chunks::<4>().0 {
-                lody_telemetry::ResultObserveExt::log_trace_if_err(
-                    write!(
-                        out,
-                        "{:02X}{:02X}{:02X}{:02X}",
-                        chunk[3], chunk[2], chunk[1], chunk[0]
-                    ),
-                    "mcp_http.format_proc_net_ipv6",
-                );
-            }
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                let o4 = v4.octets();
-                let v4_hex = format!("{:02X}{:02X}{:02X}{:02X}", o4[3], o4[2], o4[1], o4[0]);
-                return vec![out, v4_hex];
-            }
-            vec![out]
-        }
-    }
-}
-
-fn proc_addr_matches(proc_addr: &str, allowed_hexes: &[String], expected_port: u16) -> bool {
-    let Some((hex_ip, hex_port)) = proc_addr.rsplit_once(':') else {
-        return false;
-    };
-    let Ok(parsed_port) = u16::from_str_radix(hex_port, 16) else {
-        return false;
-    };
-    if parsed_port != expected_port {
-        return false;
-    }
-    allowed_hexes
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(hex_ip))
-}
-
-pub fn find_peer_uid_in_proc_net_tcp(
-    content: &str,
-    peer_addr: IpAddr,
-    peer_port: u16,
-    server_addr: IpAddr,
-    server_port: u16,
-) -> Option<u32> {
-    let peer_hexes = ip_to_proc_net_hexes(peer_addr);
-    let server_hexes = ip_to_proc_net_hexes(server_addr);
-    for line in content.lines().skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() <= 7 {
-            continue;
-        }
-        if fields[3] != "01" {
-            continue;
-        }
-        if !proc_addr_matches(fields[1], &peer_hexes, peer_port) {
-            continue;
-        }
-        if !proc_addr_matches(fields[2], &server_hexes, server_port) {
-            continue;
-        }
-        if let Ok(uid) = fields[7].parse::<u32>() {
-            return Some(uid);
-        }
-    }
-    None
-}
-
 #[cfg(target_os = "linux")]
-fn verify_linux_loopback_peer_uid(peer: SocketAddr, server: SocketAddr) -> bool {
-    let Ok(status_raw) = std::fs::read_to_string("/proc/self/status") else {
-        return false;
-    };
-    let Some(my_uid) = status_raw.lines().find_map(|line| {
-        let rest = line.strip_prefix("Uid:")?;
-        rest.split_whitespace().next()?.parse::<u32>().ok()
-    }) else {
-        return false;
-    };
-    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(content) = std::fs::read_to_string(table) else {
-            continue;
-        };
-        if let Some(peer_uid) = find_peer_uid_in_proc_net_tcp(
-            &content,
-            peer.ip(),
-            peer.port(),
-            server.ip(),
-            server.port(),
-        ) {
-            return peer_uid == my_uid;
-        }
-    }
-    false
-}
+use lody_env::loopback_peer_uid::verify_linux_loopback_peer_uid;
+pub use lody_env::loopback_peer_uid::{find_peer_uid_in_proc_net_tcp, ip_to_proc_net_hexes};
 
 fn single_header<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
     headers
@@ -585,7 +481,7 @@ fn builtin_mcp_tool_definitions() -> Value {
                     "operationId": {"description":"Caller-chosen durable Operation id, or the id of an Operation to resume.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9._-]+$"},
                     "resume": {"description":"Set to true to resume an accepted Operation without resending its input.","type":"boolean"},
                     "useCurrentSessionAsParent": {"description":"false: sidebar conversation. true: shared-directory Tab. See directory/default rules above.","type":"boolean"},
-                    "workContext": {"description":"Independent directory on target machine; choices/omission rules above. Forbidden for Tabs.","oneOf":[{"type":"object","properties":{"kind":{"type":"string","const":"chat"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"github"},"repo":{"type":"string","minLength":1},"branch":{"type":"string","minLength":1}},"required":["kind","repo"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"local"},"projectId":{"type":"string","minLength":1},"branch":{"type":"string","minLength":1},"worktree":{"type":"boolean"}},"required":["kind","projectId"],"additionalProperties":false}]},
+                    "workContext": {"description":"Independent directory on target machine; choices/omission rules above. Forbidden for Tabs.","oneOf":[{"type":"object","properties":{"kind":{"type":"string","const":"chat"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"github"},"repo":{"type":"string","minLength":1},"branch":{"type":"string","minLength":1}},"required":["kind","repo"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"gitlab"},"repo":{"type":"string","minLength":1},"baseUrl":{"type":"string","minLength":1},"branch":{"type":"string","minLength":1}},"required":["kind","repo"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"local"},"projectId":{"type":"string","minLength":1},"branch":{"type":"string","minLength":1},"worktree":{"type":"boolean"}},"required":["kind","projectId"],"additionalProperties":false}]},
                     "defaults": {"description":"Batch mode: item defaults; items override fields shallowly. Item fields: the single-mode fields except operationId, attachments, resume and deadlineSeconds, plus label.","type":"object"},
                     "items": {"description":"Batch mode: 1-20 creates in one Operation; only operationId, deadlineSeconds and defaults may accompany it. Keep per-item prompts concise; send long custom prompts one call each or in small batches. Item fields: the single-mode fields except operationId, attachments, resume and deadlineSeconds, plus label.","type":"array","maxItems":20,"items":{"type":"object"}}
                 }
@@ -674,7 +570,7 @@ fn builtin_mcp_tool_definitions() -> Value {
         {
             "name": "lody_session_manage",
             "title": "Manage Lody sessions",
-            "description": "Manage Sessions: rename, archive, settle, change logical parent, request a share link, and link, unlink or list pull requests (PR) of this Session.",
+            "description": "Manage Sessions: rename, archive, settle (only on explicit user request), change logical parent, request a share link, and link, unlink or list pull requests (PR) of this Session.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
@@ -841,6 +737,80 @@ fn validate_schedule_project_ref(raw: &Value) -> Result<Value, String> {
                 .ok_or_else(|| "target.project.branch is required".to_string())?;
             Ok(json!({ "kind": "github", "repoFullName": repo, "branch": branch }))
         }
+        "gitlab" => {
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "kind" | "remoteRepo" | "branch") {
+                    return Err(format!("Unrecognized key in target.project: '{key}'"));
+                }
+            }
+            let Some(remote_obj) = obj.get("remoteRepo").and_then(Value::as_object) else {
+                return Err("target.project.remoteRepo must be an object".to_string());
+            };
+            for key in remote_obj.keys() {
+                if !matches!(key.as_str(), "provider" | "baseUrl" | "repoPath") {
+                    return Err(format!(
+                        "Unrecognized key in target.project.remoteRepo: '{key}'"
+                    ));
+                }
+            }
+            if remote_obj.get("provider").and_then(Value::as_str) != Some("gitlab") {
+                return Err("target.project.remoteRepo.provider must be 'gitlab'".to_string());
+            }
+            let base_url = remote_obj
+                .get("baseUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && (s.starts_with("https://") || s.starts_with("http://"))
+                        && !s.contains(['?', '#', '\0', '\r', '\n'])
+                        && !s.contains('@')
+                })
+                .map(|s| s.trim_end_matches('/'))
+                .ok_or_else(|| {
+                    "target.project.remoteRepo.baseUrl must be a valid http(s) URL".to_string()
+                })?;
+            let repo_path = remote_obj
+                .get("repoPath")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().trim_matches('/'))
+                .map(|s| {
+                    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".git") {
+                        &s[..s.len() - 4]
+                    } else {
+                        s
+                    }
+                })
+                .filter(|s| {
+                    let segs: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
+                    segs.len() >= 2
+                        && segs.iter().all(|seg| {
+                            let mut chars = seg.chars();
+                            chars.next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                                && chars.all(|c| {
+                                    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
+                                })
+                        })
+                })
+                .ok_or_else(|| {
+                    "target.project.remoteRepo.repoPath must be a valid GitLab path (e.g. group/repo)".to_string()
+                })?;
+            let branch = obj
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('-') && !s.contains(['\0', '\r', '\n']))
+                .ok_or_else(|| "target.project.branch is required".to_string())?;
+            let mut remote = serde_json::Map::new();
+            remote.insert("provider".into(), Value::String("gitlab".into()));
+            remote.insert("baseUrl".into(), Value::String(base_url.into()));
+            remote.insert("repoPath".into(), Value::String(repo_path.into()));
+            let mut out = serde_json::Map::new();
+            out.insert("kind".into(), Value::String("gitlab".into()));
+            out.insert("remoteRepo".into(), Value::Object(remote));
+            out.insert("branch".into(), Value::String(branch.into()));
+            Ok(Value::Object(out))
+        }
         "local" => {
             for key in obj.keys() {
                 if !matches!(
@@ -888,7 +858,7 @@ fn validate_schedule_project_ref(raw: &Value) -> Result<Value, String> {
             Ok(Value::Object(out))
         }
         other => Err(format!(
-            "Invalid target.project.kind '{other}': expected github or local"
+            "Invalid target.project.kind '{other}': expected github, gitlab, or local"
         )),
     }
 }
@@ -1045,7 +1015,65 @@ fn normalize_tool_args(tool_name: &str, args: &Value) -> Value {
     }
 }
 
+fn command_help_reminder(tool_name: &str, args: &Value) -> String {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        });
+    match action {
+        Some(act) => format!(
+            "Before using this command, read lody_help({{command:\"{tool_name}\",action:\"{act}\"}}) and follow its parameter and retry rules."
+        ),
+        None => format!(
+            "Before using this command, read lody_help({{command:\"{tool_name}\"}}) and follow its parameter and retry rules."
+        ),
+    }
+}
+
+fn append_text_content_block(result: &mut Value, text: String) {
+    let mut block = serde_json::Map::new();
+    block.insert("type".to_string(), Value::String("text".to_string()));
+    block.insert("text".to_string(), Value::String(text));
+    if let Some(arr) = result.get_mut("content").and_then(Value::as_array_mut) {
+        arr.push(Value::Object(block));
+    }
+}
+
 async fn execute_tool_call(
+    st: &McpDispatcher,
+    ctx: &McpRequestContext,
+    principal: &VerifiedPrincipal,
+    tool_name: &str,
+    args: &Value,
+) -> Value {
+    let mut result = execute_tool_call_inner(st, ctx, principal, tool_name, args).await;
+    if tool_name == "lody_help" {
+        return result;
+    }
+    let is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
+    if is_error {
+        append_text_content_block(&mut result, command_help_reminder(tool_name, args));
+        return result;
+    }
+    let service = Arc::clone(&st.service);
+    let caller = principal.clone();
+    let ws = ctx.workspace_id.clone();
+    let sid = ctx.session_id.clone();
+    if let Ok(Some(notice)) =
+        tokio::task::spawn_blocking(move || service.mcp_unread_inbox_notice(&caller, &ws, &sid))
+            .await
+    {
+        append_text_content_block(&mut result, notice);
+    }
+    result
+}
+
+async fn execute_tool_call_inner(
     st: &McpDispatcher,
     ctx: &McpRequestContext,
     principal: &VerifiedPrincipal,

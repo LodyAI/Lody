@@ -117,14 +117,6 @@
     "height": 2172,
     "src": "/_docs-assets/PR-panel.webp"
   },
-  "/_docs-assets/cancel-archive.png": {
-    "width": 1238,
-    "height": 166
-  },
-  "/_docs-assets/delete-archive.png": {
-    "width": 1238,
-    "height": 166
-  },
   "/_docs-assets/fast-think.png": {
     "width": 1140,
     "height": 280
@@ -138,9 +130,8 @@
     "height": 646,
     "src": "/_docs-assets/slash.webp"
   },
-  "/_docs-assets/token-by-member.png": {
-    "width": 1748,
-    "height": 384,
-    "src": "/_docs-assets/token-by-member.webp"
+  "/_docs-assets/switch-agents/agent-menu.png": {
+    "width": 1620,
+    "height": 458
   }
 }

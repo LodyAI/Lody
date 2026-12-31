@@ -1,5 +1,5 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
-import type { CloudApi } from '@lody/cloud-api';
+import type { CloudApi, E2eeMemberReplies, E2eeMemberRequest } from '@lody/cloud-api';
 import type { WorkspaceId } from '@lody/shared';
 import {
   CLOUD_PLATFORM_CAPABILITIES,
@@ -16,6 +16,7 @@ import {
   LOCAL_PLATFORM_CAPABILITIES,
   PLATFORM_CAPABILITIES,
   type PlatformSessionState,
+  type E2eeWorkspaceRuntime,
   type E2eeMachineSharingRequests,
   type E2eeMachineSharingReplies,
   type E2eeMachineSharingHeadState,
@@ -25,6 +26,19 @@ import {
   resolveRuntimeArtifactsBaseUrl,
   resolvePlatformKind,
 } from '../src/index';
+
+it('binds join progress to the applicant and workspace and keeps full requests for review', () => {
+  type Receipt = Awaited<ReturnType<NonNullable<E2eeWorkspaceRuntime['prepareMemberJoin']>>>;
+  expectTypeOf<Receipt>().toEqualTypeOf<{
+    accountId: string;
+    workspaceId: string;
+    requestId: string;
+    state: E2eeMemberRequest['state'];
+  }>();
+  type Pending = Awaited<ReturnType<NonNullable<E2eeWorkspaceRuntime['memberJoinRequests']>>>;
+  expectTypeOf<Pending['items'][number]>().toMatchTypeOf<E2eeMemberRequest>();
+  expectTypeOf<E2eeMemberReplies['submit']>().toEqualTypeOf<E2eeMemberRequest>();
+});
 
 it('keeps machine sharing tombstones and account display outside execution credentials', () => {
   expectTypeOf<E2eeMachineSharingRequests['commit']>().toMatchTypeOf<{ generation: string }>();
@@ -72,11 +86,12 @@ describe('resolvePlatformKind', () => {
 });
 
 describe('capabilities', () => {
-  it('local set is empty; cloud set covers every capability', () => {
+  it('local set is empty; cloud set covers every cloud capability', () => {
     expect(LOCAL_PLATFORM_CAPABILITIES.list()).toEqual([]);
     for (const capability of PLATFORM_CAPABILITIES) {
       expect(LOCAL_PLATFORM_CAPABILITIES.has(capability)).toBe(false);
-      expect(CLOUD_PLATFORM_CAPABILITIES.has(capability)).toBe(true);
+      // The host decides about local workspaces, not the cloud.
+      expect(CLOUD_PLATFORM_CAPABILITIES.has(capability)).toBe(capability !== 'localWorkspaces');
     }
   });
 
@@ -193,6 +208,7 @@ describe('createLocalCloudPort', () => {
     expect(port.prAssociation).toBeNull();
     expect(port.attachmentUpload).toBeNull();
     expect(port.remotePreview).toBeNull();
+    expect(port.memoryStorage).toBeNull();
     expect(port.runtimeArtifacts.baseUrl).toBe(DEFAULT_RUNTIME_ARTIFACTS_BASE_URL);
 
     await expect(

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  LODY_MEMORY_PROVIDER_ID,
   MemoryBindingSchema,
   MemoryProviderRequestSchema,
   isLocalOnlyMemoryProvider,
@@ -155,17 +156,48 @@ export function createNowledgeMemoryProvider(run: MemoryCommandRunner = runNmem)
   };
 }
 
+/** First-party repository provider whose repositories are managed through `machine/memory-repo`. */
+export function createLodyMemoryProvider(): MemoryProvider {
+  const unsupportedMutation = async (): Promise<never> => {
+    throw new Error('Lody Memory repositories are managed through repository management.');
+  };
+  return {
+    id: LODY_MEMORY_PROVIDER_ID,
+    probe: async () => 'ready',
+    list: async () => [],
+    create: unsupportedMutation,
+    update: unsupportedMutation,
+    environment: () => ({}),
+  };
+}
+
 const providers: readonly MemoryProvider[] = [
   createNowledgeMemoryProvider(),
   createEverMeMemoryProvider(),
   createPowerContextMemoryProvider(),
+  createLodyMemoryProvider(),
 ];
+/** Environment variables owned by memory provider bindings and stripped before applying a session's binding. */
+export const MEMORY_ENV_KEYS = ['NMEM_AGENT_ID'] as const;
+
 export function memoryEnvironment(binding: MemoryBinding | undefined): Record<string, string> {
   if (!binding) return {};
   const validated = MemoryBindingSchema.parse(binding);
   const provider = providers.find((entry) => entry.id === validated.providerId);
   if (!provider) throw new Error(`Unsupported memory provider: ${validated.providerId}`);
   return provider.environment(validated.memoryId);
+}
+
+/** Returns a shallow clone of `baseEnv` with inherited provider memory keys removed and `binding` applied. */
+export function applyMemoryEnvironment(
+  baseEnv: NodeJS.ProcessEnv,
+  binding: MemoryBinding | undefined
+): NodeJS.ProcessEnv {
+  const nextEnv: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of MEMORY_ENV_KEYS) {
+    delete nextEnv[key];
+  }
+  return Object.assign(nextEnv, memoryEnvironment(binding));
 }
 
 /**

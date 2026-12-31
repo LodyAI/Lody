@@ -1,0 +1,652 @@
+{
+ "provider": {
+  "cliType": "builtin",
+  "agentType": "codex"
+ },
+ "acpSessionId": "22222222-2222-7222-8222-222222222222",
+ "protocol": 2,
+ "initialize": {
+  "protocolVersion": 2,
+  "info": {
+   "name": "acp-extension-codex",
+   "title": "Codex",
+   "version": "1.12.0"
+  },
+  "capabilities": {
+   "_meta": {
+    "lody": {
+     "promptSuggestions": {
+      "version": 1
+     },
+     "usage": {
+      "version": 1
+     },
+     "rateLimits": {
+      "version": 1,
+      "query": true
+     },
+     "forkAtTurn": {
+      "version": 1
+     },
+     "goal": {
+      "version": 1,
+      "actions": [
+       "set",
+       "pause",
+       "resume",
+       "clear"
+      ],
+      "controlActions": [
+       "pause",
+       "clear"
+      ],
+      "promptActions": [
+       "set",
+       "pause",
+       "resume",
+       "clear"
+      ]
+     },
+     "sessionArchive": {
+      "version": 1,
+      "mode": "native"
+     },
+     "worktreeProject": {
+      "version": 1
+     },
+     "mcpApps": {
+      "version": 1
+     }
+    }
+   },
+   "auth": {
+    "status": {},
+    "_meta": {
+     "authStatus": {}
+    }
+   },
+   "providers": {},
+   "quota": {},
+   "session": {
+    "prompt": {
+     "embeddedContext": {},
+     "image": {}
+    },
+    "mcp": {
+     "stdio": {},
+     "http": {},
+     "acp": {}
+    },
+    "delete": {},
+    "additionalDirectories": {},
+    "fork": {},
+    "options": {},
+    "title": {},
+    "systemPrompt": {}
+   }
+  },
+  "_meta": {
+   "steering": {
+    "supported": true
+   },
+   "sessionRead": {
+    "supported": true
+   }
+  },
+  "authMethods": []
+ },
+ "list": {
+  "first": {
+   "sessions": [
+    {
+     "sessionId": "22222222-2222-7222-8222-222222222222",
+     "cwd": "/workspace/project",
+     "title": "List the files and add a note",
+     "updatedAt": "2026-12-23T04:09:28.000Z"
+    }
+   ],
+   "nextCursor": null
+  }
+ },
+ "readResult": {
+  "configOptions": [
+   {
+    "configId": "model",
+    "name": "Model",
+    "description": "Model Codex uses for the session",
+    "category": "model",
+    "type": "select",
+    "currentValue": "gpt-5.5-codex",
+    "options": [
+     {
+      "value": "gpt-5.5-codex",
+      "name": "5.5 Codex",
+      "description": null
+     },
+     {
+      "value": "gpt-6.3-astra",
+      "name": "6.3 Astra",
+      "description": "Our most capable and intuitive model."
+     }
+    ]
+   },
+   {
+    "configId": "mode",
+    "name": "Mode",
+    "description": "Approval and sandboxing preset for the session",
+    "category": "mode",
+    "type": "select",
+    "currentValue": "agent",
+    "options": [
+     {
+      "value": "read-only",
+      "name": "Read-only",
+      "description": "Requires approval to edit files and run commands.",
+      "_meta": {
+       "kind": "standard"
+      }
+     },
+     {
+      "value": "agent",
+      "name": "Agent",
+      "description": "Read and edit files, and run commands.",
+      "_meta": {
+       "kind": "standard"
+      }
+     }
+    ]
+   },
+   {
+    "configId": "plan_mode",
+    "name": "Plan",
+    "description": "Plan before implementing; permissions are controlled separately.",
+    "type": "boolean",
+    "currentValue": false
+   }
+  ]
+ },
+ "updates": [
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "user_message",
+    "messageId": "item-1",
+    "content": [],
+    "_meta": null
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "messageId": "item-1",
+    "content": {
+     "type": "text",
+     "text": "List the files and add a note"
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "agent_thought",
+    "messageId": "item-2",
+    "content": [],
+    "_meta": null
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "agent_thought_chunk",
+    "messageId": "item-2",
+    "content": {
+     "type": "text",
+     "text": "**Planning** the listing"
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "agent_message",
+    "messageId": "item-3",
+    "content": [],
+    "_meta": null
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "item-3",
+    "content": {
+     "type": "text",
+     "text": "I will list the files."
+    },
+    "_meta": {
+     "lody": {
+      "turnId": "turn-1",
+      "messagePhase": "commentary"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "terminal_update",
+    "terminalId": "call_ls",
+    "command": "ls -la",
+    "cwd": "/workspace/project"
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "call_ls",
+    "kind": "execute",
+    "title": "ls -la",
+    "status": "in_progress",
+    "rawInput": {
+     "command": "/bin/bash -lc 'ls -la'",
+     "cwd": "/workspace/project"
+    },
+    "content": [
+     {
+      "type": "terminal",
+      "terminalId": "call_ls"
+     }
+    ],
+    "locations": [
+     {
+      "path": "/workspace/project"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "terminal_update",
+    "terminalId": "call_ls",
+    "output": {
+     "data": "UkVBRE1FLm1kDQo="
+    },
+    "exitStatus": {
+     "exitCode": 0,
+     "signal": null
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "call_ls",
+    "status": "completed",
+    "rawOutput": {
+     "formatted_output": "README.md\n",
+     "exit_code": 0
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "call_patch",
+    "kind": "edit",
+    "title": "Editing files",
+    "status": "completed",
+    "locations": [
+     {
+      "path": "/workspace/project/note.txt"
+     }
+    ],
+    "content": [
+     {
+      "type": "diff",
+      "changes": [
+       {
+        "operation": "add",
+        "path": "/workspace/project/note.txt"
+       }
+      ],
+      "patch": {
+       "format": "git_patch",
+       "text": "diff --git /workspace/project/note.txt /workspace/project/note.txt\nnew file mode 100644\n--- /dev/null\n+++ /workspace/project/note.txt\n@@ -0,0 +1 @@\n+a note\n"
+      },
+      "_meta": {
+       "kind": "add"
+      }
+     }
+    ],
+    "name": null,
+    "rawInput": null,
+    "rawOutput": null,
+    "capabilities": null,
+    "_meta": null
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "agent_message",
+    "messageId": "item-4",
+    "content": [],
+    "_meta": null
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "item-4",
+    "content": {
+     "type": "text",
+     "text": "Added the note."
+    },
+    "_meta": {
+     "lody": {
+      "turnId": "turn-1",
+      "messagePhase": "final_answer"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "user_message",
+    "messageId": "item-5",
+    "content": [],
+    "_meta": null
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "messageId": "item-5",
+    "content": {
+     "type": "text",
+     "text": "Thanks"
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "cursor_update",
+    "cursorId": "before:turn-2",
+    "capabilities": {
+     "fork": {}
+    },
+    "anchor": {
+     "type": "user_message",
+     "messageId": "item-5",
+     "position": "before"
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "agent_message",
+    "messageId": "item-6",
+    "content": [],
+    "_meta": null
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "item-6",
+    "content": {
+     "type": "text",
+     "text": "You are welcome."
+    },
+    "_meta": {
+     "lody": {
+      "turnId": "turn-2",
+      "messagePhase": "final_answer"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "cursor_update",
+    "cursorId": "after:turn-2",
+    "capabilities": {
+     "fork": {}
+    },
+    "anchor": {
+     "type": "agent_message",
+     "messageId": "item-6",
+     "position": "after"
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "replay_complete"
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "goal": null
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "title": "List the files and add a note",
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "goal": null,
+      "titleSource": "fallback"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "codex": {
+      "threadStatus": {
+       "type": "idle"
+      }
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "title": "List the files and add a note",
+    "_meta": null
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "codex": {
+      "threadStatus": {
+       "type": "idle"
+      }
+     },
+     "lody": {
+      "goal": null,
+      "titleSource": "fallback"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "state_update",
+    "state": "idle",
+    "background": []
+   }
+  }
+ ],
+ "expected": {
+  "runtimeConfig": {
+   "acpSessionId": "22222222-2222-7222-8222-222222222222",
+   "configOptionValues": {
+    "model": "gpt-5.5-codex",
+    "mode": "agent",
+    "plan_mode": false
+   },
+   "modeId": "agent",
+   "modelId": "gpt-5.5-codex"
+  },
+  "history": [
+   {
+    "id": "builtin:codex:22222222-2222-7222-8222-222222222222:turn:0:6759bd0266db7d4e",
+    "role": "user",
+    "items": [
+     {
+      "type": "text",
+      "text": "List the files and add a note"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "status": "handled",
+    "read": true,
+    "userId": "user-1",
+    "finished": true,
+    "fileDiff": [],
+    "inputConfig": {
+     "prompt": "List the files and add a note",
+     "cliType": "builtin",
+     "agentType": "codex"
+    }
+   },
+   {
+    "id": "builtin:codex:22222222-2222-7222-8222-222222222222:turn:1:3bdf39312299481f",
+    "role": "assistant",
+    "items": [
+     {
+      "type": "thought",
+      "text": "**Planning** the listing"
+     },
+     {
+      "type": "text",
+      "text": "I will list the files.",
+      "messagePhase": "commentary"
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "call_ls",
+      "title": "ls -la",
+      "kind": "execute",
+      "status": "in_progress",
+      "content": [
+       {
+        "type": "terminal",
+        "terminalId": "call_ls"
+       },
+       {
+        "type": "terminal_command",
+        "command": "/bin/bash -lc 'ls -la'",
+        "args": [],
+        "cwd": "/workspace/project"
+       }
+      ],
+      "locations": [
+       {
+        "path": "/workspace/project"
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "call_patch",
+      "title": "Editing files",
+      "kind": "edit",
+      "status": "completed",
+      "locations": [
+       {
+        "path": "/workspace/project/note.txt"
+       }
+      ]
+     },
+     {
+      "type": "text",
+      "text": "Added the note.",
+      "messagePhase": "final_answer"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "fileDiff": [],
+    "acpTurnId": "turn-1",
+    "finished": true
+   },
+   {
+    "id": "builtin:codex:22222222-2222-7222-8222-222222222222:turn:2:f45459506b54b22c",
+    "role": "user",
+    "items": [
+     {
+      "type": "text",
+      "text": "Thanks"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "status": "handled",
+    "read": true,
+    "userId": "user-1",
+    "finished": true,
+    "fileDiff": [],
+    "inputConfig": {
+     "prompt": "Thanks",
+     "cliType": "builtin",
+     "agentType": "codex"
+    }
+   },
+   {
+    "id": "builtin:codex:22222222-2222-7222-8222-222222222222:turn:3:073cee19807420e2",
+    "role": "assistant",
+    "items": [
+     {
+      "type": "text",
+      "text": "You are welcome.",
+      "messagePhase": "final_answer"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "fileDiff": [],
+    "acpTurnId": "turn-2",
+    "finished": true
+   }
+  ],
+  "turnHashes": [
+   "6759bd0266db7d4e0da82adf51536d3cf7ce0c2733cb42572bd6b56a6ba81b72",
+   "3bdf39312299481f8689c75b01569fd83a8221337c1422b859aca5300e2f4a1b",
+   "f45459506b54b22c4f03d39bcfe5e3d1ff5a8a7d184defc64fffdf5267ce6002",
+   "073cee19807420e23e0808a64cc70b0f5363fee8adbb7d997a20d76e0bcc43c5"
+  ],
+  "replayDigest": "757dd28e4fab48b600057b7c3571261161187711e3381a1b0bf7a17556fa4193",
+  "incomplete": false,
+  "hashVersion": 2
+ }
+}

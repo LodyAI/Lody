@@ -103,6 +103,17 @@ export const StopTimedOut: Story = {
   },
 };
 
+/** About the machine, not this conversation: one closed line, told once. */
+export const MachineCondition: Story = {
+  args: {
+    message: warningMessage(
+      'OS sandboxing is unavailable; sessions will run without sandboxing (bubblewrap (bwrap) not found)',
+      'sandboxUnavailable'
+    ),
+    sessionId,
+  },
+};
+
 /** Wraps inside the column instead of widening it. */
 export const LongSingleLine: Story = {
   args: {

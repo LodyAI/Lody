@@ -9,10 +9,13 @@ export type DetachedPanelWindowBoundsDefaults = {
   readonly minHeight: number;
 };
 
+export type DetachedPanelPersistence = 'workspace' | 'session';
+
 export type SidePanelDefinition = {
   readonly cardinality: SidePanelCardinality;
   readonly splittable: boolean;
   readonly detachable: boolean;
+  readonly detachedPersistence: DetachedPanelPersistence;
   readonly persistSelection: boolean;
   readonly redockOnDetachedClose: boolean;
   readonly detachedShortcutPassthrough: boolean;
@@ -41,10 +44,21 @@ const DEFAULT_DEVICE_WINDOW: DetachedPanelWindowBoundsDefaults = {
 };
 
 export const SIDE_PANEL_REGISTRY = {
+  'sub-conversations': {
+    cardinality: 'singleton',
+    splittable: false,
+    detachable: false,
+    detachedPersistence: 'session',
+    persistSelection: true,
+    redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
+    detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
+  },
   files: {
     cardinality: 'singleton',
     splittable: false,
     detachable: true,
+    detachedPersistence: 'workspace',
     persistSelection: true,
     redockOnDetachedClose: false,
     detachedShortcutPassthrough: false,
@@ -54,6 +68,7 @@ export const SIDE_PANEL_REGISTRY = {
     cardinality: 'singleton',
     splittable: false,
     detachable: true,
+    detachedPersistence: 'workspace',
     persistSelection: true,
     redockOnDetachedClose: false,
     detachedShortcutPassthrough: false,
@@ -63,6 +78,7 @@ export const SIDE_PANEL_REGISTRY = {
     cardinality: 'singleton',
     splittable: false,
     detachable: true,
+    detachedPersistence: 'workspace',
     persistSelection: true,
     redockOnDetachedClose: false,
     detachedShortcutPassthrough: false,
@@ -72,6 +88,7 @@ export const SIDE_PANEL_REGISTRY = {
     cardinality: 'multi',
     splittable: false,
     detachable: true,
+    detachedPersistence: 'workspace',
     persistSelection: true,
     redockOnDetachedClose: false,
     detachedShortcutPassthrough: true,
@@ -81,6 +98,7 @@ export const SIDE_PANEL_REGISTRY = {
     cardinality: 'multi',
     splittable: true,
     detachable: true,
+    detachedPersistence: 'workspace',
     persistSelection: true,
     redockOnDetachedClose: false,
     detachedShortcutPassthrough: false,
@@ -90,6 +108,7 @@ export const SIDE_PANEL_REGISTRY = {
     cardinality: 'multi',
     splittable: true,
     detachable: true,
+    detachedPersistence: 'workspace',
     persistSelection: true,
     redockOnDetachedClose: false,
     detachedShortcutPassthrough: false,
@@ -99,6 +118,7 @@ export const SIDE_PANEL_REGISTRY = {
     cardinality: 'keyed',
     splittable: false,
     detachable: true,
+    detachedPersistence: 'session',
     persistSelection: true,
     redockOnDetachedClose: true,
     detachedShortcutPassthrough: false,
@@ -108,6 +128,7 @@ export const SIDE_PANEL_REGISTRY = {
     cardinality: 'keyed',
     splittable: false,
     detachable: true,
+    detachedPersistence: 'workspace',
     persistSelection: true,
     redockOnDetachedClose: false,
     detachedShortcutPassthrough: false,
@@ -117,6 +138,7 @@ export const SIDE_PANEL_REGISTRY = {
     cardinality: 'keyed',
     splittable: false,
     detachable: true,
+    detachedPersistence: 'workspace',
     persistSelection: true,
     redockOnDetachedClose: false,
     detachedShortcutPassthrough: false,
@@ -126,10 +148,51 @@ export const SIDE_PANEL_REGISTRY = {
     cardinality: 'keyed',
     splittable: false,
     detachable: true,
+    detachedPersistence: 'workspace',
     persistSelection: false,
     redockOnDetachedClose: false,
     detachedShortcutPassthrough: false,
     detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
+  },
+  url: {
+    cardinality: 'keyed',
+    splittable: false,
+    detachable: false,
+    detachedPersistence: 'session',
+    persistSelection: false,
+    redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
+    detachedWindowDefaults: DEFAULT_WIDE_WINDOW,
+  },
+  board: {
+    cardinality: 'keyed',
+    splittable: false,
+    detachable: false,
+    detachedPersistence: 'session',
+    persistSelection: false,
+    redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
+    detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
+  },
+  connectors: {
+    cardinality: 'keyed',
+    splittable: false,
+    detachable: false,
+    detachedPersistence: 'session',
+    persistSelection: false,
+    redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
+    detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
+  },
+  memory: {
+    cardinality: 'keyed',
+    splittable: false,
+    detachable: false,
+    detachedPersistence: 'session',
+    persistSelection: false,
+    redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
+    detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
   },
 } as const satisfies Record<string, SidePanelDefinition>;
 
@@ -143,6 +206,11 @@ export type SingletonSidePanelKind = KindsMatching<{ cardinality: 'singleton' }>
 export type MultiInstanceSidePanelKind = KindsMatching<{ cardinality: 'multi' }>;
 type KeyedSidePanelKind = KindsMatching<{ cardinality: 'keyed' }>;
 export type SplittableSidePanelKind = KindsMatching<{ splittable: true }>;
+export type WorkspacePersistentDetachedKind = KindsMatching<{ detachedPersistence: 'workspace' }>;
+export type SessionScopedDetachedKind = KindsMatching<{
+  detachable: true;
+  detachedPersistence: 'session';
+}>;
 export type PersistablePanelInstanceKind = SingletonSidePanelKind | MultiInstanceSidePanelKind;
 
 export type MultiPanelTabId<K extends MultiInstanceSidePanelKind = MultiInstanceSidePanelKind> =
@@ -151,8 +219,11 @@ export type MultiPanelTabId<K extends MultiInstanceSidePanelKind = MultiInstance
 
 export type SplittableSidePanelTabId = MultiPanelTabId<SplittableSidePanelKind>;
 export type SideSessionTabId = `side-session:${SessionId}`;
-export type ViewerTabKind = Exclude<KeyedSidePanelKind, 'session'>;
-export type ViewerTabId = `${ViewerTabKind}:${string}`;
+export type ViewerTabKind = Exclude<
+  KeyedSidePanelKind,
+  'session' | 'board' | 'connectors' | 'memory'
+>;
+export type ViewerTabId = `${ViewerTabKind | 'pr'}:${string}`;
 
 export type SidePanelInstance =
   | { [K in SingletonSidePanelKind]: { readonly kind: K; readonly id: K } }[SingletonSidePanelKind]
@@ -193,7 +264,7 @@ export type ParsedSidePanelTabId =
     }
   | {
       readonly category: 'viewer';
-      readonly kind: ViewerTabKind;
+      readonly kind: ViewerTabKind | 'pr';
       readonly target: string;
     };
 
@@ -221,14 +292,26 @@ export const isMultiInstanceSidePanelKind = (
 export const isSplittableSidePanelKind = (kind: SidePanelKind): kind is SplittableSidePanelKind =>
   SIDE_PANEL_REGISTRY[kind].splittable;
 
-export const isDetachableSidePanelKind = (kind: SidePanelKind): boolean =>
-  SIDE_PANEL_REGISTRY[kind].detachable;
+export const isDetachableSidePanelKind = (
+  kind: SidePanelKind
+): kind is KindsMatching<{ detachable: true }> => SIDE_PANEL_REGISTRY[kind].detachable;
+
+export const isWorkspacePersistentDetachedKind = (
+  kind: SidePanelKind
+): kind is WorkspacePersistentDetachedKind =>
+  SIDE_PANEL_REGISTRY[kind].detachedPersistence === 'workspace';
 
 export type PersistableSelectionSidePanelKind = KindsMatching<{ persistSelection: true }>;
 
 export const isPersistableSidePanelSelection = (
   kind: SidePanelKind
 ): kind is PersistableSelectionSidePanelKind => SIDE_PANEL_REGISTRY[kind].persistSelection;
+
+export const filterPersistableSidePanelTabId = (tabId: string | null): string | null => {
+  if (!tabId) return null;
+  const parsed = parseSidePanelTabId(tabId);
+  return parsed && isPersistableSidePanelSelection(parsed.kind) ? tabId : null;
+};
 
 export const SIDE_SESSION_PANEL_PREFIX = 'side-session:' as const;
 
@@ -241,7 +324,11 @@ export const parseSideSessionPanelTabId = (tabId: string): SessionId | null =>
     : null;
 
 export const isViewerTabId = (tabId: string): tabId is ViewerTabId =>
-  tabId.startsWith('file:') || tabId.startsWith('diff:') || tabId.startsWith('attachment:');
+  tabId.startsWith('file:') ||
+  tabId.startsWith('diff:') ||
+  tabId.startsWith('attachment:') ||
+  tabId.startsWith('pr:') ||
+  tabId.startsWith('url:');
 
 export const parseSidePanelTabId = (tabId: string): ParsedSidePanelTabId | null => {
   if (tabId.startsWith('file:')) {
@@ -252,6 +339,12 @@ export const parseSidePanelTabId = (tabId: string): ParsedSidePanelTabId | null 
   }
   if (tabId.startsWith('attachment:')) {
     return { category: 'viewer', kind: 'attachment', target: tabId.slice(11) };
+  }
+  if (tabId.startsWith('pr:')) {
+    return { category: 'viewer', kind: 'pr', target: tabId.slice(3) };
+  }
+  if (tabId.startsWith('url:')) {
+    return { category: 'viewer', kind: 'url', target: tabId.slice(4) };
   }
   if (tabId.startsWith(SIDE_SESSION_PANEL_PREFIX)) {
     const sessionId = tabId.slice(SIDE_SESSION_PANEL_PREFIX.length);

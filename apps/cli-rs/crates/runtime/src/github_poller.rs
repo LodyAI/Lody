@@ -10,6 +10,60 @@ use std::time::Duration;
 
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 
+const PR_GRAPHQL_FIELDS: &str = r#"number
+      url
+      state
+      isDraft
+      updatedAt
+      headRefName
+      headRefOid
+      headRepository { nameWithOwner }
+      mergeable
+      mergeStateStatus
+      isMergeQueueEnabled
+      isInMergeQueue
+      mergeQueueEntry {
+        id
+        state
+        headCommit {
+          oid
+          statusCheckRollup {
+            state
+          }
+        }
+      }
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              state
+            }
+          }
+        }
+      }
+      timelineItems(
+        last: 1
+        itemTypes: [
+          PULL_REQUEST_COMMIT
+          HEAD_REF_FORCE_PUSHED_EVENT
+          ADDED_TO_MERGE_QUEUE_EVENT
+          REMOVED_FROM_MERGE_QUEUE_EVENT
+        ]
+      ) {
+        nodes {
+          __typename
+          ... on RemovedFromMergeQueueEvent {
+            reason
+            beforeCommit {
+              oid
+              statusCheckRollup {
+                state
+              }
+            }
+          }
+        }
+      }"#;
+
 pub struct HttpGithubPollerClient {
     api_base: String,
     proxy_url: Option<String>,
@@ -160,64 +214,15 @@ impl HttpGithubPollerClient {
                 message: format!("invalid repository name: {repository}"),
             });
         };
-        let query = r#"query PrPollSingle($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      number
-      url
-      state
-      isDraft
-      updatedAt
-      headRefName
-      headRefOid
-      headRepository { nameWithOwner }
-      mergeable
-      mergeStateStatus
-      isInMergeQueue
-      mergeQueueEntry {
-        id
-        state
-        headCommit {
-          oid
-          statusCheckRollup {
-            state
-          }
-        }
-      }
-      commits(last: 1) {
-        nodes {
-          commit {
-            statusCheckRollup {
-              state
-            }
-          }
-        }
-      }
-      timelineItems(
-        last: 1
-        itemTypes: [
-          PULL_REQUEST_COMMIT
-          HEAD_REF_FORCE_PUSHED_EVENT
-          ADDED_TO_MERGE_QUEUE_EVENT
-          REMOVED_FROM_MERGE_QUEUE_EVENT
-        ]
-      ) {
-        nodes {
-          __typename
-          ... on RemovedFromMergeQueueEvent {
-            reason
-            beforeCommit {
-              oid
-              statusCheckRollup {
-                state
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}"#;
+        let query = format!(
+            "query PrPollSingle($owner: String!, $name: String!, $number: Int!) {{\n\
+               repository(owner: $owner, name: $name) {{\n\
+                 pullRequest(number: $number) {{\n\
+                   {PR_GRAPHQL_FIELDS}\n\
+                 }}\n\
+               }}\n\
+             }}"
+        );
         let payload = json!({
             "query": query,
             "variables": {
@@ -229,40 +234,7 @@ impl HttpGithubPollerClient {
         let url = format!("{}/graphql", self.api_base);
         let body =
             self.execute_json_request(reqwest::Method::POST, &url, Some(&payload), Some(token))?;
-        if let Some(errors) = body.get("errors").and_then(Value::as_array) {
-            for err in errors {
-                let err_type = err.get("type").and_then(Value::as_str).unwrap_or("");
-                let msg = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("GraphQL error")
-                    .to_string();
-                match err_type {
-                    "RATE_LIMITED" => {
-                        return Err(GithubPollError {
-                            kind: "rate_limited".to_string(),
-                            retry_after_ms: None,
-                            message: msg,
-                        });
-                    }
-                    "BAD_CREDENTIALS" | "UNAUTHENTICATED" | "FORBIDDEN" => {
-                        return Err(GithubPollError {
-                            kind: "auth".to_string(),
-                            retry_after_ms: None,
-                            message: msg,
-                        });
-                    }
-                    "NOT_FOUND" => {
-                        return Err(GithubPollError {
-                            kind: "not_found".to_string(),
-                            retry_after_ms: None,
-                            message: msg,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
+        check_graphql_errors(&body)?;
         let Some(node) = body.pointer("/data/repository/pullRequest") else {
             return Err(GithubPollError {
                 kind: "not_found".to_string(),
@@ -280,6 +252,168 @@ impl HttpGithubPollerClient {
         parse_graphql_pull_request_node(repository, pr_number, node)
     }
 
+    fn discover_pull_requests_graphql(
+        &self,
+        repository: &str,
+        branches: &[String],
+        token: &str,
+    ) -> Result<std::collections::HashMap<String, Vec<GithubPullRequestSnapshot>>, GithubPollError>
+    {
+        let Some((owner, name)) = repository.split_once('/') else {
+            return Err(GithubPollError {
+                kind: "decode".to_string(),
+                retry_after_ms: None,
+                message: format!("invalid repository name: {repository}"),
+            });
+        };
+        let mut var_defs = vec!["$owner: String!".to_owned(), "$name: String!".to_owned()];
+        let mut variables = serde_json::Map::new();
+        variables.insert("owner".to_owned(), json!(owner));
+        variables.insert("name".to_owned(), json!(name));
+        let mut selections = Vec::with_capacity(branches.len() * 2);
+        for (idx, branch) in branches.iter().enumerate() {
+            let var_name = format!("b{idx}");
+            var_defs.push(format!("${var_name}: String!"));
+            variables.insert(var_name.clone(), json!(branch));
+            selections.push(format!(
+                "d{idx}o: pullRequests(first: 1, states: [OPEN], headRefName: ${var_name}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ {PR_GRAPHQL_FIELDS} }} }}"
+            ));
+            selections.push(format!(
+                "d{idx}t: pullRequests(first: 1, states: [MERGED, CLOSED], headRefName: ${var_name}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ {PR_GRAPHQL_FIELDS} }} }}"
+            ));
+        }
+        let query = format!(
+            "query PrDiscoverBranches({}) {{\n\
+               repository(owner: $owner, name: $name) {{\n\
+                 {}\n\
+               }}\n\
+             }}",
+            var_defs.join(", "),
+            selections.join("\n                 ")
+        );
+        let payload = json!({
+            "query": query,
+            "variables": Value::Object(variables),
+        });
+        let url = format!("{}/graphql", self.api_base);
+        let body =
+            self.execute_json_request(reqwest::Method::POST, &url, Some(&payload), Some(token))?;
+        check_graphql_errors(&body)?;
+        let Some(repo_node) = body.pointer("/data/repository").filter(|v| !v.is_null()) else {
+            return Err(GithubPollError {
+                kind: "not_found".to_string(),
+                retry_after_ms: None,
+                message: format!("repository {repository} not found in GraphQL response"),
+            });
+        };
+        let mut results = std::collections::HashMap::with_capacity(branches.len());
+        for (idx, branch) in branches.iter().enumerate() {
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for alias in [format!("d{idx}o"), format!("d{idx}t")] {
+                let Some(nodes) = repo_node
+                    .get(&alias)
+                    .and_then(|v| v.get("nodes"))
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                for node in nodes {
+                    let Some(pr_num) = node
+                        .get("number")
+                        .and_then(Value::as_u64)
+                        .filter(|n| *n > 0)
+                    else {
+                        continue;
+                    };
+                    if let Ok(snap) = parse_graphql_pull_request_node(repository, pr_num, node)
+                        && snap.branch.as_deref() == Some(branch.as_str())
+                        && snap
+                            .head_repository
+                            .as_deref()
+                            .is_none_or(|hr| hr.eq_ignore_ascii_case(repository))
+                        && seen.insert(snap.pr_number)
+                    {
+                        out.push(snap);
+                    }
+                }
+            }
+            results.insert(branch.clone(), out);
+        }
+        Ok(results)
+    }
+
+    fn discover_pull_requests_rest(
+        &self,
+        repository: &str,
+        branch: &str,
+        token: Option<&str>,
+    ) -> Result<Vec<GithubPullRequestSnapshot>, GithubPollError> {
+        let Some((owner, _)) = repository.split_once('/') else {
+            return Err(GithubPollError {
+                kind: "decode".to_string(),
+                retry_after_ms: None,
+                message: format!("invalid repository name: {repository}"),
+            });
+        };
+        let head = encode_uri_component(&format!("{owner}:{branch}"));
+        let url = format!(
+            "{}/repos/{repository}/pulls?state=all&head={head}&sort=updated&direction=desc&per_page=10",
+            self.api_base
+        );
+        let body = self.execute_json_get(&url, token)?;
+        let Some(items) = body.as_array() else {
+            return Err(GithubPollError {
+                kind: "decode".to_string(),
+                retry_after_ms: None,
+                message: "GitHub REST pulls response was not an array".to_string(),
+            });
+        };
+        let mut newest_open: Option<GithubPullRequestSnapshot> = None;
+        let mut newest_terminal: Option<GithubPullRequestSnapshot> = None;
+        for item in items {
+            let Some(pr_num) = item
+                .get("number")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+            else {
+                continue;
+            };
+            let snap = parse_rest_pull_request_item(repository, pr_num, item);
+            if snap.branch.as_deref() != Some(branch) {
+                continue;
+            }
+            if snap
+                .head_repository
+                .as_deref()
+                .is_some_and(|hr| !hr.eq_ignore_ascii_case(repository))
+            {
+                continue;
+            }
+            let is_terminal = snap.merged || snap.state != "open";
+            let slot = if is_terminal {
+                &mut newest_terminal
+            } else {
+                &mut newest_open
+            };
+            if slot.as_ref().is_none_or(|cur| {
+                (snap.updated_at_ms, snap.pr_number) > (cur.updated_at_ms, cur.pr_number)
+            }) {
+                *slot = Some(snap);
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(open) = newest_open {
+            out.push(open);
+        }
+        if let Some(term) = newest_terminal
+            && out.iter().all(|s| s.pr_number != term.pr_number)
+        {
+            out.push(term);
+        }
+        Ok(out)
+    }
+
     fn fetch_pull_request_rest(
         &self,
         repository: &str,
@@ -288,67 +422,128 @@ impl HttpGithubPollerClient {
     ) -> Result<GithubPullRequestSnapshot, GithubPollError> {
         let url = format!("{}/repos/{repository}/pulls/{pr_number}", self.api_base);
         let body = self.execute_json_get(&url, token)?;
-        let state = body
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("open")
-            .to_string();
-        let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
-        let merged = body
-            .get("merged")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| body.get("merged_at").is_some_and(|v| !v.is_null()));
-        let head_sha = body
-            .pointer("/head/sha")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let branch = body
-            .pointer("/head/ref")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let head_repository = body
-            .pointer("/head/repo/full_name")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let updated_at_ms = parse_rfc3339_ms(body.get("updated_at").and_then(Value::as_str))
-            .or_else(|| parse_rfc3339_ms(body.get("merged_at").and_then(Value::as_str)))
-            .unwrap_or(0);
-        let html_url = body
-            .get("html_url")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("https://github.com/{repository}/pull/{pr_number}"));
-        let merge_state = match body.get("mergeable_state").and_then(Value::as_str) {
-            Some("clean") => Some("c".to_string()),
-            Some("blocked") => Some("b".to_string()),
-            Some("dirty") => Some("d".to_string()),
-            Some("behind") => Some("h".to_string()),
-            Some("unstable") => Some("u".to_string()),
-            _ => {
-                if body.get("mergeable").and_then(Value::as_bool) == Some(false) {
-                    Some("d".to_string())
-                } else {
-                    None
+        Ok(parse_rest_pull_request_item(repository, pr_number, &body))
+    }
+}
+
+fn encode_uri_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn check_graphql_errors(body: &Value) -> Result<(), GithubPollError> {
+    if let Some(errors) = body.get("errors").and_then(Value::as_array) {
+        for err in errors {
+            let err_type = err.get("type").and_then(Value::as_str).unwrap_or("");
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("GraphQL error")
+                .to_string();
+            match err_type {
+                "RATE_LIMITED" => {
+                    return Err(GithubPollError {
+                        kind: "rate_limited".to_string(),
+                        retry_after_ms: None,
+                        message: msg,
+                    });
                 }
+                "BAD_CREDENTIALS" | "UNAUTHENTICATED" | "FORBIDDEN" => {
+                    return Err(GithubPollError {
+                        kind: "auth".to_string(),
+                        retry_after_ms: None,
+                        message: msg,
+                    });
+                }
+                "NOT_FOUND" => {
+                    return Err(GithubPollError {
+                        kind: "not_found".to_string(),
+                        retry_after_ms: None,
+                        message: msg,
+                    });
+                }
+                _ => {}
             }
-        };
-        Ok(GithubPullRequestSnapshot {
-            url: html_url,
-            repository: repository.to_string(),
-            pr_number,
-            state,
-            draft,
-            merged,
-            head_sha,
-            branch,
-            head_repository,
-            updated_at_ms,
-            ci_state: None,
-            merge_state,
-            queued_for_merge: false,
-            merge_queue_failure: None,
-        })
+        }
+    }
+    Ok(())
+}
+
+fn parse_rest_pull_request_item(
+    repository: &str,
+    pr_number: u64,
+    body: &Value,
+) -> GithubPullRequestSnapshot {
+    let state = body
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("open")
+        .to_string();
+    let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
+    let merged = body
+        .get("merged")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| body.get("merged_at").is_some_and(|v| !v.is_null()));
+    let head_sha = body
+        .pointer("/head/sha")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let branch = body
+        .pointer("/head/ref")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let head_repository = body
+        .pointer("/head/repo/full_name")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let updated_at_ms = parse_rfc3339_ms(body.get("updated_at").and_then(Value::as_str))
+        .or_else(|| parse_rfc3339_ms(body.get("merged_at").and_then(Value::as_str)))
+        .unwrap_or(0);
+    let html_url = body
+        .get("html_url")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("https://github.com/{repository}/pull/{pr_number}"));
+    let merge_state = match body.get("mergeable_state").and_then(Value::as_str) {
+        Some("clean") => Some("c".to_string()),
+        Some("blocked") => Some("b".to_string()),
+        Some("dirty") => Some("d".to_string()),
+        Some("behind") => Some("h".to_string()),
+        Some("unstable") => Some("u".to_string()),
+        _ => {
+            if body.get("mergeable").and_then(Value::as_bool) == Some(false) {
+                Some("d".to_string())
+            } else {
+                None
+            }
+        }
+    };
+    GithubPullRequestSnapshot {
+        url: html_url,
+        repository: repository.to_string(),
+        pr_number,
+        state,
+        draft,
+        merged,
+        head_sha,
+        branch,
+        head_repository,
+        updated_at_ms,
+        ci_state: None,
+        ci_state_unknown: true,
+        head_ci_state: None,
+        merge_state,
+        merge_queue_enabled: false,
+        queued_for_merge: false,
+        merge_queue_failure: None,
     }
 }
 
@@ -412,17 +607,25 @@ enum MergeQueueRemovalClass {
 fn classify_merge_queue_removal(
     reason: Option<&str>,
     before_commit_rollup: Option<&str>,
+    base_merge_state: Option<&str>,
 ) -> Option<MergeQueueRemovalClass> {
     let normalized = reason.unwrap_or("").trim().to_ascii_lowercase();
     if matches!(
         normalized.as_str(),
         "merged"
+            | "already_merged"
             | "manual"
             | "dequeued"
             | "removed_by_user"
             | "closed"
             | "converted_to_draft"
             | "head_ref_updated"
+            | "head_ref_deleted"
+            | "base_ref_changed"
+            | "reviews_changed"
+            | "review_required"
+            | "missing_approvals"
+            | "branch_protection"
             | "stack_out_of_order"
             | "stack_invalidated"
     ) {
@@ -431,11 +634,23 @@ fn classify_merge_queue_removal(
     if normalized == "invalid_merge_commit" || normalized.contains("conflict") {
         return Some(MergeQueueRemovalClass::Conflicts);
     }
+    if normalized == "unmergeable" {
+        return (!matches!(base_merge_state, Some("b" | "h")))
+            .then_some(MergeQueueRemovalClass::FailedChecks);
+    }
     if normalized == "ci_failed"
+        || normalized.contains("ci_fail")
+        || normalized.contains("ci_error")
         || normalized.contains("failed_check")
         || normalized.contains("check_fail")
-        || normalized.contains("checks_timed_out")
+        || normalized.contains("checks_fail")
+        || normalized.contains("required_status_checks")
         || normalized.contains("build_fail")
+        || normalized == "timeout"
+        || normalized.contains("timed_out")
+        || normalized.contains("timeout")
+        || normalized == "failed_to_merge"
+        || normalized == "merge_failed"
         || matches!(before_commit_rollup, Some("f" | "e"))
     {
         return Some(MergeQueueRemovalClass::FailedChecks);
@@ -483,12 +698,17 @@ pub(crate) fn parse_graphql_pull_request_node(
     let rollup_state = node
         .pointer("/commits/nodes/0/commit/statusCheckRollup/state")
         .and_then(Value::as_str);
-    let mut ci_state = map_status_check_rollup_state(rollup_state).map(ToOwned::to_owned);
+    let base_ci_state = map_status_check_rollup_state(rollup_state).map(ToOwned::to_owned);
+    let mut ci_state = base_ci_state.clone();
     let mut merge_state = map_merge_state(
         node.get("mergeStateStatus").and_then(Value::as_str),
         node.get("mergeable").and_then(Value::as_str),
     )
     .map(ToOwned::to_owned);
+    let merge_queue_enabled = node
+        .get("isMergeQueueEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut queued_for_merge = false;
     let mut merge_queue_failure = None;
 
@@ -520,6 +740,7 @@ pub(crate) fn parse_graphql_pull_request_node(
                     ci_state = Some(if mq_rollup == Some("e") { "e" } else { "f" }.to_string());
                     merge_queue_failure = Some(GithubMergeQueueFailure {
                         commit_sha: mq_head_oid,
+                        reason: None,
                     });
                 }
             }
@@ -536,18 +757,24 @@ pub(crate) fn parse_graphql_pull_request_node(
                     .and_then(Value::as_str),
             );
             let reason = latest_event.get("reason").and_then(Value::as_str);
-            match classify_merge_queue_removal(reason, before_rollup) {
+            let normalized_reason = reason.unwrap_or("").trim().to_ascii_lowercase();
+            match classify_merge_queue_removal(reason, before_rollup, merge_state.as_deref()) {
                 Some(MergeQueueRemovalClass::Conflicts) => {
                     merge_state = Some("d".to_string());
                 }
                 Some(MergeQueueRemovalClass::FailedChecks) => {
                     ci_state = Some(if before_rollup == Some("e") { "e" } else { "f" }.to_string());
+                    let mq_reason = (!normalized_reason.is_empty()
+                        && normalized_reason != "failed_checks"
+                        && normalized_reason != "ci_failed")
+                        .then_some(normalized_reason);
                     merge_queue_failure = Some(GithubMergeQueueFailure {
                         commit_sha: latest_event
                             .pointer("/beforeCommit/oid")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                             .map(ToOwned::to_owned),
+                        reason: mq_reason,
                     });
                 }
                 None => {}
@@ -555,6 +782,10 @@ pub(crate) fn parse_graphql_pull_request_node(
         }
     }
 
+    let head_ci_state = merge_queue_failure
+        .is_some()
+        .then_some(base_ci_state)
+        .flatten();
     Ok(GithubPullRequestSnapshot {
         url,
         repository: repository.to_string(),
@@ -570,7 +801,10 @@ pub(crate) fn parse_graphql_pull_request_node(
         head_repository,
         updated_at_ms,
         ci_state,
+        ci_state_unknown: false,
+        head_ci_state,
         merge_state,
+        merge_queue_enabled,
         queued_for_merge,
         merge_queue_failure,
     })
@@ -593,6 +827,58 @@ impl GithubPollerClientPort for HttpGithubPollerClient {
             }
         }
         self.fetch_pull_request_rest(repository, pr_number, token)
+    }
+
+    fn discover_pull_requests_by_branch(
+        &self,
+        repository: &str,
+        branch: &str,
+        token: Option<&str>,
+    ) -> Result<Vec<GithubPullRequestSnapshot>, GithubPollError> {
+        let trimmed = branch.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut map =
+            self.discover_pull_requests_by_branches(repository, &[trimmed.to_owned()], token)?;
+        Ok(map.remove(trimmed).unwrap_or_default())
+    }
+
+    fn discover_pull_requests_by_branches(
+        &self,
+        repository: &str,
+        branches: &[String],
+        token: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, Vec<GithubPullRequestSnapshot>>, GithubPollError>
+    {
+        let mut clean: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for b in branches {
+            let t = b.trim();
+            if !t.is_empty() && seen.insert(t.to_owned()) {
+                clean.push(t.to_owned());
+            }
+        }
+        if clean.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
+            match self.discover_pull_requests_graphql(repository, &clean, tok) {
+                Ok(map) => return Ok(map),
+                Err(err) if matches!(err.kind.as_str(), "not_found" | "http") => {
+                    // Fall back to REST when talking to mock servers or endpoints without GraphQL.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let mut out = std::collections::HashMap::with_capacity(clean.len());
+        for branch in clean {
+            out.insert(
+                branch.clone(),
+                self.discover_pull_requests_rest(repository, &branch, token)?,
+            );
+        }
+        Ok(out)
     }
 
     fn fetch_workflow_runs(
@@ -799,5 +1085,72 @@ mod tests {
         let snap_c = parse_graphql_pull_request_node("owner/repo", 42, &conflict).expect("parse");
         assert_eq!(snap_c.merge_state.as_deref(), Some("d"));
         assert!(snap_c.merge_queue_failure.is_none());
+    }
+
+    #[test]
+    fn classifies_timeout_preserves_policy_blocks_and_tracks_merge_queue_enabled() {
+        let mut timeout = base_pr_node();
+        timeout["isMergeQueueEnabled"] = json!(true);
+        timeout["mergeStateStatus"] = json!("BEHIND");
+        timeout["timelineItems"] = json!({
+            "nodes": [{
+                "__typename": "RemovedFromMergeQueueEvent",
+                "reason": "timeout",
+                "beforeCommit": { "oid": "5555", "statusCheckRollup": { "state": "PENDING" } }
+            }]
+        });
+        let snap = parse_graphql_pull_request_node("owner/repo", 42, &timeout).expect("parse");
+        assert!(snap.merge_queue_enabled);
+        assert_eq!(snap.merge_state.as_deref(), Some("h"));
+        assert_eq!(snap.ci_state.as_deref(), Some("f"));
+        assert_eq!(snap.head_ci_state.as_deref(), Some("s"));
+        assert_eq!(
+            snap.merge_queue_failure,
+            Some(GithubMergeQueueFailure {
+                commit_sha: Some("5555".to_string()),
+                reason: Some("timeout".to_string()),
+            })
+        );
+
+        let mut blocked = base_pr_node();
+        blocked["mergeStateStatus"] = json!("BLOCKED");
+        blocked["timelineItems"] = json!({
+            "nodes": [{
+                "__typename": "RemovedFromMergeQueueEvent",
+                "reason": "unmergeable",
+                "beforeCommit": { "oid": "6666", "statusCheckRollup": { "state": "SUCCESS" } }
+            }]
+        });
+        let snap_b = parse_graphql_pull_request_node("owner/repo", 42, &blocked).expect("parse");
+        assert_eq!(snap_b.ci_state.as_deref(), Some("s"));
+        assert!(!snap_b.ci_state_unknown);
+        assert_eq!(snap_b.merge_state.as_deref(), Some("b"));
+        assert!(snap_b.merge_queue_failure.is_none());
+
+        let rest_snap = parse_rest_pull_request_item(
+            "owner/repo",
+            42,
+            &json!({
+                "html_url": "https://github.com/owner/repo/pull/42",
+                "state": "open",
+                "draft": false,
+                "merged": false,
+                "updated_at": "2026-12-19T17:10:22Z",
+                "head": { "sha": "abc", "ref": "feat/x", "repo": { "full_name": "owner/repo" } },
+                "mergeable_state": "clean"
+            }),
+        );
+        assert!(rest_snap.ci_state_unknown);
+        assert!(rest_snap.ci_state.is_none());
+        let rest_cp = crate::pr_poller_runner::build_github_pr_checkpoint(&rest_snap, 1_000);
+        assert_eq!(rest_cp["data"]["checks"], "pending");
+
+        let mut no_ci_node = base_pr_node();
+        no_ci_node["commits"] = json!({ "nodes": [{ "commit": { "statusCheckRollup": null } }] });
+        let no_ci_snap =
+            parse_graphql_pull_request_node("owner/repo", 42, &no_ci_node).expect("parse");
+        assert!(!no_ci_snap.ci_state_unknown);
+        let no_ci_cp = crate::pr_poller_runner::build_github_pr_checkpoint(&no_ci_snap, 1_000);
+        assert_eq!(no_ci_cp["data"]["checks"], "none");
     }
 }

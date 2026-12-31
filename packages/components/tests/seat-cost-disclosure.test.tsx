@@ -2,10 +2,14 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { PlatformContext } from '@lody/platform/react';
+import type { SeatInvitePreview } from '@lody/cloud-api';
 import {
   InviteMemberDialog,
   SeatCostNotice,
 } from '../src/components/settings/invite-member-dialog';
+import { useSeatInvitePreviewRefresh } from '../src/hooks/use-seat-invite-preview-refresh';
+import { TEST_CLOUD_PLATFORM } from './test-platform';
 import { InviteScreenView } from '../src/components/onboarding/screens/invite-screen';
 import { AcceptInvitationPage } from '../src/components/pages/accept-invitation-page';
 import { initI18n } from '../src/i18n';
@@ -252,7 +256,110 @@ it('shows only the concise blocker while seat admission is blocked, and restores
   await act(async () =>
     root.render(createElement(SeatCostNotice, { preview: basePreview, mode: 'approve' }))
   );
-  expect(container.textContent).toContain('Nothing is charged now');
-  expect(container.textContent).toContain('Covers service through');
-  expect(container.textContent).not.toContain('Invites are free');
+  expect(container.textContent).toContain('Prorated through');
+  expect(container.textContent).toContain('added to your next renewal');
+  expect(container.textContent).not.toContain('Sending an invitation is free');
+});
+
+it('opens a failed invitation again with the address and role that were sent', async () => {
+  const sent: string[][] = [];
+  await act(async () =>
+    root.render(
+      createElement(InviteMemberDialog, {
+        open: true,
+        onOpenChange: () => {},
+        workspaceName: 'Example',
+        initial: { email: 'teammate@example.test', role: 'admin' },
+        onInvite: (email, role) => void sent.push([email, role]),
+        seatPreview: { status: 'not_billed', reason: 'free' },
+      })
+    )
+  );
+  const invite = [...document.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Invite'
+  )!;
+  await act(async () => invite.click());
+  expect(sent).toEqual([['teammate@example.test', 'admin']]);
+});
+
+it('auto-refreshes stale billed seat previews once per workspace and exposes a working manual Refresh button', async () => {
+  const refreshedWorkspaces: string[] = [];
+  const afterRefresh = vi.fn();
+  const actionSpy = vi.fn(async (args: { workspaceId: string }) => {
+    refreshedWorkspaces.push(args.workspaceId);
+    return { refreshed: true };
+  });
+  const platform = {
+    ...TEST_CLOUD_PLATFORM,
+    cloudApi: {
+      ...TEST_CLOUD_PLATFORM.cloudApi!,
+      useAction: (operation: { name: string }) => {
+        expect(operation.name).toBe('billing:refreshWorkspaceSeatInvitePreview');
+        return actionSpy;
+      },
+    },
+  };
+  const unavailablePreview: SeatInvitePreview = {
+    status: 'billed',
+    interval: 'year',
+    unitAmount: null,
+    proratedAmount: null,
+    currentPeriodEnd: Date.UTC(2027, 6, 22),
+    seatCount: 1,
+    nextSeatCount: 2,
+    nextRenewalAmount: null,
+  };
+
+  function Harness({
+    workspaceId,
+    preview,
+  }: {
+    workspaceId: string;
+    preview: SeatInvitePreview | null;
+  }) {
+    const { refreshSeatPreview, refreshingSeatPreview } = useSeatInvitePreviewRefresh({
+      workspaceId,
+      preview,
+      onAfterRefresh: afterRefresh,
+    });
+    return createElement(SeatCostNotice, {
+      preview,
+      onRefresh: refreshSeatPreview,
+      refreshing: refreshingSeatPreview,
+    });
+  }
+
+  // First mount auto-refreshes once for ws_legacy.
+  await act(async () =>
+    root.render(
+      createElement(
+        PlatformContext.Provider,
+        { value: platform },
+        createElement(Harness, { workspaceId: 'ws_legacy', preview: unavailablePreview })
+      )
+    )
+  );
+  expect(refreshedWorkspaces).toEqual(['ws_legacy']);
+  expect(afterRefresh).toHaveBeenCalledTimes(1);
+
+  // Re-rendering the same workspace while preview stays unavailable must not auto-loop.
+  await act(async () =>
+    root.render(
+      createElement(
+        PlatformContext.Provider,
+        { value: platform },
+        createElement(Harness, { workspaceId: 'ws_legacy', preview: { ...unavailablePreview } })
+      )
+    )
+  );
+  expect(refreshedWorkspaces).toEqual(['ws_legacy']);
+
+  // Clicking the manual Refresh button triggers another refresh attempt on demand.
+  const refreshButton = [...container.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Refresh'
+  );
+  expect(refreshButton).toBeDefined();
+  await act(async () => refreshButton!.click());
+  expect(refreshedWorkspaces).toEqual(['ws_legacy', 'ws_legacy']);
+  expect(afterRefresh).toHaveBeenCalledTimes(2);
 });

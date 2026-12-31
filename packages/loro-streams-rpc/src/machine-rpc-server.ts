@@ -26,7 +26,17 @@ import {
   type AndroidEmulatorResponse,
 } from '@lody/shared';
 import { getAndroidEmulatorViewerSecretContext } from './rpc-secret';
-import { LoroStreamsRpcResponseSchema } from './rpc';
+import {
+  isSealedControlRpcMethod,
+  LoroStreamsRpcResponseSchema,
+  type SealedControlRpcMethod,
+  type SealedControlRpcResponseMap,
+} from './rpc';
+import {
+  classifyJsonStreamReadFailure,
+  LORO_JSON_STREAM_START_OFFSET,
+  resetJsonStreamReadState,
+} from './stream-recovery';
 import { AgentConfigExchanges } from './agent-config-exchange';
 import {
   SorbetRemoteControlOperationSchema,
@@ -38,12 +48,18 @@ import type {
   AgentConfigControlOperation,
   AgentConfigControlResult,
   AgentConfigRpcResult,
+  MachineBotTriggersRemoteControlResponse,
+  MachineBotTriggersSealedOperation,
   MachineGitHostControlOperation,
   MachineGitHostControlResult,
   MachineGitHostRemoteControlResponse,
+  SessionBotTriggersResponse,
   SorbetRemoteControlResponse,
 } from '@lody/shared';
-import { MachineGitHostControlOperationSchema } from '@lody/shared';
+import {
+  MachineBotTriggersSealedOperationSchema,
+  MachineGitHostControlOperationSchema,
+} from '@lody/shared';
 import { isE2eeReadQuery, type E2eeQueryInput, type E2eeQueryResult } from '@lody/shared/e2ee-rpc';
 import {
   FileDownloadRequestSchema,
@@ -64,6 +80,8 @@ import type {
 import { remoteAutomationSecretEnvelopeSchema } from '@lody/shared/automations';
 import type {
   BugReportClientLog,
+  MachineMemoryRepoRequest,
+  MachineMemoryRepoResponse,
   MemoryProviderRequest,
   MemoryProviderResponse,
 } from '@lody/shared';
@@ -241,7 +259,22 @@ const CONTROL_METHODS: ReadonlySet<string> = new Set([
   'session/preview-status',
 ]);
 const REQUEST_LOOP_RETRY_DELAY_MS = 1000;
+const REQUEST_LOOP_RATE_LIMIT_INITIAL_DELAY_MS = 5_000;
+const REQUEST_LOOP_RATE_LIMIT_MAX_DELAY_MS = 120_000;
 const REQUEST_LOOP_REPEAT_WARN_INTERVAL_MS = 30_000;
+
+const isRateLimitedGatewayError = (error: unknown, message: string): boolean => {
+  if (error instanceof LoroStreamsGatewayError && error.status === 429) {
+    return true;
+  }
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('status=429') ||
+    lower.includes('status 429') ||
+    lower.includes('code=rate_limited') ||
+    lower.includes('space egress rate limited')
+  );
+};
 
 export const SESSION_HISTORY_PRECONDITION_CODES = [
   'session_metadata_pending',
@@ -280,6 +313,12 @@ const isHistoryRequest = (request: LoroStreamsRpcRequest): request is SessionHis
   request.method === 'session/history-unsubscribe' ||
   request.method === 'session/history-write';
 
+const REDACTED_SEALED_CONTROL_LABELS: Record<SealedControlRpcMethod, string> = {
+  'machine/sorbet-control': '[REDACTED SORBET CONTROL]',
+  'machine/git-host-control': '[REDACTED GIT HOST CONTROL]',
+  'machine/bot-triggers': '[REDACTED BOT TRIGGERS]',
+};
+
 const redactRpcRequestForLog = (raw: unknown): unknown => {
   if (typeof raw !== 'object' || raw === null) return raw;
   const request = raw as { method?: unknown; params?: unknown };
@@ -292,14 +331,14 @@ const redactRpcRequestForLog = (raw: unknown): unknown => {
   ) {
     return { method: request.method, params: '[REDACTED PREVIEW CONTROL]' };
   }
-  if (request.method === 'machine/sorbet-control') {
-    return { method: request.method, params: '[REDACTED SORBET CONTROL]' };
-  }
-  if (request.method === 'machine/git-host-control') {
-    return { method: request.method, params: '[REDACTED GIT HOST CONTROL]' };
+  if (typeof request.method === 'string' && isSealedControlRpcMethod(request.method)) {
+    return { method: request.method, params: REDACTED_SEALED_CONTROL_LABELS[request.method] };
   }
   if (request.method === 'machine/agent-config') {
     return { method: request.method, params: '[REDACTED AGENT CONFIG]' };
+  }
+  if (request.method === 'machine/memory-repo') {
+    return { method: request.method, params: '[REDACTED MEMORY REPO]' };
   }
   if (
     (request.method !== 'machine/acp-authenticate' &&
@@ -329,9 +368,17 @@ const redactRpcRequestForLog = (raw: unknown): unknown => {
   };
 };
 
-const delay = async (ms: number): Promise<void> => {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-};
+const delay = (ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener('abort', finish, { once: true });
+  });
 
 const formatRpcStartupError = (error: unknown): string => {
   if (error instanceof Error) {
@@ -464,6 +511,14 @@ type RpcServerDeps = {
   controlGitHost?: (
     operation: MachineGitHostControlOperation
   ) => Promise<MachineGitHostControlResult>;
+  controlBotTriggers?: (
+    operation: MachineBotTriggersSealedOperation,
+    meta: {
+      readonly requestId: string;
+      readonly runtimeNonce: string;
+      readonly signal: AbortSignal;
+    }
+  ) => Promise<SessionBotTriggersResponse>;
   /** Absent in an encrypted workspace, whose signed channel is the only remote route. */
   controlAgentConfig?: (
     operation: AgentConfigControlOperation
@@ -540,6 +595,10 @@ type RpcServerDeps = {
     onAcpBinaryProgress?: (message: MachineAcpBinaryProgressMessage) => void;
   }) => Promise<MachineAcpBinaryInstallResponse>;
   memoryProvider?: (request: MemoryProviderRequest) => Promise<MemoryProviderResponse>;
+  memoryRepo?: (
+    request: MachineMemoryRepoRequest,
+    options?: { readonly signal?: AbortSignal }
+  ) => Promise<MachineMemoryRepoResponse>;
   listMachinePiExtensions?: (args: {
     configId?: AgentConfigId;
   }) => Promise<MachinePiExtensionsResponse>;
@@ -763,7 +822,9 @@ const isEncryptedOrdinaryHandlerMethod = (method: string, params: unknown): bool
 
 export class LoroStreamsMachineRpcServer {
   private readonly requestStreamId: string;
-  private readonly requestState: LoroJsonStreamState = { nextOffset: '-1' };
+  private readonly requestState: LoroJsonStreamState = {
+    nextOffset: LORO_JSON_STREAM_START_OFFSET,
+  };
   private readonly stopController = new AbortController();
   private readonly requestConcurrency: Semaphore;
   private readonly historyWriteConcurrency = new Semaphore(4);
@@ -791,6 +852,7 @@ export class LoroStreamsMachineRpcServer {
     lastSeenAt: number;
     lastWarnedAt: number;
   } | null = null;
+  private requestLoopRateLimitStreak = 0;
   private loopPromise: Promise<void> | null = null;
   private stopped = false;
 
@@ -856,13 +918,8 @@ export class LoroStreamsMachineRpcServer {
     this.stopController.abort();
   }
 
-  private async handleSealedControlRequest<
-    TOp,
-    TRes,
-    TResponseType extends 'machine/sorbet-control_response' | 'machine/git-host-control_response',
-  >(args: {
-    method: 'machine/sorbet-control' | 'machine/git-host-control';
-    responseType: TResponseType;
+  private async handleSealedControlRequest<M extends SealedControlRpcMethod, TOp, TRes>(args: {
+    method: M;
     label: string;
     params:
       | { action: 'prepare'; requestId: string; rpcSecretVersion?: 2 }
@@ -874,20 +931,29 @@ export class LoroStreamsMachineRpcServer {
           responseKey: Parameters<typeof encryptRpcSecret>[0];
         };
     parseOperation: (raw: unknown) => TOp;
-    execute: (operation: TOp) => Promise<TRes>;
+    execute: (
+      operation: TOp,
+      meta: {
+        readonly requestId: string;
+        readonly runtimeNonce: string;
+        readonly signal: AbortSignal;
+      }
+    ) => Promise<TRes>;
+    signal?: AbortSignal;
     requestEnvelopeSchema?: Parameters<RpcSecretRecipient['decrypt']>[2];
     responseEnvelopeSchema?: Parameters<typeof encryptRpcSecret>[3];
-  }): Promise<SorbetRemoteControlResponse | MachineGitHostRemoteControlResponse> {
+  }): Promise<SealedControlRpcResponseMap[M]> {
     const {
       method,
-      responseType,
       label,
       params,
       parseOperation,
       execute,
+      signal = this.stopController.signal,
       requestEnvelopeSchema,
       responseEnvelopeSchema,
     } = args;
+    const responseType = `${method}_response` as `${M}_response`;
     const recipientKey = `${method}:${params.requestId}`;
     if (params.action === 'prepare') {
       for (const [id, entry] of this.sealedControlRecipients) {
@@ -920,7 +986,7 @@ export class LoroStreamsMachineRpcServer {
         runtimeNonce,
         operationPublicKey: recipient.publicKey,
         expiresAt,
-      };
+      } as SealedControlRpcResponseMap[M];
     }
 
     const pending = this.sealedControlRecipients.get(recipientKey);
@@ -947,7 +1013,11 @@ export class LoroStreamsMachineRpcServer {
       pending.recipient.dispose();
     }
     const operation = parseOperation(JSON.parse(plaintext));
-    const result = await execute(operation);
+    const result = await execute(operation, {
+      requestId: params.requestId,
+      runtimeNonce: params.runtimeNonce,
+      signal,
+    });
     const resultEnvelope = await encryptRpcSecret(
       params.responseKey,
       JSON.stringify({ result }),
@@ -962,7 +1032,7 @@ export class LoroStreamsMachineRpcServer {
       requestId: params.requestId,
       runtimeNonce: params.runtimeNonce,
       resultEnvelope,
-    };
+    } as SealedControlRpcResponseMap[M];
   }
 
   private async runLoop(): Promise<void> {
@@ -994,33 +1064,40 @@ export class LoroStreamsMachineRpcServer {
         }
 
         let failure: unknown = error;
-        if (error instanceof LoroStreamsGatewayError) {
-          if (error.status === 404) {
-            this.deps.logger.warn(
-              `[rpc-server:${this.deps.machineId}] request stream returned 404; recreating ${this.requestStreamId}`
+        const recovery =
+          error instanceof LoroStreamsGatewayError ? classifyJsonStreamReadFailure(error) : 'none';
+        if (recovery === 'recreate_and_reset') {
+          this.deps.logger.warn(
+            `[rpc-server:${this.deps.machineId}] request stream returned 404; recreating ${this.requestStreamId}`
+          );
+          try {
+            await this.streamClient.ensureJsonStream(
+              this.requestStreamId,
+              this.deps.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
             );
-            try {
-              await this.streamClient.ensureJsonStream(
-                this.requestStreamId,
-                this.deps.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
-              );
-              this.requestState.nextOffset = '-1';
-              this.requestState.cursor = undefined;
-              continue;
-            } catch (ensureError) {
-              // Retry like any other loop error; never let it end the listener.
-              failure = ensureError;
-            }
-          } else if (error.status === 410) {
-            this.requestState.nextOffset = '-1';
-            this.requestState.cursor = undefined;
+            resetJsonStreamReadState(this.requestState);
             continue;
+          } catch (ensureError) {
+            // Retry like any other loop error; never let it end the listener.
+            failure = ensureError;
           }
+        } else if (recovery === 'reset_offset') {
+          resetJsonStreamReadState(this.requestState);
+          continue;
         }
 
         const message = failure instanceof Error ? failure.message : String(failure);
-        this.logRequestLoopError(message);
-        await delay(REQUEST_LOOP_RETRY_DELAY_MS);
+        const isRateLimited = isRateLimitedGatewayError(failure, message);
+        if (!isRateLimited) this.requestLoopRateLimitStreak = 0;
+        const retryDelayMs = isRateLimited
+          ? Math.min(
+              REQUEST_LOOP_RATE_LIMIT_MAX_DELAY_MS,
+              REQUEST_LOOP_RATE_LIMIT_INITIAL_DELAY_MS *
+                2 ** Math.min(this.requestLoopRateLimitStreak++, 5)
+            )
+          : REQUEST_LOOP_RETRY_DELAY_MS;
+        this.logRequestLoopError(message, retryDelayMs);
+        await delay(retryDelayMs, this.stopController.signal);
       }
     }
   }
@@ -1030,6 +1107,7 @@ export class LoroStreamsMachineRpcServer {
   }
 
   private logRequestLoopRecovered(): void {
+    this.requestLoopRateLimitStreak = 0;
     const failure = this.requestLoopFailure;
     if (!failure) {
       return;
@@ -1043,7 +1121,7 @@ export class LoroStreamsMachineRpcServer {
     );
   }
 
-  private logRequestLoopError(message: string): void {
+  private logRequestLoopError(message: string, nextRetryMs: number): void {
     const now = this.now();
     const previous = this.requestLoopFailure;
 
@@ -1056,7 +1134,7 @@ export class LoroStreamsMachineRpcServer {
         lastWarnedAt: now,
       };
       this.deps.logger.warn(
-        `[rpc-server:${this.deps.machineId}] request loop error: ${message} (consecutiveFailures=1 nextRetryMs=${REQUEST_LOOP_RETRY_DELAY_MS})`
+        `[rpc-server:${this.deps.machineId}] request loop error: ${message} (consecutiveFailures=1 nextRetryMs=${nextRetryMs})`
       );
       return;
     }
@@ -1071,7 +1149,7 @@ export class LoroStreamsMachineRpcServer {
     this.deps.logger.warn(
       `[rpc-server:${this.deps.machineId}] request loop error repeated: ${message} (consecutiveFailures=${previous.count} firstSeenMsAgo=${
         now - previous.firstSeenAt
-      } nextRetryMs=${REQUEST_LOOP_RETRY_DELAY_MS})`
+      } nextRetryMs=${nextRetryMs})`
     );
   }
 
@@ -1521,7 +1599,6 @@ export class LoroStreamsMachineRpcServer {
           if (!this.deps.controlSorbet) throw new Error('Sorbet remote control unavailable.');
           const response = await this.handleSealedControlRequest({
             method: 'machine/sorbet-control',
-            responseType: 'machine/sorbet-control_response',
             label: 'Sorbet',
             params: request.params,
             parseOperation: (raw) => SorbetRemoteControlOperationSchema.parse(raw),
@@ -1535,13 +1612,27 @@ export class LoroStreamsMachineRpcServer {
           if (!this.deps.controlGitHost) throw new Error('Git host remote control unavailable.');
           const response = await this.handleSealedControlRequest({
             method: 'machine/git-host-control',
-            responseType: 'machine/git-host-control_response',
             label: 'Git host',
             params: request.params,
             parseOperation: (raw) => MachineGitHostControlOperationSchema.parse(raw),
             execute: this.deps.controlGitHost,
             requestEnvelopeSchema: MachineGitHostRequestSecretEnvelopeSchema,
             responseEnvelopeSchema: MachineGitHostResultSecretEnvelopeSchema,
+          });
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
+        case 'machine/bot-triggers': {
+          if (!this.deps.controlBotTriggers) {
+            throw new Error('Bot trigger remote control unavailable.');
+          }
+          const response = await this.handleSealedControlRequest({
+            method: 'machine/bot-triggers',
+            label: 'Bot connectors',
+            params: request.params,
+            parseOperation: (raw) => MachineBotTriggersSealedOperationSchema.parse(raw),
+            execute: this.deps.controlBotTriggers,
+            signal,
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
@@ -1908,6 +1999,26 @@ export class LoroStreamsMachineRpcServer {
                 memories: [],
                 error: 'Memory providers are unavailable',
               };
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
+        case 'machine/memory-repo': {
+          const response: MachineMemoryRepoResponse =
+            request.params.workspaceId !== this.deps.workspaceId
+              ? {
+                  type: 'machine/memory-repo',
+                  ok: false,
+                  errorCode: 'access_denied',
+                  error: 'Memory repository workspace mismatch',
+                }
+              : this.deps.memoryRepo
+                ? await this.deps.memoryRepo(request.params, { signal })
+                : {
+                    type: 'machine/memory-repo',
+                    ok: false,
+                    errorCode: 'unavailable',
+                    error: 'Memory repository handler unavailable',
+                  };
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
         }
@@ -3059,6 +3170,7 @@ export class LoroStreamsMachineRpcServer {
       | MachineAcpAuthenticationProgressMessage
       | SorbetRemoteControlResponse
       | MachineGitHostRemoteControlResponse
+      | MachineBotTriggersRemoteControlResponse
       | AgentConfigRpcResult
       | MachineRestartResponse
       | MachineUpgradeResponse
@@ -3067,6 +3179,7 @@ export class LoroStreamsMachineRpcServer {
       | MachineAcpBinaryProgressMessage
       | MachineBugReportResponse
       | MemoryProviderResponse
+      | MachineMemoryRepoResponse
       | MachinePiExtensionsResponse
       | SessionCancelResponse
       | LoroSessionLiveStatusRpcResponse

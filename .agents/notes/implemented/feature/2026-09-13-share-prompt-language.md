@@ -13,7 +13,7 @@ the same i18n instance. The static client returns validated access metadata;
 the reader owns translated prose. Authorization and expiry remain unchanged.
 
 This supersedes only the English-only prompt decision in the
-[static sharing proposal](../../proposed/architecture/2026-09-12-static-session-sharing.md).
+[static sharing proposal](../architecture/2026-09-12-static-session-sharing.md).
 Keeping translations in the transport client would duplicate the UI's language
 policy, so `createAgentAccess` returns the validated URL and expiry instead.
 English and Chinese templates retain the same reference-only, no-forwarding and

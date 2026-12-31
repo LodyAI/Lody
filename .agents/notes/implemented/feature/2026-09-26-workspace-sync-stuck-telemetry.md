@@ -88,9 +88,7 @@ Error tracking lists `WorkspaceSyncStuckError` by blocker.
 
 ## Verification
 
-- `tests/use-workspace-sync-stuck-report.test.tsx` uses fake timers and a captured
-  PostHog client: no report before the threshold, one report per wait, the blocker
-  and connection at report time, no exception while offline, and each resolution.
+- No checked-in test covers the reporting threshold or the per-wait resolution.
 - `tests/workspace-data-scope.test.ts` asserts every blocker.
 - `tests/doc-meta-subscription.test.ts` asserts that a rejected scan is recorded on
   the scope.

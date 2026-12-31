@@ -81,7 +81,7 @@ ID 隔离（生产云适配器写入持久缓存并纳入 `clear-local-cache.ts`
 
 ## 验证与限制
 
-`tests/avatar-cache.test.ts`、`tests/use-stable-avatar-src.test.tsx`、
+`tests/avatar-cache.test.ts`、`tests/cached-avatar-img.test.ts`、
 `tests/user-message-sender-identity.test.tsx` 与
 `tests/session-pending-message-row.test.tsx` 覆盖了原图首次显示、预热与离线持久恢复
 返回、解码失败、来源首次提交到达／移除、`auth:getUserById` 返回前的成员目录名称兜底、

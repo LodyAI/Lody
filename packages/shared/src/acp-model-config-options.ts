@@ -80,6 +80,38 @@ export const getAcpConfigOptionsShapeId = (
 const isModelSelector = (option: AcpConfigOptionSummary): boolean =>
   option.category === 'model' && option.type === 'select';
 
+/** Whether an ACP config option controls session permission / approval policy. */
+export const isAcpPermissionConfigOption = (
+  option: Pick<AcpConfigOptionSummary, 'id' | 'category'>
+): boolean => option.category === '_permission' || option.id === 'permission_mode';
+
+const isSessionWidePermissionOption = (option: AcpConfigOptionSummary): boolean =>
+  isAcpPermissionConfigOption(option) ||
+  (option.category === 'mode' && option.id !== 'interaction_mode');
+
+const mergeObservedOptionWithSnapshot = (
+  snapshotOption: AcpConfigOptionSummary,
+  observedOption: AcpConfigOptionSummary
+): AcpConfigOptionSummary => {
+  if (!isSessionWidePermissionOption(snapshotOption)) {
+    return observedOption;
+  }
+  // Per-model observations can be recorded from a live session whose active
+  // permission differs from the probe/Provider default. Keep the snapshot's
+  // currentValue whenever the observed option still accepts it.
+  if (snapshotOption.type !== observedOption.type) {
+    return observedOption;
+  }
+  const snapshotValueValid =
+    snapshotOption.type === 'boolean'
+      ? typeof snapshotOption.currentValue === 'boolean'
+      : typeof snapshotOption.currentValue === 'string' &&
+        observedOption.options.some((choice) => choice.value === snapshotOption.currentValue);
+  return snapshotValueValid
+    ? { ...observedOption, currentValue: snapshotOption.currentValue }
+    : observedOption;
+};
+
 /** The model an option list was reported for: its model selector's current value. */
 export const getAcpConfigOptionsModelId = (
   configOptions: readonly AcpConfigOptionSummary[] | undefined
@@ -157,7 +189,7 @@ export const resolveAcpConfigOptionsForModel = (
     }
     const replacement = observedById.get(option.id);
     if (replacement) {
-      composed.push(replacement);
+      composed.push(mergeObservedOptionWithSnapshot(option, replacement));
       used.add(option.id);
     }
   }

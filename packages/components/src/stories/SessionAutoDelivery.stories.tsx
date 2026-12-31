@@ -8,13 +8,14 @@ import * as stylex from '@stylexjs/stylex';
 import { useState, type ReactNode } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
 import { fn } from 'storybook/test';
-import type { SessionAutoDelivery } from '@lody/shared';
+import type { SessionAutoDelivery, SessionId } from '@lody/shared';
 import type { AutoDeliverOptions } from '@lody/shared/automations';
 import {
   AutoDeliveryDialog,
   DEFAULT_AUTO_DELIVER_OPTIONS,
   SessionAutoDeliveryNote,
 } from '@/components/sessions/session-auto-delivery';
+import { useAutoDeliveryDisplay } from '@/components/sessions/use-auto-delivery-display';
 import {
   SessionContinuationTweaks,
   type SessionContinuationTweaksValue,
@@ -70,6 +71,57 @@ export const StartDialog: Story = {
     />
   ),
 };
+
+function SlowHostConversation() {
+  const [open, setOpen] = useState(true);
+  const [enabled, setEnabled] = useState(false);
+  const display = useAutoDeliveryDisplay({
+    sessionId: 'slow-host' as SessionId,
+    status: null,
+    enabled,
+    setAutoDeliver: (setting) => {
+      setEnabled(setting !== false);
+      // An unreachable machine: the request never settles.
+      return new Promise<boolean>(() => {});
+    },
+  });
+  const [draft, setDraft] = useState('');
+  return (
+    <div {...stylex.props(themeStyles.glyph)}>
+      <ConversationColumn>
+        {display.status ? (
+          <SessionAutoDeliveryNote
+            status={display.status}
+            starting={display.starting}
+            options={DEFAULT_AUTO_DELIVER_OPTIONS}
+            onOptionsChange={display.setAutoDeliver}
+            onTurnOff={() => display.setAutoDeliver(false)}
+          />
+        ) : null}
+        <input
+          aria-label="Composer"
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      </ConversationColumn>
+      <AutoDeliveryDialog
+        open={open}
+        mode="start"
+        prState={{
+          kind: 'linked',
+          openPullRequests: [
+            { url: 'https://github.com/lodyai/lody/pull/3210', label: 'lodyai/lody#3210' },
+          ],
+        }}
+        onOpenChange={setOpen}
+        onStart={display.setAutoDeliver}
+      />
+    </div>
+  );
+}
+
+/** Start closes the dialog and shows the choice even while the Host never answers. */
+export const StartWithUnresponsiveHost: Story = { render: () => <SlowHostConversation /> };
 
 function Tweaks({ on }: { on: boolean }) {
   const [value, setValue] = useState<SessionContinuationTweaksValue>({

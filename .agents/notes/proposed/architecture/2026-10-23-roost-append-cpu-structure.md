@@ -466,7 +466,7 @@ this review. Record findings and explicit correctness obligations here before
 discussing the next implementation.
 
 The subsequent user-requested feasibility review is owned by the
-[Native command/publication proposal](2026-10-23-roost-native-publication-boundary.md).
+[Native command/publication proposal](../../implemented/architecture/2026-10-23-roost-native-publication-boundary.md).
 It records a concrete head/observer/recovery design and the small measured scope
 of the offline cold-projection model; no new product implementation is implied.
 

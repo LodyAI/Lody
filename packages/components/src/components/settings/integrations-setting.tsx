@@ -11,7 +11,7 @@ import { button as buttonTokens } from '@lody/ui/button/button.tokens.stylex';
 import { AlertCircle, CheckCircle2, Github } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { radius, space } from '@lody/ui/tokens/scales.stylex';
+import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
 import { currentWorkspaceSlugAtom, settingsSelectedProjectKeyAtom } from '@/atoms';
 import { cloudOperations } from '@/lib/cloud-api-operations';
@@ -120,7 +120,7 @@ const styles = stylex.create({
   localGitHubNote: {
     margin: 0,
     padding: space[4],
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: 1.5,
     color: colors.secondaryLabel,
   },
@@ -475,11 +475,14 @@ function CloudIntegrationsSettings() {
           delete next[repoFullName];
           return next;
         });
-        const message = getConvexErrorMessage(err, 'Failed to update repository');
+        const message = getConvexErrorMessage(
+          err,
+          t('settings.integrations.github.repoUpdateFailed', 'Failed to update repository')
+        );
         toast.error(message);
       }
     },
-    [authedWorkspaceId, getConvexErrorMessage, setRepoEnabled]
+    [authedWorkspaceId, getConvexErrorMessage, setRepoEnabled, t]
   );
 
   useEffect(() => {

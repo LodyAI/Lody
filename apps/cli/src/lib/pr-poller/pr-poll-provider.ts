@@ -14,6 +14,7 @@ import type { WorkflowRunObservation } from './workflow-runs';
 
 export type PrMergeQueueFailure = {
   commitSha?: string;
+  reason?: string;
 };
 
 /** One PR/MR observation: lifecycle + head CI rollup + mergeability, from one response. */
@@ -27,10 +28,13 @@ export type PrObservation = {
   updatedAt: string;
   /** Rollup CI state of the head commit; null when the commit has no checks. */
   ciState: SessionPullRequestCiState | null;
+  /** PR head commit CI rollup preserved when `mergeQueueFailure` overrides `ciState`. */
+  headCiState?: SessionPullRequestCiState | null;
   /** Merge/conflict state; null while the provider is still computing it (or for drafts). */
   mergeState: SessionPullRequestMergeState | null;
+  mergeQueueEnabled?: true;
   queuedForMerge?: true;
-  /** Present when checks failed in the GitHub Merge Queue (in-queue or after ejection). */
+  /** Present when checks failed in a GitHub Merge Queue or GitLab Merge Train. */
   mergeQueueFailure?: PrMergeQueueFailure;
 };
 

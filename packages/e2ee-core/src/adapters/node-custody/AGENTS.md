@@ -15,7 +15,9 @@
   decoded from the same original bytes instead of opening new handles on every call; a
   changed original is decoded and checked again.
 - File protection admits machine identities only. Personal devices require OS protection.
-  The CLI owns permanent first-creation selection, file permissions and Windows ACL checks.
+  The CLI owns file permissions and Windows ACL checks. It always selects file protection;
+  a directory whose retained marker says `os-keystore` fails `identity-lost` with its
+  originals untouched.
 - An explicit Scope owns the KEK and native promises. Stop admission, await actual
   in-flight operations, then release stores and wipe owned buffers. No timers/PID lock takeover.
 - No arbitrary signing or secret export in IPC. Expose only purpose-limited product operations.
@@ -40,7 +42,7 @@ return permissions for explicit repair. Host reset archives a closed identity as
 whole before opening independent custody; generic custody never replaces originals.
 
 Terminal credential-confirmed member removal may call `forgetDevice` only after
-workspace users drain. Compare the exact retained signing key; a later identity
+workspace users drain. Compare the exact retained transport public key; a later identity
 is spared. The credential goes with the retained device's deviceId; without a
 retained device it cannot be attributed and stays. Keep shared KEK and other workspaces. This exception never permits
 ordinary failure/cache cleanup or unknown outcomes to discard originals.

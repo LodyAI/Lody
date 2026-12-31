@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 #[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 
 /// `sockaddr_un.sun_path` is 104 bytes on macOS and 108 on Linux including the
 /// trailing NUL byte, so keep all Unix domain socket paths within 103 bytes.
@@ -18,7 +18,13 @@ pub(crate) fn path_byte_len(path: &Path) -> usize {
 }
 
 pub(crate) fn short_data_dir_hash(data_dir: &Path) -> String {
-    let digest = Sha256::digest(data_dir.as_os_str().as_encoded_bytes());
+    #[cfg(unix)]
+    let normalized = normalize_no_trailing_slash(data_dir);
+    #[cfg(unix)]
+    let bytes = normalized.as_os_str().as_encoded_bytes();
+    #[cfg(not(unix))]
+    let bytes = data_dir.as_os_str().as_encoded_bytes();
+    let digest = Sha256::digest(bytes);
     hex::encode(&digest[..6])
 }
 
@@ -85,7 +91,11 @@ pub(crate) fn ensure_private_dir_entry(dir: &Path) -> io::Result<()> {
 fn is_safe_user_owned_root(root: &Path, strict_private: bool) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    if !root.is_absolute() {
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
         return false;
     }
     let normalized = normalize_no_trailing_slash(root);
@@ -115,7 +125,7 @@ fn is_safe_user_owned_root(root: &Path, strict_private: bool) -> bool {
 /// 3. `$HOME/.lody-run/ld-<hash>` when `$HOME` is owned by current UID and not group/world-writable (`0700` parent + subdir)
 /// 4. Fails closed with `local_ipc_socket_path_too_long` if no private root fits within 103 bytes.
 #[cfg(unix)]
-pub(crate) fn resolve_private_short_socket_dir(
+pub fn resolve_private_short_socket_dir(
     data_dir: &Path,
     socket_filename: &str,
     runtime_dir: Option<&Path>,
@@ -155,7 +165,86 @@ pub(crate) fn resolve_private_short_socket_dir(
         io::ErrorKind::InvalidInput,
         format!(
             "local_ipc_socket_path_too_long:{}",
-            data_dir.join("run").join(socket_filename).display()
+            normalize_no_trailing_slash(data_dir)
+                .join("run")
+                .join(socket_filename)
+                .display()
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn parity_vector_and_security_invariants_match_node_shared() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        const PARITY_DATA_DIR: &str = "/opt/lody-parity-fixture/worktrees/deep-segment-aaaaaaaaaaaaaaaaaaaaaaaaaaaa/nested-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const EXPECTED_HASH: &str = "10b4b713704e";
+
+        assert_eq!(
+            short_data_dir_hash(Path::new(PARITY_DATA_DIR)),
+            EXPECTED_HASH
+        );
+        assert_eq!(
+            short_data_dir_hash(Path::new(&format!("{PARITY_DATA_DIR}/"))),
+            EXPECTED_HASH,
+            "trailing slash must normalize to the same hash as Node path.resolve"
+        );
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let rt = sandbox.path().join("rt");
+        fs::create_dir_all(&rt).expect("mkdir rt");
+        fs::set_permissions(&rt, fs::Permissions::from_mode(0o700)).expect("chmod rt 0700");
+
+        let resolved = resolve_private_short_socket_dir(
+            Path::new(PARITY_DATA_DIR),
+            "c.sock",
+            Some(&rt),
+            None,
+            None,
+        )
+        .expect("resolve parity short dir");
+        assert_eq!(resolved, rt.join(format!("ld-{EXPECTED_HASH}")));
+
+        // Reject parent-dir (`..`) traversal even when the underlying directory is 0700.
+        let sub = rt.join("sub");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        let traversal = sub.join("..");
+        let err = resolve_private_short_socket_dir(
+            Path::new(PARITY_DATA_DIR),
+            "c.sock",
+            Some(&traversal),
+            None,
+            None,
+        )
+        .expect_err("must reject parent-dir traversal root");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("local_ipc_socket_path_too_long"));
+
+        // Reject symlinked `ld-<hash>` leaf inside a private root and fail closed when no fallback exists.
+        let poisoned_rt = sandbox.path().join("poisoned-rt");
+        fs::create_dir_all(&poisoned_rt).expect("mkdir poisoned-rt");
+        fs::set_permissions(&poisoned_rt, fs::Permissions::from_mode(0o700))
+            .expect("chmod poisoned-rt 0700");
+        let target = sandbox.path().join("target");
+        fs::create_dir_all(&target).expect("mkdir target");
+        std::os::unix::fs::symlink(&target, poisoned_rt.join(format!("ld-{EXPECTED_HASH}")))
+            .expect("symlink ld-<hash>");
+        let leaf_err = resolve_private_short_socket_dir(
+            Path::new(PARITY_DATA_DIR),
+            "c.sock",
+            Some(&poisoned_rt),
+            None,
+            None,
+        )
+        .expect_err("must reject symlinked ld-<hash> leaf");
+        assert_eq!(leaf_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            leaf_err
+                .to_string()
+                .contains("local_ipc_socket_path_too_long")
+        );
+    }
 }

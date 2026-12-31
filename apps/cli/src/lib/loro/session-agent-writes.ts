@@ -100,24 +100,20 @@ export function createSessionAgentWrites(writer: HistoryWriter): SessionAgentWri
       if (notifications.length === 0 && contents.length === 0) {
         return;
       }
+      const options = {
+        createId: input.createId,
+        now: input.now,
+        targetAssistantEntryId: targetId,
+        stampToolTimings: true,
+        summarizeSuccessfulCommands: true,
+      };
       const applyTo = (turns: SessionHistoryInput[]): SessionHistoryInput[] => {
         let next = turns;
         if (notifications.length > 0) {
-          next = applyNotificationOnHistory(next, notifications as never, input.model, {
-            ...(input.createId ? { createId: input.createId } : {}),
-            ...(input.now ? { now: input.now } : {}),
-            ...(targetId ? { targetAssistantEntryId: targetId } : {}),
-            stampToolTimings: true,
-          });
+          next = applyNotificationOnHistory(next, notifications, input.model, options);
         }
         if (contents.length > 0) {
-          next = applyMessageContentsBatch(next, contents as never, {
-            ...(input.createId ? { createId: input.createId } : {}),
-            ...(input.now ? { now: input.now } : {}),
-            ...(targetId ? { targetAssistantEntryId: targetId } : {}),
-            ...(input.model ? { model: input.model } : {}),
-            stampToolTimings: true,
-          });
+          next = applyMessageContentsBatch(next, contents, { ...options, model: input.model });
         }
         return next;
       };

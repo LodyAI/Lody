@@ -370,7 +370,10 @@ const rootLayoutStyles = stylex.create({
   },
   additions: { color: 'hsl(var(--github-addition))' },
   deletions: { color: 'hsl(var(--github-deletion))' },
-  fileCount: { 'margin-left': 'calc(var(--spacing) * 1.5)', color: 'hsl(var(--muted-foreground))' },
+  fileCount: {
+    'margin-left': 'calc(var(--spacing) * 1.5)',
+    color: 'hsl(var(--muted-foreground))',
+  },
   descriptionButton: {
     flexShrink: 0,
     borderRadius: 'calc(var(--radius) - 2px)',
@@ -1851,8 +1854,8 @@ const findingsStyles = stylex.create({
   refChip: {
     '--crh-translate-y': '.18em',
     translate: 'var(--crh-translate-x) var(--crh-translate-y)',
-    '--crh-leading': 1,
-    lineHeight: 1,
+    '--crh-leading': 1.35,
+    lineHeight: 1.35,
     'margin-inline': '1px',
     display: 'inline-flex',
     maxWidth: '100%',
@@ -2171,18 +2174,25 @@ const markdownStyles = stylex.create({
   },
   heading: {
     fontWeight: 'var(--font-weight-semibold)',
+    textWrap: 'balance',
+    marginTop: { default: 'calc(var(--spacing) * 4)', ':first-child': 0 },
+    marginBottom: { default: 'calc(var(--spacing) * 1.5)', ':last-child': 0 },
   },
   compactHeading: {
     '--crh-leading': 'calc(var(--spacing) * 5)',
     fontSize: '13px',
     lineHeight: 'calc(var(--spacing) * 5)',
+    marginTop: { default: 'calc(var(--spacing) * 3)', ':first-child': 0 },
+    marginBottom: { default: 'calc(var(--spacing) * 1)', ':last-child': 0 },
   },
   headingText: {
     '--crh-leading': 'calc(var(--spacing) * 6)',
     fontSize: { default: '15px', '@media (min-width: 48rem)': '16px' },
     lineHeight: 'calc(var(--spacing) * 6)',
   },
-  list: { listStyleType: 'disc' },
+  paragraph: { textWrap: 'pretty' },
+  proseMeasure: { maxWidth: '68ch' },
+  list: { listStyleType: 'disc', textWrap: 'pretty' },
   compactList: {
     display: 'grid',
     gap: 'calc(var(--spacing) * 1)',
@@ -2208,7 +2218,7 @@ const markdownStyles = stylex.create({
     },
     'padding-inline': 'calc(var(--spacing) * 1)',
     fontFamily: 'var(--font-mono)',
-    fontSize: '12px',
+    fontSize: '0.85em',
   },
   body: {
     '--crh-leading': '1.6',
@@ -2281,7 +2291,7 @@ function renderLightMarkdownBlock(
   options: {
     readonly compact?: boolean;
     readonly codeClassName?: string;
-    readonly blockClassName?: string;
+    readonly trailingSpace?: boolean;
   } = {}
 ): ReactNode {
   switch (block.type) {
@@ -2290,12 +2300,10 @@ function renderLightMarkdownBlock(
       return (
         <Tag
           key={key}
-          className={cn(
-            options.blockClassName,
-            stylex.props(
-              markdownStyles.heading,
-              options.compact ? markdownStyles.compactHeading : markdownStyles.headingText
-            ).className
+          {...stylex.props(
+            markdownStyles.heading,
+            options.compact ? markdownStyles.compactHeading : markdownStyles.headingText,
+            markdownStyles.proseMeasure
           )}
         >
           {renderMarkdownInline(block.text, context, `${key}-h`, {
@@ -2308,12 +2316,11 @@ function renderLightMarkdownBlock(
       return (
         <ul
           key={key}
-          className={cn(
-            options.blockClassName,
-            stylex.props(
-              markdownStyles.list,
-              options.compact ? markdownStyles.compactList : markdownStyles.listInset
-            ).className
+          {...stylex.props(
+            markdownStyles.list,
+            options.compact ? markdownStyles.compactList : markdownStyles.listInset,
+            markdownStyles.proseMeasure,
+            options.trailingSpace && markdownStyles.blockSpace
           )}
         >
           {block.items.map((item, itemIndex) => (
@@ -2335,7 +2342,14 @@ function renderLightMarkdownBlock(
     case 'p':
     default:
       return (
-        <p key={key} className={options.blockClassName}>
+        <p
+          key={key}
+          {...stylex.props(
+            markdownStyles.paragraph,
+            markdownStyles.proseMeasure,
+            options.trailingSpace && markdownStyles.blockSpace
+          )}
+        >
           {renderMarkdownInline(block.text, context, key, { className: options.codeClassName })}
         </p>
       );
@@ -2444,6 +2458,7 @@ const groupSectionStyles = stylex.create({
         'color-mix(in oklab, hsl(var(--foreground)) 10%, transparent)',
     },
     fontSize: '13px',
+    fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--foreground))',
   },
   heading: {
@@ -2473,7 +2488,11 @@ const groupSectionStyles = stylex.create({
   },
   additions: { color: 'hsl(var(--github-addition))' },
   deletions: { color: 'hsl(var(--github-deletion))' },
-  fileCount: { fontSize: '12px', color: 'hsl(var(--muted-foreground))' },
+  fileCount: {
+    fontSize: '12px',
+    fontVariantNumeric: 'tabular-nums',
+    color: 'hsl(var(--muted-foreground))',
+  },
   body: { display: 'grid', minWidth: 0, gap: 'calc(var(--spacing) * 3.5)' },
   files: { display: 'grid', gap: 'calc(var(--spacing) * 3)' },
 });
@@ -4428,7 +4447,7 @@ const annotationStyles = stylex.create({
     borderWidth: '1px',
     'padding-inline': 'calc(var(--spacing) * 1)',
     '--crh-annotation-font-literal':
-      'Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", "PingFang SC", sans-serif',
+      '"Inter Variable", Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", "PingFang SC", sans-serif',
     fontFamily: 'var(--crh-annotation-font-literal)',
     fontSize: '10px',
     fontWeight: 'var(--font-weight-semibold)',
@@ -4899,8 +4918,8 @@ const commentStyles = stylex.create({
     'padding-block': 'calc(var(--spacing) * 1.5)',
   },
   composerTitle: {
-    '--crh-leading': 1,
-    lineHeight: 1,
+    '--crh-leading': 1.35,
+    lineHeight: 1.35,
     fontWeight: 'var(--font-weight-semibold)',
     fontSize: '12px',
     color: 'hsl(var(--foreground))',
@@ -4933,7 +4952,7 @@ const commentStyles = stylex.create({
     'padding-inline': 'calc(var(--spacing) * 3)',
     'padding-block': 'calc(var(--spacing) * 2.5)',
     '--crh-composer-font-literal':
-      'Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", "PingFang SC", sans-serif',
+      '"Inter Variable", Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", "PingFang SC", sans-serif',
     fontFamily: 'var(--crh-composer-font-literal)',
     fontSize: '13px',
     color: {
@@ -5326,8 +5345,7 @@ function SimpleMarkdown({
           {},
           {
             compact,
-            blockClassName: stylex.props(index < blocks.length - 1 && markdownStyles.blockSpace)
-              .className,
+            trailingSpace: index < blocks.length - 1,
           }
         )
       )}

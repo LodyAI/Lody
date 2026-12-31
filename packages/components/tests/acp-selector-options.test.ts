@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { orderAcpConfigOptionSelectors } from '../src/lib/acp-selector-order';
 import {
+  localizeAcpConfigOptionSelectors,
+  localizeAcpSelectorOptions,
+} from '../src/lib/acp-selector-i18n';
+import { createTestI18n } from './test-i18n';
+import {
   ACP_CAPABILITY_CACHE_VERSION,
   type AcpConfigOptionSummary,
   type AgentConfigId,
@@ -8,9 +13,11 @@ import {
 } from '@lody/shared';
 import {
   buildAcpSelectorOptions,
+  buildAllConfigOptionSelectors,
   resolveConfigOptionValue,
   resolvePlanModeSelectorEnabled,
   togglePlanModeSelectorValue,
+  withPreservedUnlistedModelOptions,
   type AcpConfigOptionSelector,
 } from '../src/components/shared/acp-selector-options';
 
@@ -1284,6 +1291,169 @@ describe('Lody Agent (sorbet) human model labels, effort capitalization, and beh
 
     expect(ordered.toggleSelectors.map((selector) => selector.configId)).toEqual([
       'behavior:prompt_suggestion',
+    ]);
+  });
+});
+
+describe('localized selector labels', () => {
+  // Labels resolve to their keys so assertions name the translation, not a locale's text.
+  const t = createTestI18n({ keyLabels: true }).t;
+
+  it('translates the known Claude permission modes and selector names by id', () => {
+    const target = { configId: agentConfigId, cliType: 'builtin', agentType: 'claude' } as const;
+    const options = localizeAcpSelectorOptions(buildAcpSelectorOptions(target), t, target);
+    const auto = options.modeOptions.find((option) => option.value === 'auto');
+    expect(auto).toEqual({
+      value: 'auto',
+      label: 'chat.runConfig.permissionMode.auto.label',
+      description: 'chat.runConfig.permissionMode.claude.auto.description',
+    });
+    expect(options.modeOptions.find((option) => option.value === 'acceptEdits')?.label).toBe(
+      'chat.runConfig.permissionMode.acceptEdits.label'
+    );
+
+    const title = localizeAcpConfigOptionSelectors(
+      buildAllConfigOptionSelectors(target),
+      t,
+      target
+    );
+    const mode = title.find((selector) => selector.configId === 'mode');
+    expect(mode?.label).toBe('chat.runConfig.modeLabel');
+    expect(mode?.type === 'select' && mode.options.find((o) => o.value === 'default')?.label).toBe(
+      'chat.runConfig.permissionMode.manual.label'
+    );
+    expect(title.find((selector) => selector.configId === 'model')?.label).toBe(
+      'chat.runConfig.modelLabel'
+    );
+  });
+
+  it('keeps ids Lody does not own verbatim', () => {
+    const selectors: AcpConfigOptionSelector[] = [
+      {
+        configId: 'mode',
+        label: 'Approval style',
+        category: 'mode',
+        type: 'select',
+        currentValue: 'careful',
+        options: [{ value: 'careful', label: 'Careful', description: 'Asks a lot' }],
+      },
+      {
+        configId: 'ultracode',
+        label: 'Ultracode',
+        category: 'model_config',
+        type: 'boolean',
+        currentValue: false,
+        options: [],
+      },
+    ];
+    expect(
+      localizeAcpConfigOptionSelectors(selectors, t, { cliType: 'registry', agentType: 'devin' })
+    ).toEqual(selectors);
+    expect(
+      localizeAcpConfigOptionSelectors(selectors.slice(1), t, {
+        cliType: 'builtin',
+        agentType: 'claude',
+      })
+    ).toEqual(selectors.slice(1));
+  });
+
+  it('keeps the builtin Grok interaction and permission keys', () => {
+    const selectors: AcpConfigOptionSelector[] = [
+      {
+        configId: 'interaction_mode',
+        label: 'Interaction Mode',
+        category: 'mode',
+        type: 'select',
+        currentValue: 'agent',
+        options: [{ value: 'agent', label: 'Agent' }],
+      },
+      {
+        configId: 'permission_mode',
+        label: 'Permission Mode',
+        category: 'mode',
+        type: 'select',
+        currentValue: 'always-approve',
+        options: [{ value: 'always-approve', label: 'Always Approve' }],
+      },
+    ];
+    const [interaction, permission] = localizeAcpConfigOptionSelectors(selectors, t, {
+      cliType: 'builtin',
+      agentType: 'grok',
+    });
+    expect(interaction).toMatchObject({
+      label: 'chat.runConfig.grok.interaction.label',
+      description: 'chat.runConfig.grok.interaction.description',
+      options: [
+        {
+          value: 'agent',
+          label: 'chat.runConfig.grok.interaction.agent.label',
+          description: 'chat.runConfig.grok.interaction.agent.description',
+        },
+      ],
+    });
+    expect(permission).toMatchObject({
+      label: 'chat.runConfig.grok.permission.label',
+      options: [{ label: 'chat.runConfig.grok.permission.alwaysApprove.label' }],
+    });
+  });
+});
+
+describe('withPreservedUnlistedModelOptions', () => {
+  it('keeps buildAcpSelectorOptions catalog-only under authoritative capabilities while preserving unlisted Role models on demand', () => {
+    const machine = machineWithCapabilities({
+      [agentConfigId]: {
+        agentType: 'codex',
+        cliType: 'builtin',
+        provenance: 'runtime',
+        modes: [],
+        models: [{ modelId: 'listed-model', name: 'Listed' }],
+        fetchedAt: 1,
+      },
+    });
+    const strict = buildAcpSelectorOptions({
+      configId: agentConfigId,
+      cliType: 'builtin',
+      agentType: 'codex',
+      selectedModelId: 'unlisted-role-model',
+      machine,
+    });
+    expect(strict.capabilityAuthority).toBe('authoritative');
+    expect(strict.modelOptions.map((option) => option.value)).toEqual(['listed-model']);
+
+    const preserved = withPreservedUnlistedModelOptions(strict, {
+      selectedModelId: 'unlisted-role-model',
+    });
+    expect(preserved.modelOptions.map((option) => option.value)).toEqual([
+      'listed-model',
+      'unlisted-role-model',
+    ]);
+    expect(withPreservedUnlistedModelOptions(strict, { selectedModelId: 'listed-model' })).toBe(
+      strict
+    );
+
+    const synthesized = withPreservedUnlistedModelOptions(
+      { modelOptions: [], configOptionSelectors: [] },
+      { selectedModelId: 'gemini-4-carbon', synthesizeDedicatedModel: true }
+    );
+    expect(synthesized.modelOptions.map((option) => option.value)).toEqual(['gemini-4-carbon']);
+
+    const genericSelectors: AcpConfigOptionSelector[] = [
+      {
+        configId: 'agent_model',
+        category: 'model',
+        label: 'Model',
+        type: 'select',
+        currentValue: 'listed',
+        options: [{ value: 'listed', label: 'Listed' }],
+      },
+    ];
+    const genericPreserved = withPreservedUnlistedModelOptions(
+      { modelOptions: [], configOptionSelectors: genericSelectors },
+      { configOptionValues: { agent_model: 'unlisted' } }
+    );
+    expect(genericPreserved.configOptionSelectors[0]?.options.map((opt) => opt.value)).toEqual([
+      'listed',
+      'unlisted',
     ]);
   });
 });

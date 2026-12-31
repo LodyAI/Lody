@@ -1,4 +1,9 @@
-import type { SessionHistory } from '@lody/shared';
+import {
+  isHumanOrLegacyMessageAuthor,
+  parseBotCollabResultWakePrompt,
+  parseBotWatchdogWakePrompt,
+  type SessionHistory,
+} from '@lody/shared';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
@@ -101,15 +106,14 @@ const markdownNodeText = (node: SearchMarkdownNode): string => {
 export const getSearchableMarkdownText = (value: string): string =>
   markdownNodeText(searchMarkdownParser.parse(normalizeNewlines(value))).trim();
 
-const pushBlock = (
-  blocks: SessionSearchBlock[],
+const searchBlock = (
   block: Omit<SessionSearchBlock, 'text'> & { text: string | null | undefined }
 ) => {
   const text = normalizeNewlines(block.text ?? '').trim();
   if (!text) {
     return;
   }
-  blocks.push({ ...block, text });
+  return { ...block, text };
 };
 
 export const getMessageItemPrefix = (messageId: string, itemIndex: number) =>
@@ -118,70 +122,125 @@ export const getMessageItemPrefix = (messageId: string, itemIndex: number) =>
 export const getTextSearchBlockId = (messageId: string, itemIndex: number) =>
   `${getMessageItemPrefix(messageId, itemIndex)}:text`;
 
+/** The message and item a text block id names; ids themselves may contain colons. */
+export function parseTextSearchBlockId(
+  blockId: string
+): { messageId: string; itemIndex: number } | null {
+  const match = /^message:(.+):item:(\d+):text$/s.exec(blockId);
+  return match ? { messageId: match[1]!, itemIndex: Number(match[2]) } : null;
+}
+
 export const getThoughtSearchBlockId = (messageId: string, itemIndex: number) =>
   `${getMessageItemPrefix(messageId, itemIndex)}:thought`;
 
 export const getProposedPlanSearchBlockId = (messageId: string, itemIndex: number) =>
   `${getMessageItemPrefix(messageId, itemIndex)}:proposed-plan`;
 
+export const getBotMessageSearchBlockId = (messageId: string, itemIndex: number) =>
+  `${getMessageItemPrefix(messageId, itemIndex)}:bot-message`;
+
 /**
  * Extract search blocks from a single message at a given index.
  * This is the building block for both batch and incremental extraction.
  */
+export function isHiddenBotSearchTurn(message: SessionHistory): boolean {
+  if (message.role !== 'user') return false;
+  if (!isHumanOrLegacyMessageAuthor(message.author)) {
+    return true;
+  }
+  const rawItems = Array.isArray(message.items) ? message.items : [];
+  const rawUserText = rawItems
+    .flatMap((entry) =>
+      isRecord(entry) && entry.type === 'text' ? [getString(entry.text) ?? ''] : []
+    )
+    .join('\n');
+  return Boolean(
+    parseBotWatchdogWakePrompt(rawUserText) || parseBotCollabResultWakePrompt(rawUserText)
+  );
+}
+
 export const extractSearchBlocksForMessage = (
   message: SessionHistory,
-  messageIndex: number
+  messageIndex: number,
+  options?: { bot?: boolean }
 ): SessionSearchBlock[] => {
   const blocks: SessionSearchBlock[] = [];
   const rawItems = Array.isArray(message.items) ? message.items : [];
+  if (options?.bot === true && isHiddenBotSearchTurn(message)) {
+    return blocks;
+  }
   rawItems.forEach((item, itemIndex) => {
-    if (!isRecord(item) || typeof item.type !== 'string') {
-      return;
-    }
-
-    switch (item.type) {
-      case 'text':
-        pushBlock(blocks, {
-          blockId: getTextSearchBlockId(message.id, itemIndex),
-          messageId: message.id,
-          messageIndex,
-          itemIndex,
-          blockType: message.role === 'user' ? 'user_text' : 'assistant_markdown',
-          text:
-            message.role === 'user'
-              ? getString(item.text)
-              : getSearchableMarkdownText(getString(item.text) ?? ''),
-        });
-        return;
-      case 'thought':
-        pushBlock(blocks, {
-          blockId: getThoughtSearchBlockId(message.id, itemIndex),
-          messageId: message.id,
-          messageIndex,
-          itemIndex,
-          blockType: 'thought',
-          text: getSearchableMarkdownText(getString(item.text) ?? ''),
-        });
-        return;
-      case 'proposed_plan':
-        pushBlock(blocks, {
-          blockId: getProposedPlanSearchBlockId(message.id, itemIndex),
-          messageId: message.id,
-          messageIndex,
-          itemIndex,
-          blockType: 'assistant_markdown',
-          text: getSearchableMarkdownText(getString(item.markdown) ?? ''),
-        });
-        return;
-      default:
-        return;
-    }
+    const block = searchBlockForItem(message, messageIndex, item, itemIndex, options);
+    if (block) blocks.push(block);
   });
   return blocks;
 };
 
+// The index always refers to the original turn, even when a search scans
+// it in chunks or a work group is hidden.
+export function searchBlockForItem(
+  message: SessionHistory,
+  messageIndex: number,
+  item: unknown,
+  itemIndex: number,
+  options?: { bot?: boolean }
+): SessionSearchBlock | undefined {
+  if (!isRecord(item) || typeof item.type !== 'string') {
+    return;
+  }
+  const hideInternalAssistantText = options?.bot === true && message.role === 'assistant';
+
+  switch (item.type) {
+    case 'text':
+      if (hideInternalAssistantText) return;
+      return searchBlock({
+        blockId: getTextSearchBlockId(message.id, itemIndex),
+        messageId: message.id,
+        messageIndex,
+        itemIndex,
+        blockType: message.role === 'user' ? 'user_text' : 'assistant_markdown',
+        text:
+          message.role === 'user'
+            ? getString(item.text)
+            : getSearchableMarkdownText(getString(item.text) ?? ''),
+      });
+    case 'thought':
+      if (hideInternalAssistantText) return;
+      return searchBlock({
+        blockId: getThoughtSearchBlockId(message.id, itemIndex),
+        messageId: message.id,
+        messageIndex,
+        itemIndex,
+        blockType: 'thought',
+        text: getSearchableMarkdownText(getString(item.text) ?? ''),
+      });
+    case 'proposed_plan':
+      if (hideInternalAssistantText) return;
+      return searchBlock({
+        blockId: getProposedPlanSearchBlockId(message.id, itemIndex),
+        messageId: message.id,
+        messageIndex,
+        itemIndex,
+        blockType: 'assistant_markdown',
+        text: getSearchableMarkdownText(getString(item.markdown) ?? ''),
+      });
+    case 'bot_message':
+      return searchBlock({
+        blockId: getBotMessageSearchBlockId(message.id, itemIndex),
+        messageId: message.id,
+        messageIndex,
+        itemIndex,
+        blockType: 'assistant_markdown',
+        text: getSearchableMarkdownText(getString(item.body) ?? ''),
+      });
+    default:
+      return;
+  }
+}
+
 export const extractSessionSearchBlocks = (
-  history: readonly SessionHistory[] | undefined
+  history: readonly SessionHistory[] | undefined,
+  options?: { bot?: boolean }
 ): SessionSearchBlock[] => {
   if (!history?.length) {
     return [];
@@ -189,7 +248,7 @@ export const extractSessionSearchBlocks = (
 
   const blocks: SessionSearchBlock[] = [];
   history.forEach((message, messageIndex) => {
-    blocks.push(...extractSearchBlocksForMessage(message, messageIndex));
+    blocks.push(...extractSearchBlocksForMessage(message, messageIndex, options));
   });
 
   return blocks;

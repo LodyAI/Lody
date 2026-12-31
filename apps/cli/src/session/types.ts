@@ -42,6 +42,10 @@ export interface SessionConfig {
   magpieGatewayUrl?: string;
   project?: ProjectRef;
   projectRun?: import('@lody/shared').SessionProjectRun;
+  /** Optional client system prompt appended over ACP on every session establishment. */
+  systemPrompt?: string;
+  /** Controls Bot MCP tool exposure (`true` for full interactive chat, `'trigger'` for lean headless triggers). */
+  exposeBotTools?: import('@/mcp/lody-mcp-http-protocol').BotToolsExposure;
   /**
    * Encrypted turns: rejects execution inputs outside the authorized project scope.
    * Called on every Project group or parent project read from synced metadata,
@@ -62,6 +66,8 @@ export interface SessionConfig {
   githubRepo?: string;
   /** Selected base branch for worktree/session startup. */
   branch?: string;
+  /** Explicit new branch name to create from `branch` (or default base) on first startup. */
+  newBranch?: string;
   /** Existing session branch to reattach when restoring a cleaned-up archived worktree. */
   restoreBranchName?: string;
   /** Internally captured, verified commit used as the exact worktree start point. */

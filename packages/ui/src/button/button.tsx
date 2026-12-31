@@ -33,6 +33,8 @@ export interface ButtonProps extends Omit<BaseProps, 'className'> {
   fontWeight?: CSSProperties['fontWeight'];
   /** Constant label and currentColor glyph ink, independent of the variant's fills. */
   labelColor?: CSSProperties['color'];
+  /** Marks a button anchoring a floating popup: steadies press and holds its active fill while open. */
+  'data-popup-trigger'?: string | boolean;
   xstyle?: stylex.StyleXStyles;
   className?: string;
 }
@@ -40,6 +42,11 @@ export interface ButtonProps extends Omit<BaseProps, 'className'> {
 const PRESS = { transform: 'translateY(1px)' };
 const RING = `0 0 0 ${button.ringWidth} ${button.ring}`;
 const PRESSED_EDGE = `0 0 0 0.5px ${button.pressedEdge}, inset 0 1px 1px ${button.pressedEdge}`;
+const PRIMARY_HOVER = `color-mix(in oklab, ${button.primaryBackground}, ${button.primaryLabel} 12%)`;
+const SECONDARY_HOVER = `color-mix(in oklab, ${button.secondaryBackground}, ${colors.label} 4%)`;
+const SOLID_HOVER = `color-mix(in oklab, ${button.primaryBackground} 90%, transparent)`;
+const DESTRUCTIVE_HOVER = `color-mix(in oklab, ${button.destructiveBackground}, ${colors.label} 10%)`;
+const DESTRUCTIVE_TONE_HOVER = `color-mix(in oklab, ${colors.destructive} 10%, transparent)`;
 
 const styles = stylex.create({
   base: {
@@ -126,7 +133,7 @@ const styles = stylex.create({
   primary: {
     backgroundColor: {
       default: button.primaryBackground,
-      ':hover': `color-mix(in oklab, ${button.primaryBackground}, ${button.primaryLabel} 12%)`,
+      ':hover': PRIMARY_HOVER,
       ':disabled': button.primaryBackgroundDisabled,
     },
     backgroundImage: {
@@ -147,7 +154,7 @@ const styles = stylex.create({
   secondary: {
     backgroundColor: {
       default: button.secondaryBackground,
-      ':hover': `color-mix(in oklab, ${button.secondaryBackground}, ${colors.label} 4%)`,
+      ':hover': SECONDARY_HOVER,
       ':disabled': button.secondaryBackgroundDisabled,
     },
     backgroundImage: {
@@ -176,7 +183,8 @@ const styles = stylex.create({
     backgroundColor: {
       default: button.primaryBackground,
       '@media (hover: hover)': {
-        ':hover': `color-mix(in oklab, ${button.primaryBackground} 90%, transparent)`,
+        default: null,
+        ':hover': SOLID_HOVER,
       },
       ':disabled': button.primaryBackgroundDisabled,
     },
@@ -196,7 +204,7 @@ const styles = stylex.create({
   destructive: {
     backgroundColor: {
       default: button.destructiveBackground,
-      ':hover': `color-mix(in oklab, ${button.destructiveBackground}, ${colors.label} 10%)`,
+      ':hover': DESTRUCTIVE_HOVER,
       ':disabled': button.destructiveBackgroundDisabled,
     },
     backgroundImage: {
@@ -304,22 +312,235 @@ const styles = stylex.create({
     },
   },
   /**
-   * The segments sit a hairline apart rather than touching: each keeps its own
-   * edge, so the seam is drawn by the two edges meeting, the way a split
-   * action's divider reads in every desktop toolkit — and no border token is
-   * needed for it.
+   * The segments touch with zero gap so filled buttons never show a canvas-colored
+   * slit between halves. Non-first filled segments draw an inset-feeling 1px
+   * translucent hairline in `currentColor` (painted over the button's own fill);
+   * secondary segments fuse their hairline edges and keep a unified outer border
+   * even when one segment is disabled while its dropdown trigger stays enabled.
    */
   group: {
     display: 'inline-flex',
     flexShrink: 0,
     alignItems: 'stretch',
-    gap: '1px',
+    gap: 0,
   },
-  destructiveTone: {
+  segmentBase: {
+    position: 'relative',
+    zIndex: { default: 0, ':hover': 1, ':is([aria-expanded="true"])': 1, ':focus-visible': 2 },
+  },
+  segmentInkSeam: {
+    // Drop per-segment outer blur shadow (`shadow.inkEdge`) so a dark drop shadow
+    // never bleeds horizontally across the seam onto a bright sibling segment
+    // (especially white primary buttons in dark mode).
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': RING,
+      ':active': 'none',
+      ':disabled': 'none',
+    },
+    borderInlineStartWidth: {
+      default: '1px',
+      ':nth-child(1 of [data-ui-button-group-item])': 0,
+    },
+    borderInlineStartStyle: 'solid',
+    borderInlineStartColor: 'color-mix(in oklab, currentColor 14%, transparent)',
+  },
+  segmentSecondary: {
+    opacity: { default: 1, ':disabled': 1 },
+    color: { default: button.secondaryLabel, ':disabled': colors.tertiaryLabel },
+    marginInlineStart: {
+      default: '-0.5px',
+      ':nth-child(1 of [data-ui-button-group-item])': 0,
+    },
+  },
+  secondaryDestructiveTone: {
+    color: {
+      default: colors.destructive,
+      ':hover': colors.destructive,
+      ':disabled': colors.destructive,
+    },
+    backgroundColor: {
+      default: button.secondaryBackground,
+      ':hover': DESTRUCTIVE_TONE_HOVER,
+      ':disabled': button.secondaryBackgroundDisabled,
+    },
+  },
+  secondaryDestructiveTonePopupTrigger: {
+    color: {
+      default: colors.destructive,
+      ':hover': colors.destructive,
+      ':is([aria-expanded="true"])': colors.destructive,
+      ':disabled': colors.destructive,
+    },
+    backgroundColor: {
+      default: button.secondaryBackground,
+      ':hover': DESTRUCTIVE_TONE_HOVER,
+      ':is([aria-expanded="true"])': DESTRUCTIVE_TONE_HOVER,
+      ':disabled': button.secondaryBackgroundDisabled,
+    },
+  },
+  ghostDestructiveTone: {
     color: { default: colors.destructive, ':hover': colors.destructive },
-    backgroundColor: { ':hover': `color-mix(in oklab, ${colors.destructive} 10%, transparent)` },
+    backgroundColor: { default: 'transparent', ':hover': DESTRUCTIVE_TONE_HOVER },
+  },
+  ghostDestructiveTonePopupTrigger: {
+    color: {
+      default: colors.destructive,
+      ':hover': colors.destructive,
+      ':is([aria-expanded="true"])': colors.destructive,
+    },
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': DESTRUCTIVE_TONE_HOVER,
+      ':is([aria-expanded="true"])': DESTRUCTIVE_TONE_HOVER,
+    },
+  },
+  linkDestructiveTone: {
+    color: {
+      default: colors.destructive,
+      ':hover': colors.destructive,
+      ':is([aria-expanded="true"])': colors.destructive,
+    },
+  },
+  /**
+   * Anchored popup triggers stay visually steady on press (dropping sheen and
+   * raised shadow on `:active` flashes the button right as the popup opens or
+   * closes) and hold their active hover appearance while `aria-expanded="true"`
+   * so moving the pointer into the open menu or popover does not turn the
+   * trigger off. Scoping to `aria-expanded="true"` (rather than `data-popup-open`)
+   * keeps a sibling `Tooltip.Trigger` from lighting up a closed menu button.
+   * Restate sibling conditions because StyleX replaces per property.
+   */
+  primaryPopupTrigger: {
+    backgroundColor: {
+      default: button.primaryBackground,
+      ':hover': PRIMARY_HOVER,
+      ':is([aria-expanded="true"])': PRIMARY_HOVER,
+      ':disabled': button.primaryBackgroundDisabled,
+    },
+    backgroundImage: {
+      default: button.primarySheen,
+      ':disabled': button.primarySheenDisabled,
+    },
+    boxShadow: {
+      default: button.primaryEdge,
+      ':focus-visible': `${RING}, ${button.primaryEdge}`,
+      ':disabled': button.primaryEdgeDisabled,
+    },
+    filter: {
+      default: 'none',
+      ':hover': button.hoverFilter,
+      ':is([aria-expanded="true"])': button.hoverFilter,
+    },
+    transform: 'none',
+  },
+  secondaryPopupTrigger: {
+    backgroundColor: {
+      default: button.secondaryBackground,
+      ':hover': SECONDARY_HOVER,
+      ':is([aria-expanded="true"])': SECONDARY_HOVER,
+      ':disabled': button.secondaryBackgroundDisabled,
+    },
+    backgroundImage: {
+      default: button.secondarySheen,
+      ':disabled': button.secondarySheenDisabled,
+    },
+    boxShadow: {
+      default: button.secondaryShadow,
+      ':focus-visible': `${RING}, ${button.secondaryShadow}`,
+      ':disabled': button.secondaryShadowDisabled,
+    },
+    filter: {
+      default: 'none',
+      ':hover': button.hoverFilter,
+      ':is([aria-expanded="true"])': button.hoverFilter,
+    },
+    transform: 'none',
+  },
+  ghostPopupTrigger: {
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': button.ghostHover,
+      ':is([aria-expanded="true"])': button.ghostHover,
+    },
+    color: {
+      default: button.ghostLabel,
+      ':hover': colors.label,
+      ':is([aria-expanded="true"])': colors.label,
+    },
+  },
+  solidPopupTrigger: {
+    backgroundColor: {
+      default: button.primaryBackground,
+      '@media (hover: hover)': {
+        default: null,
+        ':hover': SOLID_HOVER,
+      },
+      ':is([aria-expanded="true"])': SOLID_HOVER,
+      ':disabled': button.primaryBackgroundDisabled,
+    },
+    backgroundImage: {
+      default: button.solidSheen,
+      ':disabled': button.solidSheenDisabled,
+    },
+    filter: {
+      default: 'none',
+      ':hover': button.hoverFilter,
+      ':is([aria-expanded="true"])': button.hoverFilter,
+    },
+  },
+  destructivePopupTrigger: {
+    backgroundColor: {
+      default: button.destructiveBackground,
+      ':hover': DESTRUCTIVE_HOVER,
+      ':is([aria-expanded="true"])': DESTRUCTIVE_HOVER,
+      ':disabled': button.destructiveBackgroundDisabled,
+    },
+    backgroundImage: {
+      default: button.destructiveSheen,
+      ':disabled': button.destructiveSheenDisabled,
+    },
+    boxShadow: {
+      default: button.destructiveEdge,
+      ':focus-visible': `${RING}, ${button.destructiveEdge}`,
+      ':disabled': button.destructiveEdgeDisabled,
+    },
+    filter: {
+      default: 'none',
+      ':hover': button.hoverFilter,
+      ':is([aria-expanded="true"])': button.hoverFilter,
+    },
+    transform: 'none',
+  },
+  linkPopupTrigger: {
+    textDecoration: {
+      default: 'none',
+      ':hover': 'underline',
+      ':is([aria-expanded="true"])': 'underline',
+    },
   },
 });
+
+const popupTriggerStyles = {
+  primary: styles.primaryPopupTrigger,
+  secondary: styles.secondaryPopupTrigger,
+  ghost: styles.ghostPopupTrigger,
+  solid: styles.solidPopupTrigger,
+  destructive: styles.destructivePopupTrigger,
+  link: styles.linkPopupTrigger,
+} satisfies Record<ButtonVariant, stylex.StyleXStyles>;
+
+const destructiveToneStyles = {
+  secondary: styles.secondaryDestructiveTone,
+  ghost: styles.ghostDestructiveTone,
+  link: styles.linkDestructiveTone,
+} as const;
+
+const destructiveTonePopupTriggerStyles = {
+  secondary: styles.secondaryDestructiveTonePopupTrigger,
+  ghost: styles.ghostDestructiveTonePopupTrigger,
+  link: styles.linkDestructiveTone,
+} as const;
 
 const sizeStyles = {
   mini: styles.mini,
@@ -363,6 +584,7 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
     lineHeight,
     fontWeight,
     labelColor,
+    'data-popup-trigger': popupTrigger,
     xstyle,
     className,
     children,
@@ -371,18 +593,25 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
   ref
 ) {
   const segment = useContext(ButtonGroupContext);
+  const isPopupTrigger = popupTrigger != null && popupTrigger !== false;
   const sx = stylex.props(
     styles.base,
     sizeStyles[size],
     icon && iconStyles[size],
     shape === 'pill' && styles.pill,
+    segment && styles.segmentBase,
     segment && (shape === 'pill' ? styles.segmentPill : segmentStyles[size]),
     styles[variant],
+    isPopupTrigger && popupTriggerStyles[variant],
+    segment &&
+      (variant === 'primary' || variant === 'solid' || variant === 'destructive') &&
+      styles.segmentInkSeam,
+    segment && variant === 'secondary' && styles.segmentSecondary,
     tone === 'destructive' &&
-      variant !== 'primary' &&
-      variant !== 'solid' &&
-      variant !== 'destructive' &&
-      styles.destructiveTone,
+      (variant === 'secondary' || variant === 'ghost' || variant === 'link') &&
+      (isPopupTrigger
+        ? destructiveTonePopupTriggerStyles[variant]
+        : destructiveToneStyles[variant]),
     width != null && dyn.width(width),
     height != null && dyn.height(height),
     xstyle
@@ -406,6 +635,9 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
       data-variant={variant}
       data-size={size}
       {...rest}
+      data-popup-trigger={
+        isPopupTrigger ? (typeof popupTrigger === 'string' ? popupTrigger : '') : undefined
+      }
       data-ui-button-group-item={segment ? '' : undefined}
       className={className ? `${sx.className} ${className}` : sx.className}
       style={

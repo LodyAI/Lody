@@ -311,7 +311,7 @@ function FoldedGroupsSidebar({ folded, heading }: { folded: boolean; heading?: s
 
           <div {...stylex.props(migrationStyles.group)}>
             <SidebarSectionHeader
-              label="GitHub Worktrees"
+              label="Repositories"
               collapsed={false}
               toggleLabel="Toggle"
               onToggleCollapsed={() => undefined}
@@ -319,6 +319,8 @@ function FoldedGroupsSidebar({ folded, heading }: { folded: boolean; heading?: s
             <SessionList
               sessions={REPO_SESSIONS}
               repos={repos}
+              onNavigateToNewSession={() => undefined}
+              onViewRepoPullRequests={() => undefined}
               onEditRepoProject={() => undefined}
               onArchiveRepoChats={() => undefined}
               onToggleRepoCollapsed={(repoFullName) =>

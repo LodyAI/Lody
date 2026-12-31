@@ -112,13 +112,14 @@ export function isMacPackaging(args, platform) {
   return platform === 'darwin'
 }
 
-export function resolveSparkleRebuildArch(args, hostArch) {
-  const hasArm64 = args.includes('--arm64')
-  const hasX64 = args.includes('--x64')
-  if (hasArm64 && hasX64) return 'universal'
-  if (hasX64) return 'x64'
-  if (hasArm64) return 'arm64'
-  return hostArch === 'x64' ? 'x64' : 'arm64'
+/** Cloud macOS packages are Apple Silicon only; any Intel slice fails before packaging starts. */
+export function requireAppleSiliconMacPackaging(args, hostArch) {
+  const requested = ['x64', 'universal', 'ia32'].find((arch) => args.includes(`--${arch}`))
+  const arch = requested ?? (args.includes('--arm64') ? 'arm64' : hostArch)
+  if (arch !== 'arm64') {
+    throw new Error(`macOS Intel is no longer supported: cannot package macOS for ${arch}`)
+  }
+  return arch
 }
 
 export function resolveCloudSparkleAppcastUrl({ updateBaseUrl, architecture } = {}) {
@@ -126,9 +127,9 @@ export function resolveCloudSparkleAppcastUrl({ updateBaseUrl, architecture } = 
   if (!baseUrl) {
     throw new Error('VITE_ELECTRON_UPDATE_URL is required to derive the Sparkle appcast URL')
   }
-  if (architecture !== undefined && architecture !== 'arm64' && architecture !== 'x64') {
+  if (architecture !== undefined && architecture !== 'arm64') {
     throw new Error(
-      `Production Sparkle packaging requires an arm64 or x64 target, received ${JSON.stringify(architecture)}`
+      `Production Sparkle packaging requires an arm64 target, received ${JSON.stringify(architecture)}`
     )
   }
   const feedPath = architecture ? `${architecture}/appcast.xml` : 'appcast.xml'

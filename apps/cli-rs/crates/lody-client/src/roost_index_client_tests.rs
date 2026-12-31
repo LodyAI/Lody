@@ -1,20 +1,23 @@
 use super::*;
 use crate::rpc::roost_access::{
-    RoostBillableCountCache, RoostReadSync, count_roost_billable_user_turns,
-    find_latest_roost_user_turn, find_roost_turn_by_id, read_full_roost_history,
+    RoostReadSync, find_latest_roost_user_turn, find_roost_turn_by_id, read_full_roost_history,
 };
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{SessionId, WorkspaceId};
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, RepoError, RoostQuery, RpcResult, ServerMessage, TxId,
-    decode_json_body, encode_length_prefixed,
+    ClientEnvelope, ClientRequest, RemoteHealthState, RemoteStatus, RepoError, RoostQuery,
+    RpcResult, ServerMessage, TxId, decode_json_body, encode_length_prefixed,
 };
-use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+use loro_repo_client::{
+    ClientOptions, FramedStreamTransport, Namespace, NamespaceConfig, RepoClient,
+};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+type OnSyncRoomsHook = Box<dyn Fn(&mut BTreeMap<(String, Vec<u8>), Vec<u8>>) + Send>;
 
 struct MockRoostState {
     /// Ordered turns oldest-first (matching Roost chronological order).
@@ -27,6 +30,10 @@ struct MockRoostState {
     max_events_limit: Option<usize>,
     /// Optional simulated frame-budget cap for `RoostQuery::IndexScan`.
     max_scan_limit: Option<usize>,
+    /// Optional hook executed during `ClientRequest::SyncRooms` to simulate concurrent writes.
+    on_sync_rooms: Option<OnSyncRoomsHook>,
+    /// Namespace name returned in `GetRemoteStatus` when `SyncRooms` is used.
+    remote_status_namespace: Option<String>,
 }
 
 impl MockRoostState {
@@ -37,6 +44,8 @@ impl MockRoostState {
             index_tables: BTreeMap::new(),
             max_events_limit: None,
             max_scan_limit: None,
+            on_sync_rooms: None,
+            remote_status_namespace: None,
         }
     }
 
@@ -311,11 +320,52 @@ fn spawn_mock_roost_server(
                             },
                         },
                     },
+                    ClientRequest::SyncRooms { .. } => {
+                        let cb = st.on_sync_rooms.take();
+                        if let Some(ref f) = cb {
+                            f(&mut st.index_tables);
+                        }
+                        st.on_sync_rooms = cb;
+                        ServerMessage::Ok {
+                            req_id: env.req_id,
+                            data: RpcResult::SyncReport {
+                                tx_id: TxId(1),
+                                pushed_frames: 1,
+                                pulled_frames: 0,
+                                blocked_rooms: 0,
+                                receiving_held: false,
+                            },
+                        }
+                    }
+                    ClientRequest::GetRemoteStatus { .. } => {
+                        let ns_name = st
+                            .remote_status_namespace
+                            .clone()
+                            .unwrap_or_else(|| "ws-mock".to_string());
+                        ServerMessage::Ok {
+                            req_id: env.req_id,
+                            data: RpcResult::RemoteStatusSnapshot {
+                                statuses: vec![RemoteStatus {
+                                    namespace: ns_name,
+                                    remote_id: crate::rooms::DEFAULT_REMOTE_ID.to_string(),
+                                    paused: false,
+                                    pending_outbox: 0,
+                                    unsealed_outbox: 0,
+                                    sealed_outbox: 0,
+                                    health: RemoteHealthState::Current,
+                                    last_error: None,
+                                    blocked_rooms: Vec::new(),
+                                    upload_failures: Vec::new(),
+                                }],
+                            },
+                        }
+                    }
                     _ => ServerMessage::Ok {
                         req_id: env.req_id,
                         data: RpcResult::Ack {
                             tx_id: TxId(1),
                             room_tx_id: TxId(1),
+                            receiving_held: false,
                         },
                     },
                 }
@@ -419,17 +469,18 @@ async fn out_of_order_supersession_duplicate_events_and_cursor_reset_preserve_su
     upsert_unconfirmed_upload(&roost, &supp_rec)
         .await
         .expect("upsert supp");
-    mark_burned_primary(
-        &roost,
-        &BurnedPrimaryRecord {
-            logical_turn_id: "burned-biz".to_string(),
-            physical_turn_id: hex_tid(88),
-            sealed_hash: "e".repeat(64),
-            burned_at_ms: 1_000,
-        },
-    )
-    .await
-    .expect("mark burned");
+    // Existing stores omit the default supersession flag. A later seal must
+    // update these exact bytes without accepting a different physical turn.
+    state.lock().index_tables.insert(
+        (MC_IDX_SUPP_TABLE.to_string(), burn_key("burned-biz")),
+        serde_json::to_vec(&json!({
+            "logical_turn_id": "burned-biz",
+            "physical_turn_id": hex_tid(88),
+            "sealed_hash": "e".repeat(64),
+            "burned_at_ms": 1_000,
+        }))
+        .unwrap(),
+    );
 
     // Index supersession first -> persists tombstone `superseded: true` in `lody_mc_turn_v1`.
     ensure_client_roost_index_caught_up(&roost, true)
@@ -512,6 +563,39 @@ async fn out_of_order_supersession_duplicate_events_and_cursor_reset_preserve_su
 
     // 4. Verify `lody_mc_supp_v1` CRUD (`clear_room_unconfirmed_uploads` preserves in-flight,
     // `peek_burned_primary`, `take_burned_primary`).
+    for (n, kind, denied, id) in [
+        (80, "user_turn", false, "a-1"),
+        (81, "steer_turn", true, "a-1"),
+        (82, "guide_turn", false, "a-1"),
+        (83, "notice_state", false, "a-1"),
+        (84, "initial_turn", false, "other"),
+    ] {
+        upsert_unconfirmed_upload(
+            &roost,
+            &UnconfirmedUploadRecord {
+                physical_turn_id: hex_tid(n),
+                kind: Some(kind.into()),
+                business_id: Some(id.into()),
+                last_error_403: denied,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    forget_unconfirmed_input(&roost, "a-1", || HashSet::from([hex_tid(82)]))
+        .await
+        .unwrap();
+    assert_eq!(
+        load_suppressed_turn_ids(&roost).await.unwrap(),
+        HashSet::from([
+            hex_tid(81),
+            hex_tid(82),
+            hex_tid(83),
+            hex_tid(84),
+            hex_tid(99)
+        ])
+    );
     let inflight = HashSet::from([hex_tid(99)]);
     clear_room_unconfirmed_uploads(&roost, &inflight)
         .await
@@ -536,6 +620,18 @@ async fn out_of_order_supersession_duplicate_events_and_cursor_reset_preserve_su
         .expect("peek burned")
         .expect("burned exists");
     assert_eq!(peeked.physical_turn_id, hex_tid(88));
+    assert!(take_burned_primary(&roost, "burned-biz").await.is_err());
+    let mut stale = peeked.clone();
+    stale.physical_turn_id = hex_tid(89);
+    stale.supersession_sealed = true;
+    assert!(mark_burned_primary(&roost, &stale).await.is_err());
+    assert_eq!(
+        peek_burned_primary(&roost, "burned-biz").await.unwrap(),
+        Some(peeked.clone())
+    );
+    let mut retired = peeked;
+    retired.supersession_sealed = true;
+    mark_burned_primary(&roost, &retired).await.unwrap();
     let taken = take_burned_primary(&roost, "burned-biz")
         .await
         .expect("take burned")
@@ -551,8 +647,18 @@ async fn out_of_order_supersession_duplicate_events_and_cursor_reset_preserve_su
     srv.abort();
 }
 
+async fn visible_user_turns(ns: &Namespace, ws: &WorkspaceId, sid: &SessionId) -> Vec<String> {
+    read_full_roost_history(ns, ws, sid, RoostReadSync::LocalOnly, false, None)
+        .await
+        .expect("full history")
+        .iter()
+        .filter(|entry| entry["role"] == "user")
+        .map(|entry| entry["id"].as_str().expect("entry id").to_string())
+        .collect()
+}
+
 #[tokio::test]
-async fn explicit_roost_read_apis_apply_state_patches_count_billable_and_read_full_history() {
+async fn explicit_roost_read_apis_apply_state_patches_and_read_full_history() {
     let owner = "b".repeat(64);
     let state = Arc::new(Mutex::new(MockRoostState::new()));
     let t_u1 = hex_tid(1);
@@ -679,37 +785,20 @@ async fn explicit_roost_read_apis_apply_state_patches_count_billable_and_read_fu
             .expect("latest user exists");
     assert_eq!(latest_user["id"], json!("u-5"));
 
-    // 3. count_roost_billable_user_turns counts ONLY `u-1` and `u-5` (excludes abandoned,
-    // unverified sealed, suppressed, and assistant turns!), and recalculates when suppression clears!
-    let billable_cache = RoostBillableCountCache::new();
-    let count_suppressed = count_roost_billable_user_turns(
-        &ns,
-        &ws,
-        &sid,
-        RoostReadSync::LocalOnly,
-        false,
-        None,
-        Some(&billable_cache),
-    )
-    .await
-    .expect("count with suppression");
-    assert_eq!(count_suppressed, 2);
+    // 3. Unverified and suppressed turns are not visible. The suppressed one appears once its
+    // upload is confirmed.
+    assert_eq!(
+        visible_user_turns(&ns, &ws, &sid).await,
+        ["u-1", "u-abandoned", "u-5"]
+    );
 
     clear_room_unconfirmed_uploads(&roost, &HashSet::new())
         .await
         .expect("clear suppression");
-    let count_after_clear = count_roost_billable_user_turns(
-        &ns,
-        &ws,
-        &sid,
-        RoostReadSync::LocalOnly,
-        false,
-        None,
-        Some(&billable_cache),
-    )
-    .await
-    .expect("count after clear");
-    assert_eq!(count_after_clear, 3);
+    assert_eq!(
+        visible_user_turns(&ns, &ws, &sid).await,
+        ["u-1", "u-abandoned", "u-suppressed", "u-5"]
+    );
 
     // 4. read_full_roost_history returns all non-abandoned/verified visible turns including state patches!
     let full = read_full_roost_history(&ns, &ws, &sid, RoostReadSync::LocalOnly, false, None)
@@ -852,7 +941,7 @@ async fn frame_budget_invalid_patch_halves_without_reset_and_scan_uses_adaptive_
 }
 
 #[tokio::test]
-async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_index_and_cache() {
+async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_index() {
     let state = Arc::new(Mutex::new(MockRoostState::new()));
     let t1 = "01900000000000000000000000000011";
     let t2 = "01900000000000000000000000000012";
@@ -872,20 +961,8 @@ async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_i
     let sid = SessionId("s-downgrade".to_string());
     let ns = client.namespace(&ws.0, NamespaceConfig::default());
     let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
-    let cache = RoostBillableCountCache::new();
 
-    let count_initial = count_roost_billable_user_turns(
-        &ns,
-        &ws,
-        &sid,
-        RoostReadSync::LocalOnly,
-        false,
-        None,
-        Some(&cache),
-    )
-    .await
-    .expect("initial count");
-    assert_eq!(count_initial, 2);
+    assert_eq!(visible_user_turns(&ns, &ws, &sid).await, ["u-1", "u-2"]);
 
     // Mutate `t1` into an unverified seal (`sealed=true, body_verified=false`) and emit Event::Changed!
     {
@@ -896,20 +973,11 @@ async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_i
         st.events.push((next_c, t1.to_string()));
     }
 
-    let count_after_downgrade = count_roost_billable_user_turns(
-        &ns,
-        &ws,
-        &sid,
-        RoostReadSync::LocalOnly,
-        false,
-        None,
-        Some(&cache),
-    )
-    .await
-    .expect("count after downgrade");
+    let after_downgrade = visible_user_turns(&ns, &ws, &sid).await;
     assert_eq!(
-        count_after_downgrade, 1,
-        "downgraded unverified-seal primary must be removed from biz/turn index and billable count"
+        after_downgrade,
+        ["u-2"],
+        "downgraded unverified-seal primary must be removed from biz/turn index"
     );
     let biz_u1 = read_biz_entries_batch(&roost, &["u-1".to_string()])
         .await
@@ -922,7 +990,7 @@ async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_i
     );
 
     // Simulate room reset/compaction: cursor shrinks below stored cursor (3 -> 2), then grows
-    // back to cursor 3 with 3 valid user turns -> new random `generation` busts cache at same cursor!
+    // back to cursor 3 with 3 valid user turns -> the index must be rebuilt although the cursor is the same.
     let meta_before_reset = ensure_client_roost_index_caught_up(&roost, false)
         .await
         .expect("meta before reset");
@@ -944,7 +1012,7 @@ async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_i
         meta_after_reset.generation, meta_before_reset.generation,
         "room reset must regenerate McIndexMeta::generation"
     );
-    // Push a 3rd user turn so event_cursor == 3 (identical to pre-reset cursor!) with count == 3.
+    // Push a 3rd user turn so event_cursor == 3, the same as before the reset.
     {
         let mut st = state.lock();
         let t3 = "01900000000000000000000000000013";
@@ -952,21 +1020,240 @@ async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_i
             t3, "owner1", true, true, "u-c", "user", "handled",
         ));
     }
-    let count_same_cursor = count_roost_billable_user_turns(
+    let after_reset = visible_user_turns(&ns, &ws, &sid).await;
+    assert_eq!(
+        after_reset,
+        ["u-a", "u-b", "u-c"],
+        "a reset room must show its new turns even at the old event cursor"
+    );
+
+    srv.abort();
+}
+
+/// Regression: `try_drain_and_clear_unconfirmed_uploads` MUST restrict clearing to
+/// `pre_sync_suppressed_turn_ids` AND re-sample `in_flight_turn_ids` AFTER `ns.sync_rooms()`
+/// settles so a concurrent write `T2` sealed during `.await` never loses its `lody_mc_supp_v1`
+/// suppression record.
+#[tokio::test]
+async fn pr3b1_p1_2_drain_clear_unconfirmed_preserves_concurrent_in_flight_turn() {
+    let ws = WorkspaceId("ws-pr3b1-p1-2".to_string());
+    let sid = SessionId("sid-pr3b1-p1-2".to_string());
+    let t1 = "11".repeat(16);
+    let t2 = "22".repeat(16);
+
+    let live_in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    {
+        let mut st = state.lock();
+        st.remote_status_namespace = Some(ws.0.clone());
+        let rec1 = UnconfirmedUploadRecord {
+            physical_turn_id: t1.clone(),
+            kind: Some("user_turn".to_string()),
+            business_id: Some("u1".to_string()),
+            item_index: None,
+            request_id: None,
+            outcome_hash: None,
+            last_error_403: false,
+            created_at_ms: 1,
+        };
+        st.index_tables.insert(
+            (MC_IDX_SUPP_TABLE.to_string(), supp_key(&t1)),
+            serde_json::to_vec(&rec1).expect("encode t1"),
+        );
+        let in_flight_hook = Arc::clone(&live_in_flight);
+        let t2_hook = t2.clone();
+        st.on_sync_rooms = Some(Box::new(move |tables| {
+            let rec2 = UnconfirmedUploadRecord {
+                physical_turn_id: t2_hook.clone(),
+                kind: Some("user_turn".to_string()),
+                business_id: Some("u2".to_string()),
+                item_index: None,
+                request_id: None,
+                outcome_hash: None,
+                last_error_403: false,
+                created_at_ms: 2,
+            };
+            tables.insert(
+                (MC_IDX_SUPP_TABLE.to_string(), supp_key(&t2_hook)),
+                serde_json::to_vec(&rec2).expect("encode t2"),
+            );
+            in_flight_hook.lock().insert(t2_hook.clone());
+        }));
+    }
+
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    let pre_sync_suppressed = HashSet::from([t1.clone()]);
+    let in_flight_sampler = Arc::clone(&live_in_flight);
+    let cleared = crate::session_sync_recovery::try_drain_and_clear_unconfirmed_uploads(
         &ns,
         &ws,
         &sid,
-        RoostReadSync::LocalOnly,
-        false,
-        None,
-        Some(&cache),
+        &pre_sync_suppressed,
+        move || in_flight_sampler.lock().clone(),
+    )
+    .await;
+    assert!(cleared, "pre-sync T1 must be cleared after healthy drain");
+
+    let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+    let remaining = load_unconfirmed_uploads(&roost)
+        .await
+        .expect("load remaining supp");
+    assert_eq!(
+        remaining.len(),
+        1,
+        "concurrent T2 sealed during sync_rooms().await MUST NOT be deleted"
+    );
+    assert_eq!(remaining[0].physical_turn_id, t2);
+
+    let in_flight_only = HashSet::from([t2.clone()]);
+    let cleared_in_flight =
+        clear_room_unconfirmed_uploads_matching(&roost, &in_flight_only, || in_flight_only.clone())
+            .await
+            .expect("in-flight filter");
+    assert_eq!(cleared_in_flight, 0);
+    assert_eq!(
+        load_unconfirmed_uploads(&roost)
+            .await
+            .expect("still present")
+            .len(),
+        1
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn unretired_burned_primary_blocks_supp_drain_and_disp_preserves_deferred_mq_fields() {
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ws = WorkspaceId("ws-burn-guard".to_string());
+    let sid = SessionId("s-burn-guard".to_string());
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+
+    let t_burn = hex_tid(41);
+    upsert_unconfirmed_upload(
+        &roost,
+        &UnconfirmedUploadRecord {
+            physical_turn_id: t_burn.clone(),
+            business_id: Some("q-burn".to_string()),
+            last_error_403: true,
+            created_at_ms: 100,
+            ..Default::default()
+        },
     )
     .await
-    .expect("count at same cursor after reset");
-    assert_eq!(
-        count_same_cursor, 3,
-        "fresh index generation must prevent stale cache hit at identical event_cursor=3"
+    .expect("upsert supp");
+    let mut burn = BurnedPrimaryRecord {
+        logical_turn_id: "q-burn".to_string(),
+        physical_turn_id: t_burn.clone(),
+        sealed_hash: "b".repeat(64),
+        burned_at_ms: 100,
+        supersession_sealed: false,
+    };
+    mark_burned_primary(&roost, &burn)
+        .await
+        .expect("mark unretired burn");
+
+    // Unretired burn (`supersession_sealed == false`) MUST block both drain and supp clearing.
+    state.lock().remote_status_namespace = Some(ws.0.clone());
+    let sibling = hex_tid(42);
+    upsert_unconfirmed_upload(
+        &roost,
+        &UnconfirmedUploadRecord {
+            physical_turn_id: sibling.clone(),
+            business_id: Some("q-sibling".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("insert sibling");
+    let targets = HashSet::from([t_burn.clone(), sibling.clone()]);
+    // A successful stream sync would expose both turns, even when only the sibling is eligible.
+    assert!(
+        !crate::session_sync_recovery::try_drain_and_clear_unconfirmed_uploads(
+            &ns,
+            &ws,
+            &sid,
+            &HashSet::from([sibling.clone()]),
+            HashSet::new,
+        )
+        .await
     );
+    let pending = PendingRoostDispatchRecord {
+        logical_turn_id: "q-sibling".to_string(),
+        physical_turn_id: Some(sibling),
+        created_at_ms: 101,
+        mq_item_id: None,
+        burned_mq_key: None,
+    };
+    upsert_pending_roost_dispatch(&roost, &pending)
+        .await
+        .unwrap();
+    let result = crate::session_sync_recovery::try_drain_unconfirmed_and_pending_dispatches(
+        &ns,
+        &ws,
+        &sid,
+        None,
+        &HashSet::new(),
+        105,
+        true,
+        None,
+        HashSet::new,
+    )
+    .await;
+    assert!(!result.cleared_suppressed);
+    assert_eq!(load_unconfirmed_uploads(&roost).await.unwrap().len(), 2);
+    assert_eq!(
+        load_pending_roost_dispatches(&roost).await.unwrap(),
+        vec![pending]
+    );
+    remove_pending_roost_dispatch(&roost, "q-sibling")
+        .await
+        .unwrap();
+    assert_eq!(
+        clear_room_unconfirmed_uploads_matching(
+            &roost,
+            &HashSet::from([t_burn.clone()]),
+            HashSet::new
+        )
+        .await
+        .expect("clear blocked"),
+        0
+    );
+
+    burn.supersession_sealed = true;
+    mark_burned_primary(&roost, &burn)
+        .await
+        .expect("mark sealed burn");
+    assert!(
+        crate::session_sync_recovery::try_drain_and_clear_unconfirmed_uploads(
+            &ns,
+            &ws,
+            &sid,
+            &targets,
+            HashSet::new,
+        )
+        .await
+    );
+    assert!(load_unconfirmed_uploads(&roost).await.unwrap().is_empty());
+
+    // `PendingRoostDispatchRecord` durably preserves deferred `mq_item_id` & `burned_mq_key`.
+    let disp = PendingRoostDispatchRecord {
+        logical_turn_id: "u-rot".to_string(),
+        physical_turn_id: Some(t_burn.clone()),
+        created_at_ms: 200,
+        mq_item_id: Some("q-burn".to_string()),
+        burned_mq_key: Some("q-burn".to_string()),
+    };
+    upsert_pending_roost_dispatch(&roost, &disp)
+        .await
+        .expect("upsert disp");
+    let loaded = load_pending_roost_dispatches(&roost)
+        .await
+        .expect("load disp");
+    assert_eq!(loaded, vec![disp]);
 
     srv.abort();
 }

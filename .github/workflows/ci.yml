@@ -284,32 +284,9 @@ jobs:
             vitest-fs-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'packages/components/vitest.config.ts', 'packages/components/stylex-options.ts') }}-
             vitest-fs-cache-v1-${{ runner.os }}-${{ runner.arch }}-
 
-      # Read-only restore of the main-built e2ee_xcheck binaries keyed on the exact
-      # lody-core Rust dependency closure. Exact hits skip Rust setup and compilation;
-      # misses fall back to reading main's rust-ci cargo cache without writing ephemeral caches.
-      - name: Restore prebuilt e2ee_xcheck binaries
-        id: e2ee-xcheck-bin
-        if: matrix.group == 'rest'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/e2ee-xcheck-bin
-          key: e2ee-xcheck-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/cli-rs/Cargo.lock', 'apps/cli-rs/Cargo.toml', 'apps/cli-rs/.cargo/config.toml', 'apps/cli-rs/crates/lody-core/**', 'apps/cli-rs/crates/ports/**', 'apps/cli-rs/crates/telemetry/**') }}
-
-      - name: Enable prebuilt e2ee_xcheck binaries
-        id: e2ee-xcheck-prebuilt
-        if: matrix.group == 'rest' && steps.e2ee-xcheck-bin.outputs.cache-hit == 'true'
-        run: |
-          if [ -x "$RUNNER_TEMP/e2ee-xcheck-bin/e2ee_xcheck" ] && [ -x "$RUNNER_TEMP/e2ee-xcheck-bin/e2ee_xcheck_test" ]; then
-            echo "LODY_E2EE_XCHECK_BIN=$RUNNER_TEMP/e2ee-xcheck-bin/e2ee_xcheck" >> "$GITHUB_ENV"
-            echo "LODY_E2EE_XCHECK_TEST_BIN=$RUNNER_TEMP/e2ee-xcheck-bin/e2ee_xcheck_test" >> "$GITHUB_ENV"
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Check loro-dev App credential availability
         id: loro-app-creds
-        if: matrix.group == 'rest' && steps.e2ee-xcheck-prebuilt.outputs.ready != 'true'
+        if: matrix.group == 'rest'
         env:
           APP_ID: ${{ vars.PRIVATE_SOURCE_APP_ID }}
           PRIVATE_KEY: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
@@ -322,7 +299,7 @@ jobs:
 
       - name: Mint read-only token for loro-dev git dependencies
         id: loro-app-token
-        if: matrix.group == 'rest' && steps.e2ee-xcheck-prebuilt.outputs.ready != 'true' && steps.loro-app-creds.outputs.ready == 'true'
+        if: matrix.group == 'rest' && steps.loro-app-creds.outputs.ready == 'true'
         continue-on-error: true
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
@@ -332,7 +309,7 @@ jobs:
           permission-contents: read
 
       - name: Configure Rust and loro-dev credentials for e2ee xcheck
-        if: matrix.group == 'rest' && steps.e2ee-xcheck-prebuilt.outputs.ready != 'true'
+        if: matrix.group == 'rest'
         env:
           LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
         run: |
@@ -346,17 +323,8 @@ jobs:
             echo "LODY_SKIP_RUST_XCHECK=1" >> "$GITHUB_ENV"
           fi
 
-      - name: Restore Rust cache for e2ee xcheck
-        if: matrix.group == 'rest' && steps.e2ee-xcheck-prebuilt.outputs.ready != 'true' && env.LODY_SKIP_RUST_XCHECK != '1'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: apps/cli-rs
-          key: rust-ci
-          add-job-id-key: false
-          save-if: 'false'
-
       - name: Pre-build e2ee_xcheck Rust binaries
-        if: matrix.group == 'rest' && steps.e2ee-xcheck-prebuilt.outputs.ready != 'true' && env.LODY_SKIP_RUST_XCHECK != '1'
+        if: matrix.group == 'rest' && env.LODY_SKIP_RUST_XCHECK != '1'
         run: |
           cargo build --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-core --features loro-e2ee-core/content --example e2ee_xcheck
           cargo test --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-core --test e2ee_xcheck --no-run
@@ -380,7 +348,7 @@ jobs:
           node .github/scripts/run-ci-tests.mjs --group "$group" --shard "$shard" "${scope[@]}"
 
       - name: Clean up loro-dev git credential rewrite
-        if: always() && matrix.group == 'rest' && steps.e2ee-xcheck-prebuilt.outputs.ready != 'true'
+        if: always() && matrix.group == 'rest'
         run: git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' | xargs -r -n1 git config --global --unset-all || true
 
   # Builds the iroh Node-API module, runs its Rust tests (including a local relay), then
@@ -410,21 +378,19 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Set up Rust
-        id: rust
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          echo "version=$(rustc -V | cut -d ' ' -f 2-3)" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Rust dependencies and build
+      # Registry-only: the public repository's caches are readable from fork PRs,
+      # so no cargo git checkouts or target directory is ever cached.
+      - name: Cache crates.io registry
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            packages/iroh-native/target
-          key: iroh-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('packages/iroh-native/Cargo.lock') }}
+          key: iroh-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/iroh-native/Cargo.lock') }}
 
       - name: Install dependencies
         env:

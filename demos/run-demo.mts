@@ -35,6 +35,8 @@ type CliArgs = {
   skipBuild: boolean;
   seedOnly: boolean;
   keepTemp: boolean;
+  dev: boolean;
+  cdpPort?: number;
   help: boolean;
 };
 
@@ -46,6 +48,7 @@ type PresetMeta = {
   workspaceSlug: string;
   machineId: string;
   sessionsByKey: Record<string, string>;
+  botsByKey?: Record<string, string>;
   reposById: Record<string, { name: string; rootPath: string; localProjectId?: string }>;
 };
 
@@ -65,6 +68,7 @@ function parseArgs(argv: string[]): CliArgs {
     skipBuild: false,
     seedOnly: false,
     keepTemp: false,
+    dev: false,
     help: false,
   };
 
@@ -90,6 +94,14 @@ function parseArgs(argv: string[]): CliArgs {
       args.seedOnly = true;
     } else if (token === '--keep-temp') {
       args.keepTemp = true;
+    } else if (token === '--dev') {
+      args.dev = true;
+    } else if (token === '--cdp-port') {
+      const parsed = Number(argv[++i]);
+      if (Number.isInteger(parsed) && parsed > 0) args.cdpPort = parsed;
+    } else if (token.startsWith('--cdp-port=')) {
+      const parsed = Number(token.slice('--cdp-port='.length));
+      if (Number.isInteger(parsed) && parsed > 0) args.cdpPort = parsed;
     }
   }
   return args;
@@ -100,7 +112,9 @@ function printHelp(): void {
 
 Options:
   -s, --scenario <name>   Demo scenario preset to launch (default: standard)
-  -r, --route <path>      Initial route (e.g. /local/today, /local/schedules, session:<key>)
+  -r, --route <path>      Initial route (e.g. /local/today, /local/schedules, session:<key>, bot:<key>)
+  --dev                   Run Vite HMR renderer dev server for live edits inside the demo window
+  --cdp-port <port>       Enable Chromium remote debugging on the given port
   --onboarding            Show onboarding instead of skipping directly into the workspace
   --rebuild-preset        Force rebuild of the cached preset data directory
   --skip-build            Skip incremental Electron/CLI build check
@@ -217,12 +231,14 @@ function assertSessionHistoryWriteOk(
 
 function computePresetHash(scenario: DemoScenario): string {
   const hash = createHash('sha256');
-  hash.update('lody-demo-preset-v3\0');
+  hash.update('lody-demo-preset-v5\0');
   hash.update(formatLocalDate(0));
   hash.update('\0');
+  if (scenario.bots?.length) hash.update('bot-bubbles-v1\0');
   hash.update(JSON.stringify(scenario));
   hash.update('\0');
   hash.update(readFileSync(MOCK_ACP_SCRIPT));
+  hash.update(readFileSync(join(__dirname, 'agent-options.mjs')));
   return hash.digest('hex').slice(0, 12);
 }
 
@@ -407,7 +423,7 @@ async function waitForDaemonReady(
                     timeoutMs: 5_000,
                   }
                 );
-                if (probeAgents.status === 200) {
+                if (probeAgents.status === 200 && (probeAgents.data as { ok?: boolean })?.ok) {
                   return {
                     runFile,
                     machineId,
@@ -687,6 +703,41 @@ class LocalMetaDataPlaneWriter {
     await sleep(60);
   }
 
+  async publishFlockDoc(
+    flockDocId: string,
+    rows: Array<{ key: unknown[]; value: unknown }>
+  ): Promise<void> {
+    if (rows.length === 0) return;
+    await this.sendAndWait(
+      {
+        type: 'join',
+        protocolVersion: 7,
+        requestId: randomUUID(),
+        workspaceId: this.workspaceId,
+        peerId: this.peerId,
+        room: { scope: 'flock-doc', flockDocId },
+      },
+      (msg) => msg.type === 'joined'
+    );
+    const Flock = await loadFlockClass();
+    const flock = new Flock();
+    for (const row of rows) {
+      flock.set(row.key, row.value);
+    }
+    const bundle = flock.exportJson();
+    this.socket.write(
+      `${JSON.stringify({
+        type: 'update',
+        protocolVersion: 7,
+        workspaceId: this.workspaceId,
+        peerId: this.peerId,
+        room: { scope: 'flock-doc', flockDocId },
+        payload: { kind: 'flock-json', bundle },
+      })}\n`
+    );
+    await sleep(150);
+  }
+
   close(): void {
     this.socket.destroy();
   }
@@ -763,21 +814,14 @@ async function seedPresetIntoCache(
     const controlSocket = runFile.controlSocketPath!;
     const token = runFile.token!;
 
-    const runCli = async (cliArgs: string[]) => {
-      const result = await runCommandAsync(process.execPath, [BUNDLED_CLI_ENTRY, ...cliArgs], {
-        cwd: REPO_ROOT,
-        env: cliEnv,
-        capture: true,
-      });
-      return result.stdout.trim();
-    };
-
     // 1. Register fake repos as local projects via the daemon's local control socket
     for (const repo of scenario.repos) {
       const info = reposById[repo.id];
       const projectRes = await udsJsonRequest(controlSocket, token, 'POST', '/project-control', {
         type: 'local-project/add',
         machineId,
+        // An explicit target waits for this workspace's in-flight runtime start.
+        workspace: workspaceId,
         rootPath: info.rootPath,
       });
       if (projectRes.status !== 200) {
@@ -833,9 +877,28 @@ async function seedPresetIntoCache(
         },
         timeoutMs: 30_000,
       });
-      if (rpcRes.status !== 200) {
+      if (rpcRes.status !== 200 || !(rpcRes.data as { ok?: boolean })?.ok) {
         throw new Error(
           `Failed to register demo agent "${agent.id}": ${JSON.stringify(rpcRes.data)}`
+        );
+      }
+      // The composer reads the machine catalog before the first turn. Seed
+      // every agent, including those without a live session in this preset.
+      const refreshed = await udsJsonRequest(controlSocket, token, 'POST', '/session-control', {
+        type: 'machine/acp-capabilities-refresh',
+        machineId,
+        workspaceId,
+        configId: agent.id,
+      });
+      const body = refreshed.data as {
+        responses?: Array<{ type: string; success?: boolean; error?: string }>;
+      };
+      const refresh = body?.responses?.find(
+        (r) => r.type === 'machine/acp-capabilities-refresh_response'
+      );
+      if (refreshed.status !== 200 || !refresh?.success) {
+        throw new Error(
+          `Failed to probe demo agent "${agent.name}": ${refresh?.error ?? refreshed.status}`
         );
       }
       console.log(`[demo:seed] Registered agent "${agent.name}"`);
@@ -854,6 +917,7 @@ async function seedPresetIntoCache(
     }
     const metaWriter = await LocalMetaDataPlaneWriter.connect(dataPlaneSocket, token, workspaceId);
     const sessionsByKey: Record<string, string> = {};
+    const botsByKey: Record<string, string> = {};
 
     const waitForTurnHandled = async (
       sessionId: string,
@@ -1188,6 +1252,245 @@ async function seedPresetIntoCache(
         await metaWriter.publishMetaBatch(todayMetaBatch);
         console.log(`[demo:seed] Seeded ${scenario.today.length} days of Today daily notes`);
       }
+
+      // 3e. Seed Bots (Workspace Flock + Bot State Flock + Bot active & hosted child sessions)
+      if (scenario.bots?.length) {
+        const botFlockMod = (await import(
+          pathToFileURL(join(REPO_ROOT, 'packages/shared/src/bot-flock.ts')).href
+        )) as { getBotStateFlockDocId: (workspaceId: string, botId: string) => string };
+        const workspaceBotRows: Array<{ key: unknown[]; value: unknown }> = [];
+        const botMetaBatch: Array<{ docId: string; meta: Record<string, unknown> }> = [];
+        const botTurnJobs: Array<{
+          isBotChat: boolean;
+          sessionId: string;
+          title: string;
+          agentId: string;
+          baseMs: number;
+          turns: NonNullable<(typeof scenario.bots)[number]['turns']>;
+        }> = [];
+        const nowMs = Date.now();
+
+        for (let bIdx = 0; bIdx < scenario.bots.length; bIdx += 1) {
+          const botSpec = scenario.bots[bIdx]!;
+          const ownerUserId = botSpec.ownerUserId?.trim() || localUserId;
+          const visibility =
+            botSpec.visibility ?? (botSpec.kind === 'specialist' ? 'private' : 'workspace');
+          const botId =
+            botSpec.kind === 'primary'
+              ? `bot:primary:${workspaceId}:${ownerUserId}`
+              : `bot:specialist:${ownerUserId}:${botSpec.key}`;
+          const activeSessionId = randomUUID();
+          const createdMs = nowMs - (bIdx + 1) * 3_600_000;
+          botsByKey[botSpec.key] = botId;
+          sessionsByKey[`bot:${botSpec.key}`] = activeSessionId;
+
+          workspaceBotRows.push({
+            key: ['bot', botId],
+            value: {
+              v: 1,
+              id: botId,
+              kind: botSpec.kind,
+              ownerUserId,
+              visibility,
+              name: botSpec.name,
+              ...(botSpec.description ? { description: botSpec.description } : {}),
+              activeSessionId,
+              machineId,
+              agentConfigId: botSpec.agentId,
+              createdAt: createdMs,
+              updatedAt: createdMs,
+              revision: 1,
+            },
+          });
+
+          botMetaBatch.push({
+            docId: `session-${activeSessionId}`,
+            meta: {
+              id: activeSessionId,
+              machineId,
+              userId: ownerUserId,
+              createdAt: new Date(createdMs).toISOString(),
+              lastMessageAt: createdMs + 60_000,
+              lastReadAt: createdMs + 60_000,
+              title: botSpec.name,
+              titleSource: 'user',
+              cliType: 'custom',
+              agentType: `custom-${botSpec.agentId}`,
+              agentConfigId: botSpec.agentId,
+              historyBackend: 'roost',
+              bot: { version: 1, botId },
+            },
+          });
+
+          if (botSpec.turns?.length) {
+            botTurnJobs.push({
+              isBotChat: true,
+              sessionId: activeSessionId,
+              title: botSpec.name,
+              agentId: botSpec.agentId,
+              baseMs: createdMs,
+              turns: botSpec.turns,
+            });
+          }
+
+          const workItemRows: Array<{ key: unknown[]; value: unknown }> = [];
+          for (let wiIdx = 0; wiIdx < (botSpec.workItems?.length ?? 0); wiIdx += 1) {
+            const wi = botSpec.workItems![wiIdx]!;
+            const wiUpdatedMs = nowMs - (wi.updatedMinutesAgo ?? (wiIdx + 1) * 30) * 60_000;
+            workItemRows.push({
+              key: ['workItem', wi.id],
+              value: {
+                id: wi.id,
+                title: wi.title,
+                stage: wi.stage,
+                origin: 'chat',
+                ...(wi.summary ? { summary: wi.summary } : {}),
+                ...(wi.progressNote ? { progressNote: wi.progressNote } : {}),
+                ...(wi.pendingAction ? { pendingAction: wi.pendingAction } : {}),
+                createdAt: wiUpdatedMs - 30_000,
+                updatedAt: wiUpdatedMs,
+              },
+            });
+
+            for (const child of wi.childSessions ?? []) {
+              const childSessionId = randomUUID();
+              const childAgentId = child.agentId ?? botSpec.agentId;
+              const childRepo = child.repoId ? reposById[child.repoId] : undefined;
+              const childCreatedMs = nowMs - (child.createdAtOffsetHours ?? 0.5) * 3_600_000;
+              sessionsByKey[child.key] = childSessionId;
+              botMetaBatch.push({
+                docId: `session-${childSessionId}`,
+                meta: {
+                  id: childSessionId,
+                  machineId,
+                  userId: ownerUserId,
+                  createdAt: new Date(childCreatedMs).toISOString(),
+                  lastMessageAt: childCreatedMs + 60_000,
+                  lastReadAt: childCreatedMs + 60_000,
+                  title: child.title,
+                  titleSource: 'user',
+                  cliType: 'custom',
+                  agentType: `custom-${childAgentId}`,
+                  agentConfigId: childAgentId,
+                  historyBackend: 'roost',
+                  openedBySessionId: activeSessionId,
+                  openedByBotId: botId,
+                  workItemId: wi.id,
+                  ...(childRepo?.localProjectId
+                    ? {
+                        project: {
+                          kind: 'local' as const,
+                          localProjectId: childRepo.localProjectId,
+                          useWorktree: true,
+                        },
+                      }
+                    : {}),
+                },
+              });
+              if (child.turns.length > 0) {
+                botTurnJobs.push({
+                  isBotChat: false,
+                  sessionId: childSessionId,
+                  title: child.title,
+                  agentId: childAgentId,
+                  baseMs: childCreatedMs,
+                  turns: child.turns,
+                });
+              }
+            }
+          }
+
+          if (workItemRows.length > 0) {
+            await metaWriter.publishFlockDoc(
+              botFlockMod.getBotStateFlockDocId(workspaceId, botId),
+              workItemRows
+            );
+          }
+        }
+
+        await metaWriter.publishMetaBatch(botMetaBatch);
+        await metaWriter.publishFlockDoc(`${workspaceId}:wf:workspace`, workspaceBotRows);
+
+        for (const job of botTurnJobs) {
+          for (let t = 0; t < job.turns.length; t += 1) {
+            const turn = job.turns[t]!;
+            const userTurnId = randomUUID();
+            const assistantTurnId = randomUUID();
+            const turnMs = job.baseMs + t * 20_000;
+            const userAppendRes = await udsJsonRequest(
+              controlSocket,
+              token,
+              'POST',
+              '/session-control',
+              {
+                type: 'session/history-write',
+                machineId,
+                workspaceId,
+                sessionId: job.sessionId,
+                operation: 'append',
+                payload: {
+                  entry: {
+                    id: userTurnId,
+                    role: 'user',
+                    timestamp: new Date(turnMs).toISOString(),
+                    status: 'handled',
+                    items: [{ type: 'text', text: turn.user }],
+                    userId: turn.authorId ?? localUserId,
+                    author: {
+                      v: 1,
+                      kind: 'human',
+                      userId: turn.authorId ?? localUserId,
+                      name: turn.authorName ?? 'Hannah Cho',
+                    },
+                    inputOrigin: 'human',
+                    inputConfig: {
+                      agentConfigId: job.agentId,
+                      cliType: 'custom',
+                      agentType: `custom-${job.agentId}`,
+                    },
+                  },
+                },
+              }
+            );
+            assertSessionHistoryWriteOk(
+              userAppendRes,
+              `Failed to append Bot user turn ${t} in "${job.title}"`
+            );
+            const assistantAppendRes = await udsJsonRequest(
+              controlSocket,
+              token,
+              'POST',
+              '/session-control',
+              {
+                type: 'session/history-write',
+                machineId,
+                workspaceId,
+                sessionId: job.sessionId,
+                operation: 'append',
+                payload: {
+                  entry: {
+                    id: assistantTurnId,
+                    role: 'assistant',
+                    userTurnId,
+                    timestamp: new Date(turnMs + 4_000).toISOString(),
+                    startedAt: turnMs + 500,
+                    endedAt: turnMs + 4_000,
+                    status: 'handled',
+                    items: job.isBotChat
+                      ? [{ type: 'bot_message', id: randomUUID(), body: turn.reply }]
+                      : [{ type: 'text', text: turn.reply }],
+                  },
+                },
+              }
+            );
+            assertSessionHistoryWriteOk(
+              assistantAppendRes,
+              `Failed to append Bot assistant turn ${t} in "${job.title}"`
+            );
+          }
+        }
+        console.log(`[demo:seed] Seeded ${scenario.bots.length} Bots into Workspace Flock`);
+      }
     } finally {
       metaWriter.close();
     }
@@ -1257,6 +1560,7 @@ async function seedPresetIntoCache(
       workspaceSlug,
       machineId,
       sessionsByKey,
+      ...(Object.keys(botsByKey).length > 0 ? { botsByKey } : {}),
       reposById,
     };
 
@@ -1287,6 +1591,14 @@ function resolveTargetRoute(
   meta: PresetMeta
 ): string {
   const raw = requestedRoute ?? scenario.initialPath ?? '/';
+  if (raw.startsWith('bot:')) {
+    const key = raw.slice('bot:'.length);
+    const botId = meta.botsByKey?.[key];
+    if (botId) {
+      return `/${meta.workspaceSlug}/bots/${encodeURIComponent(botId)}`;
+    }
+    return `/${meta.workspaceSlug}/chat`;
+  }
   if (raw.startsWith('session:')) {
     const key = raw.slice('session:'.length);
     const sessionId = meta.sessionsByKey[key];
@@ -1298,6 +1610,67 @@ function resolveTargetRoute(
   return raw.startsWith('/') ? raw : `/${raw}`;
 }
 
+async function startRendererDevServer(): Promise<{
+  url: string;
+  stop: () => Promise<void>;
+}> {
+  const electronViteEntry = join(
+    ELECTRON_DIR,
+    'node_modules',
+    'electron-vite',
+    'bin',
+    'electron-vite.js'
+  );
+  const child = spawn(
+    process.execPath,
+    [electronViteEntry, 'dev', '--rendererOnly', '--mode', 'oss'],
+    {
+      cwd: ELECTRON_DIR,
+      env: { ...process.env, VITE_LODY_PLATFORM: 'local' },
+      // Keep stdin open: Vite / electron-vite exits when stdin hits immediate EOF.
+      stdio: ['pipe', 'pipe', 'pipe'],
+    }
+  );
+
+  const url = await new Promise<string>((resolveUrl, rejectUrl) => {
+    const timeout = setTimeout(() => {
+      rejectUrl(new Error('Timed out waiting for Vite renderer dev server to start'));
+    }, 60_000);
+    timeout.unref();
+    let combined = '';
+    const onData = (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      combined += text;
+      const clean = text.replace(/\x1B\[[0-9;]*m/g, '');
+      const match = clean.match(/Local:\s+(https?:\/\/[^\s]+)/);
+      if (match?.[1]) {
+        clearTimeout(timeout);
+        resolveUrl(match[1].replace(/\/$/, ''));
+      }
+    };
+    child.stdout?.on('data', onData);
+    child.stderr?.on('data', onData);
+    child.once('error', (err) => {
+      clearTimeout(timeout);
+      rejectUrl(err);
+    });
+    child.once('exit', (code) => {
+      clearTimeout(timeout);
+      rejectUrl(
+        new Error(
+          `Vite renderer dev server exited early (code=${code ?? 'null'}):\n${combined.slice(-2000)}`
+        )
+      );
+    });
+  });
+
+  console.log(`[demo] Vite HMR renderer dev server ready at ${url}`);
+  return {
+    url,
+    stop: () => stopChildGracefully(child),
+  };
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
@@ -1307,12 +1680,21 @@ async function main(): Promise<void> {
 
   const scenario = resolveDemoScenario(args.scenario);
   const startedAt = Date.now();
+  let rendererDevServer: { url: string; stop: () => Promise<void> } | undefined;
+
+  if (args.dev && !args.seedOnly) {
+    rendererDevServer = await startRendererDevServer();
+  }
 
   // 1. Incremental cached build of Electron + bundled CLI
   if (!args.skipBuild) {
     await runCommandAsync(process.execPath, [join(ELECTRON_DIR, 'scripts', 'build-e2e-fast.mjs')], {
       cwd: ELECTRON_DIR,
-      env: { ...process.env, VITE_LODY_PLATFORM: 'local' },
+      env: {
+        ...process.env,
+        VITE_LODY_PLATFORM: 'local',
+        ...(rendererDevServer ? { LODY_E2E_RENDERER_URL: rendererDevServer.url } : {}),
+      },
     });
   }
   if (!existsSync(MAIN_ENTRY) || !existsSync(BUNDLED_CLI_ENTRY)) {
@@ -1356,6 +1738,7 @@ async function main(): Promise<void> {
     if (cleanedUp) return;
     cleanedUp = true;
     await acpServer?.close().catch(() => undefined);
+    await rendererDevServer?.stop().catch(() => undefined);
     if (!args.keepTemp) {
       rmSync(runtimeRoot, { recursive: true, force: true });
     } else {
@@ -1395,6 +1778,8 @@ async function main(): Promise<void> {
       LODY_DEMO_ACP_URL: acpServer.url,
       LODY_DEMO_ALLOWED_ROOTS: runtimeAllowedRoots.join(delimiter),
       LODY_ELECTRON_INITIAL_PATH: initialPath,
+      ...(scenario.enableBotMode ? { LODY_DEMO_ENABLE_BOT_MODE: '1' } : {}),
+      ...(rendererDevServer ? { ELECTRON_RENDERER_URL: rendererDevServer.url } : {}),
       ...(args.onboarding || scenario.skipOnboarding === false
         ? { LODY_ELECTRON_FORCE_ONBOARDING: '1' }
         : {}),
@@ -1403,6 +1788,7 @@ async function main(): Promise<void> {
     const electronArgs = [
       MAIN_ENTRY,
       `--user-data-dir=${runtimeUserDataDir}`,
+      ...(args.cdpPort ? [`--remote-debugging-port=${args.cdpPort}`] : []),
       ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
     ];
 

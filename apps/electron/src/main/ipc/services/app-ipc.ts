@@ -29,7 +29,6 @@ import { prepareDetachedPanelWindow, updateDetachedPanelWindow } from '../../det
 import { windowShortcuts } from '../../window-shortcuts'
 import { openLinkInMainWindow } from '../../window'
 import { access } from 'node:fs/promises'
-import { isAbsolute } from 'node:path'
 import { app, BrowserWindow, nativeTheme, shell, systemPreferences } from 'electron'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import {
@@ -59,6 +58,7 @@ import {
 import { setMenuLanguage } from '../../menu'
 import { resolveOpenableLocalPath } from '../../services/local-file-open-policy'
 import { localFileActionError } from '../../services/local-file-action-error'
+import { normalizeLocalAbsoluteActionPath } from '../../services/local-path-launcher-core'
 import {
   approvePathLauncher,
   resolvePathLauncher,
@@ -83,6 +83,7 @@ import {
   isNativeWindowThemeSource,
   resolveNativeWindowTheme
 } from '../../window-theme'
+import { setNavigationRailVisible } from '../../window-buttons'
 import { writeStartupThemeSource } from '../../theme-settings'
 import {
   collectDesktopNativeDiagnostics,
@@ -91,8 +92,7 @@ import {
 } from '../../native-engine-switch'
 import {
   appServerCutoverSwitchView,
-  setAppServerCutoverSetting,
-  type AppServerCutoverModuleMap
+  setAppServerCutoverSetting
 } from '../../app-server-cutover-switch'
 import { formatUnknownError, normalizeExternalHttpUrl } from '../../utils'
 import {
@@ -103,48 +103,6 @@ import {
 } from '../../auto-launch-settings'
 
 const autoLaunchSupported = process.platform === 'darwin' || process.platform === 'win32'
-
-const CUTOVER_MODULE_KEYS = [
-  'workspaceMeta',
-  'roostSessions',
-  'todayBridge',
-  'e2eeRuntime'
-] as const
-
-function parseCutoverModuleMap(raw: unknown): Partial<AppServerCutoverModuleMap> | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  const record = raw as Record<string, unknown>
-  for (const key of Object.keys(record)) {
-    if (!CUTOVER_MODULE_KEYS.includes(key as (typeof CUTOVER_MODULE_KEYS)[number])) {
-      return undefined
-    }
-    if (record[key] !== undefined && typeof record[key] !== 'boolean') {
-      return undefined
-    }
-  }
-  return {
-    ...(typeof record.workspaceMeta === 'boolean' ? { workspaceMeta: record.workspaceMeta } : {}),
-    ...(typeof record.roostSessions === 'boolean' ? { roostSessions: record.roostSessions } : {}),
-    ...(typeof record.todayBridge === 'boolean' ? { todayBridge: record.todayBridge } : {}),
-    ...(typeof record.e2eeRuntime === 'boolean' ? { e2eeRuntime: record.e2eeRuntime } : {})
-  }
-}
-
-function parseSetCutoverInput(
-  raw: unknown
-): { enabled: boolean; modules?: Partial<AppServerCutoverModuleMap> } | null {
-  if (typeof raw === 'boolean') return { enabled: raw }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const record = raw as Record<string, unknown>
-  for (const key of Object.keys(record)) {
-    if (key !== 'enabled' && key !== 'modules') return null
-  }
-  if (typeof record.enabled !== 'boolean') return null
-  if (record.modules === undefined) return { enabled: record.enabled }
-  const modules = parseCutoverModuleMap(record.modules)
-  if (!modules) return null
-  return { enabled: record.enabled, modules }
-}
 
 function getAutoLaunchStatus() {
   if (!autoLaunchSupported) {
@@ -504,6 +462,12 @@ export class AppIpc extends ProductWindowIpcService {
   }
 
   @IpcMethod()
+  async setNavigationRailVisible(visible: boolean): Promise<void> {
+    if (process.platform !== 'darwin' || typeof visible !== 'boolean') return
+    setNavigationRailVisible(this.getSenderWindow(), visible)
+  }
+
+  @IpcMethod()
   async getFullscreen() {
     const { event } = getIpcContext()
     return BrowserWindow.fromWebContents(event.sender)?.isFullScreen() ?? false
@@ -716,11 +680,8 @@ export class AppIpc extends ProductWindowIpcService {
 
   @IpcMethod()
   async revealLocalPath(pathRaw: unknown) {
-    if (typeof pathRaw !== 'string') {
-      return { revealed: false as const, error: 'invalid_path' }
-    }
-    const targetPath = pathRaw.trim()
-    if (!targetPath || !isAbsolute(targetPath)) {
+    const targetPath = normalizeLocalAbsoluteActionPath(pathRaw)
+    if (!targetPath) {
       return { revealed: false as const, error: 'invalid_path' }
     }
     try {
@@ -733,15 +694,12 @@ export class AppIpc extends ProductWindowIpcService {
   }
 
   // Hands a workspace file to the OS default handler — the same thing a
-  // double-click in Finder/Explorer does. Limit this to known documents and
-  // ordinary folders; unsupported types can still use `revealLocalPath`.
+  // double-click in Finder/Explorer does, except for types that double-click
+  // would run; those can still use `revealLocalPath`.
   @IpcMethod()
   async openLocalPath(pathRaw: unknown) {
-    if (typeof pathRaw !== 'string') {
-      return { opened: false as const, error: 'invalid_path' }
-    }
-    const targetPath = pathRaw.trim()
-    if (!targetPath || !isAbsolute(targetPath)) {
+    const targetPath = normalizeLocalAbsoluteActionPath(pathRaw)
+    if (!targetPath) {
       return { opened: false as const, error: 'invalid_path' }
     }
     let openPath: string | null
@@ -849,7 +807,14 @@ export class AppIpc extends ProductWindowIpcService {
   async collectNativeDiagnostics(workspaceId: unknown) {
     assertProductWindowSender(getIpcContext().event)
     if (typeof workspaceId !== 'string' || !workspaceId) throw new Error('Invalid workspace')
-    return collectDesktopNativeDiagnostics(workspaceId)
+    const appServerRuntime = (() => {
+      try {
+        return getIpcServiceDeps().appServerRuntime
+      } catch {
+        return undefined
+      }
+    })()
+    return collectDesktopNativeDiagnostics(workspaceId, appServerRuntime)
   }
 
   /** Applies a changed native engine switch through the normal quit barrier. */
@@ -866,11 +831,10 @@ export class AppIpc extends ProductWindowIpcService {
 
   /** Stores the D4-A cutover preference on Nightly/Canary; applies on restart. */
   @IpcMethod()
-  async setAppServerCutoverEnabled(input: unknown) {
+  async setAppServerCutoverEnabled(enabled: unknown) {
     assertProductWindowSender(getIpcContext().event)
-    const parsed = parseSetCutoverInput(input)
-    if (!parsed) return appServerCutoverSwitchView()
-    return setAppServerCutoverSetting(parsed.enabled, parsed.modules)
+    if (typeof enabled !== 'boolean') return appServerCutoverSwitchView()
+    return setAppServerCutoverSetting(enabled)
   }
 
   @IpcMethod()
@@ -888,16 +852,27 @@ export class AppIpc extends ProductWindowIpcService {
       accountEpoch: 0,
       workspaceEpoch: 0,
       source: view.source,
-      modules: view.modules,
       ownership: 'none' as const,
       serverInstanceId: null,
       connectionEpoch: null,
       upgradeState: 'idle' as const,
       upgradeMessage: null,
+      daemonPid: null,
       activeAgentTurns: null,
       runningServerVersion: null,
-      targetServerVersion: null
+      targetServerVersion: null,
+      recovery: null
     }
+  }
+
+  @IpcMethod()
+  async retryAppServerBridgeRecovery() {
+    assertProductWindowSender(getIpcContext().event)
+    const { appServerRuntime } = getIpcServiceDeps()
+    if (!appServerRuntime) {
+      return { ok: false, error: 'app_server_unavailable' }
+    }
+    return await appServerRuntime.retryBridgeRecovery()
   }
 
   @IpcMethod()

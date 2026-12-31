@@ -11,7 +11,11 @@ import { useAtomValue } from 'jotai';
 import { Copy, Download, ExternalLink, FolderOpen, Share2 } from 'lucide-react';
 import { toast } from '@/lib/toast';
 import { useTranslation } from 'react-i18next';
-import { type CodeCollabContentUnavailableReason, type SessionMeta } from '@lody/shared';
+import {
+  stripLeadingSlashWindowsDrivePath,
+  type CodeCollabContentUnavailableReason,
+  type SessionMeta,
+} from '@lody/shared';
 import { localHomeDirAtom, localMachineIdAtom } from '@/atoms/local-probe';
 import { useSessionWorkspacePath } from '@/hooks/use-session-workspace-path';
 import { usePostHog } from '@/lib/posthog-context';
@@ -272,20 +276,25 @@ export function useSessionFileActions({
                   'sessions.fileActions.missingHelp',
                   'The file may have moved or been deleted. Refresh the preview and check its location.'
                 )
-              : errorText === 'EACCES' || errorText === 'EPERM'
+              : errorText === 'unsupported_file_type'
                 ? t(
-                    'sessions.fileActions.permissionHelp',
-                    'Lody cannot access this file. Check file permissions and system privacy settings.'
+                    'sessions.fileActions.runnableHelp',
+                    'Opening programs, installers and scripts with their default app would run them, so Lody does not. Reveal the file in your file manager instead.'
                   )
-                : action === 'editor'
+                : errorText === 'EACCES' || errorText === 'EPERM'
                   ? t(
-                      'sessions.fileActions.editorHelp',
-                      'Check that the selected editor is installed and its command is correct in Settings. You can also reveal the file in your file manager.'
+                      'sessions.fileActions.permissionHelp',
+                      'Lody cannot access this file. Check file permissions and system privacy settings.'
                     )
-                  : t(
-                      'sessions.fileActions.systemOpenHelp',
-                      'Try opening the file from your file manager. Copy the details below to inspect the system error.'
-                    );
+                  : action === 'editor'
+                    ? t(
+                        'sessions.fileActions.editorHelp',
+                        'Check that the selected editor is installed and its command is correct in Settings. You can also reveal the file in your file manager.'
+                      )
+                    : t(
+                        'sessions.fileActions.systemOpenHelp',
+                        'Try opening the file from your file manager. Copy the details below to inspect the system error.'
+                      );
       const title =
         action === 'reveal'
           ? t('sessions.fileActions.revealFailed', 'Could not reveal that file.')
@@ -333,7 +342,10 @@ export function useSessionFileActions({
     (filePath: string): string | null => {
       const trimmed = filePath.trim();
       if (!trimmed) return null;
-      return resolveHostPath(trimmed) ?? (isAbsoluteFilePath(trimmed) ? trimmed : null);
+      return (
+        resolveHostPath(trimmed) ??
+        (isAbsoluteFilePath(trimmed) ? stripLeadingSlashWindowsDrivePath(trimmed) : null)
+      );
     },
     [resolveHostPath]
   );
@@ -344,9 +356,9 @@ export function useSessionFileActions({
       // the path the caller holds. The file-error card and Markdown-link menu
       // keep this single action; the tree and side panel expose the explicit
       // relative/absolute pair instead.
-      writePathToClipboard(resolveHostPath(filePath) ?? filePath.trim());
+      writePathToClipboard(resolveAbsoluteFilePath(filePath) ?? filePath.trim());
     },
-    [resolveHostPath, writePathToClipboard]
+    [resolveAbsoluteFilePath, writePathToClipboard]
   );
 
   const runEditorAction = useCallback(

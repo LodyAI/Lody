@@ -33,7 +33,7 @@ StyleX rules must land in the initial renderer stylesheet: `index` for Web and
   range, not digits in a box**: the root clamps and returns `number | null`, and
   its input states the `aria-invalid` Base UI omits. A secret's shell is the
   input's own `render`, so `Field.Root` reaches the eye too; `Field.Item`
-  orphans the label.
+  orphans the label. A `Slider` lands only on its `stops`; pair it with an exact field.
 - A trigger reads `field` and the list it opens reads `popup`: different rungs,
   and the list's vocabulary is a menu's, not an input's. `src/popup/surface.ts`
   holds what floating parts share, as `src/field/well.ts` does for controls and
@@ -75,8 +75,9 @@ StyleX rules must land in the initial renderer stylesheet: `index` for Web and
   is a tint and a mark, never a fill — mark in `tone.ts`, tint in `surface.ts`;
   `disabled` is Base UI state. A Spinner's turn rides an HTML wrapper — svg
   can't composite at DPR≠1 (crbug 1186312) — and `className` lands on that box.
-- Hosts localize Spinner defaults through `SpinnerLabelContext`; explicit labels and
-  `label={null}` take precedence. The primitive never imports product i18n.
+- Primitives never import product i18n. Hosts localize Spinner text through
+  `SpinnerLabelContext` and other built-in words (modal close, PasswordInput,
+  Table, Pagination) through `UiLabelsProvider`; explicit props and `label={null}` win.
 - Toast presses must not dismiss underlying drawers. Touch release and cancellation
   resume auto-dismiss; compatibility mouse events must not pause it as hover.
 - `Table` and `Pagination` are one `table` family. **A column is stated once**:
@@ -130,3 +131,4 @@ StyleX rules must land in the initial renderer stylesheet: `index` for Web and
   never reveal a bar on container hover.
 - Document listeners (`focus-modality`, `scrollbar-presence`) and `popup-container`
   helpers stay cross-realm safe (`src/dom/realm.ts`, no bare `instanceof`).
+- `site-docs` renders `@lody/ui` under SSR; keep module scope and initial renders browser-free.

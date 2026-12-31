@@ -15,7 +15,7 @@ The subsequent [design-system convergence](2026-11-07-design-system-convergence.
 
 ## Ownership and composition
 
-The [product style layer](../../../../packages/components/src/style/README.md) owns application colors and scales; the [migration guide](../../../../packages/components/src/style/MIGRATION.md) owns the detailed composition and compatibility contract. Components keep local `stylex.create` declarations and share only repeated area styles in adjacent surfaces. Semantic primitive props remain the normal design API.
+The [product style layer](../../../../packages/components/src/style/README.md) owns application colors, scales and the composition rules. Components keep local `stylex.create` declarations and share only repeated area styles in adjacent surfaces. Semantic primitive props remain the normal design API.
 
 Actual callers that need physical overrides use typed `xstyle` or named part inputs. The primitive composes them with its defaults in one StyleX expression and forwards dynamic variables and existing style callbacks. An omitted input preserves the original behavior. Native integration markers, third-party stylesheets and fonts may remain ordinary CSS; they are not a substitute utility engine.
 

@@ -86,6 +86,18 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
   and target `@sorbetai/acp-<platform>-<arch>` kept external,
   and `installSorbetTargetBinaries` swaps target binaries across `--arm64 --x64` passes
   while stripping `koffi` on non-Windows targets.
+- Linux packages ship a stripped Rust `lody` (unstripped it is about 340 MiB of mostly DWARF):
+  `stageRustCliBinaryForTarget` strips the packed copy only, never the stage directory.
+  A missing or failing `strip` warns and never blocks a release; the `--version` smoke test
+  stays fatal.
+- Nightly and Canary macOS and Linux packages carry the Rust `lody-app-server` for the
+  Lody Rust Engine switch. `scripts/app-server-packaging.mjs` builds it with
+  `--features connected,embedded-js`, strips and stages it beside `lody`; macOS signs it like `lody`.
+  Every other package, including Windows, must contain none, and afterPack fails when one
+  does. A Nightly whose build failed ships without it (CI warning, switch hidden). Main never
+  writes resolved cutover flags into its own
+  `process.env`, which `app.relaunch()` inherits; only the embedded CLI's launch env
+  carries them. The hidden "native engine" row is a different, TypeScript-side switch.
 - `@lydell/node-pty` and `better-sqlite3 >= 13.0.2` use N-API prebuilds. Stage the
   target platform/arch; never run `install-app-deps` or rebuild these by Electron ABI.
 - Every embedded-CLI descendant launched through `process.execPath` must inherit
@@ -98,8 +110,9 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
   strict.
 - Electron Builder ignores nested staged `node_modules`. `eb-after-pack.mjs` must copy
   them into `app.asar.unpacked`, assert the DeepSeek adapter plus all four pinned
-  presets, then probe CLI `--help`, node-pty loading, and a real in-memory SQLite
-  database before signing.
+  presets, verify packaged CLI `package.json` and `--version` against Nightly
+  `lodyBuild.version`, then probe CLI `--help`, node-pty loading, and a real in-memory
+  SQLite database before signing.
 - Keep `better-sqlite3 >= 13.0.2`, Node-API 10, and the CLI first-import guard aligned.
   [Node security floors and Electron backport limits](../../.agents/notes/implemented/bug-fix/2026-10-22-node-security-runtime-floor.md)
   are separate. Linux armv7 is unsupported.
@@ -127,6 +140,8 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
 - Artifact names must stay space-free. GitHub Releases rewrites spaces to periods,
   which desynchronizes `latest*.yml` and Sparkle enclosures. Do not use
   `${productName}` in `artifactName`.
+- macOS packages and daemons are Apple silicon only. Never write the frozen
+  `x64/appcast.xml` feed or offer arm64 through it ([decision](../../.agents/notes/implemented/process/2026-12-30-macos-intel-retirement.md)).
 - macOS releases must be signed and notarized. `generate_appcast` refuses archives
   that fail `codesign --verify --deep --strict`, and Gatekeeper needs a notarized
   first-install DMG. Windows and Linux do not have this constraint.

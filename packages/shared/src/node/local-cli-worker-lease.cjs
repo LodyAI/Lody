@@ -4,8 +4,8 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { getInstallationProfile, getLodyDataDir } = require('./installation-profile.cjs');
+const { resolveUnixSocketPath } = require('./local-socket-paths.cjs');
 
-const MAX_UNIX_SOCKET_PATH_BYTES = 103;
 const WORKER_PROBE_TIMEOUT_MS = 800;
 
 function getUserPipeSuffix() {
@@ -16,10 +16,6 @@ function getUserPipeSuffix() {
     .update(`${userInfo.uid}:${userInfo.username}:${os.homedir()}`)
     .digest('hex')
     .slice(0, 16);
-}
-
-function getLocalDaemonRunDir(platform) {
-  return path.join(getLodyDataDir(platform), 'run');
 }
 
 function getLocalCliWorkerEndpoint(platform) {
@@ -36,10 +32,11 @@ function getLocalCliWorkerEndpoint(platform) {
       path: `\\\\.\\pipe\\${profile.namespace}-worker-${suffix}`,
     };
   }
-  const socketPath = path.join(getLocalDaemonRunDir(platform), `${profile.namespace}-worker.sock`);
-  if (Buffer.byteLength(socketPath, 'utf8') > MAX_UNIX_SOCKET_PATH_BYTES) {
-    throw new Error(`local_ipc_socket_path_too_long:${socketPath}`);
-  }
+  const socketPath = resolveUnixSocketPath(
+    getLodyDataDir(platform),
+    `${profile.namespace}-worker.sock`,
+    'w.sock'
+  );
   return { kind: 'unix', path: socketPath };
 }
 

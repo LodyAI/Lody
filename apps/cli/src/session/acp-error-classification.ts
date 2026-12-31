@@ -48,13 +48,14 @@ const AUTHENTICATION_REQUIRED_PATTERNS = [
   /\bnot logged in\b/i,
   /\bauthentication required\b/i,
   /\bplease run\s+\/login\b/i,
-  /\bsession expired\b[\s\S]{0,160}\b(?:log|sign) in again\b/i,
-  /\brefresh token\b[\s\S]{0,160}\b(?:already used|expired|revoked|cannot be refreshed|could not be refreshed)\b/i,
-  /\baccess token\b[\s\S]{0,160}\bcould not be refreshed\b[\s\S]{0,160}\brefresh token\b/i,
+  /\bplease\s+(?:sign|log)\s+in\b/i,
+  /\bsession expired\b[\s\S]{0,160}\b(?:log|sign) in\b/i,
+  /\brefresh token\b[\s\S]{0,160}\bexpired\b/i,
+  /\b(?:oauth|access|refresh|bearer|api)[ _-]?(?:token|key)\b[\s\S]{0,160}\b(?:already used|revoked|cannot be refreshed|could not be refreshed)\b/i,
   // Providers that report an expired credential without naming the remedy.
   // Requiring an auth noun (oauth/token/credential/api key) next to "expired"
   // keeps unrelated expiries — TLS certificates, caches, trial periods — out.
-  /\boauth\b[\s\S]{0,80}\b(?:session|token|credentials?|login)\b[\s\S]{0,80}\bexpired\b/i,
+  /\boauth\b[\s\S]{0,80}\bexpired\b/i,
   /\b(?:oauth|access|refresh|bearer|api)[ _-]?(?:token|key)\b[\s\S]{0,80}\b(?:has |is |was )?expired\b/i,
   /\bexpired\b[\s\S]{0,80}\b(?:oauth|access|refresh|bearer)[ _-]?token\b/i,
 ] as const;
@@ -112,12 +113,39 @@ export const isAgentDisconnectedError = (error: unknown): boolean => {
   return isAcpTransportDisconnectMessage(getACPDiagnosticText(error));
 };
 
+const DEFINITIVE_SESSION_NOT_FOUND_LINE_PATTERN =
+  /^(?:(?:(?:rpc|acp|internal)\s+)?error:\s*|failed:\s*){0,2}(?:acp\s+)?session not found(?:\.(?:$|\s)|$|[:\-(,!\s])/i;
+
+const hasDefinitiveSessionNotFoundLine = (texts: readonly string[]): boolean =>
+  texts.some((text) =>
+    text.split(/\r?\n/).some((line) => DEFINITIVE_SESSION_NOT_FOUND_LINE_PATTERN.test(line.trim()))
+  );
+
 export const isAcpSessionNotFoundError = (error: unknown): boolean => {
   const parsed = parseACPError(error);
-  if (parsed?.code !== ACP_ERROR_CODES.INTERNAL_ERROR) {
+  if (
+    parsed?.code !== ACP_ERROR_CODES.INTERNAL_ERROR &&
+    parsed?.code !== ACP_ERROR_CODES.RESOURCE_NOT_FOUND
+  ) {
     return false;
   }
-  return /\bsession not found\b/i.test(getACPDiagnosticText(error, parsed));
+  if (isAuthenticationRequiredACPError(error)) {
+    return false;
+  }
+  return hasDefinitiveSessionNotFoundLine([
+    parsed.message,
+    ...readStructuredErrorDataMessages(parsed.data),
+  ]);
+};
+
+export const isNonSessionResourceNotFoundACPError = (error: unknown): boolean => {
+  for (const link of walkErrorChain(error)) {
+    const parsed = parseACPError(link);
+    if (parsed?.code === ACP_ERROR_CODES.RESOURCE_NOT_FOUND && !isAcpSessionNotFoundError(link)) {
+      return true;
+    }
+  }
+  return false;
 };
 
 /** One link of the chain says "this is an authentication failure". */
@@ -205,6 +233,34 @@ export const getACPErrorFailureCode = (error: unknown): ChatFailedCode | undefin
     }
   }
   return undefined;
+};
+
+const MODEL_REJECTION_PATTERN =
+  /\b(invalid|unsupported|unknown|unavailable|not found|not offered|retired|deprecated|does not exist)\b/i;
+
+/**
+ * True when an agent rejected initial session model/config during establishment
+ * (`session/new`, `session/resume`, `session/load`, or `session/fork`) so the
+ * client may retry once without initial config to fall back to the agent default.
+ * Never matches auth, verification, billing, quota, or non-RPC transport errors.
+ */
+export const isAcpInitialSessionConfigRejection = (error: unknown): boolean => {
+  const parsed = parseACPError(error);
+  if (!parsed) return false;
+  if (
+    isAuthenticationRequiredACPError(error) ||
+    getACPErrorFailureCode(error) !== undefined ||
+    isBillingExhaustedACPError(error) ||
+    isQuotaExhaustedACPError(error)
+  ) {
+    return false;
+  }
+  if (parsed.code === ACP_ERROR_CODES.INVALID_PARAMS) {
+    return true;
+  }
+  return [parsed.message, ...readStructuredErrorDataMessages(parsed.data)].some(
+    (text) => /\bmodel\b/i.test(text) && MODEL_REJECTION_PATTERN.test(text)
+  );
 };
 
 const BILLING_EXHAUSTION_PATTERNS = [
@@ -353,6 +409,9 @@ export const mapACPErrorToFailureReason = (error: ParsedACPError): ChatFailedRea
       }
       return 'acp_internal_error';
     case ACP_ERROR_CODES.RESOURCE_NOT_FOUND:
+      if (isAcpSessionNotFoundError(error)) {
+        return 'agent_disconnected';
+      }
       return 'acp_resource_not_found';
     case ACP_ERROR_CODES.REQUEST_CANCELLED:
       return 'acp_request_cancelled';
@@ -373,7 +432,7 @@ export const shouldTerminateOnACPError = (
   error: ParsedACPError,
   failureReason: ChatFailedReason
 ): boolean => {
-  if (failureReason === 'acp_auth_required') {
+  if (failureReason === 'acp_auth_required' || failureReason === 'agent_disconnected') {
     return true;
   }
   if (failureReason === 'acp_upstream_api_error') {
@@ -401,6 +460,7 @@ export const shouldRecoverStaleACPConnectionPrompt = (args: {
   args.submissionOutcome?.status !== 'transport_ambiguous' &&
   !args.alreadyAttempted &&
   !args.hasPromptOutput &&
+  !isAuthenticationRequiredACPError(args.error) &&
   (isAgentDisconnectedError(args.error) || isAcpSessionNotFoundError(args.error));
 
 export const isAcpResumeError = (error: unknown): boolean => {

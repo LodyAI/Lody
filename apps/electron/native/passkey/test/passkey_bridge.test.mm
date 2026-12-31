@@ -23,6 +23,19 @@ void operator delete(void *pointer) noexcept {
 int main() {
   @autoreleasepool {
     if (@available(macOS 15.0, *)) {
+      if (@available(macOS 26.0, *)) {
+        assert(PreferLocalRegistration(true));
+      } else {
+        assert(!PreferLocalRegistration(true));
+      }
+      assert(!PreferLocalRegistration(false));
+      NSError *unconfigured = [NSError errorWithDomain:ASAuthorizationErrorDomain
+                                                 code:1010 userInfo:nil];
+      NSError *cancelled = [NSError errorWithDomain:ASAuthorizationErrorDomain
+                                              code:ASAuthorizationErrorCanceled userInfo:nil];
+      assert(std::string(CeremonyError(unconfigured, true)) == "passkey-not-configured");
+      assert(std::string(CeremonyError(unconfigured, false)) == "ceremony-failed");
+      assert(std::string(CeremonyError(cancelled, true)) == "cancelled");
       SyntheticAuthorization *authorization = [SyntheticAuthorization new];
       id registration =
           class_createInstance([ASAuthorizationPlatformPublicKeyCredentialRegistration class], 0);

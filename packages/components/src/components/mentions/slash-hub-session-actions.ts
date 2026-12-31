@@ -30,10 +30,7 @@ import {
   Unlink,
   Wand2,
 } from 'lucide-react';
-import {
-  buildLocalizedSnoozePresets,
-  formatStatusGroupLabel,
-} from '@/lib/sidebar-status-group';
+import { buildLocalizedSnoozePresets, formatStatusGroupLabel } from '@/lib/sidebar-status-group';
 import type { SlashHubIconComponent, SlashHubMenuItem } from './slash-hub-items';
 import type {
   SlashHubAutoDeliveryAction,
@@ -161,7 +158,9 @@ function buildForkItems(
       keywords:
         opt.id === 'new-worktree'
           ? 'fork worktree branch 分叉 新工作树 派生 fencha worktree'
-          : 'fork workspace current branch 分叉 当前工作区 派生 fencha',
+          : opt.id === 'new-session'
+            ? 'fork new session standalone 分叉 新会话 独立会话 派生 fencha xinhuihua'
+            : 'fork workspace current branch 分叉 当前工作区 派生 fencha',
       description: opt.description,
       trailingText: opt.status,
       icon: GitFork,
@@ -279,7 +278,8 @@ function buildCopyItems(
         id: 'copy:path',
         label: t('sessions.copyPath', 'Copy path'),
         searchToken: 'copy-path',
-        keywords: 'copy path workspace directory folder 复制路径 工作区路径 目录 fuzhilujing lujing',
+        keywords:
+          'copy path workspace directory folder 复制路径 工作区路径 目录 fuzhilujing lujing',
         icon: Folder,
       })
     );
@@ -450,8 +450,7 @@ function buildStatusItems(
       icon: CheckCircle2,
       selected: statusGroup === 'settled',
       reserveCheckSlot: true,
-      onExecute:
-        statusGroup === 'settled' || !onSettle ? () => undefined : () => void onSettle(),
+      onExecute: statusGroup === 'settled' || !onSettle ? () => undefined : () => void onSettle(),
     });
   }
   return items;
@@ -515,8 +514,8 @@ export function buildSessionActionCatalog(
   const menuItems: SlashHubMenuItem[] = [];
   const canChangeStatus = Boolean(
     actions.snooze ||
-      (statusGroup !== 'settled' && actions.onSettle) ||
-      (statusGroup !== 'focus' && actions.onMoveToFocus)
+    (statusGroup !== 'settled' && actions.onSettle) ||
+    (statusGroup !== 'focus' && actions.onMoveToFocus)
   );
 
   if (statusGroup !== 'settled' && actions.onSettle) {
@@ -573,9 +572,11 @@ export function buildSessionActionCatalog(
       kind: 'scope',
       label: t('sessions.status.change', 'Change status'),
       searchToken: 'status',
-      keywords:
-        'focus later snooze settled state 状态 修改状态 切换状态 zhuangtai xiugaizhuangtai',
-      description: formatStatusGroupLabel(statusGroup, t),
+      keywords: 'focus later snooze settled state 状态 修改状态 切换状态 zhuangtai xiugaizhuangtai',
+      description:
+        statusGroup === 'named' || statusGroup === 'parent'
+          ? undefined
+          : formatStatusGroupLabel(statusGroup, t),
       icon: CircleDot,
       targetScope: 'status',
     });
@@ -659,9 +660,7 @@ export function buildSessionActionCatalog(
 
   if (actions.fullWidth) {
     const fw = actions.fullWidth;
-    const stateLabel = fw.enabled
-      ? t('slashHub.toggle.on', 'On')
-      : t('slashHub.toggle.off', 'Off');
+    const stateLabel = fw.enabled ? t('slashHub.toggle.on', 'On') : t('slashHub.toggle.off', 'Off');
     menuItems.push({
       id: 'toggle:session-full-width',
       kind: 'action',
@@ -791,10 +790,7 @@ export function buildSessionActionCatalog(
       searchToken: 'open',
       keywords:
         'open ide editor finder explorer folder vscode cursor 打开 编辑器 访达 目录 dakai bianjiqi fangda',
-      description: t(
-        'slashHub.session.openInDesc',
-        'Open workspace in an editor or file manager'
-      ),
+      description: t('slashHub.session.openInDesc', 'Open workspace in an editor or file manager'),
       icon: FolderOpen,
       targetScope: 'open',
     });

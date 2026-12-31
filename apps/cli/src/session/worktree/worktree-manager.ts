@@ -1,7 +1,15 @@
 import { Context, Effect, Exit } from 'effect';
 import { squashFileLockFailure } from '@lody/shared/node/file-lock';
 import { GITHUB_CREDENTIAL_ENV_KEYS } from '@/lib/gh-token-env';
-import { RepoId, SessionId, isSafeProjectPath } from '@lody/shared';
+import {
+  RepoId,
+  SessionId,
+  formatBranchAlreadyExistsError,
+  formatBranchNotFoundError,
+  isSafeProjectPath,
+  isValidGitBranchName,
+  type SessionBranchErrorKind,
+} from '@lody/shared';
 import {
   localProjectsLegacy,
   type LocalProjectWorktreeBase,
@@ -45,6 +53,12 @@ import {
   isAllocatedSessionBranchName,
   resolveAvailableBranchName,
 } from './branch-name-allocation';
+import {
+  reclaimWorktree,
+  recoverInterruptedReclaim,
+  type ReclaimOutcome,
+  type ReclaimOwner,
+} from './worktree-reclaim';
 
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const LODY_LOCAL_BRANCH_PREFIX = 'lody/';
@@ -92,6 +106,21 @@ function realpathIfExists(value: string): string {
  *   - worktrees/<sessionId>/ (worktree directory for each session)
  *   - cache/{npm,pnpm,pip,...}/ (optional package manager caches)
  */
+
+export type WorktreeCreateTarget =
+  | {
+      readonly kind: 'restore';
+      readonly branchName: string;
+      readonly fallbackBaseBranch?: string;
+      readonly exactStartPoint?: string;
+    }
+  | { readonly kind: 'fork'; readonly exactStartPoint: string }
+  | { readonly kind: 'fresh'; readonly baseBranch?: string; readonly newBranchName?: string };
+
+export interface CreateWorktreeOptions {
+  readonly target?: WorktreeCreateTarget;
+  readonly auth?: WorktreeGitAuth | GitCredentialBrokerAuth;
+}
 
 export interface WorktreeInfo {
   sessionId: SessionId;
@@ -1010,7 +1039,7 @@ export class WorktreeManager {
       if (preferred) {
         if (preferred.startsWith('refs/heads/') || preferred.startsWith('refs/remotes/')) {
           if (await this.hasCommitish(preferred, env)) return preferred;
-          throw new Error(`Local project branch not found: ${preferred}`);
+          throw new Error(formatBranchNotFoundError('local', preferred));
         }
         // `preferred` can still be a pre-selector bare name, which git itself
         // would resolve local-first rather than reject.
@@ -1052,9 +1081,7 @@ export class WorktreeManager {
       // `main` / `master` may be synthesized when a caller omitted `branch` on a repo
       // whose default branch differs; any other explicit branch must fail closed.
       if (preferredBranch !== 'main' && preferredBranch !== 'master') {
-        throw new Error(
-          `BRANCH_NOT_FOUND: GitHub branch "${preferredBranch}" was not found on origin. Push the branch first, or omit branch to use the repository default branch.`
-        );
+        throw new Error(formatBranchNotFoundError(this.getBranchErrorKind(), preferredBranch));
       }
     } else if (this.repoUrl) {
       const primary = await this.resolvePrimaryRemoteBaseRef(env);
@@ -1155,13 +1182,16 @@ export class WorktreeManager {
     return !!trimmed && !this.isCommonBaseBranchName(trimmed);
   }
 
-  private async hasLocalBranch(branchName: string): Promise<boolean> {
+  private async hasLocalBranch(
+    branchName: string,
+    cwd: string = this.getGitAdminCwd()
+  ): Promise<boolean> {
     const sanitized = branchName.trim();
     if (!sanitized) {
       return false;
     }
     try {
-      await this.runGit(['show-ref', '--verify', `refs/heads/${sanitized}`], this.getGitAdminCwd());
+      await this.runGit(['show-ref', '--verify', `refs/heads/${sanitized}`], cwd);
       return true;
     } catch (error) {
       rethrowWorktreeGitInfrastructureFailure(error);
@@ -1307,20 +1337,68 @@ export class WorktreeManager {
     }
   }
 
+  private getBranchErrorKind(): SessionBranchErrorKind {
+    if (this.source.kind === 'local-shared') return 'local';
+    if (this.source.kind === 'gitlab') return 'gitlab';
+    return 'github';
+  }
+
+  private async hasRefNamespaceConflict(
+    branchName: string,
+    options?: { includeOriginRemotes?: boolean }
+  ): Promise<boolean> {
+    const adminCwd = this.getGitAdminCwd();
+    const prefixes = options?.includeOriginRemotes
+      ? ['refs/heads/', 'refs/remotes/origin/']
+      : ['refs/heads/'];
+    const segments = branchName.split('/');
+    const checks: Promise<boolean>[] = [];
+    for (const prefix of prefixes) {
+      for (let i = 1; i < segments.length; i += 1) {
+        const ancestorRef = `${prefix}${segments.slice(0, i).join('/')}`;
+        checks.push(
+          this.runGit(['show-ref', '--verify', '--quiet', ancestorRef], adminCwd).then(
+            () => true,
+            (error) => {
+              rethrowWorktreeGitInfrastructureFailure(error);
+              return false;
+            }
+          )
+        );
+      }
+      checks.push(
+        this.runGit(
+          ['for-each-ref', '--count=1', '--format=%(refname)', `${prefix}${branchName}`],
+          adminCwd
+        ).then((out) => out.trim().length > 0)
+      );
+    }
+    return (await Promise.all(checks)).some(Boolean);
+  }
+
   private async runFreshWorktreeAddWithPruneRetry(
     sessionId: SessionId,
     worktreePath: string,
     startPoint: string,
     cwd: string,
-    env: NodeJS.ProcessEnv
+    env: NodeJS.ProcessEnv,
+    requestedNewBranch?: string
   ): Promise<string> {
-    const branchName = await this.resolveAvailableSessionBranchName(sessionId);
+    const explicitBranch = requestedNewBranch?.trim();
+    const branchName = explicitBranch
+      ? await this.validateAvailableExplicitBranchName(explicitBranch)
+      : await this.resolveAvailableSessionBranchName(sessionId);
     const createArgs = ['worktree', 'add', '-b', branchName, worktreePath, startPoint];
     try {
       await this.runGit(createArgs, cwd, env);
       return branchName;
     } catch (error) {
       rethrowWorktreeGitInfrastructureFailure(error);
+      if (explicitBranch && this.isBranchNameConflictError(error)) {
+        throw new Error(formatBranchAlreadyExistsError(this.getBranchErrorKind(), explicitBranch), {
+          cause: error,
+        });
+      }
       if (!this.isLikelyStaleWorktreeError(error)) {
         throw error;
       }
@@ -1355,6 +1433,16 @@ export class WorktreeManager {
         }
       }
 
+      if (explicitBranch) {
+        await this.validateAvailableExplicitBranchName(explicitBranch);
+        await this.runGit(
+          ['worktree', 'add', '-b', explicitBranch, worktreePath, startPoint],
+          cwd,
+          env
+        );
+        return explicitBranch;
+      }
+
       // The branch was not created by the failed command (or another writer won
       // its name). Allocate a new suffix instead of attaching to that ref.
       const retryBranchName = await this.resolveAvailableSessionBranchName(sessionId);
@@ -1367,30 +1455,30 @@ export class WorktreeManager {
     }
   }
 
+  private async validateAvailableExplicitBranchName(requestedBranch: string): Promise<string> {
+    if (!isValidGitBranchName(requestedBranch)) {
+      throw new Error(`Invalid git branch name: ${requestedBranch}`);
+    }
+    const hasConflict = await this.hasRefNamespaceConflict(requestedBranch, {
+      includeOriginRemotes: !this.isLocalSharedSource(),
+    });
+    if (hasConflict) {
+      throw new Error(formatBranchAlreadyExistsError(this.getBranchErrorKind(), requestedBranch));
+    }
+    return requestedBranch;
+  }
+
   private async resolveAvailableSessionBranchName(sessionId: SessionId): Promise<string> {
     const baseName = this.getDefaultSessionBranchName(sessionId);
-    const adminCwd = this.getGitAdminCwd();
     // Fast bounded check avoids scanning every branch in large repositories when
     // neither an ancestor ref (e.g. `lody` or `session`) nor the exact/descendant
     // ref (`<baseName>` or `<baseName>/*`) collides.
-    const segments = baseName.split('/');
-    const ancestorChecks: Promise<boolean>[] = [];
-    for (let i = 1; i < segments.length; i += 1) {
-      ancestorChecks.push(this.hasLocalBranch(segments.slice(0, i).join('/')));
-    }
-    const [ancestorCollisions, matchingSubtree] = await Promise.all([
-      Promise.all(ancestorChecks),
-      this.runGit(
-        ['for-each-ref', '--count=1', '--format=%(refname:lstrip=2)', `refs/heads/${baseName}`],
-        adminCwd
-      ),
-    ]);
-    if (!ancestorCollisions.some(Boolean) && matchingSubtree.trim().length === 0) {
+    if (!(await this.hasRefNamespaceConflict(baseName))) {
       return baseName;
     }
     const output = await this.runGit(
       ['for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads'],
-      adminCwd
+      this.getGitAdminCwd()
     );
     return resolveAvailableBranchName(
       baseName,
@@ -1402,24 +1490,36 @@ export class WorktreeManager {
   }
 
   /**
-   * Create a worktree for a session
-   * Branch name: session/<shortSessionId> (or lody/<shortSessionId> for shared-local
-   * sources), with a numeric suffix when that ref already exists.
+   * Create or restore a worktree for a session.
+   *
+   * `target` makes `restore`, `fork`, and `fresh` branch lifecycle modes mutually
+   * exclusive: an explicit `newBranchName` is only representable on `fresh`,
+   * fails closed on collision (never auto-suffixing), and is ignored whenever
+   * an on-disk worktree or persisted restore branch already exists.
    */
   async createWorktree(
     sessionId: SessionId,
-    baseBranch?: string,
-    restoreBranchName?: string,
-    exactStartPoint?: string,
-    authOrBroker?: WorktreeGitAuth | GitCredentialBrokerAuth
+    options?: CreateWorktreeOptions
   ): Promise<WorktreeInfo & { baseRef?: string; localBase?: LocalProjectWorktreeBase }> {
-    const auth = normalizeWorktreeGitAuth(authOrBroker);
+    const target = options?.target;
+    const baseBranch =
+      target?.kind === 'fresh'
+        ? target.baseBranch
+        : target?.kind === 'restore'
+          ? target.fallbackBaseBranch
+          : undefined;
+    const restoreBranchName = target?.kind === 'restore' ? target.branchName : undefined;
+    const exactStartPoint =
+      target?.kind === 'fork' || target?.kind === 'restore' ? target.exactStartPoint : undefined;
+    const newBranchName = target?.kind === 'fresh' ? target.newBranchName : undefined;
+    const auth = normalizeWorktreeGitAuth(options?.auth);
     return withRepoLock(this.repoId, async () => {
       assertSafeSessionId(sessionId);
       let baseRef: string | undefined;
       let localBase: LocalProjectWorktreeBase | undefined;
       const worktreePath = this.getWorktreeHostPath(sessionId);
       const gitAdminCwd = this.getGitAdminCwd();
+      recoverInterruptedReclaim(worktreePath);
 
       // Check if worktree already exists. Restoring an on-disk worktree only
       // reads local git state, so it must not depend on origin being reachable.
@@ -1531,7 +1631,8 @@ export class WorktreeManager {
             worktreePath,
             resolvedBase,
             gitAdminCwd,
-            gitEnv
+            gitEnv,
+            newBranchName
           );
         }
       }
@@ -1708,7 +1809,15 @@ export class WorktreeManager {
         const actualRoot = await this.runGit(['rev-parse', '--show-toplevel'], memberPath);
         if (realpathIfExists(actualRoot) !== realpathIfExists(memberPath))
           throw new Error('Invalid project group submodule checkout');
-        const branch = await this.runGit(['branch', '--show-current'], memberPath);
+        const current = await this.runGit(['branch', '--show-current'], memberPath);
+        // The session branch only enters the repository store on archive. A live checkout
+        // that already owns it but sits on a detached HEAD (a parent merge re-pinning the
+        // gitlink) finished materializing; resume it as the agent left it.
+        const branch =
+          current ||
+          (input.restoreBranch && (await this.hasLocalBranch(input.restoreBranch, memberPath))
+            ? input.restoreBranch
+            : '');
         if (
           branch &&
           (input.restoreBranch || isAllocatedSessionBranchName(branch, input.sessionId))
@@ -1764,6 +1873,28 @@ export class WorktreeManager {
           await this.cleanupBranch(resolvedBranchName);
         }
       }
+    });
+  }
+
+  /** Reclaims a settled Session's worktree under this repository's lock (`worktree-reclaim.ts`). */
+  async reclaimDormantWorktree(sessionId: SessionId, owner: ReclaimOwner): Promise<ReclaimOutcome> {
+    assertSafeSessionId(sessionId);
+    if (this.worktreeSubdirectory) throw new Error('Project group worktrees are not reclaimed');
+    const worktreePath = this.getWorktreeHostPath(sessionId);
+    return await reclaimWorktree({
+      worktreePath,
+      owner,
+      withRepoLock: (run) => withRepoLock(this.repoId, run),
+      unregister: async () => {
+        try {
+          await this.runGit(['worktree', 'remove', '--force', worktreePath], this.getGitAdminCwd());
+        } catch (error) {
+          // The directory is gone either way; creation prunes a stale registration.
+          this.logger.warn(
+            `[${this.repoId}] Could not unregister reclaimed worktree ${sessionId}: ${formatErrorMessage(error)}`
+          );
+        }
+      },
     });
   }
 

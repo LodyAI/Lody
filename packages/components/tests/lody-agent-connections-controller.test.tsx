@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
+import { QueryClientProvider } from '@tanstack/react-query';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentConfigId, MachineId } from '@lody/shared';
 import { LodyAgentConnectionsController } from '../src/components/settings/lody-agent-connections-controller';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
+import { createLodyQueryClient } from '../src/lib/query-client';
 import { initI18n } from '../src/i18n';
 
 const mocks = vi.hoisted(() => ({
@@ -270,5 +272,35 @@ describe('LodyAgentConnectionsController', () => {
     await act(async () => finishCredentials(credentials('alpha')));
     expect(mocks.runtime.requestLocalSorbetProviders).toHaveBeenCalledOnce();
     expect(rowIds()).toEqual(['alpha']);
+  });
+
+  it('reuses cached sorbet credentials and providers across remounts under a shared QueryClient', async () => {
+    mocks.runtime.requestLocalSorbetCredentials.mockResolvedValue(credentials('anthropic'));
+    mocks.runtime.requestLocalSorbetProviders.mockResolvedValue(noProviders);
+    const queryClient = createLodyQueryClient();
+    const mount = async () => {
+      await act(async () =>
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <LodyAgentConnectionsController
+              machineId={machineId}
+              configId={configId}
+              supported
+              refreshVersion={0}
+            />
+          </QueryClientProvider>
+        )
+      );
+    };
+    await mount();
+    expect(rowIds()).toEqual(['anthropic']);
+    expect(mocks.runtime.requestLocalSorbetCredentials).toHaveBeenCalledTimes(1);
+    expect(mocks.runtime.requestLocalSorbetProviders).toHaveBeenCalledTimes(1);
+
+    await act(async () => root.render(null));
+    await mount();
+    expect(rowIds()).toEqual(['anthropic']);
+    expect(mocks.runtime.requestLocalSorbetCredentials).toHaveBeenCalledTimes(1);
+    expect(mocks.runtime.requestLocalSorbetProviders).toHaveBeenCalledTimes(1);
   });
 });

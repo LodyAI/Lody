@@ -1,4 +1,6 @@
 import { atom } from 'jotai';
+import { isSessionWindow } from '@/lib/desktop-window';
+import { botModeFeatureEnabledAtom } from './settings';
 import { sidebarCollapsedAtom, todayPinnedAtom } from './sidebar-state';
 
 /**
@@ -36,15 +38,39 @@ export const compactDesktopLayoutAtom = atom(false);
 export const compactSidebarSuppressedAtom = atom(false);
 
 /**
+ * True while a full-page rail destination (Today, Pull Requests, Schedules,
+ * Archive) is active in the desktop rail shell, hiding the secondary list
+ * without modifying the user's persisted `sidebarCollapsedAtom`.
+ */
+export const railFullPageActiveAtom = atom(false);
+
+/**
  * Effective on-screen visibility of the nav sidebar: the persisted/zen state
- * minus the compact auto-suppression. Surfaces use this (not
- * `navigationSidebarHiddenAtom`) for expand affordances and chrome insets so
- * they respond to what is actually on screen.
+ * minus compact auto-suppression and full-page rail overrides. Surfaces use
+ * this (not `navigationSidebarHiddenAtom`) for expand affordances and chrome
+ * insets so they respond to what is actually on screen.
  */
 export const navigationSidebarVisibleAtom = atom(
   (get) =>
     !get(navigationSidebarHiddenAtom) &&
-    !(get(compactDesktopLayoutAtom) && get(compactSidebarSuppressedAtom))
+    !(get(compactDesktopLayoutAtom) && get(compactSidebarSuppressedAtom)) &&
+    !get(railFullPageActiveAtom)
+);
+
+/**
+ * The navigation rail is on screen. It outlives a collapsed list, except in Zen
+ * and in a conversation's own window, which starts without navigation.
+ */
+export const navigationRailShownAtom = atom(
+  (get) =>
+    get(botModeFeatureEnabledAtom) &&
+    !get(zenLayoutModeAtom) &&
+    (!get(navigationSidebarHiddenAtom) || !isSessionWindow())
+);
+
+/** The rail stands in the layout; compact shows it only inside the navigation dialog. */
+export const navigationRailBesidePageAtom = atom(
+  (get) => get(navigationRailShownAtom) && !get(compactDesktopLayoutAtom)
 );
 
 /** Pinned Today shows as a column (never in the compact layout). */
@@ -54,9 +80,10 @@ export const todayColumnShownAtom = atom(
 
 /**
  * The main page reaches the window's left edge: the sidebar is hidden and no
- * pinned Today column stands in front of it. Only then does a page clear the
- * macOS traffic lights and carry the sidebar toggle and Back/Forward; with
- * Today pinned, its column carries them instead.
+ * pinned Today column stands in front of it. Only then does a page carry the
+ * sidebar toggle and Back/Forward; with Today pinned, its column carries them
+ * instead. Room for the macOS window buttons is a separate question, because the
+ * rail may hold them: `useMacWindowControlsOverPage`.
  */
 export const mainPageAtWindowEdgeAtom = atom(
   (get) => !get(navigationSidebarVisibleAtom) && !get(todayColumnShownAtom)

@@ -66,12 +66,16 @@ and `gitlab-transport.ts`.
 - **Bounded discovery probes and GitLab fingerprinting.** Candidate discovery
   skips known non-GitLab public hosts via `isSkippedNonGitLabHost` (GitHub,
   Bitbucket, Azure DevOps, Codeup, Gitee, Coding, Codeberg, Gitea, SourceHut),
-  enforces both a per-probe timeout and an overall `AbortSignal` deadline well
-  under the 35 s machine RPC timeout, classifies TLS failures via structured
-  error codes before message heuristics, requires `classifyGitLabVersionResponse`
-  to confirm a GitLab `/api/v4/version` fingerprint before reporting
-  `gitlab-auth-required`, and drops unconfigured inferred (`SOURCE_CONFIDENCE`)
-  candidates whose probe returns `reason: 'not-gitlab'`.
+  resolves scheme-less SSH inputs (`~/.ssh/config` and SSH/SCP remotes) against
+  already-configured instances (by base hostname and `sshHosts`) and explicit-URL
+  candidates (`glab`, `GITLAB_HOST`, HTTP/HTTPS remotes) before defaulting to
+  `https://`, enforces both a per-probe timeout and an overall `AbortSignal`
+  deadline well under the 35 s machine RPC timeout, classifies TLS failures via
+  structured error codes before message heuristics, requires
+  `classifyGitLabVersionResponse` to confirm a GitLab `/api/v4/version`
+  fingerprint before reporting `gitlab-auth-required`, and drops unconfigured
+  inferred (`SOURCE_CONFIDENCE`) candidates whose probe returns
+  `reason: 'not-gitlab'`.
 - **Secret-free managed worktree remotes.** `resolveGitLabGitTransport` must keep
   the Git `origin` clone URL free of embedded credentials and return host-scoped
   `(key, value)` config entries applied via `appendGitConfigEnvOverlay` (never
@@ -79,8 +83,14 @@ and `gitlab-transport.ts`.
   `WorktreeManager` instances or in `.git/config`). Managed GitLab repo IDs must
   match `GITLAB_REPO_ID_RE` (`assertSafeRepoId` rejects traversal/control chars).
   Never set `SessionMeta.repoFullName` for `project.kind === 'gitlab'`.
-- **Capability-gated v2 RPC payloads.** M2 MR review and M3 repository/branch
-  actions require `gitHostControl >= 2` and use the wider sealed RPC envelope
-  schemas (`MachineGitHostRequestSecretEnvelopeSchema` /
+- **Capability-gated v2/v3/v4 RPC payloads.** M2 MR review and M3 repository/branch
+  actions require `gitHostControl >= 2` and use sealed RPC envelopes
+  (`MachineGitHostRequestSecretEnvelopeSchema` /
   `MachineGitHostResultSecretEnvelopeSchema`) with application-level diff size
-  caps in `gitlab-mr-api.ts`.
+  caps in `gitlab-mr-api.ts`. Read-only PR/MR listing (`list-github-prs`,
+  `list-gitlab-mrs`) requires `gitHostControl >= 3`; owner-only read-only GitHub PR
+  details/diff (`github-pr-get-details`, `github-pr-get-changes`,
+  `github-pr-get-file-content`) requires `gitHostControl >= 4`. Every GitHub `gh`
+  control action uses the machine owner's ambient `gh` credentials and must fail
+  closed unless the trusted ingress explicitly verified local IPC or E2EE
+  machine-owner authority.

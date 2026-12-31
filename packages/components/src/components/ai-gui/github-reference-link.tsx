@@ -2,9 +2,13 @@ import { Children, isValidElement, type ReactNode } from 'react';
 import { CircleDot, GitPullRequest } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
+import type { PrDisplayStatus } from '@lody/shared';
 import { cn } from '@lody/views/lib/cn';
-import { visuallyHidden } from './surface';
+import { usePullRequestLinkStatus } from '@/hooks/use-pull-request-link-status';
+import { getGitHostPresentation } from '@/lib/git-host-presentation';
+import { pullRequestLinkKey } from '@/lib/pull-request-link-status';
 import { themeFontWeight } from '../../style/theme-scale.stylex';
+import { MARKDOWN_DOM } from './markdown-selection-copy';
 
 const styles = stylex.create({
   chip: {
@@ -87,38 +91,58 @@ export function markdownLinkText(children: ReactNode): string {
   return text;
 }
 
-/**
- * The inline body of a GitHub pull request / issue link: `[icon] owner/repo #123`.
- * The icon names the kind (pull request or issue); the kind is also spoken to
- * screen readers. The caller keeps the `<a>` (and its in-app PR interception)
- * and styles it as a link-blue chip (`markdown-reference-chip` in
- * `style/index.css`); this only replaces the link text.
- */
-export function GitHubReferenceChip({
+function GitHubReferenceChip({
   reference,
+  status,
   className,
 }: {
   reference: GitHubReference;
+  status: PrDisplayStatus | null;
   className?: string;
 }) {
+  const visual = status ? getGitHostPresentation('github').getStatusVisual(status) : null;
+  const KindIcon = visual?.icon ?? (reference.kind === 'pull' ? GitPullRequest : CircleDot);
+  return (
+    <span
+      {...{ [MARKDOWN_DOM.githubReferenceAttr]: reference.kind }}
+      data-pr-status={status ?? undefined}
+      className={cn(stylex.props(styles.chip).className, className)}
+    >
+      {/* Keep the icon out of baseline alignment so the text supplies the inline baseline. */}
+      <KindIcon {...stylex.props(styles.glyph, visual?.iconXstyle)} aria-hidden="true" />
+      <span {...stylex.props(styles.label)}>{`${reference.owner}/${reference.repo}`}</span>
+      <span {...stylex.props(styles.number)}>{`#${reference.number}`}</span>
+    </span>
+  );
+}
+
+/**
+ * Pair a GitHub reference chip's inline body (`[icon] owner/repo #123`) with
+ * the outer `<a>`'s accessible `aria-label` (`PR owner/repo#123` / `Issue owner/repo#123`).
+ * A pull request whose status is known takes that status' icon and colour and
+ * names it in the label; an unknown one keeps the plain icon in the link's ink.
+ * Keeping the chip body module-private prevents callers from rendering the icon-only
+ * chip without its accessible label, while avoiding hidden text nodes that leak into
+ * clipboard copies, quotes, and table exports.
+ */
+export function useGitHubReferenceChip(
+  reference: GitHubReference,
+  className?: string
+): { readonly ariaLabel: string; readonly content: ReactNode } {
   const { t } = useTranslation();
+  const status = usePullRequestLinkStatus(
+    reference.kind === 'pull'
+      ? pullRequestLinkKey(`${reference.owner}/${reference.repo}`, reference.number)
+      : null
+  );
+  const visual = status ? getGitHostPresentation('github').getStatusVisual(status) : null;
   const kindLabel =
     reference.kind === 'pull'
       ? t('sessions.githubReference.pullRequest', 'PR')
       : t('sessions.githubReference.issue', 'Issue');
-  const KindIcon = reference.kind === 'pull' ? GitPullRequest : CircleDot;
-  return (
-    <span
-      data-github-reference={reference.kind}
-      className={cn(stylex.props(styles.chip).className, className)}
-    >
-      {/* Keep the icon out of baseline alignment so the text supplies the inline baseline. */}
-      <KindIcon {...stylex.props(styles.glyph)} aria-hidden="true" />
-      <span {...stylex.props(visuallyHidden.hidden)}>{kindLabel} </span>
-      <span {...stylex.props(styles.label)}>
-        {reference.owner}/{reference.repo}
-      </span>
-      <span {...stylex.props(styles.number)}>#{reference.number}</span>
-    </span>
-  );
+  const name = `${kindLabel} ${reference.owner}/${reference.repo}#${reference.number}`;
+  return {
+    ariaLabel: visual ? `${name} · ${t(visual.labelKey, visual.labelFallback)}` : name,
+    content: <GitHubReferenceChip reference={reference} status={status} className={className} />,
+  };
 }

@@ -45,6 +45,11 @@ impl AtRestKeyRing {
     pub(super) fn forget(&self, namespace: &str) {
         self.keys.write().remove(namespace);
     }
+
+    /// Clears all cached namespace at-rest keys (e.g. on client teardown or stop).
+    pub fn forget_all(&self) {
+        self.keys.write().clear();
+    }
 }
 
 impl std::fmt::Debug for AtRestKeyRing {
@@ -72,16 +77,145 @@ pub(super) fn derive_workspace_at_rest_key(
 }
 
 impl LoroE2eeRuntimeEngine {
-    /// Marks an encrypted workspace unlocked and installs its namespace at-rest key before any
-    /// content access can open the namespace database.
+    /// Installs the workspace's legacy at-rest key before `rt.unlock()` can push keyring state
+    /// and open a `schema_version = 2` namespace database, forgetting it again if the guard drops
+    /// uncommitted (unlock failure, early return, or cancellation).
+    pub(super) async fn prepare_at_rest_key_for_unlock(
+        &self,
+        workspace_id: &WorkspaceId,
+        rt: &loro_e2ee::E2eeRuntime,
+        allow_upgrade_halt: bool,
+    ) -> PendingAtRestKeyGuard<'_> {
+        let Some(ring) = self.at_rest_keys.as_deref() else {
+            return PendingAtRestKeyGuard::noop();
+        };
+        if ring.key_for(&workspace_id.0).is_some() && self.is_workspace_unlocked(workspace_id) {
+            return PendingAtRestKeyGuard::noop();
+        }
+        let scope = match rt.scope().await {
+            Some(scope) => scope,
+            None => match self.pinned_mode(workspace_id) {
+                Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
+                    let Ok(group_id) = GenesisHash::parse_lowercase_hex(&genesis_hash)
+                        .map(GenesisHash::into_bytes)
+                    else {
+                        return PendingAtRestKeyGuard::noop();
+                    };
+                    CustodyScope {
+                        server_id: self
+                            .control_backend()
+                            .profile()
+                            .server_id
+                            .as_str()
+                            .to_string(),
+                        group_id,
+                    }
+                }
+                _ => return PendingAtRestKeyGuard::noop(),
+            },
+        };
+        let Ok(Some(loaded)) = self.store.load(&scope).await else {
+            return PendingAtRestKeyGuard::noop();
+        };
+        if loaded.safety_flags.effective_wipe_reason().is_some()
+            || (!allow_upgrade_halt
+                && (loaded.upgrade_required || !loaded.safety_flags.upgrade_halts.is_empty()))
+            || loaded.custody_blob.is_empty()
+        {
+            return PendingAtRestKeyGuard::noop();
+        }
+        let Ok(custody) = unseal_custody_blob(self, workspace_id, &scope, &loaded, true).await
+        else {
+            return PendingAtRestKeyGuard::noop();
+        };
+        let Ok(key) = derive_workspace_at_rest_key(
+            &scope.server_id,
+            &scope.group_id,
+            &custody.device_id,
+            &custody.secrets.encryption_seed,
+        ) else {
+            return PendingAtRestKeyGuard::noop();
+        };
+        ring.install(&workspace_id.0, key);
+        PendingAtRestKeyGuard {
+            engine: Some(self),
+            ring: Some(ring),
+            workspace_id: workspace_id.clone(),
+            installed_by_guard: true,
+            committed: false,
+        }
+    }
+
+    /// Variant of [`Self::prepare_at_rest_key_for_unlock`] reusing already-unsealed custody.
+    pub(super) fn prepare_at_rest_key_from_custody(
+        &self,
+        workspace_id: &WorkspaceId,
+        custody: &super::custody::UnsealedWorkspaceCustody,
+    ) -> PendingAtRestKeyGuard<'_> {
+        let Some(ring) = self.at_rest_keys.as_deref() else {
+            return PendingAtRestKeyGuard::noop();
+        };
+        if ring.key_for(&workspace_id.0).is_some() && self.is_workspace_unlocked(workspace_id) {
+            return PendingAtRestKeyGuard::noop();
+        }
+        let Ok(key) = derive_workspace_at_rest_key(
+            &custody.scope.server_id,
+            &custody.scope.group_id,
+            &custody.device_id,
+            &custody.secrets.encryption_seed,
+        ) else {
+            return PendingAtRestKeyGuard::noop();
+        };
+        ring.install(&workspace_id.0, key);
+        PendingAtRestKeyGuard {
+            engine: Some(self),
+            ring: Some(ring),
+            workspace_id: workspace_id.clone(),
+            installed_by_guard: true,
+            committed: false,
+        }
+    }
+
+    /// Installs the workspace's at-rest migration key (when custody unseals cleanly) and runs
+    /// `rt.unlock()`, rolling back the provisional key if unlock fails.
+    pub(super) async fn unlock_runtime_with_at_rest_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        rt: &loro_e2ee::E2eeRuntime,
+    ) -> Result<PendingAtRestKeyGuard<'_>, loro_e2ee::RuntimeError> {
+        let guard = self
+            .prepare_at_rest_key_for_unlock(workspace_id, rt, false)
+            .await;
+        Box::pin(rt.unlock()).await?;
+        Ok(guard)
+    }
+
+    /// Marks an encrypted workspace unlocked and ensures its namespace at-rest key is installed
+    /// before any content access can open the namespace database.
     pub(super) async fn finish_workspace_unlock(
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<()> {
+        self.finish_workspace_unlock_with_guard(workspace_id, PendingAtRestKeyGuard::noop())
+            .await
+    }
+
+    /// Commits a pre-installed [`PendingAtRestKeyGuard`] on unlock completion, or derives and
+    /// installs the key when no guard had installed one yet (e.g. `create_group` or pairing).
+    pub(super) async fn finish_workspace_unlock_with_guard(
+        &self,
+        workspace_id: &WorkspaceId,
+        guard: PendingAtRestKeyGuard<'_>,
+    ) -> PortResult<()> {
         self.mark_workspace_unlocked(workspace_id, true);
         let Some(ring) = self.at_rest_keys.as_ref() else {
+            guard.commit();
             return Ok(());
         };
+        if guard.installed_by_guard {
+            guard.commit();
+            return Ok(());
+        }
         let key = match self.derive_unlocked_at_rest_key(workspace_id).await {
             Ok(key) => key,
             Err(err) => {
@@ -90,7 +224,49 @@ impl LoroE2eeRuntimeEngine {
             }
         };
         ring.install(&workspace_id.0, key);
+        guard.commit();
         Ok(())
+    }
+}
+
+/// RAII rollback guard for a namespace at-rest key installed before `E2eeRuntime::unlock()`.
+/// Holds only a shared reference to [`AtRestKeyRing`] (never a lock guard) so it is safe across
+/// `.await`.
+pub(super) struct PendingAtRestKeyGuard<'a> {
+    engine: Option<&'a LoroE2eeRuntimeEngine>,
+    ring: Option<&'a AtRestKeyRing>,
+    workspace_id: WorkspaceId,
+    installed_by_guard: bool,
+    committed: bool,
+}
+
+impl PendingAtRestKeyGuard<'_> {
+    pub(super) fn noop() -> Self {
+        Self {
+            engine: None,
+            ring: None,
+            workspace_id: WorkspaceId(String::new()),
+            installed_by_guard: false,
+            committed: false,
+        }
+    }
+
+    pub(super) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PendingAtRestKeyGuard<'_> {
+    fn drop(&mut self) {
+        if self.installed_by_guard
+            && !self.committed
+            && let Some(ring) = self.ring
+            && !self
+                .engine
+                .is_some_and(|engine| engine.is_workspace_unlocked(&self.workspace_id))
+        {
+            ring.forget(&self.workspace_id.0);
+        }
     }
 }
 
@@ -107,13 +283,9 @@ impl LoroE2eeRuntimeEngine {
                 "at-rest key requires an encrypted workspace pin",
             ));
         };
+        let backend = self.control_backend();
         let scope = CustodyScope {
-            server_id: self
-                .control_backend
-                .profile()
-                .server_id
-                .as_str()
-                .to_string(),
+            server_id: backend.profile().server_id.as_str().to_string(),
             group_id: GenesisHash::parse_lowercase_hex(&genesis_hash)?.into_bytes(),
         };
         let loaded = self
@@ -158,5 +330,143 @@ mod tests {
             assert_ne!(*base, *other);
         }
         assert_ne!(*base, seed);
+    }
+
+    #[tokio::test]
+    async fn pending_at_rest_key_guard_drop_preserves_already_unlocked_workspace() {
+        use crate::host_bridge::ClientHostBridge;
+        use async_trait::async_trait;
+        use lody_core::{
+            AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend,
+            ServerId, ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+        };
+        use lody_ports::{
+            MachineAccessCheck, MachineAccessDecision, MachineId, StreamsSyncToken, UserId,
+            VirtualClock,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+
+        struct DummyBackend(ServerProfile);
+        #[async_trait]
+        impl AuthAndAccessPort for DummyBackend {
+            async fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Ok(())
+            }
+            async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+                Ok(None)
+            }
+        }
+        #[async_trait]
+        impl StreamsTokenPort for DummyBackend {
+            async fn mint_streams_sync_token(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<StreamsSyncToken> {
+                Err(PortError::capability_unavailable("offline"))
+            }
+        }
+        impl LodyControlBackend for DummyBackend {
+            fn profile(&self) -> &ServerProfile {
+                &self.0
+            }
+            fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+                self
+            }
+            fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+                self
+            }
+        }
+        struct DummyBridge;
+        #[async_trait]
+        impl ClientHostBridge for DummyBridge {
+            async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        let profile = ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-at-rest".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let (client_io, _server_io) = tokio::io::duplex(4096);
+        let repo = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let ring = AtRestKeyRing::new();
+        let engine = LoroE2eeRuntimeEngine::new(
+            repo,
+            Arc::new(DummyBackend(profile)),
+            Arc::new(DummyBridge),
+            Arc::new(loro_e2ee::MemE2eeStore::default()),
+            Arc::new(VirtualClock::new(1_000)),
+        )
+        .with_at_rest_key_ring(Arc::clone(&ring));
+        let ws = WorkspaceId("ws-at-rest-guard".to_string());
+        engine
+            .verify_and_pin_mode(
+                &ws,
+                &WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: "ab".repeat(32),
+                },
+            )
+            .expect("pin");
+        let _ = engine
+            .resolve_runtime_for_command(&ws, None)
+            .await
+            .expect("mount");
+
+        // Concurrent unlock succeeded elsewhere: uncommitted guard drop must keep the key.
+        engine.mark_workspace_unlocked(&ws, true);
+        ring.install(&ws.0, Zeroizing::new([0x42u8; 32]));
+        let guard_online = PendingAtRestKeyGuard {
+            engine: Some(&engine),
+            ring: Some(ring.as_ref()),
+            workspace_id: ws.clone(),
+            installed_by_guard: true,
+            committed: false,
+        };
+        drop(guard_online);
+        assert!(
+            ring.key_for(&ws.0).is_some(),
+            "dropping failed guard while workspace is unlocked must preserve at-rest key"
+        );
+
+        // Workspace still locked: uncommitted guard drop must roll back the provisional key.
+        engine.mark_workspace_unlocked(&ws, false);
+        ring.install(&ws.0, Zeroizing::new([0x42u8; 32]));
+        let guard_locked = PendingAtRestKeyGuard {
+            engine: Some(&engine),
+            ring: Some(ring.as_ref()),
+            workspace_id: ws.clone(),
+            installed_by_guard: true,
+            committed: false,
+        };
+        drop(guard_locked);
+        assert!(
+            ring.key_for(&ws.0).is_none(),
+            "dropping failed guard while workspace is locked must forget provisional key"
+        );
     }
 }

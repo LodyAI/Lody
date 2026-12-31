@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+pub mod loopback_peer_uid;
+
 pub mod keys {
     pub const HOME: &str = "HOME";
     pub const USERPROFILE: &str = "USERPROFILE";
@@ -21,6 +23,11 @@ pub mod keys {
     pub const ELECTRON_RUN_AS_NODE: &str = "ELECTRON_RUN_AS_NODE";
     pub const LODY_DATA_DIR: &str = "LODY_DATA_DIR";
     pub const LODY_LOCKS_DIR: &str = "LODY_LOCKS_DIR";
+    pub const LODY_HOST_LEASE_INSTANCE_ID: &str = "LODY_HOST_LEASE_INSTANCE_ID";
+    pub const LODY_HOST_LEASE_PID: &str = "LODY_HOST_LEASE_PID";
+    pub const LODY_E2E: &str = "LODY_E2E";
+    pub const LODY_E2E_LOCAL_CLI_HOST_PORT: &str = "LODY_E2E_LOCAL_CLI_HOST_PORT";
+    pub const LODY_E2E_LOCAL_CLI_HOST_PIPE: &str = "LODY_E2E_LOCAL_CLI_HOST_PIPE";
     pub const LODY_PLATFORM: &str = "LODY_PLATFORM";
     pub const LODY_RUNTIME_BASE_URL: &str = "LODY_RUNTIME_BASE_URL";
     pub const LODY_LOG_LEVEL: &str = "LODY_LOG_LEVEL";
@@ -28,10 +35,19 @@ pub mod keys {
     pub const LODY_TRACE_EVENTS_PATH: &str = "LODY_TRACE_EVENTS_PATH";
     pub const LODY_SESSION_ID: &str = "LODY_SESSION_ID";
     pub const LODY_WORKSPACE_SESSION_ID: &str = "LODY_WORKSPACE_SESSION_ID";
+    pub const LODY_PARENT_SESSION_ID: &str = "LODY_PARENT_SESSION_ID";
+    pub const LODY_OPENED_BY_SESSION_ID: &str = "LODY_OPENED_BY_SESSION_ID";
+    pub const LODY_AGENT_ROLE_ID: &str = "LODY_AGENT_ROLE_ID";
     pub const LODY_AUTH_URL: &str = "LODY_AUTH_URL";
     pub const LODY_ELECTRON_SESSION_TOKEN: &str = "LODY_ELECTRON_SESSION_TOKEN";
     pub const LODY_AUTH_SITE_URL: &str = "LODY_AUTH_SITE_URL";
     pub const LODY_SERVER_URL: &str = "LODY_SERVER_URL";
+    pub const LODY_LORO_STREAMS_BASE_URL: &str = "LODY_LORO_STREAMS_BASE_URL";
+    pub const LODY_DESKTOP_SELFHOST_ORIGIN: &str = "LODY_DESKTOP_SELFHOST_ORIGIN";
+    pub const LODY_CA_BUNDLE: &str = "LODY_CA_BUNDLE";
+    pub const NODE_EXTRA_CA_CERTS: &str = "NODE_EXTRA_CA_CERTS";
+    pub const SSL_CERT_FILE: &str = "SSL_CERT_FILE";
+    pub const LODY_E2E_CA_CERT: &str = "LODY_E2E_CA_CERT";
     pub const LODY_CODE_COLLAB_V3_STREAMS_SAVE: &str = "LODY_CODE_COLLAB_V3_STREAMS_SAVE";
     pub const LODY_CODE_COLLAB_V3_STREAMS_READ: &str = "LODY_CODE_COLLAB_V3_STREAMS_READ";
     pub const LODY_LORO_STREAMS_WS_ENABLED: &str = "LODY_LORO_STREAMS_WS_ENABLED";
@@ -59,24 +75,72 @@ pub mod keys {
     pub const LODY_APP_SERVER_RUNNER_TOKEN: &str = "LODY_APP_SERVER_RUNNER_TOKEN";
     pub const LODY_APP_SERVER_SOCKET: &str = "LODY_APP_SERVER_SOCKET";
     pub const LODY_TEST_PERMISSION_TIMEOUT_MS: &str = "LODY_TEST_PERMISSION_TIMEOUT_MS";
+    pub const SORBET_DATA_DIR: &str = "SORBET_DATA_DIR";
     pub const LODY_E2EE_DEV_CUSTODY: &str = "LODY_E2EE_DEV_CUSTODY";
     pub const LODY_E2EE_OFFER: &str = "LODY_E2EE_OFFER";
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
     pub const LODY_MACHINE_HOST_TYPE: &str = "LODY_MACHINE_HOST_TYPE";
     pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
+    pub const LODY_PLUGIN_SAFE_MODE: &str = "LODY_PLUGIN_SAFE_MODE";
     pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
     pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
     pub const LODY_TONBO_HOLD_IDLE_MS: &str = "LODY_TONBO_HOLD_IDLE_MS";
+    pub const LODY_SESSION_GC_ENABLED: &str = "LODY_SESSION_GC_ENABLED";
+    pub const LODY_SESSION_GC_IDLE_TIMEOUT_MS: &str = "LODY_SESSION_GC_IDLE_TIMEOUT_MS";
+    pub const LODY_SESSION_GC_SWEEP_INTERVAL_MS: &str = "LODY_SESSION_GC_SWEEP_INTERVAL_MS";
+    pub const LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS: &str =
+        "LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS";
+    pub const LODY_SESSION_GC_ACTIVE_CHILD_MAX_IDLE_MS: &str =
+        "LODY_SESSION_GC_ACTIVE_CHILD_MAX_IDLE_MS";
+    pub const LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES: &str =
+        "LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES";
+    pub const LODY_SESSION_GC_MAX_EVICTIONS_PER_CALL: &str =
+        "LODY_SESSION_GC_MAX_EVICTIONS_PER_CALL";
+    pub const LODY_SESSION_GC_PRESSURE_RECHECK_ATTEMPTS: &str =
+        "LODY_SESSION_GC_PRESSURE_RECHECK_ATTEMPTS";
+    pub const LODY_SESSION_GC_PRESSURE_RECHECK_DELAY_MS: &str =
+        "LODY_SESSION_GC_PRESSURE_RECHECK_DELAY_MS";
     pub const GH_TOKEN: &str = "GH_TOKEN";
     pub const GITHUB_TOKEN: &str = "GITHUB_TOKEN";
+    pub const GLAB_CONFIG_DIR: &str = "GLAB_CONFIG_DIR";
+    pub const XDG_CONFIG_HOME: &str = "XDG_CONFIG_HOME";
+    pub const APPDATA: &str = "APPDATA";
+    pub const GITLAB_HOST: &str = "GITLAB_HOST";
+    pub const GITLAB_API_HOST: &str = "GITLAB_API_HOST";
+    pub const GITLAB_TOKEN: &str = "GITLAB_TOKEN";
+    pub const GITLAB_ACCESS_TOKEN: &str = "GITLAB_ACCESS_TOKEN";
+    pub const OAUTH_TOKEN: &str = "OAUTH_TOKEN";
+    pub const GL_TOKEN: &str = "GL_TOKEN";
+    pub const NODEJS_ORG_MIRROR: &str = "NODEJS_ORG_MIRROR";
+    pub const NVM_NODEJS_ORG_MIRROR: &str = "NVM_NODEJS_ORG_MIRROR";
+    pub const NMEM_AGENT_ID: &str = "NMEM_AGENT_ID";
+    pub const GIT_AUTHOR_NAME: &str = "GIT_AUTHOR_NAME";
+    pub const GIT_AUTHOR_EMAIL: &str = "GIT_AUTHOR_EMAIL";
+    pub const GIT_COMMITTER_NAME: &str = "GIT_COMMITTER_NAME";
+    pub const GIT_COMMITTER_EMAIL: &str = "GIT_COMMITTER_EMAIL";
+    pub const GIT_CONFIG_GLOBAL: &str = "GIT_CONFIG_GLOBAL";
+    pub const GIT_EXEC_PATH: &str = "GIT_EXEC_PATH";
+    pub const PATH: &str = "PATH";
+    pub const BASH_ENV: &str = "BASH_ENV";
+    pub const ZDOTDIR: &str = "ZDOTDIR";
+    pub const GH_ENTERPRISE_TOKEN: &str = "GH_ENTERPRISE_TOKEN";
+    pub const GITHUB_ENTERPRISE_TOKEN: &str = "GITHUB_ENTERPRISE_TOKEN";
+    pub const LODY_MANAGED_GH_TOKEN_SHA256: &str = "LODY_MANAGED_GH_TOKEN_SHA256";
+    pub const LODY_GITHUB_REPO_FULL_NAME: &str = "LODY_GITHUB_REPO_FULL_NAME";
+    pub const LODY_GIT_LOCAL_CONFIG: &str = "LODY_GIT_LOCAL_CONFIG";
+    pub const LODY_GIT_CRED_BROKER_URL: &str = "LODY_GIT_CRED_BROKER_URL";
+    pub const LODY_GIT_CRED_BROKER_TOKEN: &str = "LODY_GIT_CRED_BROKER_TOKEN";
+    pub const LODY_GIT_CRED_BROKER_STATE_FILE: &str = "LODY_GIT_CRED_BROKER_STATE_FILE";
+    pub const LODY_GIT_CRED_CONTEXT_TOKEN: &str = "LODY_GIT_CRED_CONTEXT_TOKEN";
+    pub const LODY_GIT_CRED_CONTEXT_FILE: &str = "LODY_GIT_CRED_CONTEXT_FILE";
 }
 
 pub const DEFAULT_TONBO_HOLD_SOCKET: &str = "/run/tonbo-hold.sock";
-pub const DEFAULT_TONBO_HOLD_TTL_SECONDS: u64 = 300;
+pub const DEFAULT_TONBO_HOLD_TTL_SECONDS: u64 = 600;
 pub const MIN_TONBO_HOLD_TTL_SECONDS: u64 = 60;
 pub const MAX_TONBO_HOLD_TTL_SECONDS: u64 = 3_600;
-pub const DEFAULT_TONBO_HOLD_IDLE_MS: u64 = 300_000;
+pub const DEFAULT_TONBO_HOLD_IDLE_MS: u64 = 600_000;
 pub const DEFAULT_TONBO_HOLD_RENEW_INTERVAL_MS: u64 = 60_000;
 pub const MIN_TONBO_HOLD_RENEW_INTERVAL_MS: u64 = 15_000;
 pub const DEFAULT_TONBO_HOLD_REQUEST_TIMEOUT_MS: u64 = 5_000;
@@ -90,6 +154,14 @@ pub struct RuntimeSupervisorIdentity {
     pub instance_id: String,
     pub pid: u32,
     pub launch_mode: String,
+}
+
+/// Host lease holder that launched this process and lends it the lease. The process must still
+/// find this exact holder on the live Host endpoint before relying on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostLeaseLender {
+    pub instance_id: String,
+    pub pid: u32,
 }
 
 /// Mirrors `lody_ports::CHILD_CREDENTIAL_ENV_BLOCKLIST` (checked by a lody-entry test).
@@ -122,6 +194,50 @@ pub fn is_blocked_child_env_key(key: &str) -> bool {
 
 pub fn strip_blocked_child_env(env: &mut BTreeMap<String, String>) {
     env.retain(|key, _| !is_blocked_child_env_key(key));
+}
+
+/// Lody Session metadata for a user agent, independent of the adapter's ACP session id.
+#[derive(Clone)]
+pub struct AgentSessionIdentity {
+    pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub opened_by_session_id: Option<String>,
+    pub agent_role_id: Option<String>,
+}
+
+impl AgentSessionIdentity {
+    pub fn independent(session_id: String) -> Self {
+        Self {
+            session_id,
+            parent_session_id: None,
+            opened_by_session_id: None,
+            agent_role_id: None,
+        }
+    }
+
+    /// Replace inherited and configured identity after launch environment resolution.
+    /// Only a Tab's parent owns its workspace. An opener need not be its parent.
+    pub fn apply(self, env: &mut BTreeMap<String, String>) {
+        let parent = self.parent_session_id.filter(|id| !id.trim().is_empty());
+        let owner = parent.as_ref().unwrap_or(&self.session_id).clone();
+        let fields = [
+            (keys::LODY_SESSION_ID, Some(self.session_id)),
+            (keys::LODY_WORKSPACE_SESSION_ID, Some(owner)),
+            (keys::LODY_PARENT_SESSION_ID, parent),
+            (keys::LODY_OPENED_BY_SESSION_ID, self.opened_by_session_id),
+            (keys::LODY_AGENT_ROLE_ID, self.agent_role_id),
+        ];
+        env.retain(|key, _| {
+            !fields
+                .iter()
+                .any(|(name, _)| key.eq_ignore_ascii_case(name))
+        });
+        for (key, value) in fields {
+            if let Some(id) = value.filter(|id| !id.trim().is_empty()) {
+                env.insert(key.to_owned(), id);
+            }
+        }
+    }
 }
 
 pub fn merge_loopback_no_proxy(upper: Option<&str>, lower: Option<&str>) -> String {
@@ -273,6 +389,23 @@ pub fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+pub fn process_env_map() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+pub fn shell_path() -> Option<String> {
+    std::env::var(keys::SHELL).ok()
+}
+
+pub fn nodejs_mirror_urls() -> Vec<String> {
+    [keys::NODEJS_ORG_MIRROR, keys::NVM_NODEJS_ORG_MIRROR]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| v.starts_with("https://") || v.starts_with("http://"))
+        .collect()
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct HostEnv {
     pub platform: InstallationPlatform,
@@ -292,6 +425,13 @@ pub struct HostEnv {
     pub auth_url: Option<String>,
     pub auth_site_url: Option<String>,
     pub server_url: Option<String>,
+    /// True when the caller's environment explicitly set any server URL override
+    /// (`LODY_SERVER_URL`, `LODY_AUTH_URL`, `LODY_AUTH_SITE_URL`, or
+    /// `LODY_LORO_STREAMS_BASE_URL`), even if `InstallationPlatform::Local` dropped it.
+    pub has_explicit_server_env_override: bool,
+    pub loro_streams_base_url: Option<String>,
+    pub desktop_selfhost_origin: Option<String>,
+    pub custom_ca_bundle_path: Option<PathBuf>,
     pub loro_streams_ws_enabled: bool,
     pub loro_max_heap_mb: Option<u64>,
     pub https_proxy: Option<String>,
@@ -335,6 +475,13 @@ impl std::fmt::Debug for HostEnv {
             .field("auth_url", &self.auth_url)
             .field("auth_site_url", &self.auth_site_url)
             .field("server_url", &self.server_url)
+            .field(
+                "has_explicit_server_env_override",
+                &self.has_explicit_server_env_override,
+            )
+            .field("loro_streams_base_url", &self.loro_streams_base_url)
+            .field("desktop_selfhost_origin", &self.desktop_selfhost_origin)
+            .field("custom_ca_bundle_path", &self.custom_ca_bundle_path)
             .field("loro_streams_ws_enabled", &self.loro_streams_ws_enabled)
             .field("loro_max_heap_mb", &self.loro_max_heap_mb)
             .field("https_proxy", &self.https_proxy)
@@ -347,6 +494,24 @@ impl std::fmt::Debug for HostEnv {
             .field("inherited_env", &redacted_inherited)
             .finish()
     }
+}
+
+/// Cloud composition a release build may embed so a standalone install, which has no deployer
+/// environment, still connects to the cloud it was published for. Every value is `None` unless
+/// the packaging step exports the `LODY_BUILD_*` variables, so ordinary builds stay local-only.
+fn build_defaults() -> Vec<(&'static str, &'static str)> {
+    [
+        (keys::LODY_PLATFORM, option_env!("LODY_BUILD_PLATFORM")),
+        (keys::LODY_AUTH_URL, option_env!("LODY_BUILD_AUTH_URL")),
+        (
+            keys::LODY_AUTH_SITE_URL,
+            option_env!("LODY_BUILD_AUTH_SITE_URL"),
+        ),
+        (keys::LODY_SERVER_URL, option_env!("LODY_BUILD_SERVER_URL")),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key, value)))
+    .collect()
 }
 
 impl HostEnv {
@@ -362,6 +527,39 @@ impl HostEnv {
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::from_lookup_with_build_defaults(lookup, &build_defaults())
+    }
+
+    /// Resolves the host environment where `defaults` supply only the variables `lookup` leaves
+    /// unset, so a deployer's environment always overrides what the binary was built with.
+    pub fn from_lookup_with_build_defaults<F>(
+        raw_lookup: F,
+        defaults: &[(&str, &str)],
+    ) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let raw_trimmed = |key: &str| {
+            raw_lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let has_explicit_server_env_override = [
+            keys::LODY_SERVER_URL,
+            keys::LODY_AUTH_URL,
+            keys::LODY_AUTH_SITE_URL,
+            keys::LODY_LORO_STREAMS_BASE_URL,
+        ]
+        .into_iter()
+        .any(|key| raw_trimmed(key).is_some());
+        let lookup = |key: &str| {
+            raw_lookup(key).or_else(|| {
+                defaults
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).to_owned())
+            })
+        };
         let trimmed = |key: &str| {
             lookup(key)
                 .map(|v| v.trim().to_string())
@@ -415,14 +613,22 @@ impl HostEnv {
             .filter(|&n| n >= 1)
             .unwrap_or(DEFAULT_MAX_CONCURRENT_ACP_SESSION_STARTS);
         let electron_run_as_node = trimmed(keys::ELECTRON_RUN_AS_NODE);
-        let (auth_url, auth_site_url, server_url) = match platform {
-            InstallationPlatform::Local => (None, None, None),
-            InstallationPlatform::Cloud => (
-                trimmed(keys::LODY_AUTH_URL),
-                trimmed(keys::LODY_AUTH_SITE_URL),
-                trimmed(keys::LODY_SERVER_URL),
-            ),
-        };
+        let (auth_url, auth_site_url, server_url, loro_streams_base_url, desktop_selfhost_origin) =
+            match platform {
+                InstallationPlatform::Local => (None, None, None, None, None),
+                InstallationPlatform::Cloud => (
+                    trimmed(keys::LODY_AUTH_URL),
+                    trimmed(keys::LODY_AUTH_SITE_URL),
+                    trimmed(keys::LODY_SERVER_URL),
+                    trimmed(keys::LODY_LORO_STREAMS_BASE_URL),
+                    trimmed(keys::LODY_DESKTOP_SELFHOST_ORIGIN),
+                ),
+            };
+        let custom_ca_bundle_path = trimmed(keys::LODY_CA_BUNDLE)
+            .or_else(|| trimmed(keys::NODE_EXTRA_CA_CERTS))
+            .or_else(|| trimmed(keys::SSL_CERT_FILE))
+            .or_else(|| trimmed(keys::LODY_E2E_CA_CERT))
+            .map(PathBuf::from);
         let loro_streams_ws_enabled = trimmed(keys::LODY_LORO_STREAMS_WS_ENABLED)
             .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
             .unwrap_or(true);
@@ -472,6 +678,7 @@ impl HostEnv {
             keys::ALL_PROXY_LOWER,
             keys::NO_PROXY,
             keys::NO_PROXY_LOWER,
+            keys::SORBET_DATA_DIR,
         ] {
             if let Some(val) = lookup(key) {
                 inherited_env.insert(key.to_string(), val);
@@ -496,6 +703,10 @@ impl HostEnv {
             auth_url,
             auth_site_url,
             server_url,
+            has_explicit_server_env_override,
+            loro_streams_base_url,
+            desktop_selfhost_origin,
+            custom_ca_bundle_path,
             loro_streams_ws_enabled,
             loro_max_heap_mb,
             https_proxy,
@@ -546,6 +757,20 @@ impl HostEnv {
                 .to_string();
             (program, vec!["-l".to_string()])
         }
+    }
+
+    /// Sorbet resolves its own store location: `SORBET_DATA_DIR`, then `~/.sorbet`.
+    /// Lody never chooses a custom Sorbet data directory, so the user's Sorbet
+    /// state is shared across Lody workspaces and standalone Sorbet.
+    #[must_use]
+    pub fn sorbet_data_dir(&self) -> PathBuf {
+        if let Some(value) = self.inherited_env.get(keys::SORBET_DATA_DIR) {
+            return PathBuf::from(value);
+        }
+        self.home_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.clone())
+            .join(".sorbet")
     }
 
     pub fn agent_spawn_env(
@@ -614,6 +839,71 @@ impl HostEnv {
             pid,
             launch_mode: launch_mode.to_string(),
         })
+    }
+
+    /// The Host lease holder that launched this process: the supervisor when there is one, or
+    /// the desktop app passing its own lease to `lody-app-server`.
+    pub fn host_lease_lender(&self) -> Option<HostLeaseLender> {
+        if let Some(supervisor) = self.local_supervisor_identity() {
+            return Some(HostLeaseLender {
+                instance_id: supervisor.instance_id,
+                pid: supervisor.pid,
+            });
+        }
+        Some(HostLeaseLender {
+            instance_id: self.inherited_trimmed(keys::LODY_HOST_LEASE_INSTANCE_ID)?,
+            pid: self
+                .inherited_trimmed(keys::LODY_HOST_LEASE_PID)?
+                .parse()
+                .ok()
+                .filter(|&pid| pid > 0)?,
+        })
+    }
+
+    /// Loopback port replacing the Unix Host socket in isolated end-to-end runs.
+    pub fn e2e_host_port(&self) -> Option<u16> {
+        self.e2e_override(keys::LODY_E2E_LOCAL_CLI_HOST_PORT)?
+            .parse()
+            .ok()
+            .filter(|&port| port >= 1024)
+    }
+
+    /// Named pipe replacing the Windows Host pipe in isolated end-to-end runs.
+    pub fn e2e_host_pipe(&self) -> Option<String> {
+        self.e2e_override(keys::LODY_E2E_LOCAL_CLI_HOST_PIPE)
+            .filter(|pipe| pipe.starts_with(r"\\.\pipe\lody-e2e-"))
+    }
+
+    /// Input of the Windows Host pipe suffix, matching Node's `os.userInfo()` and `os.homedir()`:
+    /// `<uid>:<username>:<home>`, where Windows always reports uid `-1`.
+    pub fn windows_host_pipe_identity(&self) -> String {
+        format!(
+            "-1:{}:{}",
+            self.inherited_trimmed(keys::USERNAME).unwrap_or_default(),
+            self.inherited_trimmed(keys::USERPROFILE)
+                .unwrap_or_default()
+        )
+    }
+
+    fn e2e_override(&self, key: &str) -> Option<String> {
+        (self.inherited_trimmed(keys::LODY_E2E).as_deref() == Some("1"))
+            .then(|| self.inherited_trimmed(key))
+            .flatten()
+    }
+
+    fn inherited_trimmed(&self, key: &str) -> Option<String> {
+        self.inherited_env
+            .get(key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Whether this process was launched by Electron's desktop bootstrap flow (`LODY_ELECTRON_BOOTSTRAP=1`).
+    #[must_use]
+    pub fn is_electron_bootstrap(&self) -> bool {
+        self.inherited_env
+            .get("LODY_ELECTRON_BOOTSTRAP")
+            .is_some_and(|v| v == "1")
     }
 
     /// Whether terminal ANSI colors are permitted by `NO_COLOR` and `TERM`.
@@ -827,48 +1117,6 @@ impl RuntimeTestEnv {
     }
 }
 
-/// Opt-in settings for the connected daemon Meta pressure benchmark.
-pub struct MetaPressureEnv {
-    pub sessions: usize,
-    pub updates: usize,
-    pub daemon_bin: Option<PathBuf>,
-    pub scripted_acp_bin: Option<PathBuf>,
-    pub enforce: bool,
-    pub max_cpu_ms: Option<u64>,
-}
-
-impl MetaPressureEnv {
-    pub fn from_process() -> Self {
-        let number = |key: &str| {
-            std::env::var_os(key).map(|raw| {
-                raw.to_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or_else(|| panic!("invalid {key}"))
-            })
-        };
-        let sessions = number("BENCH_SESSIONS").unwrap_or(4000);
-        let updates = number("BENCH_UPDATES").unwrap_or(12);
-        assert!(
-            (1..=50_000).contains(&sessions),
-            "BENCH_SESSIONS must be in 1..=50000"
-        );
-        assert!(
-            (1..=sessions).contains(&updates),
-            "BENCH_UPDATES must be in 1..=BENCH_SESSIONS"
-        );
-        let enforce = number("BENCH_ENFORCE").unwrap_or(0);
-        assert!(enforce <= 1, "BENCH_ENFORCE must be 0 or 1");
-        Self {
-            sessions: sessions as usize,
-            updates: updates as usize,
-            daemon_bin: std::env::var_os("BENCH_DAEMON_BIN").map(PathBuf::from),
-            scripted_acp_bin: std::env::var_os("BENCH_SCRIPTED_ACP_BIN").map(PathBuf::from),
-            enforce: enforce == 1,
-            max_cpu_ms: number("BENCH_MAX_CPU_MS"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConformanceEnv {
     pub single_bin: Option<String>,
@@ -975,18 +1223,23 @@ impl TonboHoldEnv {
 
 /// Ordinary remote reads default on. An explicit value other than 1 disables them.
 pub fn code_collab_v3_streams_read_enabled() -> bool {
-    streams_read_enabled(std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_READ).as_deref())
+    streams_flag_enabled(std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_READ).as_deref())
 }
 
-fn streams_read_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+fn streams_flag_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|v| v == "1")
 }
 
-/// Saves additionally require an explicit opt-in on a read-enabled host.
+/// Ordinary remote saves default on only while ordinary remote reads are enabled.
 pub fn code_collab_v3_streams_save_enabled() -> bool {
-    code_collab_v3_streams_read_enabled()
-        && std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_SAVE).as_deref()
-            == Some(std::ffi::OsStr::new("1"))
+    streams_save_enabled(
+        code_collab_v3_streams_read_enabled(),
+        std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_SAVE).as_deref(),
+    )
+}
+
+fn streams_save_enabled(read_enabled: bool, save: Option<&std::ffi::OsStr>) -> bool {
+    read_enabled && streams_flag_enabled(save)
 }
 
 /// Managed hosts opt in explicitly. A cloud account or a Tonbo socket alone is insufficient.
@@ -1001,6 +1254,98 @@ fn managed_cloud_host(raw: Option<&str>) -> bool {
 /// Returns `true` when `LODY_SCHEDULES_DISABLED=1` disables schedule execution on this host.
 pub fn schedules_disabled_from_process() -> bool {
     std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
+}
+
+/// Returns `true` when `LODY_PLUGIN_SAFE_MODE=1` disables the plugin host.
+pub fn plugin_safe_mode_from_process() -> bool {
+    std::env::var(keys::LODY_PLUGIN_SAFE_MODE).as_deref() == Ok("1")
+}
+
+/// Environment overrides for idle session GC and memory-pressure eviction, matching TS
+/// `loadGCConfig()` defaults in `apps/cli/src/lib/session-gc-manager.ts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionGcEnvConfig {
+    pub enabled: bool,
+    pub idle_timeout_ms: u64,
+    pub sweep_interval_ms: u64,
+    pub native_background_max_idle_ms: u64,
+    pub active_child_process_max_idle_ms: u64,
+    pub memory_threshold_bytes_override: Option<u64>,
+    pub max_evictions_per_call: usize,
+    pub pressure_recheck_attempts: usize,
+    pub pressure_recheck_delay_ms: u64,
+}
+
+impl Default for SessionGcEnvConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_timeout_ms: 20 * 60 * 1_000,
+            sweep_interval_ms: 60 * 1_000,
+            native_background_max_idle_ms: 24 * 60 * 60 * 1_000,
+            active_child_process_max_idle_ms: 2 * 60 * 60 * 1_000,
+            memory_threshold_bytes_override: None,
+            max_evictions_per_call: 3,
+            pressure_recheck_attempts: 2,
+            pressure_recheck_delay_ms: 500,
+        }
+    }
+}
+
+impl SessionGcEnvConfig {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let defaults = Self::default();
+        let read_u64 = |key: &str, fallback: u64| -> u64 {
+            lookup(key)
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .unwrap_or(fallback)
+        };
+        let read_usize = |key: &str, fallback: usize| -> usize {
+            lookup(key)
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .unwrap_or(fallback)
+        };
+        Self {
+            enabled: lookup(keys::LODY_SESSION_GC_ENABLED).as_deref() != Some("false"),
+            idle_timeout_ms: read_u64(
+                keys::LODY_SESSION_GC_IDLE_TIMEOUT_MS,
+                defaults.idle_timeout_ms,
+            ),
+            sweep_interval_ms: read_u64(
+                keys::LODY_SESSION_GC_SWEEP_INTERVAL_MS,
+                defaults.sweep_interval_ms,
+            ),
+            native_background_max_idle_ms: read_u64(
+                keys::LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS,
+                defaults.native_background_max_idle_ms,
+            ),
+            active_child_process_max_idle_ms: read_u64(
+                keys::LODY_SESSION_GC_ACTIVE_CHILD_MAX_IDLE_MS,
+                defaults.active_child_process_max_idle_ms,
+            ),
+            memory_threshold_bytes_override: lookup(keys::LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES)
+                .and_then(|raw| raw.trim().parse::<u64>().ok()),
+            max_evictions_per_call: read_usize(
+                keys::LODY_SESSION_GC_MAX_EVICTIONS_PER_CALL,
+                defaults.max_evictions_per_call,
+            ),
+            pressure_recheck_attempts: read_usize(
+                keys::LODY_SESSION_GC_PRESSURE_RECHECK_ATTEMPTS,
+                defaults.pressure_recheck_attempts,
+            ),
+            pressure_recheck_delay_ms: read_u64(
+                keys::LODY_SESSION_GC_PRESSURE_RECHECK_DELAY_MS,
+                defaults.pressure_recheck_delay_ms,
+            ),
+        }
+    }
 }
 
 /// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.
@@ -1039,16 +1384,171 @@ pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String,
     env
 }
 
+/// Isolate a GitHub checkout/fork without adding an auth header (e.g., public or local-only fork).
+pub fn github_isolated_env() -> BTreeMap<String, String> {
+    let mut env = github_checkout_env("", String::new());
+    env.remove("GIT_CONFIG_COUNT");
+    env.remove("GIT_CONFIG_KEY_0");
+    env.remove("GIT_CONFIG_VALUE_0");
+    env
+}
+
+const LODY_BROKER_ENV_KEYS: [&str; 5] = [
+    "LODY_GIT_CRED_BROKER_URL",
+    "LODY_GIT_CRED_BROKER_TOKEN",
+    "LODY_GIT_CRED_CONTEXT_TOKEN",
+    "LODY_GIT_CRED_CONTEXT_FILE",
+    "LODY_GIT_CRED_BROKER_STATE_FILE",
+];
+
+/// Appends `(key, value)` pairs as `GIT_CONFIG_KEY_N`/`GIT_CONFIG_VALUE_N` without clobbering
+/// existing `GIT_CONFIG_*` entries in `base_env` (mirrors TS `appendGitConfigEnvOverlay`).
+pub fn append_git_config_env_overlay(
+    base_env: &BTreeMap<String, String>,
+    entries: &[(String, String)],
+) -> BTreeMap<String, String> {
+    if entries.is_empty() {
+        return BTreeMap::new();
+    }
+    let base_index = base_env
+        .get("GIT_CONFIG_COUNT")
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut overlay = BTreeMap::new();
+    for (idx, (key, value)) in entries.iter().enumerate() {
+        overlay.insert(format!("GIT_CONFIG_KEY_{}", base_index + idx), key.clone());
+        overlay.insert(
+            format!("GIT_CONFIG_VALUE_{}", base_index + idx),
+            value.clone(),
+        );
+    }
+    overlay.insert(
+        "GIT_CONFIG_COUNT".to_string(),
+        (base_index + entries.len()).to_string(),
+    );
+    overlay
+}
+
+/// Builds a GitLab checkout environment preserving the daemon's git setup (global config,
+/// credential helpers, proxies, company CAs), dropping Lody broker vars, setting
+/// `GIT_TERMINAL_PROMPT=0`, and appending host-scoped `GIT_CONFIG_*` entries (mirrors TS
+/// `buildGitAuthEnv` for `gitlab-config`).
+pub fn gitlab_checkout_env_from(
+    mut base_env: BTreeMap<String, String>,
+    entries: &[(String, String)],
+) -> BTreeMap<String, String> {
+    for key in LODY_BROKER_ENV_KEYS {
+        base_env.remove(key);
+    }
+    base_env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    let overlay = append_git_config_env_overlay(&base_env, entries);
+    base_env.extend(overlay);
+    base_env
+}
+
+pub fn gitlab_checkout_env(entries: &[(String, String)]) -> BTreeMap<String, String> {
+    gitlab_checkout_env_from(std::env::vars().collect(), entries)
+}
+
+/// Reads an arbitrary environment variable by name, trimming whitespace and returning `None`
+/// when unset or blank. Intended for user-configured `envVar` names on Git host instances.
+pub fn env_var_trimmed(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Snapshot of Git author/committer and global config location environment variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitIdentityEnv {
+    pub author_name: Option<String>,
+    pub author_email: Option<String>,
+    pub committer_name: Option<String>,
+    pub committer_email: Option<String>,
+    pub git_config_global: Option<String>,
+    pub xdg_config_home: Option<String>,
+    pub home: Option<String>,
+}
+
+impl GitIdentityEnv {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    pub fn from_lookup<F: Fn(&str) -> Option<String>>(lookup: F) -> Self {
+        let trim = |k: &str| {
+            lookup(k)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            author_name: trim(keys::GIT_AUTHOR_NAME),
+            author_email: trim(keys::GIT_AUTHOR_EMAIL),
+            committer_name: trim(keys::GIT_COMMITTER_NAME),
+            committer_email: trim(keys::GIT_COMMITTER_EMAIL),
+            git_config_global: lookup(keys::GIT_CONFIG_GLOBAL),
+            xdg_config_home: trim(keys::XDG_CONFIG_HOME),
+            home: trim(keys::HOME).or_else(|| trim(keys::USERPROFILE)),
+        }
+    }
+}
+
+/// Snapshot of host shell environment variables used when preparing managed GitHub shim env.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitHubShellEnv {
+    pub path: Option<String>,
+    pub bash_env: Option<String>,
+    pub zdotdir: Option<String>,
+    pub git_config_entries: Vec<(String, String)>,
+}
+
+impl GitHubShellEnv {
+    pub fn from_process() -> Self {
+        let mut git_config_entries = Vec::new();
+        for (k, v) in std::env::vars() {
+            if is_git_config_env_key(&k) {
+                git_config_entries.push((k, v));
+            }
+        }
+        Self {
+            path: std::env::var(keys::PATH).ok(),
+            bash_env: std::env::var(keys::BASH_ENV).ok(),
+            zdotdir: std::env::var(keys::ZDOTDIR).ok(),
+            git_config_entries,
+        }
+    }
+}
+
+/// Returns `true` for `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, and `GIT_CONFIG_VALUE_<n>`.
+pub fn is_git_config_env_key(key: &str) -> bool {
+    if key == "GIT_CONFIG_COUNT" {
+        return true;
+    }
+    if let Some(rest) = key
+        .strip_prefix("GIT_CONFIG_KEY_")
+        .or_else(|| key.strip_prefix("GIT_CONFIG_VALUE_"))
+    {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn ordinary_streams_reads_default_on_but_respect_explicit_disable() {
-        assert!(streams_read_enabled(None));
-        assert!(streams_read_enabled(Some("1".as_ref())));
-        for value in ["0", "", " 1", "true", "invalid"] {
-            assert!(!streams_read_enabled(Some(value.as_ref())));
+    fn ordinary_streams_saves_default_on_and_cannot_override_disabled_reads() {
+        for enabled in [None, Some("1".as_ref())] {
+            assert!(streams_flag_enabled(enabled));
+            assert!(streams_save_enabled(true, enabled));
+            assert!(!streams_save_enabled(false, enabled));
+        }
+        for value in ["0", "", " 1", "1 ", "true", "invalid"] {
+            let disabled = Some(value.as_ref());
+            assert!(!streams_flag_enabled(disabled));
+            assert!(!streams_save_enabled(true, disabled));
         }
     }
 
@@ -1218,12 +1718,50 @@ mod tests {
         assert_eq!(unset.e2ee_offer_env, None);
     }
 
+    /// A standalone install has no deployer environment: its build-time cloud composition
+    /// applies, and anything the caller does set (even a different platform) wins.
+    #[test]
+    fn build_defaults_fill_only_what_the_environment_leaves_unset() {
+        let defaults = [
+            (keys::LODY_PLATFORM, "cloud"),
+            (keys::LODY_AUTH_URL, "https://auth.example.test"),
+            (keys::LODY_AUTH_SITE_URL, "https://site.example.test"),
+            (keys::LODY_SERVER_URL, "https://server.example.test"),
+        ];
+        let bare = HostEnv::from_lookup_with_build_defaults(|_| None, &defaults).unwrap();
+        assert_eq!(bare.platform, InstallationPlatform::Cloud);
+        assert_eq!(bare.auth_url.as_deref(), Some("https://auth.example.test"));
+        assert_eq!(
+            bare.server_url.as_deref(),
+            Some("https://server.example.test")
+        );
+
+        let overridden = BTreeMap::from([
+            (keys::LODY_PLATFORM.to_string(), "local".to_string()),
+            (
+                keys::LODY_SERVER_URL.to_string(),
+                "https://other.test".to_string(),
+            ),
+        ]);
+        let local =
+            HostEnv::from_lookup_with_build_defaults(|k| overridden.get(k).cloned(), &defaults)
+                .unwrap();
+        assert_eq!(local.platform, InstallationPlatform::Local);
+        assert_eq!(local.server_url, None);
+        let mut cloud = overridden;
+        cloud.insert(keys::LODY_PLATFORM.to_string(), "cloud".to_string());
+        let cloud =
+            HostEnv::from_lookup_with_build_defaults(|k| cloud.get(k).cloned(), &defaults).unwrap();
+        assert_eq!(cloud.server_url.as_deref(), Some("https://other.test"));
+        assert_eq!(cloud.auth_url.as_deref(), Some("https://auth.example.test"));
+    }
+
     #[test]
     fn tonbo_hold_env_resolves_socket_clamped_ttl_and_idle_window() {
         let empty = TonboHoldEnv::from_lookup(|_| None);
         assert_eq!(empty.socket_path, PathBuf::from(DEFAULT_TONBO_HOLD_SOCKET));
-        assert_eq!(empty.ttl_seconds, 300);
-        assert_eq!(empty.idle_window_ms, 300_000);
+        assert_eq!(empty.ttl_seconds, 600);
+        assert_eq!(empty.idle_window_ms, 600_000);
 
         let custom = BTreeMap::from([
             (
@@ -1253,7 +1791,7 @@ mod tests {
         ]);
         let parsed_upper = TonboHoldEnv::from_lookup(|k| upper.get(k).cloned());
         assert_eq!(parsed_upper.ttl_seconds, 3600);
-        assert_eq!(parsed_upper.idle_window_ms, 300_000);
+        assert_eq!(parsed_upper.idle_window_ms, 600_000);
 
         let bad = BTreeMap::from([(
             keys::LODY_TONBO_HOLD_TTL_SECONDS.to_string(),
@@ -1261,9 +1799,85 @@ mod tests {
         )]);
         assert_eq!(
             TonboHoldEnv::from_lookup(|k| bad.get(k).cloned()).ttl_seconds,
-            300
+            600
         );
         assert_eq!(resolve_tonbo_hold_renew_interval_ms(60), 20_000);
-        assert_eq!(resolve_tonbo_hold_renew_interval_ms(300), 60_000);
+        assert_eq!(resolve_tonbo_hold_renew_interval_ms(600), 60_000);
+    }
+
+    #[test]
+    fn explicit_server_env_override_tracks_raw_env_even_in_local_mode() {
+        let defaults = [
+            (keys::LODY_PLATFORM, "cloud"),
+            (keys::LODY_AUTH_URL, "https://auth.example.test"),
+            (keys::LODY_AUTH_SITE_URL, "https://site.example.test"),
+            (keys::LODY_SERVER_URL, "https://server.example.test"),
+        ];
+        let bare = HostEnv::from_lookup_with_build_defaults(|_| None, &defaults).unwrap();
+        assert!(!bare.has_explicit_server_env_override);
+        let bare_local = HostEnv::from_lookup(|_| None).unwrap();
+        assert!(!bare_local.has_explicit_server_env_override);
+
+        for key in [
+            keys::LODY_SERVER_URL,
+            keys::LODY_AUTH_URL,
+            keys::LODY_AUTH_SITE_URL,
+            keys::LODY_LORO_STREAMS_BASE_URL,
+        ] {
+            let blank = HostEnv::from_lookup(|k| (k == key).then(|| "   ".to_string())).unwrap();
+            assert!(
+                !blank.has_explicit_server_env_override,
+                "blank {key} must not count as explicit override"
+            );
+
+            for platform in [None, Some("local")] {
+                let env = HostEnv::from_lookup(|k| {
+                    if k == key {
+                        Some("https://override.example".to_string())
+                    } else if k == keys::LODY_PLATFORM {
+                        platform.map(ToOwned::to_owned)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+                assert_eq!(env.platform, InstallationPlatform::Local);
+                assert!(
+                    env.has_explicit_server_env_override,
+                    "raw {key} must set has_explicit_server_env_override even for platform={platform:?}"
+                );
+                assert_eq!(env.server_url, None);
+                assert_eq!(env.auth_url, None);
+                assert_eq!(env.auth_site_url, None);
+                assert_eq!(env.loro_streams_base_url, None);
+            }
+        }
+    }
+
+    #[test]
+    fn sorbet_data_dir_uses_sorbet_env_then_home() {
+        let lookup = |entries: &[(&str, &str)]| {
+            HostEnv::from_lookup(|key| {
+                entries
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).to_string())
+            })
+            .unwrap()
+        };
+        let home = lookup(&[(keys::HOME, "/home/tester")]);
+        assert_eq!(
+            home.sorbet_data_dir(),
+            PathBuf::from("/home/tester/.sorbet")
+        );
+
+        let overridden = lookup(&[
+            (keys::HOME, "/home/tester"),
+            (keys::SORBET_DATA_DIR, "/custom/sorbet"),
+        ]);
+        assert_eq!(
+            overridden.sorbet_data_dir(),
+            PathBuf::from("/custom/sorbet")
+        );
     }
 }

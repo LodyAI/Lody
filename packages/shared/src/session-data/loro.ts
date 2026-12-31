@@ -1,3 +1,4 @@
+import { displayHints, displayRevisions, type DisplayItemHints } from './display-item';
 import { SESSION_DIRECTORY_INPUT_CONFIG_KEYS } from './domain';
 import { selectHistoryActionRows } from './history-selection';
 import type { SubagentRunItem } from '../ai';
@@ -182,10 +183,18 @@ const latestRunStep = (items: unknown): SubagentRunItem[] => {
   return [];
 };
 
-const displayTurn = (
-  value: unknown,
-  readItems: (items: unknown) => unknown[]
-): SessionTurn | undefined => {
+// A synchronous WASM range cannot be interrupted. Keep both the range and
+// the time budget small to leave room for input, layout and paint.
+const DISPLAY_RANGE_SIZE = 16;
+const DISPLAY_SLICE_MS = 2;
+
+// A microtask alone would keep input and paint blocked.
+const yieldDisplay = (): Promise<void> => {
+  const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
+  return scheduler?.yield?.() ?? new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+const displayTurn = (value: unknown, items: unknown[]): SessionTurn | undefined => {
   if (
     !value ||
     typeof value !== 'object' ||
@@ -193,27 +202,282 @@ const displayTurn = (
     (isContainer(value) && value.kind() !== 'Map')
   )
     return undefined;
-  const turn = projectMap(value, { items: readItems });
+  const turn = projectMap(value, { items: () => items });
   return turn as unknown as SessionTurn;
 };
+
+type FieldCell = { value?: unknown };
+type DisplaySource = {
+  doc?: LoroDoc;
+  // Shared across turns. Evict bodies as the viewport moves or search scans.
+  recent: Map<string, FieldCell>;
+};
+const MAX_DISPLAY_FIELDS = 128;
+
+// One descriptor per field, shared methods for the many thousands of
+// ordinary text rows. A descriptor never owns the live document.
+class DisplayField {
+  readonly source: WeakRef<DisplaySource>;
+  readonly id: LoroList['id'];
+  private cell?: FieldCell;
+  constructor(source: WeakRef<DisplaySource>, id: LoroList['id']) {
+    this.source = source;
+    this.id = id;
+  }
+  read(toolId?: string) {
+    const { source, id } = this;
+    if (this.cell?.value !== undefined) return this.cell.value;
+    const reader = source.deref();
+    const fallback = id.endsWith(':Text') ? '' : undefined;
+    if (!reader?.doc) return fallback;
+    const cache = reader.recent;
+    const child = reader.doc.getContainerById(id);
+    if (!child) return fallback;
+    try {
+      if ('isDeleted' in child && child.isDeleted()) return fallback;
+      if (toolId !== undefined) {
+        const parent = child.parent();
+        try {
+          if (readField(parent, 'toolCallId') !== toolId) return fallback;
+        } finally {
+          parent?.free();
+        }
+      }
+      const cached = cache.get(id);
+      if (cached) {
+        this.cell = cached;
+        return cached.value;
+      }
+      const value =
+        child.kind() === 'List'
+          ? (child as LoroList).getRangeValue(0, (child as LoroList).length)
+          : child.toJSON();
+      this.cell = { value };
+      cache.set(id, this.cell);
+      if (cache.size > MAX_DISPLAY_FIELDS) {
+        const oldest = cache.keys().next().value!;
+        cache.get(oldest)!.value = undefined;
+        cache.delete(oldest);
+      }
+      return value;
+    } finally {
+      child.free();
+    }
+  }
+}
+
+// Activity summaries need block types and diff paths, never the diff or output.
+function toolHeaders(source: WeakRef<DisplaySource>, id: LoroList['id']) {
+  return () => {
+    const list = source.deref()?.doc?.getContainerById(id);
+    const blocks: { type: unknown; path: unknown }[] = [];
+    try {
+      if (list?.kind() !== 'List') return blocks;
+      const length = readLength(list);
+      for (let i = 0; i < length; i++) {
+        const block = listValueAt(list, i);
+        try {
+          const type = readField(block, 'type');
+          const path = type === 'diff' ? readField(block, 'path') : undefined;
+          try {
+            blocks.push({ type, path: readString(path) });
+          } finally {
+            if (isContainer(path)) path.free();
+          }
+        } finally {
+          if (isContainer(block)) block.free();
+        }
+      }
+      return blocks;
+    } finally {
+      list?.free();
+    }
+  };
+}
+
+// On imported documents even Text.length may decode a cold text chunk.
+// Only the outline's bounded prefix needs a length.
+class ProseField extends DisplayField implements DisplayItemHints {
+  blankThought?: boolean;
+  private length?: number;
+  readText() {
+    return this.read();
+  }
+  proseLength() {
+    if (this.length !== undefined) return this.length;
+    const child = this.source.deref()?.doc?.getContainerById(this.id);
+    try {
+      if (child?.kind() !== 'Text') return 0;
+      return (this.length = (child as LoroText).length);
+    } finally {
+      child?.free();
+    }
+  }
+  // Observe this reply's items only. Later turns can stream between slices.
+  watchCopy() {
+    const doc = this.source.deref()?.doc;
+    const text = doc?.getContainerById(this.id);
+    const item = text?.parent();
+    const items = item?.parent();
+    text?.free();
+    item?.free();
+    if (!doc || !items || items.kind() !== 'List' || !('isDeleted' in items) || items.isDeleted()) {
+      items?.free();
+      throw new Error('Reply source unavailable');
+    }
+    let changed = false;
+    const unsubscribe = items.subscribe(() => {
+      changed = true;
+    });
+    return {
+      validate: () => {
+        // Removing the whole turn need not emit an event inside the list.
+        if (!this.source.deref()?.doc || changed || items.isDeleted())
+          throw new Error('Reply changed during copy');
+        // Subscriptions see committed events only. Inspect pending writes once
+        // before handing off the text, without committing the writer's transaction.
+        if (!doc.getPendingTxnLength()) return;
+        const pending = doc.getUncommittedOpsAsJson();
+        for (const change of pending?.changes ?? []) {
+          for (const op of change.ops) {
+            let target = doc.getContainerById(op.container);
+            while (target) {
+              if (target.id === items.id) {
+                target.free();
+                throw new Error('Reply changed during copy');
+              }
+              const parent = target.parent();
+              target.free();
+              target = parent;
+            }
+          }
+        }
+      },
+      dispose() {
+        unsubscribe();
+        items.free();
+      },
+    };
+  }
+  readForCopy() {
+    const child = this.source.deref()?.doc?.getContainerById(this.id);
+    try {
+      if (child?.kind() !== 'Text' || ('isDeleted' in child && child.isDeleted()))
+        throw new Error('Reply source unavailable');
+      return child.toString();
+    } finally {
+      child?.free();
+    }
+  }
+}
+
+// Ordinary prose dominates long replies. Share the accessor so these objects
+// keep the same shape, avoiding a distinct property descriptor per sentence.
+function readProse(this: object) {
+  return displayHints.get(this)?.readText?.() ?? '';
+}
+const textProperty = { enumerable: true, get: readProse };
+
+// All row identities and ordering fields are available up front. Resolve
+// nested data by container id, never by a position that an edit can reuse.
+function displayItem(source: WeakRef<DisplaySource>, item: LoroMap) {
+  if (item.size === 2 && item.get('type') === 'text') {
+    const text = item.get('text');
+    if (isContainer(text) && text.kind() === 'Text') {
+      const row = { type: 'text' };
+      displayHints.set(row, new ProseField(source, text.id));
+      text.free();
+      return Object.defineProperty(row, 'text', textProperty);
+    }
+  }
+  const fields = item.getShallowValue();
+  if (fields.type === 'subagent_task')
+    return projectMap(item, {
+      run: (run) => (run == null ? run : projectMap(run, { items: latestRunStep })),
+    });
+  for (const key in fields) {
+    const field = fields[key];
+    if (typeof field !== 'string' || !field.startsWith('cid:')) continue;
+    const child = item.get(key);
+    if (!isContainer(child)) continue; // A literal string that resembles an id.
+    const toolId =
+      fields.type === 'tool_call' && typeof fields.toolCallId === 'string'
+        ? fields.toolCallId
+        : undefined;
+    if (child.kind() === 'Text' && (key === 'text' || key === 'markdown')) {
+      const text = child as LoroText;
+      const hints = new ProseField(source, child.id);
+      if (fields.type === 'thought') {
+        const proseLength = text.length;
+        const prefix = text.slice(0, Math.min(proseLength, 32));
+        hints.blankThought = !prefix.trim() && (proseLength <= 32 || !text.toString().trim());
+      }
+      displayHints.set(fields, hints);
+      Object.defineProperty(fields, key, { enumerable: true, get: readProse });
+      child.free();
+      continue;
+    }
+    if (toolId !== undefined && key === 'content' && child.kind() === 'List') {
+      displayHints.set(fields, { toolBlocks: toolHeaders(source, child.id) });
+    }
+    const fieldReader = new DisplayField(source, child.id);
+    Object.defineProperty(fields, key, {
+      enumerable: true,
+      get: fieldReader.read.bind(fieldReader, toolId),
+    });
+    child.free();
+  }
+  return fields;
+}
 
 export function createLoroSessionData(options: LoroSessionDataOptions) {
   const { sessionId, doc } = options;
   const writer = options.writer ?? createHistoryWriter(doc);
   const list = doc.getList(HISTORY_ROOT_KEY);
   // Weak, bounded projections reuse unchanged output without retaining evicted bodies.
+  const displaySource: DisplaySource = { doc, recent: new Map() };
+  const weakSource = new WeakRef(displaySource);
   const displayItems = new Map<string, WeakRef<object>>();
-  const displayLists = new Map<
-    string,
-    { value: WeakRef<unknown[]>; dirty: Set<number>; appended: number }
-  >();
+  type DisplayList = {
+    value: WeakRef<unknown[]>;
+    dirty: Set<number>;
+    appended: number;
+    loading?: Promise<void>;
+    virtual: boolean;
+  };
+  const displayLists = new Map<string, DisplayList>();
+  const trimDisplayLists = (current: DisplayList) => {
+    // Only retain 64 finished projections. In-flight reads own their slots
+    // until settled so concurrent readers cannot keep evicting each other.
+    if (displayLists.size <= 64) return;
+    let completed = 0;
+    for (const cached of displayLists.values()) if (!cached.loading) completed++;
+    for (const [id, cached] of displayLists) {
+      if (completed <= 64) break;
+      if (!cached.loading && cached !== current) {
+        displayLists.delete(id);
+        completed--;
+      }
+    }
+  };
   const clearDisplayCache = () => {
     displayItems.clear();
     displayLists.clear();
+    displaySource.recent.clear();
   };
   let displayOpCount = doc.opCount();
-  const readDisplayItem = (item: unknown): unknown => {
-    if (readString(readField(item, 'type')) === 'subagent_task')
+  const readDisplayItem = (item: unknown, virtual = false): unknown => {
+    if (virtual && isContainer(item) && item.kind() === 'Map') {
+      // get() returns a fresh WASM wrapper. The projection retains only ids.
+      // Release these handles as we go rather than finalizing thousands at once.
+      try {
+        return displayItem(weakSource, item as LoroMap);
+      } finally {
+        item.free();
+      }
+    }
+    const type = readString(readField(item, 'type'));
+    if (type === 'subagent_task')
       return projectMap(item, {
         run: (run) => (run == null ? run : projectMap(run, { items: latestRunStep })),
       });
@@ -227,26 +491,102 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
     }
     return value;
   };
-  const readDisplayItems = (items: unknown): unknown[] => {
+  // Resolve ordinary items across WASM in small ranges. Never include a child
+  // transcript in a deep range read, even when it falls in the middle of a batch.
+  const fillDisplayList = async (
+    items: LoroList,
+    key: string,
+    entry: DisplayList,
+    next: unknown[]
+  ) => {
+    let started = performance.now();
+    for (let from = 0; from < next.length; from += DISPLAY_RANGE_SIZE) {
+      const end = Math.min(next.length, from + DISPLAY_RANGE_SIZE);
+      if (entry.virtual) {
+        for (let i = from; i < end; i++) next[i] = readDisplayItem(items.get(i), true);
+      } else {
+        let start = from;
+        const copy = (until: number) => {
+          if (until <= start) return;
+          const values = items.getRangeValue(start, until);
+          for (let i = 0; i < values.length; i++) next[start + i] = values[i];
+        };
+        for (let i = from; i < end; i++) {
+          const item = items.get(i);
+          if (readField(item, 'type') !== 'subagent_task') continue;
+          copy(i);
+          next[i] = readDisplayItem(item);
+          start = i + 1;
+        }
+        copy(end);
+      }
+      if (end < next.length && performance.now() - started >= DISPLAY_SLICE_MS) {
+        await yieldDisplay();
+        if (displayLists.get(key) !== entry) return;
+        if (doc.opCount() !== displayOpCount) {
+          clearDisplayCache();
+          return;
+        }
+        started = performance.now();
+      }
+    }
+  };
+  const readDisplayItems = (items: unknown, assistant: boolean): unknown[] | Promise<void> => {
     const key = isContainer(items) && items.kind() === 'List' ? items.id : undefined;
+    const length = readLength(items);
+    const large = key !== undefined && length > 128;
+    const virtual = large && assistant;
     const entry = key === undefined ? undefined : displayLists.get(key);
+    if (entry?.loading) return entry.loading;
     const previous = entry?.value.deref();
-    if (previous && entry && previous.length + entry.appended === readLength(items)) {
+    if (
+      previous &&
+      entry &&
+      entry.virtual === virtual &&
+      previous.length + entry.appended === length
+    ) {
       if (entry.dirty.size === 0 && entry.appended === 0) return previous;
       const next = previous.slice();
-      for (const index of entry.dirty) next[index] = readDisplayItem(listValueAt(items, index));
+      let unchanged = previous.length;
+      for (const index of entry.dirty) {
+        unchanged = Math.min(unchanged, index);
+        next[index] = readDisplayItem(listValueAt(items, index), virtual);
+      }
+      if (virtual)
+        displayRevisions.set(next, { previous: entry.value, unchanged, changed: [...entry.dirty] });
       entry.dirty.clear();
       entry.appended = 0;
       entry.value = new WeakRef(next);
       return next;
     }
-    const next = Array.from({ length: readLength(items) }, (_, index) =>
-      readDisplayItem(listValueAt(items, index))
-    );
+    const next = large
+      ? new Array<unknown>(length)
+      : Array.from({ length }, (_, index) => readDisplayItem(listValueAt(items, index)));
     if (key !== undefined) {
-      if (!displayLists.has(key) && displayLists.size >= 64)
-        displayLists.delete(displayLists.keys().next().value!);
-      displayLists.set(key, { value: new WeakRef(next), dirty: new Set(), appended: 0 });
+      if (virtual) displayRevisions.set(next, { unchanged: 0 });
+      const fresh: DisplayList = {
+        virtual,
+        value: new WeakRef(next),
+        dirty: new Set(),
+        appended: 0,
+      };
+      displayLists.set(key, fresh);
+      if (large) {
+        // Register before yielding so streaming edits use the same dirty-index
+        // tracking as warm reads. A structural edit invalidates the whole entry.
+        fresh.loading = fillDisplayList(items as LoroList, key, fresh, next).then(
+          () => {
+            fresh.loading = undefined;
+            trimDisplayLists(fresh);
+          },
+          (error) => {
+            if (displayLists.get(key) === fresh) displayLists.delete(key);
+            throw error;
+          }
+        );
+        return fresh.loading;
+      }
+      trimDisplayLists(fresh);
     }
     return next;
   };
@@ -546,8 +886,12 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       // Container identity survives moves; positional child paths may not.
       let changed = doc.getContainerById(event.target);
       while (changed) {
+        // Detach the old snapshot without mutating a value already read by a mounted row.
+        displaySource.recent.delete(changed.id);
         displayItems.delete(changed.id);
-        changed = changed.parent();
+        const parent = changed.parent();
+        changed.free();
+        changed = parent;
       }
       if (event.path.length === 3 && event.path[2] === 'items' && event.diff.type === 'list') {
         const cached = displayLists.get(event.target);
@@ -719,7 +1063,8 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       const position = locate(turnId);
       return position === undefined ? { state: 'missing' } : readSlot(list, position);
     },
-    readTurnForDisplay(turnId: string): SessionTurnRead {
+    readTurnForDisplay(turnId: string): SessionTurnRead | Promise<SessionTurnRead> {
+      if (!displaySource.doc) return { state: 'missing' };
       // Pending writes must invalidate without committing the caller's transaction.
       const opCount = doc.opCount();
       if (opCount !== displayOpCount) {
@@ -728,7 +1073,14 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       }
       const position = locate(turnId);
       if (position === undefined) return { state: 'missing' };
-      const turn = displayTurn(list.get(position), readDisplayItems);
+      const value = list.get(position);
+      const items = readDisplayItems(
+        readField(value, 'items'),
+        readField(value, 'role') === 'assistant'
+      );
+      // Re-resolve identity, metadata and pending edits after every async read.
+      if (items instanceof Promise) return items.then(() => history.readTurnForDisplay(turnId));
+      const turn = displayTurn(value, items);
       return turn ? { state: 'ready', turn } : { state: 'invalid' };
     },
     readSubagentRun(
@@ -960,6 +1312,7 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
   };
 
   const dispose = () => {
+    displaySource.doc = undefined;
     unsubscribeIdentity();
     unsubscribeDirectoryRows();
     clearDisplayCache();

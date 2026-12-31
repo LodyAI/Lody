@@ -243,6 +243,7 @@ test('keeps nested Role editor focus contained and short-height scrolling above 
 
   const scroller = editor.locator('form > div').first();
   await expect.poll(() => scroller.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+  await expect.poll(() => scroller.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
   await scroller.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
   });
@@ -254,6 +255,36 @@ test('keeps nested Role editor focus contained and short-height scrolling above 
   await expect(editor).toBeHidden();
   await expect(settings).toBeVisible();
   await expect(edit).toBeFocused();
+});
+
+test('keeps Role editor header actions inside its scroll container without horizontal overflow', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 820, height: 760 });
+  await page.goto(
+    '/iframe.html?id=settings-agentroleform--configured&viewMode=story&globals=locale:en'
+  );
+  const dialog = page.getByRole('dialog', { name: 'New Agent Role', exact: true });
+  await expect(dialog).toBeVisible();
+  const scroller = dialog.locator('form > div').first();
+  const addMachine = dialog.getByRole('button', { name: 'Add machine', exact: true });
+  await expect(addMachine).toBeVisible();
+
+  const layout = await scroller.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return {
+      overflowX: style.overflowX,
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+      clientRight: el.getBoundingClientRect().left + el.clientWidth,
+    };
+  });
+  expect(layout.overflowX).toBe('hidden');
+  expect(layout.scrollWidth).toBeLessThanOrEqual(layout.clientWidth);
+
+  const buttonBox = await addMachine.boundingBox();
+  expect(buttonBox).not.toBeNull();
+  expect(buttonBox!.x + buttonBox!.width).toBeLessThanOrEqual(layout.clientRight);
 });
 
 test('fits translated header actions in a narrow dark settings panel', async ({ page }) => {

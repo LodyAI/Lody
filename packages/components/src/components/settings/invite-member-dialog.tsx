@@ -1,10 +1,10 @@
-import { useEffect, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CreditCard, Shield, User } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { getServerNow } from '@lody/shared';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
@@ -12,15 +12,23 @@ import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
 import { Select } from '@lody/ui/select';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { Dialog } from '@/ui/dialog';
 import { settingsSurface as surface } from './surface';
 import { discountBadgeValues, resolvePromoCampaignName } from './discount-badge-values';
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const styles = stylex.create({
   form: { display: 'flex', flexDirection: 'column', gap: space[4] },
   field: { display: 'flex', flexDirection: 'column', gap: space[1.5] },
   /** A note inside the dialog's form is the region rung: a fill, no edge. */
-  note: { margin: 0, fontSize: '12px', lineHeight: 1.5, color: colors.secondaryLabel },
+  note: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
   loading: { display: 'flex', alignItems: 'center', gap: space[2] },
   option: { display: 'flex', alignItems: 'center', gap: space[2] },
   optionIcon: { width: '14px', height: '14px', flexShrink: 0, color: colors.tertiaryLabel },
@@ -30,7 +38,8 @@ const styles = stylex.create({
     alignItems: 'baseline',
     justifyContent: 'space-between',
     gap: space[4],
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     color: colors.label,
   },
   amount: { fontVariantNumeric: 'tabular-nums' },
@@ -39,12 +48,21 @@ const styles = stylex.create({
   costNote: {
     margin: 0,
     marginTop: space[1],
-    fontSize: '12px',
-    lineHeight: 1.5,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
-  /** The renewal is a second fact in the same block: set apart by space, not a rule. */
-  renewal: { marginTop: space[2] },
+  billingAction: {
+    marginTop: space[2],
+  },
+  /** The renewal forecast is separated from the prorated charge lines by a hairline rule. */
+  renewal: {
+    marginTop: space[3],
+    paddingTop: space[2],
+    borderTopWidth: '0.5px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+  },
 });
 
 export type InviteMemberRole = 'member' | 'admin';
@@ -106,6 +124,8 @@ export function SeatAdmissionActions({
   );
 }
 
+export type InviteDraft = { email: string; role: InviteMemberRole };
+
 export interface InviteMemberDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -118,8 +138,12 @@ export interface InviteMemberDialogProps {
   hasAdminPermission?: boolean;
   /** `undefined` while loading; `null` when seat billing state is unavailable. */
   seatPreview?: SeatInvitePreview | null;
-  inviting?: boolean;
-  onInvite: (email: string, role: InviteMemberRole) => void | Promise<void>;
+  onRefreshSeatPreview?: () => void;
+  refreshingSeatPreview?: boolean;
+  /** An invitation that failed, to correct and send again. */
+  initial?: InviteDraft | null;
+  /** Sends in the background; the caller closes the dialog. */
+  onInvite: (email: string, role: InviteMemberRole) => void;
   onOpenBilling?: () => void;
 }
 
@@ -137,31 +161,55 @@ export function InviteMemberDialog({
   billingUiAvailable = true,
   hasAdminPermission = false,
   seatPreview,
-  inviting = false,
+  onRefreshSeatPreview,
+  refreshingSeatPreview = false,
+  initial = null,
   onInvite,
   onOpenBilling,
 }: InviteMemberDialogProps) {
   const { t } = useTranslation();
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<InviteMemberRole>('member');
+  const [emailTouched, setEmailTouched] = useState(false);
+  const [submitAttempted, setSubmitAttempted] = useState(false);
+  const emailInputRef = useRef<HTMLInputElement>(null);
 
   // Reopening the dialog must not resurrect the previous draft.
   useEffect(() => {
     if (!open) return;
-    setEmail('');
-    setRole('member');
-  }, [open]);
+    setEmail(initial?.email ?? '');
+    setRole(initial?.role ?? 'member');
+    setEmailTouched(false);
+    setSubmitAttempted(false);
+  }, [initial, open]);
+
+  const trimmedEmail = email.trim();
+  const emailInvalid = trimmedEmail.length > 0 && !EMAIL_PATTERN.test(trimmedEmail);
+  const showEmailError = emailInvalid && (emailTouched || submitAttempted);
 
   const submit = () => {
-    if (!email.trim() || inviting || !isSeatInvitePreviewReady(seatPreview)) return;
-    void onInvite(email, role);
+    if (!trimmedEmail || !isSeatInvitePreviewReady(seatPreview)) return;
+    if (emailInvalid) {
+      setSubmitAttempted(true);
+      emailInputRef.current?.focus();
+      return;
+    }
+    onInvite(trimmedEmail, role);
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key !== 'Enter') return;
+    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
     event.preventDefault();
     submit();
   };
+
+  const openBilling =
+    billingUiAvailable && onOpenBilling
+      ? () => {
+          onOpenChange(false);
+          onOpenBilling();
+        }
+      : undefined;
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -196,9 +244,13 @@ export function InviteMemberDialog({
             <div {...stylex.props(styles.field)}>
               <UiField.Label htmlFor="invite-email">{t('workspace.invite.email')}</UiField.Label>
               <Input
+                ref={emailInputRef}
                 id="invite-email"
                 value={email}
                 onChange={(event) => setEmail(event.target.value)}
+                onBlur={() => {
+                  if (email.trim().length > 0) setEmailTouched(true);
+                }}
                 onKeyDown={handleKeyDown}
                 placeholder={t('workspace.invite.emailPlaceholder')}
                 type="email"
@@ -206,7 +258,14 @@ export function InviteMemberDialog({
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
+                aria-invalid={showEmailError || undefined}
+                aria-describedby={showEmailError ? 'invite-email-error' : undefined}
               />
+              {showEmailError ? (
+                <UiField.Error id="invite-email-error" role="alert">
+                  {t('workspace.invite.invalidEmail')}
+                </UiField.Error>
+              ) : null}
             </div>
 
             <div {...stylex.props(styles.field)}>
@@ -248,31 +307,21 @@ export function InviteMemberDialog({
 
             <SeatCostNotice
               preview={seatPreview}
-              onOpenBilling={billingUiAvailable ? onOpenBilling : undefined}
+              onOpenBilling={openBilling}
+              onRefresh={onRefreshSeatPreview}
+              refreshing={refreshingSeatPreview}
             />
           </div>
         )}
 
         <Dialog.Footer>
-          <Button
-            variant="secondary"
-            size="small"
-            onClick={() => onOpenChange(false)}
-            disabled={inviting}
-          >
+          <Button variant="secondary" size="small" onClick={() => onOpenChange(false)}>
             {memberLimitReached ? t('common.close') : t('common.cancel')}
           </Button>
           {memberLimitReached ? (
             hasAdminPermission &&
-            billingUiAvailable &&
-            onOpenBilling && (
-              <Button
-                size="small"
-                onClick={() => {
-                  onOpenChange(false);
-                  onOpenBilling();
-                }}
-              >
+            openBilling && (
+              <Button size="small" onClick={openBilling}>
                 <CreditCard {...stylex.props(styles.icon)} />
                 {t('workspace.invite.upgradeButton')}
               </Button>
@@ -281,10 +330,9 @@ export function InviteMemberDialog({
             <Button
               size="small"
               onClick={submit}
-              disabled={!email.trim() || inviting || !isSeatInvitePreviewReady(seatPreview)}
+              disabled={!trimmedEmail || !isSeatInvitePreviewReady(seatPreview)}
             >
-              {inviting && <Spinner size="small" />}
-              {inviting ? t('common.inviting') : t('common.invite')}
+              {t('common.invite')}
             </Button>
           )}
         </Dialog.Footer>
@@ -297,27 +345,57 @@ export function InviteMemberDialog({
 export function SeatCostNotice({
   preview,
   onOpenBilling,
+  onRefresh,
+  refreshing = false,
   mode = 'invite',
 }: {
   preview?: SeatInvitePreview | null;
   onOpenBilling?: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
   mode?: 'invite' | 'approve';
 }) {
   const { t, i18n } = useTranslation();
+  const locale = toIntlLocaleOrEn(i18n?.resolvedLanguage ?? i18n?.language);
   const [, refreshPromoBoundary] = useState(0);
   useReferralPolicyRefresh(
     preview?.status === 'billed' ? preview.promoEndsAt : undefined,
     refreshPromoBoundary
   );
   const formatDate = (value: number) =>
-    new Intl.DateTimeFormat(i18n.language.replace('_', '-'), { dateStyle: 'medium' }).format(value);
+    new Intl.DateTimeFormat(locale, { dateStyle: 'medium' }).format(value);
 
-  if (preview === null)
+  const renderUnavailable = () => {
+    if (refreshing) {
+      return (
+        <div {...stylex.props(surface.formBlock, styles.note, styles.loading)}>
+          <Spinner size="small" />
+          {t('workspace.invite.seat.loading')}
+        </div>
+      );
+    }
+    if (!onRefresh) {
+      return (
+        <p role="status" {...stylex.props(surface.formBlock, styles.note)}>
+          {t('workspace.invite.seat.unavailable')}
+        </p>
+      );
+    }
     return (
-      <p role="status" {...stylex.props(surface.formBlock, styles.note)}>
-        {t('workspace.invite.seat.unavailable')}
-      </p>
+      <div {...stylex.props(surface.formBlock)}>
+        <p role="status" {...stylex.props(styles.note)}>
+          {t('workspace.invite.seat.unavailable')}
+        </p>
+        <div {...stylex.props(styles.billingAction)}>
+          <Button variant="secondary" size="small" onClick={onRefresh}>
+            {t('common.refresh')}
+          </Button>
+        </div>
+      </div>
     );
+  };
+
+  if (preview === null) return renderUnavailable();
 
   if (preview === undefined) {
     return (
@@ -342,16 +420,12 @@ export function SeatCostNotice({
   }
 
   const formatAmount = (amount: number) =>
-    new Intl.NumberFormat(undefined, {
+    new Intl.NumberFormat(locale, {
       style: 'currency',
       currency: preview.currency ?? 'usd',
+      currencyDisplay: 'narrowSymbol',
     }).format(amount / 100);
-  if (preview.proratedAmount === null)
-    return (
-      <p role="status" {...stylex.props(surface.formBlock, styles.note)}>
-        {t('workspace.invite.seat.unavailable')}
-      </p>
-    );
+  if (preview.proratedAmount === null) return renderUnavailable();
   const yearly = preview.interval === 'year';
   const promoExpired = preview.promoEndsAt != null && getServerNow() >= preview.promoEndsAt;
   const effectiveProratedAmount =
@@ -360,7 +434,7 @@ export function SeatCostNotice({
       : preview.proratedAmount;
   const promoPercent = promoExpired ? 0 : (preview.promoDiscountPercent ?? 0);
   const customPromoName =
-    promoPercent > 0 ? resolvePromoCampaignName(preview.promoName, i18n.language) : null;
+    promoPercent > 0 ? resolvePromoCampaignName(preview.promoName, i18n?.language) : null;
   const showRegularProrated =
     promoPercent > 0 &&
     preview.regularProratedAmount != null &&
@@ -407,9 +481,11 @@ export function SeatCostNotice({
         </p>
       )}
       {preview.paymentAction && onOpenBilling && (
-        <Button variant="secondary" size="small" onClick={onOpenBilling}>
-          {t('workspace.invite.seat.manageBilling')}
-        </Button>
+        <div {...stylex.props(styles.billingAction)}>
+          <Button variant="secondary" size="small" onClick={onOpenBilling}>
+            {t('workspace.invite.seat.manageBilling')}
+          </Button>
+        </div>
       )}
       {!paymentBlocked && (
         <>
@@ -426,28 +502,40 @@ export function SeatCostNotice({
               )}
             </p>
           ) : null}
-          {mode === 'invite' && (
-            <p {...stylex.props(styles.costNote)}>{t('workspace.invite.seat.acceptanceNote')}</p>
-          )}
-          {preview.currentPeriodEnd !== null && (
+          {preview.invoiceAt != null && preview.currentPeriodEnd != null ? (
             <p {...stylex.props(styles.costNote)}>
-              {t('workspace.invite.seat.serviceThrough', {
-                date: formatDate(preview.currentPeriodEnd),
-              })}
+              {t(
+                yearly
+                  ? mode === 'invite'
+                    ? 'workspace.invite.seat.summaryInviteYear'
+                    : 'workspace.invite.seat.summaryApproveYear'
+                  : mode === 'invite'
+                    ? 'workspace.invite.seat.summaryInviteMonth'
+                    : 'workspace.invite.seat.summaryApproveMonth',
+                {
+                  endDate: formatDate(preview.currentPeriodEnd),
+                  invoiceDate: formatDate(preview.invoiceAt),
+                }
+              )}
             </p>
+          ) : (
+            <>
+              {mode === 'invite' && (
+                <p {...stylex.props(styles.costNote)}>
+                  {t('workspace.invite.seat.acceptanceNote')}
+                </p>
+              )}
+              <p {...stylex.props(styles.costNote)}>
+                {yearly
+                  ? t('workspace.invite.seat.chargeNoteYear')
+                  : t('workspace.invite.seat.chargeNoteMonth')}
+              </p>
+            </>
           )}
-          {preview.invoiceAt != null && (
-            <p {...stylex.props(styles.costNote)}>
-              {t('workspace.invite.seat.collectionDate', { date: formatDate(preview.invoiceAt) })}
-            </p>
-          )}
-          <p {...stylex.props(styles.costNote)}>
-            {yearly
-              ? t('workspace.invite.seat.chargeNoteYear')
-              : t('workspace.invite.seat.chargeNoteMonth')}
-          </p>
           {preview.nextRenewalAmount === null && (
-            <p {...stylex.props(styles.costNote)}>{t('workspace.invite.seat.renewalUnknown')}</p>
+            <p {...stylex.props(styles.costNote, styles.renewal)}>
+              {t('workspace.invite.seat.renewalUnknown')}
+            </p>
           )}
           {preview.currentPeriodEnd !== null && preview.nextRenewalAmount !== null && (
             <p {...stylex.props(styles.costNote, styles.renewal)}>

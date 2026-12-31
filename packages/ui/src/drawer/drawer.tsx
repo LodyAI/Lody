@@ -27,6 +27,7 @@ import {
   type DrawerSide,
 } from '../dialog/surface';
 import { appendClassName } from '../internal/class-name';
+import { useUiLabels } from '../labels/labels';
 import { CrossGlyph } from '../internal/glyphs';
 import {
   useModalContainer,
@@ -76,7 +77,7 @@ export interface DrawerContentProps extends Omit<PopupBaseProps, 'className' | '
   inset?: boolean;
   /** The cross in the panel's corner. */
   closeButton?: boolean;
-  /** What a screen reader calls that cross. */
+  /** What a screen reader calls that cross; defaults to the host's `UiLabelsProvider` word. */
   closeLabel?: string;
 }
 
@@ -132,7 +133,7 @@ export const DrawerContent = forwardRef<HTMLDivElement, DrawerContentProps>(func
     backdropContent,
     backdropClassName,
     closeButton = true,
-    closeLabel = 'Close',
+    closeLabel: explicitCloseLabel,
     side = 'end',
     inset = false,
     ...rest
@@ -142,6 +143,8 @@ export const DrawerContent = forwardRef<HTMLDivElement, DrawerContentProps>(func
   const modalContainer = useModalContainer();
   const { ref: panelRef, container: panel } = usePanelContainer<HTMLDivElement>(ref);
   const palette = useForcedThemeClassNames();
+  const uiLabels = useUiLabels();
+  const closeLabel = explicitCloseLabel ?? uiLabels.close;
   // Same suppression as the dialog backdrop: a drawer nested inside a modal
   // still needs its veil over the panel it was opened from.
   const nested = useModalDepth() > 0;

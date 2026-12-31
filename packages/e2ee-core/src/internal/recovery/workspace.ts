@@ -1014,13 +1014,22 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
   });
   /** Abandon a replacement: revoke this vault's own R, known only to the device that
    * admitted it. Its journaled admission names the R, so this needs no V. The older R
-   * is untouched. */
+   * is untouched. Without that journal entry nothing is revoked: `unconfirmed` says the
+   * ledger still holds a recovery device that this device cannot tell apart. */
   const revokeOwnRecoveryDevice = Effect.fnUntraced(function* () {
     const progress = (yield* load()).value;
     let target = progress?.recoveryDevice;
     if (!target) {
       const record = progress?.record;
-      if (!record) return { outcome: 'Committed' as const };
+      if (!record) {
+        const remains = [...(yield* current()).inspectState().devices.values()].some(
+          (device) => device.kind === 'recovery' && device.membershipId.equals(membership)
+        );
+        return {
+          outcome: 'Committed' as const,
+          ...(remains ? { unconfirmed: true as const } : {}),
+        };
+      }
       const body = (yield* Effect.fromResult(decodeRecord(record))).body;
       if (body.type !== 'ordinary' || body.operation.type !== 'admitDevice')
         return yield* vaultError('authentication');
