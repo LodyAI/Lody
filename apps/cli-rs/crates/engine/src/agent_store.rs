@@ -1332,7 +1332,7 @@ impl LoroEngineHub {
                 }
             }
         };
-        let _ = self.publish_agent_store_through_breaker(ws, &room, mid, store)?;
+        drop(self.publish_agent_store_through_breaker(ws, &room, mid, store)?);
         if !published_capabilities.is_empty() {
             self.publish_machine_protocol_capabilities(ws, mid, published_capabilities)?;
         }
