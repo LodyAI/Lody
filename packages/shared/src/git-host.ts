@@ -592,6 +592,7 @@ export type GitHostMrDetailsPayload = {
   reviews: GitHubReview[];
   issueComments: GitHubIssueComment[];
   checkRuns: GitHubCheckRunsSummary;
+  mergeQueueCheckRuns?: GitHubCheckRunsSummary | null;
   environments?: GitHostEnvironmentDeployment[];
   approvedByViewer?: boolean;
   approvalsCount?: number;

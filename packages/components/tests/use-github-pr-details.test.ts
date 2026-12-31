@@ -10,6 +10,7 @@ import {
   sessionPrMergeStatusesAtom,
 } from '../src/atoms/session-pr-merge-status';
 import {
+  GitHubAuthError,
   GitHubMergeError,
   GitHubRateLimitError,
   type GitHubCheckRunsSummary,
@@ -909,6 +910,80 @@ describe('useGitHubPrDetails target isolation', () => {
       enabled: true,
       inQueue: true,
     });
+  });
+
+  it('fetches merge queue check runs with 401 retry and clears stale checks on queue SHA change', async () => {
+    const mqRun = (total: number): GitHubCheckRunsSummary => ({
+      ...EMPTY_CHECK_RUNS,
+      status: 'completed',
+      conclusion: 'failure',
+      total,
+    });
+    const mqPr = (mqSha: string) =>
+      createPullRequest(7, {
+        headSha: 'head-sha-7',
+        mergeQueue: {
+          enabled: true,
+          inQueue: true,
+          mergeMethod: 'squash',
+          entry: { id: 'mq-7', position: 1, state: 'AWAITING_CHECKS', headCommitSha: mqSha },
+        },
+      });
+    githubTokenMockModule.withGitHubTokenRetry.mockImplementation(async (_ws, _repo, run) => {
+      try {
+        return await run('stale');
+      } catch (err) {
+        if (err instanceof GitHubAuthError) return run('fresh');
+        throw err;
+      }
+    });
+    githubMocks.githubFetchPullRequestDetails.mockResolvedValue(mqPr('mq-sha-7'));
+    const staleRefresh = createDeferred<GitHubCheckRunsSummary>();
+    const staleStarted = createDeferred<void>();
+    const nextMqChecks = createDeferred<GitHubCheckRunsSummary>();
+    let delayMq7 = false;
+    githubMocks.githubFetchCheckRuns.mockImplementation(
+      async (token: string, _repo: string, ref: string) => {
+        if (ref === 'mq-sha-7' && token === 'stale') throw new GitHubAuthError('expired');
+        if (ref === 'mq-sha-7' && delayMq7) {
+          staleStarted.resolve();
+          return staleRefresh.promise;
+        }
+        if (ref === 'mq-sha-7') return mqRun(99);
+        if (ref === 'mq-sha-8') return nextMqChecks.promise;
+        return { ...EMPTY_CHECK_RUNS, status: 'completed', conclusion: 'success', total: 1 };
+      }
+    );
+    await renderHook({ workspaceId: 'workspace-1', repoFullName: 'loro-dev/lody', prNumber: 7 });
+    await waitForResult(
+      (r) => r.state === 'ready' && !r.isRevalidating && r.data?.mergeQueueCheckRuns?.total === 99
+    );
+    expect(currentResult?.data?.checkRuns.conclusion).toBe('success');
+
+    delayMq7 = true;
+    let lateRefreshPromise: Promise<GitHubPrDetailsData | null> | undefined;
+    let refreshPromise: Promise<GitHubPrDetailsData | null> | undefined;
+    await act(async () => {
+      lateRefreshPromise = currentResult?.refreshCheckRuns();
+      await staleStarted.promise;
+    });
+    githubMocks.githubFetchPullRequestDetails.mockResolvedValue(mqPr('mq-sha-8'));
+    await act(async () => {
+      refreshPromise = currentResult?.refresh();
+    });
+    await waitForResult((r) => r.data?.pullRequest.mergeQueue?.entry?.headCommitSha === 'mq-sha-8');
+    expect(currentResult?.data?.mergeQueueCheckRuns).toBeNull();
+    await act(async () => {
+      staleRefresh.resolve(mqRun(99));
+      await lateRefreshPromise;
+    });
+    expect(currentResult?.data?.pullRequest.mergeQueue?.entry?.headCommitSha).toBe('mq-sha-8');
+    expect(currentResult?.data?.mergeQueueCheckRuns).toBeNull();
+    await act(async () => {
+      nextMqChecks.resolve(mqRun(100));
+      await refreshPromise;
+    });
+    expect(currentResult?.data?.mergeQueueCheckRuns?.total).toBe(100);
   });
 
   it('sets optimistic queued session merge status on enqueue and clears it on dequeue', async () => {

@@ -1,6 +1,7 @@
 import { parseWorkflowRuns, type WorkflowRunObservation } from './workflow-runs';
 import { Effect, Semaphore, Result, Schema } from 'effect';
 import {
+  classifyGitHubMergeQueueRemoval,
   getServerNow,
   type PrStatus,
   type SessionPullRequestCiState,
@@ -186,58 +187,6 @@ function parseResetAtMs(resetAt: string): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-const NON_FAILURE_REMOVAL_REASONS: ReadonlySet<string> = new Set([
-  'merged',
-  'already_merged',
-  'manual',
-  'dequeued',
-  'removed_by_user',
-  'closed',
-  'converted_to_draft',
-  'head_ref_updated',
-  'head_ref_deleted',
-  'base_ref_changed',
-  'reviews_changed',
-  'review_required',
-  'missing_approvals',
-  'branch_protection',
-  'stack_out_of_order',
-  'stack_invalidated',
-]);
-
-function classifyMergeQueueRemoval(
-  reason: string | null | undefined,
-  beforeCommitRollup: SessionPullRequestCiState | null,
-  baseMergeState: SessionPullRequestMergeState | null
-): 'failed_checks' | 'conflicts' | null {
-  const normalized = reason?.trim().toLowerCase() ?? '';
-  if (NON_FAILURE_REMOVAL_REASONS.has(normalized)) return null;
-  if (normalized === 'invalid_merge_commit' || normalized.includes('conflict')) return 'conflicts';
-  if (normalized === 'unmergeable') {
-    return baseMergeState === 'b' || baseMergeState === 'h' ? null : 'failed_checks';
-  }
-  if (
-    normalized === 'ci_failed' ||
-    normalized.includes('ci_fail') ||
-    normalized.includes('ci_error') ||
-    normalized.includes('failed_check') ||
-    normalized.includes('check_fail') ||
-    normalized.includes('checks_fail') ||
-    normalized.includes('required_status_checks') ||
-    normalized.includes('build_fail') ||
-    normalized === 'timeout' ||
-    normalized.includes('timed_out') ||
-    normalized.includes('timeout') ||
-    normalized === 'failed_to_merge' ||
-    normalized === 'merge_failed' ||
-    beforeCommitRollup === 'f' ||
-    beforeCommitRollup === 'e'
-  ) {
-    return 'failed_checks';
-  }
-  return null;
-}
-
 function resolveMergeQueueProjection(
   node: Schema.Schema.Type<typeof PullRequestNodeSchema>,
   status: PrStatus,
@@ -270,7 +219,18 @@ function resolveMergeQueueProjection(
         mergeQueueFailure: commitSha ? { commitSha } : {},
       };
     }
-    return { ciState: baseCiState, mergeState: baseMergeState, queuedForMerge: true };
+    if (mqRollup === 'p' || mqRollup === 'x' || mqState === 'AWAITING_CHECKS') {
+      return {
+        ciState: mqRollup === 'x' ? 'x' : 'p',
+        mergeState: baseMergeState,
+        queuedForMerge: true,
+      };
+    }
+    return {
+      ciState: mqRollup === 's' ? 's' : baseCiState,
+      mergeState: baseMergeState,
+      queuedForMerge: true,
+    };
   }
 
   const timelineNodes = node.timelineItems?.nodes ?? [];
@@ -280,7 +240,7 @@ function resolveMergeQueueProjection(
       latestEvent.beforeCommit?.statusCheckRollup?.state
     );
     const normalizedReason = latestEvent.reason?.trim().toLowerCase() ?? '';
-    const classification = classifyMergeQueueRemoval(
+    const classification = classifyGitHubMergeQueueRemoval(
       latestEvent.reason,
       beforeRollup,
       baseMergeState

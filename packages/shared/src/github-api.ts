@@ -2391,6 +2391,85 @@ const MERGE_QUEUE_ENTRY_STATES = new Set<GitHubMergeQueueEntryState>([
   'LOCKED',
 ]);
 
+const MERGE_QUEUE_NON_FAILURE_REMOVAL_REASONS = new Set([
+  'merged',
+  'already_merged',
+  'manual',
+  'dequeued',
+  'removed_by_user',
+  'closed',
+  'converted_to_draft',
+  'head_ref_updated',
+  'head_ref_deleted',
+  'base_ref_changed',
+  'reviews_changed',
+  'review_required',
+  'missing_approvals',
+  'branch_protection',
+  'stack_out_of_order',
+  'stack_invalidated',
+]);
+
+const MERGE_QUEUE_FAILURE_REASONS = new Set([
+  'ci_failed',
+  'timeout',
+  'failed_to_merge',
+  'merge_failed',
+]);
+const MERGE_QUEUE_FAILURE_SUBSTRINGS = [
+  'ci_fail',
+  'ci_error',
+  'failed_check',
+  'check_fail',
+  'checks_fail',
+  'required_status_checks',
+  'build_fail',
+  'timed_out',
+  'timeout',
+];
+
+export function classifyGitHubMergeQueueRemoval(
+  reason: string | null | undefined,
+  beforeCommitRollup: SessionPullRequestCiState | null,
+  baseMergeState: SessionPullRequestMergeState | null
+): 'failed_checks' | 'conflicts' | null {
+  const normalized = reason?.trim().toLowerCase() ?? '';
+  if (MERGE_QUEUE_NON_FAILURE_REMOVAL_REASONS.has(normalized)) return null;
+  if (normalized === 'invalid_merge_commit' || normalized.includes('conflict')) return 'conflicts';
+  if (normalized === 'unmergeable') {
+    return baseMergeState === 'b' || baseMergeState === 'h' ? null : 'failed_checks';
+  }
+  if (
+    MERGE_QUEUE_FAILURE_REASONS.has(normalized) ||
+    MERGE_QUEUE_FAILURE_SUBSTRINGS.some((s) => normalized.includes(s)) ||
+    beforeCommitRollup === 'f' ||
+    beforeCommitRollup === 'e'
+  ) {
+    return 'failed_checks';
+  }
+  return null;
+}
+
+const COMPACT_MERGE_STATE: Partial<Record<GitHubMergeableState, SessionPullRequestMergeState>> = {
+  blocked: 'b',
+  behind: 'h',
+  dirty: 'd',
+  clean: 'c',
+  unstable: 'u',
+  has_hooks: 'u',
+};
+
+export function resolveGitHubMergeQueueCheckRef(
+  pr: Pick<GitHubPullRequestDetails, 'headSha' | 'mergeQueue'> | null | undefined
+): string | null {
+  const mq = pr?.mergeQueue;
+  if (!mq) return null;
+  const candidate = mq.inQueue
+    ? mq.entry?.headCommitSha?.trim()
+    : mq.recentFailure?.commitSha?.trim();
+  return candidate && candidate !== pr.headSha?.trim() ? candidate : null;
+}
+
 function normalizeMergeQueueEntryState(
   value: string | null | undefined
 ): GitHubMergeQueueEntryState | null {
@@ -2596,10 +2675,34 @@ const GithubPullRequestMergeQueueGraphQlSchema = z
                     id: z.string(),
                     position: z.number().nullable().optional(),
                     state: z.string().nullable().optional(),
+                    headCommit: z.object({ oid: z.string().nullish() }).nullish(),
                   })
                   .passthrough()
                   .nullable()
                   .optional(),
+                timelineItems: z
+                  .object({
+                    nodes: z
+                      .array(
+                        z
+                          .object({
+                            __typename: z.string().optional(),
+                            reason: z.string().nullish(),
+                            beforeCommit: z
+                              .object({
+                                oid: z.string().nullish(),
+                                statusCheckRollup: z
+                                  .object({ state: z.string().nullish() })
+                                  .nullish(),
+                              })
+                              .nullish(),
+                          })
+                          .passthrough()
+                          .nullable()
+                      )
+                      .optional(),
+                  })
+                  .nullish(),
                 autoMergeRequest: z
                   .object({
                     enabledAt: z.string().nullable().optional(),
@@ -2631,6 +2734,7 @@ async function fetchPullRequestMergeQueueMetadata(
   repoFullName: string,
   prNumber: number,
   baseRef: string,
+  mergeableState?: GitHubMergeableState,
   options?: GitHubReadRequestOptions
 ): Promise<{
   mergeQueue: GitHubMergeQueueState;
@@ -2648,7 +2752,10 @@ async function fetchPullRequestMergeQueueMetadata(
       mergeQueue(branch: $baseRef) { id configuration { mergeMethod } }
       pullRequest(number: $number) {
         isInMergeQueue
-        mergeQueueEntry { id position state }
+        mergeQueueEntry { id position state headCommit { oid } }
+        timelineItems(last: 1, itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+          nodes { __typename ... on RemovedFromMergeQueueEvent { reason beforeCommit { oid statusCheckRollup { state } } } }
+        }
         autoMergeRequest { enabledAt mergeMethod }
         viewerCanEnableAutoMerge
         viewerCanDisableAutoMerge
@@ -2669,19 +2776,46 @@ async function fetchPullRequestMergeQueueMetadata(
   const repo = parsed.data.data?.repository;
   const pr = repo?.pullRequest;
   if (!repo || !pr) return null;
+  const headCommitSha = pr.mergeQueueEntry?.headCommit?.oid?.trim() || null;
   const entry = pr.mergeQueueEntry
     ? {
         id: pr.mergeQueueEntry.id,
         position: pr.mergeQueueEntry.position ?? null,
         state: normalizeMergeQueueEntryState(pr.mergeQueueEntry.state),
+        ...(headCommitSha ? { headCommitSha } : {}),
       }
     : null;
   const inQueue = Boolean(pr.isInMergeQueue || entry);
+  const latestEvent = !inQueue ? pr.timelineItems?.nodes?.at(-1) : undefined;
+  let recentFailure: GitHubMergeQueueState['recentFailure'] = null;
+  if (latestEvent?.__typename === 'RemovedFromMergeQueueEvent') {
+    const beforeRollup = mapGraphQlRollupCiState(
+      latestEvent.beforeCommit?.statusCheckRollup?.state
+    );
+    const classification = classifyGitHubMergeQueueRemoval(
+      latestEvent.reason,
+      beforeRollup,
+      mergeableState ? (COMPACT_MERGE_STATE[mergeableState] ?? null) : null
+    );
+    if (classification === 'failed_checks') {
+      const normalizedReason = latestEvent.reason?.trim().toLowerCase() ?? '';
+      recentFailure = {
+        commitSha: latestEvent.beforeCommit?.oid?.trim() || null,
+        reason:
+          normalizedReason &&
+          normalizedReason !== 'failed_checks' &&
+          normalizedReason !== 'ci_failed'
+            ? normalizedReason
+            : null,
+      };
+    }
+  }
   const mergeQueue: GitHubMergeQueueState = {
     enabled: Boolean(repo.mergeQueue) || inQueue,
     inQueue,
     mergeMethod: normalizeMergeMethod(repo.mergeQueue?.configuration?.mergeMethod),
     entry,
+    ...(recentFailure ? { recentFailure } : {}),
   };
   const autoMerge: GitHubAutoMergeState = {
     enabled: Boolean(pr.autoMergeRequest),
@@ -2723,6 +2857,7 @@ export async function githubFetchPullRequestDetails(
         repoFullName,
         prNumber,
         details.baseRef,
+        details.mergeableState,
         options
       );
       if (queueMeta) {

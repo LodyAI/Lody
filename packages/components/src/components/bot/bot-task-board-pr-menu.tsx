@@ -6,7 +6,7 @@ import { Spinner } from '@lody/ui/spinner';
 import {
   getSessionPullRequestLegacyFields,
   type GitHubMergeMethod,
-  type PrStatus,
+  type PrDisplayStatus,
   type SessionPullRequestView,
 } from '@lody/shared';
 import { usePlatformCapability } from '@lody/platform/react';
@@ -42,7 +42,7 @@ import {
   runPullRequestMergeAction,
   runPullRequestSetStateAction,
 } from '@/lib/github-pr-actions';
-import { derivePrStatusFromDetails, resolveMergeKind } from '@/lib/github-pr-details-state';
+import { derivePrDisplayStatusFromDetails, resolveMergeKind } from '@/lib/github-pr-details-state';
 import { openExternalUrl } from '@/lib/native-browser';
 import { usePostHog } from '@/lib/posthog-context';
 import { Menu } from '@/ui/menu';
@@ -74,6 +74,7 @@ const styles = stylex.create({
   prNumber: { fontWeight: 500 },
   prStatus: { fontWeight: 500 },
   prOpen: { color: themeColors.githubOpen },
+  prQueued: { color: themeColors.githubQueued },
   prMerged: { color: themeColors.githubMerged },
   prClosed: { color: themeColors.githubClosed },
   prDraft: { color: themeColors.githubDraft },
@@ -128,7 +129,9 @@ export function BotTaskBoardPrMenu({
     details.isMarkingReady ||
     details.isDeletingBranch;
 
-  const effectiveStatus: PrStatus = livePr ? derivePrStatusFromDetails(livePr) : pr.status;
+  const effectiveStatus: PrDisplayStatus = livePr
+    ? derivePrDisplayStatusFromDetails(livePr)
+    : pr.displayStatus;
   const ciState = pr.ci ?? pr.state?.s ?? null;
   const mergeState = pr.merge ?? pr.state?.m ?? null;
 
@@ -138,11 +141,13 @@ export function BotTaskBoardPrMenu({
     : pr.readiness === 'y' && pr.status !== 'merged' && pr.status !== 'closed';
 
   const statusMeta = resolveGitHostPresentationFromUrl(pr.url).getStatusVisual(effectiveStatus);
-  const isLiveOpen = effectiveStatus === 'open' || effectiveStatus === 'draft';
+  const isLiveOpen =
+    effectiveStatus === 'open' || effectiveStatus === 'draft' || effectiveStatus === 'queued';
+  const isQueued = effectiveStatus === 'queued' || mergeKind === 'queued';
   const hasConflict = isLiveOpen && (mergeKind === 'conflict' || mergeState === 'd');
   const ciFailing = isLiveOpen && (ciState === 'f' || ciState === 'e');
   const ciPending = isLiveOpen && ciState === 'p';
-  const statusText = hasConflict
+  const baseStatusText = hasConflict
     ? t('bot.board.prConflictShort', 'Conflict')
     : ciFailing
       ? t('bot.board.ciFailShort', 'CI failed')
@@ -151,7 +156,11 @@ export function BotTaskBoardPrMenu({
         : ciPending
           ? t('bot.board.ciPendingShort', 'CI running')
           : t(statusMeta.labelKey, statusMeta.labelFallback);
-  const statusTone =
+  const statusText =
+    !hasConflict && !ciFailing && isQueued
+      ? t(statusMeta.labelKey, statusMeta.labelFallback)
+      : baseStatusText;
+  const baseStatusTone =
     hasConflict || ciFailing
       ? styles.prFailing
       : isMergeable
@@ -165,6 +174,7 @@ export function BotTaskBoardPrMenu({
               : effectiveStatus === 'draft'
                 ? styles.prDraft
                 : styles.prOpen;
+  const statusTone = !hasConflict && !ciFailing && isQueued ? styles.prQueued : baseStatusTone;
   const repoShortName = repoFullName.split('/')[1]?.trim() || repoFullName;
   const baseNumberLabel = prNumber !== null ? `#${prNumber}` : 'PR';
   const numberLabel =
@@ -240,7 +250,7 @@ export function BotTaskBoardPrMenu({
   );
   const canMerge = Boolean(details.canWrite && livePr && mergeKind === 'ready' && !livePr.stack);
   const canMarkReady = Boolean(details.canWrite && livePr && mergeKind === 'draft');
-  const blockedNotice =
+  const baseBlockedNotice =
     livePr && details.canWrite
       ? mergeKind === 'conflict'
         ? t('sessions.prTab.verdictConflict', 'Conflicts with the base branch')
@@ -249,6 +259,21 @@ export function BotTaskBoardPrMenu({
           : mergeKind === 'checking'
             ? t('sessions.prTab.mergeChecking', 'Checking if the branch can be merged…')
             : null
+      : null;
+  const blockedNotice =
+    livePr && details.canWrite
+      ? (baseBlockedNotice ??
+        (mergeKind === 'queued'
+          ? livePr.mergeQueue?.entry?.position != null
+            ? t('sessions.prTab.verdictQueuedPosition', 'Queued to merge (#{{position}})', {
+                position: livePr.mergeQueue.entry.position,
+              })
+            : t('sessions.prTab.verdictQueued', 'Queued to merge')
+          : mergeKind === 'auto-merge'
+            ? livePr.mergeQueue?.enabled
+              ? t('sessions.prTab.verdictAutoMerge', 'Will merge when ready')
+              : t('sessions.prTab.verdictAutoMergeStandard', 'Auto-merge enabled')
+            : null))
       : null;
 
   const isLoadingInitial =

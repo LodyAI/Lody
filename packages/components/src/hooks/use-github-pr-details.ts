@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useAtomValue, useStore } from 'jotai';
 import {
   getServerNow,
+  GitHubAuthError,
   GitHubPermissionError,
   GitHubRateLimitError,
   githubBranchExists,
@@ -20,6 +21,7 @@ import {
   githubMergePullRequest,
   githubSetPullRequestState,
   isGitHubAutoMergeCleanStatusError,
+  resolveGitHubMergeQueueCheckRef,
   type GitHostEnvironmentDeployment,
   type GitHubCheckRunsSummary,
   type GitHubIssueComment,
@@ -90,6 +92,7 @@ export interface GitHubPrDetailsData {
   reviews: GitHubReview[];
   issueComments: GitHubIssueComment[];
   checkRuns: GitHubCheckRunsSummary;
+  mergeQueueCheckRuns?: GitHubCheckRunsSummary | null;
   environments?: GitHostEnvironmentDeployment[];
 }
 
@@ -286,6 +289,8 @@ function createEmptyPayload(): PrCachePayload {
     reviews: [],
     issueComments: [],
     checkRuns: EMPTY_CHECK_RUNS,
+    mergeQueueCheckRuns: null,
+    mergeQueueCheckRunsSha: null,
     checksPermissionError: false,
   };
 }
@@ -296,14 +301,53 @@ function isPayloadReady(payload: PrCachePayload | null): payload is PrCachePaylo
   return Boolean(payload?.pullRequest);
 }
 
+function withPrMergeQueueChecks(
+  prev: PrCachePayload,
+  pullRequest: GitHubPullRequestDetails | null
+): PrCachePayload {
+  const nextMqRef = resolveGitHubMergeQueueCheckRef(pullRequest);
+  if (nextMqRef && prev.mergeQueueCheckRunsSha === nextMqRef) return { ...prev, pullRequest };
+  return { ...prev, pullRequest, mergeQueueCheckRuns: null, mergeQueueCheckRunsSha: null };
+}
+
+function withFetchedCheckRuns(
+  prev: PrCachePayload,
+  checkRuns: GitHubCheckRunsSummary,
+  mqRef: string | null,
+  mergeQueueCheckRuns: GitHubCheckRunsSummary | null
+): PrCachePayload {
+  const base = withPrMergeQueueChecks(prev, prev.pullRequest);
+  const acceptMq = Boolean(mqRef && resolveGitHubMergeQueueCheckRef(prev.pullRequest) === mqRef);
+  return {
+    ...base,
+    checkRuns,
+    ...(acceptMq ? { mergeQueueCheckRuns, mergeQueueCheckRunsSha: mqRef } : {}),
+    checksPermissionError: false,
+  };
+}
+
+function fetchOptionalMergeQueueCheckRuns(
+  run: () => Promise<GitHubCheckRunsSummary>
+): Promise<GitHubCheckRunsSummary | null> {
+  return run().catch((err) => {
+    if (err instanceof GitHubAuthError || isGitHubUnauthorizedTokenError(err)) throw err;
+    return null;
+  });
+}
+
 function payloadToData(payload: PrCachePayload | null): GitHubPrDetailsData | null {
   if (!isPayloadReady(payload)) return null;
+  const mqRef = resolveGitHubMergeQueueCheckRef(payload.pullRequest);
   return {
     pullRequest: payload.pullRequest,
     reviewThreads: payload.reviewThreads,
     reviews: payload.reviews ?? [],
     issueComments: payload.issueComments,
     checkRuns: payload.checkRuns,
+    mergeQueueCheckRuns:
+      mqRef && payload.mergeQueueCheckRunsSha === mqRef
+        ? (payload.mergeQueueCheckRuns ?? null)
+        : null,
   };
 }
 
@@ -433,6 +477,7 @@ export function useGitHubPrDetails({
               reviews: res.mrDetails.reviews,
               issueComments: res.mrDetails.issueComments,
               checkRuns: res.mrDetails.checkRuns,
+              mergeQueueCheckRuns: res.mrDetails.mergeQueueCheckRuns ?? null,
             },
           };
         }
@@ -786,7 +831,7 @@ export function useGitHubPrDetails({
                     prev.pullRequest,
                     fetchedPullRequest
                   );
-                  const next: PrCachePayload = { ...prev, pullRequest };
+                  const next = withPrMergeQueueChecks(prev, pullRequest);
                   const nextVersions: PrCacheSliceTimestamps = {
                     ...versionsRef.current,
                     prDetailsFetchedAt: getServerNow(),
@@ -862,23 +907,37 @@ export function useGitHubPrDetails({
                 }
                 case 'checkRuns': {
                   if (cacheKeyRef.current !== targetCacheKey) return;
-                  const ref =
-                    payloadRef.current?.pullRequest?.headSha || headCommitSha?.trim() || '';
+                  const currentPr = payloadRef.current?.pullRequest;
+                  const ref = currentPr?.headSha || headCommitSha?.trim() || '';
                   if (!ref) return;
+                  const mqRef = resolveGitHubMergeQueueCheckRef(currentPr);
                   try {
-                    const checkRuns = await shareGitHubRead(
-                      `checkRuns:${cacheKey}:${normalizedRepoFullName}@${ref}`,
-                      () =>
-                        githubFetchCheckRuns(token, normalizedRepoFullName, ref, requestOptions),
-                      sharing
-                    );
+                    const [checkRuns, mergeQueueCheckRuns] = await Promise.all([
+                      shareGitHubRead(
+                        `checkRuns:${cacheKey}:${normalizedRepoFullName}@${ref}`,
+                        () =>
+                          githubFetchCheckRuns(token, normalizedRepoFullName, ref, requestOptions),
+                        sharing
+                      ),
+                      mqRef
+                        ? fetchOptionalMergeQueueCheckRuns(() =>
+                            shareGitHubRead(
+                              `checkRuns:${cacheKey}:${normalizedRepoFullName}@${mqRef}`,
+                              () =>
+                                githubFetchCheckRuns(
+                                  token,
+                                  normalizedRepoFullName,
+                                  mqRef,
+                                  requestOptions
+                                ),
+                              sharing
+                            )
+                          )
+                        : Promise.resolve(null),
+                    ]);
                     if (cacheKeyRef.current !== targetCacheKey) return;
                     const prev = payloadRef.current ?? createEmptyPayload();
-                    const next: PrCachePayload = {
-                      ...prev,
-                      checkRuns,
-                      checksPermissionError: false,
-                    };
+                    const next = withFetchedCheckRuns(prev, checkRuns, mqRef, mergeQueueCheckRuns);
                     const nextVersions: PrCacheSliceTimestamps = {
                       ...versionsRef.current,
                       checkRunsFetchedAt: getServerNow(),
@@ -1105,7 +1164,7 @@ export function useGitHubPrDetails({
       }
       const prev = payloadRef.current ?? createEmptyPayload();
       const pullRequest = mergePullRequestDetailsState(prev.pullRequest, fetchedPullRequest);
-      const next: PrCachePayload = { ...prev, pullRequest };
+      const next = withPrMergeQueueChecks(prev, pullRequest);
       const nextVersions: PrCacheSliceTimestamps = {
         ...versionsRef.current,
         prDetailsFetchedAt: getServerNow(),
@@ -1129,24 +1188,32 @@ export function useGitHubPrDetails({
     const pullRequest = await fetchCurrentPullRequestDetails(targetCacheKey);
     if (!pullRequest) return null;
     try {
-      const checkRuns = await withGitHubOperationTokenRetry(
+      const mqRef = resolveGitHubMergeQueueCheckRef(pullRequest);
+      const [checkRuns, mergeQueueCheckRuns] = await withGitHubOperationTokenRetry(
         workspaceId,
         normalizedRepoFullName,
         'read',
         (token) =>
-          githubFetchCheckRuns(token, normalizedRepoFullName, pullRequest.headSha, {
-            cache: 'reload',
-          }),
+          Promise.all([
+            githubFetchCheckRuns(token, normalizedRepoFullName, pullRequest.headSha, {
+              cache: 'reload',
+            }),
+            mqRef
+              ? fetchOptionalMergeQueueCheckRuns(() =>
+                  githubFetchCheckRuns(token, normalizedRepoFullName, mqRef, { cache: 'reload' })
+                )
+              : Promise.resolve(null),
+          ]),
         repositoryId
       );
       if (cacheKeyRef.current !== targetCacheKey) return null;
       const prev = payloadRef.current ?? createEmptyPayload();
-      const next: PrCachePayload = {
-        ...prev,
-        pullRequest,
+      const next = withFetchedCheckRuns(
+        prev.pullRequest ? prev : withPrMergeQueueChecks(prev, pullRequest),
         checkRuns,
-        checksPermissionError: false,
-      };
+        mqRef,
+        mergeQueueCheckRuns
+      );
       const nextVersions: PrCacheSliceTimestamps = {
         ...versionsRef.current,
         checkRunsFetchedAt: getServerNow(),
@@ -1599,6 +1666,7 @@ export function useGitHubPrDetails({
           enabled: true,
           inQueue: false,
           entry: null,
+          recentFailure: null,
         },
       })
     );

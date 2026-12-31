@@ -648,6 +648,16 @@ const styles = stylex.create({
     paddingBlock: space[1.5],
     fontSize: '0.9em',
   },
+  checksGroupHeader: {
+    paddingInline: space[3],
+    paddingBlock: '5px',
+    fontSize: '0.75em',
+    fontWeight: 500,
+    letterSpacing: '0.01em',
+    color: colors.secondaryLabel,
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 2.5%)`,
+    boxShadow: `inset 0 1px 0 ${colors.separator}`,
+  },
   runApp: { flexShrink: 0, fontSize: '0.8em', color: colors.secondaryLabel },
   iconLink: {
     display: 'inline-flex',
@@ -749,6 +759,7 @@ export interface PrTabViewData {
   reviews: GitHubReview[];
   issueComments: GitHubIssueComment[];
   checkRuns: GitHubCheckRunsSummary;
+  mergeQueueCheckRuns?: GitHubCheckRunsSummary | null;
   environments?: GitHostEnvironmentDeployment[];
   changes?: UseGitHubPrDiffResult & {
     selection: PrCommitSelection;
@@ -1571,7 +1582,16 @@ function PrPrimaryAction({
         {isUpdatingMergeQueue ? (
           <Spinner {...stylex.props(styles.glyph14)} />
         ) : (
-          <GitMerge {...stylex.props(styles.glyph14, queued ? styles.merged : styles.warning)} />
+          <GitMerge
+            {...stylex.props(
+              styles.glyph14,
+              queued
+                ? pr.mergeQueue?.entry?.state === 'UNMERGEABLE'
+                  ? styles.danger
+                  : styles.merged
+                : styles.warning
+            )}
+          />
         )}
         {queued
           ? t('sessions.prTab.queuedToMerge', 'Queued to merge')
@@ -1595,7 +1615,10 @@ function PrPrimaryAction({
           <Spinner {...stylex.props(styles.glyph14)} />
         ) : (
           <GitMerge
-            {...stylex.props(styles.glyph14, TONE_STYLES[readyTone(tallyChecks(checks))])}
+            {...stylex.props(
+              styles.glyph14,
+              TONE_STYLES[pr.mergeQueue?.recentFailure ? 'danger' : readyTone(tallyChecks(checks))]
+            )}
           />
         )}
         {mergeQueueEnabled
@@ -1913,11 +1936,25 @@ function mergeVerdict(
   tally: ChecksTally,
   t: RelativeTimeT,
   pr: GitHubPullRequestDetails,
-  provider: GitHostKind = 'github'
+  provider: GitHostKind = 'github',
+  mqTally?: ChecksTally
 ): Verdict {
   const detail = checksContext(tally, t);
+  const mqContext = mqTally ? checksContext(mqTally, t) : null;
+  const recentFailure = pr.mergeQueue?.recentFailure;
+  const mqFailureSummary = mqTally?.state === 'failed' ? mqContext : null;
+  const mqFailureDetail = recentFailure
+    ? `${mqFailureSummary ?? t('sessions.prTab.verdictMergeQueueRemoved', 'Removed from merge queue')}${recentFailure.reason ? ` · ${recentFailure.reason}` : ''}`
+    : null;
   switch (kind) {
     case 'ready': {
+      if (mqFailureDetail && tally.state !== 'failed') {
+        return {
+          mark: markOf(XCircle, 'danger'),
+          title: t('sessions.prTab.verdictMergeQueueFailed', 'Merge queue checks failed'),
+          detail: withQueueMergeMethod(mqFailureDetail, pr, t),
+        };
+      }
       const verdict = readyVerdict(tally, t);
       return pr.mergeQueue?.enabled
         ? { ...verdict, detail: withQueueMergeMethod(verdict.detail, pr, t) }
@@ -1925,16 +1962,26 @@ function mergeVerdict(
     }
     case 'queued': {
       const position = pr.mergeQueue?.entry?.position;
-      const stateDetail = mergeQueueEntryStateDetail(pr.mergeQueue?.entry?.state ?? null, t);
+      const entryState = pr.mergeQueue?.entry?.state ?? null;
+      const stateDetail = mergeQueueEntryStateDetail(entryState, t);
+      const isFailing = entryState === 'UNMERGEABLE' || mqTally?.state === 'failed';
+      const mqSummary =
+        mqTally && mqTally.total > 0
+          ? (entryState === 'AWAITING_CHECKS' && mqTally.state === 'running') ||
+            (entryState === 'MERGEABLE' && mqTally.state === 'passed')
+            ? countChecks(mqTally.total, t)
+            : mqContext
+          : null;
+      const combinedDetail = mqSummary ? `${stateDetail} · ${mqSummary}` : stateDetail;
       return {
-        mark: markOf(GitMerge, pr.mergeQueue?.entry?.state === 'UNMERGEABLE' ? 'danger' : 'merged'),
+        mark: markOf(GitMerge, isFailing ? 'danger' : 'merged'),
         title:
           position != null
             ? t('sessions.prTab.verdictQueuedPosition', 'Queued to merge (#{{position}})', {
                 position,
               })
             : t('sessions.prTab.verdictQueued', 'Queued to merge'),
-        detail: withQueueMergeMethod(stateDetail, pr, t),
+        detail: withQueueMergeMethod(combinedDetail, pr, t),
       };
     }
     case 'auto-merge':
@@ -1944,7 +1991,8 @@ function mergeVerdict(
           ? t('sessions.prTab.verdictAutoMerge', 'Will merge when ready')
           : t('sessions.prTab.verdictAutoMergeStandard', 'Auto-merge enabled'),
         detail: withQueueMergeMethod(
-          detail ??
+          mqFailureDetail ??
+            detail ??
             (pr.mergeQueue?.enabled
               ? t(
                   'sessions.prTab.verdictAutoMergeQueueDetail',
@@ -1968,13 +2016,13 @@ function mergeVerdict(
       return {
         mark: markOf(ShieldAlert, 'warning'),
         title: t('sessions.prTab.verdictBlocked', 'Merging is blocked'),
-        detail,
+        detail: mqFailureDetail ?? detail,
       };
     case 'checking':
       return {
         mark: <Spinner {...stylex.props(styles.glyph16, styles.muted)} />,
         title: t('sessions.prTab.mergeChecking', 'Checking if the branch can be merged…'),
-        detail,
+        detail: mqFailureDetail ?? detail,
       };
     case 'draft':
       // The state pill is the one draft glyph; the headline says it in words.
@@ -2079,20 +2127,34 @@ function EnvironmentAction({
 function MergeCard({
   pr,
   checks,
+  mergeQueueChecks = null,
   provider = 'github',
 }: {
   pr: GitHubPullRequestDetails;
   checks: GitHubCheckRunsSummary | null;
+  mergeQueueChecks?: GitHubCheckRunsSummary | null;
   provider?: GitHostKind;
 }) {
   const { t } = useTranslation();
   const kind = resolveMergeKind(pr);
   const tally = tallyChecks(checks);
-  const total = tally.total;
-  const verdict = mergeVerdict(kind, tally, t, pr, provider);
+  const mqTally = tallyChecks(mergeQueueChecks);
+  const mqRuns = mergeQueueChecks?.runs ?? [];
+  const headRuns = checks?.runs ?? [];
+  const total = mqRuns.length + headRuns.length;
+  const verdict = mergeVerdict(kind, tally, t, pr, provider, mqTally);
   // Collapse the run list once everything is green — the detail line already
-  // says so; expand by default when something needs attention.
-  const [open, setOpen] = useState(tally.state !== 'passed');
+  // says so; expand by default when head or merge queue checks need attention.
+  const entryState = pr.mergeQueue?.entry?.state;
+  const needsAttention =
+    (tally.total > 0 && tally.state !== 'passed') ||
+    mqTally.state === 'failed' ||
+    mqTally.state === 'running' ||
+    entryState === 'UNMERGEABLE' ||
+    entryState === 'AWAITING_CHECKS' ||
+    Boolean(pr.mergeQueue?.recentFailure);
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+  const open = userExpanded ?? needsAttention;
 
   const summary = (
     <>
@@ -2125,7 +2187,7 @@ function MergeCard({
         {total > 0 ? (
           <button
             type="button"
-            onClick={() => setOpen((v) => !v)}
+            onClick={() => setUserExpanded(!open)}
             aria-expanded={open}
             {...stylex.props(styles.checksToggle)}
           >
@@ -2135,9 +2197,24 @@ function MergeCard({
           <div {...stylex.props(styles.checksToggle, styles.checksStatic)}>{summary}</div>
         )}
       </div>
-      {open && total > 0 && checks && (
+      {open && total > 0 && (
         <ul {...stylex.props(styles.list)}>
-          {checks.runs.map((run) => (
+          {mqRuns.length > 0 && (
+            <>
+              <li data-pr-merge-queue-checks-header="" {...stylex.props(styles.checksGroupHeader)}>
+                {t('sessions.prTab.mergeQueueChecks', 'Merge queue checks')}
+              </li>
+              {mqRuns.map((run) => (
+                <CheckRunRow key={`mq-${run.id}`} run={run} provider={provider} />
+              ))}
+              {headRuns.length > 0 && (
+                <li data-pr-head-checks-header="" {...stylex.props(styles.checksGroupHeader)}>
+                  {t('sessions.prTab.pullRequestChecks', 'Pull request checks')}
+                </li>
+              )}
+            </>
+          )}
+          {headRuns.map((run) => (
             <CheckRunRow key={run.id} run={run} provider={provider} />
           ))}
         </ul>
@@ -2910,8 +2987,10 @@ export const PrTabView = memo(function PrTabView({
             )}
 
             <MergeCard
+              key={`${repoFullName}#${pr.number}`}
               pr={pr}
               checks={checksPermissionError ? null : (data?.checkRuns ?? null)}
+              mergeQueueChecks={checksPermissionError ? null : (data?.mergeQueueCheckRuns ?? null)}
               provider={provider}
             />
 
