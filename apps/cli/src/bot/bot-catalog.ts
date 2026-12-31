@@ -56,26 +56,45 @@ import {
   type WorkspaceFlockReadableFlock,
   type WorkspaceId,
 } from '@lody/shared';
+import type { RepoRoomSubscription } from 'loro-repo';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
+import { computeLoroReconnectDelayMs } from '@/lib/loro/connection-recovery';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
+import {
+  isRecoverableStreamsRoomStatus,
+  streamsRoomBinding,
+} from '@/lib/loro/streams-room-binding';
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import { commitWorkspaceFlockChange, type McpCatalogWriteResult } from '@/lib/workspace-mcp-store';
 import type { BotToolsExposure } from '@/mcp/lody-mcp-http-protocol';
+import { formatErrorMessage } from '@/utils/format-error';
+import type { Logger } from '@/utils/logger';
 import { resolveBotSystemPrompt, type MemoryPromptBootstrap } from './bot-system-prompt';
 import { resolveBotToolsExposureForSession } from './bot-tools-policy';
 
 type ReadableFlockDoc = WorkspaceFlockReadableFlock & BotFlockReadable;
 
+type FlockDocHandleLike<TFlock> = {
+  readonly flock: TFlock;
+  readonly joinRoom?: () => Promise<RepoRoomSubscription>;
+  readonly syncOnce?: (options?: { skipHealthyLive?: boolean }) => Promise<unknown>;
+};
+
 type WorkspaceFlockRepoLike = {
-  openFlockDoc?: (docId: string) => Promise<{ flock: ReadableFlockDoc }>;
+  openFlockDoc?: (docId: string) => Promise<FlockDocHandleLike<ReadableFlockDoc>>;
+  sync?: (options: { scope: 'doc'; flockDocIds: string[] }) => Promise<unknown>;
 };
 
 type BotWritableFlockDoc = BotFlockWritable<BotStateWorkItemKey> &
   BotFlockWritable<BotRequestsFlockKey>;
 
 type WorkspaceFlockWritableRepoLike = {
-  openFlockDoc?: (docId: string) => Promise<{ flock: BotWritableFlockDoc }>;
+  openFlockDoc?: (docId: string) => Promise<FlockDocHandleLike<BotWritableFlockDoc>>;
+  flush?: () => Promise<void>;
 };
+
+export const BOT_COLLAB_REQUEST_SYNC_TIMEOUT_MS = 10_000;
+const BOT_FLOCK_WRITE_SYNC_TIMEOUT_MS = 5_000;
 
 export type MemoryBootstrapReader = (
   binding: MemoryBinding,
@@ -134,11 +153,39 @@ async function withFlockDocRead<T>(
   }
 }
 
+async function flushAndSyncFlockWrite(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  handle: FlockDocHandleLike<BotWritableFlockDoc>
+): Promise<void> {
+  if (typeof repo?.flush === 'function') {
+    await repo.flush();
+  }
+  if (typeof handle.syncOnce !== 'function') return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      handle.syncOnce({ skipHealthyLive: true }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, BOT_FLOCK_WRITE_SYNC_TIMEOUT_MS);
+        timer.unref?.();
+      }),
+    ]);
+  } catch (error) {
+    reportIfWasmFault(error);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function withFlockDocWrite<T>(
   repo: WorkspaceFlockWritableRepoLike | null | undefined,
   docId: string,
   fn: (flock: BotWritableFlockDoc) => T,
-  onUnavailableOrError?: { readonly fallback: T; readonly catchErrors?: boolean }
+  onUnavailableOrError?: {
+    readonly fallback: T;
+    readonly catchErrors?: boolean;
+    readonly shouldSync?: (result: T) => boolean;
+  }
 ): Promise<T> {
   if (typeof repo?.openFlockDoc !== 'function') {
     if (onUnavailableOrError) return onUnavailableOrError.fallback;
@@ -146,13 +193,46 @@ async function withFlockDocWrite<T>(
   }
   try {
     const handle = await repo.openFlockDoc(docId);
-    return fn(handle.flock);
+    const result = fn(handle.flock);
+    const shouldSync = onUnavailableOrError?.shouldSync
+      ? onUnavailableOrError.shouldSync(result)
+      : true;
+    if (shouldSync) {
+      await flushAndSyncFlockWrite(repo, handle);
+    }
+    return result;
   } catch (error) {
     if (onUnavailableOrError?.catchErrors) {
       reportIfWasmFault(error);
       return onUnavailableOrError.fallback;
     }
     throw error;
+  }
+}
+
+/**
+ * Bounded on-demand pull/sync for `{workspaceId}:br` before concluding a
+ * collaboration request does not exist locally.
+ */
+export async function syncBotRequestsFlock(
+  manager: {
+    readonly repo?: WorkspaceFlockRepoLike | null;
+    syncFlockDocOrThrow?: (
+      flockDocId: string,
+      options?: { timeoutMs?: number; reason?: string }
+    ) => Promise<void>;
+  },
+  workspaceId: WorkspaceId,
+  reason: string,
+  timeoutMs: number = BOT_COLLAB_REQUEST_SYNC_TIMEOUT_MS
+): Promise<void> {
+  const docId = getBotRequestsFlockDocId(workspaceId);
+  if (typeof manager.syncFlockDocOrThrow === 'function') {
+    await manager.syncFlockDocOrThrow(docId, { timeoutMs, reason });
+    return;
+  }
+  if (typeof manager.repo?.sync === 'function') {
+    await manager.repo.sync({ scope: 'doc', flockDocIds: [docId] });
   }
 }
 
@@ -369,6 +449,10 @@ export async function watchFlockKeyPrefix(options: {
   readonly keyPrefix: 'bot' | 'request';
   readonly isDisposed: () => boolean;
   readonly onChange: () => void;
+  /** Join the Flock doc's live sync room and rejoin on recoverable room errors (never on `detached`). */
+  readonly joinRoom?: boolean;
+  readonly onSynced?: () => void;
+  readonly logger?: Logger;
 }): Promise<FlockPrefixWatcher> {
   if (typeof options.repo?.openFlockDoc !== 'function') return { dispose: () => {} };
   const handle = await options.repo.openFlockDoc(options.docId);
@@ -380,7 +464,30 @@ export async function watchFlockKeyPrefix(options: {
     }
   ).subscribe;
   let disposed = false;
-  let scheduled = false;
+  let changeScheduled = false;
+  let syncedScheduled = false;
+  const scheduleChange = () => {
+    if (disposed || options.isDisposed() || changeScheduled) return;
+    changeScheduled = true;
+    queueMicrotask(() => {
+      changeScheduled = false;
+      if (!disposed && !options.isDisposed()) options.onChange();
+    });
+  };
+  const scheduleSynced = () => {
+    const callback = options.onSynced;
+    if (!callback) {
+      scheduleChange();
+      return;
+    }
+    if (disposed || options.isDisposed() || syncedScheduled) return;
+    syncedScheduled = true;
+    queueMicrotask(() => {
+      syncedScheduled = false;
+      if (!disposed && !options.isDisposed()) callback();
+    });
+  };
+
   const rawUnsub =
     typeof subscribe === 'function'
       ? subscribe.call(handle.flock, (batch) => {
@@ -393,19 +500,139 @@ export async function watchFlockKeyPrefix(options: {
           ) {
             return;
           }
-          if (scheduled) return;
-          scheduled = true;
-          queueMicrotask(() => {
-            scheduled = false;
-            if (!disposed && !options.isDisposed()) options.onChange();
-          });
+          scheduleChange();
         })
       : null;
+
+  let roomSub: RepoRoomSubscription | null = null;
+  let unsubRoomStatus: (() => void) | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryAttempt = 0;
+  let joinInFlight = false;
+
+  const releaseRoom = (target: RepoRoomSubscription | null) => {
+    if (!target || roomSub !== target) return;
+    const stopStatus = unsubRoomStatus;
+    unsubRoomStatus = null;
+    roomSub = null;
+    if (stopStatus) {
+      try {
+        stopStatus();
+      } catch (error) {
+        reportIfWasmFault(error);
+      }
+    }
+    try {
+      target.unsubscribe();
+    } catch (error) {
+      reportIfWasmFault(error);
+    }
+  };
+
+  const scheduleRejoin = () => {
+    if (disposed || options.isDisposed() || retryTimer) return;
+    const delayMs = computeLoroReconnectDelayMs(retryAttempt);
+    retryAttempt += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (disposed || options.isDisposed()) return;
+      void joinLiveRoom();
+    }, delayMs);
+    retryTimer.unref?.();
+  };
+
+  const failRoom = (target: RepoRoomSubscription, reason: string) => {
+    if (disposed || options.isDisposed() || roomSub !== target) return;
+    options.logger?.debug(
+      `[bot-flock] Room ${options.docId} ${reason}; scheduling rejoin (attempt=${retryAttempt + 1})`
+    );
+    releaseRoom(target);
+    scheduleRejoin();
+  };
+
+  const joinLiveRoom = async (): Promise<void> => {
+    if (
+      disposed ||
+      options.isDisposed() ||
+      roomSub ||
+      joinInFlight ||
+      typeof handle.joinRoom !== 'function'
+    ) {
+      return;
+    }
+    joinInFlight = true;
+    try {
+      const sub = await handle.joinRoom();
+      if (disposed || options.isDisposed()) {
+        try {
+          sub.unsubscribe();
+        } catch (error) {
+          reportIfWasmFault(error);
+        }
+        return;
+      }
+      roomSub = sub;
+      if (typeof sub.subscription === 'function') {
+        const binding = streamsRoomBinding(sub);
+        unsubRoomStatus = binding.onStatusChange((status) => {
+          if (!isRecoverableStreamsRoomStatus(status)) return;
+          failRoom(sub, `became ${status}`);
+        });
+        if (isRecoverableStreamsRoomStatus(binding.status)) {
+          failRoom(sub, `joined as ${binding.status}`);
+          return;
+        }
+        void binding.firstSyncedWithRemote.then(
+          () => {
+            if (disposed || options.isDisposed() || roomSub !== sub) return;
+            retryAttempt = 0;
+            scheduleSynced();
+          },
+          (error: unknown) => {
+            reportIfWasmFault(error);
+            failRoom(sub, `initial sync failed: ${formatErrorMessage(error)}`);
+          }
+        );
+      } else if (sub.firstSyncedWithRemote) {
+        void sub.firstSyncedWithRemote.then(
+          () => {
+            if (disposed || options.isDisposed() || roomSub !== sub) return;
+            retryAttempt = 0;
+            scheduleSynced();
+          },
+          (error: unknown) => {
+            reportIfWasmFault(error);
+            failRoom(sub, `initial sync failed: ${formatErrorMessage(error)}`);
+          }
+        );
+      }
+    } catch (error) {
+      reportIfWasmFault(error);
+      if (!disposed && !options.isDisposed()) {
+        options.logger?.debug(
+          `[bot-flock] Failed joining room ${options.docId}: ${formatErrorMessage(error)}`
+        );
+        scheduleRejoin();
+      }
+    } finally {
+      joinInFlight = false;
+    }
+  };
+
+  if (options.joinRoom) {
+    await joinLiveRoom();
+  }
 
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    scheduled = false;
+    changeScheduled = false;
+    syncedScheduled = false;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    releaseRoom(roomSub);
     if (typeof rawUnsub === 'function') {
       try {
         rawUnsub();
@@ -694,7 +921,7 @@ export async function pruneCompletedTriggerWorkItemsInRepo(
       selectPrunableTriggerWorkItemIds(readBotWorkItemsFromBotFlock(flock), maxRetained).filter(
         (id) => deleteBotWorkItemFromBotFlock(flock, id)
       ),
-    { fallback: [], catchErrors: true }
+    { fallback: [], catchErrors: true, shouldSync: (pruned) => pruned.length > 0 }
   );
 }
 
@@ -753,7 +980,7 @@ export function writeBotCollabRequestInRepo(
     repo,
     getBotRequestsFlockDocId(workspaceId),
     (flock) => writeBotRequestToFlock(flock, request),
-    { fallback: false }
+    { fallback: false, shouldSync: (changed) => changed }
   );
 }
 
@@ -774,7 +1001,7 @@ export async function pruneSettledCollabRequestsInRepo(
         maxRetained,
         now
       ).filter((id) => deleteBotRequestFromFlock(flock, botId, id)),
-    { fallback: [], catchErrors: true }
+    { fallback: [], catchErrors: true, shouldSync: (pruned) => pruned.length > 0 }
   );
 }
 
