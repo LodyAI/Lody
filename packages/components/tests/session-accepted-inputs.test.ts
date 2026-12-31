@@ -40,11 +40,18 @@ import {
 import {
   createAppServerInputPorts,
   createMemoryInputEchoStore,
+  deleteLegacySessionInputRow,
+  drainLegacySessionInputs,
   mapAppServerReceipt,
+  resolveLegacySessionInputDatabase,
   type AppServerInputReceipt,
   type AppServerPendingInput,
 } from '../src/lib/app-server-input-owner';
-import { createSessionInputStorage } from '../src/lib/session-input-storage';
+import {
+  createSessionInputStorage,
+  SESSION_INPUT_DATABASE,
+} from '../src/lib/session-input-storage';
+import { createWorkspaceAcceptedInputs } from '../src/lib/workspace-accepted-inputs';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
 import { initI18n } from '../src/i18n';
 import { cancelSessionTurn } from '../src/lib/session-send-delivery';
@@ -2260,7 +2267,8 @@ describe('canonical workspace input transport wiring', () => {
     const lockReq = vi.fn(() => {
       throw new Error('navigator.locks must not be touched');
     });
-    vi.stubGlobal('indexedDB', { open: idbOpen });
+    const idbDatabases = vi.fn(async () => []);
+    vi.stubGlobal('indexedDB', { open: idbOpen, databases: idbDatabases });
     vi.stubGlobal('BroadcastChannel', bcCtor);
     vi.stubGlobal('navigator', { locks: { request: lockReq } });
 
@@ -2567,5 +2575,561 @@ describe('canonical workspace input transport wiring', () => {
     });
     expect(stageAttachments).not.toHaveBeenCalled();
     expect(submit).not.toHaveBeenCalled();
+  });
+});
+
+describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
+  afterEach(() => {
+    setCanonicalWorkspaceTransportProvider(null);
+  });
+
+  function makeLegacyHarness(opts: {
+    factory: IDBFactory;
+    accountId?: string;
+    workspaceId?: string;
+    localIdentity?: {
+      accountId: string;
+      workspaceId: string;
+      genesisHash: string;
+      signingPublicKey: string;
+    };
+    submit?: (send: PendingSessionSend, signal: AbortSignal) => Promise<AppServerInputReceipt>;
+    lookupReceipt?: (
+      sessionId: SessionId,
+      inputId: string,
+      signal: AbortSignal
+    ) => Promise<AppServerInputReceipt>;
+    abandonInput?: (sessionId: SessionId, inputId: string) => Promise<void>;
+    isVisible?: (
+      sessionId: SessionId,
+      inputId: string,
+      delivery: PendingSessionSend['delivery'],
+      signal: AbortSignal
+    ) => Promise<boolean>;
+    paused?: boolean;
+  }) {
+    const accountId = opts.accountId ?? 'input-account';
+    const workspaceId = opts.workspaceId ?? 'input-workspace';
+    const diagnostics: (SessionInputDiagnostic & { event: string })[] = [];
+    const submit = vi.fn(opts.submit ?? (async (): Promise<AppServerInputReceipt> => 'accepted'));
+    const lookupReceipt = vi.fn(
+      opts.lookupReceipt ?? (async (): Promise<AppServerInputReceipt> => 'unknown')
+    );
+    const abandonInput = vi.fn(opts.abandonInput ?? (async () => {}));
+    const isVisible = vi.fn(opts.isVisible ?? (async () => false));
+    const resources = createSessionSendResources({
+      acquire: async () => {
+        throw new Error('No session store needed in legacy drain tests');
+      },
+      releaseRef: () => {},
+    });
+    const diagnose: NonNullable<Parameters<typeof createAppServerInputPorts>[0]['diagnose']> = (
+      _level,
+      event,
+      details
+    ) => {
+      diagnostics.push({ event, ...details });
+    };
+    const drainController = new AbortController();
+    let drainResult: ReturnType<typeof drainLegacySessionInputs> | undefined;
+    const ports = createAppServerInputPorts({
+      resources,
+      accountId,
+      workspaceId,
+      paused: opts.paused,
+      listPending: async () => [],
+      submit,
+      lookupReceipt,
+      abandonInput,
+      isVisible,
+      diagnose,
+      unknownMessage: () => 'Original send has no confirmed server outcome',
+      beforeFirstList: async (storage) => {
+        if (!drainResult) {
+          drainResult = drainLegacySessionInputs({
+            accountId,
+            workspaceId,
+            localIdentity: opts.localIdentity,
+            idbFactory: opts.factory,
+            storage,
+            lookupReceipt,
+            isVisible,
+            diagnose,
+            unknownMessage: () => 'Original send has no confirmed server outcome',
+            signal: drainController.signal,
+          });
+        }
+        await drainResult;
+      },
+      onLegacyRowRemove: (id) =>
+        deleteLegacySessionInputRow(accountId, workspaceId, id, opts.factory, opts.localIdentity),
+    });
+    const owner = createAcceptedSessionInputs(ports);
+    cleanup.push(async () => {
+      drainController.abort();
+      await owner.dispose();
+      await resources.dispose();
+    });
+    return {
+      ports,
+      owner,
+      submit,
+      lookupReceipt,
+      abandonInput,
+      isVisible,
+      diagnostics,
+      getDrainResult: async () => {
+        await owner.refresh();
+        return drainResult ? await drainResult : undefined;
+      },
+    };
+  }
+
+  async function seedRawLegacyCorruptRow(
+    factory: IDBFactory,
+    accountId: string,
+    workspaceId: string,
+    id: string
+  ) {
+    await new Promise<void>((resolve, reject) => {
+      const req = factory.open(SESSION_INPUT_DATABASE, 1);
+      req.onerror = () => reject(req.error ?? new Error('open failed'));
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction(['inputs'], 'readwrite');
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onabort = () => {
+          db.close();
+          reject(tx.error ?? new Error('abort'));
+        };
+        tx.objectStore('inputs').put({
+          version: 1,
+          accountId,
+          workspaceId,
+          id,
+          sequence: 99,
+          send: { id, sessionId: 'input-session', corrupt: true },
+          state: 'queued',
+          canceled: false,
+          deliveryStarted: false,
+        });
+      };
+    });
+  }
+
+  it('fast-paths absent legacy IDB without calling open or creating an empty database', async () => {
+    const openSpy = vi.fn(() => {
+      throw new Error('open must not be called when databases() does not list legacy DB');
+    });
+    const fakeFactory = {
+      databases: vi.fn(async () => []),
+      open: openSpy,
+    } as unknown as IDBFactory;
+
+    const h = makeLegacyHarness({ factory: fakeFactory });
+    const result = await h.getDrainResult();
+    expect(result?.databaseAbsent).toBe(true);
+    expect(result?.inspected).toBe(0);
+    expect(fakeFactory.databases).toHaveBeenCalledTimes(1);
+    expect(openSpy).not.toHaveBeenCalled();
+
+    // Also verify fallback when `databases()` is unavailable: aborts initial upgrade, creates no DB.
+    const noDatabasesFactory = new IDBFactory();
+    Object.defineProperty(noDatabasesFactory, 'databases', { value: undefined });
+    const h2 = makeLegacyHarness({ factory: noDatabasesFactory });
+    const r2 = await h2.getDrainResult();
+    expect(r2?.databaseAbsent).toBe(true);
+    expect(r2?.inspected).toBe(0);
+    const checkFactory = new IDBFactory();
+    expect((await checkFactory.databases()).map((d) => d.name)).toEqual([]);
+    const listAfter = await IDBFactory.prototype.databases.call(noDatabasesFactory);
+    expect(listAfter.map((d) => d.name)).not.toContain(SESSION_INPUT_DATABASE);
+  });
+
+  it('performs zero IDB writes for empty legacy scope and normal canonical sends', async () => {
+    const factory = new IDBFactory();
+    // Seed a row in a DIFFERENT workspace so DB exists, but target scope has 0 rows.
+    const other = createSessionInputStorage('input-account', 'other-workspace', factory);
+    await other.save(send('other-row', { workspaceId: 'other-workspace' }));
+    await other.close();
+
+    const originalOpen = factory.open.bind(factory);
+    const txModes: IDBTransactionMode[] = [];
+    vi.spyOn(factory, 'open').mockImplementation((...args) => {
+      const req = originalOpen(...args);
+      req.addEventListener('success', () => {
+        const db = req.result;
+        const origTx = db.transaction.bind(db);
+        db.transaction = ((
+          storeNames: string | Iterable<string>,
+          mode?: IDBTransactionMode,
+          options?: IDBTransactionOptions
+        ) => {
+          txModes.push(mode ?? 'readonly');
+          return origTx(storeNames, mode, options);
+        }) as typeof db.transaction;
+      });
+      return req;
+    });
+
+    const h = makeLegacyHarness({ factory });
+    const result = await h.getDrainResult();
+    expect(result).toMatchObject({ inspected: 0, databaseAbsent: false, failed: false });
+
+    // Normal canonical send performs zero IDB transactions.
+    txModes.length = 0;
+    h.owner.enqueue(send('normal-canonical'));
+    await when(h.owner, () => h.owner.getSnapshot()[0]?.inputState === 'confirmed');
+    expect(h.submit).toHaveBeenCalledTimes(1);
+    expect(txModes).toEqual([]);
+  });
+
+  it('preserves queued legacy row across crash before server acceptance, then delivers once and cleans up IDB', async () => {
+    const factory = new IDBFactory();
+    const legacy = createSessionInputStorage('input-account', 'input-workspace', factory);
+    await legacy.save(send('queued-crash'));
+    await legacy.close();
+
+    // Run 1: lookupReceipt is unknown; submit throws before server accepts.
+    const run1 = makeLegacyHarness({
+      factory,
+      lookupReceipt: async () => 'unknown',
+      submit: async () => {
+        throw new Error('Crash before server acceptance');
+      },
+    });
+    const r1 = await run1.getDrainResult();
+    expect(r1?.queuedIds).toEqual(['queued-crash']);
+    await run1.owner.resume();
+    await when(run1.owner, () => run1.owner.getSnapshot()[0]?.inputState === 'unknown');
+    expect(run1.submit).toHaveBeenCalledTimes(1);
+    await run1.owner.dispose();
+
+    // Verify legacy row is STILL in IDB as queued, deliveryStarted: false after crash.
+    const verifyMid = createSessionInputStorage('input-account', 'input-workspace', factory);
+    const midRow = await verifyMid.get('queued-crash');
+    expect(midRow?.state).toBe('queued');
+    expect(midRow?.deliveryStarted).toBe(false);
+    await verifyMid.close();
+
+    // Run 2: lookupReceipt is still unknown; submit succeeds with 'accepted'.
+    const run2 = makeLegacyHarness({
+      factory,
+      lookupReceipt: async () => 'unknown',
+      submit: async () => 'accepted',
+    });
+    const r2 = await run2.getDrainResult();
+    expect(r2?.queuedIds).toEqual(['queued-crash']);
+    await run2.owner.resume();
+    await when(run2.owner, () => run2.owner.getSnapshot()[0]?.inputState === 'confirmed');
+    expect(run2.submit).toHaveBeenCalledTimes(1);
+
+    // Row MUST be deleted from legacy IDB once server accepted it.
+    const verifyEnd = createSessionInputStorage('input-account', 'input-workspace', factory);
+    expect(await verifyEnd.get('queued-crash')).toBeUndefined();
+    await verifyEnd.close();
+  });
+
+  it('never auto-resubmits unknown or deliveryStarted legacy rows, retains in IDB until canceled, and calls abandonInput on cancel', async () => {
+    const factory = new IDBFactory();
+    const legacy = createSessionInputStorage('input-account', 'input-workspace', factory);
+    await legacy.save(send('legacy-unknown'));
+    await legacy.patch('legacy-unknown', { state: 'unknown', error: 'Prior timeout' });
+    await legacy.save(send('legacy-started'));
+    await legacy.patch('legacy-started', { state: 'queued', deliveryStarted: true });
+    await legacy.close();
+
+    const h = makeLegacyHarness({
+      factory,
+      lookupReceipt: async () => 'unknown',
+    });
+    const result = await h.getDrainResult();
+    expect(result?.unknownIds).toEqual(['legacy-unknown', 'legacy-started']);
+    expect(result?.removedIds).toEqual([]);
+
+    await h.owner.resume();
+    await when(
+      h.owner,
+      () =>
+        h.owner.getSnapshot().length === 2 &&
+        h.owner.getSnapshot().every((row) => row.inputState === 'unknown')
+    );
+    expect(h.owner.getSnapshot().find((r) => r.id === 'legacy-unknown')?.error).toBe(
+      'Prior timeout'
+    );
+    expect(h.submit).not.toHaveBeenCalled();
+
+    // Retry only re-checks lookupReceipt; still never auto-resubmits.
+    h.owner.retry('legacy-unknown');
+    await vi.waitFor(() => {
+      expect(h.lookupReceipt.mock.calls.length).toBeGreaterThanOrEqual(3);
+    });
+    expect(h.submit).not.toHaveBeenCalled();
+
+    // Still persisted in legacy IDB while unresolved.
+    const checkBefore = createSessionInputStorage('input-account', 'input-workspace', factory);
+    expect((await checkBefore.list()).map((r) => r.id)).toEqual([
+      'legacy-unknown',
+      'legacy-started',
+    ]);
+    await checkBefore.close();
+
+    // Canceling calls abandonInput and deletes from legacy IDB.
+    await h.owner.cancel('legacy-unknown');
+    expect(h.abandonInput).toHaveBeenCalledWith('input-session', 'legacy-unknown');
+    const checkAfter = createSessionInputStorage('input-account', 'input-workspace', factory);
+    expect((await checkAfter.list()).map((r) => r.id)).toEqual(['legacy-started']);
+    await checkAfter.close();
+
+    // If abandonInput fails, row remains in BOTH echo store and legacy IDB.
+    h.abandonInput.mockRejectedValueOnce(new Error('Server unreachable'));
+    await expect(h.owner.cancel('legacy-started')).rejects.toThrow('Server unreachable');
+    const checkFail = createSessionInputStorage('input-account', 'input-workspace', factory);
+    expect((await checkFail.list()).map((r) => r.id)).toEqual(['legacy-started']);
+    await checkFail.close();
+  });
+
+  it('drains accepted, rejected, abandoned, and canceled legacy rows without resubmitting', async () => {
+    const factory = new IDBFactory();
+    const legacy = createSessionInputStorage('input-account', 'input-workspace', factory);
+    await legacy.save(send('legacy-canceled'));
+    await legacy.patch('legacy-canceled', { canceled: true });
+    await legacy.save(send('legacy-accepted'));
+    await legacy.patch('legacy-accepted', { state: 'unknown' });
+    await legacy.save(send('legacy-accepted-visible'));
+    await legacy.patch('legacy-accepted-visible', { state: 'unknown' });
+    await legacy.save(send('legacy-rejected'));
+    await legacy.patch('legacy-rejected', { state: 'unknown' });
+    await legacy.save(send('legacy-abandoned'));
+    await legacy.patch('legacy-abandoned', { state: 'unknown' });
+    await legacy.save(send('legacy-confirmed-visible'));
+    await legacy.patch('legacy-confirmed-visible', { state: 'confirmed' });
+    await legacy.close();
+
+    const h = makeLegacyHarness({
+      factory,
+      lookupReceipt: async (_sid, id) => {
+        if (id === 'legacy-accepted' || id === 'legacy-accepted-visible') return 'accepted';
+        if (id === 'legacy-rejected') return 'rejected';
+        if (id === 'legacy-abandoned') return 'abandoned';
+        return 'unknown';
+      },
+      isVisible: async (_sid, id) =>
+        id === 'legacy-accepted-visible' || id === 'legacy-confirmed-visible',
+    });
+
+    const result = await h.getDrainResult();
+    expect(result?.removedIds.sort()).toEqual([
+      'legacy-abandoned',
+      'legacy-accepted',
+      'legacy-accepted-visible',
+      'legacy-canceled',
+      'legacy-confirmed-visible',
+      'legacy-rejected',
+    ]);
+    expect(result?.confirmedIds).toEqual(['legacy-accepted']);
+    expect(h.submit).not.toHaveBeenCalled();
+
+    // Legacy IDB is completely drained.
+    const check = createSessionInputStorage('input-account', 'input-workspace', factory);
+    expect(await check.list()).toEqual([]);
+    await check.close();
+  });
+
+  it('hydrates failed legacy rows as retryable and deletes from IDB after retry succeeds', async () => {
+    const factory = new IDBFactory();
+    const legacy = createSessionInputStorage('input-account', 'input-workspace', factory);
+    await legacy.save(send('legacy-failed'));
+    await legacy.patch('legacy-failed', { state: 'failed', error: 'Prior refusal' });
+    await legacy.close();
+
+    const h = makeLegacyHarness({
+      factory,
+      submit: async () => 'accepted',
+    });
+    const result = await h.getDrainResult();
+    expect(result?.failedIds).toEqual(['legacy-failed']);
+    expect(h.submit).not.toHaveBeenCalled();
+
+    // Still in IDB before user retries.
+    const checkBefore = createSessionInputStorage('input-account', 'input-workspace', factory);
+    expect((await checkBefore.get('legacy-failed'))?.state).toBe('failed');
+    await checkBefore.close();
+
+    h.owner.retry('legacy-failed');
+    await when(h.owner, () => h.owner.getSnapshot()[0]?.inputState === 'confirmed');
+    expect(h.submit).toHaveBeenCalledTimes(1);
+
+    const checkAfter = createSessionInputStorage('input-account', 'input-workspace', factory);
+    expect(await checkAfter.get('legacy-failed')).toBeUndefined();
+    await checkAfter.close();
+  });
+
+  it('skips corrupt legacy rows without sending or deleting and continues processing valid rows', async () => {
+    const factory = new IDBFactory();
+    const legacy = createSessionInputStorage('input-account', 'input-workspace', factory);
+    await legacy.save(send('legacy-valid'));
+    await legacy.close();
+    await seedRawLegacyCorruptRow(factory, 'input-account', 'input-workspace', 'legacy-corrupt');
+
+    const h = makeLegacyHarness({
+      factory,
+      lookupReceipt: async () => 'unknown',
+      submit: async () => 'accepted',
+    });
+    const result = await h.getDrainResult();
+    expect(result?.invalidCount).toBe(1);
+    expect(result?.queuedIds).toEqual(['legacy-valid']);
+    expect(h.diagnostics.some((d) => d.inputId === 'legacy-corrupt')).toBe(true);
+
+    await h.owner.resume();
+    await when(h.owner, () => h.owner.getSnapshot()[0]?.inputState === 'confirmed');
+    expect(h.submit).toHaveBeenCalledTimes(1);
+    expect(h.submit.mock.calls[0]?.[0]?.id).toBe('legacy-valid');
+  });
+
+  it('respects E2EE localIdentity scoping and never cross-reads plaintext vs encrypted DBs', async () => {
+    const factory = new IDBFactory();
+    const identityA = {
+      accountId: 'acc-a',
+      workspaceId: 'ws-a',
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+    };
+    const identityB = {
+      accountId: 'acc-a',
+      workspaceId: 'ws-a',
+      genesisHash: '33'.repeat(32),
+      signingPublicKey: '44'.repeat(32),
+    };
+    expect(() => resolveLegacySessionInputDatabase('other-acc', 'ws-a', identityA)).toThrow(
+      'e2ee_local_identity_mismatch'
+    );
+
+    const plaintext = createSessionInputStorage('acc-a', 'ws-a', factory);
+    await plaintext.save(send('plain-row', { workspaceId: 'ws-a' }));
+    await plaintext.close();
+
+    const encryptedA = createSessionInputStorage('acc-a', 'ws-a', factory, identityA);
+    await encryptedA.save(send('enc-a-row', { workspaceId: 'ws-a' }));
+    await encryptedA.close();
+
+    // Reading encryptedB sees neither plaintext nor encryptedA.
+    const hB = makeLegacyHarness({
+      factory,
+      accountId: 'acc-a',
+      workspaceId: 'ws-a',
+      localIdentity: identityB,
+    });
+    expect(await hB.getDrainResult()).toMatchObject({ databaseAbsent: true, inspected: 0 });
+
+    // Reading encryptedA sees only enc-a-row.
+    const hA = makeLegacyHarness({
+      factory,
+      accountId: 'acc-a',
+      workspaceId: 'ws-a',
+      localIdentity: identityA,
+      lookupReceipt: async () => 'unknown',
+      submit: async () => 'accepted',
+    });
+    const rA = await hA.getDrainResult();
+    expect(rA?.queuedIds).toEqual(['enc-a-row']);
+    await hA.owner.resume();
+    await when(hA.owner, () => hA.owner.getSnapshot()[0]?.inputState === 'confirmed');
+    expect(hA.submit).toHaveBeenCalledTimes(1);
+    expect(hA.submit.mock.calls[0]?.[0]?.id).toBe('enc-a-row');
+
+    // Plaintext row remains untouched.
+    const checkPlain = createSessionInputStorage('acc-a', 'ws-a', factory);
+    expect((await checkPlain.list()).map((r) => r.id)).toEqual(['plain-row']);
+    await checkPlain.close();
+  });
+
+  it('wires legacy drain into createWorkspaceAcceptedInputs in canonical mode', async () => {
+    const factory = new IDBFactory();
+    const legacy = createSessionInputStorage('source-user', 'input-workspace', factory);
+    await legacy.save(send('ws-queued'));
+    await legacy.save(send('ws-unknown'));
+    await legacy.patch('ws-unknown', { state: 'unknown' });
+    await legacy.close();
+
+    const submit = vi.fn(
+      async (_params: { inputId: string }): Promise<AppServerInputReceipt> => 'accepted'
+    );
+    const lookupReceipt = vi.fn(async () => 'unknown' as const);
+    const cancelAttachmentStaging = vi.fn(async () => true);
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        submit,
+        lookupReceipt,
+        stopTurn: vi.fn(async () => 'applied' as const),
+        stageAttachments: vi.fn(async () => {}),
+        cancelAttachmentStaging,
+      }),
+    });
+
+    const resources = createSessionSendResources({
+      acquire: async () =>
+        ({
+          getState: () => ({ mq: [] }),
+          setState: () => {},
+          history: { indexOf: () => -1, turn: () => undefined },
+        }) as never,
+      releaseRef: () => {},
+    });
+    const owner = createWorkspaceAcceptedInputs({
+      runtime: {
+        workspaceId: 'input-workspace',
+        contentMode: 'plaintext',
+        repo: {
+          getDocMeta: async (roomId: string) =>
+            roomId === getSessionRoomId('input-session' as SessionId)
+              ? {
+                  meta: {
+                    id: 'input-session',
+                    machineId: 'target-machine',
+                    historyBackend: 'roost',
+                  },
+                }
+              : roomId ===
+                  getMachineRoomId(
+                    'target-machine' as NonNullable<PendingSessionSend['targetMachineId']>
+                  )
+                ? { meta: { id: 'target-machine' } }
+                : undefined,
+        },
+        sendResources: resources,
+      } as unknown as WorkspaceRuntime,
+      accountId: 'source-user',
+      workspaceId: 'input-workspace',
+      idbFactory: factory,
+      visible: async () => false,
+    });
+    cleanup.push(async () => {
+      await owner.dispose();
+      await resources.dispose();
+    });
+
+    await vi.waitFor(() => {
+      const snap = owner.getSnapshot();
+      expect(snap.find((r) => r.id === 'ws-queued')?.inputState).toBe('confirmed');
+      expect(snap.find((r) => r.id === 'ws-unknown')?.inputState).toBe('unknown');
+    });
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(submit.mock.calls[0]?.[0]?.inputId).toBe('ws-queued');
+
+    const checkMid = createSessionInputStorage('source-user', 'input-workspace', factory);
+    expect((await checkMid.list()).map((r) => r.id)).toEqual(['ws-unknown']);
+    await checkMid.close();
+
+    await owner.cancel('ws-unknown');
+    expect(cancelAttachmentStaging).toHaveBeenCalledWith('input-session', 'ws-unknown');
+    const checkEnd = createSessionInputStorage('source-user', 'input-workspace', factory);
+    expect(await checkEnd.list()).toEqual([]);
+    await checkEnd.close();
   });
 });

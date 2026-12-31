@@ -12,7 +12,11 @@ import {
   type SessionId,
 } from '@lody/shared';
 import i18next from 'i18next';
-import { createAppServerInputPorts } from './app-server-input-owner';
+import {
+  createAppServerInputPorts,
+  deleteLegacySessionInputRow,
+  drainLegacySessionInputs,
+} from './app-server-input-owner';
 import { createAcceptedSessionInputs, SessionInputNotSentError } from './session-accepted-inputs';
 import { createSessionInputStorage } from './session-input-storage';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
@@ -110,6 +114,8 @@ export function createWorkspaceAcceptedInputs(args: {
   accountId: string;
   workspaceId: string;
   localIdentity?: E2eeLocalDataIdentity;
+  /** Optional injected IndexedDB factory (defaults to global `indexedDB`). */
+  idbFactory?: IDBFactory;
   paused?: boolean;
   /** Additional host admission for device-local references, beyond shared preparation. */
   validateLocalAttachments?(send: PendingSessionSend): Promise<void>;
@@ -161,6 +167,55 @@ export function createWorkspaceAcceptedInputs(args: {
           throw new SessionInputNotSentError(text('sessions.sendError'));
       }
     };
+
+    const isCanonicalVisible = (
+      sessionId: SessionId,
+      inputId: string,
+      delivery: PendingSessionSend['delivery'],
+      signal: AbortSignal
+    ) => {
+      if (delivery.kind === 'queue') {
+        return runtime.sendResources.withSessionStore(
+          sessionId,
+          (store) => {
+            const queued = ((store.getState().mq ?? []) as MessageQueueItem[]).some(
+              (item) => item.userTurnId === inputId
+            );
+            if (queued) return true;
+            const index = store.history.indexOf(inputId);
+            return index >= 0 && store.history.turn(index) !== undefined;
+          },
+          signal
+        );
+      }
+      return args.visible(
+        {
+          id: inputId,
+          sessionId,
+          workspaceId: args.workspaceId,
+          sequence: 1,
+          delivery,
+          entry: {
+            id: inputId,
+            role: 'user',
+            timestamp: '',
+            status: 'pending',
+            read: false,
+            finished: true,
+            fileDiff: [],
+            items: [],
+          },
+          attachments: [],
+        },
+        signal
+      );
+    };
+
+    const legacyIdbFactory =
+      args.idbFactory ?? (typeof indexedDB !== 'undefined' ? indexedDB : undefined);
+    const legacyDrainController = new AbortController();
+    let legacyDrainDone: Promise<void> | undefined;
+    let inputOwnerRef: ReturnType<typeof createAcceptedSessionInputs> | undefined;
 
     const ports = createAppServerInputPorts({
       resources: runtime.sendResources,
@@ -237,50 +292,58 @@ export function createWorkspaceAcceptedInputs(args: {
         pendingAttachmentSources.delete(inputId);
         await canonicalInput.cancelAttachmentStaging(sessionId, inputId).catch(() => false);
       },
-      isVisible: (sessionId, inputId, delivery, signal) => {
-        if (delivery.kind === 'queue') {
-          return runtime.sendResources.withSessionStore(
-            sessionId,
-            (store) => {
-              const queued = ((store.getState().mq ?? []) as MessageQueueItem[]).some(
-                (item) => item.userTurnId === inputId
-              );
-              if (queued) return true;
-              const index = store.history.indexOf(inputId);
-              return index >= 0 && store.history.turn(index) !== undefined;
-            },
-            signal
-          );
-        }
-        return args.visible(
-          {
-            id: inputId,
-            sessionId,
-            workspaceId: args.workspaceId,
-            sequence: 1,
-            delivery,
-            entry: {
-              id: inputId,
-              role: 'user',
-              timestamp: '',
-              status: 'pending',
-              read: false,
-              finished: true,
-              fileDiff: [],
-              items: [],
-            },
-            attachments: [],
-          },
-          signal
-        );
-      },
+      isVisible: isCanonicalVisible,
       confirmed: (send) => {
         if (send.delivery.kind !== 'guide') args.onDelivered?.(send.sessionId, send.id);
       },
       unknownMessage: () => text('sessions.inputOutcomeUnknown'),
       diagnose: args.diagnose,
+      ...(legacyIdbFactory
+        ? {
+            beforeFirstList: async (storage) => {
+              if (!legacyDrainDone) {
+                legacyDrainDone = drainLegacySessionInputs({
+                  accountId: args.accountId,
+                  workspaceId: args.workspaceId,
+                  localIdentity: args.localIdentity,
+                  idbFactory: legacyIdbFactory,
+                  storage,
+                  lookupReceipt: (sessionId, inputId, signal) =>
+                    canonicalInput.lookupReceipt(sessionId, inputId, signal),
+                  isVisible: isCanonicalVisible,
+                  unknownMessage: () => text('sessions.inputOutcomeUnknown'),
+                  diagnose: args.diagnose,
+                  signal: legacyDrainController.signal,
+                }).then((result) => {
+                  const hasHydrated =
+                    result.queuedIds.length > 0 ||
+                    result.unknownIds.length > 0 ||
+                    result.confirmedIds.length > 0 ||
+                    result.failedIds.length > 0;
+                  if (hasHydrated && !args.paused && !legacyDrainController.signal.aborted) {
+                    queueMicrotask(() => {
+                      if (!legacyDrainController.signal.aborted) {
+                        void inputOwnerRef?.resume().catch(() => {});
+                      }
+                    });
+                  }
+                });
+              }
+              await legacyDrainDone;
+            },
+            onLegacyRowRemove: (id) =>
+              deleteLegacySessionInputRow(
+                args.accountId,
+                args.workspaceId,
+                id,
+                legacyIdbFactory,
+                args.localIdentity
+              ),
+          }
+        : {}),
     });
     const inputOwner = createAcceptedSessionInputs(ports);
+    inputOwnerRef = inputOwner;
     return {
       ...inputOwner,
       enqueue(send: Omit<PendingSessionSend, 'sequence' | 'error'>) {
@@ -297,6 +360,7 @@ export function createWorkspaceAcceptedInputs(args: {
         await inputOwner.cancel(id);
       },
       async dispose() {
+        legacyDrainController.abort();
         pendingAttachmentSources.clear();
         await inputOwner.dispose();
       },
