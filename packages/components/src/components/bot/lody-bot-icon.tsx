@@ -225,7 +225,7 @@ const topBarStyles = stylex.create({
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
-  sidebarAvatarRail: { width: 18, height: 18 },
+  sidebarAvatarRail: { width: 36, height: 36 },
   sidebarAvatarLarge: { width: 28, height: 28 },
   sidebarAvatarIdle: {
     filter: {
@@ -289,7 +289,7 @@ export function BotSidebarAvatar({
 }: {
   avatarUrl?: string | null;
   active: boolean;
-  size?: 16 | 18 | 28;
+  size?: 16 | 28 | 36;
 }) {
   const src = avatarUrl?.trim() || coordinatorIdleAvatarUrl;
   return (
@@ -302,9 +302,9 @@ export function BotSidebarAvatar({
       data-bot-sidebar-avatar=""
       {...stylex.props(
         topBarStyles.sidebarAvatar,
-        size === 18 && topBarStyles.sidebarAvatarRail,
+        size === 36 && topBarStyles.sidebarAvatarRail,
         size === 28 && topBarStyles.sidebarAvatarLarge,
-        active ? topBarStyles.sidebarAvatarActive : topBarStyles.sidebarAvatarIdle
+        active || size === 36 ? topBarStyles.sidebarAvatarActive : topBarStyles.sidebarAvatarIdle
       )}
     />
   );

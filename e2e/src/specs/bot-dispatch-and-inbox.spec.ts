@@ -1,6 +1,7 @@
 import { expect, test } from '../harness/fixtures.js';
 import type { AcpPromptAction } from '../harness/scripted-acp-server.js';
 import {
+  botNavigationRow,
   enableBotMode,
   globalInboxAlertTrigger,
   openBotRoute,
@@ -177,6 +178,11 @@ test(
       timeout: 15_000,
     });
 
+    const sidebarRow = botNavigationRow(desktop.page, bot.id);
+    const preview = sidebarRow.locator('[data-bot-message-preview]');
+    await expect(preview).toHaveText('No messages yet');
+    await expect(sidebarRow.locator('time')).toHaveCount(0);
+
     await desktop.sendPrompt('[BOT-DISPATCH-1] Prepare the canary release checklist.');
 
     const dispatchStart = await acp.waitForEvent(
@@ -231,6 +237,8 @@ test(
       .filter({ hasText: FIRST_BUBBLE_TEXT })
       .first();
     await expect(firstBubble).toBeVisible({ timeout: 20_000 });
+    await expect(preview).toHaveText(FIRST_BUBBLE_TEXT);
+    await expect(sidebarRow.locator('time')).toBeVisible();
     const firstCard = desktop.page
       .locator('[data-coordinator-proactive-card]')
       .filter({ hasText: 'Start canary' })
@@ -275,6 +283,7 @@ test(
       desktop.page.getByRole('button', { name: 'Scroll to latest message', exact: true })
     ).toHaveCount(0);
 
+    await expect(preview).toHaveText(SECOND_BUBBLE_TEXT);
     const secondDetail = await openGlobalInboxDecisionDetail(desktop.page, SECOND_BUBBLE_TEXT);
     await secondDetail.locator('[data-coordinator-card-dismiss]').click();
     await expect(desktop.page.locator('[data-global-inbox-panel="detail"]')).toBeHidden({
