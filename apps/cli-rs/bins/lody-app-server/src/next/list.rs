@@ -757,6 +757,12 @@ impl ChildIndex {
         true
     }
 
+    fn set_all_revs(&mut self, cut: u64) {
+        for rev in self.revs.values_mut() {
+            *rev = cut;
+        }
+    }
+
     fn page(
         &self,
         parent_id: &str,
@@ -967,11 +973,7 @@ impl Catalog {
         (self.unread_count, self.waiting_count)
     }
 
-    pub(super) fn advance_with_children(
-        &mut self,
-        cut: u64,
-        changes: Vec<(String, Option<ProjectedRow>)>,
-    ) -> usize {
+    pub(super) fn seed_default_view(&mut self, cut: u64) {
         if self.through.is_none() && self.recent.is_empty() {
             // Seed the default active view during cold rebuild so a badge-first
             // sync populates it in the same single pass without re-scanning rows.
@@ -981,61 +983,81 @@ impl Catalog {
                 revision: cut,
             });
         }
-        let mut changed = 0;
-        for (id, next) in changes {
-            let (next_top, next_child, next_child_unread) = match next {
-                Some(ProjectedRow::TopLevel(c)) => (Some(c), None, false),
-                Some(ProjectedRow::Child { entry, unread }) => (None, Some(entry), unread),
-                None => (None, None, false),
+    }
+
+    pub(super) fn finish_rebuild(&mut self, cut: u64) {
+        self.through = Some(cut);
+        for view in &mut self.recent {
+            view.revision = cut;
+        }
+        self.children.set_all_revs(cut);
+    }
+
+    pub(super) fn apply_row(&mut self, cut: u64, id: String, next: Option<ProjectedRow>) -> bool {
+        let (next_top, next_child, next_child_unread) = match next {
+            Some(ProjectedRow::TopLevel(c)) => (Some(c), None, false),
+            Some(ProjectedRow::Child { entry, unread }) => (None, Some(entry), unread),
+            None => (None, None, false),
+        };
+        let child_badge_changed =
+            self.update_child_badge(&id, next_child.as_ref().map(|e| (e, next_child_unread)));
+        let child_changed = self.children.update(cut, &id, next_child);
+        let top_changed = self.sessions.get(&id) != next_top.as_ref();
+        if top_changed {
+            let old_facets = self.sessions.get(&id).and_then(Candidate::facet_refs);
+            let new_facets = next_top.as_ref().and_then(Candidate::facet_refs);
+            let facets_changed = match (old_facets, new_facets) {
+                (None, None) => false,
+                (Some(old), Some(new)) => {
+                    old.archived != new.archived
+                        || old.unread != new.unread
+                        || old.project_id != new.project_id
+                        || !old.status.eq_ignore_ascii_case(new.status)
+                }
+                _ => true,
             };
-            let child_badge_changed =
-                self.update_child_badge(&id, next_child.as_ref().map(|e| (e, next_child_unread)));
-            let child_changed = self.children.update(cut, &id, next_child);
-            let top_changed = self.sessions.get(&id) != next_top.as_ref();
-            if top_changed {
-                let old_facets = self.sessions.get(&id).and_then(Candidate::facet_refs);
-                let new_facets = next_top.as_ref().and_then(Candidate::facet_refs);
-                let facets_changed = match (old_facets, new_facets) {
-                    (None, None) => false,
-                    (Some(old), Some(new)) => {
-                        old.archived != new.archived
-                            || old.unread != new.unread
-                            || old.project_id != new.project_id
-                            || !old.status.eq_ignore_ascii_case(new.status)
-                    }
-                    _ => true,
-                };
-                if facets_changed {
-                    if let Some(old) = old_facets {
-                        self.facets.remove(&id, old);
-                    }
-                    if let Some(new) = new_facets {
-                        self.facets.insert(&id, new);
-                    }
+            if facets_changed {
+                if let Some(old) = old_facets {
+                    self.facets.remove(&id, old);
                 }
-                let kids = self
-                    .child_badges_by_parent
-                    .get(&id)
-                    .copied()
-                    .unwrap_or_default();
-                let old_state = compute_badge_state(self.sessions.get(&id), kids);
-                let new_state = compute_badge_state(next_top.as_ref(), kids);
-                self.apply_badge_delta(old_state, new_state);
-                for view in &mut self.recent {
-                    let message = next_top
-                        .as_ref()
-                        .and_then(|session| session.select(&view.filter));
-                    if view.rows.update(&id, message) {
-                        view.revision = cut;
-                    }
-                }
-                if let Some(row) = next_top {
-                    self.sessions.insert(id, row);
-                } else {
-                    self.sessions.remove(&id);
+                if let Some(new) = new_facets {
+                    self.facets.insert(&id, new);
                 }
             }
-            if top_changed || child_changed || child_badge_changed {
+            let kids = self
+                .child_badges_by_parent
+                .get(&id)
+                .copied()
+                .unwrap_or_default();
+            let old_state = compute_badge_state(self.sessions.get(&id), kids);
+            let new_state = compute_badge_state(next_top.as_ref(), kids);
+            self.apply_badge_delta(old_state, new_state);
+            for view in &mut self.recent {
+                let message = next_top
+                    .as_ref()
+                    .and_then(|session| session.select(&view.filter));
+                if view.rows.update(&id, message) {
+                    view.revision = cut;
+                }
+            }
+            if let Some(row) = next_top {
+                self.sessions.insert(id, row);
+            } else {
+                self.sessions.remove(&id);
+            }
+        }
+        top_changed || child_changed || child_badge_changed
+    }
+
+    pub(super) fn advance_with_children(
+        &mut self,
+        cut: u64,
+        changes: Vec<(String, Option<ProjectedRow>)>,
+    ) -> usize {
+        self.seed_default_view(cut);
+        let mut changed = 0;
+        for (id, next) in changes {
+            if self.apply_row(cut, id, next) {
                 changed += 1;
             }
         }

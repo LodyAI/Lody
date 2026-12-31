@@ -205,7 +205,7 @@ async function runNextPhase(
     longSessionId: string;
     longTurns: StoredTurn[];
   }
-): Promise<{ inputId: string; prompt: string; reply: string }> {
+): Promise<{ inputId: string; prompt: string; reply: string; loroToolCallId: string }> {
   const token = randomBytes(32).toString('hex');
   const proc = spawnAppServer(appServerBin, home, data, token);
   let host: AppServerPipeConnection | undefined;
@@ -248,31 +248,39 @@ async function runNextPhase(
     assert.equal(started.machineId, expected.machineId);
 
     currentStage = 'phase2-ui-connect';
-    const minted = await host.request<Json>('ui/mint-token', { ttlMs: 60_000 });
-    assert.ok(typeof minted.uiToken === 'string');
-    ui = await AppServerPipeConnection.connect({
-      ipcPath: endpoint,
-      role: 'ui_client',
-      token: minted.uiToken,
-      clientInstanceId: 'ui-' + randomBytes(8).toString('hex'),
-      capabilities: ['wire_v1'],
-      requestTimeoutMs: 30_000,
-    });
+    const openUi = async () => {
+      const minted = await host!.request<Json>('ui/mint-token', { ttlMs: 60_000 });
+      assert.ok(typeof minted.uiToken === 'string');
+      return AppServerPipeConnection.connect({
+        ipcPath: endpoint,
+        role: 'ui_client',
+        token: minted.uiToken,
+        clientInstanceId: 'ui-' + randomBytes(8).toString('hex'),
+        capabilities: ['wire_v1'],
+        requestTimeoutMs: 30_000,
+      });
+    };
+    ui = await openUi();
+
+    const desktop = async <T,>(
+      client: AppServerPipeConnection,
+      action: string,
+      payload: unknown
+    ): Promise<T> => {
+      const reply = await client.request<{ reply: { data: T } }>(METHOD_CLIENT_EXECUTE, {
+        command: {
+          domain: 'extended',
+          namespace: 'desktopWorkspace',
+          schema_version: 1,
+          action,
+          payload,
+        },
+      });
+      return reply.reply.data;
+    };
 
     const invokeNext = async <T,>(action: string, payload: unknown): Promise<T> => {
-      const reply = await ui!.request<{ reply: { data: { value?: T; error?: string } } }>(
-        METHOD_CLIENT_EXECUTE,
-        {
-          command: {
-            domain: 'extended',
-            namespace: 'desktopWorkspace',
-            schema_version: 1,
-            action,
-            payload,
-          },
-        }
-      );
-      const dataField = reply.reply.data;
+      const dataField = await desktop<{ value?: T; error?: string }>(ui!, action, payload);
       if (dataField.error !== undefined) throw new Error(dataField.error);
       assert.ok('value' in dataField, `missing ${action} response`);
       return dataField.value as T;
@@ -281,10 +289,12 @@ async function runNextPhase(
     currentStage = 'phase2-next-attach';
     const access = await waitFor(async () => {
       try {
-        return await invokeNext<{ workspaceId: string; machineId: string; userId: string }>(
-          'nextAttach',
-          {}
-        );
+        return await invokeNext<{
+          workspaceId: string;
+          machineId: string;
+          userId: string;
+          scopeId: number;
+        }>('nextAttach', {});
       } catch (error) {
         // Mirror the desktop: only a busy workspace can retry its read-only attach.
         if (error instanceof Error && error.message === 'busy') return undefined;
@@ -382,22 +392,21 @@ async function runNextPhase(
       loroForward.items.map((row) => row.body),
       expected.loroTexts.slice(2, 4)
     );
-    const loroWatchId = 23;
-    const loroWatch = await invokeNext<{ result: { page: { items: Array<{ body: string }> } } }>(
-      'nextCall',
-      {
+    const watchLoro = (id: number, query: Json = loroQuery, rows = 2) =>
+      invokeNext<{ result: { page: { items: Array<{ body: string }> } } }>('nextCall', {
         workspaceId: access.workspaceId,
         data: {
-          id: loroWatchId,
+          id,
           method: 'view/watch',
           params: {
-            query: loroQuery,
-            window: { at: 'tail', rows: 2, bytes: 65_536 },
+            query,
+            window: { at: 'tail', rows, bytes: 65_536 },
             push: { frames: 1, bytes: 65_536 },
           },
         },
-      }
-    );
+      });
+    const loroWatchId = 23;
+    const loroWatch = await watchLoro(loroWatchId);
     assert.deepEqual(
       loroWatch.result.page.items.map((row) => row.body),
       expected.loroTexts.slice(2, 4)
@@ -429,6 +438,78 @@ async function runNextPhase(
       (await readPage(25, loroQuery, 'tail', 2)).result.page.items.map((row) => row.body),
       expected.loroTexts.slice(2, 4)
     );
+
+    // Read structured tool blocks from a normal-length Loro assistant row via `nextBlocks`.
+    currentStage = 'phase2-loro-blocks';
+    const loroAssistant = loroTail.items[1]!;
+    assert.equal(loroAssistant.detail?.role, 'assistant');
+    assert.notEqual(loroAssistant.detail?.truncated, true);
+    const callBlocks = (
+      sessionId: string,
+      id: string,
+      version: number,
+      extra: Json = {}
+    ) =>
+      invokeNext<{
+        id: string;
+        version: number;
+        items: Array<{
+          kind: string;
+          text?: string;
+          truncated?: boolean;
+          id?: string;
+          title?: string;
+          status?: string;
+          toolKind?: string;
+          toolName?: string;
+        }>;
+        nextCursor?: string;
+      }>('nextBlocks', {
+        workspaceId: access.workspaceId,
+        data: { sessionId, id, version, ...extra },
+      });
+    await assert.rejects(
+      callBlocks(expected.loroSessionId, loroAssistant.id, (loroAssistant.version + 1) >>> 0),
+      { message: 'stale' },
+      'nextBlocks with wrong version must be rejected'
+    );
+    await assert.rejects(
+      callBlocks(expected.longSessionId, loroAssistant.id, loroAssistant.version),
+      { message: 'stale' },
+      'nextBlocks across sessions must be rejected'
+    );
+    const loroBlocks: Array<{
+      kind: string;
+      text?: string;
+      id?: string;
+      title?: string;
+      status?: string;
+      toolKind?: string;
+    }> = [];
+    let blocksCursor: string | undefined;
+    for (let pageIndex = 0; pageIndex < 16; pageIndex += 1) {
+      const page = await callBlocks(expected.loroSessionId, loroAssistant.id, loroAssistant.version, {
+        limit: 1,
+        ...(blocksCursor ? { cursor: blocksCursor } : {}),
+      });
+      assert.equal(page.id, loroAssistant.id);
+      assert.equal(page.version, loroAssistant.version);
+      assert.ok(page.items.length > 0, 'nextBlocks page must not be empty');
+      loroBlocks.push(...page.items);
+      if (!page.nextCursor) {
+        blocksCursor = undefined;
+        break;
+      }
+      blocksCursor = page.nextCursor;
+    }
+    assert.equal(blocksCursor, undefined, 'nextBlocks pagination exceeded bounded loop');
+    const loroToolBlock = loroBlocks.find((item) => item.kind === 'toolCall');
+    assert.ok(loroToolBlock, 'Loro assistant row must expose a toolCall block');
+    assert.equal(loroToolBlock.title, 'Inspect workspace');
+    assert.equal(loroToolBlock.status, 'completed');
+    assert.equal(loroToolBlock.toolKind, 'read');
+    assert.ok(typeof loroToolBlock.id === 'string' && loroToolBlock.id.startsWith('tc-'));
+    const loroToolCallId = loroToolBlock.id;
 
     // Resolve both sides of another real Loro conversation by their delivered row and byte offset.
     currentStage = 'phase2-loro-long';
@@ -469,6 +550,91 @@ async function runNextPhase(
         if (!chunk.more) break;
       }
       assert.equal(text, full);
+    }
+
+    // An ordinary, separately authenticated window temporarily withdraws one
+    // row's explicit history backend. Both Next views are still waiting for Ready.
+    currentStage = 'phase2-loro-row-watch';
+    const targetWatch = 40;
+    const siblingWatch = 41;
+    const { workspaceId } = access;
+    const target = await watchLoro(targetWatch);
+    const sibling = await watchLoro(siblingWatch, longQuery, 1);
+    assert.deepEqual(target.result.page.items.map((row) => row.body), expected.loroTexts.slice(2));
+    assert.deepEqual(sibling.result.page.items, tail.items);
+    const ready = (watchId: number) => invokeNext('nextReady', { workspaceId, watchId });
+    const lost = Promise.withResolvers<void>();
+    const errors: Array<{ watchId?: number; error: string }> = [];
+    const stopEvents = ui.onNotification(({ method, params }) => {
+      if (method !== 'desktop-workspace/event') return;
+      const event = params as {
+        channel?: string;
+        payload?: {
+          workspaceId: string;
+          scopeId: number;
+          watchId?: number;
+          error?: string;
+          notice?: { method: string };
+        };
+      };
+      const p = event.payload;
+      if (
+        event.channel !== 'next' ||
+        p?.workspaceId !== workspaceId ||
+        p.scopeId !== access.scopeId
+      ) return;
+      if (p.notice?.method === 'scope/invalidated') {
+        errors.push({ error: 'workspace invalidated' });
+        lost.resolve();
+      } else if (p.error) {
+        errors.push({ watchId: p.watchId, error: p.error });
+        if (p.watchId === targetWatch) lost.resolve();
+      }
+    });
+    const editor = await openUi();
+    try {
+      currentStage = 'phase2-loro-row-meta';
+      assert.equal(await desktop(editor, 'available', { workspaceId }), true);
+      const commit = async (restore: boolean) => {
+        const receipt = await desktop<{ outcome: string }>(editor, 'commit', {
+          workspaceId,
+          command: {
+            kind: 'upsert-doc',
+            docId: 'session-' + expected.loroSessionId,
+            ...(restore ? { patch: { historyBackend: 'loro' } } : { patch: {}, clear: ['historyBackend'] }),
+          },
+        });
+        assert.equal(receipt.outcome, 'committed');
+      };
+      await commit(false);
+      try {
+        currentStage = 'phase2-loro-row-watch-loss';
+        await awaitExitWithin(lost.promise, 15_000, 'Loro view did not close before Ready');
+        assert.deepEqual(errors, [{ watchId: targetWatch, error: 'unauthorized' }]);
+        await assert.rejects(
+          callBlocks(expected.loroSessionId, loroAssistant.id, loroAssistant.version),
+          { message: 'unauthorized' }
+        );
+        await assert.rejects(readPage(42, loroQuery, 'tail', 2), { message: 'unauthorized' });
+        await assert.rejects(ready(targetWatch), { message: 'closed' });
+        currentStage = 'phase2-loro-row-sibling';
+        await ready(siblingWatch);
+        assert.deepEqual((await readPage(43, longQuery, 'tail', 1)).result.page.items, tail.items);
+      } finally {
+        await commit(true);
+      }
+      currentStage = 'phase2-loro-row-restored';
+      await assert.rejects(ready(targetWatch), { message: 'closed' });
+      const fresh = await watchLoro(44);
+      assert.deepEqual(fresh.result.page.items, target.result.page.items);
+      await ready(44);
+      assert.deepEqual(errors, [{ watchId: targetWatch, error: 'unauthorized' }]);
+      for (const watchId of [siblingWatch, 44]) {
+        await invokeNext('nextClose', { workspaceId, watchId });
+      }
+    } finally {
+      stopEvents();
+      await editor.close('row_check_complete');
     }
 
     // Submit a real turn through Next against the Node-registered mock-parity-v2 AgentConfig.
@@ -537,7 +703,7 @@ async function runNextPhase(
     assert.deepEqual(exited, { code: 0, signal: null });
     assertProcessGone(pid);
     await assertLocksReleased(data);
-    return { inputId, prompt, reply };
+    return { inputId, prompt, reply, loroToolCallId };
   } finally {
     await ui?.close('cleanup').catch(() => {});
     await host?.close('cleanup').catch(() => {});
@@ -730,7 +896,16 @@ export async function runNextNodeHandoffCheck(): Promise<Record<string, unknown>
       assert.equal(loroMetaAfter.latestUserMsgId, expected.loroTurns[2]!.id);
       assert.equal(loroMetaAfter.status?.type, 'idle');
       assert.deepEqual(loroMetaAfter.project, expected.projectMeta);
-      assert.deepEqual(await waitSettled(node2, expected.loroSessionId), expected.loroTurns);
+      const reopenedLoroTurns = await waitSettled(node2, expected.loroSessionId);
+      assert.deepEqual(reopenedLoroTurns, expected.loroTurns);
+      const reopenedToolItem = (reopenedLoroTurns[3]!.items ?? []).find((raw) => {
+        const item = raw as Json;
+        return item.type === 'tool_call' && item.toolCallId === nextTurn.loroToolCallId;
+      }) as Json | undefined;
+      assert.ok(reopenedToolItem, 'Loro tool_call block must survive reopen unchanged');
+      assert.equal(reopenedToolItem.title, 'Inspect workspace');
+      assert.equal(reopenedToolItem.status, 'completed');
+      assert.equal(reopenedToolItem.kind, 'read');
 
       currentStage = 'phase3-loro-long';
       const longMeta = await readMetaSnapshot(node2, expected.longSessionId);
@@ -780,6 +955,8 @@ export async function runNextNodeHandoffCheck(): Promise<Record<string, unknown>
       lockCollisionRejected: true,
       nextReadNodeProjectAndTurnOk: true,
       loroPreviewReadOnlyRejectedOk: true,
+      loroBlocksAndReopenOk: true,
+      loroRowAccessLostBeforeReadyOk: true,
       loroLongBodiesAndReopenOk: true,
       nodeReopenReadbackAndFollowupOk: true,
     };

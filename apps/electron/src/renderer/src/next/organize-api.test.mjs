@@ -6,8 +6,11 @@ import {
   buildBatchOperation,
   failedBatchIds,
   mergeBatchIds,
+  normalizeOrganizeCandidates,
   organizeApi,
   parseBatchIds,
+  selectedBatchIdsSet,
+  toggleBatchCandidateId,
   validSessionId
 } from './organize-api.ts'
 
@@ -130,4 +133,48 @@ void test('organizeApi validates related response ownership and item structure',
     truncated: false
   }))
   await assert.rejects(() => badItemApi.related('root'), { message: 'unconfirmed' })
+})
+
+void test('visible candidates normalize safely, freeze selection by ID, and cap at 20', () => {
+  const normalized = normalizeOrganizeCandidates([
+    { id: 's1', title: 'First' },
+    { id: 's1', title: 'Duplicate ignored' },
+    { id: ' bad ', title: 'Whitespace' },
+    { id: 's\x00x', title: 'NUL' },
+    { id: 's2', title: 'Second' }
+  ])
+  assert.deepEqual(normalized, [
+    { id: 's1', title: 'First' },
+    { id: 's2', title: 'Second' }
+  ])
+  assert.deepEqual(normalizeOrganizeCandidates(undefined), [])
+
+  // Selecting by stable ID stays frozen when visible page titles/rows change.
+  let raw = ''
+  const a = toggleBatchCandidateId(raw, 's1')
+  assert.deepEqual(a, { value: 's1', added: true, capped: false })
+  raw = a.value
+  const b = toggleBatchCandidateId(raw, 's2')
+  raw = b.value
+  assert.equal(selectedBatchIdsSet(raw).has('s1'), true)
+  // After page refresh reorders/renames rows, unchecking removes only the matching ID.
+  const u = toggleBatchCandidateId(raw, 's1')
+  assert.deepEqual(u, { value: 's2', added: false, capped: false })
+  raw = u.value
+  assert.equal(selectedBatchIdsSet(raw).has('s1'), false)
+  assert.equal(selectedBatchIdsSet(raw).has('s2'), true)
+  assert.deepEqual(toggleBatchCandidateId(raw, ' bad '), {
+    value: 's2',
+    added: false,
+    capped: false
+  })
+
+  // Adding beyond MAX_BATCH_ITEMS keeps existing selection intact and reports capped.
+  let full = Array.from({ length: MAX_BATCH_ITEMS }, (_, i) => `k${i}`).join('\n')
+  const over = toggleBatchCandidateId(full, 'extra-21')
+  assert.deepEqual(over, { value: full, added: false, capped: true })
+  const merged = mergeBatchIds(full, ['k0', 'extra-21', 'extra-22'])
+  assert.equal(merged.added, 0)
+  assert.equal(merged.capped, true)
+  assert.equal(merged.value.split('\n').length, MAX_BATCH_ITEMS)
 })

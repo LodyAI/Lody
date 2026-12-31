@@ -1079,11 +1079,7 @@ fn mutate_roost_session_entries_locked(
             model_info,
         } => retry_roost_locked_write(
             || {
-                let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
-                if !entries
-                    .iter()
-                    .any(|e| e.get("id").and_then(Value::as_str) == Some(assistant_id.as_str()))
-                {
+                if roost_read_raw_entry(hub, workspace_id, session_id, assistant_id)?.is_none() {
                     let mut map = serde_json::Map::new();
                     map.insert("id".to_string(), json!(assistant_id));
                     map.insert("userTurnId".to_string(), json!(user_turn_id));
@@ -1508,10 +1504,9 @@ fn mutate_roost_session_entries_locked(
             timestamp,
         } => retry_roost_locked_write(
             || {
-                let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
-                if !entries.iter().any(|e| {
-                    e.get("id").and_then(Value::as_str) == Some(continuation_turn_id.as_str())
-                }) {
+                if roost_read_raw_entry(hub, workspace_id, session_id, continuation_turn_id)?
+                    .is_none()
+                {
                     let mut map = serde_json::Map::new();
                     map.insert("id".to_string(), json!(continuation_turn_id));
                     map.insert("role".to_string(), json!("user"));
@@ -1524,17 +1519,12 @@ fn mutate_roost_session_entries_locked(
                     if let Some(uid) = user_id {
                         map.insert("userId".to_string(), json!(uid));
                     }
-                    let previous = entries
-                        .iter()
-                        .rev()
-                        .find(|e| {
-                            e.get("id").and_then(Value::as_str)
-                                == Some(interrupted_turn_id.as_str())
-                        })
-                        .and_then(|e| e.get("inputConfig"));
+                    let previous =
+                        roost_read_raw_entry(hub, workspace_id, session_id, interrupted_turn_id)?;
+                    let previous_cfg = previous.as_ref().and_then(|e| e.get("inputConfig"));
                     map.insert(
                         "inputConfig".to_string(),
-                        continuation_input_config(previous, text),
+                        continuation_input_config(previous_cfg, text),
                     );
                     let mut entry = Value::Object(map);
                     append_json_streaming_text(&mut entry, "text", text);
@@ -2806,3 +2796,94 @@ fn apply_clear_thread_goal_entries(
 mod goal_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod roost_point_read_tests {
+    use super::*;
+    use loro_repo_types::RoostBatchWrite;
+
+    #[test]
+    fn ensure_assistant_and_continuation_preserve_duplicate_id_semantics() {
+        let hub = LoroEngineHub::in_memory(lody_ports::MachineId("m-point".into()));
+        let ws = WorkspaceId("lw_point".into());
+        let sid = "sess-point";
+
+        // Seed duplicate primaries for `u-int`; continuation must read `inputConfig` from the last.
+        let room = canonical_roost_room(&ws, sid).expect("room");
+        hub.ensure_room(&ws, &room, BTreeMap::new())
+            .expect("ensure room");
+        let owner_b64 = hub.roost_owner_b64().to_string();
+        for payload in [
+            json!({
+                "id": "u-int",
+                "role": "user",
+                "timestamp": "2026-12-31T00:00:01Z",
+                "items": [{ "type": "text", "text": "first" }],
+                "inputConfig": { "prompt": "first", "modelId": "model-old" },
+            }),
+            json!({
+                "id": "u-int",
+                "role": "user",
+                "timestamp": "2026-12-31T00:00:02Z",
+                "items": [{ "type": "text", "text": "second" }],
+                "inputConfig": { "prompt": "second", "modelId": "model-new" },
+            }),
+        ] {
+            let env = json!({
+                "lodyHistory": {
+                    "version": "1",
+                    "kind": "message",
+                    "businessId": "u-int",
+                    "segmentId": "primary",
+                },
+                "content": payload,
+                "attachments": [],
+            });
+            let _result = hub
+                .execute(ClientRequest::RoostWriteBatch {
+                    namespace: ws.0.clone(),
+                    room: room.clone(),
+                    owner_b64: owner_b64.clone(),
+                    writes: vec![RoostBatchWrite::Create {
+                        parents: Vec::new(),
+                        content_json: serde_json::to_string(&env).expect("env json"),
+                    }],
+                    index_puts: Vec::new(),
+                    expected_event_cursor: None,
+                    expected_indexes: Vec::new(),
+                    receipt_checks: Vec::new(),
+                    commit_metadata: None,
+                    derived_indexes: None,
+                    exclusive: false,
+                    writer: None,
+                })
+                .expect("seed duplicate u-int");
+        }
+
+        let ensure_op = LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: "asst-1".to_owned(),
+            user_turn_id: "u-int".to_owned(),
+            timestamp: "2026-12-31T00:00:03Z".to_owned(),
+            started_at: 3_000,
+            model_info: None,
+        };
+        mutate_loro_session_doc(&hub, &ws, sid, true, &ensure_op, None).expect("ensure once");
+        mutate_loro_session_doc(&hub, &ws, sid, true, &ensure_op, None).expect("ensure replay");
+
+        let cont_op = LoroSessionDocMutation::AppendInterruptedContinuation {
+            interrupted_turn_id: "u-int".to_owned(),
+            continuation_turn_id: "u-cont".to_owned(),
+            user_id: Some("local:owner".to_owned()),
+            text: "continue".to_owned(),
+            timestamp: "2026-12-31T00:00:04Z".to_owned(),
+        };
+        mutate_loro_session_doc(&hub, &ws, sid, true, &cont_op, None).expect("cont once");
+        mutate_loro_session_doc(&hub, &ws, sid, true, &cont_op, None).expect("cont replay");
+
+        let entries = roost_read_raw_entries(&hub, &ws, sid).expect("read entries");
+        assert_eq!(entries.iter().filter(|e| e["id"] == "asst-1").count(), 1);
+        let conts: Vec<_> = entries.iter().filter(|e| e["id"] == "u-cont").collect();
+        assert_eq!(conts.len(), 1);
+        assert_eq!(conts[0]["inputConfig"]["modelId"], json!("model-new"));
+    }
+}

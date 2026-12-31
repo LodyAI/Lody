@@ -266,6 +266,11 @@ export function ConversationPane({
     Boolean(canMutateProp ?? canMutateSession(sessionId, session)) &&
     Boolean(sessionId) &&
     !isReadOnly
+  const canReadReadOnlyBlocks =
+    isReadOnly &&
+    canReadBody &&
+    connectionState === 'connected' &&
+    Boolean(client && typeof client.blocks === 'function')
   const activeSessionIdRef = useRef<string | null>(sessionId)
   activeSessionIdRef.current = sessionId
   const canMutateRef = useRef(canMutate)
@@ -1290,14 +1295,18 @@ export function ConversationPane({
                           copy={copy}
                         />
                       )}
-                      {canMutate && client && sessionId && role === 'assistant' && (
-                        <MessageBlocks
-                          client={client}
-                          sessionId={sessionId}
-                          row={row}
-                          copy={copy}
-                        />
-                      )}
+                      {(canMutate || canReadReadOnlyBlocks) &&
+                        client &&
+                        sessionId &&
+                        role === 'assistant' && (
+                          <MessageBlocks
+                            client={canMutate ? client : { blocks: client.blocks }}
+                            sessionId={sessionId}
+                            row={row}
+                            copy={copy}
+                            readOnly={!canMutate}
+                          />
+                        )}
                       {showBodyControls ? (
                         <div className="nx-message-actions">
                           {hasPrevSlice ? (
@@ -1717,6 +1726,14 @@ export function ConversationPane({
                       sessionId={sessionId}
                       connectionState={connectionState}
                       archived={Boolean(sessionDetail?.archived)}
+                      refreshKey={
+                        connectionState === 'connected' &&
+                        session &&
+                        sessionDetail &&
+                        !sessionDetail.archived
+                          ? `${session.id}:${session.version}:${sessionDetail.updatedAt}:${sessionDetail.status}:${sessionDetail.activeTurnId ?? ''}`
+                          : undefined
+                      }
                     />
                     <Attachments
                       ref={attachmentsRef}

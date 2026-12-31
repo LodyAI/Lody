@@ -7,11 +7,15 @@ import {
   failedBatchIds,
   isKnownErrorCode,
   mergeBatchIds,
+  normalizeOrganizeCandidates,
   organizeApi,
   parseBatchIds,
+  selectedBatchIdsSet,
+  toggleBatchCandidateId,
   type BatchChoice,
   type BatchResponse,
   type OrganizeCall,
+  type OrganizeCandidate,
   type RelatedItem,
   type RelatedResponse,
   type RelationKind
@@ -49,6 +53,8 @@ const labels = {
     batchPlaceholder: 'session-id-1\nsession-id-2',
     addCurrent: 'Add current',
     addRelated: 'Add related',
+    addVisible: 'Add visible',
+    visibleCandidates: 'Visible conversations',
     clear: 'Clear',
     batchOp: 'Operation',
     runBatch: 'Apply',
@@ -106,6 +112,8 @@ const labels = {
     batchPlaceholder: 'session-id-1\nsession-id-2',
     addCurrent: '加入当前',
     addRelated: '加入相关',
+    addVisible: '加入当前页',
+    visibleCandidates: '当前可见会话',
     clear: '清空',
     batchOp: '操作',
     runBatch: '执行',
@@ -179,7 +187,18 @@ function collectRelatedIds(data: RelatedResponse | null): string[] {
   return ids
 }
 
-export function OrganizePanel({ client, sessionId, copy, onClose, onChange }: PanelProps) {
+export interface OrganizePanelProps extends PanelProps {
+  candidates?: readonly OrganizeCandidate[]
+}
+
+export function OrganizePanel({
+  client,
+  sessionId,
+  copy,
+  onClose,
+  onChange,
+  candidates
+}: OrganizePanelProps) {
   const t = labels[detectLocale()]
   const batchIdsId = useId()
   const batchOpId = useId()
@@ -376,6 +395,8 @@ export function OrganizePanel({ client, sessionId, copy, onClose, onChange }: Pa
       related.items.length > 0)
   const failedIds = batchResult ? failedBatchIds(batchResult) : []
   const relatedCandidates = collectRelatedIds(related)
+  const visibleCandidates = normalizeOrganizeCandidates(candidates)
+  const selectedIds = selectedBatchIdsSet(batchRaw)
 
   return (
     <ToolPanel
@@ -484,6 +505,40 @@ export function OrganizePanel({ client, sessionId, copy, onClose, onChange }: Pa
         <label htmlFor={batchIdsId} className="nx-tool-muted">
           {t.batchIdsLabel}
         </label>
+        {visibleCandidates.length > 0 && (
+          <ul
+            className="nxo-candidates"
+            data-testid="next-organize-candidates"
+            aria-label={t.visibleCandidates}
+          >
+            {visibleCandidates.map((item) => {
+              const checked = selectedIds.has(item.id)
+              return (
+                <li
+                  key={item.id}
+                  className="nxo-candidate"
+                  data-testid="next-organize-candidate"
+                  data-session-id={item.id}
+                >
+                  <label className="nxo-candidate-label">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={actionBusy !== null}
+                      onChange={() => {
+                        const next = toggleBatchCandidateId(batchRaw, item.id)
+                        setBatchRaw(next.value)
+                        if (next.capped) setNotice({ tone: 'warn', text: t.batchCapped })
+                      }}
+                    />
+                    <span className="nxo-row-title">{item.title || copy.untitledSession}</span>
+                    <span className="nxo-id">{item.id}</span>
+                  </label>
+                </li>
+              )
+            })}
+          </ul>
+        )}
         <textarea
           id={batchIdsId}
           className="nx-new-input nx-focusable"
@@ -521,6 +576,24 @@ export function OrganizePanel({ client, sessionId, copy, onClose, onChange }: Pa
           >
             {t.addRelated}
           </button>
+          {visibleCandidates.length > 0 && (
+            <button
+              type="button"
+              className="nx-btn-ghost nx-focusable"
+              data-testid="next-organize-batch-add-visible"
+              disabled={actionBusy !== null}
+              onClick={() => {
+                const merged = mergeBatchIds(
+                  batchRaw,
+                  visibleCandidates.map((item) => item.id)
+                )
+                setBatchRaw(merged.value)
+                if (merged.capped) setNotice({ tone: 'warn', text: t.batchCapped })
+              }}
+            >
+              {t.addVisible}
+            </button>
+          )}
           <button
             type="button"
             className="nx-btn-ghost nx-focusable"

@@ -94,6 +94,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/renderer/src/next/notifications.test.mjs',
       'src/renderer/src/next/cloud-account.test.mjs',
       'src/renderer/src/next/cloud-account-api.test.mjs',
+      'src/renderer/src/next/client.test.mjs',
       'src/renderer/src/next/cloud-api.test.mjs',
       'src/renderer/src/next/cloud-create-api.test.mjs',
       'src/renderer/src/next/cloud-list-paging.test.mjs',

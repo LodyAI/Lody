@@ -19,6 +19,8 @@ interface QueuePanelProps {
   sessionId: string | null
   connectionState: ConnectionState
   archived: boolean
+  /** Optional opaque key that changes when the current session's queue may have changed. */
+  refreshKey?: string
 }
 
 type ActionKind = 'withdraw' | 'send' | 'move' | 'editStart' | 'editSave' | 'editCancel'
@@ -39,7 +41,8 @@ export function QueuePanel({
   client,
   sessionId,
   connectionState,
-  archived
+  archived,
+  refreshKey
 }: QueuePanelProps) {
   const s3 = getS3Copy(copy)
   const qe = getQueueEditCopy(copy)
@@ -53,6 +56,7 @@ export function QueuePanel({
   const [error, setError] = useState<string | null>(null)
   const [busyById, setBusyById] = useState<Record<string, ActionKind>>({})
   const [notices, setNotices] = useState<Record<string, ItemNotice>>({})
+  const [refreshTick, setRefreshTick] = useState(0)
 
   const mountedRef = useRef(true)
   const epochRef = useRef(0)
@@ -61,6 +65,12 @@ export function QueuePanel({
   const inFlightRef = useRef<Set<string>>(new Set())
   const moveInFlightRef = useRef(false)
   const listInFlightRef = useRef(false)
+  const staleRefreshRef = useRef(false)
+  const prevRefreshRef = useRef<{
+    client: Client | null
+    sessionId: string | null
+    key: string | undefined
+  }>({ client, sessionId, key: refreshKey })
   clientRef.current = client
   sessionRef.current = sessionId
 
@@ -119,6 +129,7 @@ export function QueuePanel({
       inFlightRef.current.clear()
       moveInFlightRef.current = false
       listInFlightRef.current = false
+      staleRefreshRef.current = false
       if (collapse) setExpanded(false)
       setItems([])
       setNextCursor(null)
@@ -154,16 +165,19 @@ export function QueuePanel({
   }, [clearState, connectionState, qe.disconnectedDraft])
 
   const loadPage = useCallback(
-    async (after?: string) => {
+    async (after?: string, options?: { preserveNotices?: boolean }) => {
       if (
         !client ||
         !sessionId ||
         connectionState !== 'connected' ||
         listInFlightRef.current ||
+        inFlightRef.current.size > 0 ||
+        moveInFlightRef.current ||
         editCtrl.editOpInFlightRef.current
       ) {
         return
       }
+      const preserveNotices = options?.preserveNotices === true
       const reqClient = client
       const reqSession = sessionId
       const reqEpoch = ++epochRef.current
@@ -174,14 +188,14 @@ export function QueuePanel({
         epochRef.current === reqEpoch
 
       listInFlightRef.current = true
-      inFlightRef.current.clear()
-      moveInFlightRef.current = false
+      staleRefreshRef.current = false
       setLoading(true)
-      setMoving(false)
-      setBusyById({})
-      setError(null)
-      setNotices({})
+      if (!preserveNotices) {
+        setError(null)
+        setNotices({})
+      }
 
+      let succeeded = false
       try {
         const page = await reqClient.queueList(reqSession, after)
         if (!isCurrent()) return
@@ -191,7 +205,9 @@ export function QueuePanel({
         setNextCursor(stalled ? null : page.next)
         setIsPaged(after !== undefined)
         setHasLoaded(true)
+        if (preserveNotices) setError(null)
         editCtrl.reconcileAfterListRefresh(unique)
+        succeeded = true
       } catch (err) {
         if (!isCurrent()) return
         if (isPermissionError(err)) clearState(false, s3.queueNoPermission, true)
@@ -200,6 +216,10 @@ export function QueuePanel({
         if (isCurrent()) {
           listInFlightRef.current = false
           setLoading(false)
+          // Coalesce at most one follow-up refresh if `refreshKey` moved during a successful load.
+          if (succeeded && staleRefreshRef.current) {
+            setRefreshTick((n) => n + 1)
+          }
         }
       }
     },
@@ -214,6 +234,45 @@ export function QueuePanel({
       sessionId
     ]
   )
+
+  const canAutoRefresh = useCallback(
+    () =>
+      Boolean(client && sessionId) &&
+      expanded &&
+      connectionState === 'connected' &&
+      !isPaged &&
+      !listInFlightRef.current &&
+      inFlightRef.current.size === 0 &&
+      !moveInFlightRef.current &&
+      !editCtrl.editOpInFlightRef.current &&
+      editCtrl.editRef.current === null,
+    [
+      client,
+      connectionState,
+      editCtrl.editOpInFlightRef,
+      editCtrl.editRef,
+      expanded,
+      isPaged,
+      sessionId
+    ]
+  )
+
+  useEffect(() => {
+    const prev = prevRefreshRef.current
+    prevRefreshRef.current = { client, sessionId, key: refreshKey }
+    if (prev.client !== client || prev.sessionId !== sessionId) return
+    if (prev.key === refreshKey || refreshKey === undefined) return
+    staleRefreshRef.current = true
+    if (canAutoRefresh()) {
+      void loadPage(undefined, { preserveNotices: true })
+    }
+  }, [canAutoRefresh, client, loadPage, refreshKey, sessionId])
+
+  useEffect(() => {
+    if (staleRefreshRef.current && canAutoRefresh()) {
+      void loadPage(undefined, { preserveNotices: true })
+    }
+  }, [canAutoRefresh, editCtrl.edit, loadPage, refreshTick])
 
   const runAction = async (
     item: QueueItem,
@@ -230,6 +289,7 @@ export function QueuePanel({
       item.editing ||
       editCtrl.editRef.current?.queueItemId === qid ||
       connectionState !== 'connected' ||
+      listInFlightRef.current ||
       inFlightRef.current.has(qid) ||
       (action === 'move' && moveInFlightRef.current)
     ) {
@@ -271,6 +331,10 @@ export function QueuePanel({
           setMoving(false)
         }
         setItemBusy(qid, null)
+        // Locks are already released above; drain any coalesced refresh on the next commit.
+        if (staleRefreshRef.current && inFlightRef.current.size === 0 && !moveInFlightRef.current) {
+          setRefreshTick((n) => n + 1)
+        }
       }
     }
   }
@@ -289,7 +353,9 @@ export function QueuePanel({
     const next = !expanded
     if (!next) editCtrl.clearEdit(false, qe.collapsedDraft)
     setExpanded(next)
-    if (next && !hasLoaded && connected) void loadPage()
+    if (next && (!hasLoaded || staleRefreshRef.current) && connected) {
+      void loadPage(undefined, { preserveNotices: hasLoaded && staleRefreshRef.current })
+    }
   }
 
   const renderEditForm = (session: NonNullable<typeof edit>) => (

@@ -9,6 +9,7 @@ import {
   type ReactNode
 } from 'react'
 import type { Client } from './client'
+import type { OrganizeCandidate } from './organize-api'
 import { detectLocale, type Copy } from './i18n'
 import './workspace-tools.css'
 
@@ -38,6 +39,7 @@ type Props = {
   client: Client | null
   sessionId: string | null
   copy: Copy
+  candidates?: readonly OrganizeCandidate[]
   onChange: () => void
   onLocate?: (sessionId: string, turnId?: string) => void
 }
@@ -248,6 +250,7 @@ function ToolDialog({
   client,
   sessionId,
   copy,
+  candidates,
   onChange,
   onClose,
   onLocate
@@ -323,6 +326,7 @@ function ToolDialog({
           copy={copy}
           onClose={onClose}
           onLocate={onLocate}
+          {...(tool === 'organize' && candidates ? { candidates } : {})}
           onChange={() => {
             if (ref.current?.open) onChange()
           }}
@@ -351,7 +355,7 @@ function ToolDialog({
   )
 }
 
-export function WorkspaceTools({ client, sessionId, copy, onChange, onLocate }: Props) {
+export function WorkspaceTools({ client, sessionId, copy, candidates, onChange, onLocate }: Props) {
   const text = labels[detectLocale()]
   const menuId = useId()
   const menu = useRef<HTMLDivElement>(null)
@@ -494,6 +498,7 @@ export function WorkspaceTools({ client, sessionId, copy, onChange, onLocate }: 
       {selected && active && (
         <ToolDialog
           {...selected}
+          candidates={selected.tool === 'organize' ? candidates : undefined}
           onLocate={onLocate}
           copy={copy}
           onChange={onChange}

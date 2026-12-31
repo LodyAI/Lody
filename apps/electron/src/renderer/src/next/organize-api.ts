@@ -35,6 +35,11 @@ export type BatchOperation =
   | { kind: 'markUnread' }
   | { kind: 'pin'; pinned: boolean }
 
+export interface OrganizeCandidate {
+  id: string
+  title: string
+}
+
 export interface BatchItemResult {
   sessionId: string
   ok: boolean
@@ -139,6 +144,57 @@ export function buildBatchOperation(choice: BatchChoice): BatchOperation {
 
 export function failedBatchIds(response: BatchResponse): string[] {
   return response.results.filter((item) => !item.ok).map((item) => item.sessionId)
+}
+
+export function normalizeOrganizeCandidates(
+  candidates: readonly OrganizeCandidate[] | undefined
+): OrganizeCandidate[] {
+  if (!candidates || candidates.length === 0) return []
+  const seen = new Set<string>()
+  const out: OrganizeCandidate[] = []
+  for (const item of candidates) {
+    if (!validSessionId(item.id) || seen.has(item.id)) continue
+    seen.add(item.id)
+    out.push({ id: item.id, title: typeof item.title === 'string' ? item.title : '' })
+  }
+  return out
+}
+
+export function selectedBatchIdsSet(raw: string): Set<string> {
+  const seen = new Set<string>()
+  for (const item of raw.split(/[\s,;]+/)) {
+    const id = item.trim()
+    if (validSessionId(id)) seen.add(id)
+  }
+  return seen
+}
+
+export function toggleBatchCandidateId(
+  existingRaw: string,
+  id: string
+): { value: string; added: boolean; capped: boolean } {
+  if (!validSessionId(id)) return { value: existingRaw, added: false, capped: false }
+  const seen = new Set<string>()
+  const next: string[] = []
+  let removed = false
+  for (const part of existingRaw.split(/[\s,;]+/)) {
+    const item = part.trim()
+    if (!item || seen.has(item)) continue
+    seen.add(item)
+    if (item === id) {
+      removed = true
+      continue
+    }
+    next.push(item)
+  }
+  if (removed) {
+    return { value: next.join('\n'), added: false, capped: false }
+  }
+  if (next.length >= MAX_BATCH_ITEMS) {
+    return { value: existingRaw, added: false, capped: true }
+  }
+  next.push(id)
+  return { value: next.join('\n'), added: true, capped: false }
 }
 
 export function mergeBatchIds(

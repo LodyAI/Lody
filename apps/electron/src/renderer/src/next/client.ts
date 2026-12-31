@@ -414,10 +414,17 @@ export async function connect(
       throw asError(error)
     }
   }
-  async function publish(id: number, request: Call, cancelled?: () => boolean) {
+  async function publish(
+    id: number,
+    request: Call,
+    cancelled?: () => boolean,
+    onRegistered?: () => void
+  ) {
     const view = views.get(id)
     if (!view || closed) return
     const page = await receive(request)
+    if (closed || views.get(id) !== view) return
+    onRegistered?.()
     if (closed || cancelled?.() || views.get(id) !== view) return
     view.last = page
     view.page(page)
@@ -689,10 +696,11 @@ export async function connect(
             if (!stopped && !closed && !ended) retries = 0
           }
         })
-        void publish(id, request, () => stopped).then(() => {
+        const bindRelease = () => {
           if (stopped || closed || ended) close(id)
           else release = () => close(id)
-        }, failed)
+        }
+        void publish(id, request, () => stopped, bindRelease).catch(failed)
       }
       open()
       return () => {

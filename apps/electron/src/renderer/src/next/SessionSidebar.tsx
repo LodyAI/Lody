@@ -1,5 +1,6 @@
-import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import type { Client, Page, Row } from './client'
+import type { OrganizeCandidate } from './organize-api'
 import {
   asSessionDetail,
   groupSessionRows,
@@ -124,6 +125,18 @@ export function SessionSidebar({
     listPage ? [...listPage.items].reverse() : [],
     edits
   )
+  const organizeCandidates = useMemo<OrganizeCandidate[]>(() => {
+    if (!client || !listPage || listError) return []
+    const seen = new Set<string>()
+    const out: OrganizeCandidate[] = []
+    for (const row of orderedRows) {
+      const detail = asSessionDetail(row)
+      if (!detail || detail.readOnly || !row.id || seen.has(row.id)) continue
+      seen.add(row.id)
+      out.push({ id: row.id, title: row.body || row.id })
+    }
+    return out
+  }, [client, listError, listPage, orderedRows])
   const hasOpenWindowBridge =
     typeof window !== 'undefined' && typeof window.ipc?.invoke === 'function'
   const clearOpening = (sessionId: string, epoch: number) => {
@@ -608,6 +621,7 @@ export function SessionSidebar({
         client={client}
         sessionId={selectedRowReadOnly ? null : selectedSessionId}
         copy={copy}
+        candidates={organizeCandidates}
         onChange={() => {
           if (selectedSessionId && !selectedRowReadOnly) managed.current(selectedSessionId)
         }}

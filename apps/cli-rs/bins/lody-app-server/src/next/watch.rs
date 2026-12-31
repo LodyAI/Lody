@@ -224,7 +224,7 @@ impl Host {
             let outcome = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                result = task.run(&mut revision, events) => result,
+                result = task.run(revision, events) => result,
             };
             // A dropped source belongs to this view, not the entire connection.
             if let Err(e) = outcome
@@ -255,6 +255,61 @@ struct Task<'a> {
     commands: mpsc::Receiver<Control>,
 }
 
+/// Tracks the last checked Meta revision and coalesces one deferred refresh
+/// while a slow client has not sent Ready/Ack.
+struct MetaGate {
+    revision: u64,
+    pending: bool,
+}
+
+impl MetaGate {
+    fn new(revision: u64) -> Self {
+        Self {
+            revision,
+            pending: false,
+        }
+    }
+
+    fn reset(&mut self, revision: u64) {
+        self.revision = revision;
+        self.pending = false;
+    }
+
+    fn flush(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Checks access immediately (before `verify` so `Busy`/`Unconfirmed` cannot
+    /// freeze revocation), advances `revision` to avoid busy-looping, and either
+    /// reloads now or remembers one deferred refresh until Ready/Ack.
+    async fn on_change<V, VF, C>(
+        &mut self,
+        ready: bool,
+        has_events: bool,
+        mut ensure_access: impl FnMut() -> Result<(), Error>,
+        verify: V,
+        changed_since: C,
+    ) -> Result<bool, Error>
+    where
+        V: FnOnce() -> VF,
+        VF: std::future::Future<Output = Result<(), Error>>,
+        C: FnOnce(u64) -> Result<(u64, bool), Error>,
+    {
+        ensure_access()?;
+        verify().await?;
+        let (next_rev, changed) = changed_since(self.revision)?;
+        ensure_access()?;
+        self.revision = next_rev;
+        if changed && !has_events {
+            if ready {
+                return Ok(true);
+            }
+            self.pending = true;
+        }
+        Ok(false)
+    }
+}
+
 impl Task<'_> {
     fn ensure_access(&self) -> Result<(), Error> {
         check_watch_access(self.host, &self.request.query, self.history_backend)
@@ -283,15 +338,22 @@ impl Task<'_> {
 
     async fn run(
         &mut self,
-        revision: &mut u64,
+        revision: u64,
         mut events: Option<watch::Receiver<()>>,
     ) -> Result<(), Error> {
         // Ready arrives after the peer has consumed the initial/refresh reply.
         // A patch unlocks only after the SDK applies and acknowledges it.
         let mut ready = false;
+        let mut meta = MetaGate::new(revision);
         let mut verify = tokio::time::interval(Duration::from_secs(5));
         verify.reset();
         verify.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let target = match &self.request.query {
+            Query::Session { session_id, .. } | Query::History { session_id, .. } => {
+                Some(session_id.0.as_str())
+            }
+            Query::Sessions { .. } | Query::Badge { .. } => None,
+        };
         loop {
             let refresh_view = tokio::select! {
                 biased;
@@ -299,14 +361,14 @@ impl Task<'_> {
                     None => return Ok(()),
                     Some(Control::Ready) => {
                         ready = true;
-                        false
+                        meta.flush()
                     }
                     Some(Control::Ack(ack)) => {
                         if !self.observation.acknowledge(ack) {
                             return Err(Error::Stale);
                         }
                         ready = true;
-                        false
+                        meta.flush()
                     }
                     Some(Control::Refresh(id, req, reply)) => {
                         if self.host.cancel.is_cancelled() {
@@ -318,7 +380,7 @@ impl Task<'_> {
                             Ok(meta_rev) => self
                                 .observation
                                 .refresh(self.host, id, req)
-                                .inspect(|_| *revision = meta_rev)
+                                .inspect(|_| meta.reset(meta_rev))
                                 .map_err(|e| match e {
                                     RefreshError::Failed(e) => e,
                                     RefreshError::Invalidated(_) => Error::Unauthorized,
@@ -340,26 +402,26 @@ impl Task<'_> {
                     }
                 },
                 _ = verify.tick() => {
+                    self.ensure_access()?;
                     self.host.verify().await?;
                     self.ensure_access()?;
                     false
                 },
-                meta_change = self.host.meta.changed(*revision), if ready => {
+                meta_change = self.host.meta.changed(meta.revision) => {
                     meta_change.map_err(port)?;
-                    self.host.verify().await?;
-                    let target = match &self.request.query {
-                        Query::Session { session_id, .. }
-                        | Query::History { session_id, .. } => Some(session_id.0.as_str()),
-                        Query::Sessions { .. } | Query::Badge { .. } => None,
-                    };
-                    let (next_rev, changed) = self
-                        .host
-                        .meta
-                        .session_changed_since(*revision, target)
-                        .map_err(port)?;
-                    self.ensure_access()?;
-                    *revision = next_rev;
-                    changed && events.is_none()
+                    meta.on_change(
+                        ready,
+                        events.is_some(),
+                        || self.ensure_access(),
+                        || self.host.verify(),
+                        |since| {
+                            self.host
+                                .meta
+                                .session_changed_since(since, target)
+                                .map_err(port)
+                        },
+                    )
+                    .await?
                 },
                 event = async {
                     match events.as_mut() {
@@ -368,6 +430,7 @@ impl Task<'_> {
                     }
                 }, if ready => {
                     event?;
+                    self.ensure_access()?;
                     self.host.verify().await?;
                     self.ensure_access()?;
                     true
@@ -379,7 +442,7 @@ impl Task<'_> {
             if self.host.cancel.is_cancelled() {
                 return Ok(());
             }
-            *revision = self.reload().await?;
+            meta.reset(self.reload().await?);
             if self.host.cancel.is_cancelled() {
                 return Ok(());
             }
@@ -519,6 +582,142 @@ mod tests {
         );
         assert_eq!(refresh_outcome(false, Some(Error::Busy)), Ok(false));
         assert_eq!(refresh_outcome(false, None), Ok(true));
+    }
+
+    #[tokio::test]
+    async fn meta_gate_revokes_while_not_ready_without_freezing_on_unconfirmed() {
+        let mut gate = MetaGate::new(1);
+        for err in [Error::Unauthorized, Error::Stale] {
+            let res = gate
+                .on_change(
+                    false,
+                    false,
+                    || Err(err),
+                    || async { Err(Error::Unconfirmed) },
+                    |rev| Ok((rev + 1, true)),
+                )
+                .await;
+            assert_eq!(res, Err(err));
+            assert_eq!(gate.revision, 1);
+            assert!(!gate.flush());
+        }
+    }
+
+    #[tokio::test]
+    async fn meta_gate_coalesces_while_blocked_avoids_busy_loop_and_skips_history_reload() {
+        // Slow peer (!ready): advance revision, coalesce relevant change, do not reload yet.
+        let mut gate = MetaGate::new(10);
+        assert_eq!(
+            gate.on_change(
+                false,
+                false,
+                || Ok(()),
+                || async { Ok(()) },
+                |since| {
+                    assert_eq!(since, 10);
+                    Ok((11, true))
+                },
+            )
+            .await,
+            Ok(false)
+        );
+        assert_eq!(gate.revision, 11);
+        // Subsequent unrelated change advances revision without clearing pending.
+        assert_eq!(
+            gate.on_change(
+                false,
+                false,
+                || Ok(()),
+                || async { Ok(()) },
+                |since| {
+                    assert_eq!(since, 11);
+                    Ok((12, false))
+                },
+            )
+            .await,
+            Ok(false)
+        );
+        assert_eq!(gate.revision, 12);
+        assert!(gate.flush());
+        assert!(!gate.flush());
+
+        // Ready peer: unrelated change does not refresh; relevant change refreshes immediately.
+        assert_eq!(
+            gate.on_change(
+                true,
+                false,
+                || Ok(()),
+                || async { Ok(()) },
+                |_| Ok((13, false)),
+            )
+            .await,
+            Ok(false)
+        );
+        assert_eq!(
+            gate.on_change(
+                true,
+                false,
+                || Ok(()),
+                || async { Ok(()) },
+                |_| Ok((14, true)),
+            )
+            .await,
+            Ok(true)
+        );
+
+        // History watch (has_events = true) advances revision without queuing extra refresh.
+        assert_eq!(
+            gate.on_change(
+                false,
+                true,
+                || Ok(()),
+                || async { Ok(()) },
+                |_| Ok((15, true)),
+            )
+            .await,
+            Ok(false)
+        );
+        assert_eq!(gate.revision, 15);
+        assert!(!gate.flush());
+
+        // Refresh reset clears any queued pending bit at the new snapshot revision.
+        assert_eq!(
+            gate.on_change(
+                false,
+                false,
+                || Ok(()),
+                || async { Ok(()) },
+                |_| Ok((16, true)),
+            )
+            .await,
+            Ok(false)
+        );
+        gate.reset(16);
+        assert_eq!(gate.revision, 16);
+        assert!(!gate.flush());
+
+        // Post-verify revocation still fails closed without advancing revision.
+        let mut checks = 0;
+        assert_eq!(
+            gate.on_change(
+                false,
+                false,
+                || {
+                    checks += 1;
+                    if checks == 1 {
+                        Ok(())
+                    } else {
+                        Err(Error::Unauthorized)
+                    }
+                },
+                || async { Ok(()) },
+                |_| Ok((17, true)),
+            )
+            .await,
+            Err(Error::Unauthorized)
+        );
+        assert_eq!(gate.revision, 16);
+        assert!(!gate.flush());
     }
 
     #[test]

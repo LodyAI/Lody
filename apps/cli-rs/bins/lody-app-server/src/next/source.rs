@@ -44,7 +44,7 @@ struct ChildCursor {
     after_id: String,
 }
 
-/// Server-side pointer from a delivered, truncated Loro row identity to its
+/// Server-side pointer from a delivered Loro row identity to its
 /// `(room_tx_id, idx)`. Never stores body text and never leaves the host.
 struct LoroBodyHint {
     session_id: SessionId,
@@ -366,6 +366,39 @@ fn apply_sync(
     }
 }
 
+/// Streams a full rebuild into a temporary `Catalog` and swaps only after the
+/// entire visit finishes without cancellation or error (never buffers a full batch).
+fn rebuild_catalog_streaming<F>(
+    catalog: &mut list::Catalog,
+    cancel: &CancellationToken,
+    visit: F,
+) -> Result<(usize, usize), Error>
+where
+    F: FnOnce(
+        &mut dyn FnMut(&str, Option<list::ProjectedRow>) -> Result<(), Error>,
+    ) -> Result<u64, Error>,
+{
+    let mut rebuilt = list::Catalog::default();
+    rebuilt.seed_default_view(0);
+    let mut visited = 0usize;
+    let mut changed = 0usize;
+    let mut apply = |id: &str, row: Option<list::ProjectedRow>| -> Result<(), Error> {
+        check_cancelled(cancel)?;
+        visited += 1;
+        if let Some(row) = row
+            && rebuilt.apply_row(0, id.to_owned(), Some(row))
+        {
+            changed += 1;
+        }
+        Ok(())
+    };
+    let through = visit(&mut apply)?;
+    check_cancelled(cancel)?;
+    rebuilt.finish_rebuild(through);
+    *catalog = rebuilt;
+    Ok((visited, changed))
+}
+
 impl ListIndex {
     fn sync_locked(
         &self,
@@ -394,27 +427,19 @@ impl ListIndex {
                 .map_err(port)??,
             None => None,
         };
-        let is_full_rebuild = delta.is_none();
-        let through = match delta {
-            Some(cut) => cut,
-            None => {
-                if !allow_rebuild {
-                    return Err(Error::Stale);
-                }
-                meta.try_visit(|id, m| {
-                    check_cancelled(cancel)?;
-                    visited += 1;
-                    if let Some(row) = project(id, m) {
-                        batch.push((id.to_owned(), Some(row)));
-                    }
-                    Ok(())
-                })
-                .map_err(port)??
-            }
-        };
-        // Swap only after a complete, uncancelled snapshot or delta; never install partial state.
-        let changed = apply_sync(catalog, is_full_rebuild, through, batch, cancel)?;
-        Ok((is_full_rebuild, visited, changed))
+        if let Some(through) = delta {
+            let changed = apply_sync(catalog, false, through, batch, cancel)?;
+            return Ok((false, visited, changed));
+        }
+        if !allow_rebuild {
+            return Err(Error::Stale);
+        }
+        drop(batch);
+        let (visited, changed) = rebuild_catalog_streaming(catalog, cancel, |apply| {
+            meta.try_visit(|id, m| apply(id, project(id, m)))
+                .map_err(port)?
+        })?;
+        Ok((true, visited, changed))
     }
 
     /// Reads workspace-wide unread/waiting counts from the same incremental
@@ -607,25 +632,19 @@ impl LocalWindow for Source {
                 let Some(idx) = row.loro_idx else {
                     continue;
                 };
-                let truncated = matches!(
-                    row.message.detail,
-                    Some(RowDetail::Message {
-                        truncated: true,
-                        ..
-                    })
-                );
+                let eligible = is_loro_hint_candidate(row.message.detail.as_ref());
                 if let Some(existing) = staged_loro
                     .iter_mut()
                     .find(|(id, ver, _, _)| id == &row.message.id.0 && *ver == row.message.version)
                 {
                     existing.2 = None;
-                    existing.3 |= truncated;
+                    existing.3 |= eligible;
                 } else {
                     staged_loro.push((
                         row.message.id.0.clone(),
                         row.message.version,
                         Some(idx),
-                        truncated,
+                        eligible,
                     ));
                 }
             }
@@ -653,8 +672,8 @@ impl LocalWindow for Source {
                     .iter()
                     .position(|(id, ver, _, _)| id == &item.id.0 && *ver == item.version)
                 {
-                    let (id, version, idx, truncated) = staged_loro.swap_remove(pos);
-                    if truncated
+                    let (id, version, idx, eligible) = staged_loro.swap_remove(pos);
+                    if eligible
                         || idx.is_none()
                         || cursors.loro_bodies.iter().any(|hint| {
                             &hint.session_id == session_id
@@ -1143,6 +1162,16 @@ fn seek_loro_body_request(
     ))
 }
 
+fn is_loro_hint_candidate(detail: Option<&RowDetail>) -> bool {
+    match detail {
+        Some(RowDetail::Message {
+            role, truncated, ..
+        }) => *truncated || role == "assistant",
+        _ => false,
+    }
+}
+
+#[cfg(test)]
 fn extract_loro_body_chunk(
     window: &NextLoroHistoryWindow,
     room_tx_id: u64,
@@ -1151,6 +1180,17 @@ fn extract_loro_body_chunk(
     offset: u32,
     version: Revision,
 ) -> Result<(String, bool), Error> {
+    let entry = extract_loro_entry(window, room_tx_id, idx, id, version)?;
+    message::body_chunk(&entry, id, offset, version)
+}
+
+fn extract_loro_entry(
+    window: &NextLoroHistoryWindow,
+    room_tx_id: u64,
+    idx: u64,
+    id: &str,
+    version: Revision,
+) -> Result<serde_json::Value, Error> {
     let end = idx.checked_add(1).ok_or(Error::Stale)?;
     if window.room_tx_id != room_tx_id
         || window.start != idx
@@ -1166,19 +1206,20 @@ fn extract_loro_body_chunk(
     if projected.id.0 != id || projected.version != version {
         return Err(Error::Stale);
     }
-    message::body_chunk(entry, id, offset, version)
+    Ok(entry.clone())
 }
 
 impl Host {
-    /// Expands one chunk of a previously delivered message body with strict
-    /// before/after authorization and explicit backend pinning.
-    pub(super) async fn read_body_chunk(
+    /// Point-reads one previously delivered history entry under explicit backend
+    /// pinning and before/after authorization. Legacy Loro reads require a
+    /// verified `(session_id, id, version) -> (room_tx_id, idx)` hint and never
+    /// scan the list.
+    pub(super) async fn read_blocks_entry(
         &self,
         session_id: &SessionId,
         id: &str,
-        offset: u32,
         version: Revision,
-    ) -> Result<(String, bool), Error> {
+    ) -> Result<(HistoryBackend, Option<serde_json::Value>), Error> {
         if id.trim().is_empty() || id.len() > 256 {
             return Err(Error::InvalidRequest);
         }
@@ -1204,17 +1245,40 @@ impl Host {
                         loro_page_error(true, e)
                     }
                 })?;
-                extract_loro_body_chunk(&window, room_tx_id, idx, id, offset, version)
+                extract_loro_entry(&window, room_tx_id, idx, id, version)
+                    .map(|entry| (backend, Some(entry)))
             }
             HistoryBackend::Roost => {
                 let result = self.turn(session_id, id).await;
                 self.verify().await?;
                 let (_, after_meta) = self.view_session_header(session_id)?;
                 validate_history_backend(&after_meta, HistoryBackend::Roost)?;
-                let row = result?.ok_or(Error::Stale)?;
-                message::body_chunk(&row, id, offset, version)
+                Ok((backend, result?))
             }
         }
+    }
+
+    pub(super) fn recheck_blocks_backend(
+        &self,
+        session_id: &SessionId,
+        expected: HistoryBackend,
+    ) -> Result<(), Error> {
+        let (_, meta) = self.view_session_header(session_id)?;
+        validate_history_backend(&meta, expected)
+    }
+
+    /// Expands one chunk of a previously delivered message body with strict
+    /// before/after authorization and explicit backend pinning.
+    pub(super) async fn read_body_chunk(
+        &self,
+        session_id: &SessionId,
+        id: &str,
+        offset: u32,
+        version: Revision,
+    ) -> Result<(String, bool), Error> {
+        let (_, entry) = self.read_blocks_entry(session_id, id, version).await?;
+        let entry = entry.ok_or(Error::Stale)?;
+        message::body_chunk(&entry, id, offset, version)
     }
 }
 
@@ -1950,6 +2014,114 @@ mod tests {
     }
 
     #[test]
+    fn rebuild_catalog_streaming_matches_batch_and_is_atomic_on_cancel_or_error() {
+        let meta = |title: &str, status: &str, parent: Option<&str>, unread: bool| {
+            let mut m = serde_json::Map::new();
+            m.insert("machineId".into(), serde_json::json!("m-1"));
+            m.insert("title".into(), serde_json::json!(title));
+            m.insert("status".into(), serde_json::json!({ "type": status }));
+            m.insert("isArchived".into(), serde_json::json!(false));
+            m.insert("createdAt".into(), serde_json::json!(100));
+            m.insert("lastMessageAt".into(), serde_json::json!(200));
+            m.insert(
+                "lastReadAt".into(),
+                serde_json::json!(if unread { 100 } else { 200 }),
+            );
+            if unread {
+                m.insert("unreadMessageAt".into(), serde_json::json!(200));
+            }
+            if let Some(pid) = parent {
+                m.insert("parentSessionId".into(), serde_json::json!(pid));
+            }
+            m
+        };
+        let rows = [
+            (
+                "c-1",
+                Some(meta("Child", "waiting_permission", Some("s-1"), false)),
+            ),
+            ("s-1", Some(meta("Parent", "idle", None, true))),
+            ("s-2", Some(meta("Second", "idle", None, false))),
+            ("s-skip", None),
+        ];
+
+        let mut expected = list::Catalog::default();
+        let batch: Vec<_> = rows
+            .iter()
+            .filter_map(|(id, m)| {
+                m.as_ref()
+                    .and_then(|obj| list::ProjectedRow::from_meta(id, obj))
+                    .map(|r| ((*id).to_owned(), Some(r)))
+            })
+            .collect();
+        let exp_changed = expected.advance_with_children(9, batch);
+
+        let live = CancellationToken::new();
+        let mut streamed = list::Catalog::default();
+        let (visited, changed) = rebuild_catalog_streaming(&mut streamed, &live, |apply| {
+            for (id, m) in &rows {
+                let proj = m
+                    .as_ref()
+                    .and_then(|obj| list::ProjectedRow::from_meta(id, obj));
+                apply(id, proj)?;
+            }
+            Ok(9)
+        })
+        .expect("streaming rebuild");
+        assert_eq!((visited, changed), (rows.len(), exp_changed));
+        assert_eq!(streamed.through, Some(9));
+        assert_eq!(streamed.len(), expected.len());
+        assert_eq!(streamed.badge(), expected.badge());
+        assert_eq!(streamed.badge(), (0, 1));
+        assert_eq!(
+            streamed.children_page("s-1", None, 10),
+            expected.children_page("s-1", None, 10)
+        );
+        assert_eq!(streamed.children_page("s-1", None, 10).expect("kids").0, 9);
+        let (view, examined) = streamed
+            .select(
+                SessionFilter::default(),
+                SessionSort::Updated,
+                SessionGroup::None,
+            )
+            .expect("default view");
+        assert_eq!((view.revision, examined, view.rows.len()), (9, 0, 2));
+
+        // Cancel mid-visit leaves the previous snapshot untouched.
+        let mid_cancel = CancellationToken::new();
+        assert_eq!(
+            rebuild_catalog_streaming(&mut streamed, &mid_cancel, |apply| {
+                apply(
+                    "s-other",
+                    list::ProjectedRow::from_meta("s-other", &meta("Other", "idle", None, true)),
+                )?;
+                mid_cancel.cancel();
+                apply("s-never", None)?;
+                Ok(10)
+            }),
+            Err(Error::Closed)
+        );
+        assert_eq!(streamed.through, Some(9));
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(streamed.badge(), (0, 1));
+
+        // Error mid-visit also leaves the previous snapshot untouched.
+        assert_eq!(
+            rebuild_catalog_streaming(&mut streamed, &live, |apply| {
+                apply(
+                    "s-other",
+                    list::ProjectedRow::from_meta("s-other", &meta("Other", "idle", None, true)),
+                )?;
+                Err(Error::Busy)
+            }),
+            Err(Error::Busy)
+        );
+        assert_eq!(streamed.through, Some(9));
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(streamed.badge(), (0, 1));
+    }
+
+    #[test]
     fn reader_group_revokes_once_rejects_late_joiners_and_prunes_closed_members() {
         let group: ReaderGroup<u8> = ReaderGroup::default();
         let h1 = Arc::new(1u8);
@@ -2349,7 +2521,7 @@ mod tests {
         ));
 
         let cursors = Arc::new(Mutex::new(Cursors::default()));
-        let deliver = |rows: Vec<serde_json::Value>, rev: u64, bytes: u32| {
+        let deliver_rows = |rows: Vec<serde_json::Value>, rev: u64, max_rows: u16, bytes: u32| {
             let win = NextLoroHistoryWindow {
                 len: rows.len() as u64,
                 start: 0,
@@ -2367,7 +2539,7 @@ mod tests {
                 query: q.clone(),
                 window: Window {
                     at: Position::Tail,
-                    rows: 10,
+                    rows: max_rows,
                     bytes,
                 },
             };
@@ -2377,25 +2549,58 @@ mod tests {
                     .page,
             )
         };
+        let deliver =
+            |rows: Vec<serde_json::Value>, rev: u64, bytes: u32| deliver_rows(rows, rev, 10, bytes);
 
-        // Short row is not cached; delivered truncated row points to (rev=10, idx=1).
+        // Non-truncated user row is not cached; delivered assistant row and truncated row are.
+        let short_user = loro_msg("u1", "user", "hi");
         let page = deliver(
-            vec![short_entry.clone(), long_entry.clone()],
+            vec![short_user, short_entry.clone(), long_entry.clone()],
             10,
             MESSAGE_BYTES,
         )?;
-        assert_eq!(page.items.len(), 2);
-        let short_ver = page.items[0].version;
+        assert_eq!(page.items.len(), 3);
+        let short_user_ver = page.items[0].version;
+        let short_asst_ver = page.items[1].version;
         assert_eq!(
-            cursors.lock().seek_loro_body(session_id, "s1", short_ver),
+            cursors
+                .lock()
+                .seek_loro_body(session_id, "u1", short_user_ver),
             Err(Error::Stale)
+        );
+        assert_eq!(
+            cursors
+                .lock()
+                .seek_loro_body(session_id, "s1", short_asst_ver),
+            Ok((10, 1))
         );
         let (rev, idx, req) = seek_loro_body_request(&cursors.lock(), session_id, "l1", long_ver)?;
         assert_eq!(
             (rev, idx, req.start, req.end, req.limit),
-            (10, 1, Some(1), Some(2), 1)
+            (10, 2, Some(2), Some(3), 1)
         );
         assert_eq!(req.expected_room_tx_id, Some(10));
+
+        // Duplicate short assistant `(id, version)` at the same revision also poisons lookup.
+        // Cap delivered rows to 1 so `validate_page` accepts the single delivered item while
+        // `staged_loro` observes both duplicate rows in the same frame.
+        deliver_rows(
+            vec![short_entry.clone(), short_entry.clone()],
+            10,
+            1,
+            MESSAGE_BYTES,
+        )?;
+        assert_eq!(
+            cursors
+                .lock()
+                .seek_loro_body(session_id, "s1", short_asst_ver),
+            Err(Error::Stale)
+        );
+
+        assert!(matches!(
+            deliver(vec![short_entry.clone(), short_entry], 10, MESSAGE_BYTES),
+            Err(Error::InvalidRequest)
+        ));
 
         // Single-row extraction returns remainder and rejects drift/bounds/version mismatches.
         let one = NextLoroHistoryWindow {
@@ -2494,6 +2699,79 @@ mod tests {
         // Missing/unknown history backend fails closed with Unauthorized (never falls back).
         let empty = serde_json::Map::new();
         assert_eq!(history_backend(&empty), Err(Error::Unauthorized));
+        Ok(())
+    }
+
+    #[test]
+    fn extract_loro_entry_enforces_revision_range_id_and_version() -> Result<(), Error> {
+        let entry = loro_msg("m-7", "assistant", "hello");
+        let projected = project_loro_row(&entry).ok_or(Error::Stale)?;
+        let win = |room_tx_id: u64, start: u64, end: u64, len: u64, rows| NextLoroHistoryWindow {
+            len,
+            start,
+            end,
+            room_tx_id,
+            rows,
+            truncated: false,
+        };
+        let ok = extract_loro_entry(
+            &win(9, 3, 4, 10, vec![entry.clone()]),
+            9,
+            3,
+            "m-7",
+            projected.version,
+        )?;
+        assert_eq!(ok, entry);
+        assert_eq!(
+            extract_loro_entry(
+                &win(8, 3, 4, 10, vec![entry.clone()]),
+                9,
+                3,
+                "m-7",
+                projected.version
+            ),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            extract_loro_entry(
+                &win(9, 2, 4, 10, vec![entry.clone()]),
+                9,
+                3,
+                "m-7",
+                projected.version
+            ),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            extract_loro_entry(
+                &win(9, 3, 4, 10, vec![entry.clone()]),
+                9,
+                3,
+                "other",
+                projected.version
+            ),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            extract_loro_entry(
+                &win(9, 3, 4, 10, vec![entry]),
+                9,
+                3,
+                "m-7",
+                Revision(projected.version.0.wrapping_add(1)),
+            ),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            extract_loro_entry(
+                &win(9, 3, 4, 10, Vec::new()),
+                9,
+                3,
+                "m-7",
+                projected.version
+            ),
+            Err(Error::Stale)
+        );
         Ok(())
     }
 }

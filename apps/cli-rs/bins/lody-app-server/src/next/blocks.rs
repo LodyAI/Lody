@@ -1,5 +1,5 @@
 //! Extracts allowlisted, UI-safe structured blocks from a single authorized
-//! Roost entry and paginates them within a strict JSON-escaped byte budget.
+//! history entry and paginates them within a strict JSON-escaped byte budget.
 //!
 //! Raw tool inputs/outputs, permission tokens, option payloads, metadata blobs,
 //! file paths, and URLs are never serialized to the renderer.
@@ -106,18 +106,19 @@ struct ParsedCursor {
 }
 
 impl Host {
-    /// Point-query one authorized entry and return a bounded page of safe blocks.
+    /// Point-query one authorized entry (Roost or hinted read-only legacy Loro)
+    /// and return a bounded page of safe allowlisted blocks.
     pub(super) async fn blocks(&self, payload: Value) -> Result<Value, Error> {
         let req: BlocksRequest = data(payload)?;
         validate_request(&req)?;
         self.verify().await?;
-        let entry = self
-            .turn(&req.session_id, &req.id)
-            .await?
-            .ok_or(Error::Stale)?;
+        let (backend, entry) = self
+            .read_blocks_entry(&req.session_id, &req.id, req.version)
+            .await?;
+        let entry = entry.ok_or(Error::Stale)?;
         let page = extract_blocks_page(&entry, &req)?;
         self.verify().await?;
-        self.session(&req.session_id)?;
+        self.recheck_blocks_backend(&req.session_id, backend)?;
         wire(page)
     }
 }
@@ -1066,5 +1067,73 @@ mod tests {
             extract_blocks_page(&entry, &tiny_budget),
             Err(Error::BudgetTooSmall)
         );
+    }
+
+    #[test]
+    fn loro_blocks_page_allowlists_and_paginates_without_leaking_raw_fields() {
+        let entry = serde_json::json!({
+            "id": "loro-a1",
+            "role": "assistant",
+            "items": [
+                { "type": "thinking", "text": "check bounds" },
+                {
+                    "type": "tool_call",
+                    "toolCallId": "tc-1",
+                    "title": "Read file",
+                    "status": "completed",
+                    "kind": "read",
+                    "rawInput": { "token": "secret-tok", "path": "/etc/passwd" }
+                },
+                { "type": "text", "text": "done" }
+            ]
+        });
+        let mut first_req = req_for(&entry, "loro-a1");
+        first_req.limit = Some(1);
+        let first = extract_blocks_page(&entry, &first_req).expect("first block");
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(
+            first.items[0],
+            Block::Thought {
+                text: "check bounds".to_owned(),
+                truncated: false,
+            }
+        );
+        let cursor = first.next_cursor.clone().expect("next cursor");
+
+        let mut second_req = req_for(&entry, "loro-a1");
+        second_req.limit = Some(1);
+        second_req.cursor = Some(cursor);
+        let second = extract_blocks_page(&entry, &second_req).expect("second block");
+        let second_cursor = second.next_cursor.clone().expect("second next cursor");
+        assert_eq!(
+            second.items,
+            vec![Block::ToolCall {
+                id: "tc-1".to_owned(),
+                title: "Read file".to_owned(),
+                status: Some("completed".to_owned()),
+                tool_kind: Some("read".to_owned()),
+                tool_name: None,
+            }]
+        );
+        let encoded = serde_json::to_string(&second).expect("encode");
+        assert!(!encoded.contains("secret-tok"));
+        assert!(!encoded.contains("/etc/passwd"));
+
+        let mut third_req = req_for(&entry, "loro-a1");
+        third_req.limit = Some(1);
+        third_req.cursor = Some(second_cursor);
+        let third = extract_blocks_page(&entry, &third_req).expect("third block");
+        assert_eq!(third.next_cursor, None);
+        assert_eq!(
+            third.items,
+            vec![Block::Markdown {
+                text: "done".to_owned(),
+                truncated: false,
+            }]
+        );
+
+        let mut stale_req = req_for(&entry, "loro-a1");
+        stale_req.version = Revision(stale_req.version.0.wrapping_add(1));
+        assert_eq!(extract_blocks_page(&entry, &stale_req), Err(Error::Stale));
     }
 }

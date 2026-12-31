@@ -388,11 +388,7 @@ impl DaemonRuntime {
             .as_deref()
             .map(|id| {
                 if is_roost {
-                    return Ok(dp
-                        .roost_read_raw_entries(&ws, &sid)?
-                        .into_iter()
-                        .rev()
-                        .find(|row| row.get("id").and_then(Value::as_str) == Some(id)));
+                    return dp.roost_read_raw_entry(&ws, &sid, id);
                 }
                 dp.read_loro_session_history_entry(&ws, &sid, id)
             })

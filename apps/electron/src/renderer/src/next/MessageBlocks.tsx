@@ -18,10 +18,11 @@ import type { Copy } from './i18n'
 const MAX_CURSOR_HISTORY = 32
 
 interface MessageBlocksProps {
-  client: { blocks: BlocksApi; proposals: ProposalsCall }
+  client: { blocks: BlocksApi; proposals?: ProposalsCall }
   sessionId: string
   row: Row
   copy: Copy
+  readOnly?: boolean
 }
 
 interface BlocksViewState {
@@ -324,7 +325,13 @@ function renderBlock(
  * `client.blocks`. Reads happen exclusively on user click and every in-flight
  * result is fenced by `(sessionId, row.id, row.version)` and request epoch.
  */
-export function MessageBlocks({ client, sessionId, row, copy }: MessageBlocksProps) {
+export function MessageBlocks({
+  client,
+  sessionId,
+  row,
+  copy,
+  readOnly = false
+}: MessageBlocksProps) {
   const panelId = useId()
   const detail = asMessageDetail(row)
   const labels = getLabels(copy)
@@ -559,7 +566,14 @@ export function MessageBlocks({ client, sessionId, row, copy }: MessageBlocksPro
               </button>
             </div>
           ) : null}
-          <MessageProposal client={client} sessionId={sessionId} row={row} copy={copy} />
+          {!readOnly && client.proposals ? (
+            <MessageProposal
+              client={{ proposals: client.proposals }}
+              sessionId={sessionId}
+              row={row}
+              copy={copy}
+            />
+          ) : null}
         </section>
       ) : null}
     </div>

@@ -82,6 +82,50 @@ export async function verifyNextOrganize(first: Page) {
   await panel.getByTestId('next-organize-batch-keep-failed').click()
   await expect(batchIds).toHaveValue(missingId)
 
+  // Selecting visible sidebar candidates by checkbox runs a real batch without pasting IDs.
+  await batchIds.fill('')
+  await expect(panel.getByTestId('next-organize-candidates')).toBeVisible(wait)
+  const currentCandidate = panel.locator(
+    '[data-testid="next-organize-candidate"][data-session-id="next-large"]'
+  )
+  const secondCandidate = panel
+    .locator(
+      '[data-testid="next-organize-candidate"][data-session-id]:not([data-session-id="next-large"])'
+    )
+    .first()
+  await expect(currentCandidate).toBeVisible(wait)
+  await expect(secondCandidate).toBeVisible(wait)
+  const secondId = await secondCandidate.getAttribute('data-session-id')
+  expect(secondId && secondId !== 'next-large').toBe(true)
+  const secondRow = first.locator(`[data-testid="next-session"][data-session-id="${secondId}"]`)
+  await expect(secondRow).toBeVisible(wait)
+
+  const currentCheckbox = currentCandidate.getByRole('checkbox')
+  const secondCheckbox = secondCandidate.getByRole('checkbox')
+  await expect(currentCheckbox).not.toBeChecked()
+  await expect(secondCheckbox).not.toBeChecked()
+  await currentCheckbox.check()
+  await secondCheckbox.check()
+  await expect(currentCheckbox).toBeChecked()
+  await expect(secondCheckbox).toBeChecked()
+  await expect(panel.getByTestId('next-organize-batch-count')).toHaveText('2/20')
+
+  await panel.getByTestId('next-organize-batch-op').selectOption('markUnread')
+  await panel.getByTestId('next-organize-batch-run').click()
+  await expect(summary).toHaveAttribute('data-total', '2', wait)
+  await expect(summary).toHaveAttribute('data-succeeded', '2')
+  await expect(summary).toHaveAttribute('data-failed', '0')
+  await expect(largeRow).toHaveAttribute('data-unread', 'true', wait)
+  await expect(secondRow).toHaveAttribute('data-unread', 'true', wait)
+
+  await panel.getByTestId('next-organize-batch-op').selectOption('markRead')
+  await panel.getByTestId('next-organize-batch-run').click()
+  await expect(summary).toHaveAttribute('data-total', '2', wait)
+  await expect(summary).toHaveAttribute('data-succeeded', '2')
+  await expect(summary).toHaveAttribute('data-failed', '0')
+  await expect(largeRow).toHaveAttribute('data-unread', 'false', wait)
+  await expect(secondRow).toHaveAttribute('data-unread', 'false', wait)
+
   // Close restores focus to the more-tools button and leaves the composer untouched.
   await dialog.getByTestId('next-organize-close').click()
   await expect(dialog).toHaveCount(0)
