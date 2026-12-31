@@ -151,6 +151,15 @@ export const METHOD_VIEW_READ = 'view/read' as const;
 export const METHOD_WATCH_CLOSE = 'watch/close' as const;
 export const METHOD_CALL_CANCEL = 'call/cancel' as const;
 export const METHOD_INPUT_SUBMIT = 'input/submit' as const;
+export const METHOD_INPUT_RETRY = 'input/retry' as const;
+export const METHOD_INPUT_ABANDON = 'input/abandon' as const;
+export const METHOD_QUEUE_MOVE = 'queue/move' as const;
+export const METHOD_QUEUE_EDIT = 'queue/edit' as const;
+export const METHOD_QUEUE_PROMOTE = 'queue/promote' as const;
+export const METHOD_QUEUE_WITHDRAW = 'queue/withdraw' as const;
+export const METHOD_INTERACTION_RESPOND = 'interaction/respond' as const;
+export const METHOD_DRAFT_SAVE = 'draft/save' as const;
+export const METHOD_DRAFT_CLEAR = 'draft/clear' as const;
 export const METHOD_TURN_STOP = 'turn/stop' as const;
 export const METHOD_ATTACHMENT_STAGE = 'attachment/stage' as const;
 export const METHOD_ATTACHMENT_CANCEL = 'attachment/cancel' as const;
@@ -166,6 +175,15 @@ export const CANONICAL_UI_REQUEST_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_WATCH_CLOSE,
   METHOD_CALL_CANCEL,
   METHOD_INPUT_SUBMIT,
+  METHOD_INPUT_RETRY,
+  METHOD_INPUT_ABANDON,
+  METHOD_QUEUE_MOVE,
+  METHOD_QUEUE_EDIT,
+  METHOD_QUEUE_PROMOTE,
+  METHOD_QUEUE_WITHDRAW,
+  METHOD_INTERACTION_RESPOND,
+  METHOD_DRAFT_SAVE,
+  METHOD_DRAFT_CLEAR,
   METHOD_TURN_STOP,
   METHOD_ATTACHMENT_STAGE,
   METHOD_ATTACHMENT_CANCEL,
@@ -186,6 +204,7 @@ export const CANONICAL_UI_CONTROL_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_CALL_CANCEL,
   METHOD_TURN_STOP,
   METHOD_ATTACHMENT_CANCEL,
+  METHOD_INPUT_ABANDON,
   METHOD_VIEW_ACK,
 ]);
 

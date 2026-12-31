@@ -20,17 +20,26 @@ use crate::router_helpers::{
 };
 use lody_app_protocol::next::{CONTROL_BYTES, DesktopNextAction, check_size};
 #[cfg(feature = "desktop-next")]
+use lody_app_protocol::commands::{
+    DraftClearParams, DraftSaveParams, InputAbandonParams, InputRetryParams,
+    InteractionRespondParams, QueueEditParams, QueueMoveParams, QueuePromoteParams,
+    QueueWithdrawParams,
+};
+#[cfg(feature = "desktop-next")]
 use lody_app_protocol::next::{
     AttachCapabilities, AttachmentCancelParams, AttachmentCancelResult, CallCancelParams,
-    CallCancelResult, Error as NextError, Read as NextRead, StopTurn, Submit, Watch as NextWatch,
-    WatchCloseParams, WatchCloseResult, WatchId, WorkspaceAttachParams, WorkspaceAttachResult,
-    WorkspaceDetachParams, WorkspaceDetachResult,
+    CallCancelResult, Error as NextError, InputKey, Read as NextRead, StopTurn, Submit,
+    Watch as NextWatch, WatchCloseParams, WatchCloseResult, WatchId, WorkspaceAttachParams,
+    WorkspaceAttachResult, WorkspaceDetachParams, WorkspaceDetachResult,
 };
 #[cfg(feature = "desktop-next")]
 use lody_app_protocol::{
-    METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE, METHOD_CALL_CANCEL, METHOD_INPUT_SUBMIT,
-    METHOD_TURN_STOP, METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE,
-    METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH, is_canonical_ui_control_method,
+    METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE, METHOD_CALL_CANCEL, METHOD_DRAFT_CLEAR,
+    METHOD_DRAFT_SAVE, METHOD_INPUT_ABANDON, METHOD_INPUT_RETRY, METHOD_INPUT_SUBMIT,
+    METHOD_INTERACTION_RESPOND, METHOD_QUEUE_EDIT, METHOD_QUEUE_MOVE, METHOD_QUEUE_PROMOTE,
+    METHOD_QUEUE_WITHDRAW, METHOD_TURN_STOP, METHOD_VIEW_READ, METHOD_VIEW_WATCH,
+    METHOD_WATCH_CLOSE, METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH,
+    is_canonical_ui_control_method,
 };
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientExecuteParams, ClientExecuteResult, ClientRole,
@@ -1299,6 +1308,110 @@ impl ReadySessionContext {
                 match self.subscriptions.next.submit_canonical(parsed).await {
                     Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
                     Err(err) => self.send_next_err(&call, err, key, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_INPUT_RETRY => {
+                let Ok(parsed) = self.parse_rpc_params::<InputRetryParams>(&call, params) else {
+                    return;
+                };
+                let key = next_key_json(&InputKey {
+                    target: parsed.target.clone(),
+                    input_id: parsed.input_id.clone(),
+                });
+                match self.subscriptions.next.input_retry_canonical(parsed).await {
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
+                    Err(err) => self.send_next_err(&call, err, key, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_INPUT_ABANDON => {
+                let Ok(parsed) = self.parse_rpc_params::<InputAbandonParams>(&call, params) else {
+                    return;
+                };
+                let key = next_key_json(&InputKey {
+                    target: parsed.target.clone(),
+                    input_id: parsed.input_id.clone(),
+                });
+                match self.subscriptions.next.input_abandon_canonical(parsed).await {
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P0, &res),
+                    Err(err) => self.send_next_err(&call, err, key, WirePriority::P0),
+                }
+                return;
+            }
+            METHOD_QUEUE_MOVE => {
+                let Ok(parsed) = self.parse_rpc_params::<QueueMoveParams>(&call, params) else {
+                    return;
+                };
+                match self.subscriptions.next.queue_move_canonical(parsed).await {
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_QUEUE_EDIT => {
+                let Ok(parsed) = self.parse_rpc_params::<QueueEditParams>(&call, params) else {
+                    return;
+                };
+                match self.subscriptions.next.queue_edit_canonical(parsed).await {
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_QUEUE_PROMOTE => {
+                let Ok(parsed) = self.parse_rpc_params::<QueuePromoteParams>(&call, params) else {
+                    return;
+                };
+                match self.subscriptions.next.queue_promote_canonical(parsed).await {
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_QUEUE_WITHDRAW => {
+                let Ok(parsed) = self.parse_rpc_params::<QueueWithdrawParams>(&call, params) else {
+                    return;
+                };
+                match self.subscriptions.next.queue_withdraw_canonical(parsed).await {
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_INTERACTION_RESPOND => {
+                let Ok(parsed) = self.parse_rpc_params::<InteractionRespondParams>(&call, params)
+                else {
+                    return;
+                };
+                match self
+                    .subscriptions
+                    .next
+                    .interaction_respond_canonical(parsed)
+                    .await
+                {
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_DRAFT_SAVE => {
+                let Ok(parsed) = self.parse_rpc_params::<DraftSaveParams>(&call, params) else {
+                    return;
+                };
+                match self.subscriptions.next.draft_save_canonical(parsed).await {
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_DRAFT_CLEAR => {
+                let Ok(parsed) = self.parse_rpc_params::<DraftClearParams>(&call, params) else {
+                    return;
+                };
+                match self.subscriptions.next.draft_clear_canonical(parsed).await {
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
                 }
                 return;
             }

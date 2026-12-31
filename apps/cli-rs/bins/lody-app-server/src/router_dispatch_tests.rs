@@ -37,12 +37,27 @@ fn removed_next_actions_stay_off_control_lane_and_canonical_controls_use_it() {
     params["command"]["action"] = json!("cancelConversationSearch");
     assert!(control(&params));
 
-    for method in ["turn/stop", "watch/close", "call/cancel"] {
+    for method in ["turn/stop", "watch/close", "call/cancel", "input/abandon"] {
         assert_eq!(is_control_lane_request(method, &json!({})), enabled);
         assert!(!is_control_lane_request(
             method,
             &json!({"pad": "x".repeat(CONTROL_BYTES as usize)})
         ));
+    }
+    for business in [
+        "input/retry",
+        "queue/move",
+        "queue/edit",
+        "queue/promote",
+        "queue/withdraw",
+        "interaction/respond",
+        "draft/save",
+        "draft/clear",
+    ] {
+        assert!(
+            !is_control_lane_request(business, &json!({})),
+            "{business} must stay on the business lane"
+        );
     }
 }
 

@@ -245,7 +245,7 @@ The following selectors are inputs to read or watch. [Views §6 Query catalog an
 | Send preparation | `attachment/stage` (`begin`, `chunk`, `status`, `list`, `original`; business lane) and `attachment/cancel` (control lane, returns `{ canceled }`) for an attached workspace scope | [§8.2](#82-submission-and-attachments) |
 | Execution and delegation | Interrupt and send, steer, delegate batches, deliver via inbox and continue | [§8.6](#86-stop-steer-respond-and-delegate) |
 | Session administration | Assignment, naming, grouping, archive, restore, delete and bulk selection | [§9.4](#94-sidebar-archive-and-delete) |
-| Drafts | Edit, restore, clear and consume by identity and entry | [§10.3](#103-draft-lifetime) |
+| Drafts | `draft/save` and `draft/clear` (per-connection versioned draft store); edit, restore, clear and consume by identity and entry | [§10.3](#103-draft-lifetime) |
 | Execution setup | Authentication interactions, model refresh, MCP, Roles, quick prompts and provider-specific actions | [§10.4](#104-providers-mcp-and-roles) |
 | Accounts and services | Profile, credentials, GitHub, payment, usage, diagnostics and feedback | [§10.5](#105-account-billing-and-diagnostics) |
 | Machines and projects | Machine lifecycle, project directories, repositories, worktrees, PRs/MRs and conflicts | [§11.1](#111-machines-projects-and-source-control) |

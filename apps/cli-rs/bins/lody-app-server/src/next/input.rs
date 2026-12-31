@@ -1,87 +1,14 @@
 //! The window provides text and the observed turn. The daemon resolves the stored
 //! Agent configuration. It never receives an executable from a window.
 use super::{Host, attachments::Offer, port};
+pub(super) use crate::router_helpers::next_commands::{compose_input, validate_quotes};
+use crate::router_helpers::next_commands::{
+    derive_session_title, validate_submit_extensions, verify_run_config_matches_live,
+};
 use lody_app::{AppResponse, VerifiedPrincipal};
 use lody_app_protocol::next::*;
-use lody_client::{MessageQuoteInput, append_message_quotes};
 use lody_ports::data_plane::LocalQueueState;
-use serde_json::{Map, Value, json};
-use std::collections::HashSet;
-
-const MAX_QUOTES: usize = 8;
-const MAX_QUOTE_ID_BYTES: usize = 256;
-const MAX_QUOTE_TEXT_BYTES: usize = 8192;
-
-pub(super) struct ComposedInput {
-    pub(super) prompt: String,
-    pub(super) text_block: Option<Value>,
-}
-
-/// Validates user-supplied quote snapshots. Quotes never grant permissions or
-/// substitute for authoritative history lookups.
-pub(super) fn validate_quotes(quotes: &[Quote]) -> Result<(), Error> {
-    if quotes.len() > MAX_QUOTES {
-        return Err(Error::InvalidRequest);
-    }
-    let mut seen = HashSet::with_capacity(quotes.len());
-    let mut total_bytes = 0usize;
-    for quote in quotes {
-        if quote.id.is_empty()
-            || quote.id.trim() != quote.id
-            || quote.id.len() > MAX_QUOTE_ID_BYTES
-            || quote.id.chars().any(char::is_control)
-            || !seen.insert(quote.id.as_str())
-        {
-            return Err(Error::InvalidRequest);
-        }
-        if quote.text.trim().is_empty() {
-            return Err(Error::InvalidRequest);
-        }
-        total_bytes = total_bytes
-            .checked_add(quote.text.len())
-            .ok_or(Error::InvalidRequest)?;
-        if total_bytes > MAX_QUOTE_TEXT_BYTES {
-            return Err(Error::InvalidRequest);
-        }
-    }
-    Ok(())
-}
-
-/// Composes the authoritative prompt and canonical text block (using existing
-/// `spans` key matching `turns_helpers.rs` and `loro_prompt_references.rs`).
-/// When `quotes` is empty, preserves existing behavior byte-for-byte.
-pub(super) fn compose_input(text: &str, quotes: &[Quote]) -> Result<ComposedInput, Error> {
-    if quotes.is_empty() {
-        let text_block = (!text.trim().is_empty()).then(|| json!({"type":"text","text":text}));
-        return Ok(ComposedInput {
-            prompt: text.to_owned(),
-            text_block,
-        });
-    }
-    validate_quotes(quotes)?;
-    let quote_inputs: Vec<MessageQuoteInput> = quotes
-        .iter()
-        .map(|q| MessageQuoteInput {
-            id: q.id.clone(),
-            text: q.text.clone(),
-            comment: None,
-        })
-        .collect();
-    let (prompt, spans) = append_message_quotes(text.trim(), Vec::new(), &quote_inputs);
-    let mut block = Map::new();
-    block.insert("type".to_owned(), json!("text"));
-    block.insert("text".to_owned(), json!(prompt));
-    if !spans.is_empty() {
-        block.insert(
-            "spans".to_owned(),
-            serde_json::to_value(&spans).map_err(|_| Error::Unconfirmed)?,
-        );
-    }
-    Ok(ComposedInput {
-        prompt,
-        text_block: Some(Value::Object(block)),
-    })
-}
+use serde_json::{Value, json};
 
 impl Host {
     pub(super) fn caller(&self) -> VerifiedPrincipal {
@@ -235,13 +162,18 @@ impl Host {
         {
             return Err(Error::InvalidRequest);
         }
+        validate_submit_extensions(input)?;
         validate_quotes(&input.quotes)?;
         let target = &input.target;
-        let meta = self.session(&target.session_id)?;
-        if lody_app::local_roost::archived(&meta)
-            || (input.text.trim().is_empty()
-                && input.attachments.is_empty()
-                && input.quotes.is_empty())
+        if input.create_session.is_none() {
+            let meta = self.session(&target.session_id)?;
+            if lody_app::local_roost::archived(&meta) {
+                return Err(Error::InvalidRequest);
+            }
+        }
+        if (input.text.trim().is_empty()
+            && input.attachments.is_empty()
+            && input.quotes.is_empty())
             || uuid::Uuid::parse_str(&input.input_id.0)
                 .ok()
                 .is_none_or(|id| id.to_string() != input.input_id.0)
@@ -249,6 +181,80 @@ impl Host {
             return Err(Error::InvalidRequest);
         }
         Ok(())
+    }
+
+    async fn ensure_created_session(
+        &self,
+        runtime: &std::sync::Arc<lody_runtime::DaemonRuntime>,
+        input: &Submit,
+    ) -> Result<(), Error> {
+        let Some(create) = &input.create_session else {
+            return Ok(());
+        };
+        let CreateSessionSource::Project { project_id } = &create.source else {
+            return Err(Error::Unsupported);
+        };
+        let agent_config_id = input
+            .run_config
+            .as_ref()
+            .and_then(|c| c.agent_config_id.as_deref())
+            .ok_or(Error::InvalidRequest)?
+            .to_owned();
+        let title = derive_session_title(create, &input.text);
+        let sid = input.target.session_id.clone();
+        let project_id = project_id.0.clone();
+        let caller = self.caller();
+        let machine = self.owner.machine.clone();
+        let ws = self.owner.ws.clone();
+        let rt = std::sync::Arc::clone(runtime);
+        let cancel = self.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            rt.create_local_roost(
+                &caller,
+                &machine,
+                &ws,
+                &title,
+                &project_id,
+                &agent_config_id,
+                &sid,
+            )
+            .map_err(port)
+        })
+        .await
+        .map_err(|_| Error::Unconfirmed)??;
+        loop {
+            let (rev, session) = self.meta.session(&input.target.session_id.0).map_err(port)?;
+            if session.is_some() {
+                break;
+            }
+            self.meta.changed(rev).await.map_err(port)?;
+        }
+        self.verify().await?;
+        self.session(&input.target.session_id)?;
+        Ok(())
+    }
+
+    async fn verify_run_config_matches_session(
+        &self,
+        runtime: &std::sync::Arc<lody_runtime::DaemonRuntime>,
+        sid: &SessionId,
+        cfg: &TurnRunConfig,
+    ) -> Result<(), Error> {
+        let rt = std::sync::Arc::clone(runtime);
+        let caller = self.caller();
+        let machine = self.owner.machine.clone();
+        let ws = self.owner.ws.clone();
+        let session = sid.clone();
+        let live = tokio::task::spawn_blocking(move || {
+            rt.local_roost_input_config(&caller, &machine, &ws, &session, false)
+                .map_err(port)
+        })
+        .await
+        .map_err(|_| Error::Unconfirmed)??;
+        verify_run_config_matches_live(&live, cfg)
     }
 
     pub(super) async fn send(&self, input: Submit) -> Result<Receipt, Error> {
@@ -260,6 +266,11 @@ impl Host {
             .agent_subsystem
             .active_runtime()
             .ok_or(Error::Busy)?;
+        self.ensure_created_session(&runtime, &input).await?;
+        if let Some(cfg) = &input.run_config {
+            self.verify_run_config_matches_session(&runtime, &target.session_id, cfg)
+                .await?;
+        }
         let submission = runtime
             .local_roost_submission(&target.workspace_id, &target.session_id)
             .await;
@@ -381,6 +392,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::router_helpers::next_commands::{MAX_QUOTES, MAX_QUOTE_ID_BYTES, MAX_QUOTE_TEXT_BYTES};
 
     fn quote(id: &str, text: &str) -> Quote {
         Quote {

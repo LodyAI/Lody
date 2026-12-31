@@ -22,6 +22,10 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[cfg(feature = "desktop-next")]
+#[path = "router_helpers_next.rs"]
+pub(crate) mod next_commands;
+
+#[cfg(feature = "desktop-next")]
 pub(crate) type CanonicalNextSink = Arc<dyn Fn(Notice) + Send + Sync>;
 
 #[cfg(feature = "desktop-next")]

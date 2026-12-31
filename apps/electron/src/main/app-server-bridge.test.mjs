@@ -28,9 +28,18 @@ import {
   METHOD_DAEMON_START,
   METHOD_DAEMON_STOP,
   METHOD_DESKTOP_WORKSPACE_EVENT,
+  METHOD_DRAFT_CLEAR,
+  METHOD_DRAFT_SAVE,
   METHOD_INITIALIZE,
   METHOD_INITIALIZED,
+  METHOD_INPUT_ABANDON,
+  METHOD_INPUT_RETRY,
   METHOD_INPUT_SUBMIT,
+  METHOD_INTERACTION_RESPOND,
+  METHOD_QUEUE_EDIT,
+  METHOD_QUEUE_MOVE,
+  METHOD_QUEUE_PROMOTE,
+  METHOD_QUEUE_WITHDRAW,
   METHOD_SCOPE_INVALIDATED,
   METHOD_TURN_STOP,
   METHOD_UI_MINT_TOKEN,
@@ -3506,7 +3515,16 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
     'attachment/cancel',
     'attachment/stage',
     'call/cancel',
+    'draft/clear',
+    'draft/save',
+    'input/abandon',
+    'input/retry',
     'input/submit',
+    'interaction/respond',
+    'queue/edit',
+    'queue/move',
+    'queue/promote',
+    'queue/withdraw',
     'turn/stop',
     'view/read',
     'view/watch',
@@ -3522,6 +3540,7 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
   assert.deepEqual([...CANONICAL_UI_CONTROL_METHODS].sort(), [
     'attachment/cancel',
     'call/cancel',
+    'input/abandon',
     'turn/stop',
     'view/ack',
     'watch/close',
@@ -3781,6 +3800,61 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
       ).ok,
       false
     )
+
+    // Phase 3C canonical command methods enforce target.workspaceId strictly against window scope.
+    for (const method of [
+      METHOD_INPUT_RETRY,
+      METHOD_INPUT_ABANDON,
+      METHOD_QUEUE_MOVE,
+      METHOD_QUEUE_EDIT,
+      METHOD_QUEUE_PROMOTE,
+      METHOD_QUEUE_WITHDRAW,
+      METHOD_INTERACTION_RESPOND,
+      METHOD_DRAFT_SAVE,
+      METHOD_DRAFT_CLEAR
+    ]) {
+      assert.equal(
+        authorizeUiClientRpc(
+          method,
+          { target: { workspaceId: 'ws-a', sessionId: 's1', machineId: 'm1' } },
+          wsScope,
+          isNextBuild,
+          false,
+          ctx
+        ).ok,
+        true,
+        `${method} allowed in ws-a`
+      )
+      assert.equal(
+        authorizeUiClientRpc(
+          method,
+          { target: { workspaceId: 'ws-b', sessionId: 's1', machineId: 'm1' } },
+          wsScope,
+          isNextBuild,
+          false,
+          ctx
+        ).ok,
+        false,
+        `${method} rejected cross-workspace`
+      )
+      assert.equal(
+        authorizeUiClientRpc(
+          method,
+          { target: { sessionId: 's1', machineId: 'm1' } },
+          wsScope,
+          isNextBuild,
+          false,
+          ctx
+        ).ok,
+        false,
+        `${method} rejected missing target.workspaceId`
+      )
+      assert.equal(
+        authorizeUiClientRpc(method, {}, wsScope, isNextBuild, false, ctx).ok,
+        false,
+        `${method} rejected missing target`
+      )
+    }
 
     // attachment/stage and attachment/cancel require authorized AND attached workspaceId.
     for (const method of [METHOD_ATTACHMENT_STAGE, METHOD_ATTACHMENT_CANCEL]) {

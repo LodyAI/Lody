@@ -1,26 +1,26 @@
-//! Single-session live interaction handler (`nextInteraction`) for authorized local
-//! plaintext Desktop Next conversations.
-//!
-//! Reuses `LoroSessionRunner`'s in-memory pending-permission state and atomic
-//! generation/owner/tool-call claim (no full-history enumeration, no fabricated responses,
-//! no blind retries). Note: no separate free-form `ask_user` question protocol exists in
-//! the Rust backend; all live option-based approvals and choices flow through this path.
+//! Single-session live interaction handler (`nextInteraction` and canonical
+//! `interaction/respond`) for authorized local plaintext Desktop Next sessions.
 
 use super::{Host, parse, port, wire};
-use lody_app_protocol::next::{Error, SessionId};
-use lody_ports::PermissionDecision;
-use lody_runtime::{
-    MAX_PERM_TITLE_BYTES, sanitize_perm_kind, sanitize_perm_option_kind, sanitize_perm_text,
-    sanitize_perm_title,
+use crate::router_helpers::next_commands::{
+    ReplyInput, lookup_binding, sanitize_interaction_list, valid_interaction_id as valid_id,
+    validate_interaction_reply as validate_reply,
 };
+#[cfg(test)]
+use crate::router_helpers::next_commands::{
+    MAX_INTERACTION_ID_BYTES as MAX_ID_BYTES, MAX_INTERACTION_LIST_ITEMS as MAX_LIST_ITEMS,
+    MAX_INTERACTION_NOTES_BYTES as MAX_NOTES_BYTES,
+};
+use lody_app_protocol::commands::{
+    InteractionAnswer, InteractionRespondOutcome, InteractionRespondParams,
+    InteractionRespondResult,
+};
+use lody_app_protocol::next::{Error, SessionId};
+#[cfg(test)]
+use lody_runtime::MAX_PERM_TITLE_BYTES;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-
-const MAX_ID_BYTES: usize = 256;
-const MAX_NOTES_BYTES: usize = 4096;
-const MAX_LIST_ITEMS: usize = 32;
-const MAX_OPTIONS: usize = 16;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,12 +31,7 @@ struct Request {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(
-    tag = "op",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
+#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum Op {
     List {},
     Reply {
@@ -53,222 +48,98 @@ enum Op {
     },
 }
 
-#[derive(Debug)]
-struct ReplyInput {
-    request_id: String,
-    tool_call_id: String,
-    user_turn_id: String,
-    assistant_id: String,
-    generation: u64,
-    cancelled: bool,
-    selected_option_id: Option<String>,
-    notes: Option<String>,
-}
-
-#[derive(Debug)]
-struct ValidatedReply {
-    user_turn_id: String,
-    assistant_id: String,
-    generation: u64,
-    tool_call_id: String,
-    decision: PermissionDecision,
-}
-
-fn valid_id(raw: &str) -> bool {
-    !raw.is_empty() && raw.len() <= MAX_ID_BYTES && !raw.contains('\0') && raw.trim() == raw
-}
-
-/// Closed allowlist projection for `op: "list"` so raw tool inputs, outputs,
-/// environment variables, arguments, or secrets can never cross the UI boundary.
+#[cfg(test)]
 fn sanitize_list_response(page: Value, expected_session_id: &str) -> Result<Value, Error> {
-    let obj = page.as_object().ok_or(Error::Unconfirmed)?;
-    let session_id = obj
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .filter(|s| valid_id(s))
-        .ok_or(Error::Unconfirmed)?;
-    if session_id != expected_session_id {
-        return Err(Error::Stale);
-    }
-    let raw_items = obj
-        .get("items")
-        .and_then(Value::as_array)
-        .ok_or(Error::Unconfirmed)?;
-    let mut items = Vec::with_capacity(raw_items.len().min(MAX_LIST_ITEMS));
-    for raw in raw_items.iter().take(MAX_LIST_ITEMS) {
-        let Some(item) = raw.as_object() else {
-            continue;
-        };
-        let (Some(request_id), Some(tool_call_id), Some(user_turn_id), Some(assistant_id)) = (
-            item.get("requestId")
-                .and_then(Value::as_str)
-                .filter(|s| valid_id(s)),
-            item.get("toolCallId")
-                .and_then(Value::as_str)
-                .filter(|s| valid_id(s)),
-            item.get("userTurnId")
-                .and_then(Value::as_str)
-                .filter(|s| valid_id(s)),
-            item.get("assistantId")
-                .and_then(Value::as_str)
-                .filter(|s| valid_id(s)),
-        ) else {
-            continue;
-        };
-        let Some(generation) = item.get("generation").and_then(Value::as_u64) else {
-            continue;
-        };
-        let Some(requested_at_ms) = item.get("requestedAtMs").and_then(Value::as_u64) else {
-            continue;
-        };
-        let deadline_ms = match item.get("deadlineMs") {
-            None | Some(Value::Null) => None,
-            Some(v) => match v.as_u64() {
-                Some(ts) => Some(ts),
-                None => continue,
-            },
-        };
-        let (options, options_valid) = match item.get("options").and_then(Value::as_array) {
-            Some(raw_opts) if !raw_opts.is_empty() && raw_opts.len() <= MAX_OPTIONS => {
-                let mut options = Vec::with_capacity(raw_opts.len());
-                let mut seen_opts = std::collections::BTreeSet::new();
-                let mut all_valid = true;
-                for opt in raw_opts {
-                    let Some(opt_obj) = opt.as_object() else {
-                        all_valid = false;
-                        break;
-                    };
-                    let Some(option_id) = opt_obj
-                        .get("optionId")
-                        .and_then(Value::as_str)
-                        .filter(|s| valid_id(s))
-                    else {
-                        all_valid = false;
-                        break;
-                    };
-                    if !seen_opts.insert(option_id) {
-                        all_valid = false;
-                        break;
-                    }
-                    let Some(name) = sanitize_perm_text(
-                        opt_obj.get("name").and_then(Value::as_str),
-                        MAX_PERM_TITLE_BYTES,
-                    ) else {
-                        all_valid = false;
-                        break;
-                    };
-                    let Some(kind) =
-                        sanitize_perm_option_kind(opt_obj.get("kind").and_then(Value::as_str))
-                    else {
-                        all_valid = false;
-                        break;
-                    };
-                    options.push(json!({
-                        "optionId": option_id,
-                        "name": name,
-                        "kind": kind,
-                    }));
-                }
-                if all_valid {
-                    (options, true)
-                } else {
-                    (Vec::new(), false)
-                }
-            }
-            // Keep the pending entry visible with empty options so the user can
-            // still safely cancel (`cancelled: true`) when options are malformed.
-            _ => (Vec::new(), false),
-        };
-        let title = sanitize_perm_title(item.get("title").and_then(Value::as_str));
-        let kind = sanitize_perm_kind(item.get("kind").and_then(Value::as_str));
-        // Never trust an upstream `contextComplete: true` without a non-empty title
-        // and strictly valid ACP options.
-        let context_complete = title.is_some() && options_valid;
-        let mut safe_item = json!({
-            "requestId": request_id,
-            "toolCallId": tool_call_id,
-            "userTurnId": user_turn_id,
-            "assistantId": assistant_id,
-            "generation": generation,
-            "requestedAtMs": requested_at_ms,
-            "deadlineMs": deadline_ms,
-            "contextComplete": context_complete,
-            "options": options,
-        });
-        if let Some(safe_obj) = safe_item.as_object_mut() {
-            if let Some(t) = title {
-                safe_obj.insert("title".to_owned(), Value::String(t));
-            }
-            if let Some(k) = kind {
-                safe_obj.insert("kind".to_owned(), Value::String(k));
-            }
-        }
-        items.push(safe_item);
-    }
-    Ok(json!({
-        "sessionId": session_id,
-        "items": items,
-    }))
+    sanitize_interaction_list(page, expected_session_id, None)
 }
 
-fn validate_reply(input: ReplyInput) -> Result<ValidatedReply, Error> {
-    if !valid_id(&input.request_id)
-        || !valid_id(&input.tool_call_id)
-        || !valid_id(&input.user_turn_id)
-        || !valid_id(&input.assistant_id)
-    {
-        return Err(Error::InvalidRequest);
-    }
-    if input.cancelled {
-        if input.selected_option_id.is_some() {
+impl super::Connection {
+    pub(crate) async fn interaction_respond_canonical(
+        &self,
+        params: InteractionRespondParams,
+    ) -> Result<InteractionRespondResult, Error> {
+        let host = self.current_host().ok_or(Error::Closed)?;
+        params.validate()?;
+        host.check_target(&params.target)?;
+        let sid = params.target.session_id;
+        if lody_app::local_roost::archived(&host.session(&sid)?) {
             return Err(Error::InvalidRequest);
         }
-    } else if !input.selected_option_id.as_deref().is_some_and(valid_id) {
-        return Err(Error::InvalidRequest);
+        let (cancelled, selected_option_id) = match params.answer {
+            InteractionAnswer::Select { mut option_ids } => {
+                if option_ids.len() != 1 {
+                    return Err(Error::Unsupported);
+                }
+                (false, option_ids.pop())
+            }
+            InteractionAnswer::Cancel {} | InteractionAnswer::Decline {} => (true, None),
+        };
+        let runtime = host.server.agent_subsystem.active_runtime().ok_or(Error::Busy)?;
+        let entry = match lookup_binding(&host.connection_id, host.scope, &sid.0, &params.request_id, &params.binding_token) {
+            Some(found) => found,
+            None => {
+                let (caller, owner, session, rt) = (host.caller(), host.owner.clone(), sid.clone(), Arc::clone(&runtime));
+                let page = tokio::task::spawn_blocking(move || {
+                    rt.local_roost_pending_permissions(&caller, &owner.machine, &owner.ws, &session)
+                })
+                .await
+                .map_err(|_| Error::Unconfirmed)?
+                .map_err(port)?;
+                drop(sanitize_interaction_list(page, &sid.0, Some((&host.connection_id, host.scope)))?);
+                lookup_binding(&host.connection_id, host.scope, &sid.0, &params.request_id, &params.binding_token)
+                    .ok_or(Error::Stale)?
+            }
+        };
+        let validated = validate_reply(ReplyInput {
+            request_id: entry.request_id,
+            tool_call_id: entry.tool_call_id,
+            user_turn_id: entry.user_turn_id,
+            assistant_id: entry.assistant_id,
+            generation: entry.generation,
+            cancelled,
+            selected_option_id,
+            notes: params.notes,
+        })?;
+        let req_id_echo = validated.decision.request_id.clone();
+        host.verify().await?;
+        host.session(&sid)?;
+        if host.server.agent_subsystem.active_runtime().is_none_or(|c| !Arc::ptr_eq(&runtime, &c)) {
+            return Err(Error::Busy);
+        }
+        let accepted = runtime
+            .local_roost_reply_permission(
+                &host.caller(),
+                &host.owner.machine,
+                &host.owner.ws,
+                &sid,
+                validated.user_turn_id,
+                validated.assistant_id,
+                validated.generation,
+                validated.tool_call_id,
+                validated.decision,
+            )
+            .await
+            .map_err(port)?;
+        host.verify().await?;
+        host.session(&sid)?;
+        Ok(InteractionRespondResult {
+            request_id: req_id_echo,
+            outcome: if accepted { InteractionRespondOutcome::Accepted } else { InteractionRespondOutcome::Stale },
+        })
     }
-    if let Some(ref text) = input.notes
-        && (text.len() > MAX_NOTES_BYTES || text.contains('\0'))
-    {
-        return Err(Error::InvalidRequest);
-    }
-    Ok(ValidatedReply {
-        user_turn_id: input.user_turn_id,
-        assistant_id: input.assistant_id,
-        generation: input.generation,
-        tool_call_id: input.tool_call_id,
-        decision: PermissionDecision {
-            request_id: input.request_id,
-            selected_option_id: input.selected_option_id,
-            cancelled: input.cancelled,
-            notes: input.notes,
-            meta: None,
-        },
-    })
 }
 
 impl Host {
-    /// Handles `{ op: "list" | "reply", sessionId, ... }` (already unwrapped from the
-    /// `nextCall` envelope `data` field, matching `queue`/`manage`/`drafts`).
     pub(super) async fn interaction(&self, request: Value) -> Result<Value, Error> {
-        let Request {
-            session_id: sid,
-            op,
-        } = parse(request)?;
+        let Request { session_id: sid, op } = parse(request)?;
         if !valid_id(&sid.0) || lody_app::local_roost::archived(&self.session(&sid)?) {
             return Err(Error::InvalidRequest);
         }
-        let runtime = self
-            .server
-            .agent_subsystem
-            .active_runtime()
-            .ok_or(Error::Busy)?;
+        let runtime = self.server.agent_subsystem.active_runtime().ok_or(Error::Busy)?;
         let caller = self.caller();
-
         match op {
             Op::List {} => {
-                let owner = self.owner.clone();
-                let session = sid.clone();
-                let rt = Arc::clone(&runtime);
+                let (owner, session, rt) = (self.owner.clone(), sid.clone(), Arc::clone(&runtime));
                 let page = tokio::task::spawn_blocking(move || {
                     rt.local_roost_pending_permissions(&caller, &owner.machine, &owner.ws, &session)
                 })
@@ -277,58 +148,26 @@ impl Host {
                 .map_err(port)?;
                 self.verify().await?;
                 self.session(&sid)?;
-                if self
-                    .server
-                    .agent_subsystem
-                    .active_runtime()
-                    .is_none_or(|current| !Arc::ptr_eq(&runtime, &current))
-                {
+                if self.server.agent_subsystem.active_runtime().is_none_or(|c| !Arc::ptr_eq(&runtime, &c)) {
                     return Err(Error::Busy);
                 }
-                wire(sanitize_list_response(page, &sid.0)?)
+                wire(sanitize_interaction_list(page, &sid.0, Some((&self.connection_id, self.scope)))?)
             }
-            Op::Reply {
-                request_id,
-                tool_call_id,
-                user_turn_id,
-                assistant_id,
-                generation,
-                cancelled,
-                selected_option_id,
-                notes,
-            } => {
+            Op::Reply { request_id, tool_call_id, user_turn_id, assistant_id, generation, cancelled, selected_option_id, notes } => {
                 let validated = validate_reply(ReplyInput {
-                    request_id,
-                    tool_call_id,
-                    user_turn_id,
-                    assistant_id,
-                    generation,
-                    cancelled,
-                    selected_option_id,
-                    notes,
+                    request_id, tool_call_id, user_turn_id, assistant_id, generation, cancelled, selected_option_id, notes,
                 })?;
                 let req_id_echo = validated.decision.request_id.clone();
                 self.verify().await?;
                 self.session(&sid)?;
-                if self
-                    .server
-                    .agent_subsystem
-                    .active_runtime()
-                    .is_none_or(|current| !Arc::ptr_eq(&runtime, &current))
-                {
+                if self.server.agent_subsystem.active_runtime().is_none_or(|c| !Arc::ptr_eq(&runtime, &c)) {
                     return Err(Error::Busy);
                 }
                 let accepted = runtime
                     .local_roost_reply_permission(
-                        &caller,
-                        &self.owner.machine,
-                        &self.owner.ws,
-                        &sid,
-                        validated.user_turn_id,
-                        validated.assistant_id,
-                        validated.generation,
-                        validated.tool_call_id,
-                        validated.decision,
+                        &caller, &self.owner.machine, &self.owner.ws, &sid,
+                        validated.user_turn_id, validated.assistant_id, validated.generation,
+                        validated.tool_call_id, validated.decision,
                     )
                     .await
                     .map_err(port)?;
@@ -337,11 +176,7 @@ impl Host {
                 if !accepted {
                     return Err(Error::Stale);
                 }
-                wire(json!({
-                    "sessionId": sid.0,
-                    "requestId": req_id_echo,
-                    "accepted": true,
-                }))
+                wire(json!({ "sessionId": sid.0, "requestId": req_id_echo, "accepted": true }))
             }
         }
     }

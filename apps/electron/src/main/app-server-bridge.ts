@@ -36,9 +36,18 @@ import {
   METHOD_CALL_CANCEL,
   METHOD_CLIENT_EXECUTE,
   METHOD_DESKTOP_WORKSPACE_EVENT,
+  METHOD_DRAFT_CLEAR,
+  METHOD_DRAFT_SAVE,
   METHOD_INITIALIZE,
   METHOD_INITIALIZED,
+  METHOD_INPUT_ABANDON,
+  METHOD_INPUT_RETRY,
   METHOD_INPUT_SUBMIT,
+  METHOD_INTERACTION_RESPOND,
+  METHOD_QUEUE_EDIT,
+  METHOD_QUEUE_MOVE,
+  METHOD_QUEUE_PROMOTE,
+  METHOD_QUEUE_WITHDRAW,
   METHOD_SCOPE_INVALIDATED,
   METHOD_TURN_STOP,
   METHOD_VIEW_ACK,
@@ -624,7 +633,19 @@ export function authorizeUiClientRpc(
       return { ok: false, message: `call/cancel target id '${params.id}' is not in flight` }
     }
     allowEmptyWorkspaceScope = true
-  } else if (normalized === METHOD_INPUT_SUBMIT || normalized === METHOD_TURN_STOP) {
+  } else if (
+    normalized === METHOD_INPUT_SUBMIT ||
+    normalized === METHOD_INPUT_RETRY ||
+    normalized === METHOD_INPUT_ABANDON ||
+    normalized === METHOD_QUEUE_MOVE ||
+    normalized === METHOD_QUEUE_EDIT ||
+    normalized === METHOD_QUEUE_PROMOTE ||
+    normalized === METHOD_QUEUE_WITHDRAW ||
+    normalized === METHOD_INTERACTION_RESPOND ||
+    normalized === METHOD_DRAFT_SAVE ||
+    normalized === METHOD_DRAFT_CLEAR ||
+    normalized === METHOD_TURN_STOP
+  ) {
     if (!isPlainObject(params) || !isPlainObject(params.target)) {
       return { ok: false, message: `${normalized} requires a target object` }
     }

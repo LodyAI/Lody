@@ -3,7 +3,10 @@
 //! `inbox_inputs` lacks owner in its PK and drives the legacy inbox actor).
 
 use super::local_file;
-use lody_app_protocol::next::{Error, InputId, MachineId, Receipt, SessionId, WorkspaceId};
+use lody_app_protocol::commands::{
+    InputAbandonParams, InputAbandonResult, InputRetryParams, InputRetryResult,
+};
+use lody_app_protocol::next::{Error, InputId, InputKey, MachineId, Receipt, SessionId, WorkspaceId};
 use lody_ports::UserId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -509,6 +512,99 @@ impl NextPendingStore {
             entries: entries.values().cloned().collect(),
         };
         local_file::write_json(&self.root_dir, digest, &ledger, MAX_FILE_BYTES, STORE_LABEL)
+    }
+}
+
+impl super::Connection {
+    pub(crate) async fn input_retry_canonical(
+        &self,
+        params: InputRetryParams,
+    ) -> Result<InputRetryResult, Error> {
+        let host = self.current_host().ok_or(Error::Closed)?;
+        params.validate()?;
+        host.check_target(&params.target)?;
+        host.verify().await?;
+        let sid = params.target.session_id.clone();
+        host.session(&sid)?;
+        let prior = host.prior(&sid, &params.input_id.0, None).await?;
+        let scope = host.pending_scope(&sid)?;
+        let store = std::sync::Arc::clone(&host.server.next_pending);
+        let input_id_raw = params.input_id.0.clone();
+        let tracked = tokio::task::spawn_blocking(move || {
+            let snap = store.snapshot(&scope)?;
+            Ok::<_, Error>(snap.entries.get(&input_id_raw).map(|e| e.state))
+        })
+        .await
+        .map_err(|_| Error::Unconfirmed)??;
+        let key = InputKey {
+            target: params.target,
+            input_id: params.input_id.clone(),
+        };
+        if let Some(receipt) = prior.filter(|r| *r != Receipt::Unknown) {
+            host.record_receipt(&sid, &params.input_id, receipt).await;
+            return Ok(InputRetryResult {
+                key,
+                receipt,
+                retried: false,
+            });
+        }
+        if let Some(PendingState::Confirmed { receipt }) = tracked {
+            return Ok(InputRetryResult {
+                key,
+                receipt,
+                retried: false,
+            });
+        }
+        if prior == Some(Receipt::Unknown) || tracked.is_some() {
+            return Ok(InputRetryResult {
+                key,
+                receipt: Receipt::Unknown,
+                retried: false,
+            });
+        }
+        Err(Error::NotFound)
+    }
+
+    pub(crate) async fn input_abandon_canonical(
+        &self,
+        params: InputAbandonParams,
+    ) -> Result<InputAbandonResult, Error> {
+        let host = self.current_host().ok_or(Error::Closed)?;
+        params.validate()?;
+        host.check_target(&params.target)?;
+        host.verify().await?;
+        let sid = params.target.session_id.clone();
+        host.session(&sid)?;
+        let scope = host.pending_scope(&sid)?;
+        let store = std::sync::Arc::clone(&host.server.next_pending);
+        let raw_id = params.input_id.0.clone();
+        let dir = host.server.data_dir.clone();
+        let now_ms = host.server.ports.clock.now_epoch_ms().as_u64();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let outcome = store.dismiss_at(&scope, &raw_id, now_ms)?;
+            if outcome == DismissOutcome::Removed {
+                super::attachments::release(&dir, &store, &scope, &raw_id, now_ms)?;
+            }
+            Ok::<_, Error>(outcome)
+        })
+        .await
+        .map_err(|_| Error::Unconfirmed)??;
+        host.verify().await?;
+        host.session(&sid)?;
+        let key = InputKey {
+            target: params.target,
+            input_id: params.input_id,
+        };
+        let (abandoned, receipt) = match outcome {
+            DismissOutcome::Removed => (true, Receipt::Abandoned),
+            DismissOutcome::AlreadyConfirmed(r) => (false, r),
+            DismissOutcome::NotFound => (false, Receipt::Unknown),
+        };
+        Ok(InputAbandonResult {
+            key,
+            abandoned,
+            receipt,
+        })
     }
 }
 
