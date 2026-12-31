@@ -7,6 +7,21 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BotAttachmentList } from '@/components/bot/bot-attachment-list';
 import { sendBotInboxAction } from '@/lib/bot-inbox-client';
+import { openExternalUrl } from '@/lib/native-browser';
+
+const isSafeHttpUrl = (value: string | undefined): value is string => {
+  if (!value) return false;
+  try {
+    const parsed = new URL(value);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
+};
 
 const styles = stylex.create({
   root: {
@@ -107,6 +122,31 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     color: colors.destructive,
   },
+  metaRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: space[1.5],
+    alignItems: 'center',
+  },
+  metaChip: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    paddingBlock: 2,
+    paddingInline: space[2],
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: colors.secondaryBackground,
+    color: colors.secondaryLabel,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+  },
+  metaLink: {
+    cursor: 'pointer',
+    color: colors.accent,
+  },
 });
 
 const snoozeUntil = (preset: 'hour' | 'tomorrow' | 'monday'): number => {
@@ -175,6 +215,42 @@ export function BotInboxDetailView({
       {card.summary || card.details ? (
         <div {...stylex.props(styles.body)}>{card.details || card.summary}</div>
       ) : null}
+      {card.effort ||
+      card.urgency === 'blocking' ||
+      card.urgency === 'low' ||
+      card.subject?.url ||
+      card.tickets?.length ||
+      card.connections?.length ? (
+        <div {...stylex.props(styles.metaRow)} data-bot-inbox-meta="">
+          {card.urgency === 'blocking' || card.urgency === 'low' ? (
+            <span {...stylex.props(styles.metaChip)}>{card.urgency}</span>
+          ) : null}
+          {card.effort ? <span {...stylex.props(styles.metaChip)}>{card.effort}</span> : null}
+          {card.subject?.url ? (
+            isSafeHttpUrl(card.subject.url) ? (
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(card.subject!.url!)}
+                {...stylex.props(styles.metaChip, styles.metaLink)}
+              >
+                {card.subject.title || card.subject.kind.toUpperCase()}
+              </button>
+            ) : card.subject.title ? (
+              <span {...stylex.props(styles.metaChip)}>{card.subject.title}</span>
+            ) : null
+          ) : null}
+          {card.tickets?.map((ticket) => (
+            <span key={ticket} {...stylex.props(styles.metaChip)}>
+              {ticket}
+            </span>
+          ))}
+          {card.connections?.map((connection) => (
+            <span key={connection} {...stylex.props(styles.metaChip)}>
+              {connection}
+            </span>
+          ))}
+        </div>
+      ) : null}
       {card.attachments?.length ? (
         <BotAttachmentList
           attachments={card.attachments}
@@ -231,6 +307,26 @@ export function BotInboxDetailView({
               }
             >
               {t('inbox.bot.snoozeHour', 'Snooze 1 hour')}
+            </Button>
+            <Button
+              size="small"
+              variant="secondary"
+              disabled={busy}
+              onClick={() =>
+                void run({ kind: 'snooze', cardId: card.id, until: snoozeUntil('tomorrow') })
+              }
+            >
+              {t('inbox.bot.snoozeTomorrow', 'Tomorrow')}
+            </Button>
+            <Button
+              size="small"
+              variant="secondary"
+              disabled={busy}
+              onClick={() =>
+                void run({ kind: 'snooze', cardId: card.id, until: snoozeUntil('monday') })
+              }
+            >
+              {t('inbox.bot.snoozeMonday', 'Monday')}
             </Button>
             {card.status === 'snoozed' ? (
               <Button

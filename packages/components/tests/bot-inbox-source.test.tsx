@@ -63,7 +63,7 @@ describe('projectBotInboxCards', () => {
       openDetail: () => undefined,
       dismiss: vi.fn(),
     });
-    expect(items.map((item) => item.id)).toEqual(['bot-inbox:a', 'bot-inbox:b']);
+    expect(items.map((item) => item.id)).toEqual(['bot-inbox:a', 'bot-inbox:b', 'bot-inbox:s']);
     const a = items.find((item) => item.id === 'bot-inbox:a')!;
     expect(a).toMatchObject({
       category: 'bot',
@@ -76,14 +76,23 @@ describe('projectBotInboxCards', () => {
     });
     const b = items.find((item) => item.id === 'bot-inbox:b')!;
     expect(b.urgency).toBe('notice');
+    const s = items.find((item) => item.id === 'bot-inbox:s')!;
+    expect(s).toMatchObject({
+      urgency: 'notice',
+      badge: 'Snoozed',
+      suppressedFromPeek: true,
+      priority: -500,
+    });
   });
 
-  it('calls dismiss/open handlers with the card and bot', () => {
+  it('calls dismiss/open/unsnooze handlers with the card and bot', () => {
     const dismiss = vi.fn();
     const openBot = vi.fn();
+    const unsnooze = vi.fn();
     const active = card('a');
+    const snoozed = { ...card('s'), status: 'snoozed' as const, snoozeUntil: 9000 };
     const items = projectBotInboxCards({
-      cards: { a: active },
+      cards: { a: active, s: snoozed },
       bots: [bot],
       avatarsByBotId: {},
       currentRouteTarget: null,
@@ -92,10 +101,13 @@ describe('projectBotInboxCards', () => {
       openBot,
       openDetail: () => undefined,
       dismiss,
+      unsnooze,
     });
     items[0]!.onDismiss?.();
     items[0]!.onOpen?.();
+    items[1]!.actions?.[0]?.onExecute();
     expect(dismiss).toHaveBeenCalledWith(active);
     expect(openBot).toHaveBeenCalledWith(bot.id);
+    expect(unsnooze).toHaveBeenCalledWith(snoozed);
   });
 });

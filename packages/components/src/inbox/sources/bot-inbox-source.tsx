@@ -26,27 +26,39 @@ export function projectBotInboxCards(args: {
   openBot: (botId: string) => void;
   openDetail: (card: BotInboxCardDoc, bot: WorkspaceBot | undefined) => InboxItem['renderDetail'];
   dismiss: (card: BotInboxCardDoc) => void;
+  unsnooze?: (card: BotInboxCardDoc) => void;
 }): InboxItem[] {
   const botsById = new Map<string, WorkspaceBot>(args.bots.map((bot) => [bot.id as string, bot]));
   const out: InboxItem[] = [];
   for (const card of Object.values(args.cards)) {
-    if (card.status !== 'active') continue;
+    if (card.status !== 'active' && card.status !== 'snoozed') continue;
+    const isSnoozed = card.status === 'snoozed';
     const bot = botsById.get(card.botId);
     const customAvatar = resolveBotAvatarUrl(bot, args.avatarsByBotId);
     const isCurrent =
       args.currentRouteTarget === card.botId || args.currentRouteTarget === card.sourceSessionId;
-    const lowNotice = card.urgency === 'low' && !card.isBlocking;
+    const lowNotice = isSnoozed || (card.urgency === 'low' && !card.isBlocking);
     const subtitle = firstMarkdownLine(card.summary ?? card.details ?? '', 120);
+    const snoozeBadge = isSnoozed
+      ? card.automaticallyHeld
+        ? args.translate('inbox.bot.onHoldBadge', 'On hold')
+        : args.translate('inbox.bot.snoozedBadge', 'Snoozed')
+      : undefined;
     out.push({
       id: `bot-inbox:${card.id}`,
       sourceId: 'bot:inbox',
       category: 'bot',
       urgency: lowNotice ? 'notice' : 'action',
       dedupeKey: `bot-inbox:${card.id}`,
-      priority: card.priority + (card.isBlocking ? 1000 : 0),
-      eyebrow: `${bot?.name ?? card.botId} · ${args.translate('bot.needsYouIsland.peekEyebrow', 'Needs your call')}`,
+      priority: isSnoozed ? card.priority - 500 : card.priority + (card.isBlocking ? 1000 : 0),
+      eyebrow: `${bot?.name ?? card.botId} · ${
+        isSnoozed
+          ? snoozeBadge
+          : args.translate('bot.needsYouIsland.peekEyebrow', 'Needs your call')
+      }`,
       title: card.title,
       ...(subtitle ? { subtitle } : {}),
+      ...(snoozeBadge ? { badge: snoozeBadge } : {}),
       timestamp: card.engagedAt || card.updatedAt || card.createdAt,
       visual: {
         kind: 'avatar',
@@ -54,10 +66,22 @@ export function projectBotInboxCards(args: {
         cover: Boolean(customAvatar),
       },
       isCurrentContext: isCurrent,
-      suppressedFromPeek: isCurrent,
+      suppressedFromPeek: isCurrent || isSnoozed,
       openLabel: args.translate('inbox.openConversation', 'Open conversation'),
       onOpen: bot ? () => args.openBot(bot.id) : undefined,
       onDismiss: () => args.dismiss(card),
+      ...(isSnoozed && args.unsnooze
+        ? {
+            actions: [
+              {
+                id: 'unsnooze',
+                label: args.translate('inbox.bot.unsnooze', 'Unsnooze'),
+                tone: 'secondary' as const,
+                onExecute: () => args.unsnooze!(card),
+              },
+            ],
+          }
+        : {}),
       detailEyebrow: bot?.name ?? card.botId,
       detailTitle: card.title,
       renderDetail: args.openDetail(card, bot),
@@ -98,6 +122,17 @@ export function BotInboxSource() {
           workspaceId,
           sessionId: card.sourceSessionId as never,
           action: { kind: 'dismiss', cardId: card.id },
+        });
+      },
+      unsnooze: (card) => {
+        if (!workspaceId) return;
+        const machineId = sessionsById.get(card.sourceSessionId)?.machineId;
+        if (!machineId) return;
+        void sendBotInboxAction({
+          machineId,
+          workspaceId,
+          sessionId: card.sourceSessionId as never,
+          action: { kind: 'unsnooze', cardId: card.id },
         });
       },
       openDetail:
