@@ -58,13 +58,14 @@ export class MachineRuntime {
     context?: EncryptedFeatureContext
   ) {
     // Sorbet's credential/Provider stores, machine Git host stores, memory repos,
-    // and Bot trigger/connector stores are the owner's: every method, read or write,
+    // and Bot trigger/connector stores and request decisions are the owner's: every method, read or write,
     // needs the verified signer context.
     if (
       (request.method.startsWith('sorbet/') ||
         request.method === 'machine/git-host-control' ||
         request.method === 'machine/memory-repo' ||
-        request.method === 'machine/bot-triggers') &&
+        request.method === 'machine/bot-triggers' ||
+        request.method === 'machine/bot-requests') &&
       !context
     )
       throw new Error('e2ee_feature_unavailable');
@@ -191,7 +192,7 @@ export class MachineRuntime {
     if (request.method === 'machine/memory' && isLocalOnlyMemoryProvider(request.params.providerId))
       throw new Error('e2ee_feature_unavailable');
     if (
-      request.method === 'machine/bot-triggers' &&
+      (request.method === 'machine/bot-triggers' || request.method === 'machine/bot-requests') &&
       (!context?.requester || context.requester.accountId !== config.userId)
     )
       throw new Error('Verified machine owner required');
@@ -559,6 +560,12 @@ export class MachineRuntime {
     service: import('@/bot/bot-collab-request-service').BotCollabRequestService | undefined
   ): void {
     this.handler?.setBotCollabRequests(service);
+  }
+
+  createBotCollabAttachmentPort():
+    | import('@/bot/bot-collab-attachments').BotCollabAttachmentPort
+    | undefined {
+    return this.handler?.createBotCollabAttachmentPort();
   }
 
   enqueueSessionCheck(sessionId: SessionId): void {

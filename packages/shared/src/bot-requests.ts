@@ -6,7 +6,7 @@ import {
   normalizeNonNegativeTimestamp,
   selectPrunableIds,
 } from './bot-normalize';
-import type { SessionInputBlock } from './ai';
+import type { BotCollabRequestNoticeMeta, SessionInputBlock } from './ai';
 import type { BotId, SessionId } from './ids';
 
 const BOT_COLLAB_REQUEST_VERSION = 1 as const;
@@ -519,7 +519,9 @@ export const selectPrunableCollabRequestIds = (
   for (const item of values) {
     if (!isTerminalBotCollabRequestStatus(item.status)) continue;
     const settledAt =
-      ('completedAt' in item && typeof item.completedAt === 'number' ? item.completedAt : undefined) ??
+      ('completedAt' in item && typeof item.completedAt === 'number'
+        ? item.completedAt
+        : undefined) ??
       item.updatedAt ??
       item.createdAt;
     if (typeof now === 'number' && Number.isFinite(now) && ttlMs > 0 && now - settledAt > ttlMs) {
@@ -536,6 +538,35 @@ export const selectPrunableCollabRequestIds = (
   );
   return [...expiredIds, ...overLimitIds];
 };
+
+/** The conversation card for a request, as its sender (`outgoing`) or receiver keeps it. */
+export const buildBotCollabNoticeMeta = (
+  req: BotCollabRequestDoc,
+  direction: 'outgoing' | 'incoming',
+  createdAt: number = req.createdAt
+): BotCollabRequestNoticeMeta => ({
+  direction,
+  requestId: req.id,
+  ...(req.kind === 'notify' ? { kind: 'notify' as const } : {}),
+  toBotId: req.toBotId,
+  toBotName: req.toBotName,
+  toOwnerUserId: req.toOwnerUserId,
+  ...(req.toOwnerName ? { toOwnerName: req.toOwnerName } : {}),
+  fromUserId: req.fromUserId,
+  ...(req.fromUserName ? { fromUserName: req.fromUserName } : {}),
+  prompt: req.prompt,
+  ...(req.attachments ? { attachments: [...req.attachments] } : {}),
+  ...(req.promptFileId ? { promptFileId: req.promptFileId } : {}),
+  ...(isTerminalBotCollabRequestStatus(req.status) ? { status: req.status } : {}),
+  ...(req.status === 'completed' && req.replyText ? { replyText: req.replyText } : {}),
+  ...(req.status === 'completed' && req.replyFile ? { replyFile: req.replyFile } : {}),
+  ...(req.status === 'rejected' && req.rejectionReason
+    ? { rejectionReason: req.rejectionReason }
+    : {}),
+  ...(req.status === 'failed' ? { error: req.error } : {}),
+  ...(req.status === 'failed' && req.errorCode ? { errorCode: req.errorCode } : {}),
+  createdAt,
+});
 
 /** Live rows win; a saved copy fills in only what the shared table no longer has. */
 export const mergeBotCollabRequests = (

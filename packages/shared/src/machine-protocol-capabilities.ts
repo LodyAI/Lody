@@ -116,6 +116,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionInputWithdraw: 'sessionInputWithdraw',
   botSessions: 'botSessions',
   botTriggersControl: 'botTriggersControl',
+  botRequestsControl: 'botRequestsControl',
   localProjectFileSearch: 'localProjectFileSearch',
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   rpcSecretV2: 'rpcSecretV2',
@@ -280,6 +281,8 @@ export const BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION = 1;
 const BOT_SESSIONS_PROTOCOL_VERSION = 1;
 /** Daemon serves `machine/bot-triggers` (local IPC, owner-verified E2EE, and sealed `rpc-secret` v2 remote control). */
 export const BOT_TRIGGERS_CONTROL_PROTOCOL_VERSION = 1;
+/** Daemon serves `machine/bot-requests`, so the owner can decide from any device. */
+export const BOT_REQUESTS_CONTROL_PROTOCOL_VERSION = 1;
 /**
  * `local-project/search-files` exists. An older daemon's strict request schema
  * drops the unknown type without replying, so a caller must check before sending.
@@ -524,6 +527,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.bugReportClientLog]: BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.botSessions]: BOT_SESSIONS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.botTriggersControl]: BOT_TRIGGERS_CONTROL_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.botRequestsControl]: BOT_REQUESTS_CONTROL_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectFileSearch]:
     LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint]:
@@ -547,6 +551,17 @@ export function machineSupportsBotSessions(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.botSessions,
     BOT_SESSIONS_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon serves `machine/bot-requests` for owner decisions on collaboration requests. */
+export function machineSupportsBotRequestsControl(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.botRequestsControl,
+    BOT_REQUESTS_CONTROL_PROTOCOL_VERSION
   );
 }
 

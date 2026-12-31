@@ -283,6 +283,8 @@ import {
   type SorbetRemoteControlResponse,
   MachineGitHostRemoteControlResponseSchema,
   type MachineGitHostRemoteControlResponse,
+  MachineBotRequestsRemoteControlResponseSchema,
+  type MachineBotRequestsRemoteControlResponse,
   MachineBotTriggersRemoteControlResponseSchema,
   type MachineBotTriggersRemoteControlResponse,
   AgentConfigExchangeParamsSchema,
@@ -401,6 +403,7 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'machine/sorbet-control',
   'machine/git-host-control',
   'machine/bot-triggers',
+  'machine/bot-requests',
   'machine/agent-config',
   'machine/acp-binary-status',
   'machine/acp-binary-install',
@@ -643,6 +646,7 @@ export const SEALED_CONTROL_RESPONSE_SCHEMAS = {
   'machine/sorbet-control': SorbetRemoteControlResponseSchema,
   'machine/git-host-control': MachineGitHostRemoteControlResponseSchema,
   'machine/bot-triggers': MachineBotTriggersRemoteControlResponseSchema,
+  'machine/bot-requests': MachineBotRequestsRemoteControlResponseSchema,
 } as const;
 
 export type SealedControlRpcMethod = keyof typeof SEALED_CONTROL_RESPONSE_SCHEMAS;
@@ -689,6 +693,11 @@ export const LoroMachineGitHostControlRpcRequestSchema = BaseRpcRequestSchema.ex
 
 export const LoroMachineBotTriggersRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/bot-triggers'),
+  params: SealedControlRpcParamsSchema,
+}).strict();
+
+export const LoroMachineBotRequestsRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('machine/bot-requests'),
   params: SealedControlRpcParamsSchema,
 }).strict();
 
@@ -1162,6 +1171,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroMachineSorbetControlRpcRequestSchema,
   LoroMachineGitHostControlRpcRequestSchema,
   LoroMachineBotTriggersRpcRequestSchema,
+  LoroMachineBotRequestsRpcRequestSchema,
   LoroMachineAgentConfigRpcRequestSchema,
   LoroMachineAcpBinaryStatusRpcRequestSchema,
   LoroMachineAcpBinaryInstallRpcRequestSchema,
@@ -2381,6 +2391,7 @@ export type LoroMachineRpcResult =
   | SorbetRemoteControlResponse
   | MachineGitHostRemoteControlResponse
   | MachineBotTriggersRemoteControlResponse
+  | MachineBotRequestsRemoteControlResponse
   | SealedControlRpcFailure
   | AgentConfigRpcResult
   | SessionCancelResponse
@@ -4367,6 +4378,13 @@ export class LoroStreamsMachineRpcClient {
     return await this.requestSealedControl('machine/bot-triggers', params, timeoutMs);
   }
 
+  async requestMachineBotRequests(
+    params: SealedControlRpcParams,
+    timeoutMs = 45_000
+  ): Promise<MachineBotRequestsRemoteControlResponse | SealedControlRpcFailure | null> {
+    return await this.requestSealedControl('machine/bot-requests', params, timeoutMs);
+  }
+
   /** This route names no requesting device, so both sides bind an empty one. */
   async requestMachineAgentConfig(
     operation: AgentConfigControlOperation
@@ -6259,6 +6277,7 @@ export class LoroStreamsMachineRpcClient {
         case 'machine/sorbet-control':
         case 'machine/git-host-control':
         case 'machine/bot-triggers':
+        case 'machine/bot-requests':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/agent-config':

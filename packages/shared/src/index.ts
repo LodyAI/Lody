@@ -134,6 +134,7 @@ export * from './machine-protocol-capabilities';
 export * from './bot-session';
 export * from './bot-connectors';
 export * from './bot-triggers';
+export { escapeXmlTagNames } from './bot-envelope';
 export * from './bot-requests';
 export * from './bot-watchdog';
 export * from './pi-extensions';

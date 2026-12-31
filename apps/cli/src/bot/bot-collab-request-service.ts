@@ -1,23 +1,32 @@
 import { randomUUID } from 'node:crypto';
 import {
+  BOT_COLLAB_REQUEST_DRAFT_MAX_CHARS,
   BOT_COLLAB_REQUEST_REASON_MAX_CHARS,
   BOT_COLLAB_REQUEST_REPLY_MAX_CHARS,
   BOT_COLLAB_REQUEST_RETENTION_LIMIT,
   SessionStatusFactory,
+  buildBotCollabNoticeMeta,
   buildBotCollabResultWakePrompt,
   createSessionBotMarker,
   derivePrimaryBotId,
+  escapeXmlTagNames,
+  excerptBotCollabText,
   getBotRequestsFlockDocId,
   getServerNow,
   getSessionRoomId,
   getWorkspaceFlockDocId,
   isLodyMemoryBinding,
   isLoroRepoDocDeleted,
+  isTerminalBotCollabRequestStatus,
+  listBotCollabContextMessages,
+  mergeBotCollabRequests,
   pickBotCollabRequestBase,
   readSessionBotContextKind,
   readSessionBotId,
   resolveBotCollabRequestKind,
   verifyWorkspaceBot,
+  type BotCollabActionErrorCode,
+  type BotCollabContextMessage,
   type BotCollabRequestAction,
   type BotCollabRequestDoc,
   type BotCollabResultWakeStatus,
@@ -39,17 +48,20 @@ import { assistantOutputText } from '@/orchestration/coordinator-model';
 import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
+import type { BotCollabAttachmentPort } from './bot-collab-attachments';
 import { escapeXmlAttr } from './bot-text-utils';
 import { enqueueBotSessionTurn } from './bot-turn-enqueue';
 import {
   isBotRuntimeAgentAllowed,
   pruneSettledCollabRequestsInRepo,
   readAllBotCollabRequestsFromRepo,
+  readBotCollabHistoryFromRepo,
   readBotCollabRequestByIdFromRepo,
   readBotWorkItemsFromRepo,
   readVerifiedWorkspaceBotsFromRepo,
   readWorkspaceBotByIdFromRepo,
   readWorkspaceBotByIdStrict,
+  saveBotCollabHistoryInRepo,
   syncBotRequestsFlock,
   watchFlockKeyPrefix,
   writeBotCollabRequestInRepo,
@@ -63,6 +75,7 @@ const COLLAB_RESULT_WAKE_MAX_AGE_MS = 24 * 60 * 60_000;
 const MAX_REMEMBERED_WAKE_IDS = 1_000;
 const MAX_PRIVATE_DRAFTS = 200;
 const MAX_WORK_ITEMS_CONTEXT = 24;
+const APPROVE_SYNC_TIMEOUT_MS = 3_000;
 const START_RETRY_MAX_ATTEMPTS = 5;
 const START_RETRY_BASE_DELAY_MS = 1_000;
 const START_RETRY_MAX_DELAY_MS = 30_000;
@@ -81,7 +94,14 @@ interface BotCollabRequestServiceDeps {
   readonly now?: () => number;
   readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
   readonly resolveUserDisplayName?: (userId: string) => Promise<string | undefined>;
+  /** Absent in encrypted workspaces, which exchange plain text only. */
+  readonly attachments?: BotCollabAttachmentPort;
 }
+
+const COLLAB_PROMPT_TAG_RE =
+  /<(\/?)(bot_work_items|earlier_conversation|colleague_request|message)\b/gi;
+/** An earlier message is context, so a long one is handed over as its marked opening. */
+const CONTEXT_MESSAGE_MAX_CHARS = 2_000;
 
 const boundText = (raw: string, maxChars: number): string => {
   const trimmed = raw.trim();
@@ -91,8 +111,9 @@ const boundText = (raw: string, maxChars: number): string => {
 const formatCollabRequestPrompt = (args: {
   request: BotCollabRequestDoc;
   workItems: Readonly<Record<string, BotWorkItemDoc>>;
+  earlier: readonly BotCollabContextMessage[];
 }): string => {
-  const { request, workItems } = args;
+  const { request, workItems, earlier } = args;
   const senderLabel = request.fromUserName?.trim() || request.fromUserId;
   const lines: string[] = [];
 
@@ -110,9 +131,29 @@ const formatCollabRequestPrompt = (args: {
     lines.push('</bot_work_items>', '');
   }
 
+  if (earlier.length > 0) {
+    lines.push('<earlier_conversation readonly="true">');
+    for (const message of earlier) {
+      const text =
+        message.text.length > CONTEXT_MESSAGE_MAX_CHARS
+          ? `${message.text.slice(0, CONTEXT_MESSAGE_MAX_CHARS)}… [shortened]`
+          : message.text;
+      const from = message.name?.trim() || message.userId;
+      lines.push(
+        `<message from="${escapeXmlAttr(from)}"${message.byAssistant ? ' via="assistant"' : ''}>`,
+        escapeXmlTagNames(text, COLLAB_PROMPT_TAG_RE),
+        '</message>'
+      );
+    }
+    lines.push('</earlier_conversation>', '');
+  }
+
   lines.push(
     `<colleague_request from="${escapeXmlAttr(senderLabel)}" userId="${escapeXmlAttr(request.fromUserId)}">`,
-    request.prompt,
+    escapeXmlTagNames(request.prompt, COLLAB_PROMPT_TAG_RE),
+    ...(request.promptFileId
+      ? ['(This is the opening of a longer message; the attached text file holds all of it.)']
+      : []),
     '</colleague_request>'
   );
   return lines.join('\n');
@@ -135,7 +176,7 @@ const formatCollabRequestPrompt = (args: {
 export class BotCollabRequestService {
   private readonly deps: BotCollabRequestServiceDeps;
   private readonly now: () => number;
-  private readonly inFlightApprovals = new Set<string>();
+  private readonly actionTails = new Map<string, Promise<unknown>>();
   private readonly privateDrafts = new Map<string, string>();
   private readonly wokenResultIds = new Set<string>();
   private readonly inFlightWakes = new Set<string>();
@@ -163,6 +204,95 @@ export class BotCollabRequestService {
     payload: Omit<SessionBotRequestsResponse, 'type' | 'sessionId'>
   ): SessionBotRequestsResponse {
     return { type: 'session/bot-requests_response', sessionId, ...payload };
+  }
+
+  private refuse(
+    sessionId: SessionId,
+    request: BotCollabRequestDoc,
+    error: string,
+    code?: BotCollabActionErrorCode
+  ): SessionBotRequestsResponse {
+    return this.reply(sessionId, {
+      ok: false,
+      requestId: request.id,
+      status: request.status,
+      ...(code ? { code } : {}),
+      error,
+    });
+  }
+
+  /** A decision someone already made on another device, or a message the sender took back. */
+  private refuseSettled(
+    sessionId: SessionId,
+    request: BotCollabRequestDoc
+  ): SessionBotRequestsResponse {
+    return this.refuse(
+      sessionId,
+      request,
+      `Request is already ${request.status}`,
+      request.status === 'cancelled' ? 'withdrawn' : 'already_handled'
+    );
+  }
+
+  /**
+   * Text that fits stays inline; longer text travels in full as a file beside its opening.
+   * Returns `null` when no file can be shared, so the caller keeps the text instead of cutting it.
+   */
+  private async prepareReply(
+    text: string,
+    storageSessionId: SessionId
+  ): Promise<Pick<
+    Extract<BotCollabRequestDoc, { status: 'completed' }>,
+    'replyText' | 'replyFile'
+  > | null> {
+    if (text.length <= BOT_COLLAB_REQUEST_REPLY_MAX_CHARS) return { replyText: text };
+    if (!this.deps.attachments) return null;
+    try {
+      const replyFile = await this.deps.attachments.uploadText({
+        sessionId: storageSessionId,
+        fileName: 'reply.md',
+        text,
+      });
+      return { replyText: excerptBotCollabText(text), replyFile };
+    } catch (error) {
+      this.deps.logger.debug(
+        `[bot-collab-request] Failed uploading a long reply: ${formatErrorMessage(error)}`
+      );
+      return null;
+    }
+  }
+
+  /** Saves this person's own copy of settled requests before the shared rows expire. */
+  private async saveHistory(requests: readonly BotCollabRequestDoc[]): Promise<void> {
+    if (requests.length === 0) return;
+    try {
+      await saveBotCollabHistoryInRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        derivePrimaryBotId(this.deps.workspaceId, this.deps.userId),
+        requests
+      );
+    } catch (error) {
+      reportIfWasmFault(error);
+      this.deps.logger.debug(
+        `[bot-collab-request] Failed saving conversation history: ${formatErrorMessage(error)}`
+      );
+    }
+  }
+
+  private async readEarlierMessages(
+    request: BotCollabRequestDoc
+  ): Promise<BotCollabContextMessage[]> {
+    const { repo } = this.deps.manager;
+    const [live, saved] = await Promise.all([
+      readAllBotCollabRequestsFromRepo(repo, this.deps.workspaceId),
+      readBotCollabHistoryFromRepo(
+        repo,
+        this.deps.workspaceId,
+        derivePrimaryBotId(this.deps.workspaceId, this.deps.userId)
+      ),
+    ]);
+    return listBotCollabContextMessages(mergeBotCollabRequests(live, saved), request);
   }
 
   private async readSessionMeta(sessionId: SessionId): Promise<SessionMeta | undefined> {
@@ -207,6 +337,7 @@ export class BotCollabRequestService {
     if (auditBot) {
       await this.appendOwnerAuditReceipt(auditBot, settled);
     }
+    await this.saveHistory([settled]);
     if (options?.archiveSessionId) {
       await this.archiveExecutionSession(options.archiveSessionId);
     }
@@ -312,7 +443,6 @@ export class BotCollabRequestService {
     if (this.activeScanPromise) pending.push(this.activeScanPromise);
     this.disposePromise = Promise.allSettled(pending).then(() => {
       this.startPromise = null;
-      this.inFlightApprovals.clear();
       this.privateDrafts.clear();
       this.wokenResultIds.clear();
       this.inFlightWakes.clear();
@@ -361,6 +491,24 @@ export class BotCollabRequestService {
       });
     }
 
+    // The owner can decide from several devices at once; each request takes one decision at a time.
+    const previous = this.actionTails.get(action.requestId) ?? Promise.resolve();
+    const run = previous.then(() => this.runAction(sessionId, action));
+    this.actionTails.set(action.requestId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.actionTails.get(action.requestId) === run) {
+        this.actionTails.delete(action.requestId);
+      }
+    }
+  }
+
+  /** Never rejects: a failure becomes a refusal, so the next decision in line still runs. */
+  private async runAction(
+    sessionId: SessionId,
+    action: BotCollabRequestAction
+  ): Promise<SessionBotRequestsResponse> {
     const toBotId = action.toBotId;
     const requestId = action.requestId;
 
@@ -374,6 +522,7 @@ export class BotCollabRequestService {
         return this.reply(sessionId, {
           ok: false,
           requestId,
+          code: 'not_found',
           error: 'Target Bot not found or archived',
         });
       }
@@ -389,6 +538,7 @@ export class BotCollabRequestService {
         return this.reply(sessionId, {
           ok: false,
           requestId,
+          code: 'not_owner',
           error: 'Only the Bot owner can act on incoming collaboration requests',
         });
       }
@@ -418,6 +568,7 @@ export class BotCollabRequestService {
           return this.reply(sessionId, {
             ok: false,
             requestId,
+            code: 'sync_failed',
             error: 'Unable to sync collaboration request right now. Please try again.',
           });
         }
@@ -427,11 +578,27 @@ export class BotCollabRequestService {
           toBotId,
           requestId
         );
+      } else if (action.kind === 'approve' && existing.status === 'pending') {
+        // Pick up a withdrawal this machine has not received yet. Offline, the local state decides.
+        await syncBotRequestsFlock(
+          this.deps.manager,
+          this.deps.workspaceId,
+          'bot-collab-request-approve',
+          APPROVE_SYNC_TIMEOUT_MS
+        ).catch((error: unknown) => reportIfWasmFault(error));
+        existing =
+          (await readBotCollabRequestByIdFromRepo(
+            this.deps.manager.repo,
+            this.deps.workspaceId,
+            toBotId,
+            requestId
+          )) ?? existing;
       }
       if (!existing || existing.toOwnerUserId !== this.deps.userId) {
         return this.reply(sessionId, {
           ok: false,
           requestId,
+          code: 'not_found',
           error: 'Collaboration request not found',
         });
       }
@@ -475,12 +642,7 @@ export class BotCollabRequestService {
       });
     }
     if (existing.status !== 'pending') {
-      return this.reply(sessionId, {
-        ok: false,
-        requestId: existing.id,
-        status: existing.status,
-        error: `Notification is already ${existing.status}`,
-      });
+      return this.refuseSettled(sessionId, existing);
     }
     const now = this.now();
     const cleanedReply = replyText?.trim()
@@ -512,12 +674,7 @@ export class BotCollabRequestService {
       });
     }
     if (existing.status !== 'pending') {
-      return this.reply(sessionId, {
-        ok: false,
-        requestId: existing.id,
-        status: existing.status,
-        error: `Request is already ${existing.status}`,
-      });
+      return this.refuseSettled(sessionId, existing);
     }
     const now = this.now();
     const cleanedReason = reason?.trim()
@@ -560,205 +717,197 @@ export class BotCollabRequestService {
       });
     }
     if (existing.status !== 'pending') {
-      return this.reply(sessionId, {
-        ok: false,
-        requestId: existing.id,
-        status: existing.status,
-        error: `Request is already ${existing.status}`,
-      });
+      return this.refuseSettled(sessionId, existing);
     }
     if (targetBot.machineId !== this.deps.machineId) {
-      return this.reply(sessionId, {
-        ok: false,
-        requestId: existing.id,
-        status: existing.status,
-        error: 'Target Bot runs on a different host machine',
-      });
-    }
-    if (this.inFlightApprovals.has(existing.id)) {
-      return this.reply(sessionId, {
-        ok: false,
-        requestId: existing.id,
-        status: 'running',
-        error: 'Approval is already in progress',
-      });
-    }
-
-    this.inFlightApprovals.add(existing.id);
-    try {
-      const primaryMeta = await this.readSessionMeta(targetBot.activeSessionId);
-      const cliType = primaryMeta?.cliType;
-      const agentType = primaryMeta?.agentType;
-      if (!primaryMeta || !cliType || !agentType || !isBotRuntimeAgentAllowed(primaryMeta)) {
-        return this.reply(sessionId, {
-          ok: false,
-          requestId: existing.id,
-          status: existing.status,
-          error:
-            primaryMeta && cliType && agentType
-              ? '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
-              : 'Bot runtime configuration unavailable on this machine',
-        });
-      }
-
-      const resolvedFromUserName = await this.resolveDisplayName(
-        existing.fromUserName,
-        existing.fromUserId
+      return this.refuse(
+        sessionId,
+        existing,
+        'Target Bot runs on a different host machine',
+        'wrong_host'
       );
-      const effectiveRequest =
-        resolvedFromUserName && resolvedFromUserName !== existing.fromUserName
-          ? { ...existing, fromUserName: resolvedFromUserName }
-          : existing;
+    }
+    const primaryMeta = await this.readSessionMeta(targetBot.activeSessionId);
+    const cliType = primaryMeta?.cliType;
+    const agentType = primaryMeta?.agentType;
+    if (!primaryMeta || !cliType || !agentType || !isBotRuntimeAgentAllowed(primaryMeta)) {
+      return this.refuse(
+        sessionId,
+        existing,
+        primaryMeta && cliType && agentType
+          ? '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
+          : 'Bot runtime configuration unavailable on this machine',
+        'runtime_unavailable'
+      );
+    }
 
-      const now = this.now();
-      const executionSessionId = randomUUID() as SessionId;
-      const contextKey = `${COLLAB_REQUEST_CONTEXT_KEY_PREFIX}${existing.id}`;
-      const contextMeta: SessionMeta = {
-        id: executionSessionId,
-        machineId: this.deps.machineId,
-        createdAt: new Date(now).toISOString(),
-        userId: this.deps.userId,
-        status: SessionStatusFactory.idle(),
-        isArchived: false,
-        title: `Request from ${effectiveRequest.fromUserName?.trim() || effectiveRequest.fromUserId}`,
-        titleSource: 'user',
-        cliType,
-        agentType,
-        ...(primaryMeta.agentConfigId ? { agentConfigId: primaryMeta.agentConfigId } : {}),
-        ...(primaryMeta.historyBackend ? { historyBackend: primaryMeta.historyBackend } : {}),
-        ...(primaryMeta.project ? { project: primaryMeta.project } : {}),
-        ...(primaryMeta.repoFullName ? { repoFullName: primaryMeta.repoFullName } : {}),
-        ...(primaryMeta.baseBranch ? { baseBranch: primaryMeta.baseBranch } : {}),
-        unreadMessageAt: null,
-        bot: createSessionBotMarker({
-          botId: targetBot.id,
-          contextKind: 'collab_request',
-          contextKey,
-        }),
+    const attachments = existing.attachments ?? [];
+    if (attachments.length > 0) {
+      const port = this.deps.attachments;
+      const readable = port
+        ? await Promise.all(attachments.map((item) => port.isReadable(item).catch(() => false)))
+        : [false];
+      if (readable.includes(false)) {
+        return this.refuse(
+          sessionId,
+          existing,
+          'An attachment of this request cannot be opened on this machine',
+          'attachment_unavailable'
+        );
+      }
+    }
+
+    const resolvedFromUserName = await this.resolveDisplayName(
+      existing.fromUserName,
+      existing.fromUserId
+    );
+    const effectiveRequest =
+      resolvedFromUserName && resolvedFromUserName !== existing.fromUserName
+        ? { ...existing, fromUserName: resolvedFromUserName }
+        : existing;
+
+    const now = this.now();
+    const executionSessionId = randomUUID() as SessionId;
+    const contextKey = `${COLLAB_REQUEST_CONTEXT_KEY_PREFIX}${existing.id}`;
+    const contextMeta: SessionMeta = {
+      id: executionSessionId,
+      machineId: this.deps.machineId,
+      createdAt: new Date(now).toISOString(),
+      userId: this.deps.userId,
+      status: SessionStatusFactory.idle(),
+      isArchived: false,
+      title: `Request from ${effectiveRequest.fromUserName?.trim() || effectiveRequest.fromUserId}`,
+      titleSource: 'user',
+      cliType,
+      agentType,
+      ...(primaryMeta.agentConfigId ? { agentConfigId: primaryMeta.agentConfigId } : {}),
+      ...(primaryMeta.historyBackend ? { historyBackend: primaryMeta.historyBackend } : {}),
+      ...(primaryMeta.project ? { project: primaryMeta.project } : {}),
+      ...(primaryMeta.repoFullName ? { repoFullName: primaryMeta.repoFullName } : {}),
+      ...(primaryMeta.baseBranch ? { baseBranch: primaryMeta.baseBranch } : {}),
+      unreadMessageAt: null,
+      bot: createSessionBotMarker({
+        botId: targetBot.id,
+        contextKind: 'collab_request',
+        contextKey,
+      }),
+    };
+
+    let executionCreated = false;
+    let runningWritten = false;
+    try {
+      await this.deps.manager.repo.upsertDocMeta(getSessionRoomId(executionSessionId), contextMeta);
+      executionCreated = true;
+      const executionDoc = await this.deps.manager.getOrCreateSessionDoc(executionSessionId);
+
+      const workItems = await readBotWorkItemsFromRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        targetBot.id
+      );
+      const earlier = await this.readEarlierMessages(effectiveRequest);
+      const prompt = formatCollabRequestPrompt({
+        request: effectiveRequest,
+        workItems,
+        earlier,
+      });
+
+      const runningRow: BotCollabRequestDoc = {
+        ...pickBotCollabRequestBase(effectiveRequest),
+        status: 'running',
+        ...(reviewBeforeSend ? { reviewBeforeSend: true } : {}),
+        executionSessionId,
+        decidedAt: now,
+        updatedAt: now,
       };
+      await writeBotCollabRequestInRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        targetBot.id,
+        runningRow
+      );
+      runningWritten = true;
 
-      let executionCreated = false;
-      let runningWritten = false;
-      try {
-        await this.deps.manager.repo.upsertDocMeta(
-          getSessionRoomId(executionSessionId),
-          contextMeta
-        );
-        executionCreated = true;
-        const executionDoc = await this.deps.manager.getOrCreateSessionDoc(executionSessionId);
-
-        const workItems = await readBotWorkItemsFromRepo(
-          this.deps.manager.repo,
-          this.deps.workspaceId,
-          targetBot.id
-        );
-        const prompt = formatCollabRequestPrompt({ request: effectiveRequest, workItems });
-
-        const runningRow: BotCollabRequestDoc = {
+      await enqueueBotSessionTurn({
+        manager: this.deps.manager,
+        workspaceId: this.deps.workspaceId,
+        bot: targetBot,
+        sessionId: executionSessionId,
+        machineId: this.deps.machineId,
+        meta: contextMeta,
+        doc: executionDoc,
+        userId: this.deps.userId,
+        prompt,
+        attachments,
+        operationId: `bot_collab_request:${existing.id}`,
+        now,
+        overrides: {
+          mcpServerIds: [],
+          resume: undefined,
+          memory: isLodyMemoryBinding(targetBot.memory) ? targetBot.memory : undefined,
+        },
+        enqueueSessionCheck: this.deps.enqueueSessionCheck,
+      });
+    } catch (error) {
+      reportIfWasmFault(error);
+      if (runningWritten) {
+        const reverted: BotCollabRequestDoc = {
           ...pickBotCollabRequestBase(effectiveRequest),
-          status: 'running',
-          ...(reviewBeforeSend ? { reviewBeforeSend: true } : {}),
-          executionSessionId,
-          decidedAt: now,
-          updatedAt: now,
+          status: 'pending',
+          updatedAt: this.now(),
         };
         await writeBotCollabRequestInRepo(
           this.deps.manager.repo,
           this.deps.workspaceId,
           targetBot.id,
-          runningRow
-        );
-        runningWritten = true;
-
-        await enqueueBotSessionTurn({
-          manager: this.deps.manager,
-          workspaceId: this.deps.workspaceId,
-          bot: targetBot,
-          sessionId: executionSessionId,
-          machineId: this.deps.machineId,
-          meta: contextMeta,
-          doc: executionDoc,
-          userId: this.deps.userId,
-          prompt,
-          operationId: `bot_collab_request:${existing.id}`,
-          now,
-          overrides: {
-            mcpServerIds: [],
-            resume: undefined,
-            memory: isLodyMemoryBinding(targetBot.memory) ? targetBot.memory : undefined,
-          },
-          enqueueSessionCheck: this.deps.enqueueSessionCheck,
+          reverted
+        ).catch((revertError) => {
+          reportIfWasmFault(revertError);
+          this.deps.logger.debug(
+            `[bot-collab-request] Failed reverting request ${existing.id} after enqueue failure: ${formatErrorMessage(revertError)}`
+          );
         });
-      } catch (error) {
-        reportIfWasmFault(error);
-        if (runningWritten) {
-          const reverted: BotCollabRequestDoc = {
-            ...pickBotCollabRequestBase(effectiveRequest),
-            status: 'pending',
-            updatedAt: this.now(),
-          };
-          await writeBotCollabRequestInRepo(
-            this.deps.manager.repo,
-            this.deps.workspaceId,
-            targetBot.id,
-            reverted
-          ).catch((revertError) => {
-            reportIfWasmFault(revertError);
-            this.deps.logger.debug(
-              `[bot-collab-request] Failed reverting request ${existing.id} after enqueue failure: ${formatErrorMessage(revertError)}`
-            );
-          });
-        }
-        if (executionCreated) {
-          await this.archiveExecutionSession(executionSessionId);
-        }
-        throw error;
       }
-
-      return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'running' });
-    } finally {
-      this.inFlightApprovals.delete(existing.id);
+      if (executionCreated) {
+        await this.archiveExecutionSession(executionSessionId);
+      }
+      throw error;
     }
+
+    return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'running' });
+  }
+
+  private async loadDraft(existing: BotCollabRequestDoc): Promise<string | undefined> {
+    const cached = this.privateDrafts.get(existing.id);
+    if (cached !== undefined) return cached;
+    if (existing.status !== 'draft_ready') return undefined;
+    const recovered = await this.readLatestAssistantText(existing.executionSessionId);
+    if (!recovered) return undefined;
+    this.rememberPrivateDraft(existing.id, recovered);
+    return recovered;
   }
 
   private async handleReadDraft(
     sessionId: SessionId,
     existing: BotCollabRequestDoc
   ): Promise<SessionBotRequestsResponse> {
-    if (existing.status !== 'draft_ready') {
-      return this.reply(sessionId, {
-        ok: false,
-        requestId: existing.id,
-        status: existing.status,
-        error: `No draft is awaiting review (status: ${existing.status})`,
-      });
+    if (existing.status !== 'draft_ready') return this.refuseSettled(sessionId, existing);
+    const draft = await this.loadDraft(existing);
+    if (draft === undefined) {
+      return this.refuse(
+        sessionId,
+        existing,
+        'Draft reply text unavailable on this machine',
+        'draft_unavailable'
+      );
     }
-    const cached = this.privateDrafts.get(existing.id);
-    if (cached !== undefined) {
-      return this.reply(sessionId, {
-        ok: true,
-        requestId: existing.id,
-        status: 'draft_ready',
-        draftReplyText: cached,
-      });
-    }
-    if (existing.executionSessionId) {
-      const recovered = await this.readLatestAssistantText(existing.executionSessionId);
-      if (recovered) {
-        this.rememberPrivateDraft(existing.id, recovered);
-        return this.reply(sessionId, {
-          ok: true,
-          requestId: existing.id,
-          status: 'draft_ready',
-          draftReplyText: recovered,
-        });
-      }
-    }
+    const truncated = draft.length > BOT_COLLAB_REQUEST_DRAFT_MAX_CHARS;
     return this.reply(sessionId, {
-      ok: false,
+      ok: true,
       requestId: existing.id,
       status: 'draft_ready',
-      error: 'Draft reply text unavailable on this machine',
+      draftReplyText: truncated ? draft.slice(0, BOT_COLLAB_REQUEST_DRAFT_MAX_CHARS) : draft,
+      ...(truncated ? { draftTruncated: true } : {}),
     });
   }
 
@@ -766,24 +915,28 @@ export class BotCollabRequestService {
     sessionId: SessionId,
     targetBot: WorkspaceBot,
     existing: BotCollabRequestDoc,
-    replyText: string
+    editedText: string | undefined
   ): Promise<SessionBotRequestsResponse> {
     if (existing.status !== 'draft_ready') {
-      return this.reply(sessionId, {
-        ok: false,
-        requestId: existing.id,
-        status: existing.status,
-        error: `Request is not waiting for draft confirmation (status: ${existing.status})`,
-      });
+      return this.refuseSettled(sessionId, existing);
     }
-    const finalReply = boundText(replyText, BOT_COLLAB_REQUEST_REPLY_MAX_CHARS);
-    if (!finalReply) {
-      return this.reply(sessionId, {
-        ok: false,
-        requestId: existing.id,
-        status: existing.status,
-        error: 'Reply text cannot be empty',
-      });
+    const text = (editedText ?? (await this.loadDraft(existing)))?.trim();
+    if (!text) {
+      return this.refuse(
+        sessionId,
+        existing,
+        'Draft reply text unavailable on this machine',
+        'draft_unavailable'
+      );
+    }
+    const reply = await this.prepareReply(text, existing.executionSessionId);
+    if (!reply) {
+      return this.refuse(
+        sessionId,
+        existing,
+        `Reply is longer than ${BOT_COLLAB_REQUEST_REPLY_MAX_CHARS} characters and could not be shared as a file`,
+        'reply_too_long'
+      );
     }
     const now = this.now();
     await this.settleRequest(
@@ -791,7 +944,7 @@ export class BotCollabRequestService {
       {
         ...pickBotCollabRequestBase(existing),
         status: 'completed',
-        replyText: finalReply,
+        ...reply,
         executionSessionId: existing.executionSessionId,
         decidedAt: existing.decidedAt,
         completedAt: now,
@@ -809,12 +962,7 @@ export class BotCollabRequestService {
     reason?: string
   ): Promise<SessionBotRequestsResponse> {
     if (existing.status !== 'draft_ready') {
-      return this.reply(sessionId, {
-        ok: false,
-        requestId: existing.id,
-        status: existing.status,
-        error: `Request is not waiting for draft confirmation (status: ${existing.status})`,
-      });
+      return this.refuseSettled(sessionId, existing);
     }
     const now = this.now();
     const cleanedReason = reason?.trim()
@@ -890,6 +1038,7 @@ export class BotCollabRequestService {
           ...pickBotCollabRequestBase(existing),
           status: 'failed',
           error: errorMsg,
+          errorCode: isCancelled ? 'cancelled' : isFailure ? 'generation_failed' : 'empty_reply',
           executionSessionId: existing.executionSessionId,
           decidedAt: existing.decidedAt,
           completedAt: now,
@@ -900,10 +1049,12 @@ export class BotCollabRequestService {
       return true;
     }
 
-    const boundedReply = boundText(assistantText, BOT_COLLAB_REQUEST_REPLY_MAX_CHARS);
-
-    if (existing.reviewBeforeSend) {
-      this.rememberPrivateDraft(existing.id, boundedReply);
+    // A reply that cannot be delivered whole waits for the owner instead of being cut.
+    const reply = existing.reviewBeforeSend
+      ? null
+      : await this.prepareReply(assistantText, input.sessionId);
+    if (!reply) {
+      this.rememberPrivateDraft(existing.id, assistantText);
       await writeBotCollabRequestInRepo(this.deps.manager.repo, this.deps.workspaceId, toBotId, {
         ...pickBotCollabRequestBase(existing),
         status: 'draft_ready',
@@ -919,7 +1070,7 @@ export class BotCollabRequestService {
       {
         ...pickBotCollabRequestBase(existing),
         status: 'completed',
-        replyText: boundedReply,
+        ...reply,
         executionSessionId: existing.executionSessionId,
         decidedAt: existing.decidedAt,
         completedAt: now,
@@ -1109,6 +1260,15 @@ export class BotCollabRequestService {
     );
     if (this.disposed || allRequests.length === 0) return;
 
+    await this.saveHistory(
+      allRequests.filter(
+        (req) =>
+          isTerminalBotCollabRequestStatus(req.status) &&
+          (req.fromUserId === this.deps.userId || req.toOwnerUserId === this.deps.userId)
+      )
+    );
+    if (this.disposed) return;
+
     const now = this.now();
     const candidates = allRequests.filter((req): req is SettledWakeCollabRequest => {
       if (req.wakeOnSettle !== true) return false;
@@ -1263,6 +1423,7 @@ export class BotCollabRequestService {
         doc,
         userId: this.deps.userId,
         prompt,
+        ...(req.status === 'completed' && req.replyFile ? { attachments: [req.replyFile] } : {}),
         operationId,
         userTurnId: wakeUserTurnId,
         now: this.now(),
@@ -1315,27 +1476,11 @@ export class BotCollabRequestService {
             {
               type: 'system_notice',
               name: 'bot_collab_request',
-              meta: {
-                direction: 'incoming',
-                requestId: settled.id,
-                ...(settled.kind === 'notify' ? { kind: 'notify' as const } : {}),
-                toBotId: settled.toBotId,
-                toBotName: settled.toBotName,
-                toOwnerUserId: settled.toOwnerUserId,
-                ...(settled.toOwnerName ? { toOwnerName: settled.toOwnerName } : {}),
-                fromUserId: settled.fromUserId,
-                ...(fromUserName ? { fromUserName } : {}),
-                prompt: settled.prompt,
-                status: settled.status,
-                ...(settled.status === 'completed' && settled.replyText
-                  ? { replyText: settled.replyText }
-                  : {}),
-                ...(settled.status === 'rejected' && settled.rejectionReason
-                  ? { rejectionReason: settled.rejectionReason }
-                  : {}),
-                ...(settled.status === 'failed' ? { error: settled.error } : {}),
-                createdAt: settledAt,
-              },
+              meta: buildBotCollabNoticeMeta(
+                fromUserName ? { ...settled, fromUserName } : settled,
+                'incoming',
+                settledAt
+              ),
             },
           ],
         },

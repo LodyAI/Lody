@@ -495,6 +495,10 @@ import {
 } from '@/session/session-edit-and-resend-service';
 import { TARGET_CATCH_UP_TIMEOUT_MS } from '@/orchestration/coordinator-ports';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
+import {
+  createBotCollabAttachmentPort,
+  type BotCollabAttachmentPort,
+} from '@/bot/bot-collab-attachments';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
 import { MemoryRepoService } from '@/memory';
 import { readBotWorkItemsForSession, readWorkspaceBotForSession } from '@/bot/bot-catalog';
@@ -611,6 +615,12 @@ import {
   isLocalProjectWorktreeConfigRequest,
 } from '@/session/worktree/worktree-setup-config-store';
 import { resolveSessionWorktreeCleanupConfig } from '@/session/worktree/worktree-config-resolver';
+
+type BotOwnerProofRequestMeta = {
+  readonly requestId: string;
+  readonly runtimeNonce: string;
+  readonly signal: AbortSignal;
+};
 
 type SessionHistoryReadRequest = Extract<
   LocalSessionControlRequestValidated,
@@ -2504,6 +2514,17 @@ export class MessageHandler {
         ? { token: () => this.workspaceDocument.getEncryptedAttachmentToken() }
         : undefined
     );
+  }
+
+  /** Encrypted manifests carry keys that may not leave protected history, so those get no port. */
+  createBotCollabAttachmentPort(): BotCollabAttachmentPort | undefined {
+    if (this.encryptedAttachments || !this.cloudPort.attachmentUpload) return undefined;
+    return createBotCollabAttachmentPort({
+      workspaceId: this.workspaceId,
+      serverBaseUrl: this.resolveServerBaseUrl(),
+      token: () => this.token,
+      transfer: () => this.attachmentTransfer(),
+    });
   }
 
   /** This workspace's settings for this machine, as a memory provider's job sees them. */
@@ -5070,6 +5091,11 @@ export class MessageHandler {
               ? undefined
               : (operation, meta) =>
                   this.verifyAndControlRemoteBotTriggers(operation, meta, authorize),
+          controlBotRequests:
+            this.encryptedAttachments || !authorize
+              ? undefined
+              : (operation, meta) =>
+                  this.verifyAndControlRemoteBotRequests(operation, meta, authorize),
           controlAgentConfig: this.encryptedAttachments
             ? undefined
             : async (operation) => this.controlMachineAgents(operation),
@@ -9613,16 +9639,87 @@ export class MessageHandler {
     });
   }
 
-  /** Ordinary Streams carries no caller auth: verify operation-bound owner proof before dispatch. */
+  private async controlBotRequests(
+    operation: import('@lody/shared').MachineBotRequestsOperation,
+    actorUserId: string
+  ): Promise<import('@lody/shared').SessionBotRequestsResponse> {
+    const service = this.botRuntime.getCollabRequests();
+    if (!service || actorUserId !== this.userId) {
+      return {
+        type: 'session/bot-requests_response',
+        sessionId: operation.sessionId,
+        ok: false,
+        ...(service
+          ? {
+              code: 'not_owner' as const,
+              error: 'Only the Bot owner can act on incoming collaboration requests',
+            }
+          : { error: 'Bot collaboration request service unavailable' }),
+      };
+    }
+    return await service.handleAction(operation.sessionId, operation.action);
+  }
+
+  private async verifyAndControlRemoteBotRequests(
+    operation: import('@lody/shared').MachineBotRequestsSealedOperation,
+    meta: BotOwnerProofRequestMeta,
+    authorize: import('@lody/loro-streams-rpc').BotTriggersOwnerAuthorizer
+  ): Promise<import('@lody/shared').SessionBotRequestsResponse> {
+    const verified = await this.verifyRemoteBotOwner(
+      'machine/bot-requests',
+      operation,
+      meta,
+      authorize
+    );
+    if (!verified.ok) {
+      return {
+        type: 'session/bot-requests_response',
+        sessionId: operation.sessionId,
+        ok: false,
+        code: 'not_owner',
+        error: verified.error,
+      };
+    }
+    return await this.controlBotRequests(
+      { sessionId: operation.sessionId, action: operation.action },
+      verified.subjectUserId
+    );
+  }
+
   private async verifyAndControlRemoteBotTriggers(
     operation: import('@lody/shared').MachineBotTriggersSealedOperation,
-    meta: {
-      readonly requestId: string;
-      readonly runtimeNonce: string;
-      readonly signal: AbortSignal;
-    },
+    meta: BotOwnerProofRequestMeta,
     authorize: import('@lody/loro-streams-rpc').BotTriggersOwnerAuthorizer
   ): Promise<import('@lody/shared').SessionBotTriggersResponse> {
+    const verified = await this.verifyRemoteBotOwner(
+      'machine/bot-triggers',
+      operation,
+      meta,
+      authorize
+    );
+    if (!verified.ok) {
+      return {
+        type: 'session/bot-triggers_response',
+        sessionId: operation.sessionId,
+        ok: false,
+        error: verified.error,
+      };
+    }
+    return await this.controlBotTriggers(
+      { sessionId: operation.sessionId, action: operation.action },
+      verified.subjectUserId
+    );
+  }
+
+  /** Ordinary Streams carries no caller auth: verify operation-bound owner proof before dispatch. */
+  private async verifyRemoteBotOwner(
+    method: import('@lody/loro-streams-rpc').BotOwnerProofMethod,
+    operation:
+      | import('@lody/shared').MachineBotTriggersSealedOperation
+      | import('@lody/shared').MachineBotRequestsSealedOperation,
+    meta: BotOwnerProofRequestMeta,
+    authorize: import('@lody/loro-streams-rpc').BotTriggersOwnerAuthorizer
+  ) {
     const sessionMeta = await this.resolveCodeCollabOwnerSessionMeta(operation.sessionId);
     const parentId =
       typeof sessionMeta?.parentSessionId === 'string'
@@ -9640,7 +9737,8 @@ export class MessageHandler {
         { ...parentMeta, id: parentId }
       );
     const ownerMeta = isChild ? parentMeta : sessionMeta;
-    const verified = await verifyBotTriggersOwnerProof({
+    return await verifyBotTriggersOwnerProof({
+      method,
       workspaceId: this.workspaceId,
       machineId: this.machineId,
       expectedOwnerUserId: this.userId,
@@ -9654,18 +9752,6 @@ export class MessageHandler {
       signal: meta.signal,
       now: getServerNow,
     });
-    if (!verified.ok) {
-      return {
-        type: 'session/bot-triggers_response',
-        sessionId: operation.sessionId,
-        ok: false,
-        error: verified.error,
-      };
-    }
-    return await this.controlBotTriggers(
-      { sessionId: operation.sessionId, action: operation.action },
-      verified.subjectUserId
-    );
   }
 
   private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
@@ -11032,6 +11118,19 @@ export class MessageHandler {
           throw new Error('Bot trigger scope mismatch');
         }
         return await this.controlBotTriggers(
+          request.params,
+          options?.verifiedActorUserId ?? this.userId
+        );
+      }
+      case 'machine/bot-requests': {
+        if (
+          request.ownerSessionId ||
+          request.workspaceId !== this.workspaceId ||
+          request.machineId !== this.machineId
+        ) {
+          throw new Error('Bot request scope mismatch');
+        }
+        return await this.controlBotRequests(
           request.params,
           options?.verifiedActorUserId ?? this.userId
         );

@@ -1968,6 +1968,7 @@ export class LodyFleet {
             enqueueSessionCheck: (sessionId) => startedLody.enqueueSessionCheck?.(sessionId),
             resolveUserDisplayName: (targetUserId) =>
               collabUserResolver.resolveDisplayName(targetUserId),
+            attachments: startedLody.createBotCollabAttachmentPort?.(),
           });
           startedLody.setBotCollabRequests?.(botCollabRequests);
           stopBotCollabRequests = async () => {

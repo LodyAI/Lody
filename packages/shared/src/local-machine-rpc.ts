@@ -39,6 +39,7 @@ import { ProjectLocalMemberProbeSchema } from './workspace-project';
 import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './memory-provider';
 import { MachineMemoryRepoRequestSchema, MachineMemoryRepoResponseSchema } from './memory-repo';
 import { AgentConfigRpcParamsSchema, AgentConfigRpcResultSchema } from './agent-config-control';
+import { BotCollabRequestActionSchema } from './bot-requests';
 import { BotTriggerActionSchema } from './bot-triggers';
 import {
   MachineGitHostControlOperationSchema,
@@ -126,6 +127,7 @@ import {
   SessionSteerResponseSchema,
   SessionGoalResponseSchema,
   SessionTerminateResponseSchema,
+  SessionBotRequestsResponseSchema,
   SessionBotTriggersResponseSchema,
 } from './message-schemas';
 
@@ -851,7 +853,8 @@ export const MachineBotTriggersOperationSchema = z
 export type MachineBotTriggersOperation = z.infer<typeof MachineBotTriggersOperationSchema>;
 
 /**
- * Operation-bound owner proof required on ordinary (non-E2EE) Streams `machine/bot-triggers`.
+ * Operation-bound owner proof required on ordinary (non-E2EE) Streams `machine/bot-triggers`
+ * and `machine/bot-requests`; each method signs under its own domain.
  * Travels exclusively inside the X-Wing `rpc-secret` v2 operation envelope.
  */
 export const BotTriggersOwnerProofSchema = z
@@ -881,6 +884,30 @@ export const MachineBotTriggersRemoteControlResponseSchema = createSealedControl
 );
 export type MachineBotTriggersRemoteControlResponse = z.infer<
   typeof MachineBotTriggersRemoteControlResponseSchema
+>;
+
+/** One owner decision on an incoming collaboration request, from any of the owner's devices. */
+export const MachineBotRequestsOperationSchema = z
+  .object({
+    sessionId: NonEmptySessionIdSchema,
+    action: BotCollabRequestActionSchema,
+  })
+  .strict();
+export type MachineBotRequestsOperation = z.infer<typeof MachineBotRequestsOperationSchema>;
+
+export const MachineBotRequestsSealedOperationSchema = MachineBotRequestsOperationSchema.extend({
+  ownerProof: BotTriggersOwnerProofSchema,
+}).strict();
+export type MachineBotRequestsSealedOperation = z.infer<
+  typeof MachineBotRequestsSealedOperationSchema
+>;
+
+export const MachineBotRequestsRemoteControlResponseSchema = createSealedControlResponseSchema(
+  'machine/bot-requests_response',
+  RpcSecretEnvelopeV2Schema
+);
+export type MachineBotRequestsRemoteControlResponse = z.infer<
+  typeof MachineBotRequestsRemoteControlResponseSchema
 >;
 
 /**
@@ -1488,6 +1515,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: MachineBotTriggersOperationSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/bot-requests'),
+    params: MachineBotRequestsOperationSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/pi-extensions'),
     params: z
       .object({
@@ -1685,6 +1716,7 @@ export const LocalMachineRpcResultSchema = z.union([
   MachineMemoryRepoResponseSchema,
   MachineGitHostControlResultSchema,
   SessionBotTriggersResponseSchema,
+  SessionBotRequestsResponseSchema,
   IosSimulatorResponseSchema,
   AndroidEmulatorResponseSchema,
   McpToolListResultSchema,
