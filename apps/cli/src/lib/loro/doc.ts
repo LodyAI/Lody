@@ -2368,6 +2368,7 @@ export class LoroDocumentManager {
       sessionHistoryFactory?: SessionBackendFactory;
       ownerHistoryRouter?: SessionBackendFactory;
       onStorageWriteFailure?: (error: Error) => void;
+      onDuplicateMachineChange?: (duplicate: boolean) => void;
     } = {}
   ): Promise<LoroDocumentManager> {
     // Configure the CLI's global HTTP dispatcher once (proxy/H2/diagnostics). This
@@ -2531,6 +2532,7 @@ export class LoroDocumentManager {
       // Streams sink is attached later by the remote bridge.
       presenceRuntime = await createCliPresenceRuntimeLegacy(workspaceId, {
         minimal: !!options.encryptedWorkspace,
+        onDuplicateMachineChange: options.onDuplicateMachineChange,
       });
       const machineMonitorRuntime = new CliMachineMonitorRuntime({ workspaceId, logger });
       const promptSuggestions = new CliPromptSuggestions(workspaceId, logger);

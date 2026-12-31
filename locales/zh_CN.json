@@ -8809,6 +8809,8 @@
   "settings.machines.openProjectSettings": "打开项目设置",
   "settings.machines.viewAgents": "在「AI 提供方」中查看",
   "settings.machines.viewAiProviders": "查看 AI 提供方",
+  "settings.machines.duplicateId": "有两台电脑正以这台机器的身份运行 Lody，可能会重复执行同一任务。请退出其中一台上的 Lody。",
+  "settings.machines.duplicateIdBadge": "重复运行",
   "settings.machines.viewProjects": "查看项目",
   "settings.agent.setup.openMachineSettings": "打开机器设置",
   "schedules.openMachineSettings": "打开机器设置",

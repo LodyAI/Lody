@@ -177,6 +177,7 @@ impl CloudCoordinator {
             .lock()
             .retain(|(ws, _), _| ws != workspace_id);
         self.presence_states.lock().remove(workspace_id);
+        self.duplicate_machines.lock().remove(workspace_id);
         self.registration.on_workspace_removed(workspace_id);
         self.notify_link_state_changed();
     }

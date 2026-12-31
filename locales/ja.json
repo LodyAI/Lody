@@ -8813,6 +8813,8 @@
   "settings.machines.openProjectSettings": "プロジェクト設定を開く",
   "settings.machines.viewAgents": "AI プロバイダーで表示",
   "settings.machines.viewAiProviders": "AI プロバイダーを表示",
+  "settings.machines.duplicateId": "2台のコンピューターがこのマシンとして Lody を実行しており、同じタスクを重複して実行する可能性があります。どちらか一方の Lody を終了してください。",
+  "settings.machines.duplicateIdBadge": "重複実行中",
   "settings.machines.viewProjects": "プロジェクトを表示",
   "settings.agent.setup.openMachineSettings": "マシン設定を開く",
   "schedules.openMachineSettings": "マシン設定を開く",

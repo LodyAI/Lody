@@ -163,6 +163,7 @@ import {
   type MachineAcpBinaryStatusResponse,
   type MachineAcpBinaryInstallResponse,
   type MachineAcpBinaryProgressMessage,
+  DuplicateMachineDetector,
   getServerNow,
   collectOnlineMachineIdsFromPresence,
   base64ToBytes,
@@ -447,6 +448,8 @@ type RuntimeDeps = {
   onControlConnectionStateChange?: (state: LodyControlConnectionState) => void;
   onDocMetaPatch?: (roomId: string, patch: unknown) => void;
   onPresenceSnapshot?: (states: LodyPresenceStateMap) => void;
+  /** Machine IDs that two running daemons share in this workspace. */
+  onDuplicateMachineIds?: (machineIds: ReadonlySet<MachineId>) => void;
   /**
    * Health of the presence transport (RoomSyncState). Lets the UI distinguish
    * "machine offline" from "presence not flowing to this client".
@@ -1179,12 +1182,18 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let latestLocalOriginPresenceStates: LodyPresenceStateMap = {};
   let latestCloudPresenceStates: LodyPresenceStateMap = {};
   let latestPresenceStates: LodyPresenceStateMap = {};
+  const duplicateMachines = new DuplicateMachineDetector();
   const publishMergedPresence = (): void => {
     latestPresenceStates = mergePresenceSnapshots(
       latestLocalOriginPresenceStates,
       latestCloudPresenceStates
     );
     deps.onPresenceSnapshot?.(latestPresenceStates);
+  };
+  const acceptCloudPresence = (states: LodyPresenceStateMap): void => {
+    latestCloudPresenceStates = states;
+    deps.onDuplicateMachineIds?.(duplicateMachines.observe(states, getServerNow()));
+    publishMergedPresence();
   };
   const wsAuthPoolKey = loroStreamsWebSocketAuthPoolKey(workspaceId, deps.accountId);
   const ephemeralMode = streamsPlane.kind === 'app-server' ? 'app-server' : 'streams';
@@ -1230,10 +1239,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           createTransport: appServerPresenceAdapter.createTransport,
         }
       : {}),
-    onSnapshot: (states) => {
-      latestCloudPresenceStates = states;
-      publishMergedPresence();
-    },
+    onSnapshot: acceptCloudPresence,
     onWarning: (message, context) => {
       console.warn(message, context);
     },
@@ -5244,8 +5250,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           machineMonitorTransport.stop(),
           promptSuggestions.stop(),
         ]);
-        latestCloudPresenceStates = {};
-        publishMergedPresence();
+        acceptCloudPresence({});
         if (transportAttached) {
           await removeCloudTransport();
         }

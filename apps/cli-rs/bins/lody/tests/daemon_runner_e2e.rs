@@ -441,7 +441,7 @@ fn real_runner_respawns_on_exit_42_and_refreshes_overwritten_binary() {
     .expect("seed stale state");
 
     let clock = SystemClock::new();
-    run_daemon_runner_foreground(&data_dir, &script, "0.121.0-nightly.9", &clock, None)
+    run_daemon_runner_foreground(&data_dir, &script, "0.121.0-nightly.9", &clock, None, None)
         .expect("runner exits cleanly after exit 42 respawn and clean exit 0");
 
     let count = std::fs::read_to_string(&count_file).expect("read count");
