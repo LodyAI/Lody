@@ -248,6 +248,90 @@ describe('feedback-triage machine plugin and store', () => {
     });
   });
 
+  it('orders deck cards by explicit sortBy modes and persisted defaultSortBy', async () => {
+    await withTempDir(async (dir) => {
+      const store = new FeedbackTriageStore(dir);
+      try {
+        const t1 = Date.parse('2026-12-01T00:00:00Z');
+        const t2 = Date.parse('2026-12-02T00:00:00Z');
+        const t3 = Date.parse('2026-12-03T00:00:00Z');
+
+        // Card A: created first, no priority, newest sourceCreatedAt, then touched last (highest updatedAt)
+        const cardA = store.upsertCard(
+          {
+            sourceKind: 'github_issue',
+            sourceId: '101',
+            repo: 'LodyAI/Lody',
+            sourceCreatedAt: '2026-12-10T12:00:00Z',
+            title: 'Card A',
+            summary: 'No priority, newest source.',
+            background: '',
+            nextSteps: '',
+          },
+          { now: t1 }
+        );
+        // Card B: created second, P2 priority, no sourceCreatedAt (falls back to createdAt = Dec 2)
+        const cardB = store.upsertCard(
+          {
+            sourceKind: 'lody_feedback',
+            sourceId: 'fb_202',
+            priority: 'p2',
+            title: 'Card B',
+            summary: 'P2, fallback source timestamp.',
+            background: '',
+            nextSteps: '',
+          },
+          { now: t2 }
+        );
+        // Card C: created third (newest createdAt), P0 priority, oldest sourceCreatedAt
+        const cardC = store.upsertCard(
+          {
+            sourceKind: 'github_pr',
+            sourceId: '303',
+            repo: 'LodyAI/Lody',
+            priority: 'p0',
+            sourceCreatedAt: '2026-11-20T08:00:00Z',
+            title: 'Card C',
+            summary: 'P0, oldest source.',
+            background: '',
+            nextSteps: '',
+          },
+          { now: t3 }
+        );
+        // Touch Card A so updatedAt order is A > C > B
+        store.applyAction(
+          {
+            kind: 'assign',
+            sourceKey: cardA.sourceKey,
+            assigneeUserId: 'user-alice',
+            assigneeName: 'Alice',
+          },
+          Date.parse('2026-12-05T00:00:00Z')
+        );
+
+        const keys = (sortBy?: Parameters<typeof store.getDeck>[0]['sortBy']) =>
+          store
+            .getDeck({ status: 'pending', ...(sortBy ? { sortBy } : {}) })
+            .cards.map((c) => c.sourceKey);
+
+        expect(keys('priority')).toEqual([cardC.sourceKey, cardB.sourceKey, cardA.sourceKey]);
+        expect(keys('newest')).toEqual([cardC.sourceKey, cardB.sourceKey, cardA.sourceKey]);
+        expect(keys('oldest')).toEqual([cardA.sourceKey, cardB.sourceKey, cardC.sourceKey]);
+        expect(keys('source_newest')).toEqual([cardA.sourceKey, cardB.sourceKey, cardC.sourceKey]);
+        expect(keys('source_oldest')).toEqual([cardC.sourceKey, cardB.sourceKey, cardA.sourceKey]);
+        expect(keys('updated')).toEqual([cardA.sourceKey, cardC.sourceKey, cardB.sourceKey]);
+
+        // Persisted defaultSortBy drives pending deck order when sortBy is omitted,
+        // while an explicit sortBy parameter still overrides it.
+        store.saveSettings({ ...DEFAULT_TRIAGE_SETTINGS, defaultSortBy: 'oldest' }, t3 + 1_000);
+        expect(keys()).toEqual([cardA.sourceKey, cardB.sourceKey, cardC.sourceKey]);
+        expect(keys('source_newest')).toEqual([cardA.sourceKey, cardB.sourceKey, cardC.sourceKey]);
+      } finally {
+        store.close();
+      }
+    });
+  });
+
   it('exposes MCP card tools over lody-plugin-tools and updates machine queries via invalidation', async () => {
     await withTempDir(async (root) => {
       const workspaceId = 'ws-triage';

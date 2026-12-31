@@ -1,3 +1,5 @@
+import type { TriageSortBy } from '@lody/shared/plugins/feedback-triage';
+
 export interface FeedbackTriageCopy {
   readonly title: string;
   readonly tabs: {
@@ -17,6 +19,15 @@ export interface FeedbackTriageCopy {
     readonly assignee: string;
     readonly allAssignees: string;
     readonly unassigned: string;
+  };
+  readonly sort: {
+    readonly label: string;
+    readonly priority: string;
+    readonly newest: string;
+    readonly oldest: string;
+    readonly sourceNewest: string;
+    readonly sourceOldest: string;
+    readonly updated: string;
   };
   readonly actions: {
     readonly openIntake: string;
@@ -72,6 +83,7 @@ export interface FeedbackTriageCopy {
     readonly targetProject: string;
     readonly noProject: string;
     readonly defaultRepo: string;
+    readonly defaultSortBy: string;
     readonly leftSection: string;
     readonly rightSection: string;
     readonly addAction: string;
@@ -116,6 +128,15 @@ const EN_COPY: FeedbackTriageCopy = {
     assignee: 'Assignee',
     allAssignees: 'Anyone',
     unassigned: 'Unassigned',
+  },
+  sort: {
+    label: 'Sort by',
+    priority: 'Priority',
+    newest: 'Newest created',
+    oldest: 'Oldest created',
+    sourceNewest: 'Source newest',
+    sourceOldest: 'Source oldest',
+    updated: 'Recently updated',
   },
   actions: {
     openIntake: 'Intake session',
@@ -171,6 +192,7 @@ const EN_COPY: FeedbackTriageCopy = {
     targetProject: 'Target Project',
     noProject: 'Machine default',
     defaultRepo: 'Default GitHub repo',
+    defaultSortBy: 'Default sort order',
     leftSection: 'Left swipe action',
     rightSection: 'Right swipe actions',
     addAction: 'Add action',
@@ -215,6 +237,15 @@ const ZH_COPY: FeedbackTriageCopy = {
     assignee: '指派人',
     allAssignees: '所有人',
     unassigned: '未指派',
+  },
+  sort: {
+    label: '排序方式',
+    priority: '优先级优先',
+    newest: '最新生成',
+    oldest: '最早生成',
+    sourceNewest: '来源最新',
+    sourceOldest: '来源最早',
+    updated: '最近更新',
   },
   actions: {
     openIntake: '查看采集会话',
@@ -270,6 +301,7 @@ const ZH_COPY: FeedbackTriageCopy = {
     targetProject: '目标项目',
     noProject: '机器默认目录',
     defaultRepo: '默认 GitHub 仓库',
+    defaultSortBy: '默认排序方式',
     leftSection: '左滑动作',
     rightSection: '右滑动作（下拉菜单预设）',
     addAction: '新增动作',
@@ -297,4 +329,17 @@ const ZH_COPY: FeedbackTriageCopy = {
 
 export function getFeedbackTriageCopy(language: string | undefined): FeedbackTriageCopy {
   return language?.toLowerCase().startsWith('zh') ? ZH_COPY : EN_COPY;
+}
+
+export function getTriageSortOptions(
+  copy: FeedbackTriageCopy
+): Array<{ value: TriageSortBy; label: string }> {
+  return [
+    { value: 'priority', label: copy.sort.priority },
+    { value: 'newest', label: copy.sort.newest },
+    { value: 'oldest', label: copy.sort.oldest },
+    { value: 'source_newest', label: copy.sort.sourceNewest },
+    { value: 'source_oldest', label: copy.sort.sourceOldest },
+    { value: 'updated', label: copy.sort.updated },
+  ];
 }

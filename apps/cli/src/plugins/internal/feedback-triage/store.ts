@@ -15,6 +15,7 @@ import {
   type TriageListCardsToolInput,
   type TriageListCardsToolOutput,
   type TriageSettings,
+  type TriageSortBy,
   type TriageUpdateCardToolInput,
   type TriageUpdateCardToolOutput,
   type TriageUpsertCardInput,
@@ -37,6 +38,52 @@ function appendHistory(
   return next.length > MAX_HISTORY_ENTRIES ? next.slice(-MAX_HISTORY_ENTRIES) : next;
 }
 
+function parseSourceTimestamp(card: TriageCard): number {
+  const raw = card.sourceCreatedAt?.trim();
+  if (!raw) return card.createdAt;
+  if (/^\d+$/.test(raw)) {
+    const num = Number(raw);
+    if (Number.isFinite(num)) {
+      return raw.length <= 10 ? num * 1000 : num;
+    }
+  }
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : card.createdAt;
+}
+
+function compareCards(a: TriageCard, b: TriageCard, sortBy: TriageSortBy): number {
+  switch (sortBy) {
+    case 'priority': {
+      const rankA = a.priority ? (PRIORITY_RANK[a.priority] ?? 9) : 9;
+      const rankB = b.priority ? (PRIORITY_RANK[b.priority] ?? 9) : 9;
+      if (rankA !== rankB) return rankA - rankB;
+      if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt;
+      return a.sourceKey.localeCompare(b.sourceKey);
+    }
+    case 'newest':
+      if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt;
+      return a.sourceKey.localeCompare(b.sourceKey);
+    case 'oldest':
+      if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+      return a.sourceKey.localeCompare(b.sourceKey);
+    case 'source_newest': {
+      const diff = parseSourceTimestamp(b) - parseSourceTimestamp(a);
+      if (diff !== 0) return diff;
+      if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt;
+      return a.sourceKey.localeCompare(b.sourceKey);
+    }
+    case 'source_oldest': {
+      const diff = parseSourceTimestamp(a) - parseSourceTimestamp(b);
+      if (diff !== 0) return diff;
+      if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+      return a.sourceKey.localeCompare(b.sourceKey);
+    }
+    case 'updated':
+      if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+      return a.sourceKey.localeCompare(b.sourceKey);
+  }
+}
+
 function normalizeSettings(raw: TriageSettings): TriageSettings {
   const parsed = TriageSettingsSchema.parse(raw);
   const hasDefault = parsed.rightActions.some(
@@ -44,6 +91,7 @@ function normalizeSettings(raw: TriageSettings): TriageSettings {
   );
   return {
     ...parsed,
+    defaultSortBy: parsed.defaultSortBy ?? DEFAULT_TRIAGE_SETTINGS.defaultSortBy,
     defaultRightActionId: hasDefault ? parsed.defaultRightActionId : parsed.rightActions[0]!.id,
   };
 }
@@ -373,24 +421,18 @@ export class FeedbackTriageStore {
       return true;
     });
 
-    filtered.sort((a, b) => {
-      if (statusFilter === 'pending') {
-        const rankA = a.priority ? (PRIORITY_RANK[a.priority] ?? 9) : 9;
-        const rankB = b.priority ? (PRIORITY_RANK[b.priority] ?? 9) : 9;
-        if (rankA !== rankB) return rankA - rankB;
-        return b.createdAt - a.createdAt;
-      }
-      if (statusFilter === 'skipped') {
-        return (a.skippedAt ?? a.updatedAt) - (b.skippedAt ?? b.updatedAt);
-      }
-      return b.updatedAt - a.updatedAt;
-    });
+    const settings = this.getSettings();
+    const resolvedSortBy: TriageSortBy =
+      input.sortBy ??
+      (statusFilter === 'pending' ? (settings.defaultSortBy ?? 'priority') : 'updated');
+
+    filtered.sort((a, b) => compareCards(a, b, resolvedSortBy));
 
     const limit = input.limit ?? 200;
     return {
       cards: filtered.slice(0, limit),
       counts,
-      settings: this.getSettings(),
+      settings,
     };
   }
 

@@ -39,6 +39,16 @@ export type TriageSuggestedAction = z.infer<typeof TriageSuggestedActionSchema>;
 export const TriageCardStatusSchema = z.enum(['pending', 'skipped', 'dispatched', 'archived']);
 export type TriageCardStatus = z.infer<typeof TriageCardStatusSchema>;
 
+export const TriageSortBySchema = z.enum([
+  'priority',
+  'newest',
+  'oldest',
+  'source_newest',
+  'source_oldest',
+  'updated',
+]);
+export type TriageSortBy = z.infer<typeof TriageSortBySchema>;
+
 export const TriageHistoryKindSchema = z.enum([
   'created',
   'updated',
@@ -107,6 +117,7 @@ export const TriageSettingsSchema = z.object({
   intakeRoleId: z.string().min(1).max(256).optional(),
   targetProjectId: z.string().min(1).max(256).optional(),
   defaultRepo: z.string().max(256).optional(),
+  defaultSortBy: TriageSortBySchema.optional(),
   leftAction: TriageActionPresetSchema,
   rightActions: z.array(TriageActionPresetSchema).min(1).max(20),
   defaultRightActionId: z.string().min(1).max(128),
@@ -117,6 +128,7 @@ export type TriageSettings = z.infer<typeof TriageSettingsSchema>;
 
 export const DEFAULT_TRIAGE_SETTINGS: TriageSettings = {
   defaultRepo: 'LodyAI/Lody',
+  defaultSortBy: 'priority',
   leftAction: {
     id: 'not-planned',
     label: 'Not planned',
@@ -339,6 +351,7 @@ export const TriageGetDeckInputSchema = z.object({
   status: z.enum(['all', 'pending', 'skipped', 'dispatched', 'archived']).optional(),
   sourceKind: z.union([z.literal('all'), TriageSourceKindSchema]).optional(),
   assigneeUserId: z.string().optional(),
+  sortBy: TriageSortBySchema.optional(),
   limit: z.number().int().min(1).max(500).optional(),
 });
 export type TriageGetDeckInput = z.infer<typeof TriageGetDeckInputSchema>;

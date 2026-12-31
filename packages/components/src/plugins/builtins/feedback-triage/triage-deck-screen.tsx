@@ -12,6 +12,7 @@ import * as stylex from '@stylexjs/stylex';
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowUpDown,
   ChevronDown,
   CircleDot,
   ExternalLink,
@@ -57,10 +58,11 @@ import {
   type TriageActionPreset,
   type TriageCard,
   type TriageSettings,
+  type TriageSortBy,
   type TriageSourceKind,
 } from '@lody/shared/plugins/feedback-triage';
 import { SkillMarkdownFallback } from '../../../components/settings/skill-markdown';
-import { getFeedbackTriageCopy, type FeedbackTriageCopy } from './copy';
+import { getFeedbackTriageCopy, getTriageSortOptions, type FeedbackTriageCopy } from './copy';
 import {
   applyCardActionDescriptor,
   deleteCardDescriptor,
@@ -641,6 +643,7 @@ function ActiveDeckBody({
   const [tab, setTab] = useState<DeckTab>('pending');
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   const [assigneeFilter, setAssigneeFilter] = useState<string>('all');
+  const [sortByOverride, setSortByOverride] = useState<TriageSortBy | null>(null);
   const [selectedRightId, setSelectedRightId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -659,6 +662,7 @@ function ActiveDeckBody({
     status: tab,
     sourceKind: sourceFilter,
     ...(assigneeFilter !== 'all' ? { assigneeUserId: assigneeFilter } : {}),
+    ...(sortByOverride ? { sortBy: sortByOverride } : {}),
   });
   const applyAction = useMutation(machine, applyCardActionDescriptor);
   const deleteCard = useMutation(machine, deleteCardDescriptor);
@@ -1008,6 +1012,10 @@ function ActiveDeckBody({
   const { counts } = deckQuery.data;
   const activeSettings = deckQuery.data.settings;
   const rightPreset = activeRightAction ?? activeSettings.rightActions[0]!;
+  const sortOptions = getTriageSortOptions(copy);
+  const activeSort: TriageSortBy =
+    sortByOverride ??
+    (tab === 'pending' ? (activeSettings.defaultSortBy ?? 'priority') : 'updated');
 
   const dragTransform =
     flyDirection === 'left'
@@ -1085,6 +1093,30 @@ function ActiveDeckBody({
         </div>
 
         <div {...stylex.props(styles.topBarGroup)}>
+          <Select.Root
+            items={sortOptions}
+            value={activeSort}
+            onValueChange={(next) => {
+              if (next) setSortByOverride(next);
+            }}
+          >
+            <Select.Trigger
+              size="small"
+              aria-label={copy.sort.label}
+              data-testid="triage-sort-select"
+            >
+              <ArrowUpDown {...stylex.props(styles.icon14)} />
+              <Select.Value />
+            </Select.Trigger>
+            <Select.Content>
+              {sortOptions.map((item) => (
+                <Select.Item key={item.value} value={item.value}>
+                  {item.label}
+                </Select.Item>
+              ))}
+            </Select.Content>
+          </Select.Root>
+
           {members.length > 0 ? (
             <Select.Root
               items={assigneeFilterItems}

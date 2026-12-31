@@ -25,9 +25,10 @@ import {
   DEFAULT_TRIAGE_SETTINGS,
   type TriageActionPreset,
   type TriageSettings,
+  type TriageSortBy,
 } from '@lody/shared/plugins/feedback-triage';
 import { CompactRow, CompactSection } from '../../../components/settings/compact-layout';
-import { getFeedbackTriageCopy, type FeedbackTriageCopy } from './copy';
+import { getFeedbackTriageCopy, getTriageSortOptions, type FeedbackTriageCopy } from './copy';
 import {
   getSettingsDescriptor,
   saveSettingsDescriptor,
@@ -202,6 +203,8 @@ function MachineTriageSettingsForm({
     [machineProjects, copy.settings.noProject]
   );
 
+  const sortOptions = useMemo(() => getTriageSortOptions(copy), [copy]);
+
   if (settingsQuery.status === 'loading') return null;
 
   if (settingsQuery.status === 'unavailable') {
@@ -287,6 +290,7 @@ function MachineTriageSettingsForm({
       ...(current.intakeRoleId ? { intakeRoleId: current.intakeRoleId } : {}),
       ...(current.targetProjectId ? { targetProjectId: current.targetProjectId } : {}),
       ...(current.defaultRepo?.trim() ? { defaultRepo: current.defaultRepo.trim() } : {}),
+      defaultSortBy: current.defaultSortBy ?? DEFAULT_TRIAGE_SETTINGS.defaultSortBy,
       leftAction: {
         ...current.leftAction,
         label: current.leftAction.label.trim(),
@@ -381,6 +385,32 @@ function MachineTriageSettingsForm({
                 setDraft({ ...current, defaultRepo: event.currentTarget.value })
               }
             />
+          </div>
+        </CompactRow>
+
+        <CompactRow label={copy.settings.defaultSortBy}>
+          <div {...stylex.props(styles.field)}>
+            <Select.Root
+              items={sortOptions}
+              value={current.defaultSortBy ?? DEFAULT_TRIAGE_SETTINGS.defaultSortBy ?? 'priority'}
+              onValueChange={(next) => {
+                if (next) setDraft({ ...current, defaultSortBy: next as TriageSortBy });
+              }}
+            >
+              <Select.Trigger
+                aria-label={copy.settings.defaultSortBy}
+                data-testid="triage-default-sort-select"
+              >
+                <Select.Value />
+              </Select.Trigger>
+              <Select.Content>
+                {sortOptions.map((item) => (
+                  <Select.Item key={item.value} value={item.value}>
+                    {item.label}
+                  </Select.Item>
+                ))}
+              </Select.Content>
+            </Select.Root>
           </div>
         </CompactRow>
       </CompactSection>

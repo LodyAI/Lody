@@ -2116,6 +2116,7 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
 
   const createdSessions: Array<{ target: unknown; request: import('@lody/plugin-sdk').CreateSessionRequest }> = [];
   const appliedMutations: unknown[] = [];
+  const deckQueryInputs: unknown[] = [];
   let failNextSessionCreate = false;
 
   const bindings = {
@@ -2173,8 +2174,9 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
       }
       return { status: 'ready' as const, data: { items: [] }, refresh: () => {} };
     },
-    useQuery: (_target: unknown, descriptor: { id: string }) => {
+    useQuery: (_target: unknown, descriptor: { id: string }, input: unknown) => {
       if (descriptor.id === FEEDBACK_TRIAGE_DESCRIPTOR_IDS.getDeck) {
+        deckQueryInputs.push(input);
         return {
           status: 'ready' as const,
           data: {
@@ -2237,7 +2239,9 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
 
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
-  vi.useFakeTimers();
+  const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
+    .IS_REACT_ACT_ENVIRONMENT;
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   try {
     await act(async () => {
       root.render(
@@ -2252,6 +2256,29 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
     expect(container.textContent).toContain('Preload composer skill catalog');
     expect(container.textContent).toContain('Not planned');
     expect(container.textContent).toContain('Review it');
+
+    // Change deck sort order via the top-bar selector and verify getDeck receives sortBy.
+    const sortTrigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="triage-sort-select"]'
+    );
+    expect(sortTrigger).not.toBeNull();
+    await act(async () => {
+      sortTrigger!.click();
+    });
+    const oldestOption = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      (el) => el.textContent?.trim() === 'Oldest created'
+    );
+    expect(oldestOption).toBeDefined();
+    await act(async () => {
+      oldestOption!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      oldestOption!.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, button: 0 }));
+      oldestOption!.click();
+    });
+    expect(deckQueryInputs.at(-1)).toEqual(
+      expect.objectContaining({ status: 'pending', sortBy: 'oldest' })
+    );
+
+    vi.useFakeTimers();
 
     // Trigger right action ("Review it") and advance past the fly-out timer.
     const rightBtn = container.querySelector<HTMLButtonElement>('[data-testid="triage-right-action"]');
@@ -2306,5 +2333,6 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
     vi.useRealTimers();
     await act(async () => root.unmount());
     container.remove();
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
   }
 });

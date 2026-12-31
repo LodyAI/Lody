@@ -182,6 +182,6 @@ When \`feedback-triage\` is enabled on this machine, the \`lody-plugin-tools\` M
 - \`plugin__feedback-triage__upsert_card\`: inserts an analyzed card deduplicated by \`(sourceKind, sourceId, repo)\`.
   - \`sourceKind\`: \`github_issue\` | \`github_pr\` | \`lody_feedback\` | \`custom\`
   - \`sourceId\`: issue/PR number (e.g. \`5565\`) or feedback ID
-  - \`title\`, \`summary\`, \`background\` (Markdown), \`nextSteps\` (Markdown), plus optional \`repo\`, \`url\`, \`author\`, \`labels\`, \`priority\` (\`p0\`–\`p3\`), \`suggestedAction\` (\`left\` | \`right\` | \`skip\`), \`suggestedReason\`, \`rawExcerpt\`.
+  - \`title\`, \`summary\`, \`background\` (Markdown), \`nextSteps\` (Markdown), plus optional \`repo\`, \`url\`, \`author\`, \`labels\`, \`priority\` (\`p0\`–\`p3\`), \`sourceCreatedAt\` (ISO timestamp), \`suggestedAction\` (\`left\` | \`right\` | \`skip\`), \`suggestedReason\`, \`rawExcerpt\`.
 - \`plugin__feedback-triage__update_card\`: updates \`status\`, \`assigneeUserId\`, \`note\`, or analysis fields by \`sourceKey\`.
 `;
