@@ -181,11 +181,11 @@ The following selectors are inputs to read or watch. [Views §6 Query catalog an
 | `input/retry` | Original input ID | Resumes only missing steps with deduplication evidence | [§8.3](#83-reconciliation-and-retry) |
 | `input/abandon` | Original sender, target and input ID | Durably stops local redelivery. Remote outcome is independent | [§8.4](#84-stopping-local-redelivery) |
 | `queue/move` | Row and neighboring positions | Revalidated order | [§8.5](#85-queueing-editing-and-withdrawal) |
-| `queue/edit` | Row, edit lock, observed version and save operation ID | Lock or in-place save result | [§8.5](#85-queueing-editing-and-withdrawal) |
-| `queue/promote` | Selected row | Moves to history after checking idle, lock and pause state | [§8.5](#85-queueing-editing-and-withdrawal) |
+| `queue/edit` | Row, edit lock, observed version, save operation ID and editable content | Lock or in-place save result | [§8.5](#85-queueing-editing-and-withdrawal) |
+| `queue/promote` | Selected row and optional `interruptExpectedTurnId` | Checks idle or interrupts the observed active turn, lock and pause state, then runs under the original `inputId` without pausing the queue | [§8.5](#85-queueing-editing-and-withdrawal) |
 | `queue/withdraw` | Row and input ID | Machine confirms withdrawal, start or unknown | [§8.5](#85-queueing-editing-and-withdrawal) |
 | `turn/stop` | Expected turn or activity | Stop request and turn outcome are separate | [§8.6](#86-stop-steer-respond-and-delegate) |
-| `interaction/respond` | Pending request, version and choice | Executor adopts at most one answer | [§8.6](#86-stop-steer-respond-and-delegate) |
+| `interaction/respond` | Pending request, server-issued binding version/token and choice | Executor adopts at most one answer | [§8.6](#86-stop-steer-respond-and-delegate) |
 | `session/retrySync` | Session and original target | Repairs session and history sync without resending | [§9.1](#91-readiness-and-target) |
 | `session/editAndResend` | Original user turn and replacement ID | Result by replacement ID | [§9.2](#92-history-forks-and-proposals) |
 | `session/fork` | Source turn, location and destination ID | Creation and readiness are separate | [§9.2](#92-history-forks-and-proposals) |
@@ -691,11 +691,11 @@ Query `sendEligibility` for session creation or turn submission, including permi
 
 **Preparation and queueing**
 
-Freeze identity, target, configuration, quotes, attachment order and inline positions at Send. Report actual type, progress, cancellation and storage per item. Retry missing steps only. Preserve readable placeholders and attachments without position support. Later text in the session cannot overtake this write. Do not create an executable placeholder before readiness. Closing a page can still lose staged content. Read ordinary same-machine sources in place. Persist generated content first. Failed reads cannot trigger automatic upload. A path confers no remote file access. Explicitly replace such attachments when changing machines. Uploading an offline image later preserves submission identity.
+Freeze identity, target, allowlisted per-turn execution configuration (`agentConfigId`, `agentRoleId`/`agentRoleRevision`, `modeId`, `modelId`, `configOptionValues`, `mcpServerIds`, `memory`), quotes, attachment order and inline positions at Send. Never trust client-supplied role snapshots or raw executable paths. Report actual type, progress, cancellation and storage per item. Retry missing steps only. Preserve readable placeholders and attachments without position support. Later text in the session cannot overtake this write. Do not create an executable placeholder before readiness. Closing a page can still lose staged content. Read ordinary same-machine sources in place. Persist generated content first. Failed reads cannot trigger automatic upload. A path confers no remote file access. Explicitly replace such attachments when changing machines. Uploading an offline image later preserves submission identity.
 
 **New session or tab**
 
-First `input/submit` can include reserved session ID, execution choices and Role revision. Parent session, project and project group are mutually exclusive sources. Freeze selected members and branches for multi-repo work. Return session and input IDs. Confirm creation, catalog visibility, input acceptance and execution takeover separately. Opening a draft creates no session. Staged items known to be undelivered can return to editing with attachments.
+First `input/submit` to a reserved new session ID can include optional atomic first-turn session creation parameters (`createSession`) alongside execution choices and Role revision. Parent session, project and project group are mutually exclusive sources. Freeze selected members and branches for multi-repo work. Return session and input IDs. Confirm creation, catalog visibility, input acceptance and execution takeover separately. Opening a draft creates no session. Staged items known to be undelivered can return to editing with attachments.
 
 `input/submit` confirms local acceptance without waiting for a repository-wide flush or the network. For offline Roost input, the sender retains the original and reconciles with the original history owner. Merge a local placeholder with the body bearing the same ID. On persistence failure show unsaved state and keep retryable content.
 
@@ -733,8 +733,8 @@ The shared queue owns pending drafts. Turning the page cannot establish that a r
 | Action | Request and checks | Completion condition |
 | --- | --- | --- |
 | `queue/move` | Supply row ID and neighboring position | Use the revalidated row position |
-| `queue/edit` | Acquire, renew or release the row lock. Revalidate it on save. A valid lock prevents promotion | Preserve row, position and input ID. Update author and applicable signatures only when content changes. Reconcile each save by its own operation ID and return the stored version. After promotion check the version actually taken. Keep the edit draft if unproven |
-| `queue/promote` | Check target row, idle state, lock and pause status. Recheck a changed head. Wake requests can take only eligible rows | Remove the row only after promotion to history succeeds |
+| `queue/edit` | Acquire, renew or release the row lock. Revalidate it on save. A valid lock prevents promotion. Accept full editable composer content (text, attachments, quotes and per-turn configuration), never degrading to text-only or stripping saved turn configuration on edit | Preserve row, position and input ID. Update author and applicable signatures only when content changes. Reconcile each save by its own operation ID and return the stored version. After promotion check the version actually taken. Keep the edit draft if unproven |
+| `queue/promote` | Check target row, idle state, lock and pause status. Recheck a changed head. Optional `interruptExpectedTurnId` interrupts the observed active turn and immediately runs the already-queued head item without pausing the queue or minting a new `inputId` (`turn/stop` retains its default of pausing the queue). Wake requests can take only eligible rows | Remove the row only after promotion to history succeeds under its original `inputId` |
 | `queue/withdraw` | Identify row and input ID. The machine decides for remote work that can start automatically | Report withdrawn, started or unconfirmed. Local removal or sync alone cannot prove withdrawal |
 
 ### 8.6 Stop, steer, respond and delegate
@@ -747,11 +747,11 @@ Use `input/submit` with `mode` set to `interruptAndSend` or `steer` for interrup
 
 - Stop pauses existing drafts. Explicitly resending a paused item uses a new ID.
 - Interrupt and send preserves queue state. It neither pauses the queue nor reactivates paused items.
-- Steering distinguishes applied, definitely not applied and unknown. An ordinary user may follow up under the original input ID only after confirming non-application, absence of recovery ownership by the executor and an allowed fallback. Never resubmit after takeover or on uncertainty. Cross-machine Agent delegation has a narrow exception. If the executor has not taken over recovery and input is still pending adoption, ordinary dispatch may take over with a risk of duplicate execution after a lost reply.
+- Steering distinguishes applied, definitely not applied and unknown. Human `steer` must support attachments (matching existing product behavior; never forbidding attachments on steer). An ordinary user may follow up under the original input ID only after confirming non-application, absence of recovery ownership by the executor and an allowed fallback. Never resubmit after takeover or on uncertainty. Cross-machine Agent delegation has a narrow exception. If the executor has not taken over recovery and input is still pending adoption, ordinary dispatch may take over with a risk of duplicate execution after a lost reply.
 
 **Responses**
 
-A session can have several pending prompts, including ones from background work. `interaction/respond` targets the request and observed version, preserving original options, multiple selections, replacements and notes. A Cancel answer selects the offered option. Dismissal alone submits nothing. Read-only members cannot answer. Dismiss the prompt on confirmation and show pending state. The executor adopts at most one answer. Resolve conflicting window choices using its evidence. Withdrawal or expiry closes only the matching prompt. Surface undelivered answers and allow retry. A plan mode change grants no additional permissions.
+A session can have several pending prompts, including ones from background work. `interaction/respond` binds to the pending request and an opaque server-issued binding version/token delivered via `sessionState`, so thin clients never scan session history to reconstruct runtime identity. It preserves original options, multiple selections, replacements and notes. A Cancel answer selects the offered option. Dismissal alone submits nothing. Read-only members cannot answer. Dismiss the prompt on confirmation and show pending state. The executor adopts at most one answer. Resolve conflicting window choices using its evidence. Withdrawal or expiry closes only the matching prompt. Surface undelivered answers and allow retry. A plan mode change grants no additional permissions.
 
 **Delegation and automatic work**
 
