@@ -246,6 +246,32 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
+  domainRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: space[2],
+  },
+  domainMessage: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[2],
+    minWidth: 0,
+    color: colors.label,
+    fontWeight: 500,
+  },
+  domainIcon: {
+    flexShrink: 0,
+    color: colors.secondaryLabel,
+  },
+  domainMeta: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+    fontFamily:
+      'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+  },
   error: {
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
@@ -509,7 +535,52 @@ export function BotInboxDetailView({
         </div>
       ) : isDomain ? (
         <div {...stylex.props(styles.domainCallout)}>
-          {t('inbox.bot.domainOwned', 'This card is handled in its own surface.')}
+          {card.kind === 'pr_gate' ? (
+            <>
+              <div {...stylex.props(styles.domainRow)}>
+                <span {...stylex.props(styles.domainMessage)}>
+                  <GitPullRequest
+                    size={14}
+                    aria-hidden="true"
+                    {...stylex.props(styles.domainIcon)}
+                  />
+                  <span>
+                    {t('inbox.bot.prGateDomain', 'Review this pull request before merging.')}
+                  </span>
+                </span>
+                {card.subject?.url && isSafeHttpUrl(card.subject.url) ? (
+                  <Button
+                    size="small"
+                    variant="secondary"
+                    onClick={() => void openExternalUrl(card.subject!.url!)}
+                  >
+                    <span>{t('inbox.bot.openPr', 'Open PR')}</span>
+                    <ExternalLink size={12} aria-hidden="true" />
+                  </Button>
+                ) : null}
+              </div>
+              {card.subject?.headSha ? (
+                <span {...stylex.props(styles.domainMeta)}>
+                  {t('inbox.bot.prGateHead', {
+                    sha: shortSha(card.subject.headSha),
+                    defaultValue: 'Head commit: {{sha}}',
+                  })}
+                </span>
+              ) : null}
+            </>
+          ) : card.kind === 'secret' ? (
+            <span {...stylex.props(styles.domainMessage)}>
+              <KeyRound size={14} aria-hidden="true" {...stylex.props(styles.domainIcon)} />
+              <span>
+                {t(
+                  'inbox.bot.secretDomain',
+                  'Credentials are managed in the native connector dialog.'
+                )}
+              </span>
+            </span>
+          ) : (
+            t('inbox.bot.domainOwned', 'This card is handled in its own surface.')
+          )}
         </div>
       ) : (
         <>
