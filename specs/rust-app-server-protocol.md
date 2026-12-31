@@ -244,13 +244,14 @@ The following selectors are inputs to read or watch. [Views §6 Query catalog an
 | Documents | Open on demand, edit ranges and selections, save, sync, index and release | [§7](#7-documents-and-sync) |
 | Send preparation | `attachment/stage` (`begin`, `chunk`, `status`, `list`, `original`; business lane) and `attachment/cancel` (control lane, returns `{ canceled }`) for an attached workspace scope | [§8.2](#82-submission-and-attachments) |
 | Execution and delegation | Interrupt and send, steer, delegate batches, deliver via inbox and continue | [§8.6](#86-stop-steer-respond-and-delegate) |
-| Session administration | Assignment, naming, grouping, archive, restore, delete and bulk selection | [§9.4](#94-sidebar-archive-and-delete) |
+| Session administration | `session/create`, `session/rename`, `session/setArchived`, `session/setPinned`, `session/delete`, `session/batch`, `session/createTab`, `session/newChild`; assignment, naming, grouping, archive, restore, delete and bulk selection | [§9.4](#94-sidebar-archive-and-delete) |
+| Navigation ordering | `navigation/moveSession`, `navigation/moveSection` (reorder sessions across groups and reorder pin sections with optional layout revision CAS) | [§9.4](#94-sidebar-archive-and-delete) |
 | Drafts | `draft/save` and `draft/clear` (per-connection versioned draft store); edit, restore, clear and consume by identity and entry | [§10.3](#103-draft-lifetime) |
-| Execution setup | Authentication interactions, model refresh, MCP, Roles, quick prompts and provider-specific actions | [§10.4](#104-providers-mcp-and-roles) |
+| Execution setup | `settings/change`, `provider/install`, `provider/probe`, `provider/authenticate`, `catalog/create`, `catalog/update`, `catalog/delete`, `agent/rename`, `agent/delete`, `agent/selectSessionModel`; authentication interactions, model refresh, MCP, Roles, quick prompts and provider-specific actions | [§10.4](#104-providers-mcp-and-roles) |
 | Accounts and services | Profile, credentials, GitHub, payment, usage, diagnostics and feedback | [§10.5](#105-account-billing-and-diagnostics) |
-| Machines and projects | Machine lifecycle, project directories, repositories, worktrees, PRs/MRs and conflicts | [§11.1](#111-machines-projects-and-source-control) |
+| Machines and projects | `project/add`, `project/remove`, `project/archive`, `project/enable`, `project/stop`; machine lifecycle, project directories, repositories, worktrees, PRs/MRs and conflicts | [§11.1](#111-machines-projects-and-source-control) |
 | Dedicated channels | Terminals, tunnels, web annotations, device preview and control | [§11.2](#112-terminals-web-and-device-preview) |
-| Background work | Scheduled messages, pause, resume, cancel and per-item cleanup | [§11.3](#113-schedules-and-automations) |
+| Background work | `schedule/save`, `schedule/run`, `automation/configure`, `automation/cancel` (control lane); scheduled messages, pause, resume, cancel and per-item cleanup | [§11.3](#113-schedules-and-automations) |
 | Inbox and bots | Reminders, cards, bot requests, triggers, channels, memory and migration | [§11.4](#114-inbox-bots-and-memory) |
 | OS notifications | Trusted hosts pass incoming pushes to the personal service to verify recipient, expiry and summary | [§12.1](#121-visibility-and-push) |
 | OS sharing | Receive external content and deliver links, images or static copies | [§12.2](#122-receiving-and-publishing-shares) |

@@ -577,6 +577,38 @@ impl Host {
             Query::Navigation { list, part, .. } => {
                 super::navigation_source::capture(self, list, part, seek, &window.at, limit).await?
             }
+            Query::RuntimeState { .. } => {
+                if window.at != Position::Tail || window.rows != 1 {
+                    return Err(Error::InvalidRequest);
+                }
+                let row = self.runtime_state_row().await?;
+                let rev = self.meta.revision();
+                let ver = Revision((rev as u32).max(1));
+                Frame {
+                    revision: rev,
+                    rows: vec![nav_row(
+                        Message { id: TurnId("runtimeState".to_owned()), version: ver, body: String::new(), detail: Some(RowDetail::RuntimeState(Box::new(row))) },
+                        None, None,
+                    )],
+                    partial: false,
+                    continuation: None,
+                }
+            }
+            Query::Interactions { session_id, .. } => {
+                let items = self.list_interactions_canonical(session_id).await?;
+                let partial = items.len() > limit;
+                let rows = items.into_iter().take(limit).map(|item| {
+                    let h = item.binding_token.bytes().fold(0x811c_9dc5u32, |a, b| (a ^ u32::from(b)).wrapping_mul(0x0100_0193));
+                    nav_row(
+                        Message { id: TurnId(item.request_id.clone()), version: Revision(h.max(1)), body: String::new(), detail: Some(RowDetail::Interaction(Box::new(item))) },
+                        None, None,
+                    )
+                }).collect();
+                Frame { revision: self.meta.revision(), rows, partial, continuation: None }
+            }
+            Query::WorkspaceCatalog { .. } | Query::MachineFlock { .. } | Query::Schedules { .. } | Query::Bots { .. } => {
+                return Err(Error::Unsupported);
+            }
             Query::Badge { .. } => {
                 if window.at != Position::Tail || window.rows != 1 {
                     return Err(Error::InvalidRequest);
@@ -2765,5 +2797,81 @@ mod tests {
             Err(Error::Stale)
         );
         Ok(())
+    }
+
+    #[test]
+    fn canonical_runtime_state_and_interaction_rows_roundtrip_without_secrets() {
+        let rt = RuntimeStateRow {
+            agent: RuntimeAgentPhase::Running,
+            access: RuntimeAccessState::Owner,
+            meta: RuntimeMetaState::Ready,
+            permissions: RuntimePermissionState::ReadWrite,
+            cloud: RuntimeCloudState::NotApplicable,
+        };
+        let rt_json = serde_json::to_value(rt).expect("runtime state json");
+        assert_eq!(
+            rt_json,
+            serde_json::json!({
+                "agent": "running",
+                "access": "owner",
+                "meta": "ready",
+                "permissions": "readWrite",
+                "cloud": "notApplicable"
+            })
+        );
+        let rt_detail = RowDetail::RuntimeState(Box::new(rt));
+        assert_eq!(
+            decode::<RowDetail>(&encode(&rt_detail, MESSAGE_BYTES).expect("enc"), MESSAGE_BYTES)
+                .expect("dec"),
+            rt_detail
+        );
+
+        let sanitized = crate::router_helpers::next_commands::sanitize_interaction_list(
+            serde_json::json!({
+                "sessionId": "s-1",
+                "items": [{
+                    "requestId": "req-1",
+                    "toolCallId": "tc-hidden",
+                    "userTurnId": "u-hidden",
+                    "assistantId": "a-hidden",
+                    "generation": 4,
+                    "requestedAtMs": 1_767_225_600_000u64,
+                    "deadlineMs": 1_767_225_660_000u64,
+                    "title": "Run test",
+                    "kind": "execute",
+                    "options": [{ "optionId": "allow_once", "name": "Allow", "kind": "allow_once" }],
+                    "rawInput": { "secret": "sk-never" }
+                }]
+            }),
+            "s-1",
+            Some(("conn-1", ScopeId(7))),
+        )
+        .expect("sanitize");
+        let rows = InteractionRow::list_from_sanitized(&sanitized).expect("project rows");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].binding_token.starts_with("bt_"));
+        assert!(
+            crate::router_helpers::next_commands::lookup_binding(
+                "conn-1",
+                ScopeId(7),
+                "s-1",
+                "req-1",
+                &rows[0].binding_token,
+            )
+            .is_some()
+        );
+        let encoded = encode(
+            &RowDetail::Interaction(Box::new(rows[0].clone())),
+            MESSAGE_BYTES,
+        )
+        .expect("encode interaction");
+        let wire_str = std::str::from_utf8(&encoded).expect("utf8");
+        for forbidden in ["toolCallId", "userTurnId", "assistantId", "generation", "sk-never"] {
+            assert!(!wire_str.contains(forbidden), "leaked {forbidden}");
+        }
+        assert_eq!(
+            decode::<RowDetail>(&encoded, MESSAGE_BYTES).expect("decode interaction"),
+            RowDetail::Interaction(Box::new(rows[0].clone()))
+        );
     }
 }

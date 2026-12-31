@@ -1457,3 +1457,239 @@ fn submit_keeps_legacy_json_compat_and_validates_run_config_and_create_session()
     forged["runConfig"]["agentRoleSnapshot"] = serde_json::json!({ "evil": true });
     assert!(serde_json::from_value::<Submit>(forged).is_err());
 }
+
+#[test]
+fn phase3e_queries_and_row_details_round_trip_and_validate() {
+    let caps = submit_caps();
+
+    // RuntimeState singleton validation + round-trip
+    let rt_q = Query::RuntimeState {
+        workspace_id: WorkspaceId("ws-1".into()),
+    };
+    assert_eq!(
+        decode::<Query>(&encode(&rt_q, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap(),
+        rt_q
+    );
+    assert_eq!(
+        PageRequest {
+            query: rt_q.clone(),
+            window: Window::tail(1, MESSAGE_BYTES),
+        }
+        .validate(caps),
+        Ok(())
+    );
+    for bad_window in [
+        Window::tail(2, MESSAGE_BYTES),
+        Window {
+            at: Position::Head,
+            rows: 1,
+            bytes: MESSAGE_BYTES,
+        },
+    ] {
+        assert_eq!(
+            PageRequest {
+                query: rt_q.clone(),
+                window: bad_window,
+            }
+            .validate(caps),
+            Err(Error::InvalidRequest)
+        );
+    }
+
+    // Interactions query validation + round-trip
+    let int_q = Query::Interactions {
+        workspace_id: WorkspaceId("ws-1".into()),
+        session_id: SessionId("s-1".into()),
+    };
+    assert_eq!(
+        decode::<Query>(&encode(&int_q, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap(),
+        int_q
+    );
+    assert_eq!(
+        PageRequest {
+            query: int_q.clone(),
+            window: Window::tail(16, MESSAGE_BYTES),
+        }
+        .validate(caps),
+        Ok(())
+    );
+    assert_eq!(
+        PageRequest {
+            query: Query::Interactions {
+                workspace_id: WorkspaceId("ws-1".into()),
+                session_id: SessionId("  ".into()),
+            },
+            window: Window::tail(1, MESSAGE_BYTES),
+        }
+        .validate(caps),
+        Err(Error::InvalidRequest)
+    );
+
+    // MachineFlock family filter validation + bounds
+    let mf_q = Query::MachineFlock {
+        workspace_id: WorkspaceId("ws-1".into()),
+        machine_id: MachineId("m-1".into()),
+        families: Some(vec!["agentConfig".into(), "localProject".into()]),
+    };
+    assert_eq!(
+        decode::<Query>(&encode(&mf_q, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap(),
+        mf_q
+    );
+    assert_eq!(
+        PageRequest {
+            query: mf_q,
+            window: Window::tail(32, MESSAGE_BYTES),
+        }
+        .validate(caps),
+        Ok(())
+    );
+    let too_many_families = (0..=MAX_MACHINE_FLOCK_FAMILIES)
+        .map(|i| format!("f-{i}"))
+        .collect::<Vec<_>>();
+    for bad_families in [
+        too_many_families,
+        vec!["agentConfig".into(), "agentConfig".into()],
+        vec!["a".repeat(MAX_MACHINE_FLOCK_FAMILY_BYTES + 1)],
+        vec!["  ".into()],
+    ] {
+        assert_eq!(
+            PageRequest {
+                query: Query::MachineFlock {
+                    workspace_id: WorkspaceId("ws-1".into()),
+                    machine_id: MachineId("m-1".into()),
+                    families: Some(bad_families),
+                },
+                window: Window::tail(10, MESSAGE_BYTES),
+            }
+            .validate(caps),
+            Err(Error::InvalidRequest)
+        );
+    }
+
+    // WorkspaceCatalog, Schedules, Bots queries
+    for q in [
+        Query::WorkspaceCatalog {
+            workspace_id: WorkspaceId("ws-1".into()),
+        },
+        Query::Schedules {
+            workspace_id: WorkspaceId("ws-1".into()),
+        },
+        Query::Bots {
+            workspace_id: WorkspaceId("ws-1".into()),
+        },
+    ] {
+        assert_eq!(
+            decode::<Query>(&encode(&q, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap(),
+            q
+        );
+        assert_eq!(
+            PageRequest {
+                query: q,
+                window: Window::tail(16, MESSAGE_BYTES),
+            }
+            .validate(caps),
+            Ok(())
+        );
+    }
+
+    // All 6 new RowDetail variants round-trip without serde tag collision.
+    let details = [
+        RowDetail::RuntimeState(Box::new(RuntimeStateRow {
+            agent: RuntimeAgentPhase::Running,
+            access: RuntimeAccessState::Owner,
+            meta: RuntimeMetaState::Ready,
+            permissions: RuntimePermissionState::ReadWrite,
+            cloud: RuntimeCloudState::NotApplicable,
+        })),
+        RowDetail::Interaction(Box::new(InteractionRow {
+            request_id: "req-1".into(),
+            binding_token: "bt_0123456789abcdef".into(),
+            title: Some("Approve command".into()),
+            kind: Some("execute".into()),
+            options: vec![InteractionOptionRow {
+                option_id: "allow_once".into(),
+                name: "Allow once".into(),
+                kind: "allow_once".into(),
+            }],
+            requested_at_ms: 1_767_225_600_000,
+            deadline_ms: Some(1_767_225_660_000),
+            context_complete: true,
+        })),
+        RowDetail::WorkspaceCatalog(Box::new(WorkspaceCatalogRow::McpServer {
+            id: "mcp-1".into(),
+            name: "Docs".into(),
+            description: Some("Read docs".into()),
+            enabled_by_default: true,
+            revision_hash: "a".repeat(64),
+            can_edit: true,
+            can_delete: true,
+        })),
+        RowDetail::MachineFlock(Box::new(MachineFlockRow::AgentConfig {
+            id: "cfg-1".into(),
+            machine_id: MachineId("m-1".into()),
+            name: "Claude".into(),
+            agent_type: "claude".into(),
+            cli_type: "claude".into(),
+            model_id: Some("sonnet".into()),
+            mode_id: Some("plan".into()),
+            enabled: true,
+            has_auth: true,
+            capability_flags: vec!["stream".into()],
+            updated_at_ms: 100,
+            revision: 3,
+        })),
+        RowDetail::Schedule(Box::new(ScheduleRow {
+            schedule_id: "sched-1".into(),
+            title: "Daily summary".into(),
+            machine_id: MachineId("m-1".into()),
+            owner_id: "u-1".into(),
+            enabled: true,
+            status: "scheduled".into(),
+            trigger_kind: "cron".into(),
+            time_zone: Some("UTC".into()),
+            next_run_at_ms: Some(200),
+            last_run_at_ms: None,
+            last_run_status: None,
+            destination_session_id: Some(SessionId("s-1".into())),
+            content_revision: 1,
+            activation_id: "act-1".into(),
+            definition_fingerprint: "fp-1".into(),
+            updated_at_ms: 150,
+        })),
+        RowDetail::Bot(Box::new(BotRow {
+            id: "bot-1".into(),
+            bot_kind: BotKind::Primary,
+            visibility: BotVisibility::Workspace,
+            owner_user_id: "u-1".into(),
+            name: "Lody".into(),
+            description: Some("Primary assistant".into()),
+            machine_id: MachineId("m-1".into()),
+            is_owner: true,
+            can_direct_chat: true,
+            can_manage: true,
+            session_status: BotSessionStatus::Idle,
+            active_session_id: Some(SessionId("s-bot".into())),
+            has_avatar: false,
+            has_memory: true,
+            has_run_config: true,
+            mcp_server_count: 2,
+            skill_count: 4,
+            work_items: vec![BotWorkItemSummary {
+                id: "wi-1".into(),
+                status: "open".into(),
+                updated_at_ms: 300,
+                title: Some("Review PR".into()),
+            }],
+            created_at_ms: 100,
+            updated_at_ms: 300,
+            revision: 5,
+        })),
+    ];
+    for detail in details {
+        let encoded = encode(&detail, MESSAGE_BYTES).unwrap();
+        assert_eq!(
+            decode::<RowDetail>(&encoded, MESSAGE_BYTES).unwrap(),
+            detail
+        );
+    }
+}

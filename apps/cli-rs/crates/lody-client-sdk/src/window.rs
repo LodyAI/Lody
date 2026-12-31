@@ -5,7 +5,7 @@ use crate::{
     Connection, Disconnected, DraftAction, PendingRange, PendingRead, PendingReceipt, PendingStop,
     Retention, Update, View,
 };
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
 use lody_app_protocol::next::{
     Ack, CONTROL_BYTES, Call, Capabilities, Change, Changed, ClientRole, Error, InputKey,
     MESSAGE_BYTES, Notice, Page, PageInfo, PageRequest, Query, RangeRead, RangeResult, Receipt,
@@ -39,7 +39,7 @@ pub enum Effect {
     Invalidated(bool),
     Closed(WatchId),
     Applied { ack: Ack, wake: bool },
-    Refresh { watch_id: WatchId, call: Call },
+    Refresh { watch_id: WatchId, call: Box<Call> },
 }
 
 /// A UTF-8 suffix of a previously delivered row.
@@ -386,7 +386,10 @@ impl WindowClient {
                 let call = view.refresh()?;
                 self.unread.remove(&id);
                 self.pending.insert(call.id, Pending::Watch(watch_id));
-                Ok(Effect::Refresh { watch_id, call })
+                Ok(Effect::Refresh {
+                    watch_id,
+                    call: Box::new(call),
+                })
             }
         }
     }

@@ -762,6 +762,11 @@ impl Authority for Host {
             Query::Badge { workspace_id }
             | Query::Sessions { workspace_id, .. }
             | Query::Navigation { workspace_id, .. }
+            | Query::RuntimeState { workspace_id }
+            | Query::WorkspaceCatalog { workspace_id }
+            | Query::MachineFlock { workspace_id, .. }
+            | Query::Schedules { workspace_id }
+            | Query::Bots { workspace_id }
                 if workspace_id == &self.owner.ws =>
             {
                 Access::Allowed(self.scope)
@@ -774,6 +779,10 @@ impl Authority for Host {
                 workspace_id,
                 session_id,
                 ..
+            }
+            | Query::Interactions {
+                workspace_id,
+                session_id,
             } if workspace_id == &self.owner.ws => match self.view_session_header(session_id) {
                 Ok(_) => Access::Allowed(self.scope),
                 Err(Error::Busy | Error::Unconfirmed) => Access::Unconfirmed,

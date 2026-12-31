@@ -29,6 +29,13 @@ pub use crate::navigation::{
     NavSharingVisibility, NavSidebarItemKind, NavTabSummary, NavigationGroupBy, NavigationList,
     NavigationPart, NavigationScope,
 };
+pub use crate::workspace_commands::{
+    BotKind, BotRow, BotSessionStatus, BotVisibility, BotWorkItemSummary,
+    InteractionOptionRow, InteractionRow, MAX_MACHINE_FLOCK_FAMILIES,
+    MAX_MACHINE_FLOCK_FAMILY_BYTES, MachineFlockRow, RuntimeAccessState, RuntimeAgentPhase,
+    RuntimeCloudState, RuntimeMetaState, RuntimePermissionState, RuntimeStateRow, ScheduleRow,
+    WorkspaceCatalogRow, validate_machine_flock_families,
+};
 use crate::jsonrpc::error_codes;
 pub use lody_ports::{MachineId, SessionId, TurnId, UserId, WorkspaceId};
 use serde::de::value::{Error as ValueError, StrDeserializer};
@@ -472,6 +479,26 @@ pub enum Query {
         list: Box<NavigationList>,
         part: Box<NavigationPart>,
     },
+    /// Secret-free live runtime status (`specs/rust-app-server-views.md` §6.1).
+    RuntimeState { workspace_id: WorkspaceId },
+    /// Pending interaction requests for one session, carrying opaque binding tokens.
+    Interactions {
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+    },
+    /// Secret-free workspace catalog entries (`pinSection`, `mcpServer`, `agentRole`, `bot`, `projectGroup`, `gitCommitIdentity`).
+    WorkspaceCatalog { workspace_id: WorkspaceId },
+    /// Secret-free machine flock entries for one machine, optionally filtered by family.
+    MachineFlock {
+        workspace_id: WorkspaceId,
+        machine_id: MachineId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        families: Option<Vec<String>>,
+    },
+    /// Secret-free schedule registry entries and runtime status.
+    Schedules { workspace_id: WorkspaceId },
+    /// Bot catalog entries with bounded work-item summaries.
+    Bots { workspace_id: WorkspaceId },
 }
 
 /// Server-defined projection, with no free-form expressions.
@@ -658,6 +685,12 @@ pub enum RowDetail {
     NavGroup(Box<NavGroupDetail>),
     NavSession(Box<NavSessionDetail>),
     NavLocate(Box<NavLocateDetail>),
+    RuntimeState(Box<RuntimeStateRow>),
+    Interaction(Box<InteractionRow>),
+    WorkspaceCatalog(Box<WorkspaceCatalogRow>),
+    MachineFlock(Box<MachineFlockRow>),
+    Schedule(Box<ScheduleRow>),
+    Bot(Box<BotRow>),
 }
 
 #[derive(Serialize)]
@@ -708,6 +741,24 @@ enum RowDetailWireRef<'a> {
     },
     NavLocate {
         locate: &'a NavLocateDetail,
+    },
+    RuntimeState {
+        state: &'a RuntimeStateRow,
+    },
+    Interaction {
+        interaction: &'a InteractionRow,
+    },
+    WorkspaceCatalog {
+        entry: &'a WorkspaceCatalogRow,
+    },
+    MachineFlock {
+        entry: &'a MachineFlockRow,
+    },
+    Schedule {
+        schedule: &'a ScheduleRow,
+    },
+    Bot {
+        bot: &'a BotRow,
     },
 }
 
@@ -761,6 +812,24 @@ enum RowDetailWire {
     NavLocate {
         locate: Box<NavLocateDetail>,
     },
+    RuntimeState {
+        state: Box<RuntimeStateRow>,
+    },
+    Interaction {
+        interaction: Box<InteractionRow>,
+    },
+    WorkspaceCatalog {
+        entry: Box<WorkspaceCatalogRow>,
+    },
+    MachineFlock {
+        entry: Box<MachineFlockRow>,
+    },
+    Schedule {
+        schedule: Box<ScheduleRow>,
+    },
+    Bot {
+        bot: Box<BotRow>,
+    },
 }
 
 impl Serialize for RowDetail {
@@ -811,6 +880,12 @@ impl Serialize for RowDetail {
             Self::NavGroup(group) => RowDetailWireRef::NavGroup { group },
             Self::NavSession(session) => RowDetailWireRef::NavSession { session },
             Self::NavLocate(locate) => RowDetailWireRef::NavLocate { locate },
+            Self::RuntimeState(state) => RowDetailWireRef::RuntimeState { state },
+            Self::Interaction(interaction) => RowDetailWireRef::Interaction { interaction },
+            Self::WorkspaceCatalog(entry) => RowDetailWireRef::WorkspaceCatalog { entry },
+            Self::MachineFlock(entry) => RowDetailWireRef::MachineFlock { entry },
+            Self::Schedule(schedule) => RowDetailWireRef::Schedule { schedule },
+            Self::Bot(bot) => RowDetailWireRef::Bot { bot },
         };
         wire.serialize(serializer)
     }
@@ -861,6 +936,12 @@ impl<'de> Deserialize<'de> for RowDetail {
             RowDetailWire::NavGroup { group } => Self::NavGroup(group),
             RowDetailWire::NavSession { session } => Self::NavSession(session),
             RowDetailWire::NavLocate { locate } => Self::NavLocate(locate),
+            RowDetailWire::RuntimeState { state } => Self::RuntimeState(state),
+            RowDetailWire::Interaction { interaction } => Self::Interaction(interaction),
+            RowDetailWire::WorkspaceCatalog { entry } => Self::WorkspaceCatalog(entry),
+            RowDetailWire::MachineFlock { entry } => Self::MachineFlock(entry),
+            RowDetailWire::Schedule { schedule } => Self::Schedule(schedule),
+            RowDetailWire::Bot { bot } => Self::Bot(bot),
         })
     }
 }
@@ -1656,6 +1737,34 @@ impl Query {
                 part.validate()?;
                 matches!(part.as_ref(), NavigationPart::Locate { .. })
                     && (window.rows != 1 || window.at != Position::Tail)
+            }
+            Query::RuntimeState { workspace_id } => {
+                valid_id(&workspace_id.0)?;
+                window.rows != 1 || window.at != Position::Tail
+            }
+            Query::Interactions {
+                workspace_id,
+                session_id,
+            } => {
+                valid_id(&workspace_id.0)?;
+                valid_id(&session_id.0)?;
+                false
+            }
+            Query::WorkspaceCatalog { workspace_id }
+            | Query::Schedules { workspace_id }
+            | Query::Bots { workspace_id } => {
+                valid_id(&workspace_id.0)?;
+                false
+            }
+            Query::MachineFlock {
+                workspace_id,
+                machine_id,
+                families,
+            } => {
+                valid_id(&workspace_id.0)?;
+                valid_id(&machine_id.0)?;
+                validate_machine_flock_families(families.as_deref())?;
+                false
             }
         };
         let invalid_position = match &window.at {

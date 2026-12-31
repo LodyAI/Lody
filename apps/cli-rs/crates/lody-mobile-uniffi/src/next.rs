@@ -202,6 +202,12 @@ impl From<RowDetail> for MobileNextDetail {
             | RowDetail::NavGroup(_)
             | RowDetail::NavSession(_)
             | RowDetail::NavLocate(_)
+            | RowDetail::RuntimeState(_)
+            | RowDetail::Interaction(_)
+            | RowDetail::WorkspaceCatalog(_)
+            | RowDetail::MachineFlock(_)
+            | RowDetail::Schedule(_)
+            | RowDetail::Bot(_)
             | RowDetail::Session {
                 read_only: true, ..
             } => Self::Unavailable,

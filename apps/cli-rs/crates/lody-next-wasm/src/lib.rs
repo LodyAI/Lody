@@ -207,7 +207,7 @@ impl Client {
                 Effect::Refresh { watch_id: id, call } => {
                     watch_id = Some(id.0);
                     outcome.watch_id = Some(id.0);
-                    outcome.refresh = Some(call);
+                    outcome.refresh = Some(*call);
                     None
                 }
                 Effect::Applied { ack, .. } => {

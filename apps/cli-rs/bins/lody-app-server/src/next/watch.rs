@@ -375,10 +375,17 @@ impl Task<'_> {
         verify.reset();
         verify.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let target = match &self.request.query {
-            Query::Session { session_id, .. } | Query::History { session_id, .. } => {
-                Some(session_id.0.clone())
-            }
-            Query::Sessions { .. } | Query::Badge { .. } | Query::Navigation { .. } => None,
+            Query::Session { session_id, .. }
+            | Query::History { session_id, .. }
+            | Query::Interactions { session_id, .. } => Some(session_id.0.clone()),
+            Query::Sessions { .. }
+            | Query::Badge { .. }
+            | Query::Navigation { .. }
+            | Query::RuntimeState { .. }
+            | Query::WorkspaceCatalog { .. }
+            | Query::MachineFlock { .. }
+            | Query::Schedules { .. }
+            | Query::Bots { .. } => None,
         };
         let target_ref = target.as_deref();
         loop {

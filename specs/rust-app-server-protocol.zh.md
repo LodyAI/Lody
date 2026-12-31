@@ -244,13 +244,14 @@ R -->|单独授权| A[执行机]
 | 文档 | 按需打开、范围与选区编辑、保存、同步、索引与释放 | [§7](#7-文档与同步) |
 | 发送准备 | 针对已挂接工作区范围的 `attachment/stage`（`begin`、`chunk`、`status`、`list`、`original`；业务通道）和 `attachment/cancel`（控制通道，返回 `{ canceled }`） | [§8.2](#82-发送和附件) |
 | 执行与委派 | 打断后发送、插话、批量委派、收件箱交付与续跑 | [§8.6](#86-停止插话应答与委派) |
-| 会话管理 | 负责人、命名、分组、归档、恢复、删除和批量选择 | [§9.4](#94-侧栏归档与删除) |
+| 会话管理 | `session/create`、`session/rename`、`session/setArchived`、`session/setPinned`、`session/delete`、`session/batch`、`session/createTab`、`session/newChild`；负责人、命名、分组、归档、恢复、删除和批量选择 | [§9.4](#94-侧栏归档与删除) |
+| 导航排序 | `navigation/moveSession`、`navigation/moveSection`（支持可选布局版本 CAS 的会话跨组移动与固定分区重排） | [§9.4](#94-侧栏归档与删除) |
 | 草稿 | `draft/save` 与 `draft/clear`（按连接隔离的版本化草稿存储）；按身份和入口编辑、恢复、清除与消费 | [§10.3](#103-草稿的生命周期) |
-| 执行配置 | 授权交互、模型刷新、MCP、Role、快捷提示与提供方专有操作 | [§10.4](#104-提供方mcp-与-role) |
+| 执行配置 | `settings/change`、`provider/install`、`provider/probe`、`provider/authenticate`、`catalog/create`、`catalog/update`、`catalog/delete`、`agent/rename`、`agent/delete`、`agent/selectSessionModel`；授权交互、模型刷新、MCP、Role、快捷提示与提供方专有操作 | [§10.4](#104-提供方mcp-与-role) |
 | 账号与服务 | 资料、凭据、GitHub、支付、用量、诊断与反馈 | [§10.5](#105-账号账单与诊断) |
-| 机器与项目 | 机器生命周期、项目目录、仓库、工作树、PR/MR 与冲突处理 | [§11.1](#111-机器项目与代码托管) |
+| 机器与项目 | `project/add`、`project/remove`、`project/archive`、`project/enable`、`project/stop`；机器生命周期、项目目录、仓库、工作树、PR/MR 与冲突处理 | [§11.1](#111-机器项目与代码托管) |
 | 专用通道 | 终端、隧道、网页标注、设备预览和控制 | [§11.2](#112-终端网页和设备预览) |
-| 后台工作 | 定时消息、暂停、恢复、取消与逐项清理 | [§11.3](#113-日程与自动化) |
+| 后台工作 | `schedule/save`、`schedule/run`、`automation/configure`、`automation/cancel`（控制通道）；定时消息、暂停、恢复、取消与逐项清理 | [§11.3](#113-日程与自动化) |
 | 收件箱与 Bot | 提醒、卡片、Bot 请求、触发器、渠道、记忆与迁移 | [§11.4](#114-收件箱bot-与记忆) |
 | 系统通知 | 受信宿主接收推送，交个人服务核对收件人、有效期与摘要 | [§12.1](#121-可见状态与推送) |
 | 系统分享 | 接收外部内容，交付链接、图片或静态副本 | [§12.2](#122-接收与发布分享) |

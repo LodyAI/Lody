@@ -79,6 +79,37 @@ pub const METHOD_VIEW_CHANGED: &str = "view/changed";
 pub const METHOD_VIEW_ACK: &str = "view/ack";
 pub const METHOD_SCOPE_INVALIDATED: &str = "scope/invalidated";
 
+/// Canonical Phase 3E domain mutation methods (`specs/rust-app-server-protocol.md` §3.5).
+pub const METHOD_SESSION_CREATE: &str = "session/create";
+pub const METHOD_SESSION_RENAME: &str = "session/rename";
+pub const METHOD_SESSION_SET_ARCHIVED: &str = "session/setArchived";
+pub const METHOD_SESSION_SET_PINNED: &str = "session/setPinned";
+pub const METHOD_SESSION_DELETE: &str = "session/delete";
+pub const METHOD_SESSION_BATCH: &str = "session/batch";
+pub const METHOD_SESSION_CREATE_TAB: &str = "session/createTab";
+pub const METHOD_SESSION_NEW_CHILD: &str = "session/newChild";
+pub const METHOD_NAVIGATION_MOVE_SESSION: &str = "navigation/moveSession";
+pub const METHOD_NAVIGATION_MOVE_SECTION: &str = "navigation/moveSection";
+pub const METHOD_SETTINGS_CHANGE: &str = "settings/change";
+pub const METHOD_SCHEDULE_SAVE: &str = "schedule/save";
+pub const METHOD_SCHEDULE_RUN: &str = "schedule/run";
+pub const METHOD_AUTOMATION_CONFIGURE: &str = "automation/configure";
+pub const METHOD_AUTOMATION_CANCEL: &str = "automation/cancel";
+pub const METHOD_PROVIDER_INSTALL: &str = "provider/install";
+pub const METHOD_PROVIDER_PROBE: &str = "provider/probe";
+pub const METHOD_PROVIDER_AUTHENTICATE: &str = "provider/authenticate";
+pub const METHOD_CATALOG_CREATE: &str = "catalog/create";
+pub const METHOD_CATALOG_UPDATE: &str = "catalog/update";
+pub const METHOD_CATALOG_DELETE: &str = "catalog/delete";
+pub const METHOD_PROJECT_ADD: &str = "project/add";
+pub const METHOD_PROJECT_REMOVE: &str = "project/remove";
+pub const METHOD_PROJECT_ARCHIVE: &str = "project/archive";
+pub const METHOD_PROJECT_ENABLE: &str = "project/enable";
+pub const METHOD_PROJECT_STOP: &str = "project/stop";
+pub const METHOD_AGENT_RENAME: &str = "agent/rename";
+pub const METHOD_AGENT_DELETE: &str = "agent/delete";
+pub const METHOD_AGENT_SELECT_SESSION_MODEL: &str = "agent/selectSessionModel";
+
 /// Returns `true` when `method` is one of the canonical `UiClient` wire methods.
 pub fn is_canonical_ui_method(method: &str) -> bool {
     matches!(
@@ -105,6 +136,35 @@ pub fn is_canonical_ui_method(method: &str) -> bool {
             | METHOD_VIEW_CHANGED
             | METHOD_VIEW_ACK
             | METHOD_SCOPE_INVALIDATED
+            | METHOD_SESSION_CREATE
+            | METHOD_SESSION_RENAME
+            | METHOD_SESSION_SET_ARCHIVED
+            | METHOD_SESSION_SET_PINNED
+            | METHOD_SESSION_DELETE
+            | METHOD_SESSION_BATCH
+            | METHOD_SESSION_CREATE_TAB
+            | METHOD_SESSION_NEW_CHILD
+            | METHOD_NAVIGATION_MOVE_SESSION
+            | METHOD_NAVIGATION_MOVE_SECTION
+            | METHOD_SETTINGS_CHANGE
+            | METHOD_SCHEDULE_SAVE
+            | METHOD_SCHEDULE_RUN
+            | METHOD_AUTOMATION_CONFIGURE
+            | METHOD_AUTOMATION_CANCEL
+            | METHOD_PROVIDER_INSTALL
+            | METHOD_PROVIDER_PROBE
+            | METHOD_PROVIDER_AUTHENTICATE
+            | METHOD_CATALOG_CREATE
+            | METHOD_CATALOG_UPDATE
+            | METHOD_CATALOG_DELETE
+            | METHOD_PROJECT_ADD
+            | METHOD_PROJECT_REMOVE
+            | METHOD_PROJECT_ARCHIVE
+            | METHOD_PROJECT_ENABLE
+            | METHOD_PROJECT_STOP
+            | METHOD_AGENT_RENAME
+            | METHOD_AGENT_DELETE
+            | METHOD_AGENT_SELECT_SESSION_MODEL
     )
 }
 
@@ -118,6 +178,7 @@ pub fn is_canonical_ui_control_method(method: &str) -> bool {
             | METHOD_TURN_STOP
             | METHOD_ATTACHMENT_CANCEL
             | METHOD_INPUT_ABANDON
+            | METHOD_AUTOMATION_CANCEL
             | METHOD_VIEW_ACK
     )
 }
@@ -661,6 +722,238 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "Invalidation",
         result_type: None,
         summary: "Server->UiClient priority control notice clearing an invalidated scope.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_CREATE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionCreateParams",
+        result_type: Some("SessionCreateResult"),
+        summary: "Create a new session in the authorized workspace.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_RENAME,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionRenameParams",
+        result_type: Some("SessionRenameResult"),
+        summary: "Rename an existing session.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_SET_ARCHIVED,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionSetArchivedParams",
+        result_type: Some("SessionSetArchivedResult"),
+        summary: "Archive or unarchive a session.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_SET_PINNED,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionSetPinnedParams",
+        result_type: Some("SessionSetPinnedResult"),
+        summary: "Pin or unpin a session, optionally into a pin section.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_DELETE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionDeleteParams",
+        result_type: Some("SessionDeleteResult"),
+        summary: "Delete a session from the authorized workspace.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_BATCH,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionBatchParams",
+        result_type: Some("SessionBatchResult"),
+        summary: "Apply a bounded batch mutation across explicit session IDs.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_CREATE_TAB,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionCreateTabParams",
+        result_type: Some("SessionCreateTabResult"),
+        summary: "Create a direct tab session attached to a parent session.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_NEW_CHILD,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionNewChildParams",
+        result_type: Some("SessionNewChildResult"),
+        summary: "Create a child session under an existing parent session.",
+    },
+    MethodDescriptor {
+        method: METHOD_NAVIGATION_MOVE_SESSION,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "NavigationMoveSessionParams",
+        result_type: Some("NavigationMoveSessionResult"),
+        summary: "Move or reorder a session within navigation groups.",
+    },
+    MethodDescriptor {
+        method: METHOD_NAVIGATION_MOVE_SECTION,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "NavigationMoveSectionParams",
+        result_type: Some("NavigationMoveSectionResult"),
+        summary: "Reorder a navigation pin section.",
+    },
+    MethodDescriptor {
+        method: METHOD_SETTINGS_CHANGE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SettingsChangeParams",
+        result_type: Some("SettingsChangeResult"),
+        summary: "Apply versioned settings updates for an authorized owner and target.",
+    },
+    MethodDescriptor {
+        method: METHOD_SCHEDULE_SAVE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "ScheduleSaveParams",
+        result_type: Some("ScheduleSaveResult"),
+        summary: "Create or update a scheduled task definition with CAS protection.",
+    },
+    MethodDescriptor {
+        method: METHOD_SCHEDULE_RUN,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "ScheduleRunParams",
+        result_type: Some("ScheduleRunResult"),
+        summary: "Trigger an immediate manual run for an existing schedule.",
+    },
+    MethodDescriptor {
+        method: METHOD_AUTOMATION_CONFIGURE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "AutomationConfigureParams",
+        result_type: Some("AutomationConfigureResult"),
+        summary: "Configure an automation option for a session or tab.",
+    },
+    MethodDescriptor {
+        method: METHOD_AUTOMATION_CANCEL,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "AutomationCancelParams",
+        result_type: Some("AutomationCancelResult"),
+        summary: "Cancel an active automation wait without pausing unrelated work.",
+    },
+    MethodDescriptor {
+        method: METHOD_PROVIDER_INSTALL,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "ProviderInstallParams",
+        result_type: Some("ProviderInstallResult"),
+        summary: "Start or track installation/upgrade of a provider runtime on a machine.",
+    },
+    MethodDescriptor {
+        method: METHOD_PROVIDER_PROBE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "ProviderProbeParams",
+        result_type: Some("ProviderProbeResult"),
+        summary: "Probe capabilities of a saved provider configuration.",
+    },
+    MethodDescriptor {
+        method: METHOD_PROVIDER_AUTHENTICATE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "ProviderAuthenticateParams",
+        result_type: Some("ProviderAuthenticateResult"),
+        summary: "Initiate a provider authentication flow on a machine.",
+    },
+    MethodDescriptor {
+        method: METHOD_CATALOG_CREATE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "CatalogCreateParams",
+        result_type: Some("CatalogCreateResult"),
+        summary: "Create a workspace catalog entry.",
+    },
+    MethodDescriptor {
+        method: METHOD_CATALOG_UPDATE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "CatalogUpdateParams",
+        result_type: Some("CatalogUpdateResult"),
+        summary: "Update a workspace catalog entry with hex64 version CAS.",
+    },
+    MethodDescriptor {
+        method: METHOD_CATALOG_DELETE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "CatalogDeleteParams",
+        result_type: Some("CatalogDeleteResult"),
+        summary: "Delete a workspace catalog entry with hex64 version CAS.",
+    },
+    MethodDescriptor {
+        method: METHOD_PROJECT_ADD,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "ProjectAddParams",
+        result_type: Some("ProjectAddResult"),
+        summary: "Register a local project on a machine.",
+    },
+    MethodDescriptor {
+        method: METHOD_PROJECT_REMOVE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "ProjectRemoveParams",
+        result_type: Some("ProjectRemoveResult"),
+        summary: "Remove a local project from a machine.",
+    },
+    MethodDescriptor {
+        method: METHOD_PROJECT_ARCHIVE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "ProjectArchiveParams",
+        result_type: Some("ProjectArchiveResult"),
+        summary: "Archive or unarchive a local project.",
+    },
+    MethodDescriptor {
+        method: METHOD_PROJECT_ENABLE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "ProjectEnableParams",
+        result_type: Some("ProjectEnableResult"),
+        summary: "Enable or disable a local project.",
+    },
+    MethodDescriptor {
+        method: METHOD_PROJECT_STOP,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "ProjectStopParams",
+        result_type: Some("ProjectStopResult"),
+        summary: "Stop active background work associated with a local project.",
+    },
+    MethodDescriptor {
+        method: METHOD_AGENT_RENAME,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "AgentRenameParams",
+        result_type: Some("AgentRenameResult"),
+        summary: "Rename an agent configuration on a machine.",
+    },
+    MethodDescriptor {
+        method: METHOD_AGENT_DELETE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "AgentDeleteParams",
+        result_type: Some("AgentDeleteResult"),
+        summary: "Delete an agent configuration on a machine.",
+    },
+    MethodDescriptor {
+        method: METHOD_AGENT_SELECT_SESSION_MODEL,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "AgentSelectSessionModelParams",
+        result_type: Some("AgentSelectSessionModelResult"),
+        summary: "Update the allowlisted agent/model selection for a session.",
     },
 ];
 

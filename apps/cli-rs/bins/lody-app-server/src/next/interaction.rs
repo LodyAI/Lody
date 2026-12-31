@@ -15,7 +15,7 @@ use lody_app_protocol::commands::{
     InteractionAnswer, InteractionRespondOutcome, InteractionRespondParams,
     InteractionRespondResult,
 };
-use lody_app_protocol::next::{Error, SessionId};
+use lody_app_protocol::next::{Error, InteractionRow, SessionId};
 #[cfg(test)]
 use lody_runtime::MAX_PERM_TITLE_BYTES;
 use serde::Deserialize;
@@ -130,30 +130,45 @@ impl super::Connection {
 }
 
 impl Host {
+    async fn list_interactions_sanitized(&self, sid: &SessionId) -> Result<Value, Error> {
+        let runtime = self.server.agent_subsystem.active_runtime().ok_or(Error::Busy)?;
+        let caller = self.caller();
+        let (owner, session, rt) = (self.owner.clone(), sid.clone(), Arc::clone(&runtime));
+        let page = tokio::task::spawn_blocking(move || {
+            rt.local_roost_pending_permissions(&caller, &owner.machine, &owner.ws, &session)
+        })
+        .await
+        .map_err(|_| Error::Unconfirmed)?
+        .map_err(port)?;
+        self.verify().await?;
+        self.session(sid)?;
+        if self.server.agent_subsystem.active_runtime().is_none_or(|c| !Arc::ptr_eq(&runtime, &c)) {
+            return Err(Error::Busy);
+        }
+        sanitize_interaction_list(page, &sid.0, Some((&self.connection_id, self.scope)))
+    }
+
+    pub(super) async fn list_interactions_canonical(&self, sid: &SessionId) -> Result<Vec<InteractionRow>, Error> {
+        if !valid_id(&sid.0) {
+            return Err(Error::InvalidRequest);
+        }
+        if lody_app::local_roost::archived(&self.session(sid)?) {
+            return Ok(Vec::new());
+        }
+        let sanitized = self.list_interactions_sanitized(sid).await?;
+        InteractionRow::list_from_sanitized(&sanitized)
+    }
+
     pub(super) async fn interaction(&self, request: Value) -> Result<Value, Error> {
         let Request { session_id: sid, op } = parse(request)?;
         if !valid_id(&sid.0) || lody_app::local_roost::archived(&self.session(&sid)?) {
             return Err(Error::InvalidRequest);
         }
-        let runtime = self.server.agent_subsystem.active_runtime().ok_or(Error::Busy)?;
-        let caller = self.caller();
         match op {
-            Op::List {} => {
-                let (owner, session, rt) = (self.owner.clone(), sid.clone(), Arc::clone(&runtime));
-                let page = tokio::task::spawn_blocking(move || {
-                    rt.local_roost_pending_permissions(&caller, &owner.machine, &owner.ws, &session)
-                })
-                .await
-                .map_err(|_| Error::Unconfirmed)?
-                .map_err(port)?;
-                self.verify().await?;
-                self.session(&sid)?;
-                if self.server.agent_subsystem.active_runtime().is_none_or(|c| !Arc::ptr_eq(&runtime, &c)) {
-                    return Err(Error::Busy);
-                }
-                wire(sanitize_interaction_list(page, &sid.0, Some((&self.connection_id, self.scope)))?)
-            }
+            Op::List {} => wire(self.list_interactions_sanitized(&sid).await?),
             Op::Reply { request_id, tool_call_id, user_turn_id, assistant_id, generation, cancelled, selected_option_id, notes } => {
+                let runtime = self.server.agent_subsystem.active_runtime().ok_or(Error::Busy)?;
+                let caller = self.caller();
                 let validated = validate_reply(ReplyInput {
                     request_id, tool_call_id, user_turn_id, assistant_id, generation, cancelled, selected_option_id, notes,
                 })?;
