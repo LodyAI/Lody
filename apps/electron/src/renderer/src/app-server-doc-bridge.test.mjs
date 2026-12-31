@@ -6,6 +6,8 @@ import {
   METHOD_ATTACHMENT_CANCEL,
   METHOD_ATTACHMENT_STAGE,
   METHOD_CLIENT_EXECUTE,
+  METHOD_DOC_CLOSE,
+  METHOD_DOC_OPEN,
   METHOD_INPUT_SUBMIT,
   METHOD_TURN_STOP,
   METHOD_VIEW_READ,
@@ -1922,9 +1924,40 @@ void test('initRendererAppServerBridge exposes canonicalCloudTransport, routes w
   assert.ok(session)
   assert.equal(session.canonicalProvider, null)
   assert.ok(session.canonicalCloudTransport)
+  assert.ok(session.canonicalDocTransport)
+
+  const docCalls = []
+  port2.on('message', ({ data }) => {
+    if (!data || data.type !== 'rpc-request') return
+    if (data.method === METHOD_DOC_OPEN) {
+      docCalls.push({ method: data.method, params: data.params })
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { handle: 'doc-h-1' } })
+    } else if (data.method === METHOD_DOC_CLOSE) {
+      docCalls.push({ method: data.method, params: data.params })
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: null })
+    }
+  })
 
   session.client.attachPort(port1)
   announceReady(port2)
+
+  const openedDoc = await session.canonicalDocTransport.open({
+    workspaceId: 'lw_doc_1',
+    binding: 'dailyOutline',
+    date: '2026-12-31'
+  })
+  assert.deepEqual(openedDoc, { handle: 'doc-h-1' })
+  await session.canonicalDocTransport.close({ workspaceId: 'lw_doc_1', handle: 'doc-h-1' })
+  assert.deepEqual(docCalls, [
+    {
+      method: METHOD_DOC_OPEN,
+      params: { workspaceId: 'lw_doc_1', binding: 'dailyOutline', date: '2026-12-31' }
+    },
+    {
+      method: METHOD_DOC_CLOSE,
+      params: { workspaceId: 'lw_doc_1', handle: 'doc-h-1' }
+    }
+  ])
 
   const selected = await session.canonicalCloudTransport.workspaceSelect({
     workspaceId: 'ws-cloud-1'
@@ -1957,6 +1990,15 @@ void test('initRendererAppServerBridge exposes canonicalCloudTransport, routes w
     (err) => err && err.code === 'closed'
   )
   assert.equal(selectCalls.length, callsBeforePostDispose)
+  await assert.rejects(
+    () =>
+      session.canonicalDocTransport.open({
+        workspaceId: 'lw_doc_after',
+        binding: 'dailyOutline',
+        date: '2026-12-31'
+      }),
+    (err) => err && err.code === 'closed'
+  )
 })
 
 void test('createCanonicalWorkspaceClientRegistry honors supportsWorkspace gate for local vs cloud workspaces', () => {

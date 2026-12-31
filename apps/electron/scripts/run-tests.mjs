@@ -85,6 +85,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/renderer/src/app-server-bridge-client.test.mjs',
       'src/renderer/src/app-server-canonical-client.test.mjs',
       'src/renderer/src/app-server-canonical-cloud.test.mjs',
+      'src/renderer/src/app-server-canonical-doc.test.mjs',
       'src/renderer/src/app-server-doc-bridge.test.mjs',
       'src/renderer/src/app-server-recovery-banner.test.mjs',
       'src/renderer/src/app-server-wasm-loader.test.mjs',
@@ -182,6 +183,7 @@ export const ELECTRON_TEST_GROUPS = [
     ],
     files: [
       'scripts/app-server-packaging.test.mjs',
+      'scripts/build-next-wasm.test.mjs',
       'scripts/cli-native-deps.test.mjs',
       'scripts/rust-cli-packaging.test.mjs'
     ]

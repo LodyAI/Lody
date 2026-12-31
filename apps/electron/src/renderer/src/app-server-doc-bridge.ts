@@ -9,9 +9,11 @@ import type {
   CanonicalWorkspaceTransportProvider
 } from '@lody/components/providers/canonical-app-server-registry'
 import type { CanonicalCloudTransport } from '@lody/components/providers/canonical-cloud-registry'
+import type { CanonicalDocTransport } from '@lody/components/providers/canonical-doc-registry'
 import type { CanonicalHistoryTransport } from '@lody/components/providers/canonical-next-history-reader'
 import { AppServerBridgeClient, type BridgeNotificationEvent } from './app-server-bridge-client'
 import { createCanonicalCloudTransport } from './app-server-canonical-cloud'
+import { createCanonicalDocTransport } from './app-server-canonical-doc'
 import {
   CanonicalClientError,
   createCanonicalWorkspaceClient,
@@ -1471,6 +1473,7 @@ export interface RendererAppServerSession {
   readonly router: RendererIpcFallback
   readonly canonicalProvider: CanonicalWorkspaceTransportProvider | null
   readonly canonicalCloudTransport: CanonicalCloudTransport
+  readonly canonicalDocTransport: CanonicalDocTransport
   dispose(): void
 }
 
@@ -1584,12 +1587,17 @@ export async function initRendererAppServerBridge(
     bridge: client,
     isDisposed: () => disposed
   })
+  const canonicalDocTransport = createCanonicalDocTransport({
+    bridge: client,
+    isDisposed: () => disposed
+  })
 
   const session: RendererAppServerSession = {
     client,
     router,
     canonicalProvider: canonicalRegistry?.provider ?? null,
     canonicalCloudTransport,
+    canonicalDocTransport,
     dispose: () => {
       disposed = true
       if (retryTimer !== null) {
