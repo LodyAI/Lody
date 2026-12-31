@@ -1026,11 +1026,7 @@ pub(crate) async fn prepare_agent_switch_handover(
     let from_cfg_id = meta.agent_config_id.clone();
 
     let (entries, from_agent_name) = tokio::task::spawn_blocking(move || -> PortResult<_> {
-        let entries = if is_roost {
-            dp.roost_read_raw_entries(&ws, &sid)?
-        } else {
-            dp.read_loro_session_history_entries(&ws, &sid)?
-        };
+        let entries = dp.read_history_entries(&ws, &sid, is_roost)?;
         let from_name = from_cfg_id
             .as_deref()
             .map(str::trim)

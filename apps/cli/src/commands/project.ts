@@ -4,6 +4,8 @@ import path from 'node:path';
 import inquirer from 'inquirer';
 import chalk from 'chalk';
 import {
+  LOCAL_PROJECT_NAME_MAX_LENGTH,
+  normalizeLocalProjectName,
   type LocalProjectControlRequest,
   type LocalProjectControlResponse,
   type LocalProjectId,
@@ -31,6 +33,12 @@ type CommonOptions = {
 };
 
 type AddProjectOptions = CommonOptions & {
+  name?: string;
+  workspace?: string;
+  allWorkspaces?: boolean;
+};
+
+type RenameProjectOptions = CommonOptions & {
   workspace?: string;
   allWorkspaces?: boolean;
 };
@@ -99,15 +107,27 @@ function printProjectControlError(
 function buildAddProjectRequest(
   machineId: MachineId,
   rootPath: string,
-  options: { workspace?: string; allWorkspaces?: boolean }
+  options: { workspace?: string; allWorkspaces?: boolean; name?: string }
 ): LocalProjectControlRequest {
   return {
     type: 'local-project/add',
     machineId,
     rootPath,
+    ...(options.name ? { name: options.name } : {}),
     ...(options.workspace ? { workspace: options.workspace } : {}),
     ...(options.allWorkspaces ? { allWorkspaces: true } : {}),
   };
+}
+
+function parseProjectNameOrExit(raw: string): string {
+  const name = normalizeLocalProjectName(raw);
+  if (name && name.length <= LOCAL_PROJECT_NAME_MAX_LENGTH) return name;
+  getLogger('project').error(
+    name
+      ? `Project name must be at most ${LOCAL_PROJECT_NAME_MAX_LENGTH} characters`
+      : 'Project name cannot be empty'
+  );
+  process.exit(1);
 }
 
 function collectSelectableProjects(
@@ -199,6 +219,7 @@ async function promptDeleteProjectsSelection(
 const projectAddCommand = new Command('add')
   .description('Add a local project directory')
   .argument('[path]', 'Local project directory path', '.')
+  .option('--name <name>', 'Display name; defaults to the folder name')
   .option('--workspace <selector>', 'Target workspace id, slug, or name')
   .option('--all-workspaces', 'Apply to all active workspaces')
   .option('--json', 'Output machine-readable JSON')
@@ -212,6 +233,7 @@ const projectAddCommand = new Command('add')
       process.exit(1);
     }
 
+    const name = options.name === undefined ? undefined : parseProjectNameOrExit(options.name);
     const machineId = await resolveProjectMachineIdOrExit(options.workspace);
     const rootPath = path.resolve(projectPath ?? '.');
 
@@ -219,6 +241,7 @@ const projectAddCommand = new Command('add')
       buildAddProjectRequest(machineId, rootPath, {
         workspace: options.workspace,
         allWorkspaces: options.allWorkspaces,
+        name,
       })
     );
 
@@ -237,7 +260,7 @@ const projectAddCommand = new Command('add')
           process.exit(1);
         }
         response = await sendLocalProjectControl(
-          buildAddProjectRequest(machineId, rootPath, { workspace: selectedWorkspace })
+          buildAddProjectRequest(machineId, rootPath, { workspace: selectedWorkspace, name })
         );
       }
     }
@@ -453,8 +476,112 @@ function renderProjectListResponse(
   );
 }
 
+/**
+ * The registrations a rename selector means: an id, a path, or a display name. The
+ * same folder may be registered in several workspaces, each under its own name.
+ */
+export function selectProjectsToRename(
+  projects: readonly SelectableProject[],
+  selector: string,
+  options: { workspace?: string; allWorkspaces?: boolean; cwd: string }
+): { ok: true; projects: SelectableProject[] } | { ok: false; message: string } {
+  const workspace = options.workspace?.trim().toLowerCase();
+  const scoped = workspace
+    ? projects.filter(
+        (project) =>
+          project.workspaceId.toLowerCase() === workspace ||
+          project.workspaceName.toLowerCase() === workspace
+      )
+    : projects;
+  const byId = scoped.filter((project) => project.localProjectId === selector);
+  const byName = scoped.filter((project) => project.name === selector);
+  const rootPath = path.resolve(options.cwd, selector);
+  const byPath = scoped.filter((project) => project.rootPath === rootPath);
+  const matches = [byId, byName, byPath].find((candidates) => candidates.length > 0) ?? [];
+  if (matches.length === 0) {
+    return { ok: false, message: `No local project matches "${selector}".` };
+  }
+  const describe = matches
+    .map((project) => `${project.workspaceName} · ${project.name} (${project.rootPath})`)
+    .join(', ');
+  if (new Set(matches.map((project) => project.localProjectId)).size > 1) {
+    return {
+      ok: false,
+      message: `"${selector}" matches several projects. Use a path instead: ${describe}`,
+    };
+  }
+  if (matches.length > 1 && !options.allWorkspaces) {
+    return {
+      ok: false,
+      message: `"${selector}" is in several workspaces. Pass --workspace or --all-workspaces: ${describe}`,
+    };
+  }
+  return { ok: true, projects: matches };
+}
+
+const projectRenameCommand = new Command('rename')
+  .description('Change the display name of a local project')
+  .argument('<project>', 'Project id, name, or directory path')
+  .argument('<name>', 'New display name; the folder itself is not renamed')
+  .option('--workspace <selector>', 'Workspace id or name')
+  .option('--all-workspaces', 'Rename it in every active workspace that has it')
+  .option('--json', 'Output machine-readable JSON')
+  .option('-d, --debug', 'enable debug output')
+  .action(async (selector: string, rawName: string, options: RenameProjectOptions) => {
+    setDebugIfEnabled(options);
+    const logger = getLogger('project');
+    if (options.workspace && options.allWorkspaces) {
+      logger.error('Cannot use --workspace together with --all-workspaces');
+      process.exit(1);
+    }
+    const name = parseProjectNameOrExit(rawName);
+    const machineId = await resolveProjectMachineIdOrExit(options.workspace);
+    const listResponse = await sendLocalProjectControl({ type: 'local-project/list', machineId });
+    if (!listResponse.ok || listResponse.type !== 'local-project/list') {
+      if (options.json) process.stdout.write(`${JSON.stringify(listResponse, null, 2)}\n`);
+      else if (!listResponse.ok) printProjectControlError('list projects', listResponse);
+      else logger.error(`Unexpected response type: ${listResponse.type}`);
+      process.exit(1);
+    }
+    const selected = selectProjectsToRename(collectSelectableProjects(listResponse), selector, {
+      workspace: options.workspace,
+      allWorkspaces: options.allWorkspaces,
+      cwd: process.cwd(),
+    });
+    if (!selected.ok) {
+      logger.error(selected.message);
+      process.exit(1);
+    }
+
+    const responses: LocalProjectControlResponse[] = [];
+    for (const project of selected.projects) {
+      responses.push(
+        await sendLocalProjectControl({
+          type: 'local-project/rename',
+          machineId,
+          workspaceId: project.workspaceId,
+          localProjectId: project.localProjectId,
+          name,
+        })
+      );
+    }
+    const failed = responses.filter(
+      (response): response is Extract<LocalProjectControlResponse, { ok: false }> => !response.ok
+    );
+    if (options.json) {
+      process.stdout.write(
+        `${JSON.stringify({ ok: failed.length === 0, results: responses }, null, 2)}\n`
+      );
+    } else {
+      for (const response of failed) printProjectControlError('rename project', response);
+      if (failed.length === 0) logger.success(`✅ Renamed local project: ${name}`);
+    }
+    if (failed.length > 0) process.exit(1);
+  });
+
 export const projectCommand = new Command('project')
   .description('Manage local projects')
   .addCommand(projectAddCommand)
   .addCommand(projectDeleteCommand)
-  .addCommand(projectListCommand);
+  .addCommand(projectListCommand)
+  .addCommand(projectRenameCommand);

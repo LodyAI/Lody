@@ -110,6 +110,12 @@ custom providers. An empty model selector overrides any legacy model array.
 The timestamp can predate a successful check that returned unchanged data.
 It describes the previous list even if the refresh replaced it with an empty one.
 
+In ordinary workspaces, Rust CLI 0.121.0 only probes built-in Agents over remote
+RPC. **Test command** saves the custom configuration before requesting the same
+probe as model refresh. When this CLI rejects the probe, both surfaces suggest
+using the TypeScript CLI on the target machine. The editor drops the Retry prompt
+and keeps **Test command** available for a fresh check after the switch.
+
 ## Built-in runtime status
 
 The Provider list shows the launchable version by the name and the download
@@ -149,6 +155,10 @@ profiles display a lightweight ToS compliance reminder.
 
 ## Lody Agent setup
 
+`LodyAgentSpotlightHost` introduces Lody Agent once to everyone who can use it and has
+not set it up, with no separate release switch: its gate is `lodyAgentFeatureEnabledAtom`
+alone. Its copy names no provider: which ones exist is the setup page's to show.
+
 The Harness keeps its existing onboarding visible before a Sorbet config is
 published. Provider rows and their login/API-key actions come from the selected
 machine's Sorbet Control authentication directory, including providers with no
@@ -180,7 +190,9 @@ saved credential marks local setup complete and enters Settings directly. Review
 retains its progressive check display, but completion also requires an online
 device, a published config, a readable connected provider and an available
 selected model. Optional MCP synchronization remains visible without blocking
-completion.
+completion. Once the first step meets the same conditions, its primary action is
+already **Open chat**; the later steps only tune defaults and stay reachable through
+**Adjust defaults**.
 
 **Open chat** opens the workspace composer (the new-chat sheet on narrow screens)
 without sending. An empty draft can use the configured machine and Agent once,
@@ -233,12 +245,6 @@ answer always wins; the rows are never merged with it.
 The Support tab patches only `harnessFeedback.enabled` in Sorbet Host settings on the
 selected machine. It defaults to off; ACP and TUI register `harness_feedback` when
 assembling a new Session, so changing it leaves existing tool lists intact.
-
-The Tools tab patches Sorbet's `tools` read/search/edit execution policy on the selected
-machine. Control replaces the whole `tools` object on update, so each control merges its
-change over the stored policy; omitted fields keep Sorbet's defaults. The running agent
-re-reads the policy before each new Session and Run. Machines below Host settings v5,
-which do not carry `tools` or accept `includeTools`, show these controls as unsupported.
 
 ### Session defaults
 
@@ -358,6 +364,15 @@ static. Motion follows the existing `isOnline` value and adds no presence pollin
 
 The [OnlineStatusMotion story](../../stories/DevicesDesktopLayout.stories.tsx)
 uses the real machine card with a controlled online/offline value for inspection.
+
+## Daemon updates on Intel Macs
+
+New releases have no Intel Mac build, and machine metadata carries only the OS.
+`useIntelMacMachines` asks each online Mac with a newer release for its platform
+through the read-only `machine/acp-binary-status`, which every installed daemon
+answers. The badge and update buttons appear only after a Mac answers that it is
+not Intel; a failed read is retried. The batch dialog lists an Intel Mac with its
+reason and never sends it a request. [Decision](../../../../../.agents/notes/implemented/process/2026-12-30-macos-intel-retirement.md).
 
 ## Restoring a daemon identity
 

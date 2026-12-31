@@ -73,6 +73,7 @@ import {
   getSessionIdFromRoomId,
   SESSION_DOC_PREFIX,
   AgentConfigId,
+  AutoRegisteredBuiltinAgentType,
   MachineId,
   ManagedBuiltinAgentType,
   SessionHistoryInput,
@@ -98,6 +99,7 @@ import {
   type SessionExternalHistoryCursorDocState,
   ACP_CAPABILITY_CACHE_VERSION,
   MessageQueueItem,
+  readMessageAuthor,
   type MessageQueueItemInput,
   SessionTitleSource,
   getAcpCapabilityCacheKey,
@@ -111,8 +113,8 @@ import {
   LEGACY_SESSION_HISTORY_BACKEND,
   getMachineFlockAcpCapabilities,
   getAcpConfigOptionsModelId,
+  classifyAcpCapabilityRegression,
   hasEmptyModelSelectOption,
-  isEmptyAcpCapabilityCatalog,
   getAcpConfigOptionStructureKey,
   writeAcpModelConfigOptionsToFlock,
   getMachineFlockProviderSetupCancellations,
@@ -548,6 +550,8 @@ export interface LoroDocumentManagerOptions {
         | 'stopRpc'
         | 'verifyEncryptedUserPrimary'
         | 'detachNativeEngine'
+        | 'status'
+        | 'readVerifiedMemberRole'
       >
     >;
   streamsTokens?: CloudStreamsTokenPort | null;
@@ -791,6 +795,8 @@ export class LoroDocumentManager {
         | 'stopRpc'
         | 'verifyEncryptedUserPrimary'
         | 'detachNativeEngine'
+        | 'status'
+        | 'readVerifiedMemberRole'
       >
     >;
   private readonly streamsTokens: CloudStreamsTokenPort | null;
@@ -1055,15 +1061,13 @@ export class LoroDocumentManager {
   }
 
   private startRoostCloudHistory(): void {
-    if (this.nativeRoost && this.encryptedWorkspace) return;
+    // Only the private session provider knows the pair and sharing policy.
+    const privateOnly = Boolean(this.nativeRoost && this.encryptedWorkspace);
     const machineId = this.roostCloudHistoryMachineId;
     const nativePlaintextRemoteReadOnly =
       Boolean(this.nativeRoost) && !this.encryptedWorkspace && Boolean(machineId);
     const commandRemoteReadOnly =
-      !this.nativeRoost &&
-      !machineId &&
-      this.encryptedCommandRoostRemoteReadEnabled &&
-      Boolean(this.encryptedWorkspace);
+      !machineId && this.encryptedCommandRoostRemoteReadEnabled && Boolean(this.encryptedWorkspace);
     const remoteReadOnly = nativePlaintextRemoteReadOnly || commandRemoteReadOnly;
     const config = this.remoteStreamsConfig;
     if (
@@ -1270,6 +1274,7 @@ export class LoroDocumentManager {
         webSocketEnabled: activeConfig.webSocketEnabled,
         auth: activeConfig.auth,
         isOwned: async (sessionId, signal) => {
+          if (privateOnly && !sessionId.startsWith('ps1_')) return false;
           const versionBefore = knownMetaVersion.get(sessionId) ?? 0;
           const meta = await metadata(sessionId, signal);
           if ((knownMetaVersion.get(sessionId) ?? 0) === versionBefore) {
@@ -1373,7 +1378,7 @@ export class LoroDocumentManager {
         }
       },
       {
-        query: { prefix: SESSION_DOC_PREFIX },
+        query: { prefix: privateOnly ? `${SESSION_DOC_PREFIX}ps1_` : SESSION_DOC_PREFIX },
         filter: {
           kinds: ['doc-metadata', 'doc-existence-changed'],
           metadataFields: [...trackedFields],
@@ -1469,7 +1474,7 @@ export class LoroDocumentManager {
     sessionId: SessionId,
     options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
   ): Promise<boolean> {
-    if (this.nativeRoost) {
+    if (this.hasNativeRoostHistory(sessionId)) {
       if (!this.encryptedWorkspace) {
         const record = await this.repo.getDocMeta(getSessionRoomId(sessionId));
         const sessionMeta = !isLoroRepoDocDeleted(record)
@@ -1925,8 +1930,20 @@ export class LoroDocumentManager {
     await this.nativeCloudWorkspaceAttach;
   }
 
-  hasNativeRoostHistory(): boolean {
-    return this.nativeRoost !== null;
+  hasNativeRoostHistory(sessionId?: SessionId): boolean {
+    return this.nativeRoost !== null && !this.usesPrivateSessionProvider(sessionId);
+  }
+
+  private usesPrivateSessionProvider(sessionId?: SessionId): boolean {
+    return Boolean(this.encryptedWorkspace && sessionId?.startsWith('ps1_'));
+  }
+
+  private sessionBackendFactory(sessionId: SessionId) {
+    return (
+      this.sessionHistoryFactory ??
+      (this.usesPrivateSessionProvider(sessionId) ? undefined : this.nativeRoost?.historyFactory) ??
+      this.ownerHistoryRouter
+    );
   }
 
   private expectsNativeRoostCloudSync(): boolean {
@@ -1976,6 +1993,8 @@ export class LoroDocumentManager {
     sessionId: SessionId,
     options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
   ): Promise<boolean> {
+    if (this.usesPrivateSessionProvider(sessionId))
+      return this.syncRoostCloudHistory(sessionId, options);
     if (!this.nativeRoost) return true;
     const adapter = await this.getNativeRoostAdapter();
     return await adapter.syncStream(getLoroSessionHistoryStreamId(this.workspaceId, sessionId), {
@@ -2196,6 +2215,23 @@ export class LoroDocumentManager {
     return this.encryptedWorkspace !== undefined;
   }
 
+  /** Encrypted workspaces: verified member role from the workspace's own member ledger. */
+  async getVerifiedEncryptedMemberRole(): Promise<'owner' | 'admin' | 'member' | 'guest' | null> {
+    const e2ee = this.encryptedWorkspace;
+    if (!e2ee) return null;
+    if (e2ee.readVerifiedMemberRole) {
+      return await e2ee.readVerifiedMemberRole();
+    }
+    if (!e2ee.status) return null;
+    try {
+      const status = await e2ee.status();
+      if (status.upgradeRequired !== null || !status.hasCurrentKey) return null;
+      return status.memberRole ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Exact-session read authority for the actual invoking human, with a fresh policy read. */
   async authorizeEncryptedSessionRead(
     target: Parameters<CliE2eeWorkspaceLegacy['authorizeSessionTarget']>[0]
@@ -2317,6 +2353,8 @@ export class LoroDocumentManager {
             | 'subscribeEpochReady'
             | 'stopRpc'
             | 'detachNativeEngine'
+            | 'status'
+            | 'readVerifiedMemberRole'
           >
         >;
       streamsTokens?: CloudStreamsTokenPort | null;
@@ -3893,7 +3931,7 @@ export class LoroDocumentManager {
         sessionId,
         (sessionDocId) => this.unloadDocRoom(sessionDocId),
         this.logger,
-        this.sessionHistoryFactory ?? this.nativeRoost?.historyFactory ?? this.ownerHistoryRouter,
+        this.sessionBackendFactory(sessionId),
         this.encryptedWorkspace?.repositoryDirectory,
         (localStreamId) => this.enqueueRoostCloudHistory(sessionId, false, localStreamId),
         (syncOptions) => this.syncRoostCloudHistory(sessionId, syncOptions),
@@ -3999,7 +4037,7 @@ export class LoroDocumentManager {
           sessionId,
           (snapshotDocId) => this.unloadDocRoom(snapshotDocId),
           this.logger,
-          this.sessionHistoryFactory ?? this.nativeRoost?.historyFactory ?? this.ownerHistoryRouter,
+          this.sessionBackendFactory(sessionId),
           this.encryptedWorkspace?.repositoryDirectory,
           undefined,
           undefined,
@@ -4017,6 +4055,7 @@ export class LoroDocumentManager {
         if (
           historyBackend === 'roost' &&
           this.nativeRoost &&
+          !this.usesPrivateSessionProvider(sessionId) &&
           !this.offline &&
           !this.isRemotePlaintextSessionMeta(sessionMeta) &&
           !this.cleaningUp &&
@@ -4096,7 +4135,7 @@ export class LoroDocumentManager {
             await this.unloadDocRoom(readDocId);
           },
           this.logger,
-          this.sessionHistoryFactory ?? this.nativeRoost?.historyFactory ?? this.ownerHistoryRouter,
+          this.sessionBackendFactory(sessionId),
           this.encryptedWorkspace?.repositoryDirectory,
           undefined,
           undefined,
@@ -4114,6 +4153,7 @@ export class LoroDocumentManager {
         if (
           historyBackend === 'roost' &&
           this.nativeRoost &&
+          !this.usesPrivateSessionProvider(sessionId) &&
           !this.offline &&
           !this.isRemotePlaintextSessionMeta(sessionMeta) &&
           options.remoteSyncTimeoutMs > 0 &&
@@ -4603,8 +4643,8 @@ export class LoroDocumentManager {
     );
   }
 
-  /** Managed builtin provider types the user removed on this machine, so they must not be auto-registered at startup. */
-  async getBuiltinAgentOptOuts(machineId: MachineId): Promise<Set<ManagedBuiltinAgentType>> {
+  /** Auto-registered builtin provider types the user removed on this machine, so they must not be auto-registered at startup. */
+  async getBuiltinAgentOptOuts(machineId: MachineId): Promise<Set<AutoRegisteredBuiltinAgentType>> {
     return await readMachineBuiltinAgentOptOuts(this.repo, this.workspaceId, machineId);
   }
 
@@ -5398,7 +5438,12 @@ export class LoroDocumentManager {
    * replica otherwise. Reads through it never open, adopt or arm the document.
    */
   async openIdleSessionReader(sessionId: SessionId) {
-    if (!this.nativeMeta || this.peekSessionDoc(sessionId)) return undefined;
+    if (
+      !this.nativeMeta ||
+      this.usesPrivateSessionProvider(sessionId) ||
+      this.peekSessionDoc(sessionId)
+    )
+      return undefined;
     const roomId = getSessionRoomId(sessionId);
     if (!isNativeSessionDocId(roomId)) return undefined;
     const record = await this.repo.getDocMeta(roomId);
@@ -6706,19 +6751,25 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     });
   }
 
-  async setLastMessageAt(timestamp?: number, options?: ComputeActivityWatermarkPatchOptions) {
+  async setLastMessageAt(
+    timestamp?: number,
+    options?:
+      | ComputeActivityWatermarkPatchOptions
+      | ((meta: Readonly<SessionMeta> | undefined) => ComputeActivityWatermarkPatchOptions)
+  ) {
     if (!this.mirror) throw new Error('SessionDocument not initialized');
-    const alertUser = options?.alertUser !== false;
     const next =
       typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : getServerNow();
     const parentSessionId = await this.activityWrites.enqueue(this.roomId, async () => {
       const current = await this.repo.getDocMeta(this.roomId);
       if (isLoroRepoDocDeleted(current)) return undefined;
       const meta = current?.meta as SessionMeta | undefined;
-      const patch = computeActivityWatermarkPatch(meta, next, {
-        alertUser,
-        settleIfLatest: options?.settleIfLatest,
-      });
+      // A metadata-dependent policy must see the same snapshot as the serialized write.
+      const patch = computeActivityWatermarkPatch(
+        meta,
+        next,
+        typeof options === 'function' ? options(meta) : options
+      );
       if (Object.keys(patch).length > 0) {
         await this.repo.upsertDocMeta(this.roomId, patch);
       }
@@ -7141,6 +7192,34 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     });
   }
 
+  /** Match the live row and delete it in one control-document mutation. */
+  withdrawUserDraft(input: {
+    queueItemId: string;
+    userTurnId: string;
+    userId: string;
+  }): 'withdrawn' | 'not_owner' | 'not_found' {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    let outcome: 'withdrawn' | 'not_owner' | 'not_found' = 'not_found';
+    this.mirror.setState((draft) => {
+      const queue = draft.mq;
+      if (!queue) return;
+      const index = queue.findIndex((item) => item.$cid === input.queueItemId);
+      const item = queue[index];
+      if (!item || item.userTurnId !== input.userTurnId) return;
+      const author = readMessageAuthor(item.author);
+      if (
+        item.userId !== input.userId ||
+        (item.author !== undefined && (author?.kind !== 'human' || author.userId !== input.userId))
+      ) {
+        outcome = 'not_owner';
+        return;
+      }
+      queue.splice(index, 1);
+      outcome = 'withdrawn';
+    });
+    return outcome;
+  }
+
   async removeMessageQueueItem(cid: string): Promise<void> {
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
@@ -7325,6 +7404,12 @@ export type AcpCapabilityWriteOptions = {
    * the reader stops waiting for a list that will never arrive.
    */
   authMethods?: AcpAuthMethodSummary[];
+  /**
+   * Explicit probe refresh: allow updated default `currentValue`s (for example
+   * after Provider `sessionDefaults` changed, or when replacing a row first
+   * seeded by a live session) even when the option structure is unchanged.
+   */
+  refreshConfigOptionDefaults?: boolean;
 };
 
 const serializeAcpCapabilityWithoutFetchTime = (entry: AcpCapabilityCacheEntry): string =>
@@ -7533,12 +7618,12 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     )[capabilityKey];
-    // An empty catalog from the same launch is a failed read (network blip, auth lag),
-    // not the agent's real catalog. Keep the usable entry and write nothing.
+    // An empty or model-less degraded catalog from the same launch is a failed read
+    // (network blip, auth lag), not the agent's real catalog. Keep the usable entry
+    // and write nothing.
     if (
       existing?.sourceVersion === sourceVersion &&
-      isEmptyAcpCapabilityCatalog(entry) &&
-      !isEmptyAcpCapabilityCatalog(existing)
+      classifyAcpCapabilityRegression(entry, existing) !== null
     ) {
       return existing;
     }
@@ -7577,9 +7662,13 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       sourceVersion,
       modelAnswers
     );
-    // Keep the probe/default selection when only a session's model, mode or
-    // effort changed. Capture the session's own per-model answer above first.
+    // Keep the probe/default selection when a created live session updates the
+    // capability row and only the session's model, mode or effort changed.
+    // Explicit probes (`refreshConfigOptionDefaults: true`) remain authoritative
+    // so updated Provider `sessionDefaults` or a clean probe after a
+    // session-seeded row refreshes `currentValue`.
     if (
+      !options.refreshConfigOptionDefaults &&
       existing?.sourceVersion === sourceVersion &&
       existing.configOptions &&
       entry.configOptions &&

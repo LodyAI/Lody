@@ -10,8 +10,11 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createDevBuildOptions, devBuildDirectory } from '../../cli/scripts/dev-build.mjs';
 import { type DaemonHandle, startDaemon, waitUntil } from './harness.mts';
+import { chat, control, openWorkspace } from './local-workspace-lib.mts';
 
 const input = createInterface({ input: process.stdin, terminal: false });
+// Created now, because lines that arrive without a reader are lost.
+const lines = input[Symbol.asyncIterator]();
 const controller = new AbortController();
 const stopped = new Promise<void>((resolve) =>
   input.once('close', () => {
@@ -127,13 +130,8 @@ async function setupNode(daemon: DaemonHandle, machineId: string, workspaceId: s
   );
   writeFileSync(join(home, 'project-id'), added.json.result.localProjectId);
 }
-try {
-  const { value: offer } = await input[Symbol.asyncIterator]().next();
-  assert.ok(offer && !controller.signal.aborted);
-  const { reference, workspaceId } = rustBin
-    ? await pairRust(rustBin, offer)
-    : await pairNode(buildDir!, offer);
-  const daemon = await startDaemon({
+const start = (pairedWorkspace?: string) =>
+  startDaemon({
     target: rustBin ? 'rust' : 'node',
     rustBin,
     platform: 'cloud',
@@ -141,7 +139,7 @@ try {
     homeDir: home,
     dataDir,
     nodeEntry: join(devBuildDirectory, 'index.js'),
-    pairedWorkspace: reference,
+    pairedWorkspace,
     extraEnv: {
       ...(rustBin ? { ...rustEnv, LODY_SCRIPTED_ACP_BIN: process.env.LODY_SCRIPTED_ACP_BIN! } : {}),
       LODY_NATIVE_E2EE: '1',
@@ -154,11 +152,52 @@ try {
       LODY_LORO_STREAMS_BASE_URL: process.env.LODY_LORO_STREAMS_BASE_URL!,
     },
   });
+/** Gate 6 of specs/local-workspaces.zh.md: the machine was used without the cloud before. */
+async function useLocally(prompt: string) {
+  const daemon = await start();
+  try {
+    const directory = join(home, 'My notes');
+    const { workspaceId } = await control(daemon, { type: 'create', directory, name: 'My notes' });
+    const local = await openWorkspace(daemon, workspaceId);
+    const sessions: string[] = [];
+    for (const backend of ['loro', 'roost'] as const)
+      sessions.push(await chat(local, backend, prompt));
+    return { workspaceId, sessions };
+  } finally {
+    await daemon.stop({ preserveTmp: true });
+  }
+}
+async function moveToCloud(
+  daemon: DaemonHandle,
+  { workspaceId, sessions }: Awaited<ReturnType<typeof useLocally>>,
+  targetWorkspaceId: string
+) {
+  await control(daemon, { type: 'move', workspaceId, targetWorkspaceId });
+  await waitUntil(
+    async () => {
+      const { workspaces } = await control(daemon, { type: 'list' });
+      return !workspaces.some((ws: any) => ws.workspaceId === workspaceId);
+    },
+    'the local workspace to move',
+    25_000
+  );
+  writeFileSync(join(home, 'moved'), sessions.join('\n'));
+}
+try {
+  const localPrompt = process.env.LODY_E2E_LOCAL_PROMPT;
+  const used = localPrompt ? await useLocally(localPrompt) : undefined;
+  const { value: offer } = await lines.next();
+  assert.ok(offer && !controller.signal.aborted);
+  const { reference, workspaceId } = rustBin
+    ? await pairRust(rustBin, offer)
+    : await pairNode(buildDir!, offer);
+  const daemon = await start(reference);
   try {
     assert.equal(daemon.machineId, process.env.LODY_MACHINE_ID);
     const machineId = daemon.machineId;
     const setup = rustBin ? setupRust : setupNode;
     await setup(daemon, machineId, workspaceId);
+    if (used) await moveToCloud(daemon, used, workspaceId);
     await Promise.race([
       stopped,
       new Promise<never>((_, reject) =>

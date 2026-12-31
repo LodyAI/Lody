@@ -1176,7 +1176,7 @@ impl DaemonRuntime {
         let remote =
             !target_meta.machine_id.is_empty() && target_meta.machine_id != self.deps.machine_id.0;
         if remote {
-            if !crate::remote_sync_runner::is_cloud_workspace_id(&workspace_id) {
+            if !crate::cloud_mounts::is_cloud_workspace_id(&workspace_id) {
                 return Ok(AppResponse::McpSessionCancel(
                     McpSessionCancelOutcome::Error {
                         error: McpStructuredError::new(

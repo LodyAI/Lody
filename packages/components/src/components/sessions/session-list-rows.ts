@@ -3,14 +3,13 @@ import {
   isSessionInTaskMachineFilter,
   isSessionInTaskOwnerFilter,
 } from '@/lib/session-visibility';
-import {
-  getEffectiveSessionLastMessageAt,
-  sessionHasUnreadMessages,
-} from '@/lib/session-read-receipt';
+import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import {
   getServerNow,
   hasUnseenFailedLatestTurn,
+  isAttachedConversation,
   isBotSession,
+  resolveSessionEffectiveUnreadAt,
   resolveSessionPrimaryPullRequest,
 } from '@lody/shared';
 import type {
@@ -77,6 +76,7 @@ export type BuildSessionListRowsOptions = {
   members?: WorkspaceMember[];
   lineChangeScope?: LineChangeScope;
   liveSessionStatuses?: ReadonlyMap<string, SessionStatus>;
+  nowMs?: number;
   /**
    * Precise opener id → sidebar row id to nest under. The sidebar already
    * memoizes one over the same `allSessions` for its other lists and the
@@ -205,7 +205,8 @@ export function buildSidebarOpenerRowResolver(
  */
 export function getEffectiveLatestMessageAt(
   session: SessionMeta,
-  childSessionsByParent?: Map<string, SessionMeta[]>
+  childSessionsByParent?: Map<string, SessionMeta[]>,
+  _nowMs: number = getServerNow()
 ): number {
   let maxMs = parseTimestamp(session.lastMessageAt) ?? parseTimestamp(session.createdAt) ?? 0;
   const children = childSessionsByParent?.get(session.id);
@@ -270,7 +271,7 @@ export function getEffectiveSessionActivitySummary(
   return {
     isWorking,
     isWaitingPermission,
-    hasUnreadMessages,
+    hasUnreadMessages: !isAttachedConversation(session) && hasUnreadMessages,
     hasFailedTurn,
     latestMessageAt,
   };
@@ -281,16 +282,16 @@ export type SidebarMarkReadTarget = {
   lastMessageAt: number | null;
 };
 
-function resolveSessionReadWatermark(session: SessionMeta, nowMs: number): number | null {
-  return getEffectiveSessionLastMessageAt(
-    {
-      lastMessageAt: parseTimestamp(session.lastMessageAt),
-      unreadMessageAt:
-        session.unreadMessageAt === null ? null : parseTimestamp(session.unreadMessageAt),
-      snoozedUntil: parseTimestamp(session.snoozedUntil),
-    },
-    nowMs
-  );
+function resolveSessionReadWatermark(session: SessionMeta, _nowMs: number): number | null {
+  return resolveSessionEffectiveUnreadAt({
+    lastMessageAt: parseTimestamp(session.lastMessageAt),
+    unreadMessageAt:
+      session.unreadMessageAt === null
+        ? null
+        : session.unreadMessageAt === undefined
+          ? undefined
+          : (parseTimestamp(session.unreadMessageAt) ?? undefined),
+  });
 }
 
 /**
@@ -319,6 +320,8 @@ export function planSidebarMarkAllRead(
     seenRowIds.add(item.id);
 
     const chain: SidebarMarkReadTarget[] = [];
+    const meta = sessionById.get(item.id);
+    if (meta && isAttachedConversation(meta)) continue;
     const children = childSessionsByParent?.get(item.id);
     if (children) {
       for (const child of children) {
@@ -330,7 +333,6 @@ export function planSidebarMarkAllRead(
       }
     }
 
-    const meta = sessionById.get(item.id);
     if (meta) {
       if (sessionHasUnreadMessages(meta, nowMs)) {
         chain.push({
@@ -402,7 +404,8 @@ export function mapSessionMetaToSessionListRow(
    */
   resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null,
   /** Relation records for the shared parent rule; see {@link buildSidebarParentLookup}. */
-  parentLookup?: SidebarParentLookup
+  parentLookup?: SidebarParentLookup,
+  nowMs: number = getServerNow()
 ): SessionListRow {
   const title = normalizeString(session.title) || defaultTitle;
   // Align with the info bar (`getSessionGitHubState`): the repository identity
@@ -410,12 +413,13 @@ export function mapSessionMetaToSessionListRow(
   // linked remote); legacy top-level `repoFullName` is only a fallback.
   const repoIdentity = resolveSessionRepoIdentity(session.project, session.repoFullName);
   const branchName = normalizeString(session.branchName);
-  const latestMessageAt =
+  const rawLatestMessageAt =
     typeof session.lastMessageAt === 'number'
       ? session.lastMessageAt
       : normalizeString(typeof session.lastMessageAt === 'string' ? session.lastMessageAt : '') ||
         session.createdAt;
-  const hasUnreadMessages = sessionHasUnreadMessages(session);
+  const latestMessageAt = rawLatestMessageAt;
+  const hasUnreadMessages = sessionHasUnreadMessages(session, nowMs);
 
   // A session is offline if we have online machine tracking and its machine is not in the set
   const isOffline = onlineMachineIds ? !onlineMachineIds.has(session.machineId) : false;
@@ -461,6 +465,14 @@ export function mapSessionMetaToSessionListRow(
     hasFailedTurn: hasUnseenFailedLatestTurn(session),
     deliveryStalled: session.autoDelivery?.state === 'stalled',
     isPinned: Boolean(session.isPinned),
+    ...(typeof session.snoozedUntil === 'number' && Number.isFinite(session.snoozedUntil)
+      ? { snoozedUntil: session.snoozedUntil }
+      : {}),
+    ...(typeof session.settledAt === 'number' && Number.isFinite(session.settledAt)
+      ? { settledAt: session.settledAt }
+      : {}),
+    lastReadAt: parseTimestamp(session.lastReadAt),
+    focusRestoredAt: parseTimestamp(session.focusRestoredAt),
     isWorktree: Boolean(session.isWorktree),
     externalHistoryProvider,
     owner,
@@ -480,14 +492,16 @@ function aggregateChildStatus(
   session: SessionMeta,
   task: SessionListRow,
   childSessionsByParent: Map<string, SessionMeta[]>,
-  liveSessionStatuses?: ReadonlyMap<string, SessionStatus>
+  liveSessionStatuses?: ReadonlyMap<string, SessionStatus>,
+  nowMs: number = getServerNow()
 ): SessionListRow {
   if (!childSessionsByParent.has(session.id)) return task;
 
   const activity = getEffectiveSessionActivitySummary(
     session,
     childSessionsByParent,
-    liveSessionStatuses
+    liveSessionStatuses,
+    nowMs
   );
   const taskLatestMessageAtMs = parseTimestamp(task.latestMessageAt) ?? 0;
   const latestMessageAt =
@@ -530,6 +544,7 @@ export function buildSessionListRows(
     members,
     lineChangeScope = 'all',
     liveSessionStatuses,
+    nowMs = getServerNow(),
   } = options;
 
   // Build child session lookup for status aggregation
@@ -575,9 +590,10 @@ export function buildSessionListRows(
       lineChangeScope,
       liveSessionStatuses?.get(session.id) ?? null,
       resolveOpenerRowId,
-      parentLookup
+      parentLookup,
+      nowMs
     );
-    return aggregateChildStatus(session, task, childSessionsByParent, liveSessionStatuses);
+    return aggregateChildStatus(session, task, childSessionsByParent, liveSessionStatuses, nowMs);
   };
 
   if (scope === 'my') {

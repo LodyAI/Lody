@@ -14,6 +14,7 @@ import {
   resolveAgentQuotaSummary,
   resolveAgentRateLimitForModel,
   resolveDesktopStripUsagePlan,
+  resolveSessionRateLimits,
   type DesktopComposerFooterBudget,
   type DesktopStripQuotaPill,
   type MachineRateLimits,
@@ -192,6 +193,156 @@ describe('session usage', () => {
         modelId: 'gpt-5.4',
       })
     ).toBeNull();
+  });
+
+  it('matches provider-prefixed model selectors to the owning provider quota bucket without cross-provider leaks', () => {
+    const sorbetConfigId = 'sorbet-main' as AgentConfigId;
+    const rateLimits: MachineRateLimits = {
+      [getRateLimitEntryKey('sorbet', 'openai-codex', sorbetConfigId)]: usage({
+        limitId: 'openai-codex',
+        scope: { providerId: 'openai-codex' },
+        planName: 'plus',
+        windows: [
+          {
+            label: 'codex-primary',
+            usedPercent: 18,
+            windowDurationSeconds: 5 * 60 * 60,
+            resetsAtEpochSeconds: 1_900_000_000,
+          },
+          {
+            label: 'codex-secondary',
+            usedPercent: 44,
+            windowDurationSeconds: 7 * 24 * 60 * 60,
+            resetsAtEpochSeconds: 1_900_100_000,
+          },
+        ],
+      }),
+      [getRateLimitEntryKey('sorbet', 'anthropic', sorbetConfigId)]: usage({
+        limitId: 'anthropic',
+        scope: { providerId: 'anthropic' },
+        windows: [
+          {
+            label: 'seven_day_opus',
+            usedPercent: 81,
+            windowDurationSeconds: 7 * 24 * 60 * 60,
+            resetsAtEpochSeconds: null,
+          },
+          {
+            label: 'seven_day',
+            usedPercent: 32,
+            windowDurationSeconds: 7 * 24 * 60 * 60,
+            resetsAtEpochSeconds: null,
+          },
+          {
+            label: 'five_hour',
+            usedPercent: 14,
+            windowDurationSeconds: 5 * 60 * 60,
+            resetsAtEpochSeconds: null,
+          },
+        ],
+      }),
+    };
+
+    const codexSummary = resolveAgentQuotaSummary({
+      rateLimits,
+      agentType: 'sorbet',
+      agentConfigId: sorbetConfigId,
+      modelId: 'openai-codex/gpt-5.4',
+    });
+    expect(codexSummary).toMatchObject({
+      planName: 'plus',
+      fiveHour: { label: 'codex-primary', usedPercent: 18, tone: 'normal' },
+      weekly: { label: 'codex-secondary', usedPercent: 44, tone: 'normal' },
+    });
+
+    const anthropicSummary = resolveAgentQuotaSummary({
+      rateLimits,
+      agentType: 'sorbet',
+      agentConfigId: sorbetConfigId,
+      modelId: 'anthropic/claude-opus-4-6',
+    });
+    expect(anthropicSummary).toMatchObject({
+      fiveHour: { label: 'five_hour', usedPercent: 14, tone: 'normal' },
+      weekly: { label: 'seven_day', usedPercent: 32, tone: 'normal' },
+    });
+
+    // A model whose provider reported no bucket does not inherit another provider's quota.
+    expect(
+      resolveAgentQuotaSummary({
+        rateLimits,
+        agentType: 'sorbet',
+        agentConfigId: sorbetConfigId,
+        modelId: 'google/gemini-2.5-pro',
+      })
+    ).toBeNull();
+
+    // Named model-specific tiers stay isolated even when a provider prefix matches scope.providerId.
+    const sparkOnly: MachineRateLimits = {
+      [getRateLimitEntryKey('codex', CODEX_SPARK_LIMIT_ID)]: usage({
+        limitId: CODEX_SPARK_LIMIT_ID,
+        limitName: 'GPT-5.3-Codex-Spark',
+        scope: { providerId: 'codex' },
+      }),
+    };
+    expect(
+      resolveAgentRateLimitForModel({
+        rateLimits: sparkOnly,
+        agentType: 'codex',
+        modelId: 'codex/gpt-5.4',
+      })
+    ).toBeNull();
+  });
+
+  it('gates session rate limits on provider capability, eligibility, and resolved config', () => {
+    const sorbetConfigId = 'sorbet-bot' as AgentConfigId;
+    const raceLimits: MachineRateLimits = {
+      [getRateLimitEntryKey('sorbet', 'openai-codex', sorbetConfigId)]: usage({
+        limitId: 'openai-codex',
+        scope: { providerId: 'openai-codex' },
+      }),
+    };
+    const machine = {
+      acpCapabilities: {
+        [sorbetConfigId]: {
+          cliType: 'builtin' as const,
+          agentType: 'sorbet',
+          modes: [],
+          models: [],
+          rateLimits: { version: 1 as const, query: true as const },
+        },
+      },
+      raceLimits,
+    };
+
+    expect(
+      resolveSessionRateLimits({
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        agentConfigId: sorbetConfigId,
+        agentConfig: {},
+        machine,
+      })
+    ).toBe(raceLimits);
+
+    expect(
+      resolveSessionRateLimits({
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        agentConfigId: sorbetConfigId,
+        agentConfig: undefined,
+        machine,
+      })
+    ).toBeUndefined();
+
+    expect(
+      resolveSessionRateLimits({
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        agentConfigId: sorbetConfigId,
+        agentConfig: { accountKind: 'gateway' },
+        machine,
+      })
+    ).toBeUndefined();
   });
 
   it('gates quota on the declaration for builtin and third-party providers', () => {

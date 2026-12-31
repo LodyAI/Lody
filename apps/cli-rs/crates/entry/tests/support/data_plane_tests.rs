@@ -130,6 +130,156 @@ fn remote_refresh_merges_plain_rows_without_erasing_sessions_or_e2ee_state() {
     );
 }
 
+#[test]
+fn read_cached_remote_workspace_catalog_accepts_ts_omitted_mode_and_gates_e2ee() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let catalog_path = dir.path().join("workspace-catalog.json");
+    let bound_dir = dir.path().join("e2ee/acc-hash/ws-bound");
+    fs::create_dir_all(&bound_dir).expect("mkdir bound");
+    fs::write(bound_dir.join("binding.json"), "{}").expect("write binding");
+    fs::write(dir.path().join("e2ee/controller-index.json"), "{}").expect("write sibling");
+
+    let catalog = json!({
+        "version": 1,
+        "identity": {"userId": "user-1"},
+        "machine": {"machineId": "machine-1", "machineName": "Mac"},
+        "e2ee": {"ws-map-e2ee": {"genesisHash": "aa".repeat(32)}},
+        "workspaces": [
+            {"workspaceId": "ws-ts-plain", "name": "TS Plain", "slug": "ts-plain", "role": "owner", "state": "active"},
+            {"workspaceId": "ws-explicit", "name": "Explicit", "slug": "explicit", "role": "owner", "contentMode": "plaintext", "state": "active"},
+            {"workspaceId": "ws-e2ee-mode", "name": "E2EE Mode", "slug": "e2ee-mode", "role": "owner", "contentMode": "e2ee", "state": "active"},
+            {"workspaceId": "ws-unknown-mode", "name": "Unknown", "slug": "unknown", "role": "owner", "contentMode": "future_v2", "state": "active"},
+            {"workspaceId": "ws-num-mode", "name": "Num", "slug": "num", "role": "owner", "contentMode": 123, "state": "active"},
+            {"workspaceId": "ws-genesis", "name": "Genesis", "slug": "gen", "role": "owner", "genesisHash": "bb".repeat(32), "state": "active"},
+            {"workspaceId": "ws-binding-field", "name": "Binding Field", "slug": "bf", "role": "owner", "e2eeBinding": {"v": 1}, "state": "active"},
+            {"workspaceId": "ws-crypto-org", "name": "Crypto Org", "slug": "co", "role": "owner", "cryptoOrgId": "org-1", "state": "active"},
+            {"workspaceId": "ws-map-e2ee", "name": "Map E2EE", "slug": "map", "role": "owner", "state": "active"},
+            {"workspaceId": "ws-bound", "name": "Bound Disk", "slug": "bound", "role": "owner", "state": "active"}
+        ]
+    });
+    fs::write(&catalog_path, serde_json::to_vec(&catalog).expect("encode")).expect("write catalog");
+
+    let cached = read_cached_remote_workspace_catalog(&catalog_path).expect("cached catalog");
+    assert_eq!(
+        cached
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws-ts-plain", "ws-explicit"]
+    );
+
+    fs::write(
+        dir.path().join("workspace-catalog.json.e2ee"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "workspaces": [{"workspaceId": "ws-ts-plain", "contentMode": "e2ee"}]
+        }))
+        .expect("encode e2ee sidecar"),
+    )
+    .expect("write e2ee sidecar");
+    let cached_with_sidecar =
+        read_cached_remote_workspace_catalog(&catalog_path).expect("cached with sidecar");
+    assert_eq!(
+        cached_with_sidecar
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws-explicit"]
+    );
+}
+
+#[test]
+fn read_cached_remote_workspace_catalog_separates_machine_wide_from_workspace_evidence() {
+    // 1. .e2ee-invalid keeps explicit plaintext and legacy slug=local, rejects omitted cloud,
+    //    and still rejects explicit plaintext listed in .e2ee or backed by binding.json.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let catalog_path = dir.path().join("workspace-catalog.json");
+    let bound_spoof = dir.path().join("e2ee/acc-hash/ws-spoof-local");
+    fs::create_dir_all(&bound_spoof).expect("mkdir spoof");
+    fs::write(bound_spoof.join("binding.json"), "{}").expect("write spoof binding");
+    let bound_explicit = dir.path().join("e2ee/acc-hash/ws-explicit-bound");
+    fs::create_dir_all(&bound_explicit).expect("mkdir explicit");
+    fs::write(bound_explicit.join("binding.json"), "{}").expect("write explicit binding");
+    fs::write(dir.path().join("workspace-catalog.json.e2ee-invalid"), "{}").expect("invalid");
+    fs::write(
+        dir.path().join("workspace-catalog.json.e2ee"),
+        json!({"workspaces": [{"workspaceId": "ws-explicit-sidecar"}]}).to_string(),
+    )
+    .expect("sidecar");
+
+    let write_catalog = |e2ee_field: Value| {
+        let mut doc = json!({
+            "version": 1,
+            "identity": {"userId": "user-1"},
+            "machine": {"machineId": "machine-1", "machineName": "Mac"},
+            "workspaces": [
+                {"workspaceId": "ws-omitted", "name": "Omitted", "slug": "omitted", "role": "owner", "state": "active"},
+                {"workspaceId": "ws-explicit", "name": "Explicit", "slug": "explicit", "role": "owner", "contentMode": "plaintext", "state": "active"},
+                {"workspaceId": "ws-explicit-bound", "name": "Bound", "slug": "bound", "role": "owner", "contentMode": "plaintext", "state": "active"},
+                {"workspaceId": "ws-explicit-sidecar", "name": "Sidecar", "slug": "sidecar", "role": "owner", "contentMode": "plaintext", "state": "active"},
+                {"workspaceId": "ws-spoof-local", "name": "Spoof", "slug": "local", "role": "owner", "state": "active"},
+                {"workspaceId": "ws-encrypted-str", "name": "EncStr", "slug": "enc-str", "role": "owner", "encrypted": "true", "state": "active"},
+                {"workspaceId": "ws-encrypted-num", "name": "EncNum", "slug": "enc-num", "role": "owner", "encrypted": 1, "state": "active"},
+                {"workspaceId": "ws-encrypted-obj", "name": "EncObj", "slug": "enc-obj", "role": "owner", "encrypted": {}, "state": "active"}
+            ]
+        });
+        if !e2ee_field.is_null() {
+            doc["e2ee"] = e2ee_field;
+        }
+        fs::write(&catalog_path, serde_json::to_vec(&doc).expect("encode")).expect("write catalog");
+    };
+
+    write_catalog(Value::Null);
+    let cached = read_cached_remote_workspace_catalog(&catalog_path).expect("cached");
+    assert_eq!(
+        cached
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws-explicit"]
+    );
+
+    // 2. Malformed .e2ee (corrupt JSON, and non-string workspaceId) keeps explicit plaintext and
+    //    rejects omitted cloud rows.
+    fs::remove_file(dir.path().join("workspace-catalog.json.e2ee-invalid")).expect("rm invalid");
+    for bad_sidecar in [
+        "{bad".to_string(),
+        json!({"workspaces": [{"workspaceId": 123}]}).to_string(),
+    ] {
+        fs::write(dir.path().join("workspace-catalog.json.e2ee"), &bad_sidecar)
+            .expect("write bad sidecar");
+        let cached = read_cached_remote_workspace_catalog(&catalog_path).expect("cached");
+        assert_eq!(
+            cached
+                .workspaces
+                .iter()
+                .map(|w| w.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            ["ws-explicit", "ws-explicit-sidecar"],
+            "bad_sidecar={bad_sidecar}"
+        );
+    }
+
+    // 3. Non-object top-level e2ee keeps explicit plaintext and rejects omitted cloud rows.
+    fs::remove_file(dir.path().join("workspace-catalog.json.e2ee")).expect("rm sidecar");
+    for corrupt_e2ee in [json!(true), json!([])] {
+        write_catalog(corrupt_e2ee.clone());
+        let cached = read_cached_remote_workspace_catalog(&catalog_path).expect("cached");
+        assert_eq!(
+            cached
+                .workspaces
+                .iter()
+                .map(|w| w.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            ["ws-explicit", "ws-explicit-sidecar"],
+            "corrupt_e2ee={corrupt_e2ee}"
+        );
+    }
+}
+
 struct StubDataPlaneSync {
     imports: Mutex<Vec<DataPlaneDelta>>,
     next_export: Mutex<Option<String>>,
@@ -807,4 +957,41 @@ fn long_path_data_plane_uds_enforces_s1_and_rejects_shared_tmp() {
             .is_none(),
         "fail-closed path must not touch shared tmp"
     );
+}
+
+#[tokio::test]
+async fn window_without_a_joined_room_can_subscribe_to_workspace_updates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shutdown = CancellationToken::new();
+    let (sock_path, server_task) = start_local_loro_data_plane_server(
+        dir.path(),
+        "test-subscribe",
+        "tok-dp-sub".to_string(),
+        Arc::new(StubDataPlaneSync::new()),
+        shutdown.clone(),
+    )
+    .await
+    .expect("start dp");
+    let (mut reader, mut writer) = connect_and_auth_dp(&sock_path, "tok-dp-sub").await;
+    for message in [
+        json!({
+            "type": "subscribe",
+            "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+            "workspaceId": "ws-sub",
+            "peerId": "peer-sub",
+        }),
+        json!({
+            "type": "ping",
+            "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        }),
+    ] {
+        writer
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .expect("write message");
+    }
+    let reply = read_dp_json(&mut reader).await;
+    assert_eq!(reply["type"], "pong", "subscribe was refused: {reply}");
+    shutdown.cancel();
+    server_task.await.expect("server stops");
 }

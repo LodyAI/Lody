@@ -99,10 +99,13 @@ Registra y lista directorios de proyectos locales, o consulta remotamente el cat
 | --- | --- |
 | `lody project add [path]` | Registra un directorio de proyecto local en esta máquina |
 | `lody project list` | Lista proyectos locales mediante el daemon local o consulta el catálogo del espacio de trabajo en la nube |
+| `lody project rename <project> <name>` | Cambia el nombre que Lody muestra para un proyecto, por ID, nombre o ruta |
 | `lody project delete` | Elimina proyectos locales registrados |
 
 ```bash
 lody project add .
+lody project add ./api --name "Billing API"
+lody project rename ./api "Payments API"
 lody project list
 lody project list --workspace my-team --kind local --machine build-box --json
 lody project list --workspace my-team --kind github --all-pages --json

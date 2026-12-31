@@ -24,6 +24,8 @@ pub struct LoroStreamsAuthToken {
     pub token: String,
     pub gateway_base_url: String,
     pub expires_in_secs: u64,
+    pub shard_host_suffix: Option<String>,
+    pub route_candidates: Vec<String>,
 }
 
 /// Convex has one JSON number type and emits integral floats even for timestamps
@@ -176,6 +178,7 @@ fn classify_e2ee_structured_code(
 ) -> Option<PortError> {
     match code {
         "e2ee_device_revoked"
+        | "e2ee_device_unauthorized"
         | "e2ee_member_removed"
         | "e2ee_unauthorized"
         | "e2ee_account_mismatch"
@@ -184,6 +187,9 @@ fn classify_e2ee_structured_code(
         | "e2ee_pairing_key_revoked"
         | "e2ee_pairing_mac_invalid" => Some(PortError::auth_revoked(msg)),
         "e2ee_pairing_forbidden" | "e2ee_pairing_unavailable" => {
+            Some(PortError::with_code(ErrorCode::Forbidden, msg))
+        }
+        _ if lody_core::e2ee::is_e2ee_domain_authorization_refusal(code) => {
             Some(PortError::with_code(ErrorCode::Forbidden, msg))
         }
         "e2ee_conflict"
@@ -411,6 +417,10 @@ struct StreamsTokenResponse {
     #[serde(default = "default_expires_in")]
     expires_in: u64,
     gateway_base_url: Option<String>,
+    #[serde(default)]
+    shard_host_suffix: Option<String>,
+    #[serde(default)]
+    route_candidates: Option<Vec<String>>,
 }
 
 fn default_expires_in() -> u64 {
@@ -1097,13 +1107,8 @@ impl ConvexAsyncClient {
     }
 
     pub async fn fetch_server_time_ms(&self) -> Option<u64> {
-        let url = build_convex_rpc_url(&self.cfg.api_base_url, "time");
-        let resp = self.http.get(&url).send().await.ok()?;
-        let val: Value = resp.json().await.ok()?;
-        val.get("serverTimeMs")
-            .or_else(|| val.get("now"))
-            .or_else(|| val.get("timestamp"))
-            .and_then(Value::as_u64)
+        let http = crate::server_clock::clock_http_client(&self.cfg.network).ok()?;
+        crate::server_clock::probe_server_time_ms(&http, &self.cfg.api_base_url).await
     }
 
     pub async fn upsert_machine_registration(
@@ -1215,10 +1220,18 @@ impl ConvexAsyncClient {
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.cfg.api_base_url.clone());
+        let shard_host_suffix = parsed
+            .shard_host_suffix
+            .as_deref()
+            .and_then(lody_ports::normalize_streams_shard_host_suffix);
+        let route_candidates =
+            lody_ports::sanitize_streams_route_candidates(parsed.route_candidates);
         Ok(LoroStreamsAuthToken {
             token: parsed.token,
             gateway_base_url,
             expires_in_secs: parsed.expires_in,
+            shard_host_suffix,
+            route_candidates,
         })
     }
 }
@@ -1453,13 +1466,16 @@ mod tests {
 
     #[tokio::test]
     async fn control_api_url_paths_route_without_double_api_over_loopback_http() {
-        use crate::{CloudEnvConfig, CloudSyncBridge, ConvexControlBackend};
+        use crate::{
+            CloudEnvConfig, CloudSyncBridge, ConvexControlBackend, E2eeMachineBackend,
+            E2eeMachineBackendConfig,
+        };
         use axum::extract::State;
         use axum::http::Uri;
         use axum::routing::post;
         use axum::{Json, Router};
         use lody_core::{LodyControlBackend as _, ServerProfile};
-        use lody_ports::{MachineId, RemoteSyncBridge as _, VirtualClock, WorkspaceId};
+        use lody_ports::{MachineId, VirtualClock, WorkspaceId};
         use std::sync::Arc;
         use tokio::net::TcpListener;
 
@@ -1491,6 +1507,20 @@ mod tests {
 
         let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
         let app = Router::new()
+            .route(
+                "/api/time",
+                axum::routing::get(|| async { Json(json!({"serverTime": 1_760_000_000_123_u64})) }),
+            )
+            .route(
+                "/sub/api/time",
+                axum::routing::get(|| async {
+                    (StatusCode::NOT_FOUND, Json(json!({"serverTimeMs": 123})))
+                }),
+            )
+            .route(
+                "/redirect/api/time",
+                axum::routing::get(|| async { axum::response::Redirect::temporary("/api/time") }),
+            )
             .route("/api/query", post(rpc_capture))
             .route("/api/mutation", post(rpc_capture))
             .route("/sub/api/query", post(rpc_capture))
@@ -1552,6 +1582,36 @@ mod tests {
                 .unwrap()
                 .expect("bridge present");
             assert_eq!(bridge.convex_base_url(), control_url);
+
+            // Clock reads stay on the Worker even when the control API is mounted elsewhere.
+            let cfg = CloudSessionConfig::resolve_from_profile(&profile, &env, &scoped_dir)
+                .unwrap()
+                .unwrap();
+            let ordinary = ConvexAsyncClient::new(cfg.clone()).unwrap();
+            let machine = E2eeMachineBackend::new(E2eeMachineBackendConfig {
+                profile: profile.clone(),
+                auth_token: None,
+                cli_token: None,
+                request_timeout: None,
+            })
+            .unwrap();
+            let expected = Some(1_760_000_000_123);
+            assert_eq!(ordinary.fetch_server_time_ms().await, expected);
+            assert_eq!(machine.fetch_server_time_ms().await, expected);
+            if control_suffix == "/sub/api" {
+                for api_base_url in [
+                    String::new(),
+                    control_url.clone(),
+                    format!("{origin}/redirect"),
+                ] {
+                    let client = ConvexAsyncClient::new(CloudSessionConfig {
+                        api_base_url,
+                        ..cfg.clone()
+                    })
+                    .unwrap();
+                    assert_eq!(client.fetch_server_time_ms().await, None);
+                }
+            }
 
             let boot = tokio::task::spawn_blocking({
                 let b = Arc::clone(&bridge);
@@ -1829,5 +1889,25 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
         assert_eq!(err.disposition(), ErrorDisposition::ClientInvalid);
         assert_eq!(err.message(), "e2ee_pairing_expired_create_new_command");
         assert!(RemotePairingExpired::is_error(&err));
+    }
+
+    #[test]
+    fn staging_and_transition_unauthorized_classify_as_forbidden() {
+        for code in ["e2ee_staging_unauthorized", "e2ee_unauthorized_transition"] {
+            let err = classify_e2ee_structured_code(code, "refused", None)
+                .expect("unauthorized code should classify");
+            assert_eq!(err.code, ErrorCode::Forbidden, "{code}");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "{code}");
+            assert_ne!(err.code, ErrorCode::Unauthorized, "{code}");
+            assert!(!err.disposition.is_retryable(), "{code}");
+        }
+    }
+
+    #[test]
+    fn e2ee_device_unauthorized_classifies_as_auth_revoked() {
+        let err = classify_e2ee_structured_code("e2ee_device_unauthorized", "device kicked", None)
+            .expect("e2ee_device_unauthorized should classify");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        assert_eq!(err.disposition(), ErrorDisposition::AuthRevoked);
     }
 }

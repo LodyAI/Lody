@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all};
 use crate::commands::is_precondition_failed;
 use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
-use crate::error::{is_streams_http_403_client_err, map_client_err};
+use crate::error::{is_streams_http_403_client_err, map_client_err, push_rooms};
 use crate::event_bus::ClientEventBus;
 use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{
@@ -361,7 +361,7 @@ async fn push_and_confirm_rooms_5point(
     }
     let report = match tokio::time::timeout(
         Duration::from_millis(SUPP_DRAIN_PUSH_TIMEOUT_MS),
-        ns.sync_rooms(rooms.to_vec(), Some(DEFAULT_REMOTE_ID), false),
+        push_rooms(ns, rooms, Some(DEFAULT_REMOTE_ID)),
     )
     .await
     {
@@ -538,15 +538,15 @@ async fn publish_pending_dispatch_meta_cas(
     let Some(ref target_tid) = target_primary_lower else {
         return PendingDispatchMetaAction::RetryLater;
     };
-    match roost_turn_is_active_user_turn_raw(
-        &roost,
-        target_tid,
-        turn_id,
-        &roost_opts,
-        &target_resolved.authoritative,
-    )
-    .await
+    // Another primary has taken over this turn since the dispatch was recorded.
+    if target_resolved
+        .authoritative
+        .get(turn_id)
+        .is_some_and(|current| current != target_tid)
     {
+        return PendingDispatchMetaAction::Done;
+    }
+    match roost_turn_is_active_user_turn_raw(&roost, target_tid, turn_id, &roost_opts).await {
         Ok(true) => {}
         Ok(false) => return PendingDispatchMetaAction::Done,
         Err(_) => return PendingDispatchMetaAction::RetryLater,
@@ -1630,9 +1630,13 @@ impl SessionSyncHub {
         let mut guard = self.workspaces.lock();
         if let Some(existing) = guard.get(workspace_id).cloned() {
             drop(guard);
+            if let Some(ref cat) = catalog_coord {
+                cat.set_session_coordinator(Arc::downgrade(&existing));
+            }
             existing.replace_namespace(ns, catalog_coord, remote_configured);
             return existing;
         }
+        let cat_for_bind = catalog_coord.clone();
         let coord = WorkspaceSessionCoordinator::new(
             workspace_id.clone(),
             ns,
@@ -1645,6 +1649,9 @@ impl SessionSyncHub {
             catalog_coord,
             remote_configured,
         );
+        if let Some(cat) = cat_for_bind {
+            cat.set_session_coordinator(Arc::downgrade(&coord));
+        }
         guard.insert(workspace_id.clone(), Arc::clone(&coord));
         coord
     }
@@ -1924,10 +1931,10 @@ pub(crate) fn doc_or_roost_is_working_quick(
     let loro_history = doc
         .get("history")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     if roost_turns.is_empty() {
-        return lody_mobile_projection::session_is_working(&loro_history, mq);
+        return lody_mobile_projection::session_is_working(loro_history, mq);
     }
     let roost_entries =
         lody_mobile_projection::roost_history::reconstruct_roost_entries_with_options(
@@ -1935,7 +1942,7 @@ pub(crate) fn doc_or_roost_is_working_quick(
             roost_options,
         );
     let merged = lody_mobile_projection::roost_history::merge_loro_and_roost_entries(
-        &loro_history,
+        loro_history,
         &roost_entries,
     );
     lody_mobile_projection::session_is_working(&merged, mq)

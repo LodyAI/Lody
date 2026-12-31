@@ -9,7 +9,6 @@ import {
   type ReactNode,
 } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, Plus } from 'lucide-react';
 import {
@@ -86,7 +85,7 @@ const styles = stylex.create({
     borderRadius: '4px',
     backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 5%)`,
     fontFamily: 'var(--font-mono, ui-monospace, monospace)',
-    fontSize: '11.5px',
+    fontSize: uiText.captionSize,
     color: colors.secondaryLabel,
   },
   mentionOffline: { color: colors.tertiaryLabel },
@@ -130,7 +129,7 @@ const styles = stylex.create({
     fontSize: uiText.footnoteSize,
     color: colors.secondaryLabel,
   },
-  headAction: { display: 'flex', marginInlineEnd: `calc(-1 * ${space[2]})` },
+  headAction: { display: 'flex' },
   propSwitch: { display: 'flex', justifyContent: 'flex-end' },
   sectionHead: {
     display: 'flex',
@@ -200,7 +199,6 @@ export type AgentRoleFormProps = {
   /** Parts of the active target's run config its agent does not support. */
   issues: readonly AgentRoleRunConfigIssue[];
   errors: readonly AgentRoleFormError[];
-  submitting?: boolean;
   /** A write that failed, or one that is saved locally but not yet synced. */
   error?: string;
   isEditing?: boolean;
@@ -247,7 +245,6 @@ export function AgentRoleForm({
   selectorOptions,
   issues,
   errors,
-  submitting = false,
   error,
   isEditing = false,
   onSubmit,
@@ -289,6 +286,7 @@ export function AgentRoleForm({
     searchPlaceholder: t('settings.agent.dialog.optionSearchPlaceholder', 'Search options'),
     emptyText: t('settings.agent.dialog.optionSearchEmpty', 'No options match'),
   };
+  const notSetPlaceholder = t('settings.agentRoles.form.notSet', 'Not set');
   const update = (patch: Partial<AgentRoleFormValue>) => onChange({ ...value, ...patch });
   const target = getAgentRoleFormTarget(value);
   const updateTarget = (patch: Partial<AgentRoleTargetFormValue>) => {
@@ -526,6 +524,7 @@ export function AgentRoleForm({
                     <SearchableSelect
                       ariaLabel={t('settings.agentRoles.form.model')}
                       value={open.modelId}
+                      placeholder={notSetPlaceholder}
                       options={selectorOptions.modelOptions}
                       searchText={(option) => [option.description]}
                       onChange={(modelId) => updateTarget({ modelId })}
@@ -539,6 +538,7 @@ export function AgentRoleForm({
                     <SearchableSelect
                       ariaLabel={t('settings.agentRoles.form.mode')}
                       value={open.modeId}
+                      placeholder={notSetPlaceholder}
                       options={selectorOptions.modeOptions}
                       onChange={(modeId) => updateTarget({ modeId })}
                       {...optionSearch}
@@ -568,6 +568,7 @@ export function AgentRoleForm({
                         <SearchableSelect
                           ariaLabel={selector.label}
                           value={typeof value === 'string' ? value : null}
+                          placeholder={notSetPlaceholder}
                           options={selector.options}
                           onChange={(next) => {
                             if (next !== null) onOptionChange(next);
@@ -869,11 +870,10 @@ export function AgentRoleForm({
       </div>
 
       <Dialog.Footer>
-        <Button type="button" variant="secondary" disabled={submitting} onClick={onCancel}>
+        <Button type="button" variant="secondary" onClick={onCancel}>
           {t('common.cancel')}
         </Button>
-        <Button type="submit" disabled={submitting}>
-          {submitting ? <Spinner size="small" aria-hidden="true" /> : null}
+        <Button type="submit">
           {isEditing ? t('common.save') : t('settings.agentRoles.form.create')}
         </Button>
       </Dialog.Footer>

@@ -404,17 +404,32 @@ it.each([
       await ctx.settle();
       expect(button.getAttribute('aria-expanded')).toBe('false');
       expect(button.getBoundingClientRect().top).toBe(before - shift);
+      const replyRoom = ctx.viewport().querySelector<HTMLElement>('[data-conversation-reply-room]');
+      expect(replyRoom?.hasAttribute('data-conversation-disclosure-space')).toBe(shift > 0);
       act(() => ctx.handle.current?.scrollToBottom());
       await ctx.settle();
       expect(ctx.state.current?.isSticky).toBe(true);
-      expect(
-        ctx.viewport().querySelector<HTMLElement>('[data-conversation-reply-room]')?.style.height
-      ).toBe('0px');
+      expect(replyRoom?.style.height).toBe('0px');
+      expect(replyRoom?.hasAttribute('data-conversation-disclosure-space')).toBe(false);
     } finally {
       unmount(ctx);
     }
   }
 );
+
+it('marks reply room with disclosure-space only for disclosures, never for sent-message anchoring', async () => {
+  const ctx = mount('sent-reply-room-attr' as SessionId, rowKeys(30));
+  try {
+    await ctx.settle();
+    act(() => ctx.handle.current?.anchorToRow(29));
+    await ctx.settle();
+    const replyRoom = ctx.viewport().querySelector<HTMLElement>('[data-conversation-reply-room]');
+    expect(parseInt(replyRoom?.style.height ?? '0', 10)).toBeGreaterThan(0);
+    expect(replyRoom?.hasAttribute('data-conversation-disclosure-space')).toBe(false);
+  } finally {
+    unmount(ctx);
+  }
+});
 
 it('reveals mobile details that commit after the list captured the click', async () => {
   const ctx = mount('deferred-mobile-disclosure' as SessionId, rowKeys(60), undefined, {
@@ -1239,6 +1254,50 @@ it.each([
   }
 });
 
+it.each([
+  [
+    'pointerup after scrollend while held',
+    () => document.dispatchEvent(new MouseEvent('pointerup', { bubbles: true })),
+  ],
+  [
+    'pointermove with buttons=0 when pointerup was lost',
+    () => document.dispatchEvent(new MouseEvent('pointermove', { buttons: 0, bubbles: true })),
+  ],
+  [
+    'window blur when pointerup happened outside the window',
+    () => window.dispatchEvent(new Event('blur')),
+  ],
+])('dragging the scrollbar thumb to the bottom rearms follow via %s', async (name, release) => {
+  const { ctx, keys } = await openFollowing(`engine-rearm-pointer-${name}`);
+  try {
+    // Scroll up first to enter read mode.
+    await act(async () =>
+      ctx.viewport().dispatchEvent(new MouseEvent('pointerdown', { button: 0, bubbles: true }))
+    );
+    ctx.harness.nativeScrollTo(BOTTOM(40) - 400);
+    await ctx.settle();
+    await act(async () => document.dispatchEvent(new MouseEvent('pointerup', { bubbles: true })));
+    await act(async () => ctx.viewport().dispatchEvent(new Event('scrollend')));
+    expect(ctx.state.current?.isSticky).toBe(false);
+
+    // Drag thumb back down to within 2px of bottom and pause so scrollend fires before release.
+    await act(async () =>
+      ctx.viewport().dispatchEvent(new MouseEvent('pointerdown', { button: 0, bubbles: true }))
+    );
+    ctx.harness.nativeScrollTo(BOTTOM(40) - 2);
+    await ctx.settle();
+    await act(async () => ctx.viewport().dispatchEvent(new Event('scrollend')));
+    await act(async () => release());
+    await ctx.settle();
+
+    expect(ctx.state.current?.isSticky).toBe(true);
+    await appendRows(ctx, keys);
+    expect(ctx.harness.scrollTop).toBe(BOTTOM(42));
+  } finally {
+    unmount(ctx);
+  }
+});
+
 function touch(type: string, points: Array<[number, number]>) {
   const contacts = points.map(([clientX, clientY], identifier) => ({
     identifier,
@@ -1343,6 +1402,29 @@ it('a suppression (selection, a jump, search) stops following at the next change
     suppress.current = true;
     await appendRows(ctx, keys);
     expect(ctx.harness.scrollTop).toBe(BOTTOM(40));
+    expect(ctx.state.current?.isSticky).toBe(false);
+  } finally {
+    unmount(ctx);
+  }
+});
+
+it('scrollToBottom while suppressed still jumps to the real bottom, clears disclosure room, and stays in read mode', async () => {
+  const suppress = { current: false };
+  const { ctx, keys } = await openFollowing('engine-suppressed-scroll-to-bottom', { suppress });
+  try {
+    suppress.current = true;
+    const grown = await appendRows(ctx, keys);
+    expect(ctx.harness.scrollTop).toBe(BOTTOM(40));
+    expect(ctx.state.current?.isSticky).toBe(false);
+
+    act(() => ctx.handle.current?.scrollToBottom());
+    await ctx.settle();
+    expect(ctx.harness.scrollTop).toBe(BOTTOM(42));
+    expect(ctx.state.current?.isSticky).toBe(false);
+
+    // Subsequent streaming output still respects suppression and does not pull downward.
+    await appendRows(ctx, grown);
+    expect(ctx.harness.scrollTop).toBe(BOTTOM(42));
     expect(ctx.state.current?.isSticky).toBe(false);
   } finally {
     unmount(ctx);
@@ -1559,5 +1641,64 @@ it('mode=follow unread entry supersedes stale saved read state and returns hidde
     expect(ctx.state.current?.isSticky).toBe(true);
   } finally {
     unmount(ctx);
+  }
+});
+
+it('scrollRowToTop respects the top-inset offset so jumped rows clear floating headers', async () => {
+  const ctx = mount('engine-scroll-row-offset' as SessionId, rowKeys(30), undefined, {
+    contentTop: 80,
+  });
+  try {
+    await ctx.settle();
+    await act(async () => {
+      ctx.handle.current?.scrollRowToTop(10, { smooth: false, offset: 80 });
+    });
+    await ctx.settle();
+    expect(ctx.harness.scrollTop).toBe(10 * ROW);
+    const rowEl = ctx.viewport().querySelector<HTMLElement>('[data-row-key="r10"]')?.parentElement;
+    expect(rowEl?.getBoundingClientRect().top).toBe(80);
+  } finally {
+    unmount(ctx);
+  }
+});
+
+it('rearms follow after a near-bottom wheel scroll on hosts without native scrollend', async () => {
+  vi.useFakeTimers();
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onscrollend');
+  delete (HTMLElement.prototype as unknown as Record<string, unknown>).onscrollend;
+  const ctx = mount('engine-wheel-no-scrollend' as SessionId, rowKeys(30), undefined, {
+    contentTop: 0,
+  });
+  try {
+    await ctx.settle();
+    const viewport = ctx.viewport();
+    expect('onscrollend' in viewport).toBe(false);
+
+    // Jump away from the bottom, then wheel back to 12px shy of maxTop.
+    await act(async () => {
+      ctx.handle.current?.scrollRowToTop(5, { smooth: false, offset: 0 });
+    });
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(false);
+
+    const maxTop = 30 * ROW - VIEWPORT;
+    await act(async () => {
+      viewport.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 120 }));
+      ctx.harness.nativeScrollTo(maxTop - 12);
+    });
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(false);
+
+    // Without native scrollend, the bounded idle timer finishes the gesture and rearms follow.
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    await ctx.settle();
+    expect(ctx.state.current?.isSticky).toBe(true);
+    expect(ctx.harness.scrollTop).toBe(maxTop);
+  } finally {
+    vi.useRealTimers();
+    unmount(ctx);
+    if (descriptor) Object.defineProperty(HTMLElement.prototype, 'onscrollend', descriptor);
   }
 });

@@ -5,16 +5,21 @@ import type {
   E2eeContentToken,
   E2eeMailboxRequests,
   E2eeMailboxReplies,
+  MemoryStorageBatchWriteItem,
+  MemoryStorageCommit,
   MemoryStorageDeleteOptions,
   MemoryStorageEntry,
-  MemoryStorageFindOptions,
+  MemoryStorageHistoryOptions,
   MemoryStorageMoveOptions,
+  MemoryStorageMoveScopeInput,
   MemoryStorageReadResult,
+  MemoryStorageRepoRef,
+  MemoryStorageRevertOptions,
+  MemoryStorageRevertResult,
   MemoryStorageSearchHit,
   MemoryStorageSearchOptions,
   MemoryStorageStat,
   MemoryStorageStatus,
-  MemoryStorageTransactionOp,
   MemoryStorageWriteOptions,
   MemoryStorageWriteResult,
 } from '@lody/cloud-api';
@@ -433,6 +438,15 @@ export interface CloudMemoryRepoBackend {
     options?: MemoryStorageWriteOptions,
     signal?: AbortSignal
   ): Promise<MemoryStorageWriteResult>;
+  /**
+   * Optional batched replace-write that uploads multiple files concurrently and records a single
+   * consolidated snapshot (used by repository initialization and Local <-> Cloud migration).
+   */
+  writeBatch?(
+    files: readonly MemoryStorageBatchWriteItem[],
+    options?: { readonly snapshotMessage?: string },
+    signal?: AbortSignal
+  ): Promise<readonly MemoryStorageWriteResult[]>;
   move(
     fromPath: string,
     toPath: string,
@@ -448,20 +462,31 @@ export interface CloudMemoryRepoBackend {
     options: MemoryStorageSearchOptions,
     signal?: AbortSignal
   ): Promise<readonly MemoryStorageSearchHit[]>;
-  find(
-    options?: MemoryStorageFindOptions,
+  listHistory(
+    options?: MemoryStorageHistoryOptions,
     signal?: AbortSignal
-  ): Promise<readonly MemoryStorageEntry[]>;
-  transaction?(ops: readonly MemoryStorageTransactionOp[], signal?: AbortSignal): Promise<void>;
+  ): Promise<readonly MemoryStorageCommit[]>;
+  revertCommit(
+    sha: string,
+    options?: MemoryStorageRevertOptions,
+    signal?: AbortSignal
+  ): Promise<MemoryStorageRevertResult>;
 }
 
 export interface CloudMemoryStoragePort {
   getStatus(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
   ensureProvisioned(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
-  openRepo(input: {
-    readonly workspaceId: WorkspaceId;
-    readonly memoryId: string;
-  }): CloudMemoryRepoBackend;
+  deleteRepo(
+    input: MemoryStorageRepoRef & { readonly workspaceId: WorkspaceId },
+    signal?: AbortSignal
+  ): Promise<void>;
+  moveRepoScope(
+    input: MemoryStorageMoveScopeInput & { readonly workspaceId: WorkspaceId },
+    signal?: AbortSignal
+  ): Promise<void>;
+  openRepo(
+    input: MemoryStorageRepoRef & { readonly workspaceId: WorkspaceId }
+  ): CloudMemoryRepoBackend;
 }
 
 export interface RuntimeArtifactsPort {

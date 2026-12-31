@@ -122,7 +122,7 @@ lody git-host list --probe
 - **리뷰 및 병합 작업:** MR 탭이나 세션 바에서 코멘트 작성, 답글, 스레드 해결/해제, **Approve / Unapprove**, **Ready for review** 전환, **Merge / Squash / Rebase**, **Close / Reopen**, 소스 브랜치 삭제를 바로 실행합니다.
 - **수동 클론 없는 관리형 워크트리:** New Chat에서 활성화된 GitLab 저장소와 기준 브랜치를 선택하기만 하면 Lody가 공유 bare 저장소와 세션별 격리 [워크트리](/ko/docs/worktrees)를 관리하며, `.git/config`에 토큰을 쓰지 않고 각 Git 작업마다 호스트별 자격 증명과 개인 CA 인증서를 공급합니다.
 - **자동 MR 배지 및 서버 호환성:** Open, Draft, Merged, Closed MR 배지가 사이드바와 세션 헤더에 동기화되며, 구버전 또는 제한된 자체 호스팅 GitLab 서버와의 호환성도 자동으로 처리됩니다.
-- **GitLab 자동 전달(Auto Delivery):** GitLab MR 세션에서 세션별 [자동 전달](/ko/docs/automations)을 켜면 Lody가 초안 MR을 생성하거나 리뷰 준비 상태로 전환하고, 실패한 CI 파이프라인을 복구하며, 충돌을 해결해 자동으로 병합까지 진행합니다.
+- **GitLab 자동 전달(Auto Delivery):** GitLab MR 세션에서 세션별 [자동 전달](/ko/docs/automations/)을 켜면 Lody가 초안 MR을 생성하거나 리뷰 준비 상태로 전환하고, 실패한 CI 파이프라인을 복구하며, 충돌을 해결하고, **GitLab Merge Trains**를 추적(트레인 실패, 타임아웃, 병합 오류, 충돌 복구 포함)해 자동으로 병합까지 진행합니다. CI가 구성되지 않은 저장소에서도 체크가 0개로 보고되면 60초 확인 후 자동 병합을 지원합니다.
 
 ## 자주 묻는 질문
 

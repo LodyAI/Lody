@@ -1,17 +1,23 @@
 import { localeCode, localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
-import { SITE_URL, absolutePageUrl } from './site-url.mjs';
+import { SITE_URL, absolutePageUrl, isBlogGuideSource, mdxSlug, pageHref } from './site-url.mjs';
 import { blogReadingMinutes } from './blog-reading-time.generated';
 
 export type BlogLocale = SiteLocale;
 
 type BlogFrontmatter = {
   title: string;
+  seoTitle?: string;
   date?: string | Date;
+  updatedAt?: string | Date;
+  dateModified?: string | Date;
+  updated?: string | Date;
   author?: string;
   authorLink?: string;
   description?: string;
   image?: string;
+  imageAlt?: string;
   tag?: string;
+  featured?: boolean;
   draft?: boolean;
 };
 
@@ -21,13 +27,17 @@ export type BlogSourceEntry = BlogFrontmatter & {
   };
 };
 
-export type BlogEntry = Omit<BlogFrontmatter, 'date' | 'image'> & {
+export type BlogEntry = Omit<
+  BlogFrontmatter,
+  'date' | 'updatedAt' | 'dateModified' | 'updated' | 'image'
+> & {
   /** Estimated read time in minutes, computed from the MDX body at build time. */
   readingMinutes?: number;
   locale: BlogLocale;
   slug: string;
-  slugSegments: string[];
+  translations?: BlogLocale[];
   date?: string;
+  updatedAt?: string;
   image?: string;
   url: string;
   docPath: string;
@@ -56,10 +66,6 @@ function dateToTimestamp(date?: string): number {
   return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
 }
 
-function getSlug(entry: BlogSourceEntry): string {
-  return entry.info.path.replace(/\.(md|mdx)$/u, '').replace(/\/index$/u, '');
-}
-
 function normalizeImagePath(image: string | undefined): string | undefined {
   if (image === undefined || image.length === 0) return undefined;
   if (/^(?:[a-z]+:)?\/\//iu.test(image)) return image;
@@ -68,28 +74,36 @@ function normalizeImagePath(image: string | undefined): string | undefined {
   return image;
 }
 
+// A published guide can have a pre-existing URL outside the guides directory.
+export function isBlogGuide(entry: BlogEntry): boolean {
+  return isBlogGuideSource(entry.docPath);
+}
+
 export function normalizeBlogEntries(locale: BlogLocale, entries: BlogSourceEntry[]): BlogEntry[] {
   return entries
     .filter((entry) => entry.draft !== true)
     .map((entry): BlogEntry => {
-      const slug = getSlug(entry);
-      const slugSegments = slug.split('/').filter((segment) => segment.length > 0);
+      const slug = mdxSlug(entry.info.path);
       const date = asDateString(entry.date);
+      const updatedAt = asDateString(entry.updatedAt ?? entry.dateModified ?? entry.updated);
 
       return {
         title: entry.title,
+        seoTitle: entry.seoTitle,
         author: entry.author,
         authorLink: entry.authorLink === SITE_URL ? absolutePageUrl('/') : entry.authorLink,
         description: entry.description,
         tag: entry.tag,
+        featured: entry.featured,
         draft: entry.draft,
         locale,
         slug,
-        slugSegments,
         date,
+        updatedAt,
         image: normalizeImagePath(entry.image),
+        imageAlt: entry.imageAlt,
         readingMinutes: blogReadingMinutes[locale]?.[slug],
-        url: localizeSitePath(`/blog/${slug}`, locale),
+        url: pageHref(localizeSitePath(`/blog/${slug}`, locale)),
         docPath: entry.info.path,
       };
     })

@@ -83,12 +83,14 @@ mod plugin_mcp;
 mod plugin_session_events;
 mod plugin_worker;
 mod plugin_workflow_provider;
+mod session_branch_preflight;
 mod session_inbox_deliver;
 #[cfg(test)]
 mod session_inbox_deliver_tests;
 pub mod sqlite_repo_maintenance;
 pub(crate) mod subagent_batcher;
 pub use plugin_worker::{DeclaredWorkflowGrantCheck, EncryptedPluginRootResolver};
+mod cloud_mounts;
 pub mod pr_poller_runner;
 mod project_group;
 mod project_ops;
@@ -96,7 +98,6 @@ mod prompt_provenance;
 pub mod pty;
 mod rate_limits;
 mod remote_read_sync;
-pub mod remote_sync_runner;
 mod roost_history;
 mod runtime_query;
 mod runtime_workdir;
@@ -147,6 +148,7 @@ mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
 mod workspace_git_state;
+mod workspace_move_files;
 mod worktree_archive;
 #[cfg(test)]
 #[path = "worktree_archive_tests.rs"]
@@ -205,10 +207,6 @@ use parking_lot::RwLock;
 pub use pr_poller_runner::{
     PrPollPassSummary, PrPollTargetSpec, collect_workspace_pr_poll_targets, poll_github_targets,
 };
-pub use remote_sync_runner::{
-    DEFAULT_CLOUD_REMOTE_ID, RemoteSyncWakeReason, WorkspaceRemoteSyncState,
-    tick_workspace_remote_sync, tick_workspace_remote_sync_at,
-};
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
 use session_chat_data_plane::SessionStorageKind;
@@ -227,11 +225,10 @@ pub use workspace::{
 
 const DEFAULT_SETTLING_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn permission_timeout_from_env() -> Duration {
+fn permission_timeout_from_env() -> Option<Duration> {
     lody_env::RuntimeTestEnv::from_process()
         .permission_timeout_ms
         .map(Duration::from_millis)
-        .unwrap_or_else(|| Duration::from_millis(lody_kernel::DEFAULT_PERMISSION_TIMEOUT_MS))
 }
 
 pub type AgentEnvBuilder = dyn Fn(&Path) -> BTreeMap<String, String> + Send + Sync;
@@ -283,7 +280,10 @@ pub struct DaemonRuntime {
     attachments: Arc<attachments::LocalSessionAttachmentStore>,
     attachment_backfill: Arc<attachment_backfill::AttachmentBackfillCoordinator>,
     project_catalog_data_dir: Option<PathBuf>,
+    /// Sorbet's user-level data directory (`SORBET_DATA_DIR` or `~/.sorbet`), resolved by the host.
+    sorbet_data_dir: Option<PathBuf>,
     workspace_bundle: Arc<workspace_bundle::LocalWorkspaceBundleService>,
+    local_workspaces: Option<Arc<dyn lody_ports::LocalWorkspacesPort>>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     data_plane_slot: Arc<RwLock<Option<Arc<dyn DataPlaneSyncPort>>>>,
     push_sink_slot: Arc<RwLock<Option<Arc<dyn lody_ports::DataPlanePushSink>>>>,
@@ -316,7 +316,7 @@ pub struct DaemonRuntime {
     pub(crate) refreshed_project_git_workspaces:
         Arc<parking_lot::Mutex<std::collections::HashSet<WorkspaceId>>>,
     settling_timeout: Duration,
-    permission_timeout: Duration,
+    permission_timeout: Option<Duration>,
     cancel_drain_timeout: Duration,
     launch_mode: String,
     schedules_disabled_override: Arc<std::sync::atomic::AtomicBool>,
@@ -429,7 +429,9 @@ impl DaemonRuntime {
             attachments,
             attachment_backfill: Arc::new(attachment_backfill::AttachmentBackfillCoordinator::new()),
             project_catalog_data_dir: None,
+            sorbet_data_dir: None,
             workspace_bundle,
+            local_workspaces: None,
             data_plane: None,
             data_plane_slot,
             push_sink_slot,
@@ -559,11 +561,49 @@ impl DaemonRuntime {
     }
 
     pub async fn start_sorbet_store_mirror(&self) -> PortResult<()> {
+        self.migrate_legacy_sorbet_data_directory().await;
         let sorbet = self.e2ee_gateway.sorbet_control();
         let sink: Arc<dyn lody_agent::StoreMirrorSink> = Arc::clone(&self.store_mirror_sink) as _;
         let sub = sorbet.subscribe_store_mirror(Arc::clone(&sink)).await?;
         *self.store_mirror_sub.lock() = Some(sub);
         Ok(())
+    }
+
+    /// MIGRATION (remove in the next release): earlier Lody builds kept Sorbet state at
+    /// `<LodyDataDir>/sorbet`. Move an existing legacy store into Sorbet's own directory
+    /// once when the Sorbet directory has no content yet, after retiring its legacy service.
+    async fn migrate_legacy_sorbet_data_directory(&self) {
+        let (Some(data_dir), Some(target)) = (
+            self.project_catalog_data_dir.as_deref(),
+            self.sorbet_data_dir.as_deref(),
+        ) else {
+            return;
+        };
+        let legacy = data_dir.join("sorbet");
+        if legacy == target || !legacy.is_dir() {
+            return;
+        }
+        let retire_budget =
+            Duration::from_millis(1_500).min(crate::sorbet_retire::SORBET_SERVICE_RETIRE_BUDGET);
+        let retired = crate::sorbet_retire::retire_sorbet_acp_service(&legacy, retire_budget).await;
+        lody_telemetry::tracing::debug!(
+            retired,
+            "legacy sorbet ACP service retire completed before migration"
+        );
+        match lody_agent::sorbet_data_dir::migrate_legacy_sorbet_data_directory(&legacy, target) {
+            Ok(true) => {
+                lody_telemetry::tracing::debug!(
+                    "moved legacy Sorbet store into Sorbet data directory"
+                );
+            }
+            Ok(false) => {}
+            Err(error) => {
+                lody_telemetry::tracing::warn!(
+                    %error,
+                    "legacy Sorbet store migration failed"
+                );
+            }
+        }
     }
 
     pub fn with_mcp_stdio_mount_builder(mut self, builder: Arc<McpStdioMountBuilder>) -> Self {
@@ -660,7 +700,7 @@ impl DaemonRuntime {
     fn register_workspace_project(
         &self,
         workspace_id: &WorkspaceId,
-        name: &str,
+        name: Option<&str>,
         root_path: &Path,
     ) -> PortResult<AppResponse> {
         let descriptors = project_ops::git_host_descriptors(self);
@@ -670,7 +710,11 @@ impl DaemonRuntime {
             .inspect_git_summary_with_hosts(root_path, &descriptors);
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let mut record = project_ops::with_project_store(&self.deps, workspace_id, |store| {
-            store.register_project_with_git_summary(name, root_path, now_ms, Some(&git_summary))
+            let name = match name {
+                Some(name) => name.to_owned(),
+                None => project_ops::default_project_name(store, root_path)?,
+            };
+            store.register_project_with_git_summary(&name, root_path, now_ms, Some(&git_summary))
         })?;
         self.notify_project_catalog_changed(workspace_id);
         if record.git_summary.is_none() {
@@ -694,17 +738,7 @@ impl DaemonRuntime {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<WorkspaceSecurityMode> {
-        match self.deps.engine.read_workspace_security_mode(workspace_id) {
-            Ok(mode) => Ok(mode),
-            Err(err)
-                if err.kind == PortErrorKind::Unavailable
-                    && !self.deps.engine.is_connected()
-                    && workspace_id.0 == "local" =>
-            {
-                Ok(WorkspaceSecurityMode::Plaintext)
-            }
-            Err(err) => Err(err),
-        }
+        cloud_mounts::resolve_workspace_mode(self.deps.engine.as_ref(), workspace_id)
     }
 
     pub(crate) fn ensure_connected_member_plaintext_workspace(
@@ -807,7 +841,6 @@ impl DaemonRuntime {
         explicit_mode: Option<WorkspaceSecurityMode>,
     ) -> PortResult<AttachedWorkspaceView> {
         self.maybe_start_wake_resume_monitor();
-        self.maybe_publish_machine_dotlody_path(workspace_id);
         let mode = match explicit_mode {
             Some(m) => m,
             None => self.resolve_workspace_mode(workspace_id)?,
@@ -817,6 +850,12 @@ impl DaemonRuntime {
             .workspaces
             .write()
             .attach(workspace_id, mode, &self.root_cancel)?;
+        // The TS encrypted catalog can precede the personal keyring. Until then even
+        // a local probe can create a permanent plaintext room in the shared engine.
+        if view.security_mode == WorkspaceSecurityMode::Unknown {
+            return Ok(view);
+        }
+        self.maybe_publish_machine_dotlody_path(workspace_id);
         self.ensure_workspace_supervisor(workspace_id);
         project_ops::schedule_workspace_project_git_refresh(self, workspace_id);
         crate::machine_agent_config::resume_pending_provider_setups(self, workspace_id);
@@ -854,19 +893,6 @@ impl DaemonRuntime {
                 workspace_id: workspace_id.clone(),
                 workspace_encrypted,
             });
-    }
-
-    pub(crate) fn enable_attachment_backfill_for_mounted_workspaces(&self) {
-        let workspace_ids: Vec<WorkspaceId> = self
-            .workspaces
-            .read()
-            .list_views()
-            .into_iter()
-            .map(|v| v.workspace_id)
-            .collect();
-        for ws in workspace_ids {
-            self.maybe_enable_attachment_backfill(&ws);
-        }
     }
 
     pub(crate) fn ensure_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
@@ -908,31 +934,18 @@ impl DaemonRuntime {
         }
     }
 
-    /// Signals an explicit remote-sync reconnect for `workspace_id`, clearing any active
-    /// failure backoff window and waking the workspace supervisor immediately.
-    pub fn request_workspace_remote_reconnect(&self, workspace_id: &WorkspaceId) {
-        self.spawn_restore_machine_document(workspace_id);
-        let wake_opt = {
-            let table = self.workspaces.read();
-            let Some(mount) = table.get(workspace_id) else {
-                return;
-            };
-            if let Some(sync) = mount.remote_sync_state() {
-                sync.lock().request_reconnect();
+    /// Runs once the cloud connection is attached: the state it needs may predate it.
+    pub(crate) fn wake_mounts_after_cloud_attach(&self) {
+        let views = self.workspaces.read().list_views();
+        for view in views {
+            // Both machine restore and attachment scans can create Meta on first access.
+            if view.security_mode == WorkspaceSecurityMode::Unknown {
+                continue;
             }
-            mount.supervisor_wake().cloned()
-        };
-        if let Some(wake) = wake_opt {
-            wake.notify_one();
-        }
-    }
-
-    pub(crate) fn request_all_workspaces_remote_reconnect(&self) {
-        for view in self.workspaces.read().list_views() {
             self.spawn_restore_machine_document(&view.workspace_id);
+            self.maybe_enable_attachment_backfill(&view.workspace_id);
         }
-        let wakes = self.workspaces.read().request_all_remote_reconnects();
-        for wake in wakes {
+        for wake in self.workspaces.read().supervisor_wakes() {
             wake.notify_one();
         }
     }
@@ -1000,11 +1013,7 @@ impl DaemonRuntime {
         self.archived_sessions
             .write()
             .retain(|(ws, _), _| ws != workspace_id);
-        ignore_unwired(
-            self.deps
-                .engine
-                .remove_workspace_remote(workspace_id, DEFAULT_CLOUD_REMOTE_ID),
-        )?;
+        ignore_unwired(self.deps.engine.remove_workspace_remotes(workspace_id))?;
         self.deps.inbox.erase_workspace_inbox(workspace_id)?;
         self.deps.diff_store.erase_workspace_diffs(workspace_id)?;
         ignore_unwired(
@@ -1044,6 +1053,7 @@ impl DaemonRuntime {
     ) -> PortResult<usize> {
         self.attachment_backfill.disable_workspace(workspace_id);
         self.store_mirror_sink.unregister_workspace(workspace_id);
+        self.deps.diff_store.close_workspace(workspace_id);
         self.e2ee_gateway.invalidate_machine_sharing_cache();
         let disposition = self.workspaces.write().begin_detach(workspace_id);
 
@@ -1115,6 +1125,7 @@ impl DaemonRuntime {
             local_project_id,
             explicit_project_root,
             explicit_base_branch,
+            None,
             use_worktree,
             custom_acp,
             None,
@@ -1129,6 +1140,7 @@ impl DaemonRuntime {
         local_project_id: Option<LocalProjectId>,
         explicit_project_root: Option<PathBuf>,
         explicit_base_branch: Option<String>,
+        explicit_new_branch: Option<String>,
         use_worktree: bool,
         custom_acp: Option<CustomCommandSpec>,
         session_config: Option<lody_ports::AcpSessionStartupConfig>,
@@ -1241,6 +1253,7 @@ impl DaemonRuntime {
                 local_project_id,
                 project_root,
                 base_branch,
+                new_branch: explicit_new_branch,
                 use_worktree,
                 custom_acp,
                 session_config,
@@ -1277,6 +1290,7 @@ impl DaemonRuntime {
         local_project_id: Option<LocalProjectId>,
         explicit_project_root: Option<PathBuf>,
         explicit_base_branch: Option<String>,
+        explicit_new_branch: Option<String>,
         use_worktree: bool,
         adapter_id: String,
         custom_acp: Option<CustomCommandSpec>,
@@ -1286,6 +1300,15 @@ impl DaemonRuntime {
         mode_id: Option<String>,
         model_id: Option<String>,
     ) -> PortResult<AppResponse> {
+        session_branch_preflight::preflight_local_create_request(
+            self,
+            &workspace_id,
+            local_project_id.as_ref(),
+            explicit_project_root.as_deref(),
+            explicit_base_branch.as_deref(),
+            explicit_new_branch.as_deref(),
+            use_worktree,
+        )?;
         if self.is_session_archived(&workspace_id, &session_id) {
             return Err(PortError::session_archived(&session_id.0));
         }
@@ -1331,7 +1354,13 @@ impl DaemonRuntime {
         } else {
             None
         };
+        let dp_opt = self.data_plane_slot.read().clone();
         tokio::task::spawn_blocking(move || -> PortResult<()> {
+            if let Some(dp) = dp_opt.as_ref()
+                && dp.is_meta_doc_deleted(&ws_persist, &format!("session-{}", sid_persist.0))?
+            {
+                return Err(PortError::session_deleted(&sid_persist.0));
+            }
             deps.inbox.admit_turn(&AdmittedTurnInput {
                 workspace_id: ws_persist.clone(),
                 session_id: sid_persist.clone(),
@@ -1435,6 +1464,7 @@ impl DaemonRuntime {
             local_project_id,
             explicit_project_root,
             explicit_base_branch,
+            explicit_new_branch,
             use_worktree,
             custom_acp,
             session_config,
@@ -1514,7 +1544,7 @@ impl DaemonRuntime {
             }
             AppCommand::RegisterProject { name, root_path } => {
                 let (workspace_id, _) = self.resolve_project_workspace(None)?;
-                self.register_workspace_project(&workspace_id, &name, &root_path)
+                self.register_workspace_project(&workspace_id, Some(&name), &root_path)
             }
             AppCommand::RegisterWorkspaceProject {
                 workspace_id,
@@ -1522,7 +1552,22 @@ impl DaemonRuntime {
                 root_path,
             } => {
                 let (workspace_id, _) = self.resolve_project_workspace(Some(&workspace_id))?;
-                self.register_workspace_project(&workspace_id, &name, &root_path)
+                self.register_workspace_project(&workspace_id, name.as_deref(), &root_path)
+            }
+            AppCommand::RenameProject {
+                workspace_id,
+                local_project_id,
+                name,
+            } => {
+                let (workspace_id, _) = self.resolve_project_workspace(Some(&workspace_id))?;
+                let rec = project_ops::rename_project(
+                    &self.deps,
+                    &workspace_id,
+                    &local_project_id,
+                    &name,
+                )?;
+                self.notify_project_catalog_changed(&workspace_id);
+                Ok(AppResponse::ProjectRenamed(rec))
             }
             AppCommand::DeleteProject {
                 workspace_id,
@@ -1562,6 +1607,7 @@ impl DaemonRuntime {
                 turn_id,
                 local_project_id,
                 base_branch,
+                new_branch,
                 use_worktree,
                 adapter_id,
                 custom_acp,
@@ -1571,7 +1617,7 @@ impl DaemonRuntime {
                 mode_id,
                 model_id,
             } => {
-                self.admit_turn_and_wake(
+                Box::pin(self.admit_turn_and_wake(
                     caller,
                     workspace_id,
                     session_id,
@@ -1579,6 +1625,7 @@ impl DaemonRuntime {
                     local_project_id,
                     None,
                     base_branch,
+                    new_branch,
                     use_worktree,
                     adapter_id,
                     custom_acp,
@@ -1587,7 +1634,7 @@ impl DaemonRuntime {
                     title,
                     mode_id,
                     model_id,
-                )
+                ))
                 .await
             }
             AppCommand::SendChat {
@@ -1626,11 +1673,12 @@ impl DaemonRuntime {
                     } else {
                         "default".to_string()
                     };
-                    self.admit_turn_and_wake(
+                    Box::pin(self.admit_turn_and_wake(
                         caller,
                         workspace_id,
                         session_id,
                         turn_id,
+                        None,
                         None,
                         None,
                         None,
@@ -1642,7 +1690,7 @@ impl DaemonRuntime {
                         None,
                         mode_id,
                         model_id,
-                    )
+                    ))
                     .await
                 }
             },
@@ -1804,6 +1852,8 @@ impl DaemonRuntime {
                     prompt_text: patch.prompt_text,
                     rule: patch.rule,
                 };
+                self.catch_up_schedule_for_edit(&workspace_id, &valid_sched)
+                    .await?;
                 let mut out = self.deps.schedule_repo.propose_schedule_edit(
                     &workspace_id,
                     &invoking_session_id,
@@ -2422,15 +2472,11 @@ impl DaemonRuntime {
         if let Some(scope) = root_scope {
             scope.shutdown(budget).await;
         }
-        let sorbet_dir = self
-            .project_catalog_data_dir
-            .as_ref()
-            .map(|dir| dir.join("sorbet"))
-            .or_else(|| {
-                lody_env::HostEnv::from_process()
-                    .ok()
-                    .map(|host| host.data_dir.join("sorbet"))
-            });
+        let sorbet_dir = self.sorbet_data_dir.clone().or_else(|| {
+            lody_env::HostEnv::from_process()
+                .ok()
+                .map(|host| host.sorbet_data_dir())
+        });
         if let Some(sorbet_dir) = sorbet_dir {
             let retire_budget = budget.min(crate::sorbet_retire::SORBET_SERVICE_RETIRE_BUDGET);
             let retired =

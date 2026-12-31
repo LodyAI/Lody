@@ -6,8 +6,12 @@ import {
   getPastedTextClipboardTextForSelection,
   insertPastedTextDraft,
   isPastedTextTooLarge,
+  readPastedTextMentionMeta,
   restoreMessageQuoteDrafts,
+  toPastedTextMentionMeta,
+  type PastedTextDraft,
 } from '../src/lib/pasted-text-draft';
+import type { QuoteSource } from '../src/lib/quote-source';
 import {
   loadConversationQuoteDraft,
   saveConversationQuoteDraft,
@@ -52,19 +56,47 @@ describe('message quote snapshots', () => {
       ).text.trim()
     ).toBe(text);
   });
+  it('separates a quote from what follows with one space', () => {
+    const quote = (currentValue: string, at: number, drafts: PastedTextDraft[] = []) =>
+      insertPastedTextDraft({
+        currentValue,
+        drafts,
+        pastedText: 'Quoted',
+        displayText: '[Q]',
+        selectionStart: at,
+        selectionEnd: at,
+        kind: 'message_quote',
+      })!;
+    const first = quote('', 0);
+    expect(first).toMatchObject({ nextValue: '[Q] ', caret: 4, draft: { start: 0, end: 3 } });
+    expect(quote(first.nextValue, first.caret).nextValue).toBe('[Q] [Q] ');
+    // An existing space is reused and stepped over; a line break needs none.
+    expect(quote('ask me', 3)).toMatchObject({ nextValue: 'ask[Q] me', suffix: '', caret: 7 });
+    expect(quote('ask\nme', 3)).toMatchObject({ nextValue: 'ask[Q]\nme', caret: 6 });
+    // Inserted before an earlier quote, the space moves that quote along too.
+    const { nextValue, nextDrafts } = quote(first.nextValue, 0, first.nextDrafts);
+    expect(nextDrafts.map(({ start, end }) => nextValue.slice(start, end))).toEqual(['[Q]', '[Q]']);
+  });
   it('preserves two excerpts and interleaved questions through storage and repeated editing', () => {
     const snapshot = '  原文 👩🏽‍💻\n\n> nested quote\n```ts\nconst n = 1;\n```\n';
+    const source: QuoteSource = {
+      messageId: 'a',
+      passages: [{ itemIndex: 0, start: 4, text: 'Firstsnapshot' }],
+    };
     const first = insertPastedTextDraft({
       currentValue: 'Question A? ',
+      drafts: [],
       pastedText: snapshot,
       displayText: '\u2007[Quote A]\u2007',
       id: 'a',
       selectionStart: 0,
       selectionEnd: 0,
       kind: 'message_quote',
+      source,
     })!;
     const second = insertPastedTextDraft({
       currentValue: first.nextValue + 'Question B?',
+      drafts: first.nextDrafts,
       pastedText: 'Second snapshot',
       displayText: '\u2007[Quote B]\u2007',
       id: 'b',
@@ -72,7 +104,7 @@ describe('message quote snapshots', () => {
       selectionEnd: first.nextValue.length,
       kind: 'message_quote',
     })!;
-    const drafts = [first.draft, second.draft];
+    const drafts = second.nextDrafts;
     const expanded = applyTextRewrites(
       second.nextValue,
       buildPastedTextRewrites(drafts, second.nextValue)
@@ -83,6 +115,8 @@ describe('message quote snapshots', () => {
     expect(expanded.text.indexOf('Second snapshot')).toBeLessThan(
       expanded.text.indexOf('Question B?')
     );
+    // The source stays on this device: neither the text nor its spans carry it.
+    expect(JSON.stringify(expanded)).not.toContain('Firstsnapshot');
     const values = new Map<string, string>();
     const storage = {
       getItem: (key: string) => values.get(key) ?? null,
@@ -98,6 +132,7 @@ describe('message quote snapshots', () => {
       const restored = loadConversationQuoteDraft(storage, 'draft')!;
       expect(restored.text).toBe(second.nextValue);
       expect(restored.drafts.map((draft) => draft.text)).toEqual([snapshot, 'Second snapshot']);
+      expect(restored.drafts.map((draft) => draft.source)).toEqual([source, undefined]);
       const rewritten = applyTextRewrites(
         restored.text,
         buildPastedTextRewrites(restored.drafts, restored.text)
@@ -224,5 +259,22 @@ describe('isPastedTextTooLarge', () => {
     expect(isPastedTextTooLarge(character.repeat(49_999))).toBe(false);
     expect(isPastedTextTooLarge(character.repeat(50_000))).toBe(true);
     expect(isPastedTextTooLarge(character.repeat(50_001))).toBe(true);
+  });
+});
+
+describe('pasted text mention meta immutability', () => {
+  it('freezes meta payloads so history snapshots cannot be mutated in place', () => {
+    const pasted = toPastedTextMentionMeta({ text: 'body', displayText: '[Pasted 4 chars]' });
+    const quote = toPastedTextMentionMeta({
+      text: 'quoted',
+      displayText: '[Quote]',
+      kind: 'message_quote',
+    });
+    expect(Object.isFrozen(pasted)).toBe(true);
+    expect(Object.isFrozen(quote)).toBe(true);
+    expect(pasted).toEqual({ text: 'body', displayText: '[Pasted 4 chars]' });
+    expect(quote).toEqual({ text: 'quoted', displayText: '[Quote]', kind: 'message_quote' });
+    expect(Object.isFrozen(readPastedTextMentionMeta(pasted))).toBe(true);
+    expect(readPastedTextMentionMeta({ text: 123 })).toBeNull();
   });
 });

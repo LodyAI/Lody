@@ -556,6 +556,7 @@ fn encrypted_mount_requires_matching_verified_binding_and_current_oauth_credenti
         mcp_selection_digest: external_mcp_digest(&mounts),
         owner_user_id: account.0.clone(),
         advertises_session_activity: false,
+        reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
     };
     let mut next_turn = FrozenTurnInvocation {
         turn_id: "next".into(),

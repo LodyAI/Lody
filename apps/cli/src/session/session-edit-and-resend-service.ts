@@ -9,6 +9,7 @@ import {
   assertBotSessionExecutionAccess,
   resolveBotSessionBootstrap,
   resolveEffectiveTurnMemoryBinding,
+  type BotConnectedChannelsReader,
   type MemoryBootstrapReader,
 } from '@/bot/bot-catalog';
 import {
@@ -96,6 +97,7 @@ export class SessionEditAndResendService {
       machineId: string;
       enqueueDispatch(sessionId: SessionId): void;
       readMemoryBootstrap?: MemoryBootstrapReader;
+      listBotConnectedChannels?: BotConnectedChannelsReader;
     }
   ) {}
 
@@ -662,6 +664,7 @@ export class SessionEditAndResendService {
         meta,
         {
           readMemoryBootstrap: this.deps.readMemoryBootstrap,
+          listConnectedChannels: this.deps.listBotConnectedChannels,
           requesterUserId: requestedByUserId,
           explicitMemory: memory,
         }

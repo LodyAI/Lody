@@ -109,9 +109,14 @@ async fn desktop_offline_cold_start_knows_owner_isolates_other_users_and_clears_
     let offline = resolve_embedded_remote_sync(&cfg, "machine-1", None, None).await;
     // PR #4864 (`cloud_config.rs:822-830`) returns `Ok(CloudCredentials)` with `expected_user_id`
     // when the backend is unreachable so `CloudSyncBridge` can reconnect once network returns.
-    assert_eq!(
-        offline.as_ref().and_then(|(_, uid)| uid.as_deref()),
-        Some("user_owner"),
+    assert!(
+        matches!(
+            offline,
+            EmbeddedRemoteSyncOutcome::Attached {
+                authenticated_user_id: Some(ref uid),
+                ..
+            } if uid == "user_owner"
+        ),
         "offline desktop cold start retains host-verified user_id"
     );
     let cached = adapter.control_plane().cached_authenticated_user_id();
@@ -126,24 +131,11 @@ async fn desktop_offline_cold_start_knows_owner_isolates_other_users_and_clears_
     assert_ne!(cached.as_ref().map(|u| u.0.as_str()), None);
 
     // 2. Backend reachable and rejects with Unauthorized: must NOT keep expected_user_id.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let reject_origin = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        loop {
-            let Ok((mut s, _)) = listener.accept().await else {
-                break;
-            };
-            let mut buf = [0u8; 4096];
-            drop(s.read(&mut buf).await);
-            let body = r#"{"status":"success","value":{"valid":false}}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            drop(s.write_all(resp.as_bytes()).await);
-        }
-    });
+    let server = crate::mock_convex_server::MockConvexServer::fixed_convex_success(
+        serde_json::json!({"valid": false}),
+    )
+    .await;
+    let reject_origin = server.url().to_string();
     let reject_profile = make_profile(&reject_origin);
     let reject_rpc = Arc::new(
         ProfileE2eeCloudRpc::new(
@@ -179,7 +171,10 @@ async fn desktop_offline_cold_start_knows_owner_isolates_other_users_and_clears_
         }))
         .expect("seed previous owner");
     let rejected = resolve_embedded_remote_sync(&reject_cfg, "machine-1", None, None).await;
-    assert!(rejected.is_none());
+    assert!(
+        matches!(rejected, EmbeddedRemoteSyncOutcome::Unavailable),
+        "server rejection (Unauthorized) must report Unavailable, never Unauthenticated"
+    );
     let reject_adapter = lody_backend::ControlBackendPortAdapter::new(reject_convex);
     assert_eq!(
         reject_adapter
@@ -188,5 +183,13 @@ async fn desktop_offline_cold_start_knows_owner_isolates_other_users_and_clears_
         None,
         "server rejection (Unauthorized) must clear expected_user_id"
     );
-    server.abort();
+
+    // 3. Confirmed signed-out host bridge (`Ok(None)`) reports `Unauthenticated` so local
+    //    workspace bootstrapping can proceed.
+    *host_bridge.cred.lock().unwrap() = None;
+    let signed_out = resolve_embedded_remote_sync(&reject_cfg, "machine-1", None, None).await;
+    assert!(
+        matches!(signed_out, EmbeddedRemoteSyncOutcome::Unauthenticated),
+        "confirmed signed-out desktop host must report Unauthenticated"
+    );
 }

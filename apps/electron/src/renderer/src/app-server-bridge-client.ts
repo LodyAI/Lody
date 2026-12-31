@@ -3,17 +3,21 @@ import {
   APP_SERVER_PORT_REPLENISH_THRESHOLD,
   APP_SERVER_PORT_WINDOW_BYTES,
   CreditChannel,
-  JSONRPC_VERSION,
-  encodeWireText,
+  MAX_REASSEMBLED_MESSAGE_BYTES,
+  estimateJsonWireBytes,
   measurePortMessageBytes,
   parsePortServerMessage,
   type AppServerPortClientMessage,
-  type BridgeBinaryInboundKind,
-  type BridgeBinaryOutboundKind,
-  type HybridFrameHeader,
   type JsonRpcError,
   type RequestId
-} from '../../shared/app-server-wire'
+} from '@lody/shared/app-server-wire'
+
+// Precomputed UTF-8 byte lengths of fixed JSON-RPC 2.0 envelope framing:
+// '{"jsonrpc":"2.0","id":' (22) + id + ',"method":' (10) + method + [',"params":' (10) + params] + '}' (1)
+const RPC_REQUEST_ENVELOPE_BASE_BYTES = 22 + 10 + 1
+// '{"jsonrpc":"2.0","method":' (26) + method + [',"params":' (10) + params] + '}' (1)
+const RPC_NOTIFICATION_ENVELOPE_BASE_BYTES = 26 + 1
+const RPC_PARAMS_KEY_BYTES = 10
 
 export interface RendererMessagePortLike {
   onmessage: ((event: { data: unknown }) => void) | null
@@ -51,14 +55,6 @@ export class BridgeRpcClientError extends Error {
     this.code = error.code
     this.data = error.data
   }
-}
-
-export interface BridgeBinaryEvent {
-  kind: BridgeBinaryInboundKind
-  header?: HybridFrameHeader
-  payload: Uint8Array
-  streamId: number
-  seqId: number
 }
 
 export interface BridgeNotificationEvent {
@@ -146,16 +142,6 @@ interface PendingClientRpc {
   timer: ReturnType<typeof setTimeout>
 }
 
-interface PartialBinaryChunkAssembly {
-  kind: BridgeBinaryInboundKind
-  header?: HybridFrameHeader
-  streamId: number
-  seqId: number
-  totalBytes: number
-  receivedBytes: number
-  chunks: Uint8Array[]
-}
-
 export interface AppServerBridgeClientOptions {
   targetWindow?: RendererWindowTargetLike
   windowBytes?: number
@@ -185,13 +171,11 @@ export class AppServerBridgeClient {
   private inboundAckScheduled = false
   private readonly pendingRpcs = new Map<string, PendingClientRpc>()
   private readonly queuedRpcIds = new Set<string>()
-  private readonly binaryAssemblies = new Map<string, PartialBinaryChunkAssembly>()
   private pendingConnectCleanup: (() => void) | null = null
   private stopReissueListener: (() => void) | null = null
 
   private readonly readyEmitter = new BufferedEmitter<BridgeReadyEvent>()
   private readonly notificationEmitter = new BufferedEmitter<BridgeNotificationEvent>()
-  private readonly binaryEmitter = new BufferedEmitter<BridgeBinaryEvent>()
   private readonly fenceEmitter = new BufferedEmitter<BridgeFenceEvent>()
   private readonly errorEmitter = new BufferedEmitter<{ code: string; message: string }>()
 
@@ -218,6 +202,10 @@ export class AppServerBridgeClient {
     return this.port !== null && !this.closed
   }
 
+  get isClosed(): boolean {
+    return this.closed
+  }
+
   get availableSendCredit(): number {
     return this.outboundCredit.available
   }
@@ -236,10 +224,6 @@ export class AppServerBridgeClient {
 
   onNotification(listener: (event: BridgeNotificationEvent) => void): () => void {
     return this.notificationEmitter.on(listener)
-  }
-
-  onBinary(listener: (event: BridgeBinaryEvent) => void): () => void {
-    return this.binaryEmitter.on(listener)
   }
 
   onFenceUpdated(listener: (event: BridgeFenceEvent) => void): () => void {
@@ -344,7 +328,6 @@ export class AppServerBridgeClient {
         pending.reject(replacedError)
       }
       this.queuedRpcIds.clear()
-      this.binaryAssemblies.clear()
       this.outboundCredit.resetEpoch(0)
       this.inboundCredit.resetEpoch(0)
       this.inboundAckScheduled = false
@@ -410,17 +393,25 @@ export class AppServerBridgeClient {
     }
     const id: RequestId = this.nextRpcId++
     const key = String(id)
-    const byteCost = Math.max(
-      1,
-      encodeWireText(
-        JSON.stringify({
-          jsonrpc: JSONRPC_VERSION,
-          id,
-          method,
-          ...(params !== undefined ? { params } : {})
-        })
-      ).byteLength
-    )
+    const baseCost =
+      RPC_REQUEST_ENVELOPE_BASE_BYTES + estimateJsonWireBytes(id) + estimateJsonWireBytes(method)
+    let rawCost = baseCost
+    if (params !== undefined) {
+      try {
+        const paramsCost = estimateJsonWireBytes(
+          params,
+          Math.max(1, MAX_REASSEMBLED_MESSAGE_BYTES - baseCost - RPC_PARAMS_KEY_BYTES),
+          { strictJson: true }
+        )
+        rawCost =
+          baseCost + RPC_PARAMS_KEY_BYTES < MAX_REASSEMBLED_MESSAGE_BYTES
+            ? baseCost + RPC_PARAMS_KEY_BYTES + paramsCost
+            : MAX_REASSEMBLED_MESSAGE_BYTES
+      } catch (err) {
+        return Promise.reject(err instanceof Error ? err : new Error(String(err)))
+      }
+    }
+    const byteCost = Math.max(1, Math.min(MAX_REASSEMBLED_MESSAGE_BYTES, rawCost))
 
     return new Promise<TResult>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -458,16 +449,20 @@ export class AppServerBridgeClient {
     if (this.closed || !this.port) {
       throw new BridgePortClosedError()
     }
-    const byteCost = Math.max(
-      1,
-      encodeWireText(
-        JSON.stringify({
-          jsonrpc: JSONRPC_VERSION,
-          method,
-          ...(params !== undefined ? { params } : {})
-        })
-      ).byteLength
-    )
+    const baseCost = RPC_NOTIFICATION_ENVELOPE_BASE_BYTES + estimateJsonWireBytes(method)
+    let rawCost = baseCost
+    if (params !== undefined) {
+      const paramsCost = estimateJsonWireBytes(
+        params,
+        Math.max(1, MAX_REASSEMBLED_MESSAGE_BYTES - baseCost - RPC_PARAMS_KEY_BYTES),
+        { strictJson: true }
+      )
+      rawCost =
+        baseCost + RPC_PARAMS_KEY_BYTES < MAX_REASSEMBLED_MESSAGE_BYTES
+          ? baseCost + RPC_PARAMS_KEY_BYTES + paramsCost
+          : MAX_REASSEMBLED_MESSAGE_BYTES
+    }
+    const byteCost = Math.max(1, Math.min(MAX_REASSEMBLED_MESSAGE_BYTES, rawCost))
     this.enqueueOrSend(
       {
         type: 'rpc-notification',
@@ -476,81 +471,6 @@ export class AppServerBridgeClient {
       },
       byteCost
     )
-  }
-
-  sendBinary(
-    kind: BridgeBinaryOutboundKind,
-    payload: Uint8Array,
-    header?: HybridFrameHeader,
-    streamId?: number
-  ): void {
-    if (this.closed || !this.port) {
-      throw new BridgePortClosedError()
-    }
-    const view = new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength)
-    this.enqueueOrSend(
-      {
-        type: 'binary',
-        kind,
-        ...(header ? { header } : {}),
-        payload: view,
-        ...(streamId !== undefined ? { streamId } : {})
-      },
-      Math.max(1, view.byteLength)
-    )
-  }
-
-  /**
-   * Sends a binary frame with a unique `correlationId` and awaits the server's
-   * correlated `rpc-response` receipt (rejecting on outbound queue overflow,
-   * disconnect, timeout, or server-side write error).
-   */
-  sendBinaryWithAck<TResult = unknown>(
-    kind: BridgeBinaryOutboundKind,
-    payload: Uint8Array,
-    header?: HybridFrameHeader,
-    options?: { streamId?: number; timeoutMs?: number }
-  ): Promise<TResult> {
-    if (this.closed || !this.port) {
-      return Promise.reject(new BridgePortClosedError())
-    }
-    const correlationId = `bin:${this.nextRpcId++}`
-    const timeoutMs = options?.timeoutMs ?? this.defaultRequestTimeoutMs
-    const view = new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength)
-    const byteCost = Math.max(1, view.byteLength)
-
-    return new Promise<TResult>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingRpcs.delete(correlationId)
-        this.queuedRpcIds.delete(correlationId)
-        this.outboundCredit.removeQueuedById(correlationId)
-        reject(new Error(`Bridge binary '${kind}' timed out after ${timeoutMs}ms`))
-      }, timeoutMs)
-
-      this.pendingRpcs.set(correlationId, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
-        timer
-      })
-
-      const sentOrQueued = this.enqueueOrSend(
-        {
-          type: 'binary',
-          kind,
-          header: { ...(header ?? {}), correlationId },
-          payload: view,
-          ...(options?.streamId !== undefined ? { streamId: options.streamId } : {})
-        },
-        byteCost,
-        correlationId
-      )
-      if (!sentOrQueued) {
-        this.pendingRpcs.delete(correlationId)
-        this.queuedRpcIds.delete(correlationId)
-        clearTimeout(timer)
-        reject(new Error(`Bridge outbound queue overflowed while sending binary '${kind}'`))
-      }
-    })
   }
 
   close(reason = 'Bridge client closed'): void {
@@ -568,10 +488,8 @@ export class AppServerBridgeClient {
     this.queuedRpcIds.clear()
     this.outboundCredit.close()
     this.inboundCredit.close()
-    this.binaryAssemblies.clear()
     this.readyEmitter.clear()
     this.notificationEmitter.clear()
-    this.binaryEmitter.clear()
     this.fenceEmitter.clear()
     this.errorEmitter.clear()
 
@@ -648,8 +566,6 @@ export class AppServerBridgeClient {
         if (!this.port || this.closed) break
         if (entry.item.type === 'rpc-request') {
           this.queuedRpcIds.delete(String(entry.item.id))
-        } else if (entry.item.type === 'binary' && entry.item.header?.correlationId) {
-          this.queuedRpcIds.delete(entry.item.header.correlationId)
         }
         this.port.postMessage({
           ...entry.item,
@@ -691,9 +607,6 @@ export class AppServerBridgeClient {
             ...(msg.params !== undefined ? { params: msg.params } : {})
           })
           break
-        case 'binary':
-          this.handleBinaryMessage(msg)
-          break
         case 'fence-updated':
           this.fenceEmitter.emit({
             accountEpoch: msg.accountEpoch,
@@ -713,64 +626,5 @@ export class AppServerBridgeClient {
         this.scheduleInboundAckFlush()
       }
     }
-  }
-
-  private handleBinaryMessage(msg: {
-    kind: BridgeBinaryInboundKind
-    header?: HybridFrameHeader
-    payload: Uint8Array
-    streamId: number
-    seqId: number
-  }): void {
-    const totalBytes = msg.header?.totalBytes
-    const partIndex = msg.header?.partIndex
-    if (
-      typeof totalBytes === 'number' &&
-      typeof partIndex === 'number' &&
-      totalBytes > msg.payload.byteLength
-    ) {
-      const key = `${msg.kind}:${msg.streamId}:${msg.seqId}:${msg.header?.correlationId ?? ''}`
-      let entry = this.binaryAssemblies.get(key)
-      if (!entry) {
-        entry = {
-          kind: msg.kind,
-          header: msg.header,
-          streamId: msg.streamId,
-          seqId: msg.seqId,
-          totalBytes,
-          receivedBytes: 0,
-          chunks: []
-        }
-        this.binaryAssemblies.set(key, entry)
-      }
-      entry.chunks.push(msg.payload)
-      entry.receivedBytes += msg.payload.byteLength
-      if (entry.receivedBytes < entry.totalBytes) {
-        return
-      }
-      this.binaryAssemblies.delete(key)
-      const merged = new Uint8Array(entry.totalBytes)
-      let offset = 0
-      for (const chunk of entry.chunks) {
-        merged.set(chunk, offset)
-        offset += chunk.byteLength
-      }
-      this.binaryEmitter.emit({
-        kind: entry.kind,
-        header: entry.header,
-        payload: merged,
-        streamId: entry.streamId,
-        seqId: entry.seqId
-      })
-      return
-    }
-
-    this.binaryEmitter.emit({
-      kind: msg.kind,
-      ...(msg.header ? { header: msg.header } : {}),
-      payload: msg.payload,
-      streamId: msg.streamId,
-      seqId: msg.seqId
-    })
   }
 }

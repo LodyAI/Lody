@@ -1,4 +1,4 @@
-import type { SessionInputBlock } from '@lody/shared';
+import type { AllowedSessionImageMimeType, SessionInputBlock } from '@lody/shared';
 import { getIpcServices } from './electron-ipc-client';
 import { throwIfSendAborted } from './session-send-resources';
 
@@ -12,7 +12,7 @@ export type ElectronLocalAttachmentDraft =
       kind: 'image';
       localImageId: string;
       name: string;
-      mimeType: string;
+      mimeType: AllowedSessionImageMimeType;
       source: Blob;
       localSourcePath?: undefined;
     }
@@ -20,7 +20,7 @@ export type ElectronLocalAttachmentDraft =
       kind: 'image';
       localImageId: string;
       name: string;
-      mimeType: string;
+      mimeType: AllowedSessionImageMimeType;
       localSourcePath: string;
       source?: Blob;
     }

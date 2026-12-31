@@ -16,11 +16,13 @@ import { canReadProcNetTcp, lookupLoopbackPeerUid } from './loopback-peer-uid';
 import {
   decodeBotToolsHeaderValue,
   decodeMemoryToolsHeaderValue,
+  deriveLodyMcpHttpSessionToken,
   MCP_HTTP_BOT_HEADER,
   MCP_HTTP_MACHINE_ID_HEADER,
   MCP_HTTP_MEMORY_HEADER,
   MCP_HTTP_PREFERRED_PORT_ENV,
   MCP_HTTP_SESSION_ID_HEADER,
+  MCP_HTTP_SESSION_TOKEN_PREFIX,
   MCP_HTTP_TOKEN_ENV,
   MCP_HTTP_WORKDIR_B64_HEADER,
   MCP_HTTP_WORKSPACE_ID_HEADER,
@@ -356,7 +358,22 @@ async function handleRequest(
 
   const authorization = singleHeader(req, 'authorization');
   const bearer = authorization?.startsWith('Bearer ') ? authorization.slice(7) : null;
-  if (!bearer || !timingSafeTokenEqual(bearer, token)) {
+  if (!bearer) {
+    reject(res, 401, 'Unauthorized');
+    return;
+  }
+
+  let parsedContext: ReturnType<typeof parseSessionContextHeaders> | undefined;
+  if (bearer.startsWith(MCP_HTTP_SESSION_TOKEN_PREFIX)) {
+    parsedContext = parseSessionContextHeaders(req);
+    if (
+      !parsedContext ||
+      !timingSafeTokenEqual(bearer, deriveLodyMcpHttpSessionToken(token, parsedContext))
+    ) {
+      reject(res, 401, 'Unauthorized');
+      return;
+    }
+  } else if (!timingSafeTokenEqual(bearer, token)) {
     reject(res, 401, 'Unauthorized');
     return;
   }
@@ -389,7 +406,7 @@ async function handleRequest(
     }
   }
 
-  const context = parseSessionContextHeaders(req);
+  const context = parsedContext === undefined ? parseSessionContextHeaders(req) : parsedContext;
   if (!context) {
     reject(res, 400, 'Missing or invalid Lody MCP session context headers');
     return;

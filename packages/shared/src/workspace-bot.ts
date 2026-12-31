@@ -1,3 +1,9 @@
+import { isSensitiveAgentRoleConfigOptionKey } from './agent-role';
+import {
+  isModelScopedSessionDefaultConfigId,
+  type ModelScopedSessionDefaultConfigId,
+} from './agent-session-defaults';
+import type { AcpConfigOptionValue } from './ai';
 import {
   isPlainRecord,
   normalizeBoundedText,
@@ -11,13 +17,42 @@ import { isBotBackgroundContextSession, isBotSession, readSessionBotId } from '.
 
 export const WORKSPACE_BOT_VERSION = 1 as const;
 export const DEFAULT_BOT_NAME = 'Lody';
-const BOT_NAME_MAX_CHARS = 120;
+export const BOT_NAME_MAX_CHARS = 120;
 export const BOT_DESCRIPTION_MAX_CHARS = 280;
 export const BOT_AVATAR_URL_MAX_CHARS = 24_000;
-const BOT_LIST_MAX_ITEMS = 64;
+export const BOT_AVATAR_REV_MAX_CHARS = 64;
+export const BOT_LIST_MAX_ITEMS = 64;
+export const BOT_RUN_CONFIG_MODEL_ID_MAX_CHARS = 240;
+export const BOT_RUN_CONFIG_OPTION_VALUE_MAX_CHARS = 120;
+export const BOT_RUN_CONFIG_MAX_OPTIONS = 16;
 
 type BotKind = 'primary' | 'specialist';
 export type BotVisibility = 'private' | 'workspace';
+
+/** Model-scoped option keys permitted in `WorkspaceBot.runConfig.configOptionValues`. */
+export type BotRunConfigOptionKey = ModelScopedSessionDefaultConfigId;
+
+export type BotRunConfigOptionValues = Readonly<
+  Partial<Record<BotRunConfigOptionKey, AcpConfigOptionValue>>
+>;
+
+/**
+ * Non-empty Bot-level model and thinking configuration shared across every Bot
+ * surface (main chat, Feishu/IM channels, GitHub/Schedule triggers, and
+ * collaboration requests). Stored directly on `WorkspaceBot` in Workspace Flock
+ * so switching model or thinking effort takes effect immediately across every
+ * channel without sending a message in main chat first. Omit `runConfig`
+ * (`undefined`) to inherit the bound Lody Agent's defaults.
+ */
+export type BotRunConfig =
+  | {
+      readonly modelId: string;
+      readonly configOptionValues?: BotRunConfigOptionValues;
+    }
+  | {
+      readonly modelId?: undefined;
+      readonly configOptionValues: BotRunConfigOptionValues;
+    };
 
 /**
  * First-class Bot entity stored in Workspace Flock (`['bot', BotId]`).
@@ -34,12 +69,19 @@ export type WorkspaceBot = {
   readonly visibility: BotVisibility;
   readonly name: string;
   readonly description?: string;
-  readonly avatarUrl?: string;
+  /**
+   * Short revision token pointing to this Bot's custom avatar blob in the lazy
+   * `{workspaceId}:ba` Flock (`['avatar', botId]`). Inline base64 data URLs
+   * never enter Workspace Flock; cleared automatically when `isArchived` is true.
+   */
+  readonly avatarRev?: string;
   /** Current active underlying session hosting this Bot's conversation stream. */
   readonly activeSessionId: SessionId;
   /** Host execution machine and optional agent configuration for this Bot. */
   readonly machineId: MachineId;
   readonly agentConfigId?: AgentConfigId;
+  /** Optional Bot-level model & thinking overrides shared across all surfaces/channels. */
+  readonly runConfig?: BotRunConfig;
   /** Optional mounted memory binding (at most one per Bot). */
   readonly memory?: MemoryBinding;
   /** Bot-level default MCP servers; explicit project-level `[]` disables still take precedence. */
@@ -59,6 +101,7 @@ export type BotProfile = {
   readonly name: string;
   readonly description?: string;
   readonly memory?: MemoryBinding;
+  readonly runConfig?: BotRunConfig;
   readonly avatarUrl?: string;
   readonly visibility: BotVisibility;
   readonly mcpServerIds?: readonly McpServerId[];
@@ -126,6 +169,7 @@ export const verifyWorkspaceBotOwnership = (
 
 declare const VERIFIED_WORKSPACE_BOT: unique symbol;
 export type VerifiedWorkspaceBot = WorkspaceBot & { readonly [VERIFIED_WORKSPACE_BOT]: true };
+export type VerifiedSpecialistBot = VerifiedWorkspaceBot & { readonly kind: 'specialist' };
 
 export function verifyWorkspaceBot(
   bot: WorkspaceBot | null | undefined,
@@ -135,6 +179,37 @@ export function verifyWorkspaceBot(
     ? (bot as VerifiedWorkspaceBot)
     : null;
 }
+
+export function isVerifiedSpecialistBot(
+  bot: VerifiedWorkspaceBot | null | undefined
+): bot is VerifiedSpecialistBot {
+  return Boolean(bot && bot.kind === 'specialist');
+}
+
+/**
+ * Resolves an active, ownership-verified Bot managed by `userId`.
+ * Fails closed when `workspaceId`, `userId`, or `botId` is absent, archived,
+ * unverified, or owned by another user.
+ */
+export function findManagedActiveWorkspaceBot(
+  bots: readonly WorkspaceBot[],
+  botId: string | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  userId: string | null | undefined
+): VerifiedWorkspaceBot | null {
+  const normalizedId = botId?.trim();
+  if (!normalizedId || !workspaceId || !userId) return null;
+  const found = bots.find((entry) => entry.id === normalizedId);
+  if (!found || found.isArchived) return null;
+  const verified = verifyWorkspaceBot(found, workspaceId);
+  if (!verified || !canManageWorkspaceBot(verified, userId)) return null;
+  return verified;
+}
+
+export const normalizeBotSkillNames = (
+  raw: unknown,
+  maxCount = BOT_LIST_MAX_ITEMS
+): string[] | undefined => normalizeStringList(raw, maxCount);
 
 const normalizeStringList = (raw: unknown, maxCount = BOT_LIST_MAX_ITEMS): string[] | undefined => {
   if (!Array.isArray(raw)) return undefined;
@@ -153,6 +228,118 @@ const normalizeStringList = (raw: unknown, maxCount = BOT_LIST_MAX_ITEMS): strin
 
 const normalizeRevision = (raw: unknown): number =>
   typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 ? raw : 1;
+
+/**
+ * Config option keys permitted in `WorkspaceBot.runConfig.configOptionValues`.
+ *
+ * Restricts persisted Bot overrides strictly to non-sensitive model-scoped
+ * controls (thinking/reasoning effort and model speed), never permission, plan,
+ * interaction modes, or secret-shaped keys.
+ */
+export const isBotRunConfigOptionKey = (key: string): key is BotRunConfigOptionKey => {
+  const trimmed = key.trim();
+  if (!trimmed || isSensitiveAgentRoleConfigOptionKey(trimmed)) return false;
+  return isModelScopedSessionDefaultConfigId(trimmed);
+};
+
+export const normalizeBotRunConfig = (raw: unknown): BotRunConfig | undefined => {
+  if (!isPlainRecord(raw)) return undefined;
+  const rawModelId = typeof raw.modelId === 'string' ? raw.modelId.trim() : '';
+  const modelId =
+    rawModelId.length > 0 && rawModelId.length <= BOT_RUN_CONFIG_MODEL_ID_MAX_CHARS
+      ? rawModelId
+      : undefined;
+  let configOptionValues: Partial<Record<BotRunConfigOptionKey, AcpConfigOptionValue>> | undefined;
+  if (isPlainRecord(raw.configOptionValues)) {
+    const normalized: Partial<Record<BotRunConfigOptionKey, AcpConfigOptionValue>> = {};
+    for (const [key, value] of Object.entries(raw.configOptionValues)) {
+      const trimmedKey = key.trim();
+      if (!isBotRunConfigOptionKey(trimmedKey)) continue;
+      if (typeof value === 'boolean') {
+        normalized[trimmedKey] = value;
+      } else if (typeof value === 'string') {
+        const trimmedVal = value.trim();
+        if (trimmedVal.length > 0 && trimmedVal.length <= BOT_RUN_CONFIG_OPTION_VALUE_MAX_CHARS) {
+          normalized[trimmedKey] = trimmedVal;
+        }
+      }
+    }
+    if (Object.keys(normalized).length > 0) {
+      configOptionValues = normalized;
+    }
+  }
+  if (modelId) {
+    return configOptionValues ? { modelId, configOptionValues } : { modelId };
+  }
+  if (configOptionValues) {
+    return { configOptionValues };
+  }
+  return undefined;
+};
+
+export const areBotRunConfigsEqual = (
+  a: BotRunConfig | undefined,
+  b: BotRunConfig | undefined
+): boolean => {
+  const normA = normalizeBotRunConfig(a);
+  const normB = normalizeBotRunConfig(b);
+  if (normA === normB) return true;
+  if (!normA || !normB) return false;
+  if (normA.modelId !== normB.modelId) return false;
+  const entriesA = Object.entries(normA.configOptionValues ?? {});
+  const entriesB = Object.entries(normB.configOptionValues ?? {});
+  if (entriesA.length !== entriesB.length) return false;
+  for (const [key, value] of entriesA) {
+    if (normB.configOptionValues?.[key as BotRunConfigOptionKey] !== value) return false;
+  }
+  return true;
+};
+
+export type BotRunConfigUpdate =
+  | { readonly type: 'model'; readonly modelId: string | null }
+  | {
+      readonly type: 'configOption';
+      readonly configId: BotRunConfigOptionKey;
+      readonly value: AcpConfigOptionValue;
+      readonly resolvedModelId?: string | null;
+    };
+
+/**
+ * Pure reducer for Bot-level model and thinking quick-switch mutations.
+ *
+ * Switching models clears prior model-scoped options (`thought_level`,
+ * `fast-mode`, etc.) so the outgoing model's controls never leak onto the new
+ * model; changing a thinking or speed option pins the active `resolvedModelId`
+ * alongside it so the option remains paired with the model it was chosen for.
+ */
+export const updateBotRunConfig = (
+  current: BotRunConfig | undefined,
+  update: BotRunConfigUpdate
+): BotRunConfig | undefined => {
+  const normalizedCurrent = normalizeBotRunConfig(current);
+  if (update.type === 'model') {
+    const nextModelId = update.modelId?.trim() || undefined;
+    if (!nextModelId) {
+      return undefined;
+    }
+    if (normalizedCurrent?.modelId === nextModelId) {
+      return normalizedCurrent;
+    }
+    return { modelId: nextModelId };
+  }
+  const configId = update.configId.trim();
+  if (!isBotRunConfigOptionKey(configId)) {
+    return normalizedCurrent;
+  }
+  const pinnedModelId = normalizedCurrent?.modelId ?? update.resolvedModelId?.trim() ?? undefined;
+  return normalizeBotRunConfig({
+    ...(pinnedModelId ? { modelId: pinnedModelId } : {}),
+    configOptionValues: {
+      ...(normalizedCurrent?.configOptionValues ?? {}),
+      [configId]: update.value,
+    },
+  });
+};
 
 export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined => {
   if (!isPlainRecord(raw)) return undefined;
@@ -173,19 +360,20 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
         : 'workspace';
   const name = normalizeBoundedText(raw.name, BOT_NAME_MAX_CHARS) || DEFAULT_BOT_NAME;
   const description = normalizeBoundedText(raw.description, BOT_DESCRIPTION_MAX_CHARS);
-  const rawAvatarUrl = typeof raw.avatarUrl === 'string' ? raw.avatarUrl.trim() : '';
-  const avatarUrl =
-    rawAvatarUrl && rawAvatarUrl.length <= BOT_AVATAR_URL_MAX_CHARS ? rawAvatarUrl : undefined;
+  const isArchived = raw.isArchived === true ? true : undefined;
+  const avatarRev = isArchived
+    ? undefined
+    : normalizeBoundedText(raw.avatarRev, BOT_AVATAR_REV_MAX_CHARS);
   const agentConfigId =
     typeof raw.agentConfigId === 'string' && raw.agentConfigId.trim()
       ? (raw.agentConfigId.trim() as AgentConfigId)
       : undefined;
+  const runConfig = normalizeBotRunConfig(raw.runConfig);
   const parsedMemory =
     raw.memory !== undefined ? MemoryBindingSchema.safeParse(raw.memory) : undefined;
   const memory = parsedMemory?.success ? parsedMemory.data : undefined;
   const mcpServerIds = normalizeMcpServerIdSelection(raw.mcpServerIds);
   const skillNames = normalizeStringList(raw.skillNames);
-  const isArchived = raw.isArchived === true ? true : undefined;
   const createdAt = normalizeNonNegativeTimestamp(raw.createdAt, 0);
   const updatedAt = normalizeNonNegativeTimestamp(raw.updatedAt, createdAt);
   const revision = normalizeRevision(raw.revision);
@@ -198,10 +386,11 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
     visibility,
     name,
     ...(description ? { description } : {}),
-    ...(avatarUrl ? { avatarUrl } : {}),
+    ...(avatarRev ? { avatarRev } : {}),
     activeSessionId: activeSessionId as SessionId,
     machineId: machineId as MachineId,
     ...(agentConfigId ? { agentConfigId } : {}),
+    ...(runConfig ? { runConfig } : {}),
     ...(memory ? { memory } : {}),
     ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
     ...(skillNames ? { skillNames } : {}),
@@ -219,6 +408,111 @@ export const serializeWorkspaceBotRow = (bot: WorkspaceBot): WorkspaceBot => {
   }
   return normalized;
 };
+
+/** True when `bot` is an active workspace-shared Specialist Bot (Team Bot). */
+export const isSharedTeamBot = <
+  T extends Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived'>,
+>(
+  bot: T | null | undefined
+): bot is T & { readonly kind: 'specialist'; readonly visibility: 'workspace' } =>
+  Boolean(
+    bot && bot.isArchived !== true && bot.kind === 'specialist' && bot.visibility === 'workspace'
+  );
+
+/**
+ * True when `meta` is the single shared interactive thread (`bot.activeSessionId`,
+ * non-background) of an active workspace-shared Team Bot.
+ */
+export const isSharedTeamBotThread = (
+  bot:
+    | Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived' | 'activeSessionId'>
+    | null
+    | undefined,
+  meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined
+): boolean =>
+  Boolean(
+    meta &&
+    isSharedTeamBot(bot) &&
+    !isBotBackgroundContextSession(meta) &&
+    meta.id === bot.activeSessionId
+  );
+
+/** True when `bot` is an active Primary Bot owned by `userId`. */
+export const isOwnedActivePrimaryBot = <
+  T extends Pick<WorkspaceBot, 'kind' | 'ownerUserId' | 'isArchived'>,
+>(
+  bot: T | null | undefined,
+  userId: string | null | undefined
+): bot is T & { readonly kind: 'primary' } =>
+  Boolean(
+    bot &&
+    bot.isArchived !== true &&
+    bot.kind === 'primary' &&
+    userId &&
+    bot.ownerUserId === userId
+  );
+
+/**
+ * Resolves the `BotId` whose per-Bot state Flock holds WorkItems for `meta`,
+ * or `null` to fall back to legacy session-local `sessionWorkItems`.
+ *
+ * Every active Bot thread (including a shared Team Bot thread across all team
+ * members) and every owner-owned context maps to `{workspaceId}:bot:{botKey}`;
+ * only legacy non-active non-owner sessions or `botId`-less sessions return `null`.
+ */
+export const resolveBotWorkItemsFlockBotId = (
+  bot: Pick<WorkspaceBot, 'id' | 'ownerUserId' | 'activeSessionId'> | null | undefined,
+  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined
+): BotId | null => {
+  if (!meta) return null;
+  if (bot) {
+    const isLegacyNonActiveMemberSession =
+      meta.id !== bot.activeSessionId && Boolean(meta.userId) && bot.ownerUserId !== meta.userId;
+    return isLegacyNonActiveMemberSession ? null : bot.id;
+  }
+  return readSessionBotId(meta);
+};
+
+/** Discriminated child-session visibility policy for a Bot coordinator surface. */
+export type BotChildSessionScope =
+  | { readonly kind: 'owner_only'; readonly ownerUserId: string | null | undefined }
+  | { readonly kind: 'team_shared' };
+
+/**
+ * Derives child-session visibility for a CLI coordinator session:
+ * - Active shared Team Bot threads include child sessions opened for any teammate.
+ * - All other Bot sessions stay restricted to `coordinatorMeta.userId`.
+ */
+export const resolveBotChildSessionScope = (
+  bot:
+    | Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived' | 'activeSessionId'>
+    | null
+    | undefined,
+  coordinatorMeta: Pick<SessionMeta, 'id' | 'userId' | 'bot'>
+): BotChildSessionScope | null => {
+  if (isSharedTeamBotThread(bot, coordinatorMeta)) {
+    return { kind: 'team_shared' };
+  }
+  const ownerUserId = coordinatorMeta.userId?.trim();
+  return ownerUserId ? { kind: 'owner_only', ownerUserId } : null;
+};
+
+/**
+ * Derives child-session visibility for a UI Bot surface (Task Board, sidebar,
+ * Inbox) given the target Bot and current viewer.
+ */
+export const resolveBotChildSessionScopeForUser = (
+  bot: Pick<WorkspaceBot, 'kind' | 'visibility' | 'isArchived'> | null | undefined,
+  currentUserId: string | null | undefined
+): BotChildSessionScope =>
+  isSharedTeamBot(bot) ? { kind: 'team_shared' } : { kind: 'owner_only', ownerUserId: currentUserId };
+
+/** True when `child` falls within a coordinator's resolved child-session scope. */
+export const isChildSessionInBotScope = (
+  child: Pick<SessionMeta, 'userId'>,
+  scope: BotChildSessionScope
+): boolean =>
+  scope.kind === 'team_shared' || (Boolean(scope.ownerUserId) && child.userId === scope.ownerUserId);
 
 /** Whether `currentUserId` is allowed to discover and read this Bot in the workspace catalog. */
 export const canReadWorkspaceBot = (
@@ -244,7 +538,7 @@ export const canDirectChatWorkspaceBot = (
 ): boolean => {
   if (bot.isArchived === true) return false;
   if (currentUserId && bot.ownerUserId === currentUserId) return true;
-  return bot.kind === 'specialist' && bot.visibility === 'workspace';
+  return isSharedTeamBot(bot);
 };
 
 /** Only a Bot's owner may edit, reset, or archive it. */
@@ -374,13 +668,7 @@ export const listSharedSpecialistWorkspaceBots = (
 ): WorkspaceBot[] => {
   if (!currentUserId) return [];
   return bots
-    .filter(
-      (bot) =>
-        bot.isArchived !== true &&
-        bot.kind === 'specialist' &&
-        bot.visibility === 'workspace' &&
-        bot.ownerUserId !== currentUserId
-    )
+    .filter((bot) => isSharedTeamBot(bot) && bot.ownerUserId !== currentUserId)
     .sort((a, b) => a.createdAt - b.createdAt || a.name.localeCompare(b.name));
 };
 
@@ -394,8 +682,11 @@ type BotSessionAccessVerdict =
  * Authoritative visibility & ownership check for running a turn inside a Bot session.
  *
  * - Owners can always run turns in their non-archived Bots.
- * - Teammates may only run turns inside their OWN dedicated per-member chat session
- *   for another member's active `specialist` Bot whose `visibility === 'workspace'`.
+ * - Teammates may run turns in the shared active conversation thread
+ *   (`meta.id === bot.activeSessionId`) of another member's active `specialist`
+ *   Bot whose `visibility === 'workspace'`.
+ * - Background Bot contexts (`trigger`, `collab_request`, `channel`), colleague
+ *   Primary Bots, and non-active sessions stay owner-only.
  * - If the owner switches the Bot back to `private` or archives it, subsequent turns
  *   immediately evaluate to `{ allowed: false }`.
  */
@@ -423,63 +714,10 @@ export const canAccessBotSessionForUser = (
   if (bot.visibility !== 'workspace') {
     return { allowed: false, reason: 'bot_private' };
   }
-  if (bot.kind !== 'specialist') {
-    return { allowed: false, reason: 'bot_owner_only' };
-  }
-  if (meta.id === bot.activeSessionId) {
-    return { allowed: false, reason: 'bot_owner_only' };
-  }
-  if (isBotBackgroundContextSession(meta)) {
-    return { allowed: false, reason: 'bot_owner_only' };
-  }
-  if (!requesterUserId || !meta.userId || meta.userId !== requesterUserId) {
+  if (!requesterUserId || !isSharedTeamBotThread(bot, meta)) {
     return { allowed: false, reason: 'bot_owner_only' };
   }
   return { allowed: true };
-};
-
-const sessionActivityTimestamp = (
-  session: Pick<SessionMeta, 'lastMessageAt' | 'createdAt'>
-): number => {
-  if (typeof session.lastMessageAt === 'number' && Number.isFinite(session.lastMessageAt)) {
-    return session.lastMessageAt;
-  }
-  const created = session.createdAt ? Date.parse(session.createdAt) : 0;
-  return Number.isFinite(created) ? created : 0;
-};
-
-/**
- * Resolves the active chat session for `userId` talking to `bot`:
- * - For the Bot's owner: returns `bot.activeSessionId` if present and active.
- * - For another workspace member: returns their newest active dedicated member chat
- *   session bound to `bot.id` (never the owner's `activeSessionId` or background trigger contexts).
- */
-export const findBotMemberChatSession = <T extends SessionMeta>(
-  sessions: readonly T[],
-  bot: Pick<WorkspaceBot, 'id' | 'ownerUserId' | 'activeSessionId'>,
-  userId: string | null | undefined
-): T | null => {
-  if (!userId) return null;
-  if (bot.ownerUserId === userId) {
-    return (
-      sessions.find((session) => !session.isArchived && session.id === bot.activeSessionId) ?? null
-    );
-  }
-  let best: T | null = null;
-  let bestTs = -1;
-  for (const session of sessions) {
-    if (session.isArchived) continue;
-    if (session.id === bot.activeSessionId) continue;
-    if (session.userId !== userId) continue;
-    if (readSessionBotId(session) !== bot.id) continue;
-    if (isBotBackgroundContextSession(session)) continue;
-    const ts = sessionActivityTimestamp(session);
-    if (!best || ts > bestTs) {
-      best = session;
-      bestTs = ts;
-    }
-  }
-  return best;
 };
 
 /** Finds the active Bot currently backed by `sessionId` (if any). */
@@ -496,14 +734,21 @@ export const findWorkspaceBotBySessionId = (
 };
 
 /** Projects a `WorkspaceBot` into a `BotProfile` for UI and system-prompt consumers. */
-export const toBotProfile = (bot: WorkspaceBot): BotProfile => ({
-  botId: bot.id,
-  botKind: bot.kind,
-  name: bot.name,
-  ...(bot.description ? { description: bot.description } : {}),
-  ...(bot.memory ? { memory: bot.memory } : {}),
-  ...(bot.avatarUrl ? { avatarUrl: bot.avatarUrl } : {}),
-  visibility: bot.visibility,
-  ...(bot.mcpServerIds ? { mcpServerIds: bot.mcpServerIds } : {}),
-  ...(bot.skillNames ? { skillNames: bot.skillNames } : {}),
-});
+export const toBotProfile = (bot: WorkspaceBot, avatarUrl?: string | null): BotProfile => {
+  const resolvedAvatarUrl =
+    !bot.isArchived && typeof avatarUrl === 'string' && avatarUrl.trim()
+      ? avatarUrl.trim()
+      : undefined;
+  return {
+    botId: bot.id,
+    botKind: bot.kind,
+    name: bot.name,
+    ...(bot.description ? { description: bot.description } : {}),
+    ...(bot.memory ? { memory: bot.memory } : {}),
+    ...(bot.runConfig ? { runConfig: bot.runConfig } : {}),
+    ...(resolvedAvatarUrl ? { avatarUrl: resolvedAvatarUrl } : {}),
+    visibility: bot.visibility,
+    ...(bot.mcpServerIds ? { mcpServerIds: bot.mcpServerIds } : {}),
+    ...(bot.skillNames ? { skillNames: bot.skillNames } : {}),
+  };
+};

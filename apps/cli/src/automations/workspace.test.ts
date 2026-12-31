@@ -10,7 +10,7 @@ import type { Logger } from '@/utils/logger';
 import { SessionDocument } from '@/lib/loro/doc';
 import { composeTestSessionDoc } from '../../tests/session-doc-fixture';
 import { createSessionBackend } from '@/session/session-backend';
-import { getSessionRoomId, type SessionId } from '@lody/shared';
+import { getSessionRoomId, type AcpCommandSummary, type SessionId } from '@lody/shared';
 import {
   remoteAutomationSecretEnvelopeSchema,
   type AutomationInvocation,
@@ -52,6 +52,8 @@ async function workspaceFixture(
     agentType?: string;
     latestUserMsgId?: string;
     acpSessionId?: string;
+    agentConfigId?: string;
+    contextWindowUsage?: { used: number; size: number };
   } = { id: 'session-a', machineId: 'machine', userId: 'user', collaborationStopped: false },
   existingRoot?: string,
   verifyRemoteControl?: (input: {
@@ -88,6 +90,7 @@ async function workspaceFixture(
     | undefined;
   let rewriteBarrier = false;
   let beforeArchiveAdmission: (() => Promise<void> | void) | undefined;
+  let acpCapabilities: { availableCommands?: AcpCommandSummary[] } | undefined;
   const editors = new Set(['user']);
   const authors = new Map([['session-a', 'user']]);
   const authority = {
@@ -170,6 +173,7 @@ async function workspaceFixture(
         signMachineInput: async () => undefined,
         getOrCreateSessionDoc: async () => doc,
         getAgentConfigForMachineLaunch: async () => quota?.config,
+        getAcpCapabilities: async () => acpCapabilities,
       },
       hasAutomationSessionWork: () => false,
       resolveAutomationWorkdir: async () => root,
@@ -204,6 +208,9 @@ async function workspaceFixture(
       hook: (() => Promise<{ value: 'yes' | 'no' | 'unknown'; reason: string }>) | undefined
     ) => {
       settledOverride = hook;
+    },
+    testSetAcpCapabilities: (value: { availableCommands?: AcpCommandSummary[] } | undefined) => {
+      acpCapabilities = value;
     },
     testBeforeArchiveAdmission: (hook: (() => Promise<void> | void) | undefined) => {
       beforeArchiveAdmission = hook;
@@ -1457,6 +1464,66 @@ describe('Automation control authority', () => {
     ]);
     expect(await host.command({ type: 'settings', sessionId: 'session-a' })).toMatchObject({
       recoverCapacity: true,
+    });
+  });
+  it('reports detected compact facts on settings and configure responses', async () => {
+    const host = await workspaceFixture({
+      id: 'session-a',
+      machineId: 'machine',
+      userId: 'user',
+      collaborationStopped: false,
+      agentConfigId: 'config',
+      contextWindowUsage: { used: 120_000, size: 200_000 },
+    });
+    host.testSetAcpCapabilities({ availableCommands: [{ name: '/compact' }] });
+    host.ledger.publish({
+      id: 'event-1',
+      source: 'session/session-a',
+      type: 'session.turn.finalized',
+      version: 1,
+      subject: 'turn-1',
+      observedAt: 1_000_000,
+      scope: { workspaceId: 'workspace', sessionId: 'session-a' },
+      data: {
+        turnId: 'turn-1',
+        outcome: 'completed',
+        released: true,
+        finalized: true,
+        context: { used: 110_000, size: 200_000 },
+        promptCache: {
+          retention: 'short',
+          ttlMs: 300_000,
+          warm: true,
+          lastSettledAtUnixMs: 1_000_000,
+          expiresAtUnixMs: 1_300_000,
+          compactedSince: false,
+        },
+      },
+      provenance: 'callback',
+      completeness: 'observed',
+      depth: 0,
+    });
+    expect(await host.command({ type: 'settings', sessionId: 'session-a' })).toMatchObject({
+      compactWhenIdleDetection: {
+        nativeCompact: 'supported',
+        context: { used: 120_000, size: 200_000 },
+        promptCache: { ttlMs: 300_000, warm: true, observedAt: 1_000_000 },
+      },
+    });
+    expect(
+      await host.command({
+        type: 'configure',
+        sessionId: 'session-a',
+        settings: {
+          compactWhenIdle: { contextTokens: 160_000, cacheTtlMs: 300_000, leadTimeMs: 60_000 },
+        },
+      })
+    ).toMatchObject({
+      compactWhenIdle: { contextTokens: 160_000, cacheTtlMs: 300_000, leadTimeMs: 60_000 },
+      compactWhenIdleDetection: {
+        nativeCompact: 'supported',
+        promptCache: { ttlMs: 300_000, observedAt: 1_000_000 },
+      },
     });
   });
   it('rejects a proof when the response recipient is substituted', async () => {

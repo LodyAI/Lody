@@ -1,10 +1,12 @@
 import { z } from 'zod';
+import { sha256Hex } from '../incremental-sha256';
 import {
   automationRegistrationSchema,
   automationRunSchema,
   automationSettingsSchema,
+  automationSettingsSnapshotSchema,
 } from './conditions';
-import { RpcSecretPublicKeyV2Schema, createRpcSecretEnvelopeV2Schema } from '../rpc-secret';
+import { RpcSecretEnvelopeV2Schema, RpcSecretPublicKeyV2Schema } from '../rpc-secret';
 
 const id = z.string().min(1).max(512);
 export const AUTOMATION_CONTROL_PATH = '/automation-control';
@@ -54,12 +56,32 @@ export const automationControlResponseSchema = z.discriminatedUnion('ok', [
 export type AutomationControlResponse = z.infer<typeof automationControlResponseSchema>;
 
 /** Remote UI controls are restricted to one Session and never accept programs. */
-export const remoteAutomationOperationSchema = z.discriminatedUnion('type', [
+const automationOperations = [
   z.object({ type: z.literal('list'), after: id.optional() }).strict(),
   z.object({ type: z.literal('settings') }).strict(),
   z.object({ type: z.literal('configure'), settings: automationSettingsSchema }).strict(),
   z.object({ type: z.literal('cancel'), id }).strict(),
+] as const;
+// Ordinary remote session controls share one verified, single-use proof transport.
+// Keep forms and answers out of the broker and its size-limited signed token.
+export const remoteAutomationOperationSchema = z.discriminatedUnion('type', [
+  ...automationOperations,
+  z.object({ type: z.literal('interactions'), commandJson: z.string().min(1).max(65536) }).strict(),
 ]);
+const signedOperation = z.discriminatedUnion('type', [
+  ...automationOperations,
+  z
+    .object({ type: z.literal('interactions'), digest: z.string().regex(/^[0-9a-f]{64}$/) })
+    .strict(),
+]);
+export function sessionControlProofOperation(operation: RemoteAutomationOperation) {
+  return operation.type === 'interactions'
+    ? {
+        type: 'interactions' as const,
+        digest: sha256Hex(new TextEncoder().encode(operation.commandJson)),
+      }
+    : operation;
+}
 export const remoteAutomationIntentSchema = z
   .object({
     workspaceId: id,
@@ -69,7 +91,7 @@ export const remoteAutomationIntentSchema = z
     runtimeNonce: z.string().uuid(),
     requestId: z.string().uuid(),
     responseKey: RpcSecretPublicKeyV2Schema,
-    operation: remoteAutomationOperationSchema,
+    operation: signedOperation,
   })
   .strict();
 export const remoteAutomationProofSchema = z
@@ -107,6 +129,7 @@ export const remoteAutomationWaitSchema = z
   })
   .strict();
 export const remoteAutomationResultSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('interactions'), result: z.unknown() }).strict(),
   z
     .object({
       type: z.literal('list'),
@@ -114,7 +137,7 @@ export const remoteAutomationResultSchema = z.discriminatedUnion('type', [
       next: id.optional(),
     })
     .strict(),
-  z.object({ type: z.literal('settings'), settings: automationSettingsSchema }).strict(),
+  z.object({ type: z.literal('settings'), settings: automationSettingsSnapshotSchema }).strict(),
   z.object({ type: z.literal('cancel') }).strict(),
 ]);
 export type RemoteAutomationResult = z.infer<typeof remoteAutomationResultSchema>;
@@ -157,7 +180,7 @@ export const remoteAutomationRpcResultSchema = z.discriminatedUnion('success', [
 export type RemoteAutomationHandshake = z.infer<typeof remoteAutomationHandshakeSchema>;
 export type RemoteAutomationRpcResult = z.infer<typeof remoteAutomationRpcResultSchema>;
 /** The response envelope, encrypted to the caller's `responseKey`. */
-export const remoteAutomationSecretEnvelopeSchema = createRpcSecretEnvelopeV2Schema(65_536);
+export const remoteAutomationSecretEnvelopeSchema = RpcSecretEnvelopeV2Schema;
 export const remoteAutomationEncryptedResponseSchema = z
   .object({
     type: z.literal('session/automation-control_encrypted'),

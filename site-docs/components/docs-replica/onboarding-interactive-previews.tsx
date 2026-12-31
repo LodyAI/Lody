@@ -21,7 +21,6 @@ import {
   Copy,
   Cpu,
   Download,
-  ExternalLink,
   FolderGit2,
   GitBranch,
   Layers,
@@ -473,11 +472,10 @@ export function QuickstartInstallPreview({ locale = 'en' }: PreviewProps) {
                 variant="primary"
                 size="medium"
                 nativeButton={false}
-                render={<a href={downloadHref} target="_blank" rel="noreferrer" />}
+                render={<SiteAnchor href={downloadHref} />}
               >
                 <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>{copy.downloadBtn}</span>
-                <ExternalLink className="h-3 w-3 shrink-0 opacity-80" aria-hidden="true" />
               </Button>
             </div>
 

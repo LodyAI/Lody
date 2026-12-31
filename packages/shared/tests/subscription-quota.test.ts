@@ -172,4 +172,26 @@ describe('subscription quota account eligibility', () => {
       })
     ).toBe(false);
   });
+
+  it.each(['codex', 'claude', 'grok', 'kimi', 'antigravity'] as const)(
+    'treats projected gateway and custom-api accountKind rows as ineligible for %s',
+    (agentType) => {
+      expect(
+        isSubscriptionQuotaEligible({
+          cliType: 'builtin',
+          agentType,
+          accountKind: 'gateway',
+          env: {},
+        })
+      ).toBe(false);
+      expect(
+        isSubscriptionQuotaEligible({
+          cliType: 'builtin',
+          agentType,
+          accountKind: 'custom-api',
+          env: {},
+        })
+      ).toBe(false);
+    }
+  );
 });

@@ -432,6 +432,65 @@ describe('schedule list rows', () => {
       (row) => row.querySelector('button span:nth-child(2)')?.textContent
     );
 
+  it('offers just one create action without search when the registry is empty', () => {
+    renderList({ rows: [] });
+    expect(container.textContent).toContain(en['schedules.empty']);
+    expect(container.querySelector('input')).toBeNull();
+    const createButtons = () =>
+      [...container.querySelectorAll('button')].filter(
+        (button) => button.textContent === en['schedules.new']
+      );
+    expect(createButtons()).toHaveLength(1);
+    expect(createButtons()[0]!.closest('header')).toBeNull();
+
+    renderList({ rows: [], canCreate: false });
+    expect(createButtons()).toHaveLength(0);
+    renderList({ rows: [], hideHeader: true });
+    expect(createButtons()).toHaveLength(0);
+  });
+
+  it('clears a zero-result search across tasks and messages from a single empty state', () => {
+    renderList();
+    const input = container.querySelector<HTMLInputElement>('input')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        input,
+        'Missing Review'
+      );
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(titles()).toEqual([]);
+    expect(container.querySelectorAll('h2')).toHaveLength(0);
+    expect(container.textContent).toContain('Missing Review');
+    expect(container.textContent!.split(en['schedules.noMatches'])).toHaveLength(2);
+    const clear = [...container.querySelectorAll('button')].filter(
+      (button) => button.textContent === en['schedules.clearSearch']
+    );
+    expect(clear).toHaveLength(1);
+    act(() => clear[0]!.click());
+    expect(input.value).toBe('');
+    expect(titles()).toHaveLength(6);
+  });
+
+  it('clears a filter with no results and restores both sections', () => {
+    renderList({ currentUserId: 'owner', initialFilters: { owner: 'others' } });
+    expect(titles()).toEqual([]);
+    expect(container.querySelectorAll('h2')).toHaveLength(0);
+    expect(container.textContent).toContain(en['schedules.filter.noMatches']);
+    const clear = [...container.querySelectorAll('button')].filter(
+      (button) => button.textContent === en['schedules.filter.clear']
+    );
+    expect(clear).toHaveLength(1);
+    act(() => clear[0]!.click());
+    expect(titles()).toHaveLength(6);
+    expect(container.querySelectorAll('h2')).toHaveLength(2);
+    expect(
+      rowOf(blocked.title).querySelector(
+        '[title="' + en['schedules.errors.PERMISSION_UNAVAILABLE'] + '"]'
+      )
+    ).toBeTruthy();
+  });
+
   it('filters ownership across tasks and messages, composes with project, and clears filters', () => {
     const teammateTask = { ...blocked, ownerId: 'teammate' };
     const teammateMessage = { ...pending, ownerId: 'teammate' };
@@ -2106,6 +2165,37 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     ).toBe(false);
   });
 
+  it('shows the blocking reason once on settings and keeps it available in history', async () => {
+    workspaceHarness.detailDoc = await seedSchedule({
+      scheduleId: 'blocked',
+      title: 'Release check',
+      destination: { kind: 'new_session' },
+    });
+    const registry = store.get(scheduleRegistryAtom);
+    const row = registry.rows[0]!;
+    store.set(scheduleRegistryAtom, {
+      ...registry,
+      runtimes: [
+        {
+          scheduleId: row.scheduleId,
+          activationId: row.activationId,
+          machineId: row.machineId,
+          observedDefinitionFingerprint: row.definitionFingerprint,
+          updatedAt: NOW,
+          queueState: 'blocked',
+          blockedCode: 'PERMISSION_UNAVAILABLE',
+        },
+      ],
+    });
+    await mountWorkspace(row.scheduleId);
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+    const reason = en['schedules.errors.PERMISSION_UNAVAILABLE'];
+    expect(dialog.textContent!.split(reason)).toHaveLength(2);
+    await clickButtonText(dialog, en['schedules.history']);
+    expect(dialog.textContent).toContain(en['schedules.history.empty']);
+    expect(dialog.textContent!.split(reason)).toHaveLength(2);
+  });
+
   it('keeps a demoted E2EE Guest from pausing, deleting or editing its own schedule in the detail view', async () => {
     const declarations = scheduleDeclarationSigner();
     store.set(runtimeAtom, {
@@ -2150,6 +2240,10 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     });
     workspaceHarness.detailDoc = saved;
     await mountWorkspace('sched-guest');
+
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).not.toContain(en['schedules.readOnly']);
+    expect(dialog.textContent).toContain(en['schedules.ownerOnly']);
 
     // The Guest still owns the schedule, but ownership alone must not unlock writes.
     const enabledSwitch = document.body

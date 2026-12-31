@@ -1,9 +1,9 @@
 import {
   BOT_WAKE_DEBOUNCE_MS,
   deriveSessionPullRequestReadiness,
+  isChildSessionInBotScope,
   isFreshLodyPresenceState,
   isSessionOwnedByBotWorkItems,
-  resolveBotWorkItemNumbers,
   resolveEffectiveWorkItemId,
   resolveSessionPullRequests,
   type BotExternalRef,
@@ -17,7 +17,7 @@ import type {
   AutomationResult,
 } from '@lody/shared/automations';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
-import { readMergedBotWorkItems, resolveSessionBotIdFromRepo } from '@/bot/bot-catalog';
+import { readBotCoordinatorWorkContext } from '@/bot/bot-catalog';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { pullRequestCheckpointId } from '../sources/pull-requests';
 import type { AutomationLedger } from '../storage/ledger';
@@ -55,7 +55,6 @@ export type ObservedBotMember = {
 
 export type ObservedBotWorkItem = {
   workItemId: string;
-  taskNumber: number;
   title: string | null;
   mode: 'delegated' | 'direct';
   accepted: boolean;
@@ -99,25 +98,19 @@ export async function readBotWorkItemsSnapshot(args: {
   now: number;
 }): Promise<ObservedBotWorkItem[]> {
   const { ledger, manager, coordinatorMeta, ownerUserId, parameters, now } = args;
-  const [coordinatorDoc, aliveRows, coordinatorBotId] = await Promise.all([
-    manager.getOrCreateSessionDoc(coordinatorMeta.id),
+  const [aliveRows, coordinatorContext] = await Promise.all([
     listAliveSessionMetas(manager),
-    resolveSessionBotIdFromRepo(manager.repo, ledger.workspaceId as WorkspaceId, coordinatorMeta),
+    readBotCoordinatorWorkContext(manager, ledger.workspaceId as WorkspaceId, coordinatorMeta),
   ]);
-  const docState = await coordinatorDoc.getDocState();
-  const workItems = await readMergedBotWorkItems({
-    repo: manager.repo,
-    workspaceId: ledger.workspaceId as WorkspaceId,
-    meta: coordinatorMeta,
-    sessionWorkItems: docState?.workItems,
-  });
+  const { workItems, botId: coordinatorBotId, childScope } = coordinatorContext;
+  const effectiveChildScope = childScope ?? { kind: 'owner_only' as const, ownerUserId };
 
   const managedMetas = aliveRows
     .map((row) => row.meta)
     .filter(
       (child): child is SessionMeta =>
         Boolean(child) &&
-        child.userId === ownerUserId &&
+        isChildSessionInBotScope(child, effectiveChildScope) &&
         isSessionOwnedByBotWorkItems(child, coordinatorMeta.id, workItems, coordinatorBotId)
     );
 
@@ -130,12 +123,6 @@ export async function readBotWorkItemsSnapshot(args: {
     }
   }
 
-  const taskNumbers = resolveBotWorkItemNumbers(
-    managedMetas,
-    coordinatorMeta.id,
-    workItems,
-    coordinatorBotId
-  );
   const grouped = new Map<string, { earliestMs: number; members: SessionMeta[] }>();
   for (const child of managedMetas) {
     const wid = resolveEffectiveWorkItemId(child);
@@ -166,10 +153,9 @@ export async function readBotWorkItemsSnapshot(args: {
   );
 
   const out: ObservedBotWorkItem[] = [];
-  orderedGroups.forEach(([workItemId, group], index) => {
+  orderedGroups.forEach(([workItemId, group]) => {
     if (out.length >= MAX_OBSERVED_WORK_ITEMS) return;
     const doc: BotWorkItemDoc | undefined = workItems[workItemId];
-    const taskNumber = taskNumbers.get(workItemId) ?? index + 1;
 
     if (parameters.workItemId && parameters.workItemId !== workItemId) {
       const matchesMember = group.members.some((m) => m.id === parameters.workItemId);
@@ -246,7 +232,6 @@ export async function readBotWorkItemsSnapshot(args: {
     const leadTitle = sortedMembers[0]?.title?.trim() || null;
     out.push({
       workItemId,
-      taskNumber,
       title: doc?.title?.trim() || leadTitle,
       mode: doc?.mode ?? 'delegated',
       accepted: allAccepted,

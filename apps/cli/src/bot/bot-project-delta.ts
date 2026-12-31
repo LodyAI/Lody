@@ -1,12 +1,13 @@
 import {
   buildBotPrSignature,
   deriveSessionPullRequestReadiness,
+  isChildSessionInBotScope,
   isSessionOwnedByBotWorkItems,
   normalizeBotWorkItemsMap,
   parseGitHubPullRequestUrl,
   readMessageAuthor,
-  resolveBotWorkItemNumbers,
   resolveEffectiveWorkItemId,
+  type BotChildSessionScope,
   type BotId,
   type BotWorkItemDoc,
   type SessionId,
@@ -196,7 +197,7 @@ export async function resolveBotProjectFactsDelta(args: {
   workspaceId: WorkspaceId;
   coordinatorSessionId: SessionId;
   coordinatorBotId?: BotId | null;
-  coordinatorUserId: string;
+  childScope: BotChildSessionScope | null;
   userTurnId: string;
   allSessionMetas: readonly SessionMeta[];
   rawWorkItems?: unknown;
@@ -211,13 +212,13 @@ export async function resolveBotProjectFactsDelta(args: {
     return cached.length > 0 ? cached : undefined;
   }
 
-  if (!args.coordinatorUserId) return undefined;
+  if (!args.childScope) return undefined;
   const workItems = normalizeBotWorkItemsMap(args.rawWorkItems);
 
   const managedMetas = args.allSessionMetas.filter(
     (meta) =>
       Boolean(meta) &&
-      meta.userId === args.coordinatorUserId &&
+      isChildSessionInBotScope(meta, args.childScope!) &&
       isSessionOwnedByBotWorkItems(
         meta,
         args.coordinatorSessionId,
@@ -251,18 +252,10 @@ export async function resolveBotProjectFactsDelta(args: {
     return undefined;
   }
 
-  const taskNumbers = resolveBotWorkItemNumbers(
-    managedMetas,
-    args.coordinatorSessionId,
-    workItems,
-    args.coordinatorBotId
-  );
-
   type CandidateSession = {
     meta: SessionMeta;
     workItemId: string;
     workItemDoc?: BotWorkItemDoc;
-    taskNumber: number | undefined;
     nextCursor: BotReadCursorInput;
     priorCursor?: ReturnType<typeof priorCursors.get>;
     msgChanged: boolean;
@@ -303,7 +296,6 @@ export async function resolveBotProjectFactsDelta(args: {
         meta,
         workItemId,
         workItemDoc,
-        taskNumber: taskNumbers.get(workItemId),
         nextCursor,
         priorCursor: prior,
         msgChanged,
@@ -366,7 +358,7 @@ export async function resolveBotProjectFactsDelta(args: {
       continue;
     }
 
-    const { meta, workItemId, workItemDoc, taskNumber } = candidate;
+    const { meta, workItemId, workItemDoc } = candidate;
     const uri = `lody://session/${meta.id}?workspace=${args.workspaceId}`;
     const mode = workItemDoc?.mode ?? 'delegated';
     const title = truncatePlainText(workItemDoc?.title || meta.title || meta.id, 100);
@@ -374,7 +366,6 @@ export async function resolveBotProjectFactsDelta(args: {
     const stateLabel = accepted ? 'accepted' : awaiting ? 'awaiting_user' : 'active';
 
     const attrs = [
-      ...(taskNumber !== undefined ? [`task="T${taskNumber}"`] : []),
       `work_item_id="${escapeXmlAttr(workItemId)}"`,
       `mode="${mode}"`,
       `session="${escapeXmlAttr(uri)}"`,
@@ -434,9 +425,7 @@ export async function resolveBotProjectFactsDelta(args: {
       continue;
     }
 
-    const taskNumber = taskNumbers.get(doc.id);
     const attrs = [
-      ...(taskNumber !== undefined ? [`task="T${taskNumber}"`] : []),
       `work_item_id="${escapeXmlAttr(doc.id)}"`,
       `origin="${doc.origin ?? 'chat'}"`,
       ...(doc.pluginId ? [`plugin="${escapeXmlAttr(doc.pluginId)}"`] : []),

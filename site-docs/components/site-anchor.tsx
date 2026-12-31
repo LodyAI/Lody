@@ -8,8 +8,9 @@ export function SiteAnchor({
   href,
   rel,
   prefetch = true,
+  exact = false,
   ...props
-}: ComponentProps<'a'> & { prefetch?: boolean }) {
+}: ComponentProps<'a'> & { prefetch?: boolean; exact?: boolean }) {
   const router = useRouter();
   const download = props.download !== undefined && props.download !== false;
   const normalized = href === undefined || download ? href : siteHref(href);
@@ -27,6 +28,7 @@ export function SiteAnchor({
       to={url.pathname as never}
       search={router.options.parseSearch(url.search) as never}
       hash={url.hash.slice(1)}
+      activeOptions={exact ? { exact: true, includeSearch: false } : undefined}
       preload={prefetch ? 'intent' : false}
       rel={rel}
       {...props}

@@ -26,6 +26,8 @@ import {
 import type {
   E2eeContentToken,
   E2eeContentTokenRequest,
+  E2eeContentStreamGcToken,
+  E2eeContentStreamGcTokenRequest,
   E2eeDeviceAccess,
   E2eeMemberOffer,
   E2eeMemberReplies,
@@ -129,6 +131,12 @@ export class PersonalHostPlatform extends Context.Service<
       credential: Uint8Array,
       request: Omit<E2eeContentTokenRequest, 'workspaceId' | 'credential' | 'cliToken'>
     ): Effect.Effect<E2eeContentToken, unknown>;
+    /** Device-authenticated short-lived stream-GC grant for deleted conversations. Credentials stay inside the session. */
+    contentStreamGcToken?(
+      binding: ClientCustodyBinding,
+      credential: Uint8Array,
+      request: Omit<E2eeContentStreamGcTokenRequest, 'workspaceId' | 'credential' | 'cliToken'>
+    ): Effect.Effect<E2eeContentStreamGcToken, unknown>;
     /** Optional device-authenticated member invitation relay. The session supplies its
      * own credential; product callers never see it. Absence does not advertise team
      * management. Replies are untrusted until the session verifies them. */
@@ -189,6 +197,12 @@ export class PersonalHostPlatform extends Context.Service<
       binding: ClientCustodyBinding,
       credential: Uint8Array
     ): import('./remote-machine').PersonalRemoteMachinePorts;
+    /** Confirmed removal of the current installation's membership for this pending
+     * invitation. Permits preparing a replacement only, never admission. */
+    confirmsMemberRemoval?(
+      binding: ClientCustodyBinding,
+      next: PersonalPairingOffer
+    ): Effect.Effect<boolean, unknown>;
     /** Replacement requires actual quiescence of every owner of the old incarnation before its atomic switch. */
     drainOld?(binding: ClientCustodyBinding): Effect.Effect<void, unknown>;
     /** Upper bound of each remote round held under a serial permit; see `boundedBy`. */

@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from '@storybook/react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Provider, createStore } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
 import {
@@ -20,6 +20,7 @@ import { SettingsPaneHeaderProvider } from '@/components/settings/settings-page-
 import { settingsSurface } from '@/components/settings/surface';
 import { Harness } from '@/components/harness';
 import { machineMetaCacheAtom } from '@/atoms/doc-meta';
+import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
 import { localProbeResultAtom } from '@/atoms/local-probe';
 import { machineFlockRowsByWorkspaceAtom } from '@/atoms/machine-flock';
 import { runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
@@ -77,12 +78,23 @@ type Phase =
   | 'review'
   | 'custom-endpoint'
   | 'configured'
+  | 'first-connected'
   | 'plugins'
   | 'remote-loading'
   | 'remote-error';
 
-function HeaderHarness({ initialPage }: { initialPage?: 'providers' | 'plugins' }) {
+function HeaderHarness({
+  initialPage,
+  backToFirstStep = false,
+}: {
+  initialPage?: 'providers' | 'plugins';
+  backToFirstStep?: boolean;
+}) {
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
+  // The wizard stays open once it has started, also after going back.
+  useEffect(() => {
+    if (backToFirstStep) harness.step(0);
+  }, [backToFirstStep]);
   return (
     <>
       <header
@@ -107,6 +119,8 @@ function Preview({ phase }: { phase: Phase }) {
   const [store] = useState(() => {
     harness.reset();
     if (phase === 'review') harness.step(4);
+    if (phase === 'first-connected') harness.step(1);
+    const hasConnection = phase === 'configured' || phase === 'first-connected';
     const isSettingsPhase =
       phase === 'configured' ||
       phase === 'plugins' ||
@@ -139,7 +153,7 @@ function Preview({ phase }: { phase: Phase }) {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
         sorbetProviders: 3,
-        sorbetHostSettings: 5,
+        sorbetHostSettings: 4,
         sorbetPlugins: 2,
       },
       acpCapabilities: {
@@ -180,7 +194,7 @@ function Preview({ phase }: { phase: Phase }) {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
         sorbetProviders: 3,
-        sorbetHostSettings: 5,
+        sorbetHostSettings: 4,
         sorbetPlugins: 2,
       },
     } as MachineMeta;
@@ -190,6 +204,12 @@ function Preview({ phase }: { phase: Phase }) {
       ...(isSettingsPhase ? { [getMachineRoomId(secondMachineId)]: secondaryMachine } : {}),
     });
     store.set(localProbeResultAtom, { ok: true, machineId });
+    if (phase === 'first-connected') {
+      store.set(lodyPresenceNowMsAtom, 1);
+      store.set(lodyPresenceStatesAtom, {
+        preview: { kind: 'machine', machineId, updatedAt: 1 },
+      } as never);
+    }
 
     const agentConfig = {
       id: agentConfigId,
@@ -218,7 +238,10 @@ function Preview({ phase }: { phase: Phase }) {
       status:
         phase === 'custom-endpoint'
           ? 'awaiting-auth'
-          : phase === 'no-config' || phase === 'review' || isSettingsPhase
+          : phase === 'no-config' ||
+              phase === 'review' ||
+              phase === 'first-connected' ||
+              isSettingsPhase
             ? 'queued'
             : phase,
       attempt: 1,
@@ -252,17 +275,16 @@ function Preview({ phase }: { phase: Phase }) {
         if (phase === 'remote-error') throw new Error('Remote machine stream timed out');
         return {
           type: 'sorbet/credentials-list',
-          credentials:
-            phase === 'configured'
-              ? [
-                  { providerId: 'anthropic', type: 'oauth' },
-                  { providerId: custom.id, type: 'api-key' },
-                ]
-              : [],
+          credentials: hasConnection
+            ? [
+                { providerId: 'anthropic', type: 'oauth' },
+                { providerId: custom.id, type: 'api-key' },
+              ]
+            : [],
           authenticationMethods:
             phase === 'custom-endpoint'
               ? [customMethod]
-              : phase === 'configured'
+              : hasConnection
                 ? [...authenticationMethods, customMethod]
                 : authenticationMethods,
         };
@@ -273,39 +295,38 @@ function Preview({ phase }: { phase: Phase }) {
         return request.method === 'sorbet/providers-list'
           ? {
               type: request.method,
-              providers: phase === 'custom-endpoint' || phase === 'configured' ? [custom] : [],
+              providers: phase === 'custom-endpoint' || hasConnection ? [custom] : [],
             }
           : {
               type: 'sorbet/models-list',
-              models:
-                phase === 'configured'
-                  ? [
-                      {
-                        selector: 'anthropic/claude-opus-4-6',
-                        providerId: 'anthropic',
-                        modelId: 'claude-opus-4-6',
-                        displayName: 'Claude Opus 4.6',
-                      },
-                      {
-                        selector: 'anthropic/claude-sonnet-4-6',
-                        providerId: 'anthropic',
-                        modelId: 'claude-sonnet-4-6',
-                        displayName: 'Claude Sonnet 4.6',
-                      },
-                      {
-                        selector: 'first-gateway/qwen-3-coder',
-                        providerId: custom.id,
-                        modelId: 'qwen-3-coder',
-                        displayName: 'Qwen 3 Coder Plus',
-                      },
-                      {
-                        selector: 'first-gateway/deepseek-r1',
-                        providerId: custom.id,
-                        modelId: 'deepseek-r1',
-                        displayName: 'DeepSeek R1 671B',
-                      },
-                    ]
-                  : [],
+              models: hasConnection
+                ? [
+                    {
+                      selector: 'anthropic/claude-opus-4-6',
+                      providerId: 'anthropic',
+                      modelId: 'claude-opus-4-6',
+                      displayName: 'Claude Opus 4.6',
+                    },
+                    {
+                      selector: 'anthropic/claude-sonnet-4-6',
+                      providerId: 'anthropic',
+                      modelId: 'claude-sonnet-4-6',
+                      displayName: 'Claude Sonnet 4.6',
+                    },
+                    {
+                      selector: 'first-gateway/qwen-3-coder',
+                      providerId: custom.id,
+                      modelId: 'qwen-3-coder',
+                      displayName: 'Qwen 3 Coder Plus',
+                    },
+                    {
+                      selector: 'first-gateway/deepseek-r1',
+                      providerId: custom.id,
+                      modelId: 'deepseek-r1',
+                      displayName: 'DeepSeek R1 671B',
+                    },
+                  ]
+                : [],
             };
       },
       requestLocalSorbetHostSettings: async () => {
@@ -317,11 +338,6 @@ function Preview({ phase }: { phase: Phase }) {
             sandboxMode: 'workspace-write',
             network: { mode: 'allowlist', allowLocalBinding: true },
             harnessFeedback: { enabled: true },
-            tools: {
-              read: { summarize: { enabled: true } },
-              search: { backend: 'auto' },
-              edit: { mode: 'anchored' },
-            },
           },
         };
       },
@@ -491,7 +507,7 @@ function Preview({ phase }: { phase: Phase }) {
       },
     } as unknown as WorkspaceRuntime);
 
-    if (isSettingsPhase) {
+    if (isSettingsPhase || phase === 'first-connected') {
       const capabilityEntry: AcpCapabilityCacheEntry = {
         cliType: 'builtin',
         agentType: 'sorbet',
@@ -558,7 +574,10 @@ function Preview({ phase }: { phase: Phase }) {
       <SettingsStoryProviders>
         <RoutedStory>
           <div {...stylex.props(styles.frame)}>
-            <HeaderHarness initialPage={phase === 'plugins' ? 'plugins' : 'providers'} />
+            <HeaderHarness
+              initialPage={phase === 'plugins' ? 'plugins' : 'providers'}
+              backToFirstStep={phase === 'first-connected'}
+            />
           </div>
         </RoutedStory>
       </SettingsStoryProviders>
@@ -580,6 +599,8 @@ export const PreparingRuntime: Story = { args: { phase: 'preparing-runtime' } };
 export const Failed: Story = { args: { phase: 'failed' } };
 export const Review: Story = { args: { phase: 'review' } };
 export const CustomEndpoint: Story = { args: { phase: 'custom-endpoint' } };
+/** The first sign-in is done: a chat is one press away, the other steps are optional. */
+export const FirstConnected: Story = { args: { phase: 'first-connected' } };
 export const ConfiguredSettings: Story = { args: { phase: 'configured' } };
 export const ExternalPlugins: Story = { args: { phase: 'plugins' } };
 export const RemoteLoading: Story = { args: { phase: 'remote-loading' } };

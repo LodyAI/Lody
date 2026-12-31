@@ -136,9 +136,9 @@ this page is the full text of the rules summarised there.
   (`readAgentStartDefaults` via `resolveSessionAgentSwitchPreferences`, avoiding
   premature fallback before document hydration) so higher
   source permissions never carry over, omits `agentConfigId` from turn inputs
-  when targeting daemons without `sessionAgentSwitch`, surfaces an explicit
-  warning banner about prompt cache reset and bounded text replay with quick
-  revert, retires any live ACP process on execution, starts a fresh native session
+  when targeting daemons without `sessionAgentSwitch`, shows the next message's
+  target with an inline Revert action above the prompt, retires any live ACP
+  process on execution, starts a fresh native session
   without passing the old `acpSessionId`, atomically commits `SessionMeta`, and
   records an `agent_switched` notice divider that bounds `Edit & Resend` and
   `Fork` to subsequent turns. Keep the Role's real

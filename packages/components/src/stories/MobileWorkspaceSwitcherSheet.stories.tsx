@@ -94,13 +94,6 @@ function StoryShell({
           onScanToJoin={withActions ? fn() : undefined}
           onCreateWorkspace={withActions ? fn() : undefined}
           onInviteMembers={withActions ? fn() : undefined}
-          labels={{
-            title: '工作空间',
-            workspacesHeading: 'Workspaces',
-            scanToJoin: 'Scan to join',
-            createWorkspace: 'Create Workspace',
-            inviteMembers: 'Invite members',
-          }}
         />
       </div>
     </div>

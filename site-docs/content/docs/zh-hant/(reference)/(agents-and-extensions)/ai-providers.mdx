@@ -15,22 +15,26 @@ Lody 原生支援 11 個內建 Provider，分為「Lody 自動託管」與「內
 
 | Provider | 執行環境管理方式 | 說明 |
 | --- | --- | --- |
-| **Codex** | Lody 託管 | 自動下載與更新；支援多帳號隔離 Profile |
-| **Claude** | Lody 託管 | 自動下載與更新；支援多帳號隔離 Profile |
-| **Antigravity** | Lody 託管 | 自動下載與更新；僅使用本機預設登入 |
-| **Grok** | Lody 託管 | 自動下載與更新；支援多帳號隔離 Profile |
-| **Pi** | Lody 託管 | 自動下載與更新 |
-| **Kimi Code** | Lody 託管 | 自動下載與更新；僅使用本機預設登入 |
-| **Devin** | Lody 託管 | 自動下載與更新 |
-| **DeepSeek Harness** | 內建 / 本機（`lody dsh`） | 透過 `lody dsh` 執行，可用 [`lody dsh plugin`](/zh-hant/docs/cli-automation#lody-dsh) 管理外掛 |
+| **Codex** | Lody 託管 | 首次使用時下載並由 Lody 自動更新；支援多帳號隔離 Profile |
+| **Claude Code** | Lody 託管 | 首次使用時下載並由 Lody 自動更新；支援多帳號隔離 Profile |
+| **Antigravity** | Lody 託管 | 首次使用時下載並由 Lody 自動更新；自動偵測本機設定；僅使用本機預設登入 |
+| **Grok** | Lody 託管 | 首次使用時下載並由 Lody 自動更新；支援多帳號隔離 Profile |
+| **Pi** | Lody 託管 | 首次使用時下載並由 Lody 自動更新；自動偵測本機設定 |
+| **Kimi Code** | Lody 託管 | 首次使用時下載並由 Lody 自動更新；僅使用本機預設登入 |
+| **Devin** | Lody 託管 | 首次使用時下載並由 Lody 自動更新；自動偵測本機設定 |
+| **DeepSeek Harness** | 內建 / 本機（`lody dsh`） | 透過 `lody dsh` 執行；偵測到 `DEEPSEEK_API_KEY` 或 `($DSH_HOME \|\| ~/.dsh)/settings.yaml` 時自動註冊（亦支援 `lody start --cli-types deepseek`）；可用 [`lody dsh plugin`](/zh-hant/docs/cli-automation/#lody-dsh) 管理外掛 |
 | **Bub** | 本機 CLI（`bub acp`） | 呼叫目標機器上已安裝的 `bub` CLI 與 ACP 外掛 |
 | **Dimcode** | 本機 CLI（`dimcode acp`） | 呼叫目標機器上已安裝的 `dimcode` 執行檔 |
 | **MiniMax Code** | 本機 CLI（`mcode`） | 透過 Lody 相容代理執行本機安裝的 `mcode` CLI；支援多帳號隔離 |
+
+如需 DeepSeek Harness 桌面端安裝、搭配 `dsh web` 的 Tailscale QR Code 配對、Liveshare 比較與團隊共享說明，請參閱 [DeepSeek Harness 桌面端、手機端與共享主機指南](/zh-hant/blog/guides/deepseek-harness-desktop-mobile-remote/)。
 
 ### 更新 Lody 託管執行環境
 
 對於 7 個 Lody 託管的 Provider，**設定 → AI Providers** 會在項目旁顯示目前已安裝版本：
 
+- **首次使用時按需下載**：新手引導、新增 Agent 與自動能力重新整理不再預先下載託管執行環境。Lody 會在首次執行時——或當你明確點擊 **Download（下載）**、**測試**、**Refresh（重新整理）** 或登入時——才下載託管執行環境；已安裝的執行環境仍會在背景持續自動更新。
+- **自動偵測本機環境**：機器連線時，背景 Daemon 會自動偵測並註冊本機的 **Antigravity**、**Devin**、**Pi** 與 **DeepSeek Harness**（透過 `DEEPSEEK_API_KEY` 或 `($DSH_HOME || ~/.dsh)/settings.yaml`，以及 `lody start --cli-types deepseek`）設定。
 - 首次使用點擊 **Download**（下載），有新版本時點擊 **Update to**（更新至），下載失敗可點擊 **Retry download** 重試。
 - 同一台機器上複用同一託管執行環境的多個設定會共享一份已校驗的下載包。
 - 正在執行中的工作階段會繼續使用原版本，下一次啟動工作階段時自動切換到新版本。
@@ -131,5 +135,11 @@ Lody 會直接將 **Launch command** 拆分為執行程式與參數清單並啟�
   </Card>
   <Card href="/zh-hant/docs/mcp" title="MCP 伺服器">
     一鍵接入官方 MCP 整合或自訂 stdio / Streamable HTTP 伺服器。
+  </Card>
+  <Card href="/zh-hant/blog/guides/switch-claude-code-codex-antigravity/" title="在 Claude Code、Codex 與 Antigravity 之間切換">
+    遇到額度上限或想換模型時，在同一段對話與工作樹中無縫切換 Agent。
+  </Card>
+  <Card href="/zh-hant/blog/guides/deepseek-harness-desktop-mobile-remote/" title="在桌面端、手機與共享主機上使用 DeepSeek Harness">
+    了解如何設定 DeepSeek Harness、遠端連線裝置以及比較不同遠端控制方案。
   </Card>
 </Cards>

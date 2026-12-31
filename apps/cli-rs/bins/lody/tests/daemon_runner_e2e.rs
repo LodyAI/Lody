@@ -242,6 +242,7 @@ fn unrelated_live_pid_in_runner_state_does_not_block_start_or_get_killed_by_stop
             pending_upgrade: None,
             last_outcome: None,
             supervisor_pid: Some(unrelated_pid),
+            paired_workspace: None,
         },
     )
     .expect("seed stale runner state pointing at unrelated live pid");
@@ -321,6 +322,7 @@ fn daemon_stop_clears_stale_record_and_stops_real_runner_in_backoff() {
         token: Some("synthetic-token".to_string()),
         data_plane_socket_path: None,
         terminal_socket_path: None,
+        paired_workspace: None,
     };
     std::fs::write(
         DaemonRunMetadata::file_path(&guard.data_dir),
@@ -433,12 +435,13 @@ fn real_runner_respawns_on_exit_42_and_refreshes_overwritten_binary() {
             pending_upgrade: None,
             last_outcome: None,
             supervisor_pid: None,
+            paired_workspace: None,
         },
     )
     .expect("seed stale state");
 
     let clock = SystemClock::new();
-    run_daemon_runner_foreground(&data_dir, &script, "0.121.0-nightly.9", &clock)
+    run_daemon_runner_foreground(&data_dir, &script, "0.121.0-nightly.9", &clock, None)
         .expect("runner exits cleanly after exit 42 respawn and clean exit 0");
 
     let count = std::fs::read_to_string(&count_file).expect("read count");
@@ -517,6 +520,7 @@ fn upgrade_replaces_stable_bin_on_apply_leaves_it_on_rollback_and_prunes() {
         pending_upgrade: None,
         last_outcome: None,
         supervisor_pid: None,
+        paired_workspace: None,
     };
     save_runner_state(&data_dir, &state).expect("seed state");
 
@@ -659,6 +663,7 @@ fn runner_with_no_pending_upgrade_runs_current_exe_after_reinstall() {
             pending_upgrade: None,
             last_outcome: None,
             supervisor_pid: None,
+            paired_workspace: None,
         },
     )
     .expect("seed stale release state");

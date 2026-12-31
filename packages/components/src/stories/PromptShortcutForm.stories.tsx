@@ -37,7 +37,6 @@ const meta = {
         { value: 'claude:claude', label: 'Claude Code' },
       ],
     },
-    saving: false,
     onSave: fn(async () => {}),
     onCancel: fn(),
   },

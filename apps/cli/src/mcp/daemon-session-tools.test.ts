@@ -21,11 +21,15 @@ import {
   machineFlockKeys,
   writeAgentConfigToFlock,
   writeMachineFlockRowToFlock,
+  getBotRequestsFlockDocId,
+  getBotStateFlockDocId,
   getWorkspaceFlockDocId,
   getProjectMcpKey,
   workspaceFlockKeys,
   listWorkspaceAgentRoles,
-  readWorkspaceBotRequestsFromFlock,
+  readBotRequestsForBotFromFlock,
+  readBotWorkItemsFromBotFlock,
+  readWorkspaceBotFromFlock,
   readWorkspaceFlockRowsFromFlock,
   readMachineFlockRowsFromFlock,
   SessionStatusFactory,
@@ -56,6 +60,9 @@ import { loadSessionMcpCatalog } from '@/agent/session-mcp-resolver';
 import { LodyOperationStore, getLodyOperationStorePath } from '@/orchestration/operation-store';
 import { resolveBotPromptReplyHeader } from '@/bot/bot-reply-context';
 import { createSessionBackend } from '@/session/session-backend';
+import { BotTriggerService } from '@/automations/connectors/service';
+import { InMemoryConnectorSecretStore } from '@/automations/connectors/secret-store';
+import { createDefaultConnectorRegistry } from '@/automations/connectors/registry';
 import { LocalControlHandler } from '@/lib/local-control-handler';
 import { LoroDocumentManager, SessionDocument, TRANSIENT_DOC_ROOM_RETAIN_MS } from '@/lib/loro/doc';
 import { FlockSyncTimeoutError } from '@/lib/loro/timeout-utils';
@@ -2148,6 +2155,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
   });
 
   it('lists queued inputs and leaves them untouched when the target daemon cannot withdraw', async () => {
+    admitSharedMachineManagement();
     vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
     vi.spyOn(sessionCommands, 'readSessionMachineAccess').mockResolvedValue({ allowed: true });
     vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
@@ -2238,6 +2246,39 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
     expect(denied.isError).toBe(true);
     expect(asked).toHaveLength(1);
+
+    // An unauthorized collaborator is denied on both queue listing and cancellation.
+    const callAsIntruder = async (name: string, args: Record<string, unknown>) => {
+      const result = await runWithDaemonWorkspace(
+        {
+          ...daemon,
+          readAccess: () => ({ status: 'authorized', workspace }),
+          readInvocation: (id) => ({
+            type: 'session/active-invocation-context',
+            active: true,
+            sessionId: id,
+            requesterUserId: 'intruder-user',
+            sourceTurnId: 'intruder-turn',
+            inputConfig: { cliType: 'custom', agentType: 'claude' },
+          }),
+        },
+        () => executeDaemonSessionTool(context(), name, args)
+      );
+      return { isError: result.isError === true, text: result.content[0]?.text ?? '' };
+    };
+
+    const deniedList = await callAsIntruder('lody_session_queue', {
+      action: 'list',
+      sessionId: targetId,
+    });
+    expect(deniedList.isError).toBe(true);
+    expect(deniedList.text).toContain('SESSION_MANAGEMENT_DENIED');
+
+    const deniedCancel = await callAsIntruder('lody_session_cancel', {
+      sessionId: targetId,
+    });
+    expect(deniedCancel.isError).toBe(true);
+    expect(deniedCancel.text).toContain('SESSION_MANAGEMENT_DENIED');
   });
 
   it('binds daemon workspace resolution to the daemon identity and workspace', async () => {
@@ -3197,6 +3238,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_react',
             'lody_bot_work_item',
             'lody_bot_trigger',
+            'lody_bot_connector',
+            'lody_bot_manage',
             'lody_bot_request',
           ],
         },
@@ -3208,6 +3251,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_react',
             'lody_bot_work_item',
             'lody_bot_trigger',
+            'lody_bot_connector',
+            'lody_bot_manage',
             'lody_bot_request',
           ],
           exclude: [],
@@ -3220,6 +3265,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_react',
             'lody_bot_work_item',
             'lody_bot_trigger',
+            'lody_bot_connector',
+            'lody_bot_manage',
           ],
           exclude: ['lody_bot_request'],
         },
@@ -3231,7 +3278,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_react',
             'lody_bot_work_item',
           ],
-          exclude: ['lody_bot_trigger', 'lody_bot_request'],
+          exclude: [
+            'lody_bot_trigger',
+            'lody_bot_connector',
+            'lody_bot_manage',
+            'lody_bot_request',
+          ],
         },
         {
           exposure: 'trigger',
@@ -3240,6 +3292,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_set_status',
             'lody_bot_react',
             'lody_bot_trigger',
+            'lody_bot_connector',
+            'lody_bot_manage',
             'lody_bot_request',
           ],
         },
@@ -3250,6 +3304,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_set_status',
             'lody_bot_react',
             'lody_bot_trigger',
+            'lody_bot_connector',
+            'lody_bot_manage',
             'lody_bot_request',
           ],
         },
@@ -3796,6 +3852,422 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           readSessionLatestUserMsgId: readLatestUserMsgId,
         })
       ).toBeUndefined();
+    });
+
+    it('guides connector setup end-to-end via lody_bot_connector across inspect, present_setup_step, and locked update_channel_policy', async () => {
+      const { backend, withTurn } = await enableCoordinator();
+      const noop = () => {};
+      const testLogger = {
+        debug: noop,
+        trace: noop,
+        info: noop,
+        warn: noop,
+        error: noop,
+        success: noop,
+        setLevel: noop,
+        setDebug: noop,
+        child: () => testLogger,
+        close: async () => {},
+      };
+
+      const registry = createDefaultConnectorRegistry();
+      const triggerService = new BotTriggerService({
+        workspaceId,
+        machineId,
+        userId: ownerUserId,
+        manager,
+        logger: testLogger,
+        location: { kind: 'memory' },
+        registry,
+        secretStore: new InMemoryConnectorSecretStore(),
+        credentialProviders: [
+          {
+            authKind: 'github',
+            resolve: async () => ({ source: 'gh', token: 'gho_test_token' }),
+            invalidate: () => {},
+          },
+        ],
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.includes('/users/@me')) {
+            return new Response(
+              JSON.stringify({ id: '123456789012345678', username: 'LodyDiscord' }),
+              { status: 200 }
+            );
+          }
+          return new Response(JSON.stringify([]), { status: 200 });
+        },
+      });
+
+      try {
+        await backend.openAssistantTurn({
+          turnId: 'assistant:connector-setup-turn',
+          userTurnId: 'user-connector-setup-turn',
+          timestamp: new Date(1_700_000_020_000).toISOString(),
+        });
+        const connDaemon: DaemonWorkspace = {
+          ...withTurn('assistant:connector-setup-turn'),
+          botTriggers: triggerService,
+        };
+
+        // 1. Seed a real disabled Discord connection via BotTriggerService (verifies credentials via fetchImpl without opening WS).
+        const upsertRes = await triggerService.handleAction(sessionId, {
+          kind: 'connection_upsert',
+          payload: {
+            title: 'Discord · Lody',
+            enabled: false,
+            config: {
+              pluginId: 'discord',
+              settings: { applicationId: '123456789012345678', enableMessageContentIntent: false },
+              channel: {
+                enableDm: true,
+                enableGroupAt: true,
+                replyToMessage: true,
+                accessPolicy: 'owner_only',
+                groupSessionScope: 'per_thread',
+                allowedGroupIds: [],
+              },
+            },
+            secrets: { botToken: 'dc_secret_never_leak' },
+          },
+        });
+        expect(upsertRes.ok).toBe(true);
+        const connectionId = upsertRes.connectionId!;
+
+        // 2. Scoped inspect returns filtered Discord connection without leaking secrets.
+        const inspectDiscord = await call(
+          'lody_bot_connector',
+          { action: 'inspect', pluginId: 'discord' },
+          connDaemon
+        );
+        expect(inspectDiscord.isError, JSON.stringify(inspectDiscord.content)).not.toBe(true);
+        const inspectPayload = JSON.parse((inspectDiscord.content[0] as { text: string }).text) as {
+          ok: boolean;
+          plugins: Array<{ pluginId: string }>;
+          connections: Array<{ id: string; pluginId: string }>;
+        };
+        expect(inspectPayload.ok).toBe(true);
+        expect(inspectPayload.plugins.map((c) => c.pluginId)).toEqual(['discord']);
+        expect(inspectPayload.connections.map((c) => c.id)).toEqual([connectionId]);
+        expect(JSON.stringify(inspectPayload)).not.toContain('dc_secret_never_leak');
+
+        // 3. present_setup_step renders and persists the GenUI card into the open assistant turn (both channel and trigger plugins).
+        const presentDiscord = await call(
+          'lody_bot_connector',
+          {
+            action: 'present_setup_step',
+            pluginId: 'discord',
+            stepId: 'policy',
+            connectionId,
+            markdown: 'Confirm your Discord channel policy below:',
+          },
+          connDaemon
+        );
+        expect(presentDiscord.isError, JSON.stringify(presentDiscord.content)).not.toBe(true);
+        expect(JSON.parse((presentDiscord.content[0] as { text: string }).text)).toMatchObject({
+          ok: true,
+          pluginKind: 'channel',
+          pluginId: 'discord',
+          stepId: 'policy',
+          connectionId,
+        });
+
+        const presentGithub = await call(
+          'lody_bot_connector',
+          { action: 'present_setup_step', pluginId: 'github', stepId: 'trigger' },
+          connDaemon
+        );
+        expect(presentGithub.isError, JSON.stringify(presentGithub.content)).not.toBe(true);
+        expect(JSON.parse((presentGithub.content[0] as { text: string }).text)).toMatchObject({
+          ok: true,
+          pluginKind: 'trigger',
+          pluginId: 'github',
+          stepId: 'trigger',
+          authStatus: 'local_cli',
+        });
+
+        const storedTurn = await backend.readTurn('assistant:connector-setup-turn');
+        if (storedTurn.state !== 'ready') throw new Error('Expected ready turn');
+        expect(storedTurn.turn.items).toHaveLength(2);
+        const firstBody = (storedTurn.turn.items?.[0] as { body?: string })?.body ?? '';
+        expect(firstBody).toContain('```genui\nconst CTX = ');
+        expect(firstBody).not.toContain('dc_secret_never_leak');
+
+        // 4. present_setup_step fails closed on unknown or mismatched connectionId.
+        const badConnPresent = await call(
+          'lody_bot_connector',
+          {
+            action: 'present_setup_step',
+            pluginId: 'feishu',
+            stepId: 'policy',
+            connectionId,
+          },
+          connDaemon
+        );
+        expect(badConnPresent.isError).toBe(true);
+        expect(JSON.stringify(badConnPresent.content)).toContain('belongs to plugin');
+
+        // 5. update_channel_policy updates only channel policy (deduplicating allowedGroupIds) and preserves settings + secrets.
+        const updateRes = await call(
+          'lody_bot_connector',
+          {
+            action: 'update_channel_policy',
+            pluginId: 'discord',
+            connectionId,
+            channel: {
+              enableDm: false,
+              groupSessionScope: 'per_user',
+              allowedGroupIds: ['ch_a', 'ch_a', 'ch_b'],
+            },
+          },
+          connDaemon
+        );
+        expect(updateRes.isError, JSON.stringify(updateRes.content)).not.toBe(true);
+        expect(JSON.parse((updateRes.content[0] as { text: string }).text)).toMatchObject({
+          ok: true,
+          connectionId,
+          pluginId: 'discord',
+          channel: {
+            enableDm: false,
+            enableGroupAt: true,
+            replyToMessage: true,
+            groupSessionScope: 'per_user',
+            allowedGroupIds: ['ch_a', 'ch_b'],
+          },
+        });
+
+        // Settings stayed intact after policy-only update.
+        const afterStatus = await triggerService.handleAction(sessionId, { kind: 'status' });
+        const updatedConn = afterStatus.connections?.find((c) => c.id === connectionId);
+        expect(updatedConn?.config.settings).toEqual({
+          applicationId: '123456789012345678',
+          enableMessageContentIntent: false,
+        });
+        expect(updatedConn?.enabled).toBe(false);
+
+        // 6. Fail-closed validation: empty channel patch, mismatched pluginId, and non-owner requester are rejected.
+        await expect(
+          call(
+            'lody_bot_connector',
+            { action: 'update_channel_policy', connectionId, channel: {} },
+            connDaemon
+          )
+        ).rejects.toThrow(/at least one channel setting/);
+
+        const mismatchUpdate = await call(
+          'lody_bot_connector',
+          {
+            action: 'update_channel_policy',
+            pluginId: 'feishu',
+            connectionId,
+            channel: { enableDm: true },
+          },
+          connDaemon
+        );
+        expect(mismatchUpdate.isError).toBe(true);
+        expect(JSON.stringify(mismatchUpdate.content)).toContain('belongs to plugin');
+
+        const nonOwnerDaemon: DaemonWorkspace = {
+          ...connDaemon,
+          readInvocation: (id) => ({
+            ...connDaemon.readInvocation(id),
+            requesterUserId: 'non-owner-user',
+          }),
+        };
+        await expect(
+          call('lody_bot_connector', { action: 'inspect', pluginId: 'discord' }, nonOwnerDaemon)
+        ).rejects.toThrow(/not permitted in this session context/);
+
+        // 7. Targeting another owned Specialist Bot via botId routes connector inspection & setup card to that Bot,
+        //    while archived, foreign-owned, and remote-machine Bots fail closed.
+        const specialistBotId = `bot:specialist:${ownerUserId}:discord-ops` as BotId;
+        const specialistSessionId = 'sess-specialist-connector-target' as SessionId;
+        const archivedBotId = `bot:specialist:${ownerUserId}:archived-ops` as BotId;
+        const remoteBotId = `bot:specialist:${ownerUserId}:remote-ops` as BotId;
+        const foreignBotId = 'bot:specialist:other-user:foreign-ops' as BotId;
+        const workspaceFlock = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+        for (const botRow of [
+          {
+            v: WORKSPACE_BOT_VERSION,
+            id: specialistBotId,
+            kind: 'specialist' as const,
+            ownerUserId,
+            visibility: 'workspace' as const,
+            name: 'Discord Ops',
+            machineId,
+            activeSessionId: specialistSessionId,
+            createdAt: 1,
+            updatedAt: 1,
+            revision: 1,
+          },
+          {
+            v: WORKSPACE_BOT_VERSION,
+            id: archivedBotId,
+            kind: 'specialist' as const,
+            ownerUserId,
+            visibility: 'private' as const,
+            name: 'Archived Ops',
+            machineId,
+            activeSessionId: 'sess-archived-target' as SessionId,
+            isArchived: true,
+            createdAt: 1,
+            updatedAt: 1,
+            revision: 1,
+          },
+          {
+            v: WORKSPACE_BOT_VERSION,
+            id: remoteBotId,
+            kind: 'specialist' as const,
+            ownerUserId,
+            visibility: 'private' as const,
+            name: 'Remote Ops',
+            machineId: 'machine-other' as MachineId,
+            activeSessionId: 'sess-remote-target' as SessionId,
+            createdAt: 1,
+            updatedAt: 1,
+            revision: 1,
+          },
+          {
+            v: WORKSPACE_BOT_VERSION,
+            id: foreignBotId,
+            kind: 'specialist' as const,
+            ownerUserId: 'other-user',
+            visibility: 'workspace' as const,
+            name: 'Foreign Ops',
+            machineId,
+            activeSessionId: 'sess-foreign-target' as SessionId,
+            createdAt: 1,
+            updatedAt: 1,
+            revision: 1,
+          },
+        ]) {
+          writeWorkspaceBotToFlock(workspaceFlock.flock, botRow);
+        }
+        await manager.repo.upsertDocMeta(getSessionRoomId(specialistSessionId), {
+          id: specialistSessionId,
+          machineId,
+          userId: ownerUserId,
+          status: { type: 'idle' },
+          isArchived: false,
+          createdAt: '2026-12-06T00:00:00.000Z',
+          bot: { version: 1, botId: specialistBotId },
+        });
+
+        const inspectTarget = await call(
+          'lody_bot_connector',
+          { action: 'inspect', botId: specialistBotId, pluginId: 'discord' },
+          connDaemon
+        );
+        expect(inspectTarget.isError, JSON.stringify(inspectTarget.content)).not.toBe(true);
+        expect(JSON.parse((inspectTarget.content[0] as { text: string }).text)).toMatchObject({
+          ok: true,
+          botId: specialistBotId,
+          botName: 'Discord Ops',
+          connections: [],
+        });
+
+        const presentTarget = await call(
+          'lody_bot_connector',
+          {
+            action: 'present_setup_step',
+            botId: specialistBotId,
+            pluginId: 'discord',
+            stepId: 'portal',
+          },
+          connDaemon
+        );
+        expect(presentTarget.isError, JSON.stringify(presentTarget.content)).not.toBe(true);
+        expect(JSON.parse((presentTarget.content[0] as { text: string }).text)).toMatchObject({
+          ok: true,
+          botId: specialistBotId,
+          botName: 'Discord Ops',
+          pluginId: 'discord',
+          stepId: 'portal',
+        });
+
+        for (const badBotId of [archivedBotId, remoteBotId, foreignBotId]) {
+          const rejected = await call(
+            'lody_bot_connector',
+            { action: 'inspect', botId: badBotId, pluginId: 'discord' },
+            connDaemon
+          );
+          expect(rejected.isError).toBe(true);
+        }
+
+        // 8. Teammate turns inside a shared Team Bot's single thread stay blocked from lody_bot_manage
+        // while storing shared WorkItems in the Bot's state Flock.
+        const specialistRow = readWorkspaceBotFromFlock(workspaceFlock.flock, specialistBotId)!;
+        writeWorkspaceBotToFlock(workspaceFlock.flock, {
+          ...specialistRow,
+          visibility: 'workspace',
+          revision: specialistRow.revision + 1,
+        });
+        const sharedThreadId = specialistRow.activeSessionId;
+        await expect(
+          call(
+            'lody_bot_manage',
+            { action: 'create', name: 'Blocked' },
+            nonOwnerDaemon,
+            sharedThreadId
+          )
+        ).rejects.toThrow(
+          'Tool "lody_bot_manage" is not permitted in this session context (member)'
+        );
+        const teammateChildId = 'sess-shared-team-child' as SessionId;
+        const unrelatedForeignId = 'sess-unrelated-foreign' as SessionId;
+        await manager.repo.upsertDocMeta(getSessionRoomId(teammateChildId), {
+          id: teammateChildId,
+          machineId,
+          userId: 'third-teammate',
+          openedBySessionId: sharedThreadId,
+          openedByBotId: specialistBotId,
+          status: { type: 'idle' },
+          isArchived: false,
+          createdAt: '2026-12-06T00:01:00.000Z',
+        });
+        await manager.repo.upsertDocMeta(getSessionRoomId(unrelatedForeignId), {
+          id: unrelatedForeignId,
+          machineId,
+          userId: 'third-teammate',
+          status: { type: 'idle' },
+          isArchived: false,
+          createdAt: '2026-12-06T00:02:00.000Z',
+        });
+        const teammateWorkItemRes = await call(
+          'lody_bot_work_item',
+          {
+            workItemId: 'wi-shared-team',
+            title: 'Shared release follow-up',
+            stage: 'working',
+            members: [{ sessionId: teammateChildId, role: 'verify' }],
+          },
+          nonOwnerDaemon,
+          sharedThreadId
+        );
+        expect(teammateWorkItemRes.isError, JSON.stringify(teammateWorkItemRes.content)).not.toBe(
+          true
+        );
+        const rejectedForeignOnShared = await call(
+          'lody_bot_work_item',
+          {
+            workItemId: 'wi-shared-team',
+            members: [{ sessionId: unrelatedForeignId, role: 'hijack' }],
+          },
+          nonOwnerDaemon,
+          sharedThreadId
+        );
+        expect(rejectedForeignOnShared.isError).toBe(true);
+        const botStateFlock = await manager.repo.openFlockDoc(
+          getBotStateFlockDocId(workspaceId, specialistBotId)
+        );
+        expect(readBotWorkItemsFromBotFlock(botStateFlock.flock)['wi-shared-team']).toMatchObject({
+          id: 'wi-shared-team',
+          title: 'Shared release follow-up',
+          stage: 'working',
+        });
+      } finally {
+        await triggerService.dispose();
+      }
     });
   });
 
@@ -5042,8 +5514,27 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       canDirectChat: false,
       requiresApproval: true,
     });
-    expect(sharedSpecialist.sessionId).toBeUndefined();
+    expect(sharedSpecialist.sessionId).toBe(otherUserSessionId);
     expect(colleaguePrimary.sessionId).toBeUndefined();
+
+    // Single-row botId lookup returns full owner config for owner and exposes only shared thread sessionId (not private config) to teammates.
+    const ownById = await callBots({ botId: 'bot:specialist:synthetic-owner:rel' });
+    expect(ownById.total).toBe(1);
+    expect(ownById.items[0]).toMatchObject({
+      botId: 'bot:specialist:synthetic-owner:rel',
+      isOwner: true,
+      sessionId: releaseSessionId,
+    });
+    const sharedById = await callBots({ botId: 'bot:specialist:user-b:1' });
+    expect(sharedById.total).toBe(1);
+    expect(sharedById.items[0]).toMatchObject({
+      botId: 'bot:specialist:user-b:1',
+      isOwner: false,
+      canDirectChat: true,
+      sessionId: otherUserSessionId,
+    });
+    expect(sharedById.items[0].memory).toBeUndefined();
+    expect(sharedById.items[0].mcpServerIds).toBeUndefined();
 
     const daemonWithNames: DaemonWorkspace = {
       ...daemon,
@@ -5070,8 +5561,11 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       toOwnerUserId: 'user-b',
       toOwnerName: 'Bob',
     });
+    const requestsFlockHandle = await daemon.manager.repo.openFlockDoc(
+      getBotRequestsFlockDocId(workspaceId)
+    );
     expect(
-      readWorkspaceBotRequestsFromFlock(workspaceFlockHandle.flock, colleaguePrimaryId)[
+      readBotRequestsForBotFromFlock(requestsFlockHandle.flock, colleaguePrimaryId)[
         sendReqParsed.requestId
       ]?.wakeOnSettle
     ).toBe(true);
@@ -5351,7 +5845,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       await expect(
         call(
           MEMORY_WRITE_TOOL_NAME,
-          { path: 'notes.md', content: 'blocked' },
+          { path: 'notes.md', content: 'blocked', expectedRevision: 0 },
           boundDaemon,
           collabSessionId
         )
@@ -5361,7 +5855,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       await expect(
         call(
           MEMORY_MOVE_TOOL_NAME,
-          { fromPath: 'MEMORY.md', toPath: 'other.md' },
+          { fromPath: 'MEMORY.md', toPath: 'other.md', expectedRevision: 1 },
           boundDaemon,
           collabSessionId
         )
@@ -5369,7 +5863,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         'Tool "lody_memory_move" is not permitted in an isolated collaboration request context'
       );
       await expect(
-        call(MEMORY_DELETE_TOOL_NAME, { path: 'notes.md' }, boundDaemon, collabSessionId)
+        call(
+          MEMORY_DELETE_TOOL_NAME,
+          { path: 'notes.md', expectedRevision: 1 },
+          boundDaemon,
+          collabSessionId
+        )
       ).rejects.toThrow(
         'Tool "lody_memory_delete" is not permitted in an isolated collaboration request context'
       );
@@ -5435,7 +5934,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
       const writeRes = await call(
         MEMORY_WRITE_TOOL_NAME,
-        { path: 'notes/plan.md', content: 'Lody memory alpha token', mode: 'create' },
+        { path: 'notes/plan.md', content: 'Lody memory alpha token', expectedRevision: 0 },
         ownerDaemon,
         botSessionId
       );
@@ -5496,7 +5995,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
       const memberPrivateWrite = await call(
         MEMORY_WRITE_TOOL_NAME,
-        { path: 'notes/denied.md', content: 'nope' },
+        { path: 'notes/denied.md', content: 'nope', expectedRevision: 0 },
         memberPrivateDaemon,
         botSessionId
       );
@@ -5508,7 +6007,11 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
       const moveRes = await call(
         MEMORY_MOVE_TOOL_NAME,
-        { fromPath: 'notes/plan.md', toPath: 'notes/archive.md' },
+        {
+          fromPath: 'notes/plan.md',
+          toPath: 'notes/archive.md',
+          expectedRevision: parseToolJson(readRes).file.revision,
+        },
         ownerDaemon,
         botSessionId
       );
@@ -5520,7 +6023,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
       const deleteRes = await call(
         MEMORY_DELETE_TOOL_NAME,
-        { path: 'notes/archive.md' },
+        { path: 'notes/archive.md', expectedRevision: parseToolJson(moveRes).result.revision },
         ownerDaemon,
         botSessionId
       );
@@ -5561,7 +6064,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       });
       const sharedWrite = await call(
         MEMORY_WRITE_TOOL_NAME,
-        { path: 'shared.md', content: 'team note' },
+        { path: 'shared.md', content: 'team note', expectedRevision: 0 },
         memberSharedDaemon,
         botSessionId
       );
@@ -5577,6 +6080,98 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         memoryId: 'team-shared',
         file: { path: 'shared.md', content: 'team note' },
       });
+    });
+
+    it('rejects blind and stale Bot edits without losing a concurrent memory update', async () => {
+      const session = 'sess-memory-revisions' as SessionId;
+      await seedBotMemorySession(session);
+      const repos = createMemoryRepoService();
+      const memoryId = 'shared-notes';
+      const created = await repos.handleRpc(
+        {
+          action: 'createRepo',
+          workspaceId,
+          id: memoryId,
+          name: 'Notes',
+          visibility: 'workspace',
+          storageKind: 'local',
+        },
+        ownerUserId
+      );
+      expect(created.ok).toBe(true);
+      const bound = withMemoryDaemon(repos, ownerUserId, { providerId: 'lody-memory', memoryId });
+      const invoke = (tool: string, args: Record<string, unknown>) =>
+        call(tool, args, bound, session);
+      const path = 'goal.md';
+      const initial = await invoke(MEMORY_WRITE_TOOL_NAME, {
+        path,
+        content: 'Open PR',
+        expectedRevision: 0,
+      });
+      const revision = parseToolJson(initial).result.revision;
+      const current = await repos.writeFile(
+        memoryId,
+        'synthetic-member',
+        path,
+        'Open PR, do not merge',
+        { expectedRevision: revision }
+      );
+      const move = { fromPath: path, toPath: 'other.md' };
+      const write = { path, content: 'Stale text' };
+      for (const [tool, args] of [
+        [MEMORY_WRITE_TOOL_NAME, write],
+        [MEMORY_MOVE_TOOL_NAME, move],
+        [MEMORY_DELETE_TOOL_NAME, { path }],
+      ] as const) {
+        await expect(invoke(tool, args)).rejects.toThrow('expectedRevision');
+        await expect(invoke(tool, { ...args, expectedRevision: -1 })).rejects.toThrow(
+          'expectedRevision'
+        );
+        const stale = await invoke(tool, { ...args, expectedRevision: revision });
+        expect(parseToolJson(stale)).toMatchObject({
+          ok: false,
+          error: { code: 'conflict', currentRevision: current.revision },
+        });
+      }
+      await expect(invoke(MEMORY_MOVE_TOOL_NAME, { ...move, expectedRevision: 0 })).rejects.toThrow(
+        'expectedRevision'
+      );
+      await expect(invoke(MEMORY_DELETE_TOOL_NAME, { path, expectedRevision: 0 })).rejects.toThrow(
+        'expectedRevision'
+      );
+      await expect(
+        invoke(MEMORY_WRITE_TOOL_NAME, { ...write, mode: 'create', expectedRevision: 0 })
+      ).rejects.toThrow('mode');
+      const collision = await invoke(MEMORY_WRITE_TOOL_NAME, { ...write, expectedRevision: 0 });
+      expect(parseToolJson(collision)).toMatchObject({
+        ok: false,
+        error: { code: 'conflict', currentRevision: current.revision },
+      });
+      await invoke(MEMORY_WRITE_TOOL_NAME, {
+        path: move.toPath,
+        content: 'Keep me',
+        expectedRevision: 0,
+      });
+      const rename = { ...move, expectedRevision: current.revision };
+      await expect(invoke(MEMORY_MOVE_TOOL_NAME, { ...rename, overwrite: true })).rejects.toThrow(
+        'overwrite'
+      );
+      expect(parseToolJson(await invoke(MEMORY_MOVE_TOOL_NAME, rename))).toMatchObject({
+        ok: false,
+        error: { code: 'already_exists' },
+      });
+      expect((await repos.readFile(memoryId, ownerUserId, move.toPath)).content).toBe('Keep me');
+      const latest = parseToolJson(await invoke(MEMORY_READ_TOOL_NAME, { path })).file;
+      expect(latest.content).toBe('Open PR, do not merge');
+      await invoke(MEMORY_WRITE_TOOL_NAME, {
+        path,
+        mode: 'append',
+        content: ' until approved',
+        expectedRevision: latest.revision,
+      });
+      expect((await repos.readFile(memoryId, ownerUserId, path)).content).toBe(
+        'Open PR, do not merge until approved'
+      );
     });
 
     it('falls back to verifiedBot.memory when the live session binding is unset, including read-only collab_request', async () => {

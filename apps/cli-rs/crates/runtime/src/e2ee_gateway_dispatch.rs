@@ -287,6 +287,26 @@ fn dispatch(
             context.data_dir.as_deref(),
             params,
         ),
+        "session/list-interactions" | "session/respond-interaction" => {
+            let sid = session_id(
+                params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_input("missing params.sessionId"))?,
+            )?;
+            let reply = if method == "session/respond-interaction" {
+                Some(
+                    params
+                        .get("reply")
+                        .ok_or_else(|| invalid_input("missing params.reply"))?,
+                )
+            } else {
+                None
+            };
+            context
+                .service
+                .session_interactions(principal, workspace_id, &sid, reply)
+        }
         "session/live-status" => session_live_status(
             &context.service,
             &context.machine_id,
@@ -301,6 +321,9 @@ fn dispatch(
             session_dispatch_turn(context.service.as_ref(), principal, workspace_id, params)
         }
         "session/steer" => session_steer(context.service.as_ref(), principal, workspace_id, params),
+        "session/withdraw-input" if params.get("queueItemId").is_some() => context
+            .service
+            .verified_session_control(principal, workspace_id, method, params.clone()),
         "session/withdraw-input" => {
             session_withdraw_input(context.service.as_ref(), principal, workspace_id, params)
         }
@@ -422,6 +445,15 @@ fn dispatch(
             &context.service,
             context.agent_config_exchanges.as_ref(),
             principal,
+            context
+                .requester_transport_key_hex
+                .as_deref()
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_agent_config_invalid_context",
+                    )
+                })?,
             workspace_id,
             &context.machine_id,
             params,
@@ -466,7 +498,15 @@ fn dispatch(
         }
         "machine/git-host-control" => {
             if matches!(access, CodeCollabAccess::Member)
-                && params.get("action").and_then(Value::as_str) == Some("list-github-prs")
+                && matches!(
+                    params.get("action").and_then(Value::as_str),
+                    Some(
+                        "list-github-prs"
+                            | "github-pr-get-details"
+                            | "github-pr-get-changes"
+                            | "github-pr-get-file-content"
+                    )
+                )
             {
                 return Ok(json!({
                     "type": "machine/git-host-control",

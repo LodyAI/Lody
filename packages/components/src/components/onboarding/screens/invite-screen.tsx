@@ -1,5 +1,6 @@
 import { useCloudQuery } from '@lody/platform/react';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
+import { useSeatInvitePreviewRefresh } from '@/hooks/use-seat-invite-preview-refresh';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import {
   SeatCostNotice,
@@ -59,6 +60,8 @@ export interface InviteEntry {
 
 export interface InviteScreenViewProps {
   seatPreview?: SeatInvitePreview | null;
+  onRefreshSeatPreview?: () => void;
+  refreshingSeatPreview?: boolean;
   email: string;
   onEmailChange: (next: string) => void;
   onAdd: () => void;
@@ -74,6 +77,8 @@ export interface InviteScreenViewProps {
 
 export function InviteScreenView({
   seatPreview,
+  onRefreshSeatPreview,
+  refreshingSeatPreview = false,
   email,
   onEmailChange,
   onAdd,
@@ -203,7 +208,13 @@ export function InviteScreenView({
             )}
           </div>
         )}
-        {pendingCount > 0 && <SeatCostNotice preview={seatPreview} />}
+        {pendingCount > 0 && (
+          <SeatCostNotice
+            preview={seatPreview}
+            onRefresh={onRefreshSeatPreview}
+            refreshing={refreshingSeatPreview}
+          />
+        )}
       </div>
     </OnboardingShell>
   );
@@ -283,6 +294,11 @@ export function InviteScreen({ onBack, onSkip, onCompleted }: InviteScreenProps)
       : undefined,
     refreshSeatPolicy
   );
+  const { refreshSeatPreview, refreshingSeatPreview } = useSeatInvitePreviewRefresh({
+    workspaceId: activeOrganization?.id,
+    preview: seatPreview,
+    enabled: requestedSeats > 0,
+  });
 
   const handleAdd = useCallback(() => {
     if (invites.length >= 100) {
@@ -386,6 +402,8 @@ export function InviteScreen({ onBack, onSkip, onCompleted }: InviteScreenProps)
   return (
     <InviteScreenView
       seatPreview={seatPreview}
+      onRefreshSeatPreview={refreshSeatPreview}
+      refreshingSeatPreview={refreshingSeatPreview}
       email={email}
       onEmailChange={(next) => {
         setEmail(next);

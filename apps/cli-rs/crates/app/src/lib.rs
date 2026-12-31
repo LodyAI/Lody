@@ -26,36 +26,36 @@ pub use lody_ports::{
     CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES, CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES,
     CODE_COLLAB_V3_MAX_BLOCKS_PER_RESPONSE, CODE_COLLAB_V3_MAX_CANDIDATES_PER_STEP,
     CODE_COLLAB_V3_MAX_CHECK_PATHS, CODE_COLLAB_V3_MAX_DIFF_PATHS, CODE_COLLAB_V3_MAX_DIFF_READS,
-    CODE_COLLAB_V3_MAX_KNOWN_KEYS, CODE_COLLAB_V3_MAX_LIMIT, CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
-    CODE_COLLAB_V3_MAX_PATH_BYTES, CODE_COLLAB_V3_MAX_QUERY_BYTES,
-    CODE_COLLAB_V3_MAX_READ_RAW_BYTES, CODE_COLLAB_V3_MAX_SAFE_JS_INT,
-    CODE_COLLAB_V3_MAX_SAVE_BLOCKS, CODE_COLLAB_V3_MAX_TEXT_BYTES, CODE_COLLAB_V3_MAX_TOKEN_LEN,
-    CODE_COLLAB_V3_SAVE_BITMAP_MAX_BYTES, CapabilitySet, CheckoutBranchOutcome, ClockPort,
-    CloudAttachmentUploadPort, CodeCollabCallContext, CodeCollabCheckPathsOk,
-    CodeCollabCheckPathsRequest, CodeCollabDirEntryKind, CodeCollabEncodedTextPayload,
-    CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabInitDirectoryOk,
-    CodeCollabInitDirectoryRequest, CodeCollabListDirEntry, CodeCollabListDirOk,
-    CodeCollabOpenDiffManifestRequest, CodeCollabOpenDiffManifestResponse, CodeCollabOpenTextOk,
-    CodeCollabReadBlobOk, CodeCollabReadBlobRequest, CodeCollabRefreshTextRequest,
-    CodeCollabRefreshTextResponse, CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult,
-    CodeCollabSaveTextRequest, CodeCollabSaveTextResponse, CodeCollabSearchFilesOk,
-    CodeCollabTextFormat, CodeCollabV3AbortedStatus, CodeCollabV3BlockEncoding,
-    CodeCollabV3Capabilities, CodeCollabV3CheckEntry, CodeCollabV3CheckEntryKind,
-    CodeCollabV3CheckPage, CodeCollabV3CommittingStatus, CodeCollabV3CommonParams,
-    CodeCollabV3ConflictStatus, CodeCollabV3Consistency, CodeCollabV3ContentMatchesStatus,
-    CodeCollabV3ContextOk, CodeCollabV3ContextRequest, CodeCollabV3ContextResponse,
-    CodeCollabV3Coverage, CodeCollabV3DataBlock, CodeCollabV3DiffBlobDescriptor,
-    CodeCollabV3DiffDetail, CodeCollabV3DiffDetailStatus, CodeCollabV3DiffDetailsOk,
-    CodeCollabV3DiffEntry, CodeCollabV3DiffEntryStatus, CodeCollabV3DiffInlineBlocks,
-    CodeCollabV3DiffInlinePatch, CodeCollabV3DiffPage, CodeCollabV3DiffPatchDescriptor,
-    CodeCollabV3DiffReadItem, CodeCollabV3DiffReadItemErr, CodeCollabV3DiffReadItemError,
-    CodeCollabV3DiffReadItemOk, CodeCollabV3DiffReadItemResult, CodeCollabV3DiffReadOk,
-    CodeCollabV3DiffReadRequest, CodeCollabV3DiffReadResponse, CodeCollabV3DiffRequest,
-    CodeCollabV3DiffResponse, CodeCollabV3DiffSide, CodeCollabV3DiffSource, CodeCollabV3DirEntry,
-    CodeCollabV3DirPage, CodeCollabV3DiskState, CodeCollabV3EncodedBlock,
-    CodeCollabV3EntryOrTooLarge, CodeCollabV3ErrorCode, CodeCollabV3ErrorResponse,
-    CodeCollabV3ErrorStatus, CodeCollabV3FileDescriptor, CodeCollabV3FileIdentity,
-    CodeCollabV3FileInspection, CodeCollabV3FileKind, CodeCollabV3FileOk,
+    CODE_COLLAB_V3_MAX_FILE_READ_BYTES, CODE_COLLAB_V3_MAX_KNOWN_KEYS, CODE_COLLAB_V3_MAX_LIMIT,
+    CODE_COLLAB_V3_MAX_MESSAGE_BYTES, CODE_COLLAB_V3_MAX_PATH_BYTES,
+    CODE_COLLAB_V3_MAX_QUERY_BYTES, CODE_COLLAB_V3_MAX_READ_RAW_BYTES,
+    CODE_COLLAB_V3_MAX_SAFE_JS_INT, CODE_COLLAB_V3_MAX_SAVE_BLOCKS, CODE_COLLAB_V3_MAX_TEXT_BYTES,
+    CODE_COLLAB_V3_MAX_TOKEN_LEN, CODE_COLLAB_V3_SAVE_BITMAP_MAX_BYTES, CapabilitySet,
+    CheckoutBranchOutcome, ClockPort, CloudAttachmentUploadPort, CodeCollabCallContext,
+    CodeCollabCheckPathsOk, CodeCollabCheckPathsRequest, CodeCollabDirEntryKind,
+    CodeCollabEncodedTextPayload, CodeCollabErrorCode, CodeCollabFileIndexSnapshot,
+    CodeCollabInitDirectoryOk, CodeCollabInitDirectoryRequest, CodeCollabListDirEntry,
+    CodeCollabListDirOk, CodeCollabOpenDiffManifestRequest, CodeCollabOpenDiffManifestResponse,
+    CodeCollabOpenTextOk, CodeCollabReadBlobOk, CodeCollabReadBlobRequest,
+    CodeCollabRefreshTextRequest, CodeCollabRefreshTextResponse, CodeCollabRpcError,
+    CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSaveTextRequest, CodeCollabSaveTextResponse,
+    CodeCollabSearchFilesOk, CodeCollabTextFormat, CodeCollabV3AbortedStatus,
+    CodeCollabV3BlockEncoding, CodeCollabV3Capabilities, CodeCollabV3CheckEntry,
+    CodeCollabV3CheckEntryKind, CodeCollabV3CheckPage, CodeCollabV3CommittingStatus,
+    CodeCollabV3CommonParams, CodeCollabV3ConflictStatus, CodeCollabV3Consistency,
+    CodeCollabV3ContentMatchesStatus, CodeCollabV3ContextOk, CodeCollabV3ContextRequest,
+    CodeCollabV3ContextResponse, CodeCollabV3Coverage, CodeCollabV3DataBlock,
+    CodeCollabV3DiffBlobDescriptor, CodeCollabV3DiffDetail, CodeCollabV3DiffDetailStatus,
+    CodeCollabV3DiffDetailsOk, CodeCollabV3DiffEntry, CodeCollabV3DiffEntryStatus,
+    CodeCollabV3DiffInlineBlocks, CodeCollabV3DiffInlinePatch, CodeCollabV3DiffPage,
+    CodeCollabV3DiffPatchDescriptor, CodeCollabV3DiffReadItem, CodeCollabV3DiffReadItemErr,
+    CodeCollabV3DiffReadItemError, CodeCollabV3DiffReadItemOk, CodeCollabV3DiffReadItemResult,
+    CodeCollabV3DiffReadOk, CodeCollabV3DiffReadRequest, CodeCollabV3DiffReadResponse,
+    CodeCollabV3DiffRequest, CodeCollabV3DiffResponse, CodeCollabV3DiffSide,
+    CodeCollabV3DiffSource, CodeCollabV3DirEntry, CodeCollabV3DirPage, CodeCollabV3DiskState,
+    CodeCollabV3EncodedBlock, CodeCollabV3EntryOrTooLarge, CodeCollabV3ErrorCode,
+    CodeCollabV3ErrorResponse, CodeCollabV3ErrorStatus, CodeCollabV3FileDescriptor,
+    CodeCollabV3FileIdentity, CodeCollabV3FileInspection, CodeCollabV3FileKind, CodeCollabV3FileOk,
     CodeCollabV3FileUnchanged, CodeCollabV3InlineRange, CodeCollabV3ItemTooLarge,
     CodeCollabV3LocateLineFound, CodeCollabV3LocateLineSeeking, CodeCollabV3LocateStepResult,
     CodeCollabV3MessageBudget, CodeCollabV3MessageEncoding, CodeCollabV3OkStatus,
@@ -80,14 +80,15 @@ pub use lody_ports::{
     HistoryTurnRecord, IdGeneratorPort, InboxCategory, LODY_MACHINE_MONITOR_STATE_TTL_MS,
     LocalImageSource, LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId,
     LocalProjectRecord, LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem,
-    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo, MachineFlockSessionCommand, MachineId,
-    MachineIdentityRestoreOutcome, MachineLifecycleCapability, MachineMonitorObserverState,
-    MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot,
-    MachineResourceInfo, MachineStatusSnapshot, McpEnvVar, McpHttpHeader, McpServerMount,
-    McpServerTransport, MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs,
-    PendingInboxInputSummary, PermissionDecision, PlatformCapability, PortError, PortErrorKind,
-    PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
+    LocalWorkspace, LocalWorkspaceState, LocalWorkspacesPort, LoroMetaSessionInfo,
+    LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo, MachineId, MachineIdentityRestoreOutcome,
+    MachineLifecycleCapability, MachineMonitorObserverState, MachineMonitorResourceUsage,
+    MachineMonitorSampler, MachineMonitorSnapshot, MachineResourceInfo, MachineStatusSnapshot,
+    McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, MonitorLeaseEffect,
+    MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs, PendingInboxInputSummary,
+    PermissionDecision, PlatformCapability, PortError, PortErrorKind, PortResult,
+    PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
     ProjectFileReadResult, ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider,
     ProjectHistoryRequest, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
@@ -111,8 +112,9 @@ pub use lody_ports::{
     UploadedSessionFile, UploadedSessionImage, UserId, VerifiedPrincipal, VirtualClock,
     WorkspaceBundleExportSummary, WorkspaceBundleGap, WorkspaceBundleImportCounts,
     WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
-    WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode,
-    encode_uri_component, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
+    WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceMove,
+    WorkspaceMoveProgress, WorkspaceSecurityMode, encode_uri_component,
+    get_machine_monitor_observer_key, get_machine_monitor_snapshot_key, is_local_workspace_id,
     is_valid_v3_accept_encodings, is_valid_v3_content_key, is_valid_v3_diff_rel_path,
     is_valid_v3_rel_file_path, is_valid_v3_root_id, is_valid_v3_save_id, is_valid_v3_sha256_digest,
     is_valid_v3_text_format, parse_v3_diff_read_request, parse_v3_diff_request,
@@ -222,8 +224,14 @@ pub enum AppCommand {
     },
     RegisterWorkspaceProject {
         workspace_id: WorkspaceId,
-        name: String,
+        /// Absent: a registered project keeps its name, a new one takes its folder's.
+        name: Option<String>,
         root_path: PathBuf,
+    },
+    RenameProject {
+        workspace_id: WorkspaceId,
+        local_project_id: LocalProjectId,
+        name: String,
     },
     DeleteProject {
         workspace_id: WorkspaceId,
@@ -245,6 +253,8 @@ pub enum AppCommand {
         turn_id: TurnId,
         local_project_id: Option<LocalProjectId>,
         base_branch: Option<String>,
+        #[serde(default)]
+        new_branch: Option<String>,
         use_worktree: bool,
         adapter_id: String,
         custom_acp: Option<CustomCommandSpec>,
@@ -489,6 +499,7 @@ impl AppCommand {
             | Self::CheckoutProjectBranch { workspace_id, .. }
             | Self::RegisterWorkspaceProject { workspace_id, .. }
             | Self::DeleteProject { workspace_id, .. }
+            | Self::RenameProject { workspace_id, .. }
             | Self::WithdrawQueuedInput { workspace_id, .. }
             | Self::ReportPreviewCandidate { workspace_id, .. } => Some(workspace_id),
             Self::ConfigureBackendProfile { .. }
@@ -892,6 +903,7 @@ pub enum AppResponse {
     },
     ProjectRegistered(LocalProjectRecord),
     ProjectDeleted(LocalProjectRecord),
+    ProjectRenamed(LocalProjectRecord),
     ProjectAddPrepared(PreparedProjectAdd),
     ProjectRemovalPreflight(LocalProjectRemovalPreflight),
     BrowseRootsListed(BrowseRootsInfo),
@@ -1567,6 +1579,18 @@ pub trait ApplicationService: Send + Sync {
             lifecycle: MachineLifecycleCapability::unsupported_for_mode("unknown"),
         })
     }
+    fn session_interactions(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _reply: Option<&Value>,
+    ) -> PortResult<Value> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Session interactions unavailable",
+        ))
+    }
     fn session_live_status(
         &self,
         _caller: &VerifiedPrincipal,
@@ -1651,6 +1675,19 @@ pub trait ApplicationService: Send + Sync {
     fn workspace_bundle(&self) -> Option<Arc<dyn WorkspaceBundlePort>> {
         None
     }
+    fn local_workspaces(&self) -> Option<Arc<dyn LocalWorkspacesPort>> {
+        None
+    }
+    /// Whether an Agent is working in the workspace.
+    fn is_workspace_busy(&self, _workspace_id: &WorkspaceId) -> bool {
+        false
+    }
+    /// Gives `target` a copy of the attachments, images and diffs of `source`.
+    fn copy_workspace_files(&self, _source: &WorkspaceId, _target: &WorkspaceId) -> PortResult<()> {
+        Err(PortError::capability_unavailable("localWorkspaces"))
+    }
+    /// Looks for attachments that are only on this machine and uploads them in the background.
+    fn upload_workspace_files(&self, _workspace_id: &WorkspaceId) {}
     fn clock(&self) -> Arc<dyn ClockPort> {
         Arc::new(VirtualClock::default())
     }
@@ -1822,7 +1859,10 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<bool> {
         Err(PortError::capability_unavailable("session/preview-revoke"))
     }
-    fn resolve_session_tool_account_binding(&self) -> PortResult<SessionToolAccountBinding> {
+    fn resolve_session_tool_account_binding(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<SessionToolAccountBinding> {
         Ok(SessionToolAccountBinding::LocalOnly)
     }
     fn resolve_session_tool_invocation_context(

@@ -176,6 +176,8 @@ html[data-desktop-devbar] #root .workspace-viewport {
 }
 
 .desktop-devbar-capture-status {
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
   overflow: hidden;
   text-overflow: ellipsis;
 }

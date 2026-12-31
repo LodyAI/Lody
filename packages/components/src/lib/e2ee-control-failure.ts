@@ -1,3 +1,4 @@
+import { isConvexUnauthenticatedError } from '@lody/shared';
 import { decodeE2eeIpcError } from '@lody/shared/e2ee-ipc-error';
 import { isLocalStorageFailure, requestFailureCode } from './e2ee-actionable-failure';
 import { E2eeHistoryError, type VerifiedLedgerHistory } from './e2ee-ledger-history';
@@ -234,6 +235,7 @@ export function classifyE2eeControlFailure(error: unknown): E2eeControlFailure {
     };
   if (error instanceof E2eeClientUpgradeRequiredError)
     return { kind: 'upgrade', code: error.message };
+  if (isConvexUnauthenticatedError(error)) return { kind: 'auth', code: 'unauthenticated' };
   if (
     error instanceof E2eeAccountUnavailableError ||
     (error instanceof Error && error.message === 'e2ee_account_changed')

@@ -29,7 +29,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.95rem',
     fontWeight: 'var(--font-weight-medium)',
-    lineHeight: 'var(--leading-tight)',
+    lineHeight: 'var(--leading-snug)',
     color: themeColors.foreground,
   },
   hint: {
@@ -39,7 +39,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.78rem',
-    lineHeight: 'var(--leading-tight)',
+    lineHeight: 'var(--leading-snug)',
     color: themeColors.mutedForeground,
   },
   trailingGlyph: { height: themeSpace[4], width: themeSpace[4] },

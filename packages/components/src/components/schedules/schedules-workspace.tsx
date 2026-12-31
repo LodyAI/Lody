@@ -12,6 +12,7 @@ import { ScheduleMentionForm } from './schedule-mention-form';
 import { resolveLinkedWorkspaceGitHubRepo } from '@/lib/session-repo';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
+import { settingsSurface } from '../settings/surface';
 import { ScheduledMessageEditor } from './scheduled-message-editor';
 import { Button } from '@lody/ui/button';
 import { AlertDialog } from '@/ui/dialog';
@@ -116,6 +117,7 @@ import { ScheduleAgentControls } from './schedule-agent-controls';
 import { FieldIssueMark } from './schedule-field-issue-mark';
 import { useScheduleAgentState } from './use-schedule-agent-state';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { AgentRoleEditorDialog } from '@/components/settings/agent-role-editor-dialog';
 import {
   inspectBoundSessionBeforeRun,
@@ -140,32 +142,21 @@ const styles = stylex.create({
       '@media (min-width: 640px)': '24px',
     },
     paddingTop: '16px',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   blockedMessage: {
     display: 'flex',
-    maxWidth: '672px',
+    width: { default: 'calc(100% - 2rem)', '@media (min-width: 40rem)': 'calc(100% - 3rem)' },
+    maxWidth: '39rem',
     alignItems: 'flex-start',
     columnGap: '8px',
-    marginLeft: 'auto',
-    marginRight: 'auto',
+    marginInline: 'auto',
     marginTop: '16px',
-    borderWidth: '0.5px',
-    borderStyle: 'solid',
-    borderColor: 'hsl(var(--status-warning) / 0.4)',
-    borderRadius: 'var(--radius-lg)',
-    paddingLeft: {
-      default: '12px',
-      '@media (min-width: 640px)': '16px',
-    },
-    paddingRight: {
-      default: '12px',
-      '@media (min-width: 640px)': '16px',
-    },
-    paddingTop: '8px',
-    paddingBottom: '8px',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    overflowWrap: 'anywhere',
   },
   warningIcon: {
     marginTop: '2px',
@@ -186,7 +177,9 @@ const styles = stylex.create({
     paddingRight: '20px',
     paddingTop: '8px',
     paddingBottom: '8px',
-    fontSize: '1em',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    overflowWrap: 'anywhere',
     color: 'hsl(var(--destructive))',
   },
   content: { minHeight: 0, flex: '1 1 0%' },
@@ -254,6 +247,8 @@ function SupportedSchedulesWorkspace({
     setPendingDesktopModal(null);
   }, [mobile, pendingDesktopModal, setPendingDesktopModal, slug]);
   const activeScheduleId = mobile ? scheduleId : (desktopModalId ?? undefined);
+  const activeScheduleIdRef = useRef(activeScheduleId);
+  activeScheduleIdRef.current = activeScheduleId;
   const openSession = (id: string) => {
     if (!mobile) {
       setDesktopModalId(null);
@@ -271,13 +266,11 @@ function SupportedSchedulesWorkspace({
   const [confirmation, setConfirmation] = useState<{
     title: string;
     description: string;
-    accept: () => Promise<void | 'escalated'>;
+    accept: () => Promise<void>;
     /** Red answer for an irreversible action. */
     destructive?: boolean;
     confirmLabel?: string;
   }>();
-  const [confirming, setConfirming] = useState(false);
-  const confirmingRef = useRef(false);
   const inFlightRunsRef = useRef(new Set<string>());
   const [inFlightRunIds, setInFlightRunIds] = useState<ReadonlySet<string>>(() => new Set());
   const runGenerationRef = useRef(0);
@@ -687,7 +680,7 @@ function SupportedSchedulesWorkspace({
                       'detail'
                     )
                   );
-                  return 'escalated';
+                  return;
                 }
               }
               await dispatchManualRun(latest, { notify: false });
@@ -740,7 +733,8 @@ function SupportedSchedulesWorkspace({
       }
       throw err;
     }
-    if (activeScheduleId === id) open();
+    // The person kept working meanwhile; only the deleted schedule's own page closes.
+    if (activeScheduleIdRef.current === id) open();
   };
   const cancelMessage = (row: ScheduleRegistryRow) => async () => {
     if (!canWriteWorkspace || !repository || !user || !runtime) return;
@@ -988,6 +982,14 @@ function SupportedSchedulesWorkspace({
       onClick: () => confirmDelete(row),
     });
   }
+  const showTabs = !!row && !row.scheduledMessage;
+  const blockedMessage =
+    detail.ready && detail.document && rowRuntime?.blockedCode && (!showTabs || tab === 'settings')
+      ? t(
+          `schedules.errors.${rowRuntime.blockedCode}`,
+          'Check the target machine, Agent and Project, then save the schedule again.'
+        )
+      : undefined;
   const header = (
     <ScheduleDetailHeader
       kind={row?.scheduledMessage ? 'message' : 'task'}
@@ -998,7 +1000,11 @@ function SupportedSchedulesWorkspace({
             ? t('schedules.new', 'New schedule')
             : ''
       }
-      status={status}
+      status={
+        blockedMessage && status?.detail === blockedMessage
+          ? { ...status, detail: undefined }
+          : status
+      }
       enabled={
         !row || row.scheduledMessage || row.trigger.kind === 'manual'
           ? undefined
@@ -1021,7 +1027,6 @@ function SupportedSchedulesWorkspace({
       mobile={mobile}
     />
   );
-  const showTabs = !!row && !row.scheduledMessage;
   // Saving and closing return to the full list.
   const settings = !activeScheduleId ? null : activeScheduleId === 'new' ? (
     canWriteWorkspace ? (
@@ -1047,23 +1052,10 @@ function SupportedSchedulesWorkspace({
     </p>
   ) : (
     <>
-      {!canManage ? (
-        <p {...stylex.props(styles.readOnlyMessage)}>
-          {t(
-            'schedules.readOnly',
-            'Only the owner can edit this schedule, using a machine with Schedule support.'
-          )}
-        </p>
-      ) : null}
-      {rowRuntime?.blockedCode ? (
-        <p {...stylex.props(styles.blockedMessage)}>
-          <AlertTriangle {...stylex.props(styles.warningIcon)} />
-          <span>
-            {t(
-              `schedules.errors.${rowRuntime.blockedCode}`,
-              'Check the target machine, Agent and Project, then save the schedule again.'
-            )}
-          </span>
+      {blockedMessage ? (
+        <p {...stylex.props(settingsSurface.formBlock, styles.blockedMessage)}>
+          <AlertTriangle {...stylex.props(styles.warningIcon)} aria-hidden="true" />
+          <span>{blockedMessage}</span>
         </p>
       ) : null}
       {detail.document.message ? (
@@ -1094,7 +1086,7 @@ function SupportedSchedulesWorkspace({
           sent={!!rowRuntime?.lastDispatch}
           state={rowRuntime?.messageState}
           onCancel={cancelMessage(row)}
-          onSaved={() => open()}
+          onClose={() => open()}
         />
       ) : (
         <ScheduleEditor
@@ -1161,7 +1153,7 @@ function SupportedSchedulesWorkspace({
       <AlertDialog.Root
         open={!!confirmation}
         onOpenChange={(isOpen) => {
-          if (!isOpen && !confirmingRef.current) setConfirmation(undefined);
+          if (!isOpen) setConfirmation(undefined);
         }}
       >
         <AlertDialog.Content>
@@ -1170,29 +1162,14 @@ function SupportedSchedulesWorkspace({
             <AlertDialog.Description>{confirmation?.description}</AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={confirming}>
-              {t('schedules.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('schedules.cancel', 'Cancel')}</AlertDialog.Cancel>
             <Button
               type="button"
               variant={confirmation?.destructive ? 'destructive' : 'primary'}
-              disabled={confirming}
               onClick={() => {
-                const current = confirmation;
-                if (!current || confirmingRef.current) return;
-                confirmingRef.current = true;
-                setConfirming(true);
-                void (async () => {
-                  try {
-                    const outcome = await mutate(() => current.accept());
-                    if (outcome !== 'escalated') {
-                      setConfirmation((active) => (active === current ? undefined : active));
-                    }
-                  } finally {
-                    confirmingRef.current = false;
-                    setConfirming(false);
-                  }
-                })();
+                const accept = confirmation?.accept;
+                setConfirmation(undefined);
+                if (accept) void mutate(accept);
               }}
             >
               {confirmation?.confirmLabel ?? t('schedules.confirm', 'Confirm')}
@@ -1221,6 +1198,7 @@ function SupportedSchedulesWorkspace({
       {mobile ? null : (
         <ScheduleDetailModal
           open={!!activeScheduleId}
+          tabbed={showTabs}
           title={row ? displayTitle(row) : t('schedules.new', 'New schedule')}
           onClose={() => open()}
         >

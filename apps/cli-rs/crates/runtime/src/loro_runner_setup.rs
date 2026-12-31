@@ -319,10 +319,12 @@ impl DaemonRuntime {
                     },
                 );
             }));
-        if let Ok(h) = tokio::runtime::Handle::try_current() {
-            runner.start_idle_gc_loop(&h);
-        } else if let Some(rt) = &self.owned_tokio {
-            runner.start_idle_gc_loop(rt.handle());
+        if self.deps.storage_lease_mode == lody_ports::StorageLeaseMode::OnlineHost {
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                runner.start_idle_gc_loop(&h);
+            } else if let Some(rt) = &self.owned_tokio {
+                runner.start_idle_gc_loop(rt.handle());
+            }
         }
         runner
     }
@@ -342,9 +344,9 @@ impl DaemonRuntime {
     }
 
     pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
-        self.permission_timeout = timeout;
+        self.permission_timeout = Some(timeout);
         if let Some(runner) = &self.loro_runner {
-            runner.set_permission_timeout(timeout);
+            runner.set_permission_timeout(Some(timeout));
         }
         self
     }
@@ -355,11 +357,23 @@ impl DaemonRuntime {
         }
     }
 
+    pub fn set_degraded_retry_delay(&self, delay: Duration) {
+        if let Some(runner) = &self.loro_runner {
+            runner.set_degraded_retry_delay(delay);
+        }
+    }
+
     /// How long a turn offered ahead of its message waits for that message.
     pub fn set_offered_message_wait(&self, wait: Duration) {
         if let Some(runner) = &self.loro_runner {
             runner.set_offered_message_wait(wait);
         }
+    }
+
+    /// Sets Sorbet's user-level data directory resolved by the host (`SORBET_DATA_DIR` or `~/.sorbet`).
+    pub fn with_sorbet_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.sorbet_data_dir = Some(data_dir);
+        self
     }
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
@@ -373,6 +387,16 @@ impl DaemonRuntime {
         if let Some(runner) = self.loro_runner.take() {
             self.loro_runner = Some(runner.with_data_dir(Some(data_dir)));
         }
+        self
+    }
+
+    pub fn with_local_workspaces(
+        mut self,
+        workspaces: Arc<dyn lody_ports::LocalWorkspacesPort>,
+    ) -> Self {
+        self.attachments
+            .set_local_workspaces(Arc::clone(&workspaces));
+        self.local_workspaces = Some(workspaces);
         self
     }
 

@@ -190,6 +190,7 @@ function SidePanelTabBarStory({ pending = false }: { pending?: boolean }) {
     <div {...stylex.props(storyLayout.frame)}>
       <div data-testid="side-panel-story-frame" {...stylex.props(storyLayoutStylesStyles.stack)}>
         <SessionSidePanelTabBar
+          scopeKey="story-side-panel-interactive"
           tabs={tabs}
           activeTabId={activeTabId}
           availablePanels={availablePanels}
@@ -259,6 +260,7 @@ function DeviceSplitStory({ initialSplit }: { initialSplit: SidePanelTabSplit | 
     <div {...stylex.props(mergedStoryLayout.part1)}>
       <div data-testid="side-panel-story-frame" {...stylex.props(mergedStoryLayout.part2)}>
         <SessionSidePanelTabBar
+          scopeKey="story-side-panel-split"
           tabs={tabs}
           activeTabId={activeTabId}
           onTabSelect={setActiveTabId}
@@ -322,6 +324,7 @@ const meta = {
   component: SessionSidePanelTabBar,
   parameters: { layout: 'fullscreen' },
   args: {
+    scopeKey: 'story-side-panel',
     tabs: INITIAL_TABS,
     activeTabId: 'files',
     availablePanels: ALL_PANELS,
@@ -372,6 +375,7 @@ export const NarrowEnglishAndChinese: Story = {
       <div {...stylex.props(storyLayoutStylesStyles.narrowPair)}>
         <div data-testid="narrow-en-frame" {...stylex.props(storyLayoutStylesStyles.narrowFrame)}>
           <SessionSidePanelTabBar
+            scopeKey="story-narrow-en"
             tabs={NARROW_EN_TABS}
             activeTabId="changes"
             availablePanels={ALL_PANELS}
@@ -391,6 +395,7 @@ export const NarrowEnglishAndChinese: Story = {
         </div>
         <div data-testid="narrow-zh-frame" {...stylex.props(storyLayoutStylesStyles.narrowFrame)}>
           <SessionSidePanelTabBar
+            scopeKey="story-narrow-zh"
             tabs={NARROW_ZH_TABS}
             activeTabId="changes"
             availablePanels={ALL_PANELS}
@@ -428,6 +433,7 @@ export const EmptyState: Story = {
     <div {...stylex.props(storyLayout.frame)}>
       <div {...stylex.props(storyLayoutStylesStyles.stack2)}>
         <SessionSidePanelTabBar
+          scopeKey="story-empty"
           tabs={[]}
           activeTabId={null}
           availablePanels={ALL_PANELS}

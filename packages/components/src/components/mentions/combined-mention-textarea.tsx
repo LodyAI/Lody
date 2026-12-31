@@ -45,7 +45,7 @@ import {
 import { applyAgentRoleEmojiChip } from '@/components/mentions/mention-chips';
 import {
   buildAttachmentMentionInsertRequests,
-  removeAttachmentMentionsFromDraft,
+  getAttachmentMentionRemovalSpans,
   type ComposerAttachmentMentionItem,
 } from '@/components/mentions/mention-attachment-source';
 import { toPathMentionInsertion, type PathMentionInsertion } from '@/lib/dropped-local-path';
@@ -123,7 +123,6 @@ function TwoLevelMentionMenu({
   enableSkillMentions,
   skillItems,
   skillState,
-  onSkillsActivate,
   allowedSkillDirs,
   enableCommandMentions,
   availableCommands,
@@ -159,8 +158,6 @@ function TwoLevelMentionMenu({
   enableSkillMentions: boolean;
   skillItems: SkillMentionItem[];
   skillState: { status: string; error?: string };
-  /** Starts the skills scan; the composer keeps it off until something asks. */
-  onSkillsActivate: () => void;
   allowedSkillDirs: ReadonlySet<string> | null;
   enableCommandMentions: boolean;
   availableCommands?: AcpCommandSummary[];
@@ -296,11 +293,10 @@ function TwoLevelMentionMenu({
           ? (skillState.error ??
             t('workspace.projects.skills.mention.error', 'Failed to load skills.'))
           : undefined,
-      onActivate: onSkillsActivate,
       items: skillItems,
       allowedDirs: allowedSkillDirs,
     }),
-    [allowedSkillDirs, enableSkillMentions, onSkillsActivate, skillItems, skillState, t]
+    [allowedSkillDirs, enableSkillMentions, skillItems, skillState, t]
   );
 
   const visibleSessionItems = React.useMemo(
@@ -449,7 +445,9 @@ function TwoLevelMentionMenu({
   React.useEffect(() => {
     if (fileTerm !== null) searchRemoteFiles?.(fileTerm);
   }, [fileTerm, searchRemoteFiles]);
-  const fileSearch = useMentionFileSearch(fileData.entry, fileTerm);
+  const fileSearch = useMentionFileSearch(fileData.entry, fileTerm, {
+    keepAlive: active && enableFileMentions,
+  });
   const searchedCategories = React.useMemo(
     () =>
       baseCategories.map((category) => {
@@ -696,9 +694,25 @@ export type CombinedMentionTextareaHandle = {
     text: string;
     id: string;
     at: number;
+    replaceEnd?: number;
+    /** Plain text written right before the atom in the same transaction. */
+    prefix?: string;
     /** Plain text written right after the atom in the same transaction. */
     suffix?: string;
+    /** Immutable opaque payload retained on the Lexical node across undo/redo. */
+    meta?: unknown;
+    /** Whether to focus the input after inserting. @default true */
+    focus?: boolean;
+    /** History grouping for this edit. @default 'push' */
+    history?: 'push' | 'merge';
   }) => boolean;
+  /** Replace `[start, end)` with plain text inside the editor's single undo transaction. */
+  replaceRange: (
+    start: number,
+    end: number,
+    text: string,
+    options?: { history?: 'push' | 'merge'; focus?: boolean }
+  ) => boolean;
   /**
    * Append a session mention. Returns false when nothing was written: an
    * unknown/archived/own session, or one the draft already mentions.
@@ -782,10 +796,35 @@ function MentionActionsBridge({
   React.useImperativeHandle(
     actionsRef,
     () => ({
-      insertExternalMention: ({ text, id, at, suffix }) => {
+      insertExternalMention: ({
+        text,
+        id,
+        at,
+        replaceEnd,
+        prefix,
+        suffix,
+        meta,
+        focus,
+        history,
+      }) => {
         if (context.disabled || context.readonly || !text) return false;
-        onMentionInsert({ text, value: id, kind: 'pasted_text', at, suffix });
+        onMentionInsert({
+          text,
+          value: id,
+          kind: 'pasted_text',
+          at,
+          replaceEnd,
+          prefix,
+          suffix,
+          meta,
+          focus,
+          history,
+        });
         return true;
+      },
+      replaceRange: (start, end, text, options) => {
+        if (context.disabled || context.readonly) return false;
+        return context.onReplaceRange(start, end, text, options);
       },
       insertSessionMention: (sessionId, options) => {
         // Session mentions being disabled IS an empty list, so the lookup is
@@ -824,14 +863,18 @@ function MentionActionsBridge({
       },
       removeAttachmentMentions: (attachmentId) => {
         if (context.disabled || context.readonly || !attachmentId) return false;
-        const result = removeAttachmentMentionsFromDraft({
+        const cuts = getAttachmentMentionRemovalSpans({
           text: context.inputValue,
           mentions,
           attachmentId,
         });
-        if (!result.changed) return false;
-        context.onMentionsChange(result.mentions);
-        context.onInputValueChange(result.text);
+        if (cuts.length === 0) return false;
+        // Removing an attachment outside the editor is irreversible; merge the
+        // chip cleanup into the current history entry so Undo never resurrects
+        // a dangling chip for a deleted attachment.
+        for (const { start, end } of cuts) {
+          context.onReplaceRange(start, end, '', { history: 'merge' });
+        }
         return true;
       },
       resetMentionsForDraftSwap: () => {
@@ -936,8 +979,6 @@ export interface CombinedMentionTextareaProps
   label?: string;
   resetOnEmpty?: boolean;
   externalMentions?: MentionRange[];
-  atomicUndoHistory?: boolean;
-  onAtomicHistoryRetainValues?: (values: ReadonlySet<string>) => void;
   onExternalMentionsChange?: (mentions: MentionRange[]) => void;
   onMentionClick?: (mention: MentionRange) => void;
   /** Renders matching ranges as icon chips instead of plain highlights. */
@@ -1013,8 +1054,6 @@ export const CombinedMentionTextarea = React.forwardRef<
       label = 'Message',
       resetOnEmpty = true,
       externalMentions = [],
-      atomicUndoHistory = false,
-      onAtomicHistoryRetainValues,
       onExternalMentionsChange,
       onMentionClick,
       getMentionChip,
@@ -1086,17 +1125,11 @@ export const CombinedMentionTextarea = React.forwardRef<
     const enableSkillMentions =
       (hasProjectSkillSource(mentionSource) || Boolean(skillGlobalMachineId)) &&
       (!templateScope || (!!templateScope.providerKey && !!skillAgent));
-    // Only scan/fetch skills once they are actually asked for, so the composer
-    // doesn't kick a skills RPC on every mount. Two things ask: the menu, when a
-    // query reaches the Skills category (`onActivate` below), and a draft that
-    // already contains a `$` token, which the hydrator must highlight without
-    // anyone opening a menu. Both the direct `$` trigger and the `@skill:`
-    // category route activate the same lazy scan.
-    const [skillsRequested, setSkillsRequested] = React.useState(false);
-    const activateSkills = React.useCallback(() => setSkillsRequested(true), []);
-    const skillsActive =
-      enableSkillMentions &&
-      (skillsRequested || (!templateScope && value.includes(SKILL_MENTION_TRIGGER)));
+    // Preload as soon as this composer knows its project/machine, so opening the
+    // Skills menu reads an already-warm catalog instead of starting a scan. The
+    // shared hook coalesces concurrent composers and expansion hooks into one
+    // RPC per cache key and shows cached groups while it revalidates.
+    const skillsActive = enableSkillMentions;
 
     const [filesRequested, setFilesRequested] = React.useState(false);
     const activateFiles = React.useCallback(() => setFilesRequested(true), []);
@@ -1246,6 +1279,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     const prevValueRef = React.useRef(value);
     const [hydrationKey, setHydrationKey] = React.useState(0);
     const [menuOpen, setMenuOpen] = React.useState(false);
+    const [slashHubOpen, setSlashHubOpen] = React.useState(false);
 
     // A draft swap, applied during render so the outgoing draft's ranges are
     // never painted over the incoming text — not even for one frame. Remounting
@@ -1257,6 +1291,7 @@ export const CombinedMentionTextarea = React.forwardRef<
       setInternalMentions([]);
       setHasLiveMentionSnapshot(false);
       setMenuOpen(false);
+      setSlashHubOpen(false);
       // The swap is not an edit, so it must not read as one: an incoming empty
       // draft would otherwise trip the cleared-input reset below and report the
       // *new* draft's ranges as emptied.
@@ -1379,6 +1414,11 @@ export const CombinedMentionTextarea = React.forwardRef<
         }) ?? false,
       []
     );
+    const handleReplaceRange = React.useCallback(
+      (start: number, end: number, text: string) =>
+        internalActionsBridgeRef.current?.replaceRange(start, end, text) ?? false,
+      []
+    );
     const enableMentions =
       enableAtMentions ||
       enableCommandMentions ||
@@ -1453,8 +1493,6 @@ export const CombinedMentionTextarea = React.forwardRef<
         key={draftKey}
         disabled={props.disabled}
         readonly={props.readOnly}
-        undoHistory={atomicUndoHistory}
-        onHistoryRetainValues={onAtomicHistoryRetainValues}
         open={value !== '' && menuOpen}
         onOpenChange={setMenuOpen}
         triggers={triggers}
@@ -1540,6 +1578,7 @@ export const CombinedMentionTextarea = React.forwardRef<
           ref={composedInputRef as React.Ref<HTMLDivElement>}
           // See the data attribute note above — scopes the ⇧Tab mode cycle.
           data-lody-composer-input=""
+          aria-expanded={enableDesktopSlashHub && slashHubOpen ? true : undefined}
           value={value}
           containerClassName={containerClassName}
           containerXstyle={[fillHeight && styles.fillHeight, containerXstyle]}
@@ -1586,6 +1625,8 @@ export const CombinedMentionTextarea = React.forwardRef<
             onInsertAgentRoleMention={handleInsertAgentRoleMention}
             onInsertCommandMention={handleInsertCommandMention}
             onInsertPreparedPrompt={handleInsertPreparedPrompt}
+            onReplaceRange={handleReplaceRange}
+            onOpenChange={setSlashHubOpen}
             disabled={props.disabled || props.readOnly}
           />
         ) : null}
@@ -1604,7 +1645,6 @@ export const CombinedMentionTextarea = React.forwardRef<
           enableSkillMentions={enableSkillMentions}
           skillItems={skillItems}
           skillState={skillState}
-          onSkillsActivate={activateSkills}
           allowedSkillDirs={allowedSkillDirs}
           enableCommandMentions={enableCommandMentions}
           availableCommands={availableCommands}

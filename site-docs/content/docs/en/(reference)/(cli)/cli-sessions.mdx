@@ -24,15 +24,19 @@ Commands that run an agent locally (`create`, `chat`, `cancel`, `inbox deliver`)
 | `lody session rename` | Rename a session (`--title` recommended with `LODY_SESSION_ID`) | No |
 | `lody session archive` | Move a session out of the active list | No |
 | `lody session restore` | Restore an archived session | No |
-| `lody session delete` | Permanently delete an archived session and queue worktree cleanup | No |
+| `lody session delete` | Permanently delete an archived session (owner/admin only; refused inside an agent session) and queue worktree cleanup | No |
 | `lody session inbox deliver` | Deliver an external host event into a Session Inbox as queued input | Yes |
 
 ### Create, chat, and attachments
 
 ```bash
-# Start a session on a linked GitHub repository
+# Start a session on a linked GitHub repository (uses repo default branch and auto-creates session/<id>)
 lody session create --workspace my-team --agent-config codex \
-  --repo owner/repo --branch main "Fix the failing OAuth tests"
+  --repo owner/repo "Fix the failing OAuth tests"
+
+# Branch from an existing origin branch into an explicitly named new branch
+lody session create --workspace my-team --agent-config codex \
+  --repo owner/repo --branch release/1.2 --new-branch fix/oauth-refresh "Fix the failing OAuth tests"
 
 # Start from an Agent Role on a local project with an isolated worktree
 lody session create --workspace my-team --agent-role reviewer \
@@ -47,7 +51,9 @@ lody session cancel <sessionId>
 Key flags on `create` / `chat`:
 
 - `--agent-config <idOrName>` or `--agent-role <idOrName>` (a Role's machine, provider, and run settings take precedence over individual overrides).
-- `--repo <owner/repo>` or `--local-project <id|name|path>` (mutually exclusive); add `--worktree` for an isolated local Git worktree and `--branch <name>` for a starting branch.
+- `--repo <owner/repo>`, `--gitlab-repo <group/repo>`, or `--local-project <id|name|path>` (mutually exclusive). `--repo` and `--gitlab-repo` always create an isolated worktree; pass `--worktree` only with `--local-project`.
+- `--branch <name>` selects an **existing** base branch (validated before session creation; omit to use the default/current branch and auto-create `session/<id>`). Use `--new-branch <name>` to create a new branch with an explicit name from `--branch` (or the default/current branch).
+- `--standalone` on `create`: when an Agent runs the command inside a session, create a top-level session instead of a child of that session.
 - `--mode <id>`, `--model <id>`, `--mcp-server-ids <json>` (`[]` disables all), repeatable `--env KEY=VALUE`.
 - Prompt input from positional text, `--prompt`, `--prompt-file <path|->`, or stdin.
 - Repeatable `--attach <path>`: reads local files before sending (up to **8 non-empty files**, **100 MiB each**; supported images within the image limit keep visual input).
@@ -99,10 +105,13 @@ Register and list local project directories, or browse the workspace project cat
 | --- | --- |
 | `lody project add [path]` | Register a local project directory on this machine |
 | `lody project list` | List local projects via the local daemon, or query the cloud workspace catalog |
+| `lody project rename <project> <name>` | Change the name Lody shows for a project, by id, name, or path |
 | `lody project delete` | Remove registered local projects |
 
 ```bash
 lody project add .
+lody project add ./api --name "Billing API"
+lody project rename ./api "Payments API"
 lody project list
 lody project list --workspace my-team --kind local --machine build-box --json
 lody project list --workspace my-team --kind github --all-pages --json

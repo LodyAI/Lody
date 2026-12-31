@@ -241,6 +241,11 @@ the anchor (`--transform-origin`), emerging outward from what opened it on
 whichever side it landed and retreating back on close. A context menu is
 anchored to the pointer instead of to a control, so it takes no gap at all.
 
+A separator between menu or list groups is inset to `popup.itemPaddingX` so it
+aligns with row content rather than bleeding into the popup's outer hairline,
+and `popup.separator` derives from `raisedBackground` mixed 8% toward `label`
+like `popup.highlight` and `popup.selected` rather than reusing panel borders.
+
 ### Popovers
 
 A popover is that surface with content on it instead of rows, so it reads `popup`
@@ -743,8 +748,8 @@ token would be a second name for one fact.
 It is announced. Base UI renders `role="separator"` with the orientation, and
 there is no `decorative` escape hatch: a line here is never decoration, because
 the one place it is allowed is structural. Where it sits in a stack is the
-surface's layout, so it carries no margin of its own — a popup's divider has one
-only because it bleeds through an inset the caller cannot see. A vertical line
+surface's layout, so it carries no margin of its own — popup separators carry
+their own inset and vertical rhythm in `popup/surface.ts`. A vertical line
 stretches to its row rather than taking a percentage of a height the row has
 not got.
 
@@ -866,10 +871,28 @@ under the finger.
 
 ## Type
 
-- Controls at 13 (`subheadline`), weight 500, `text.controlTracking`.
+Every step derives size and leading from document `--ui-font-size` (14px
+fallback). The high-density band from 11px to 16px steps by 1px so dense
+desktop and mobile surfaces never need raw pixel literals or half-pixel hacks;
+above `body`, leading tightens monotonically as type grows.
+
+| role          | default size / leading | ratio | use                                                           |
+| ------------- | ---------------------- | ----- | ------------------------------------------------------------- |
+| `caption`     | 11 / 16                | 1.45× | metadata, badges, kbd, row shortcuts                          |
+| `footnote`    | 12 / 16                | 1.33× | field labels, helper/error text, tooltips, table heads        |
+| `subheadline` | 13 / 18                | 1.38× | controls, menu rows, tool output, code                        |
+| `body`        | 14 / 20                | 1.43× | interface prose, sidebar rows, composer prompt                |
+| `callout`     | 15 / 21                | 1.40× | prominent inputs/rows, compact card titles, mobile list items |
+| `headline`    | 16 / 22                | 1.38× | dialog, drawer, alert-dialog and card titles                  |
+| `title`       | 18 / 24                | 1.33× | full-page titles                                              |
+
+- Controls at 13 (`subheadline`), weight 500, `text.controlTracking` (`-0.01em`).
 - Menu labels use the same size and tracking at weight 400; see [Menus](#menus).
-- Prose at 14 (`body`), weight 400. Field labels and help at 12 (`footnote`).
-- Dialog title is `headline`; `title` is for a full page.
+- Prose at 14 (`body`), weight 400. Prominent rows, search inputs, mobile list
+  items and compact headings at 15 (`callout`). Field labels and help at 12 (`footnote`).
+- Dialog, drawer and card titles share `headline` (16/22), weight 600 and
+  `text.headingTracking` (`-0.015em`); `title` (18/24) takes `text.headingTracking`
+  for a full page.
 - Sizes: 28 / 32 / 36. Default 32. 36 only for empty states and onboarding.
 
 ## Motion
@@ -878,7 +901,8 @@ under the finger.
   and tone fills drop `shadow.inkEdge`; a secondary keeps its hairline. Buttons
   anchoring a floating popup (`data-popup-trigger`) skip press shift, sheen drop
   and shadow collapse so the anchor does not jitter or flash while the popup
-  opens and closes.
+  opens and closes, and hold their hover appearance while `aria-expanded="true"`
+  so the trigger stays active once the pointer moves into the open surface.
 - Popups: emerge 4px outward from `--transform-origin` at `scale(0.97)` and
   opacity 0 over `duration.fast` (120ms), closing back in 60ms; opacity-only
   under reduced motion and in-place Select overlap (`side="none"`).

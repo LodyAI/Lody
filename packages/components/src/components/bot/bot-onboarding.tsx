@@ -29,6 +29,7 @@ import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { toast } from '@/lib/toast';
+import { writeWorkspaceBotAvatar } from '@/lib/workspace-catalog-write';
 import {
   BotAvatarPicker,
   BotMachineAgentPicker,
@@ -179,7 +180,7 @@ const PICKER_DATA_ATTRS = {
 /**
  * Pure presentation + interaction surface for the 2-step Bot onboarding flow.
  * Step 1 configures the Bot's name (default "Lody") and `SOUL.md`.
- * Step 2 picks the host machine and a supported Bot agent config (Lody Agent or Pi).
+ * Step 2 picks the host machine and a Lody Agent configuration.
  */
 export function BotOnboardingView({
   machines,
@@ -339,7 +340,7 @@ export function BotOnboardingView({
               title={t('bot.onboarding.step2Title', 'Choose machine & Lody Agent')}
               subtitle={t(
                 'bot.onboarding.step2Subtitle',
-                '{{name}} runs on Lody Agent or Pi and can dispatch tasks to any of your connected machines and projects.',
+                '{{name}} runs on Lody Agent and can dispatch tasks to any of your connected machines and projects.',
                 { name: effectiveName }
               )}
               multiline
@@ -469,6 +470,9 @@ export function BotOnboarding({
         agentConfig,
       });
 
+      const avatarRev = avatarUrl
+        ? await writeWorkspaceBotAvatar(runtime, botId, avatarUrl)
+        : undefined;
       const now = Date.now();
       await upsertBot({
         v: 1,
@@ -477,7 +481,7 @@ export function BotOnboarding({
         ownerUserId: userId,
         visibility: 'workspace',
         name,
-        ...(avatarUrl ? { avatarUrl } : {}),
+        ...(avatarRev ? { avatarRev } : {}),
         activeSessionId: created.sessionId,
         machineId,
         agentConfigId: agentConfig.id,

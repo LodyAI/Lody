@@ -11,11 +11,12 @@ pub(crate) mod roost_upload_confirm;
 pub(crate) mod roost_write;
 mod send_replay;
 mod session;
+pub(crate) mod session_delete;
 mod session_preview;
 mod settings;
 mod steer;
 mod turns;
-mod turns_helpers;
+pub(crate) mod turns_helpers;
 
 pub(crate) use crate::util::{decode_params, encode_result};
 

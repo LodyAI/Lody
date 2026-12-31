@@ -74,6 +74,8 @@ type StatusViewRow = {
   idle: boolean; // Focus or pinned, quiet 7+ days, not working or waiting; display only
   canManage: boolean; // Later / Settle / Move to Focus / reorder in Focus
   canPrefer: boolean; // pin, unpin, pin placement
+  followsParent: boolean; // placed by its parent: no Later, pin, section or order of its own
+  placeholderParentId: string | null; // top-level Settled row: its parent, which is not settled
 };
 ```
 
@@ -122,11 +124,10 @@ permission, a past snooze time) plans no writes rather than a partial set. A mov
 names the neighbor it lands before, so a stale caller list still resolves against
 the planner's order. The planner keeps the desktop rules: one jittered key per
 move, keys for unkeyed rows above the drop, real keys for expired snoozes when
-Focus is reordered, opened sub-conversations restored with a row dropped into
-Focus, `settledAt = max(now, lastMessageAt)`, and unpinning keeps `orderKey`.
+Focus is reordered, no separate placement for a row its parent places, `settledAt = max(now, lastMessageAt)`, and unpinning keeps `orderKey`.
 
-**Golden vectors** — `vectors/layout.json` (13 cases) and `vectors/commands.json`
-(38 cases, fixed `nowMs` and random bytes) run in `packages/shared`, against the
+**Golden vectors** — `vectors/layout.json` (15 cases) and `vectors/commands.json`
+(49 cases, fixed `nowMs` and random bytes) run in `packages/shared`, against the
 desktop and phone-WebView adapters in `packages/components`, in the iOS runtime
 tests and in the Android runtime tests.
 
@@ -178,7 +179,7 @@ row restores the pin), and the sub-conversation question matches desktop. The
 WebView menu also offers Settle on any pinned row, Set or Change parent
 conversation and Detach as standalone; a folded parent shows its hidden
 children's status (Waiting > Working > Failed > Unread, with counts in its label);
-nested child rows drag on their own. Outside the Status grouping, only rows in the
+nested child rows stay with their parent. Outside the Status grouping, only rows in the
 Settled section have the long-press menu. Sections
 reorder with Move up and Move down, not by dragging headers. Collapse state and the
 chosen grouping stay device-local; Later and Settled start collapsed and Settled
@@ -252,7 +253,7 @@ folds past 20 rows.
 
 Verified:
 
-- Golden vectors (13 layout cases, 38 command cases) run in `packages/shared`,
+- Golden vectors (16 layout cases, 49 command cases) run in `packages/shared`,
   against the desktop and phone adapters in `packages/components`, in the iOS
   runtime tests and in the Android runtime tests.
 - Desktop: the Storybook end-to-end suite for Focus drops

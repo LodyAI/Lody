@@ -42,11 +42,9 @@ const styles = stylex.create({
  */
 export function OffscreenSessionAttentionDetailView({
   session,
-  taskNumber = null,
   onOpenSession,
 }: {
   session: SessionMeta;
-  taskNumber?: number | null;
   onOpenSession: () => void;
 }) {
   const { t } = useTranslation();
@@ -55,7 +53,6 @@ export function OffscreenSessionAttentionDetailView({
     <div {...stylex.props(styles.wrapper)}>
       <LiveChildAttentionCard
         session={session}
-        taskNumber={taskNumber}
         embedded
         maxQuestionChars={null}
         loadingFallback={

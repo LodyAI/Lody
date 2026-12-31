@@ -448,7 +448,6 @@ export function buildSupersededBotCardKeys(args: {
           ...(normalizedCard.workItemId ? [normalizedCard.workItemId as SessionId] : []),
           ...extractBubbleLinkedSessionIds(entry),
         ];
-        const taskNumbers: number[] = [];
         const taskTitles: string[] = [];
         const prNumbers: number[] = [];
         const sessionCursors: ChildSessionActivityCursorSnapshot[] = [];
@@ -457,9 +456,6 @@ export function buildSupersededBotCardKeys(args: {
           for (const sid of linkedIds) {
             const task = tasksById.get(sid);
             if (!task) continue;
-            if (task.taskNumber !== null && !taskNumbers.includes(task.taskNumber)) {
-              taskNumbers.push(task.taskNumber);
-            }
             const groupTitle = task.workItemTitle?.trim() || task.session?.title?.trim();
             if (groupTitle && !taskTitles.includes(groupTitle)) {
               taskTitles.push(groupTitle);
@@ -532,7 +528,6 @@ export function buildSupersededBotCardKeys(args: {
             a.description ? [a.label, a.description] : [a.label]
           ),
           linkedSessionIds: linkedIds,
-          taskNumbers,
           taskTitles,
           prNumbers,
         });

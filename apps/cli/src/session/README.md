@@ -21,6 +21,12 @@ The queue item records when the sender enqueued it. When the watcher promotes th
 item, it timestamps the new user history entry with the current server-adjusted
 time. Recovery reuses an existing history entry with its original timestamp.
 
+An encrypted human draft can also arrive by dispatch RPC. Withdrawal removes the
+matching row, drops its RPC offer and retry, and retires its ID in the execution
+journal under the promotion lease. A selected offer rechecks retirement after
+requester verification, before claiming the turn. A fresh watcher can reject a
+retried delivery from the journal even though withdrawal created no history row.
+
 ## MCP selection between turns
 
 Session records the MCP ids mounted at startup. Execution compares them with the
@@ -82,9 +88,12 @@ contract and can delay completion independently of stdio. See the
 
 ## Terminal notification facts
 
-Execution publishes typed terminal facts using the frozen invocation requester and
-input turn identity. Input author provenance determines result audience; Session
-containment does not. `onTurnOutcome` is attempted once, even on failure; its consumer
+Execution freezes the invocation requester and input and assistant IDs before
+releasing the turn. The input author determines the result audience. For a
+standalone Bot watchdog wake, completion checks that exact reply for visible
+output. A confirmed private success advances activity and refreshes Live Activity
+without adding unread or sending a notification. For eligible results,
+`onTurnOutcome` is attempted once, even on failure. Its consumer
 publishes the latest desktop projection and submits mobile independently (skipped while the
 recipient has a Lody desktop app open). Installing
 this consumer disables the legacy execution completion sender. Older embedders retain
@@ -235,6 +244,15 @@ label opens a confirmation dialog that re-sends the SAME content as a brand-new 
 through the ordinary producer path. The renderer retains the marker as a tombstone and
 supersedes the abandoned entry to `canceled`; it must never revive the old turn.
 
+### Rust completion receipts
+
+In ordinary workspaces, the dispatch watcher and execution service can see a
+partial history after switching daemons. A finished, uncanceled human input with
+a matching normal Rust release (`assistant-<userTurnId>`) proves the reply
+succeeded even before the assistant row arrives. Repair the user row to
+`handled` without moving a newer pointer. The input flag alone still follows
+[interruption and failure recovery](../../../../.agents/notes/implemented/bug-fix/2026-10-15-access-pending-inbox-withdraw.md).
+
 ### Bootstrap scan cost
 
 Owned-session startup and meta bootstrap scans may cover thousands of rooms, and the scan is
@@ -341,7 +359,7 @@ that signal before the next mutation, so an old turn whose first configuration c
 late cannot overwrite the configuration of the turn that started after Stop.
 
 Completion notifications use the exact completed invocation's input author, including
-steer handoffs. Agent input suppresses notices but not unread publication. Execution
+steer handoffs. Agent-consumed results preserve prior human unread while advancing activity. Execution
 finishes history, releases presence and settles Inbox ownership before handing a
 frozen activity time to `turn-completion.ts`. Its Effect program persists the actual
 history backend and confirms remote history/control sync when attached, retrying
@@ -606,6 +624,27 @@ while the script was running. A restore always repeats unchanged, because its ex
 worktree already skips setup. Authentication, resume and every other error fail on the first
 attempt. See the
 [retry decision](../../../../.agents/notes/implemented/feature/2026-10-16-session-start-transient-retry.md).
+
+After a session opens, `openSessionWithRecovery` checks live ACP capabilities via
+`classifyDegradedAcpStartup` (empty `model` select option, missing model catalog compared
+with cached capabilities for the same agent with matching `sourceVersion` for custom agents,
+including degraded empty-select rows so a cached failure never masks recovery, or non-empty
+non-model capabilities without any model catalog when the turn explicitly requested a model
+and no trusted non-empty model-less baseline exists), reading Machine Flock only when the
+live response lacks a usable model catalog. Each `createSession` attempt receives a shallow
+clone of `config` because `SessionManager` mutates `config.env` in place. A degraded startup
+retires attempt 1 (bounded by `TURN_BUDGETS.agentCleanupMs`) before retrying once (sharing
+`SESSION_START_RETRY_BUDGET`, skipped on deferred-fork materialization and replay fallbacks,
+and never spawning an overlapping replacement if retiring attempt 1 fails or times out); on a
+new Session the retry forces `resume: true` so worktree setup never runs twice. If
+degradation persists or retry is skipped, the session is quarantined in
+`SessionExecutionService`, never publishes capabilities, and is retired with
+`TURN_BUDGETS.agentCleanupMs` (falling back to `detachSession` and bounded release recovery
+on failure or timeout) once the turn exits — or after active native background work settles
+when a completed turn still has `running` / `requires_action` / `background` work (with
+`background` publishing turn completion immediately while retaining the non-reusable process
+until native work ends or GC caps apply) — while remaining ineligible for reuse. Both TypeScript and Rust `cli-rs` enforce the same capability
+regression guard and retirement contract.
 
 ### No draft preparation
 

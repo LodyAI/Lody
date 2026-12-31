@@ -28,6 +28,23 @@ pub(crate) struct ParsedToolCallUpdate {
     pub tool_name: Option<String>,
 }
 
+impl ParsedToolCallUpdate {
+    fn into_event(self) -> AcpInboundEvent {
+        AcpInboundEvent::ToolCallDetail {
+            tool_call_id: self.tool_call_id,
+            title: self.title,
+            status: self.status,
+            kind: self.kind,
+            raw_input: self.raw_input,
+            raw_output: self.raw_output,
+            content: self.content,
+            meta: self.meta,
+            locations: self.locations,
+            tool_name: self.tool_name,
+        }
+    }
+}
+
 fn resolve_tool_name(update: &Value, meta: Option<&Value>) -> Option<String> {
     let candidates = [
         meta.and_then(|m| m.get(TOOL_NAME)).and_then(Value::as_str),
@@ -582,7 +599,7 @@ pub(crate) fn route_session_update(
             ParsedSessionUpdate::Plan { entries } => {
                 events.push(AcpInboundEvent::PlanUpdated { entries });
             }
-            ParsedSessionUpdate::ToolCall(tc) | ParsedSessionUpdate::ToolCallUpdate(tc) => {
+            ParsedSessionUpdate::ToolCall(mut tc) | ParsedSessionUpdate::ToolCallUpdate(mut tc) => {
                 let is_begin = update
                     .get("sessionUpdate")
                     .or_else(|| update.get("type"))
@@ -633,35 +650,19 @@ pub(crate) fn route_session_update(
                     continue;
                 }
                 if is_v2 {
-                    obs.v2_tool_call_content.on_tool_call_update(
+                    let exit = obs.v2_tool_call_content.on_tool_call_update(
                         session_id,
                         &tc.tool_call_id,
-                        Some(&tc.status),
-                        tc.title.as_deref(),
-                        tc.content.as_ref(),
+                        &update,
                     );
+                    tc.raw_output = tc.raw_output.or(exit);
                 }
                 if tc.meta.is_some() {
                     obs.last_tool_meta = tc.meta.clone();
                 }
-                let title = tc.title.clone().unwrap_or_else(|| "tool".to_string());
-                events.push(AcpInboundEvent::ToolStatus {
-                    tool_call_id: tc.tool_call_id.clone(),
-                    title,
-                    status: tc.status.clone(),
-                });
-                events.push(AcpInboundEvent::ToolCallDetail {
-                    tool_call_id: tc.tool_call_id,
-                    title: tc.title,
-                    status: tc.status,
-                    kind: tc.kind,
-                    raw_input: tc.raw_input,
-                    raw_output: tc.raw_output,
-                    content: tc.content,
-                    meta: tc.meta,
-                    locations: tc.locations,
-                    tool_name: tc.tool_name,
-                });
+                // ToolCallDetail already carries status. A separate write here used to
+                // replace the original command title with "tool" on sparse completions.
+                events.push(tc.into_event());
             }
             ParsedSessionUpdate::ToolCallContentChunk {
                 tool_call_id,
@@ -762,6 +763,10 @@ pub(crate) fn route_session_update(
                     "observed acp session_info_update"
                 );
             }
+            ParsedSessionUpdate::Other { kind, .. } if is_v2 && kind == "terminal_update" => {
+                obs.v2_tool_call_content
+                    .on_terminal_update(session_id, &update);
+            }
             ParsedSessionUpdate::Other { kind, .. } => {
                 lody_telemetry::tracing::trace!(
                     acp_session_id = %session_id,
@@ -784,24 +789,7 @@ pub(crate) fn flush_quirks_turn_end(quirks: &mut ProviderQuirks) -> Vec<AcpInbou
         if let ParsedSessionUpdate::ToolCallUpdate(tc) | ParsedSessionUpdate::ToolCall(tc) =
             parse_session_update(&update)
         {
-            let title = tc.title.clone().unwrap_or_else(|| "tool".to_string());
-            events.push(AcpInboundEvent::ToolStatus {
-                tool_call_id: tc.tool_call_id.clone(),
-                title,
-                status: tc.status.clone(),
-            });
-            events.push(AcpInboundEvent::ToolCallDetail {
-                tool_call_id: tc.tool_call_id,
-                title: tc.title,
-                status: tc.status,
-                kind: tc.kind,
-                raw_input: tc.raw_input,
-                raw_output: tc.raw_output,
-                content: tc.content,
-                meta: tc.meta,
-                locations: tc.locations,
-                tool_name: tc.tool_name,
-            });
+            events.push(tc.into_event());
         }
     }
     events
@@ -973,6 +961,70 @@ mod tests {
                 update: lody_ports::AcpGoalUpdate::Cleared { thread_id }
             } if thread_id == "acp-s1"
         )));
+    }
+
+    #[test]
+    fn sparse_completion_keeps_the_command_title_and_uses_only_its_own_session_terminal() {
+        use crate::v2_subagents::translate_v2_child_session_update;
+        let mut quirks = ProviderQuirks::from_adapter_id("builtin:codex");
+        let mut obs = RouterObservationState::default();
+        let start = json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "call", "status": "in_progress",
+            "name":"exec_command", "kind":"execute", "title":"git status",
+            "content":[{"type":"terminal", "terminalId":"terminal"}],
+            "rawInput":{"command":"git status"}
+        });
+        let child = |obs: &mut RouterObservationState, update: &Value| {
+            translate_v2_child_session_update(
+                &Default::default(),
+                &mut obs.v2_streamed_messages,
+                &mut obs.v2_tool_call_content,
+                "root",
+                "child",
+                update,
+            )
+            .events
+        };
+        let exit = |code| {
+            json!({
+                "sessionUpdate":"terminal_update", "terminalId":"terminal",
+                "exitStatus":{"exitCode":code,"signal":null}, "output":{"data":"not history"}
+            })
+        };
+        let done =
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed"});
+        route_session_update(&mut quirks, &mut obs, "root", &start, true);
+        child(&mut obs, &start);
+        route_session_update(&mut quirks, &mut obs, "root", &exit(1), true);
+        child(&mut obs, &exit(0));
+        let calls = route_session_update(&mut quirks, &mut obs, "root", &done, true).events;
+        assert!(matches!(&calls[..],
+            [AcpInboundEvent::ToolCallDetail { title: None, raw_output: Some(exit), .. }]
+            if exit["exitCode"] == 1 && exit.get("output").is_none()
+        ));
+        assert_eq!(
+            child(&mut obs, &done)[0]["update"]["rawOutput"]["exitCode"],
+            0
+        );
+        // A terminal status must not replace an explicit result already received.
+        child(&mut obs, &start);
+        child(
+            &mut obs,
+            &json!({"sessionUpdate":"tool_call_update","toolCallId":"call","rawOutput":{"diagnostic":"preserve"}}),
+        );
+        child(&mut obs, &exit(0));
+        assert!(
+            child(&mut obs, &done)[0]["update"]
+                .get("rawOutput")
+                .is_none()
+        );
+        // Reusing the id without a new exit cannot inherit a prior success.
+        child(&mut obs, &start);
+        assert!(
+            child(&mut obs, &done)[0]["update"]
+                .get("rawOutput")
+                .is_none()
+        );
     }
 
     #[test]

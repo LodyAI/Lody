@@ -13,6 +13,9 @@ import {
 } from '@lody/shared';
 import { type FileDownloadRequest, type FileDownloadResponse } from '@lody/shared';
 import {
+  InteractionResultSchema,
+  type InteractionCommand,
+  type InteractionResult,
   FilePreviewV3ResponseSchema,
   MAIN_SESSION_FILE_ROOT_ID,
   MachineMemoryRepoRequestSchema,
@@ -97,7 +100,11 @@ import {
 import type { PreviewControlOperation } from '@lody/shared';
 import { mintPreviewControlProof } from '@/lib/preview-control-api';
 import { getAutomationProofIssuer } from '@/lib/cloud-http-port';
-import type { RemoteAutomationOperation, RemoteAutomationResult } from '@lody/shared/automations';
+import {
+  sessionControlProofOperation,
+  type RemoteAutomationOperation,
+  type RemoteAutomationResult,
+} from '@lody/shared/automations';
 import type { LocalFilePreviewResource } from '@lody/shared/local-file-preview';
 import type {
   LoroStreamsMachineRpcClient,
@@ -112,11 +119,12 @@ import {
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
+  SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
+  SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
   SORBET_PLUGINS_PROTOCOL_VERSION,
   SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
@@ -2132,7 +2140,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
             machineId,
             sessionId,
             requesterUserId,
-            operation: current,
+            operation: sessionControlProofOperation(current),
             runtimeNonce: nonce,
             requestId: crypto.randomUUID(),
             responseKey: responseRecipient.publicKey,
@@ -2164,6 +2172,56 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       if (!response.result.next) return { type: 'list', waits };
       current = { type: 'list', after: response.result.next };
     }
+  };
+
+  const requestSessionInteractions = async (
+    machineId: MachineId,
+    sessionId: SessionId,
+    requesterUserId: string,
+    command: InteractionCommand
+  ): Promise<InteractionResult> => {
+    await deps.waitForContentAdmission?.();
+    const target = { machineId, workspaceId, timeoutMs: 10_000 };
+    const request: LocalMachineRpcRequest =
+      command.action === 'list'
+        ? { ...target, method: 'session/list-interactions', params: { sessionId } }
+        : {
+            ...target,
+            method: 'session/respond-interaction',
+            params: { sessionId, reply: command.reply },
+          };
+    let raw: unknown;
+    const local = await canUseLocalMachineRpc(machineId);
+    if (local || deps.protectedContent) {
+      const response = local
+        ? await getLocalMachineRpcSender()?.(request)
+        : await deps.requestEncryptedFeature?.(request);
+      if (!response?.ok) throw new Error(response?.error ?? 'Interaction owner unavailable');
+      raw = response.result;
+    } else {
+      const response = await requestSessionAutomationControl(
+        machineId,
+        sessionId,
+        requesterUserId,
+        {
+          type: 'interactions',
+          commandJson: JSON.stringify(command),
+        }
+      );
+      if (response.type !== 'interactions') throw new Error('Unexpected interaction response');
+      raw = response.result;
+    }
+    const result = InteractionResultSchema.parse(raw);
+    if (
+      result.sessionId !== sessionId ||
+      (command.action === 'list'
+        ? result.type !== 'session/list-interactions_response'
+        : result.type !== 'session/respond-interaction_response' ||
+          result.responseId !== command.reply.responseId)
+    ) {
+      throw new Error('Interaction response target mismatch');
+    }
+    return result;
   };
 
   const requestSessionPreviewCreate = async (
@@ -3419,11 +3477,13 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         )
       ) {
         return fail(
-          requiredVersion >= 3
-            ? 'Update Lody on this machine to list Pull Requests and Merge Requests from machine-local Git hosts.'
-            : requiredVersion > 1
-              ? 'Update Lody on this machine to use GitLab Merge Requests and managed repositories.'
-              : 'Update Lody on this machine to configure Git hosts.'
+          requiredVersion >= 4
+            ? 'Update Lody on this machine to view GitHub Pull Requests with local gh credentials.'
+            : requiredVersion >= 3
+              ? 'Update Lody on this machine to list Pull Requests and Merge Requests from machine-local Git hosts.'
+              : requiredVersion > 1
+                ? 'Update Lody on this machine to use GitLab Merge Requests and managed repositories.'
+                : 'Update Lody on this machine to configure Git hosts.'
         );
       }
       const plane = targetRouter.getPlaneForMachine(machineId);
@@ -3609,6 +3669,22 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           'method' | 'params'
         >
       | Pick<Extract<LocalMachineRpcRequest, { method: 'sorbet/models-list' }>, 'method' | 'params'>
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/provider-endpoints-list' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/provider-endpoints-set' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/provider-endpoints-reset' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/local-providers-probe' }>,
+          'method' | 'params'
+        >
   ) => {
     const protocolCapabilities = await deps.getMachineProtocolCapabilities(machineId);
     const local = await canUseLocalMachineRpc(machineId);
@@ -3620,17 +3696,39 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
       SORBET_REMOTE_RPC_PROTOCOL_VERSION
     );
-    const requiredProvidersVersion =
-      request.method === 'sorbet/providers-update'
-        ? SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
-        : SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION;
+    const isEndpointMethod =
+      request.method === 'sorbet/provider-endpoints-list' ||
+      request.method === 'sorbet/provider-endpoints-set' ||
+      request.method === 'sorbet/provider-endpoints-reset';
+    const isLocalProbeMethod = request.method === 'sorbet/local-providers-probe';
+    const featureCapability = isEndpointMethod
+      ? MACHINE_PROTOCOL_CAPABILITIES.sorbetProviderEndpoints
+      : isLocalProbeMethod
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetLocalProviders
+        : MACHINE_PROTOCOL_CAPABILITIES.sorbetProviders;
+    const featureVersion = isEndpointMethod
+      ? SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION
+      : isLocalProbeMethod
+        ? SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION
+        : request.method === 'sorbet/providers-update'
+          ? SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+          : SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION;
     const capability = local
-      ? MACHINE_PROTOCOL_CAPABILITIES.sorbetProviders
+      ? featureCapability
       : supportsSorbetRpc
         ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
-        : 'sorbetProvidersRemote';
-    const hasProvidersCapability =
-      !local && supportsSorbetRpc
+        : isEndpointMethod
+          ? MACHINE_PROTOCOL_CAPABILITIES.sorbetProviderEndpointsRemote
+          : isLocalProbeMethod
+            ? MACHINE_PROTOCOL_CAPABILITIES.sorbetLocalProvidersRemote
+            : 'sorbetProvidersRemote';
+    const hasFeatureSupport = local
+      ? machineSupportsProtocolCapability(
+          { protocolCapabilities },
+          featureCapability,
+          featureVersion
+        )
+      : supportsSorbetRpc
         ? machineSupportsProtocolCapability(
             { protocolCapabilities },
             MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
@@ -3638,15 +3736,11 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           ) &&
           machineSupportsProtocolCapability(
             { protocolCapabilities },
-            MACHINE_PROTOCOL_CAPABILITIES.sorbetProviders,
-            requiredProvidersVersion
+            featureCapability,
+            featureVersion
           )
-        : machineSupportsProtocolCapability(
-            { protocolCapabilities },
-            capability,
-            requiredProvidersVersion
-          );
-    if (!hasProvidersCapability) {
+        : machineSupportsProtocolCapability({ protocolCapabilities }, capability, featureVersion);
+    if (!hasFeatureSupport) {
       throw new Error('Sorbet custom providers are unsupported on this machine.');
     }
     const rpcRequest = { ...request, machineId, workspaceId, timeoutMs: 35_000 };
@@ -3704,7 +3798,6 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION
     );
     const supportsLocale = supportsVersion(SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION);
-    const supportsTools = supportsVersion(SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION);
     if (
       request.method === 'sorbet/host-settings-update' &&
       request.params.patch.harnessFeedback &&
@@ -3718,13 +3811,6 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       !supportsLocale
     ) {
       throw new Error('Language setting is unsupported on this machine.');
-    }
-    if (
-      request.method === 'sorbet/host-settings-update' &&
-      request.params.patch.tools !== undefined &&
-      !supportsTools
-    ) {
-      throw new Error('Tool policy is unsupported on this machine.');
     }
     if (
       request.method === 'sorbet/host-settings-update' &&
@@ -3743,7 +3829,6 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
             params: {
               ...(supportsFeedback ? { includeHarnessFeedback: true as const } : {}),
               ...(supportsLocale ? { includeLocale: true as const } : {}),
-              ...(supportsTools ? { includeTools: true as const } : {}),
             },
           }
         : {
@@ -3751,7 +3836,6 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
             params: {
               ...request.params,
               ...(supportsLocale ? { includeLocale: true as const } : {}),
-              ...(supportsTools ? { includeTools: true as const } : {}),
             },
           };
     const rpcRequest = { ...operation, machineId, workspaceId, timeoutMs: 35_000 };
@@ -3876,6 +3960,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestSessionAutomationControl,
     requestLocalMcpTools,
     requestLocalMcpAuthentication,
+    requestSessionInteractions,
     requestSessionLiveStatus,
     requestSessionCancel,
     requestSessionSteer,

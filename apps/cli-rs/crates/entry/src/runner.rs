@@ -82,6 +82,9 @@ pub struct RunnerStateRecord {
     pub last_outcome: Option<UpgradeOutcomeRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_pid: Option<u32>,
+    /// Only the OS autostart entry restores the previous runner selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_workspace: Option<String>,
 }
 
 fn runner_lock_path(data_dir: &Path) -> PathBuf {
@@ -1046,6 +1049,7 @@ pub fn run_daemon_runner_foreground(
     current_exe: &Path,
     version: &str,
     clock: &dyn ClockPort,
+    paired_workspace: Option<&str>,
 ) -> PortResult<()> {
     // Hold an exclusive OS file lock for the runner's entire lifetime (never unlinked; Rust opens
     // files with O_CLOEXEC so the daemon child and its agents do not inherit the lock).
@@ -1108,8 +1112,10 @@ pub fn run_daemon_runner_foreground(
             pending_upgrade: None,
             last_outcome: None,
             supervisor_pid: None,
+            paired_workspace: None,
         },
     };
+    state.paired_workspace = paired_workspace.map(str::to_owned);
     state.supervisor_pid = Some(supervisor_pid);
     save_runner_state(data_dir, &state)?;
     let instance_id = format!("runner-{supervisor_pid}-{}", clock.now_epoch_ms().as_u64());
@@ -1125,7 +1131,15 @@ pub fn run_daemon_runner_foreground(
     };
     let cfg = RunnerLaunchConfig {
         data_dir: data_dir.to_path_buf(),
-        extra_args: Vec::new(),
+        extra_args: paired_workspace
+            .map(|reference| {
+                vec![
+                    "start".into(),
+                    "--paired-workspace".into(),
+                    reference.to_owned(),
+                ]
+            })
+            .unwrap_or_default(),
         extra_env: vec![
             ("LODY_DAEMON_SUPERVISED".to_string(), "1".to_string()),
             ("LODY_SUPERVISOR_CONTRACT".to_string(), "3".to_string()),
@@ -1208,6 +1222,7 @@ mod tests {
             pending_upgrade: None,
             last_outcome: None,
             supervisor_pid: None,
+            paired_workspace: None,
         }
     }
 

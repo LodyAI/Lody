@@ -23,7 +23,7 @@ import {
   type MobileSessionMenuOwner,
 } from '@/components/mobile/mobile-session-menu-sheet';
 const menuGlyphs = stylex.create({
-  action: { height: 'calc(var(--spacing) * 3.5)', width: 'calc(var(--spacing) * 3.5)' },
+  action: { height: 'calc(var(--spacing) * 4)', width: 'calc(var(--spacing) * 4)' },
 });
 const storyLayoutStyles = stylex.create({
   canvas: {

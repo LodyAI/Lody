@@ -97,7 +97,9 @@ const styles = stylex.create({
    * the way a settings card does. Picker rows drop their inline expansion
    * directly below the card.
    */
+  pickerTrigger: { minHeight: '40px' },
   row: {
+    minHeight: '48px',
     boxSizing: 'border-box',
     display: 'flex',
     alignItems: 'center',
@@ -115,6 +117,7 @@ const styles = stylex.create({
     flexShrink: 0,
     alignSelf: 'center',
     width: '5rem',
+    overflowWrap: 'anywhere',
     color: colors.secondaryLabel,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
@@ -587,7 +590,10 @@ function MobileRunConfigSheetRows({
   const modelSearchPlaceholder = t('chat.runConfig.modelSearchPlaceholder', 'Search models');
   const modelSearchEmptyLabel = t('chat.runConfig.modelSearchEmpty', 'No models match');
   const reasoningLabel = t('chat.runConfig.reasoningLabel', 'Reasoning');
-  const permissionRowLabel = permissionModeControlLabel(permissionFace, t);
+  const permissionRowLabel =
+    permissionFace.semantics === 'mode' && permissionFace.selectorLabel === 'Mode'
+      ? t('chat.runConfig.modeLabel', 'Mode')
+      : permissionModeControlLabel(permissionFace, t);
   const planRowLabel = t('chat.mobileNewChat.planModeLabel', 'Plan');
   const fastRowLabel = t('chat.runConfig.fastLabel', 'Fast');
 
@@ -599,6 +605,7 @@ function MobileRunConfigSheetRows({
       {agentRoles ? (
         <RunConfigRow label={roleRowLabel}>
           <MobileInlinePicker<string>
+            triggerXstyle={styles.pickerTrigger}
             id="run-config-role"
             value={agentRoles.selectedRoleId ?? ROLE_NONE_VALUE}
             onChange={(value) => {
@@ -634,6 +641,7 @@ function MobileRunConfigSheetRows({
       {showAgent ? (
         <RunConfigRow label={agentLabel}>
           <MobileInlinePicker<string>
+            triggerXstyle={styles.pickerTrigger}
             id="run-config-agent"
             value={selectedAgentKey}
             onChange={(key) => {
@@ -712,6 +720,7 @@ function MobileRunConfigSheetRows({
         return (
           <RunConfigRow key={selector.configId} label={selector.label}>
             <MobileInlinePicker<string>
+              triggerXstyle={styles.pickerTrigger}
               id={`run-config-option:${selector.configId}`}
               value={selectedValue}
               onChange={(nextValue) =>
@@ -734,6 +743,7 @@ function MobileRunConfigSheetRows({
       {modelPickerOptions.length > 0 ? (
         <RunConfigRow label={modelRowLabel}>
           <MobileInlinePicker<string>
+            triggerXstyle={styles.pickerTrigger}
             id="run-config-model"
             value={modelValue}
             onChange={(value) => {
@@ -762,6 +772,7 @@ function MobileRunConfigSheetRows({
       {interactionSelector && interactionOptions.length > 0 ? (
         <RunConfigRow label={interactionSelector.label}>
           <MobileInlinePicker<string>
+            triggerXstyle={styles.pickerTrigger}
             id="run-config-interaction"
             value={interactionValue}
             onChange={(value) =>
@@ -781,6 +792,7 @@ function MobileRunConfigSheetRows({
       {thinkingSelector && thinkingOptions.length > 0 ? (
         <RunConfigRow label={reasoningLabel}>
           <MobileInlinePicker<string>
+            triggerXstyle={styles.pickerTrigger}
             id="run-config-reasoning"
             value={thinkingValue}
             onChange={(value) =>
@@ -800,6 +812,7 @@ function MobileRunConfigSheetRows({
       {speedTierSelector && speedTierOptions.length > 0 ? (
         <RunConfigRow label={speedTierSelector.label}>
           <MobileInlinePicker<string>
+            triggerXstyle={styles.pickerTrigger}
             id="run-config-speed"
             value={speedTierValue}
             onChange={(value) =>
@@ -819,6 +832,7 @@ function MobileRunConfigSheetRows({
       {permissionOptions.length > 0 ? (
         <RunConfigRow label={permissionRowLabel}>
           <MobileInlinePicker<string>
+            triggerXstyle={styles.pickerTrigger}
             id="run-config-permission"
             value={permissionValue}
             onChange={(value) => {
@@ -856,7 +870,6 @@ function MobileRunConfigSheetRows({
           }
           label={planRowLabel}
           checked={planOn}
-          ariaLabel={planSelector.label}
           onCheckedChange={() =>
             onConfigOptionChange?.(
               planSelector.configId,
@@ -873,7 +886,6 @@ function MobileRunConfigSheetRows({
           }
           label={fastRowLabel}
           checked={fastOn}
-          ariaLabel={fastSelector.label}
           onCheckedChange={() =>
             onConfigOptionChange?.(
               fastSelector.configId,
@@ -903,7 +915,6 @@ function MobileRunConfigSheetRows({
             }
             label={selector.label}
             checked={checked}
-            ariaLabel={selector.label}
             onCheckedChange={() =>
               onConfigOptionChange?.(
                 selector.configId,
@@ -939,22 +950,20 @@ function ToggleRow({
   icon,
   label,
   checked,
-  ariaLabel,
   onCheckedChange,
 }: {
   icon: ReactNode;
-  label: ReactNode;
+  label: string;
   checked: boolean;
-  ariaLabel: string;
   onCheckedChange: () => void;
 }) {
   return (
-    <div {...stylex.props(styles.row)}>
+    <label {...stylex.props(styles.row)}>
       <span {...stylex.props(styles.label)}>{label}</span>
-      <div {...stylex.props(styles.toggleControl)}>
+      <span {...stylex.props(styles.toggleControl)}>
         <span {...stylex.props(styles.toggleMark, checked && styles.toggleMarkOn)}>{icon}</span>
-        <Switch checked={checked} onCheckedChange={onCheckedChange} aria-label={ariaLabel} />
-      </div>
-    </div>
+        <Switch checked={checked} onCheckedChange={onCheckedChange} aria-label={label} />
+      </span>
+    </label>
   );
 }

@@ -2,10 +2,8 @@ import { toShared } from '@/platform/process-options';
 import type { ChildProcess } from 'child_process';
 import os from 'os';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
 import { openSorbetControl, type AuthEvent, type AuthPrompt } from '@sorbetai/control';
 import './sorbet-oauth-flows';
-import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { AuthMethod } from '@agentclientprotocol/sdk/unstable';
@@ -43,6 +41,7 @@ import {
   AcpAgentAuthorizationOutputParser,
   BuiltinAuthenticationOutputParser,
 } from './acp-authentication-output';
+import { prepareSuppressedBrowserLaunch } from './acp-authentication-browser-suppression';
 import {
   daemonProtocolVersionCache,
   shutdownLocalAcpAgent,
@@ -181,9 +180,11 @@ type RunningAuthentication = {
   cancelled: boolean;
   timedOut: boolean;
   terminating: boolean;
+  hasActiveCustody: boolean;
   acceptsAuthorizationCode: boolean;
   authorizationCodeSubmitted: boolean;
   abortController: AbortController;
+  cleanupBrowserSuppression?: () => Promise<void>;
   pendingInteraction?: {
     id: string;
     resolve: (input: AcpAuthenticationInteractionInput) => void;
@@ -280,6 +281,16 @@ function toAuthenticationForm(request: unknown): MachineAcpAuthenticationForm | 
     if (!property || property.type !== 'string') return null;
     const label = typeof property.title === 'string' && property.title.trim() ? property.title : id;
     const description = typeof property.description === 'string' ? property.description : undefined;
+    const minLength = property.minLength;
+    if (
+      minLength !== undefined &&
+      (typeof minLength !== 'number' || !Number.isInteger(minLength) || minLength < 0)
+    ) {
+      return null;
+    }
+    // A present key is not necessarily a non-empty value: Sorbet emits
+    // minLength: 0 for prompts whose provider treats a blank answer as valid.
+    const allowsEmpty = minLength === 0;
     if (
       !id.trim() ||
       id.length > ACP_AUTH_ID_MAX_LENGTH ||
@@ -364,14 +375,14 @@ function toAuthenticationForm(request: unknown): MachineAcpAuthenticationForm | 
             type: 'secret',
             label,
             ...(description !== undefined ? { description } : {}),
-            required: required.has(id),
+            required: required.has(id) && !allowsEmpty,
           }
         : {
             id,
             type: 'text',
             label,
             ...(description !== undefined ? { description } : {}),
-            required: required.has(id),
+            required: required.has(id) && !allowsEmpty,
             ...(defaultValue !== undefined ? { defaultValue } : {}),
           }
     );
@@ -465,6 +476,9 @@ export async function probeBuiltinAuthentication(
   options.signal?.throwIfAborted();
   if (options.cliType !== 'builtin' || options.agentType !== 'claude') {
     return { status: 'unknown' };
+  }
+  if (options.magpieGatewayUrl) {
+    return { status: 'authenticated' };
   }
   const launch = await resolveBuiltinAuthenticationProcessLaunch({
     cliType: options.cliType,
@@ -618,18 +632,15 @@ export class AcpAuthenticationManager {
     },
     running: RunningAuthentication
   ): Promise<AcpAuthenticationResult> {
-    const control = await openSorbetControl({
-      dataDirectory: join(getLodyDataDir(), 'sorbet'),
-      signal: running.abortController.signal,
-    });
+    const control = await openSorbetControl({ signal: running.abortController.signal });
     try {
       const methods = await control.authentication.methods({
         signal: running.abortController.signal,
       });
       const advertised = methods.map((method) => ({
-        id: `sorbet:${method.providerId}:${method.type}`,
-        name: method.name,
-        description: method.providerName,
+        id: `sorbet:${method.providerId}:${method.type}`.slice(0, ACP_AUTH_ID_MAX_LENGTH),
+        name: method.name.slice(0, ACP_AUTH_LABEL_MAX_LENGTH),
+        description: method.providerName.slice(0, ACP_AUTH_TEXT_MAX_LENGTH),
         type: 'agent' as const,
       }));
       let methodId = options.methodId?.trim() || undefined;
@@ -659,31 +670,50 @@ export class AcpAuthenticationManager {
       const prompt = async (request: AuthPrompt): Promise<string> => {
         request.signal?.throwIfAborted();
         const interactionId = randomUUID();
+        const boundedMessage = request.message.slice(0, ACP_AUTH_TEXT_MAX_LENGTH);
+        const boundedLabel = (request.message.trim() || 'Value').slice(
+          0,
+          ACP_AUTH_LABEL_MAX_LENGTH
+        );
         const field =
           request.type === 'select'
             ? {
                 id: 'value',
                 type: 'select' as const,
-                label: request.message,
+                label: boundedLabel,
                 required: true,
-                options: request.options.map((option) => ({
-                  value: option.id,
-                  label: option.label,
-                })),
+                options: request.options
+                  .slice(0, ACP_AUTH_SELECT_OPTION_MAX_COUNT)
+                  .map((option) => ({
+                    value: option.id.slice(0, ACP_AUTH_TEXT_MAX_LENGTH),
+                    label: (option.label.trim() || option.id).slice(0, ACP_AUTH_LABEL_MAX_LENGTH),
+                  })),
               }
             : {
                 id: 'value',
-                type: request.type === 'secret' ? ('secret' as const) : ('text' as const),
-                label: request.message,
-                required: true,
+                type:
+                  request.type === 'secret' || request.type === 'manual_code'
+                    ? ('secret' as const)
+                    : ('text' as const),
+                label: boundedLabel,
+                ...(request.placeholder === undefined
+                  ? {}
+                  : { placeholder: request.placeholder.slice(0, ACP_AUTH_TEXT_MAX_LENGTH) }),
+                // Pi's text prompts accept an empty answer ("blank for github.com",
+                // "press Enter to continue"); credentials and codes never do.
+                required: request.type !== 'text',
               };
+        const form: MachineAcpAuthenticationForm = { fields: [field] };
+        if (!isAcpAuthenticationFormWithinByteLimit(form)) {
+          throw new Error('Authentication prompt exceeded maximum form size');
+        }
         const pending = this.waitForAuthenticationInput(running, interactionId);
         if (!pending) throw new Error('Authentication input is already pending');
         options.onProgress?.({
           status: 'input-required',
           interactionId,
-          message: request.message,
-          form: { fields: [field] },
+          message: boundedMessage,
+          form,
         });
         const input = await pending;
         if (input.action !== 'accept') {
@@ -698,7 +728,9 @@ export class AcpAuthenticationManager {
           options.onProgress?.({
             status: 'authorization',
             authorizationUrl: event.url,
-            message: event.instructions,
+            ...(event.instructions
+              ? { message: event.instructions.slice(0, ACP_AUTH_TEXT_MAX_LENGTH) }
+              : {}),
           });
           return;
         }
@@ -706,7 +738,7 @@ export class AcpAuthenticationManager {
           options.onProgress?.({
             status: 'authorization',
             authorizationUrl: event.verificationUri,
-            userCode: event.userCode,
+            userCode: event.userCode.slice(0, 128),
             expiresInSeconds: event.expiresInSeconds,
           });
           return;
@@ -717,15 +749,13 @@ export class AcpAuthenticationManager {
             options.onProgress?.({
               status: 'authorization',
               authorizationUrl: link.url,
-              message: event.message,
+              ...(event.message
+                ? { message: event.message.slice(0, ACP_AUTH_TEXT_MAX_LENGTH) }
+                : {}),
             });
-          } else {
-            options.onProgress?.({ status: 'output', stream: 'stdout', output: event.message });
           }
+          // Raw provider text is never forwarded into retained progress (`agent/AGENTS.md`).
           return;
-        }
-        if (event.type === 'progress') {
-          options.onProgress?.({ status: 'output', stream: 'stdout', output: event.message });
         }
       };
 
@@ -814,6 +844,7 @@ export class AcpAuthenticationManager {
       cancelled: false,
       timedOut: false,
       terminating: false,
+      hasActiveCustody: false,
       acceptsAuthorizationCode: false,
       authorizationCodeSubmitted: false,
       abortController: new AbortController(),
@@ -843,7 +874,11 @@ export class AcpAuthenticationManager {
       running.abortController.abort();
       running.pendingInteraction?.resolve({ action: 'cancel' });
       running.pendingInteraction = undefined;
-      if (!running.child && this.runningByAgentType.get(slotKey) === running) {
+      if (
+        !running.hasActiveCustody &&
+        !running.child &&
+        this.runningByAgentType.get(slotKey) === running
+      ) {
         this.runningByAgentType.delete(slotKey);
       }
       this.terminateAuthentication(options.agentType, running, 'timed out');
@@ -852,9 +887,11 @@ export class AcpAuthenticationManager {
 
     try {
       if (options.cliType === 'builtin' && options.agentType === 'sorbet') {
+        running.hasActiveCustody = true;
         return await this.authenticateSorbetControl(options, running);
       }
       if (options.authenticateManagedProfile) {
+        running.hasActiveCustody = true;
         await options.authenticateManagedProfile({
           signal: running.abortController.signal,
           requestInput: async (form, message) => {
@@ -911,6 +948,9 @@ export class AcpAuthenticationManager {
         userExplicitEnv: options.env,
         resolveLoginShellEnv: this.resolveLoginShellEnv,
       });
+      const preCustodyInterruption = interruptedResult();
+      if (preCustodyInterruption) return preCustodyInterruption;
+      running.hasActiveCustody = true;
       if (options.managedProfile) {
         preparedLaunch = await prepareProfileSpawn(
           toProfileExecution(options.managedProfile),
@@ -919,6 +959,13 @@ export class AcpAuthenticationManager {
         );
         env = preparedLaunch.env;
       }
+      const suppressedBrowser = await prepareSuppressedBrowserLaunch(
+        env,
+        this.nodeProcess?.platform ?? process.platform,
+        this.logger
+      );
+      running.cleanupBrowserSuppression = suppressedBrowser.cleanup;
+      env = suppressedBrowser.env;
       const preparationInterruption = interruptedResult();
       if (preparationInterruption) return preparationInterruption;
 
@@ -941,26 +988,22 @@ export class AcpAuthenticationManager {
       });
 
       const outputParser = new BuiltinAuthenticationOutputParser(agentType);
+      const reportAuthorization = (
+        authorization: ReturnType<BuiltinAuthenticationOutputParser['push']>
+      ): void => {
+        if (!authorization) return;
+        running.acceptsAuthorizationCode = authorization.acceptsAuthorizationCode === true;
+        options.onProgress?.({ status: 'authorization', ...authorization });
+      };
 
-      const emitOutput = (stream: 'stdout' | 'stderr', chunk: unknown): void => {
+      const emitOutput = (chunk: unknown): void => {
         const output = String(chunk);
         if (output.length === 0) return;
-        const authorization = outputParser.push(output);
-        if (authorization) {
-          running.acceptsAuthorizationCode = authorization.acceptsAuthorizationCode === true;
-          options.onProgress?.({ status: 'authorization', ...authorization });
-        }
-        // Retained temporarily for older renderer versions. Current UI consumes
-        // the structured authorization event and does not render terminal text.
-        if (agentType === 'antigravity') return;
-        options.onProgress?.({
-          status: 'output',
-          stream,
-          output: output.slice(0, 16_384),
-        });
+        reportAuthorization(outputParser.push(output));
+        // Raw provider stdout/stderr must never enter retained Machine RPC progress (`agent/AGENTS.md`).
       };
-      child.stdout?.on('data', (chunk) => emitOutput('stdout', chunk));
-      child.stderr?.on('data', (chunk) => emitOutput('stderr', chunk));
+      child.stdout?.on('data', (chunk) => emitOutput(chunk));
+      child.stderr?.on('data', (chunk) => emitOutput(chunk));
 
       const exit = await new Promise<{ code: number | null; error?: unknown }>((resolve) => {
         let settled = false;
@@ -972,6 +1015,7 @@ export class AcpAuthenticationManager {
         child.once('error', (error) => finish({ code: null, error }));
         child.once('exit', (code) => finish({ code }));
       });
+      reportAuthorization(outputParser.flush());
 
       const processInterruption = interruptedResult();
       if (processInterruption) return processInterruption;
@@ -1000,6 +1044,7 @@ export class AcpAuthenticationManager {
       try {
         await preparedLaunch?.release();
       } finally {
+        await running.cleanupBrowserSuppression?.();
         if (timeoutHandle) clearTimeout(timeoutHandle);
         if (this.runningByAgentType.get(slotKey) === running) {
           const child = running.child;
@@ -1034,7 +1079,11 @@ export class AcpAuthenticationManager {
     running.abortController.abort();
     running.pendingInteraction?.resolve({ action: 'cancel' });
     running.pendingInteraction = undefined;
-    if (!running.child && this.runningByAgentType.get(slotKey) === running) {
+    if (
+      !running.hasActiveCustody &&
+      !running.child &&
+      this.runningByAgentType.get(slotKey) === running
+    ) {
       this.runningByAgentType.delete(slotKey);
     }
     this.terminateAuthentication(agentType, running, 'cancelled');
@@ -1200,6 +1249,14 @@ export class AcpAuthenticationManager {
     // onto stdout, corrupting that channel.
     delete baseEnv.TERM;
     running.abortController.signal.throwIfAborted();
+    running.hasActiveCustody = true;
+    const suppressedBrowser = await prepareSuppressedBrowserLaunch(
+      baseEnv,
+      this.nodeProcess?.platform ?? process.platform,
+      this.logger
+    );
+    running.cleanupBrowserSuppression = suppressedBrowser.cleanup;
+    const suppressedBaseEnv = suppressedBrowser.env;
     let lastStderrTail = '';
     await withAcpSessionStartSlot(
       {
@@ -1211,26 +1268,27 @@ export class AcpAuthenticationManager {
         await runNpxStartupWithRecovery({
           command: launch.command,
           args: launch.args,
-          env: baseEnv,
+          env: suppressedBaseEnv,
           logger: this.logger,
           logPrefix: '[acp-auth]',
+          signal: running.abortController.signal,
           getStderrTail: () => lastStderrTail,
-          attempt: async ({ args }) => {
+          attempt: async ({ args, markRuntimeReady }) => {
+            lastStderrTail = '';
             let attemptLaunch: PreparedProfileLaunch | undefined;
             try {
-              let attemptEnv = baseEnv;
+              let attemptEnv = suppressedBaseEnv;
               let attemptArgs = [...args];
               if (options.managedProfile) {
                 attemptLaunch = await prepareProfileSpawn(
                   toProfileExecution(options.managedProfile),
-                  baseEnv,
+                  suppressedBaseEnv,
                   { mode: 'acp', allowPending: true, logger: this.logger }
                 );
                 attemptEnv = attemptLaunch.env;
                 attemptArgs = [...attemptLaunch.prependArgs, ...args];
               }
               running.abortController.signal.throwIfAborted();
-              lastStderrTail = '';
               options.onProgress?.({ status: 'starting' });
               const child = spawnAcpProcess({
                 cliType: options.cliType,
@@ -1250,15 +1308,22 @@ export class AcpAuthenticationManager {
               child.stdout?.on('data', () => {});
               child.stderr?.setEncoding('utf8');
               const authorizationParser = new AcpAgentAuthorizationOutputParser();
+              const reportStderrAuthorization = (
+                authorization: ReturnType<AcpAgentAuthorizationOutputParser['push']>
+              ): void => {
+                if (authorization && isAllowedAuthorizationUrl(authorization.authorizationUrl)) {
+                  options.onProgress?.({ status: 'authorization', ...authorization });
+                }
+              };
               child.stderr?.on('data', (chunk: string) => {
                 // Keep only an in-memory tail for the existing npx recovery
                 // classifier. Authentication process output is never forwarded
                 // into retained Machine RPC progress.
                 lastStderrTail = appendStderrTail(lastStderrTail, chunk);
-                const authorization = authorizationParser.push(chunk);
-                if (authorization && isAllowedAuthorizationUrl(authorization.authorizationUrl)) {
-                  options.onProgress?.({ status: 'authorization', ...authorization });
-                }
+                reportStderrAuthorization(authorizationParser.push(chunk));
+              });
+              child.stderr?.once('end', () => {
+                reportStderrAuthorization(authorizationParser.flush());
               });
               const startupMonitor = createAcpStartupMonitor(
                 {
@@ -1474,6 +1539,7 @@ export class AcpAuthenticationManager {
                       `${options.agentType} ACP initialization failed. Check the agent configuration and try again.`
                     );
                   });
+                  markRuntimeReady();
 
                   try {
                     const advertisedMethods: AuthMethod[] =

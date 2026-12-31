@@ -15,7 +15,7 @@ Child directories such as `sessions/`, `mobile/`, `chat/`, and `archive/` own th
 
 ## Workspace code warm-up
 
-After the workspace is ready, Web and the main Electron window [warm UI code](workspace-code-warmup.ts) one import per idle turn. Lazy page modules come from the [router](../lib/workspace-route-code.ts); independently split controls, editors and previews belong in the [surface list](workspace-surface-code.ts) for the layouts that use them. Warming code does not navigate, run route data loaders or mount the features. User navigation does not wait for the queue.
+After the workspace is ready, Web and the main Electron window [warm UI code](workspace-code-warmup.ts) one import per idle turn. Lazy page modules come from the [router](../lib/workspace-route-code.ts). The [surface list](workspace-surface-code.ts) selects independently split controls for each layout. Web also preloads Monaco, Office and PDF viewers. Electron loads these bundled viewers from disk on first use to keep their code out of chat-only windows. Warming code does not navigate, run route data loaders or mount the features. User navigation does not wait for the queue.
 
 ## About notices
 
@@ -108,12 +108,15 @@ section, so the switch never moves a conversation between sections. Under
 closes the menu, writes a read receipt for every unread row in the current task
 scope across all organize modes (including local projects, woken snoozes, open
 child Tabs, and collapsed groups), and stays disabled while nothing is unread.
+Attached sub-conversations leave unread indicators and actions to their parent,
+even when folded. They still show pending approvals, running work and failures.
+Detaching restores independent unread status using the existing read receipt.
 
 On desktop, hovering a section header or focusing its **…** button reveals the
 section menu (`sidebar-section-menu.tsx`). Its **Mark all as read** uses the same
 receipts, restricted to the section after filtering and before collapse or preview
 limits. Project, repository and pin section menus keep their existing actions.
-Each organize mode ends with Settled even at zero. The hover shortcut is Settle on active rows and Archive in Settled. Partition conversations before building each section’s tree.
+Each organize mode ends with Later (when non-empty) and Settled (even at zero). The hover shortcut is Settle on active rows and Archive in Settled. Partition conversations before building each section’s tree.
 
 In every organize mode, **Settled → Archive** targets manageable conversations in
 that section, either all or those settled strictly more than 30 or 7 days ago.
@@ -143,8 +146,9 @@ Focus, Later and Settled tiers of the [Status view Spec](../../../../specs/sideb
 The shared Status view in `packages/shared/src/status-view/` decides each row's tier,
 order and opened-by nesting and plans every Status and pin-section write;
 `buildSidebarUpdatedBuckets` renders the layout's tiers in layout order for both the
-renderer and keyboard navigation (Workspace and Updated end with the layout's Settled
-tier as one collapsed section; `lib/sidebar-status-group.ts` picks the idle rows), and `hooks/use-session-actions.ts` performs the planned writes. Focus stays
+renderer and keyboard navigation (Workspace and Updated extract snoozed rows into a
+collapsed Later section when non-empty ahead of the collapsed Settled section;
+`lib/sidebar-status-group.ts` picks the idle rows), and `hooks/use-session-actions.ts` performs the planned writes. Focus stays
 mounted while empty as a drop target, only Settled folds behind Show all, and tier
 collapse and Show all share Updated's persisted per-bucket maps. Members who cannot
 write shared state (an encrypted workspace's Guest, a read-only membership) are not
@@ -190,7 +194,9 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   documentation, GitHub repository, community, GitHub Issues feedback, and bug-report menu.
   Desktop Help opens to the right of its button with bottom edges aligned; mobile Help opens upward.
   Archive is a direct
-  button and becomes the return action while open. Desktop controls are 28px and use
+  button and becomes the return action while open. On desktop, a downloaded update
+  replaces Help via `footerLeadingAction` with the persistent blue restart button
+  (even after dismissing the floating banner); mobile always keeps Help. Desktop controls are 28px and use
   the navigation rows' ink and fills (`sidebarSurface.iconButton`, shared with the
   header's icon buttons); mobile actions retain their touch targets. See the
   [footer Spec](../../../../specs/sidebar-footer.md).
@@ -247,9 +253,11 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   keeps its sandbox intact. It is not an isolation boundary for hostile scripts.
   Manual link activation is recorded without opening external software; these
   states cover UI, not OS handoff.
-- Desktop update prompt: `sidebar-update-banner.tsx` and
-  `update-changelog-dialog.tsx`, driven by the pure selectors in
-  `lib/electron-update-banner.ts`.
+- Desktop update prompt: `sidebar-update-banner.tsx` owns
+  `SidebarUpdateBanner`, `SidebarUpdateReadyButton`, and
+  `useSidebarDesktopUpdate` alongside `update-changelog-dialog.tsx`, driven by
+  the discriminated-union selectors in `lib/electron-update-banner.ts` and the
+  shared `useElectronUpdater` room in `hooks/use-electron-updater-state.ts`.
 - Desktop safe areas: `web-workspace-layout.tsx` and
   `getWebWorkspaceLayoutRootClassName`. The iPad native shell renders the desktop
   layout (`detectAppDeviceClass()` is `tablet`, viewport >= 768) with
@@ -264,9 +272,14 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   [`workspace inset browser suite`](../../tests/e2e/workspace-layout-insets.spec.ts)
   checks the real composer fixtures, local inset readers, natural keyboard-padding
   transition, focus and draft retention against a running Storybook build.
-- Sidebar toggle: `WebWorkspaceLayout` retains the full-width sidebar, animates
-  its transform and the adjacent content width together, and honors reduced motion.
-  `SidebarVisibilityGate` pauses sidebar-only sources while hidden. Compact
+- Sidebar toggle: `WebWorkspaceLayout` retains the full-width sidebar and slides
+  both the sidebar and main pane together on the GPU compositor (transform-only
+  push-slide, settling flex width once on completion; reduced motion applies
+  immediately). `sidebar-layout-transition.ts` coordinates the 220 ms slide so
+  `WorkingGrid` pauses WAAPI compositor layers and `EngineConversationScroller` /
+  `DesktopComposerFooterStrip` defer per-frame resize reactions until the slide
+  settles; `SidebarVisibilityGate` pauses sidebar-only sources while hidden, and
+  page roots isolate hidden-sidebar controls in leaf subscribers. Compact
   navigation uses [`CompactNavigationDialog`](compact-navigation-dialog.tsx) for
   focus containment, nested dismissal and return focus; its content scope is inert
   while open. See [desktop layout intent](../../../../specs/desktop-windows.md).

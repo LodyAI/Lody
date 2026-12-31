@@ -444,4 +444,51 @@ describe('SidebarFilterMenu', () => {
     });
     expect(onClear).toHaveBeenCalledTimes(1);
   });
+
+  it('summarizes selected team owners on the Tasks trigger instead of showing All Tasks', async () => {
+    const members = [
+      { userId: 'u-1', name: 'Alice', isCurrentUser: true },
+      { userId: 'u-2', name: 'Bob' },
+      { userId: 'u-3', name: 'Charlie' },
+    ];
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const renderTasks = async (scope: 'my' | 'team', selectedMemberIds: string[]) => {
+      await act(async () => {
+        root?.render(
+          <SidebarFilterMenu
+            organize="status"
+            scope={scope}
+            members={members}
+            selectedMemberIds={selectedMemberIds}
+            open
+          />
+        );
+        await flushFrame();
+      });
+    };
+
+    await renderTasks('team', ['u-1', 'u-2', 'u-3']);
+    const trigger = container.querySelector('button[aria-label="Filter sidebar"]');
+    expect(trigger?.hasAttribute('data-filter-active')).toBe(true);
+    let tasksRow = menuRows().find((node) => node.textContent?.trim().startsWith('Tasks'));
+    expect(tasksRow?.textContent).toContain('Alice, Bob +1');
+    expect(tasksRow?.textContent).not.toContain('All Tasks');
+
+    await renderTasks('team', ['u-2']);
+    tasksRow = menuRows().find((node) => node.textContent?.trim().startsWith('Tasks'));
+    expect(tasksRow?.textContent).toContain('Bob');
+
+    await renderTasks('team', []);
+    expect(trigger?.hasAttribute('data-filter-active')).toBe(false);
+    tasksRow = menuRows().find((node) => node.textContent?.trim().startsWith('Tasks'));
+    expect(tasksRow?.textContent).toContain('All Tasks');
+
+    await renderTasks('my', ['u-2']);
+    expect(trigger?.hasAttribute('data-filter-active')).toBe(false);
+    tasksRow = menuRows().find((node) => node.textContent?.trim().startsWith('Tasks'));
+    expect(tasksRow?.textContent).toContain('My Tasks');
+  });
 });

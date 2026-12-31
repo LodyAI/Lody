@@ -554,7 +554,7 @@ describe('cloud machines (tags 14–16)', () => {
     expect(c.apply(owner, admit(keys(324), 'cm-other', cloud))).toBe('invalid-operation');
   });
 
-  it('caps 64 active and 512 lifetime cloud machines per workspace; a rekey uses no active slot', () => {
+  it('caps active cloud machines at 64, not how many are admitted over time; a rekey uses no active slot', () => {
     const c = cloudOrg();
     const active: Keys[] = [];
     for (let i = 0; i < 64; i++) {
@@ -569,9 +569,9 @@ describe('cloud machines (tags 14–16)', () => {
       current = next;
     }
     expect(c.view().inspectState().cloudMachines.size).toBe(64);
-    expect(c.apply(owner, admit(keys(1700), 'cm-0', current))).toBe('device-quota-exceeded');
-    expect(c.apply(owner, [15, current.pk])).toBe('accepted');
-    expect(c.apply(owner, admit(keys(1701), 'cm-0'))).toBe('device-quota-exceeded');
+    expect(c.apply(owner, admit(keys(1700), 'cm-0', current))).toBe('accepted');
+    expect(c.apply(owner, [15, keys(1700).pk])).toBe('accepted');
+    expect(c.apply(owner, admit(keys(1701), 'cm-0'))).toBe('accepted');
   }, 120_000);
 
   it('binds possess-cloud/v1 evidence byte for byte to the workspace, key bundle and machineId', () => {
@@ -676,18 +676,13 @@ describe('cloud machines (tags 14–16)', () => {
         }))
       )
     ).toBe('replay');
-    const retiredRow = tables.cloudMachines!.find((row) => !row.active)!;
-    const many = (count: number, active: boolean) =>
-      Array.from({ length: count }, (_, i) => {
-        const cloudDeviceId = new Uint8Array(32);
-        new DataView(cloudDeviceId.buffer).setUint32(0, i);
-        return {
-          ...(active ? decoded.tables.cloudMachines!.find((r) => r.active)! : retiredRow),
-          cloudDeviceId,
-        };
-      });
-    expect(decodeEdited((t) => ({ ...t, cloudMachines: many(65, true) }))).toBe('canonical');
-    expect(decodeEdited((t) => ({ ...t, cloudMachines: many(513, false) }))).toBe('canonical');
+    const activeRow = decoded.tables.cloudMachines!.find((row) => row.active)!;
+    const many = Array.from({ length: 65 }, (_, i) => {
+      const cloudDeviceId = new Uint8Array(32);
+      new DataView(cloudDeviceId.buffer).setUint32(0, i);
+      return { ...activeRow, cloudDeviceId };
+    });
+    expect(decodeEdited((t) => ({ ...t, cloudMachines: many }))).toBe('canonical');
   });
 
   it('commits cloud machines to the state digest, snapshots and retained state like replay', () => {
@@ -2877,7 +2872,7 @@ describe('capability 2 control-plane recovery', () => {
     expect(() => f.view()).toThrow();
   });
 
-  it('bounds active and cumulative devices per member instance only after declaration', () => {
+  it('bounds active devices per member instance, not how many it admits over time', () => {
     const o = org();
     o.append(owner, [9, [2]]);
     let view = ok(o.verify());
@@ -2912,7 +2907,7 @@ describe('capability 2 control-plane recovery', () => {
       expect(code(apply(o.device(target, 0)))).toBe('accepted');
       expect(code(apply([5, target.pk]))).toBe('accepted');
     }
-    expect(code(apply(o.device(keys(157), 0)))).toBe('device-quota-exceeded');
+    expect(code(apply(o.device(keys(157), 0)))).toBe('accepted');
     expect(code(apply([7, 1, filled(21), filled(22, 72)]))).toBe('accepted');
     const legacy = org();
     legacy.records.splice(1);

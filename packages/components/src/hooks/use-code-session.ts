@@ -1,5 +1,5 @@
 import type { FileTreeItem } from '@lody/shared';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { buildFileTreeFromPaths } from '../lib/file-tree';
 import type {
   FileWorkspaceProvider,
@@ -57,6 +57,65 @@ function compareFileTreeItems(left: FileTreeItem, right: FileTreeItem): number {
   return left.path.localeCompare(right.path);
 }
 
+type FileWorkspaceTreeSnapshot = {
+  readonly owner: FileWorkspaceProvider | null | undefined;
+  readonly entries: readonly FileWorkspaceProviderEntry[] | null;
+  readonly state: FileTreeItem[];
+  readonly ready: boolean;
+  readonly synced: boolean;
+  readonly message: string | undefined;
+};
+
+function readProviderCachedFiles(
+  provider: FileWorkspaceProvider | null | undefined
+): readonly FileWorkspaceProviderEntry[] | null {
+  if (!provider || !('getCachedFiles' in provider)) return null;
+  // FileWorkspaceProvider lives outside this module; check getCachedFiles structurally.
+  const candidate = provider as FileWorkspaceProvider & {
+    getCachedFiles?: () => readonly FileWorkspaceProviderEntry[] | null;
+  };
+  return typeof candidate.getCachedFiles === 'function' ? candidate.getCachedFiles() : null;
+}
+
+function createTreeSnapshot(
+  provider: FileWorkspaceProvider | null | undefined,
+  enabled: boolean
+): FileWorkspaceTreeSnapshot {
+  if (!enabled || !provider) {
+    return {
+      owner: provider,
+      entries: null,
+      state: [],
+      ready: false,
+      synced: false,
+      message: undefined,
+    };
+  }
+  const cachedEntries = readProviderCachedFiles(provider);
+  if (
+    cachedEntries === null ||
+    (cachedEntries.length === 0 && provider.supportsOnDemandQueries && provider.initializeDirectory)
+  ) {
+    return {
+      owner: provider,
+      entries: null,
+      state: [],
+      ready: false,
+      synced: false,
+      message: undefined,
+    };
+  }
+  const providerState = provider.getState();
+  return {
+    owner: provider,
+    entries: cachedEntries,
+    state: buildFileTreeFromFileWorkspaceProviderEntries(cachedEntries),
+    ready: true,
+    synced: providerState.ready && providerState.sourceState !== 'degraded',
+    message: providerState.message,
+  };
+}
+
 export const useFileWorkspaceTree = (
   provider: FileWorkspaceProvider | null | undefined,
   options?: { enabled?: boolean }
@@ -68,27 +127,43 @@ export const useFileWorkspaceTree = (
   retry: () => void;
 } => {
   const enabled = options?.enabled ?? true;
-  const [state, setState] = useState<FileTreeItem[]>([]);
-  const [ready, setReady] = useState(false);
-  const [synced, setSynced] = useState(false);
-  const [message, setMessage] = useState<string | undefined>();
-  const [treeOwner, setTreeOwner] = useState(provider);
+  const [snapshot, setSnapshot] = useState<FileWorkspaceTreeSnapshot>(() =>
+    createTreeSnapshot(provider, enabled)
+  );
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
   const [retryNonce, setRetryNonce] = useState(0);
+  const lastRetryNonceRef = useRef(retryNonce);
   const retry = useCallback(() => {
     setRetryNonce((nonce) => nonce + 1);
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    setTreeOwner(provider);
-    setState([]);
+    const isRetry = lastRetryNonceRef.current !== retryNonce;
+    lastRetryNonceRef.current = retryNonce;
+
     if (!enabled || !provider) {
-      setReady(false);
-      setSynced(false);
-      setMessage(undefined);
+      setSnapshot({
+        owner: provider,
+        entries: null,
+        state: [],
+        ready: false,
+        synced: false,
+        message: undefined,
+      });
       return () => {
         cancelled = true;
       };
+    }
+
+    const currentSnapshot = snapshotRef.current;
+    const alreadyHydratedForProvider =
+      !isRetry && currentSnapshot.owner === provider && currentSnapshot.ready;
+    if (!alreadyHydratedForProvider) {
+      const nextInitial = createTreeSnapshot(provider, enabled);
+      snapshotRef.current = nextInitial;
+      setSnapshot(nextInitial);
     }
 
     let rootBootstrapRequested = false;
@@ -102,17 +177,28 @@ export const useFileWorkspaceTree = (
         provider.initializeDirectory
       ) {
         rootBootstrapRequested = true;
-        setReady(false);
-        setSynced(false);
+        const providerState = provider.getState();
+        setSnapshot({
+          owner: provider,
+          entries: null,
+          state: [],
+          ready: false,
+          synced: false,
+          message: providerState.message,
+        });
         void provider.initializeDirectory('.').catch((error: unknown) => {
           if (cancelled) return;
           warnCodeCollab('provider on-demand root directory load failed', {
             providerKind: provider.kind,
             error: error instanceof Error ? error.message : String(error),
           });
-          setReady(true);
-          setSynced(false);
-          setMessage(error instanceof Error ? error.message : 'Failed to load files.');
+          setSnapshot((prev) => ({
+            ...prev,
+            owner: provider,
+            ready: true,
+            synced: false,
+            message: error instanceof Error ? error.message : 'Failed to load files.',
+          }));
         });
         return true;
       }
@@ -124,19 +210,36 @@ export const useFileWorkspaceTree = (
       if (cancelled) return;
       const providerState = provider.getState();
       if (maybeBootstrapRootOnDemand(entries)) {
-        setMessage(providerState.message);
+        return;
+      }
+      const nextSynced = providerState.ready && providerState.sourceState !== 'degraded';
+      const prev = snapshotRef.current;
+      if (
+        !isRetry &&
+        prev.owner === provider &&
+        prev.ready &&
+        prev.entries === entries &&
+        prev.synced === nextSynced &&
+        prev.message === providerState.message
+      ) {
         return;
       }
       const tree = buildFileTreeFromFileWorkspaceProviderEntries(entries);
-      setState(tree);
-      setReady(true);
-      setSynced(providerState.ready && providerState.sourceState !== 'degraded');
-      setMessage(providerState.message);
+      const nextSnapshot: FileWorkspaceTreeSnapshot = {
+        owner: provider,
+        entries,
+        state: tree,
+        ready: true,
+        synced: nextSynced,
+        message: providerState.message,
+      };
+      snapshotRef.current = nextSnapshot;
+      setSnapshot(nextSnapshot);
       logCodeCollabDebug(`provider file tree ${source}`, {
         providerKind: provider.kind,
         entryCount: entries.length,
         treeRootCount: tree.length,
-        synced: providerState.ready && providerState.sourceState !== 'degraded',
+        synced: nextSynced,
       });
     };
 
@@ -146,12 +249,22 @@ export const useFileWorkspaceTree = (
     });
 
     if (!receivedFromSubscription) {
-      setReady(false);
-      setSynced(false);
-      setMessage(undefined);
+      const hasReadyCache = snapshotRef.current.owner === provider && snapshotRef.current.ready;
+      if (!hasReadyCache) {
+        setSnapshot({
+          owner: provider,
+          entries: null,
+          state: [],
+          ready: false,
+          synced: false,
+          message: undefined,
+        });
+      }
       void (async () => {
         const providerState = provider.getState();
-        setMessage(providerState.message);
+        if (!hasReadyCache) {
+          setSnapshot((prev) => ({ ...prev, message: providerState.message }));
+        }
         logCodeCollabDebug('provider file tree load start', {
           providerKind: provider.kind,
           providerReady: providerState.ready,
@@ -170,9 +283,13 @@ export const useFileWorkspaceTree = (
             providerSourceState: providerState.sourceState,
             error: error instanceof Error ? error.message : String(error),
           });
-          setReady(true);
-          setSynced(false);
-          setMessage(error instanceof Error ? error.message : 'Failed to load files.');
+          setSnapshot((prev) => ({
+            ...prev,
+            owner: provider,
+            ready: true,
+            synced: false,
+            message: error instanceof Error ? error.message : 'Failed to load files.',
+          }));
         }
       })();
     }
@@ -183,8 +300,16 @@ export const useFileWorkspaceTree = (
     };
   }, [enabled, provider, retryNonce]);
 
-  if (treeOwner !== provider || !enabled) return { state: [], ready: false, synced: false, retry };
-  return { state, ready, synced, ...(message === undefined ? {} : { message }), retry };
+  if (snapshot.owner !== provider || !enabled) {
+    return { state: [], ready: false, synced: false, retry };
+  }
+  return {
+    state: snapshot.state,
+    ready: snapshot.ready,
+    synced: snapshot.synced,
+    ...(snapshot.message === undefined ? {} : { message: snapshot.message }),
+    retry,
+  };
 };
 
 export const useSessionFileProviderTree = useFileWorkspaceTree;

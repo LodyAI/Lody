@@ -609,6 +609,7 @@ export async function stageSorbetRuntimePackage(
   }
 
   copyFileIfPresent(path.join(srcDistDir, 'build-id'), path.join(outDistDir, 'build-id'))
+  copyFileIfPresent(path.join(srcDistDir, 'version'), path.join(outDistDir, 'version'))
 
   // Standalone workers copied from sibling packages in @sorbetai/acp dist.
   const fsWorkerSrc = path.join(srcDistDir, 'filesystem-worker.js')

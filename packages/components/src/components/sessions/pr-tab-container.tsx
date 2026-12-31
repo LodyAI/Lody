@@ -1,15 +1,27 @@
 'use client';
 
 import { useCallback, useMemo, useState } from 'react';
-import { useAtomValue } from 'jotai';
+import { useAtom, useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
 import { toast } from '@/lib/toast';
 import { useTranslation } from 'react-i18next';
-import type { GitHostKind, GitHubMergeMethod, GitHubReviewThread, MachineId } from '@lody/shared';
+import {
+  DEFAULT_GITLAB_BASE_URL,
+  formatPullRequestUrl,
+  type GitHostKind,
+  type GitHubMergeMethod,
+  type GitHubReviewThread,
+  type MachineId,
+} from '@lody/shared';
 
+import { usePlatformCapability } from '@lody/platform/react';
 import { getPersonalGitHubAuthorizationUrl } from '@/components/settings/github-personal-authorization';
 import { openExternalUrl } from '@/lib/native-browser';
-import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
+import {
+  currentWorkspaceIdAtom,
+  currentWorkspaceSlugAtom,
+  prLinkOpenDestinationAtom,
+} from '@/atoms';
 import {
   runPullRequestDeleteBranchAction,
   runPullRequestMarkReadyAction,
@@ -19,6 +31,9 @@ import {
 import { isGitHubOperationTokenConnectionLostError } from '@/lib/github-token';
 import { useGitHubPrDetails, type UseGitHubPrDetailsResult } from '@/hooks/use-github-pr-details';
 import { useGitHubPrDiff, type UseGitHubPrDiffResult } from '@/hooks/use-github-pr-diff';
+import { useGithubWorkspaceStatus } from '@/hooks/use-github-workspace';
+import { useMachineGitHubPrFallbackMachineId } from '@/hooks/use-machine-github-pr-fallback';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useGitLabMrDetails, type UseGitLabMrDetailsResult } from '@/hooks/use-gitlab-mr-details';
 import { useGitLabMrDiff } from '@/hooks/use-gitlab-mr-diff';
 import type { PrCommitSelection } from '@/lib/github-pr-diff';
@@ -38,6 +53,13 @@ export interface PrTabContainerProps {
   prNumber: number;
   headCommitSha?: string | null;
   leadingSlot?: React.ReactNode;
+  headerActionsSlot?: React.ReactNode;
+  /** Apply Electron top-bar drag region and Windows caption padding to the header. */
+  windowTopChrome?: boolean;
+  /** Reserve left titlebar clearance for macOS traffic lights when occupying the window's top-left corner. */
+  macOSTitlebarInset?: boolean;
+  /** Invoked after the user switches to "Always open in browser" from the failure panel. */
+  onAfterPreferExternalBrowser?: () => void;
   className?: string;
   /**
    * Whether this tab is on screen. It stays mounted while the side panel is
@@ -73,6 +95,7 @@ type PrTabShellProps = PrTabContainerProps & {
   prDiff: UseGitHubPrDiffResult;
   changeSelection: PrCommitSelection;
   onChangeSelection: (next: PrCommitSelection) => void;
+  onOpenGitHostSettings?: () => void;
 } & (
     | {
         provider: 'github';
@@ -101,6 +124,10 @@ function PrTabShell(props: PrTabShellProps) {
     repoFullName,
     prNumber,
     leadingSlot,
+    headerActionsSlot,
+    windowTopChrome,
+    macOSTitlebarInset,
+    onAfterPreferExternalBrowser,
     className,
     sessionId,
     actionSessionId,
@@ -112,6 +139,9 @@ function PrTabShell(props: PrTabShellProps) {
   const { t } = useTranslation();
   const postHog = usePostHog();
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const { openSettings } = useOpenSettings();
+  const [prLinkOpenDestination, setPrLinkOpenDestination] = useAtom(prLinkOpenDestinationAtom);
   const githubDetails = props.provider === 'github' ? props.details : null;
   const gitlabDetails = props.provider === 'gitlab' ? props.details : null;
 
@@ -289,12 +319,53 @@ function PrTabShell(props: PrTabShellProps) {
 
   const handleRefresh = useCallback(() => refresh(), [refresh]);
 
+  const externalPrUrl = useMemo(
+    () =>
+      formatPullRequestUrl(
+        provider === 'gitlab'
+          ? {
+              provider: 'gitlab',
+              baseUrl: baseUrl ?? DEFAULT_GITLAB_BASE_URL,
+              repoFullName,
+              number: prNumber,
+            }
+          : {
+              provider: 'github',
+              repoFullName,
+              number: prNumber,
+            }
+      ),
+    [baseUrl, prNumber, provider, repoFullName]
+  );
+
+  const handlePreferExternalBrowser = useCallback(() => {
+    setPrLinkOpenDestination('browser');
+    toast.success(
+      t(
+        'sessions.prTab.alwaysOpenInBrowserToast',
+        'Pull request links will now open in your default browser. You can change this anytime in Settings → General.'
+      )
+    );
+    void openExternalUrl(externalPrUrl);
+    onAfterPreferExternalBrowser?.();
+  }, [externalPrUrl, onAfterPreferExternalBrowser, setPrLinkOpenDestination, t]);
+
+  const handleOpenLinkSettings = useCallback(() => {
+    openSettings('preferences');
+  }, [openSettings]);
+
   return (
     <PrTabView
       provider={provider}
       baseUrl={baseUrl}
       repoFullName={repoFullName}
       prNumber={prNumber}
+      isAssociated={Boolean(sessionId)}
+      onPreferExternalBrowser={
+        prLinkOpenDestination !== 'browser' ? handlePreferExternalBrowser : undefined
+      }
+      onOpenGitHostSettings={props.onOpenGitHostSettings}
+      onOpenLinkSettings={workspaceSlug ? handleOpenLinkSettings : undefined}
       state={viewState}
       data={viewData}
       error={error?.message ?? null}
@@ -302,6 +373,9 @@ function PrTabShell(props: PrTabShellProps) {
       isPostingComment={isPostingComment}
       checksPermissionError={githubDetails?.checksPermissionError ?? false}
       leadingSlot={leadingSlot}
+      headerActionsSlot={headerActionsSlot}
+      windowTopChrome={windowTopChrome}
+      macOSTitlebarInset={macOSTitlebarInset}
       mergeMethod={mergeMethod}
       isMerging={isMerging}
       isUpdatingMergeQueue={githubDetails?.isUpdatingMergeQueue ?? false}
@@ -342,15 +416,23 @@ function PrTabShell(props: PrTabShellProps) {
 }
 
 function GitHubPrTabContainer(props: PrTabContainerProps) {
-  const { repoFullName, prNumber, headCommitSha, sessionId, visible = true } = props;
+  const { repoFullName, prNumber, headCommitSha, sessionId, machineId, visible = true } = props;
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const hasHostedGitHub = usePlatformCapability('githubIntegration');
+  const githubStatus = useGithubWorkspaceStatus(currentWorkspaceId);
+  const { openSettings } = useOpenSettings();
+  const fallbackMachineId = useMachineGitHubPrFallbackMachineId({
+    workspaceId: currentWorkspaceId ?? null,
+    preferredMachineId: machineId ?? null,
+  });
   const details = useGitHubPrDetails({
     sessionId: sessionId ?? undefined,
     workspaceId: currentWorkspaceId ?? null,
     repoFullName,
     prNumber,
     headCommitSha,
+    fallbackMachineId,
     enabled: true,
     visible,
   });
@@ -369,11 +451,20 @@ function GitHubPrTabContainer(props: PrTabContainerProps) {
     headSha: pullRequest?.headSha,
     selection: changeSelection,
     visible,
+    machineFallbackMachineId: details.readSource === 'machine-gh' ? fallbackMachineId : null,
   });
 
   const handleGrantChecksPermission = useCallback(() => {
     if (workspaceSlug) void openExternalUrl(getPersonalGitHubAuthorizationUrl(workspaceSlug));
   }, [workspaceSlug]);
+
+  const handleOpenGitHubSettings = useCallback(() => {
+    openSettings('github');
+  }, [openSettings]);
+
+  const canOpenGitHubSettings = Boolean(
+    workspaceSlug && hasHostedGitHub && githubStatus === 'allowed'
+  );
 
   return (
     <PrTabShell
@@ -384,6 +475,7 @@ function GitHubPrTabContainer(props: PrTabContainerProps) {
       changeSelection={changeSelection}
       onChangeSelection={setChangeSelection}
       onGrantChecksPermission={handleGrantChecksPermission}
+      onOpenGitHostSettings={canOpenGitHubSettings ? handleOpenGitHubSettings : undefined}
     />
   );
 }
@@ -391,15 +483,43 @@ function GitHubPrTabContainer(props: PrTabContainerProps) {
 function GitLabMrTabContainer(props: PrTabContainerProps) {
   const { baseUrl, machineId, repoFullName, prNumber, sessionId, visible = true } = props;
   const { t } = useTranslation();
+  const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const { openSettings } = useOpenSettings();
   const details = useGitLabMrDetails({
     sessionId: sessionId ?? undefined,
     machineId,
     baseUrl,
     repoPath: repoFullName,
     mrNumber: prNumber,
-    enabled: true,
+    enabled: Boolean(machineId),
     visible,
   });
+  const missingMachineError = useMemo(
+    () =>
+      machineId
+        ? null
+        : new Error(
+            t(
+              'sessions.prTab.gitlabMachineUnavailable',
+              'No online machine with GitLab integration is available to load this merge request.'
+            )
+          ),
+    [machineId, t]
+  );
+  const resolvedDetails: UseGitLabMrDetailsResult = useMemo(
+    () =>
+      missingMachineError
+        ? {
+            ...details,
+            canWrite: false,
+            canApprove: false,
+            state: 'error',
+            data: null,
+            error: missingMachineError,
+          }
+        : details,
+    [details, missingMachineError]
+  );
   const {
     approvedByViewer,
     approve,
@@ -408,8 +528,8 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
     resolveDiscussion,
     canWrite,
     canApprove,
-  } = details;
-  const pullRequest = details.data?.pullRequest ?? null;
+  } = resolvedDetails;
+  const pullRequest = resolvedDetails.data?.pullRequest ?? null;
   const [changeSelection, setChangeSelection] = useScopedChangeSelection(
     `${baseUrl ?? ''}|${repoFullName}|${prNumber}|${pullRequest?.headSha ?? ''}`
   );
@@ -473,14 +593,19 @@ function GitLabMrTabContainer(props: PrTabContainerProps) {
     [resolveDiscussion, t]
   );
 
+  const handleOpenGitLabSettings = useCallback(() => {
+    openSettings('github', { projectKey: 'gitlab:' });
+  }, [openSettings]);
+
   return (
     <PrTabShell
       {...props}
       provider="gitlab"
-      details={details}
+      details={resolvedDetails}
       prDiff={prDiff}
       changeSelection={changeSelection}
       onChangeSelection={setChangeSelection}
+      onOpenGitHostSettings={workspaceSlug ? handleOpenGitLabSettings : undefined}
       onToggleApproval={canWrite && canApprove ? handleToggleApproval : undefined}
       onReplyThread={canWrite ? handleReplyThread : undefined}
       onResolveThread={canWrite ? handleResolveThread : undefined}

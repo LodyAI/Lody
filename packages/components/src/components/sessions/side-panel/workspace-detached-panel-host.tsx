@@ -24,6 +24,7 @@ import { usePlatformCapability } from '@lody/platform/react';
 import {
   activeWorkspaceRuntimeAtom,
   currentWorkspaceIdAtom,
+  prLinkOpenDestinationAtom,
   runtimeInitializingAtom,
   userAtom,
 } from '@/atoms';
@@ -63,6 +64,7 @@ import {
 } from '@/lib/session-file-provider-symlink';
 import { toast } from '@/lib/toast';
 import { PrLinkProvider, type PrLinkTarget } from '@/components/ai-gui/pr-link-context';
+import { useMachineGitHubPrFallbackMachineId } from '@/hooks/use-machine-github-pr-fallback';
 import { SessionFileAttachmentPane } from '@/components/ai-gui/session-file-attachment';
 import { FileTreeView } from '../components/file-tree-view';
 import { PrTabContainer } from '../pr-tab-container';
@@ -317,6 +319,7 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
   ]);
 
   const hasHostedGitHub = usePlatformCapability('githubIntegration');
+  const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
   const previewAllowed = useWorkspaceFeature('remote-preview');
   const legacyQueryStatus = useGithubWorkspaceStatus(currentWorkspaceId);
   const machineId = (activeSession?.machineId ?? null) as MachineId | null;
@@ -326,6 +329,11 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
   );
   const sessionMachine = useAtomValue(sessionMachineAtom);
   const machineOnlineStatus = useMachineOnlineStatus(machineId ?? undefined);
+  const githubFallbackMachineId = useMachineGitHubPrFallbackMachineId({
+    workspaceId: currentWorkspaceId ?? null,
+    preferredMachineId: machineId,
+  });
+  const canUseGitHubMachinePrRpc = Boolean(githubFallbackMachineId);
   const canUseGitLabMrRpc = canMachineHandleGitLabMrRpc(
     machineId ?? undefined,
     machineOnlineStatus,
@@ -334,10 +342,18 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
 
   const permissionRevoked = useMemo(() => {
     if (record.payload.kind === 'pr') {
-      if (record.payload.prTab.provider === 'github' && legacyQueryStatus === 'blocked') {
+      if (
+        record.payload.prTab.provider === 'github' &&
+        legacyQueryStatus === 'blocked' &&
+        !canUseGitHubMachinePrRpc
+      ) {
         return true;
       }
-      return !canOpenPrTargetInApp(record.payload.prTab, { hasHostedGitHub, canUseGitLabMrRpc });
+      return !canOpenPrTargetInApp(record.payload.prTab, {
+        hasHostedGitHub,
+        canUseGitHubMachinePrRpc,
+        canUseGitLabMrRpc,
+      });
     }
     if (record.payload.kind === 'browser') return !previewAllowed;
     if (!sessionMachine) return false;
@@ -349,6 +365,7 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
     }
     return false;
   }, [
+    canUseGitHubMachinePrRpc,
     canUseGitLabMrRpc,
     hasHostedGitHub,
     legacyQueryStatus,
@@ -578,9 +595,25 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
     [record.rootSessionId, record.workspaceId, record.workspaceSlug, router]
   );
 
+  const canForceOpenPrLink = useCallback(
+    (target: PrLinkTarget) =>
+      canOpenPrTargetInApp(target, {
+        hasHostedGitHub,
+        canUseGitHubMachinePrRpc,
+        canUseGitLabMrRpc,
+      }),
+    [canUseGitHubMachinePrRpc, canUseGitLabMrRpc, hasHostedGitHub]
+  );
+
   const canOpenPrLink = useCallback(
-    (target: PrLinkTarget) => canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc }),
-    [canUseGitLabMrRpc, hasHostedGitHub]
+    (target: PrLinkTarget) =>
+      canOpenPrTargetInApp(target, {
+        hasHostedGitHub,
+        canUseGitHubMachinePrRpc,
+        canUseGitLabMrRpc,
+        prLinkOpenDestination,
+      }),
+    [canUseGitHubMachinePrRpc, canUseGitLabMrRpc, hasHostedGitHub, prLinkOpenDestination]
   );
 
   if (
@@ -828,8 +861,13 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
 
   return (
     <PrLinkProvider
-      onOpenPrTab={hasHostedGitHub || canUseGitLabMrRpc ? handleOpenPrLink : undefined}
+      onOpenPrTab={
+        hasHostedGitHub || canUseGitHubMachinePrRpc || canUseGitLabMrRpc
+          ? handleOpenPrLink
+          : undefined
+      }
       canOpenPrTab={canOpenPrLink}
+      canForceOpenPrTab={canForceOpenPrLink}
     >
       <DetachedPanelWindowPortal
         target={record}

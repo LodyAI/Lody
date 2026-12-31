@@ -181,34 +181,38 @@ function PhoneFrame({ tab, children }: { tab: SettingsTabId | 'list'; children: 
     <StoryProviders>
       {/* The mobile settings route always renders the mobile layout. */}
       <ForceMobileLayoutProvider force>
-        <PhoneFrameBody tab={tab}>{children}</PhoneFrameBody>
+        <RoutedStory initialPath={tab === 'list' ? '/lody/settings' : '/'}>
+          <PhoneFrameContent tab={tab}>{children}</PhoneFrameContent>
+        </RoutedStory>
       </ForceMobileLayoutProvider>
     </StoryProviders>
   );
 }
 
-function PhoneFrameBody({ tab, children }: { tab: SettingsTabId | 'list'; children: ReactNode }) {
+function PhoneFrameContent({
+  tab,
+  children,
+}: {
+  tab: SettingsTabId | 'list';
+  children: ReactNode;
+}) {
   const { t } = useTranslation();
   const config = SETTINGS_TAB_CONFIGS.find((candidate) => candidate.id === tab);
   const title = tab === 'list' || !config ? t('settings.title') : t(config.labelKey);
   return (
-    <>
-      <RoutedStory initialPath={tab === 'list' ? '/lody/settings' : '/'}>
-        <div {...stylex.props(storyViewport.canvas)}>
-          <div {...stylex.props(phoneFrame.frame)}>
-            <MobileSettingsLayout
-              title={title}
-              isNativeApp={false}
-              isMachineDetail={false}
-              isAgentConfigTab={false}
-              onBack={fn()}
-            >
-              {children}
-            </MobileSettingsLayout>
-          </div>
-        </div>
-      </RoutedStory>
-    </>
+    <div {...stylex.props(storyViewport.canvas)}>
+      <div {...stylex.props(phoneFrame.frame)}>
+        <MobileSettingsLayout
+          title={title}
+          isNativeApp={false}
+          isMachineDetail={false}
+          isAgentConfigTab={false}
+          onBack={fn()}
+        >
+          {children}
+        </MobileSettingsLayout>
+      </div>
+    </div>
   );
 }
 

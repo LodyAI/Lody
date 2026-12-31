@@ -1022,14 +1022,20 @@ export async function attachNativeEncryptedWorkspace(
       encrypted: true,
       snapshot_zstd: true,
       aadDomain: encryptedWorkspaceNamespace(options.genesisHash),
-      routes: withNativeRoostRoute(
-        workspaceId,
-        createLodyWorkspaceRoutes(workspaceId, {
-          excludePrefixes: ['session-comment-', ...NATIVE_LOCAL_ONLY_DOC_PREFIXES],
-          excludeFlockPrefixes: ['lody-migrations', ...NATIVE_LOCAL_ONLY_FLOCK_PREFIXES],
-        }),
-        includeRoost
-      ),
+      routes: [
+        // The desktop and CLI share this remote. Neither may upload private
+        // sessions through the generic workspace keyring, in either attach order.
+        { kind: 'loro_doc', stripPrefix: 'session-ps1_', skip: true },
+        { kind: 'roost_stream', stripPrefix: `${workspaceId}:sh:ps1_`, skip: true },
+        ...withNativeRoostRoute(
+          workspaceId,
+          createLodyWorkspaceRoutes(workspaceId, {
+            excludePrefixes: ['session-comment-', ...NATIVE_LOCAL_ONLY_DOC_PREFIXES],
+            excludeFlockPrefixes: ['lody-migrations', ...NATIVE_LOCAL_ONLY_FLOCK_PREFIXES],
+          }),
+          includeRoost
+        ),
+      ],
     });
     if (closed || isEffectivelyHalted() || myEpoch !== syncEpoch) return;
     remoteConfigured = true;

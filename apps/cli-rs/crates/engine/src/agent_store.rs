@@ -1,4 +1,4 @@
-//! Private ordinary-workspace Agent state. Only the display projection enters Flock.
+//! Private machine Agent state. Only the display projection enters Flock.
 use crate::LoroEngineHub;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_repo_engine::RoomKey;
@@ -13,6 +13,12 @@ use std::{
 };
 
 type Rows = BTreeMap<String, Value>;
+type StoreGuard<'a> = parking_lot::MutexGuard<'a, BTreeMap<WorkspaceId, AgentStore>>;
+
+pub(crate) struct AgentStoreFile {
+    path: PathBuf,
+    encrypted_owner: Option<String>,
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +31,8 @@ pub(crate) struct Receipt {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentStore {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    encrypted_owner: Option<String>,
     migrated: bool,
     sequence: u64,
     rows: Vec<Value>,
@@ -104,6 +112,23 @@ fn managed_builtin_agent_type(c: &Value) -> Option<&str> {
     }
     let agent_type = c["agentType"].as_str()?;
     managed_builtin_display_name(agent_type).map(|_| agent_type)
+}
+
+/// Builtin agent types that startup auto-registration and `builtinAgentOptOut` cover.
+/// Matches `isAutoRegisteredBuiltinAgentType` in `packages/shared/src/ai.ts`.
+fn auto_registered_builtin_display_name(agent_type: &str) -> Option<&'static str> {
+    managed_builtin_display_name(agent_type).or(match agent_type {
+        "deepseek" => Some("DeepSeek Harness"),
+        _ => None,
+    })
+}
+
+fn auto_registered_builtin_agent_type(c: &Value) -> Option<&str> {
+    if c["cliType"].as_str() != Some("builtin") {
+        return None;
+    }
+    let agent_type = c["agentType"].as_str()?;
+    auto_registered_builtin_display_name(agent_type).map(|_| agent_type)
 }
 
 fn is_plain_local_agent(c: &Value) -> bool {
@@ -289,8 +314,8 @@ impl AgentStore {
         }
         Ok(())
     }
-    fn load(root: &Path, ws: &WorkspaceId, mid: &str, path: &Path) -> PortResult<Self> {
-        let store: Self = match fs::read(path) {
+    fn load(root: &Path, ws: &WorkspaceId, mid: &str, file: &AgentStoreFile) -> PortResult<Self> {
+        let store: Self = match fs::read(&file.path) {
             Ok(bytes) => {
                 let mut store: Self = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
                 // Older builds recorded an empty migration when Agent settings opened before the
@@ -301,13 +326,21 @@ impl AgentStore {
                 store
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Neither older layout records which encrypted device owned the file.
+                if let Some(owner) = &file.encrypted_owner {
+                    return Ok(Self {
+                        version: 1,
+                        encrypted_owner: Some(owner.clone()),
+                        ..Self::default()
+                    });
+                }
                 let legacy = root.join(format!(
                     "agents-{}.json",
                     hex::encode(Sha256::digest(format!("{}\0{mid}", ws.0)))
                 ));
                 let mut initial = Self {
                     version: 1,
-                    migrated: true,
+                    migrated: false,
                     ..Self::default()
                 };
                 match fs::read(legacy) {
@@ -332,10 +365,14 @@ impl AgentStore {
             }
             Err(_) => return Err(unavailable()),
         };
+        if store.encrypted_owner != file.encrypted_owner {
+            return Err(unavailable());
+        }
         store.validate_loaded(mid)?;
         Ok(store)
     }
-    pub(crate) fn persist(&self, path: &Path) -> PortResult<()> {
+    pub(crate) fn persist(&self, file: &AgentStoreFile) -> PortResult<()> {
+        let path = &file.path;
         let dir = path.parent().ok_or_else(unavailable)?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -423,7 +460,7 @@ impl AgentStore {
         json!({"ok":true,"configs":configs,"preparing":preparing,"pendingReview":pending})
     }
     fn publish(&mut self, id: &str, c: Value, setup: bool) -> Value {
-        if let Some(agent_type) = managed_builtin_agent_type(&c).map(str::to_owned) {
+        if let Some(agent_type) = auto_registered_builtin_agent_type(&c).map(str::to_owned) {
             self.remove("builtinAgentOptOut", &agent_type);
         }
         self.sequence += 1;
@@ -576,7 +613,7 @@ impl AgentStore {
         }
         let deleted_builtin_type = if action == "delete" {
             self.get("agentConfig", id)
-                .and_then(managed_builtin_agent_type)
+                .and_then(auto_registered_builtin_agent_type)
                 .map(str::to_owned)
         } else {
             None
@@ -601,7 +638,7 @@ impl AgentStore {
         if let Some(agent_type) = deleted_builtin_type {
             let remaining = self.rows.iter().any(|r| {
                 r["key"][0] == "agentConfig"
-                    && managed_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
+                    && auto_registered_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
             });
             if !remaining && self.get("builtinAgentOptOut", &agent_type).is_none() {
                 self.put(
@@ -615,16 +652,58 @@ impl AgentStore {
     }
 }
 impl LoroEngineHub {
-    pub(crate) fn owner_path(&self, ws: &WorkspaceId) -> PortResult<PathBuf> {
+    fn owner_file(&self, ws: &WorkspaceId) -> PortResult<AgentStoreFile> {
         let dir = self
             .data_dir()
             .and_then(Path::parent)
-            .ok_or_else(unavailable)?;
-        let identity = json!([ws.0, self.machine_id().0]).to_string();
-        Ok(dir
-            .join("agent-configs")
-            .join(format!("{}.json", hex::encode(Sha256::digest(identity)))))
+            .ok_or_else(unavailable)?
+            .join("agent-configs");
+        let mid = &self.machine_id().0;
+        let (dir, identity, encrypted) = match self.workspace_security_mode(ws) {
+            // Preserve the TypeScript ordinaryAgentFile name exactly.
+            lody_ports::WorkspaceSecurityMode::Plaintext => (dir, json!([ws.0, mid]), false),
+            lody_ports::WorkspaceSecurityMode::Unknown => return Err(unavailable()),
+            lody_ports::WorkspaceSecurityMode::Encrypted { genesis_hash } => {
+                let state = self.workspace_e2ee_state(ws).ok_or_else(unavailable)?;
+                let owners = self.keyring_owners.lock();
+                let device = match owners.get(ws) {
+                    Some(keys) => keys.machine_device_id().ok_or_else(unavailable)?,
+                    // Direct content-v0 configuration has one admitted local Ed25519 signer.
+                    None if state.admitted_pubkeys.contains(&state.signing_pubkey) => {
+                        state.signing_pubkey
+                    }
+                    None => return Err(unavailable()),
+                };
+                (
+                    dir.join("encrypted"),
+                    json!([ws.0, mid, genesis_hash, hex::encode(device)]),
+                    true,
+                )
+            }
+        };
+        let digest = hex::encode(Sha256::digest(identity.to_string()));
+        Ok(AgentStoreFile {
+            path: dir.join(format!("{digest}.json")),
+            encrypted_owner: encrypted.then_some(digest),
+        })
     }
+
+    /// Pairing can replace the machine signer without replacing the engine hub.
+    pub(crate) fn lock_agent_store(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<(AgentStoreFile, StoreGuard<'_>)> {
+        let mut stores = self.agents.lock();
+        let file = self.owner_file(ws)?;
+        if stores
+            .get(ws)
+            .is_some_and(|store| store.encrypted_owner != file.encrypted_owner)
+        {
+            stores.remove(ws);
+        }
+        Ok((file, stores))
+    }
+
     pub(crate) fn is_ordinary_workspace(&self, ws: &WorkspaceId) -> bool {
         matches!(
             self.workspace_security_mode(ws),
@@ -633,7 +712,7 @@ impl LoroEngineHub {
     }
 
     fn is_local_only_workspace(ws: &WorkspaceId) -> bool {
-        ws.0 == "local" || ws.0.starts_with("lw_")
+        lody_ports::names_local_workspace(&ws.0)
     }
 
     pub(crate) fn is_unlocked_encrypted_workspace(&self, ws: &WorkspaceId) -> bool {
@@ -655,14 +734,13 @@ impl LoroEngineHub {
         if !self.can_use_agent_store(ws) {
             return Ok(None);
         }
-        let encrypted = self.is_unlocked_encrypted_workspace(ws);
-        let path = self.owner_path(ws)?;
-        let mut stores = self.agents.lock();
+        let (file, mut stores) = self.lock_agent_store(ws)?;
+        let encrypted = file.encrypted_owner.is_some();
         if !stores.contains_key(ws) {
             let root = self.data_dir().ok_or_else(unavailable)?;
-            let store = AgentStore::load(root, ws, &self.machine_id().0, &path)?;
+            let store = AgentStore::load(root, ws, &self.machine_id().0, &file)?;
             if !store.migrated
-                || (!path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty())
+                || (!file.path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty())
             {
                 return if encrypted {
                     Ok(Some(f(&store)))
@@ -688,13 +766,12 @@ impl LoroEngineHub {
         if !self.can_use_agent_store(ws) {
             return Ok(None);
         }
-        let encrypted = self.is_unlocked_encrypted_workspace(ws);
-        let path = self.owner_path(ws)?;
-        let mut stores = self.agents.lock();
+        let (file, mut stores) = self.lock_agent_store(ws)?;
+        let encrypted = file.encrypted_owner.is_some();
         if !stores.contains_key(ws) {
             let root = self.data_dir().ok_or_else(unavailable)?;
-            let store = AgentStore::load(root, ws, &self.machine_id().0, &path)?;
-            if !path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty() {
+            let store = AgentStore::load(root, ws, &self.machine_id().0, &file)?;
+            if !file.path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty() {
                 return if encrypted { Ok(Some(None)) } else { Ok(None) };
             }
             if !store.migrated {
@@ -777,17 +854,16 @@ impl LoroEngineHub {
         if !self.can_use_agent_store(ws) {
             return Ok(Vec::new());
         }
-        let path = self.owner_path(ws)?;
-        let stores = self.agents.lock();
+        let (file, stores) = self.lock_agent_store(ws)?;
         if let Some(store) = stores.get(ws)
             && store.migrated
         {
             return Ok(Vec::new());
         }
         let root = self.data_dir().ok_or_else(unavailable)?;
-        let store = AgentStore::load(root, ws, &self.machine_id().0, &path)?;
+        let store = AgentStore::load(root, ws, &self.machine_id().0, &file)?;
         if store.migrated
-            || (!path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty())
+            || (!file.path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty())
         {
             return Ok(Vec::new());
         }
@@ -911,13 +987,24 @@ impl LoroEngineHub {
             return Ok(());
         }
         let mid = &self.machine_id().0;
-        let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+        let room_id = format!("{}:mf:{mid}", ws.0);
+        let room = RoomKey::flock(room_id.clone());
         if !self.is_remote_room_bootstrapped(ws, &room) {
             return Ok(());
         }
-        let file = self.owner_path(ws)?;
-        let mut stores = self.agents.lock();
-        self.load_and_migrate_store(&mut stores, ws, mid, &file, &room, false)
+        let published = {
+            let (file, mut stores) = self.lock_agent_store(ws)?;
+            self.load_and_migrate_store_report(&mut stores, ws, mid, &file, &room)?
+        };
+        if published {
+            self.notify_push_sink(
+                &ws.0,
+                lody_ports::DataPlaneRoom::FlockDoc {
+                    flock_doc_id: room_id,
+                },
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn load_and_migrate_store(
@@ -925,10 +1012,22 @@ impl LoroEngineHub {
         stores: &mut BTreeMap<WorkspaceId, AgentStore>,
         ws: &WorkspaceId,
         mid: &str,
-        file: &Path,
+        file: &AgentStoreFile,
         room: &RoomKey,
-        keep_all: bool,
     ) -> PortResult<()> {
+        self.load_and_migrate_store_report(stores, ws, mid, file, room)
+            .map(|_| ())
+    }
+
+    fn load_and_migrate_store_report(
+        &self,
+        stores: &mut BTreeMap<WorkspaceId, AgentStore>,
+        ws: &WorkspaceId,
+        mid: &str,
+        file: &AgentStoreFile,
+        room: &RoomKey,
+    ) -> PortResult<bool> {
+        let keep_all = file.encrypted_owner.is_none();
         let can_migrate = if keep_all {
             Self::is_local_only_workspace(ws) || self.is_remote_room_bootstrapped(ws, room)
         } else {
@@ -938,24 +1037,24 @@ impl LoroEngineHub {
             .get(ws)
             .is_some_and(|store| store.migrated || !can_migrate)
         {
-            return Ok(());
+            return Ok(false);
         }
-        let existed = file.try_exists().map_err(|_| unavailable())?;
+        let existed = file.path.try_exists().map_err(|_| unavailable())?;
         if !stores.contains_key(ws) {
-            let mut initial =
+            let initial =
                 AgentStore::load(self.data_dir().ok_or_else(unavailable)?, ws, mid, file)?;
-            if !existed && !can_migrate {
-                initial.migrated = false;
-            }
             stores.insert(ws.clone(), initial);
         }
         if !can_migrate {
-            return Ok(());
+            return Ok(false);
         }
         let store = stores.get_mut(ws).ok_or_else(unavailable)?;
         if !existed || !store.migrated {
             // An untouched empty store that stays empty is already on disk.
-            let mut changed = !existed || !store.is_untouched_empty();
+            let mut changed = !existed
+                || !store.is_untouched_empty()
+                || !store.approved.is_empty()
+                || !store.awaiting.is_empty();
             let mut migrated = if keep_all {
                 self.collect_legacy_meta_agent_configs(ws, mid)?
             } else {
@@ -1022,14 +1121,15 @@ impl LoroEngineHub {
                 let Some(agent_type) = key.get(1) else {
                     continue;
                 };
-                if managed_builtin_display_name(agent_type).is_none()
+                if auto_registered_builtin_display_name(agent_type).is_none()
                     || store.get("builtinAgentOptOut", agent_type).is_some()
                 {
                     continue;
                 }
                 let has_owner_config = store.rows.iter().any(|r| {
                     r["key"][0] == "agentConfig"
-                        && managed_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
+                        && auto_registered_builtin_agent_type(&r["value"])
+                            == Some(agent_type.as_str())
                 });
                 if !has_owner_config {
                     store.put("builtinAgentOptOut", agent_type, row);
@@ -1040,9 +1140,9 @@ impl LoroEngineHub {
             if changed {
                 store.persist(file)?;
             }
-            self.publish_agent_store_to_flock(ws, room, mid, store)?;
+            return self.publish_agent_store_to_flock(ws, room, mid, store);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn control_agents_with_capabilities(
@@ -1054,22 +1154,20 @@ impl LoroEngineHub {
         if !self.can_use_agent_store(ws) {
             return Err(unavailable());
         }
-        let keep_all = self.is_ordinary_workspace(ws);
         let mid = &self.machine_id().0;
-        let file = self.owner_path(ws)?;
         let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
-        let mut stores = self.agents.lock();
+        let (file, mut stores) = self.lock_agent_store(ws)?;
         // The job probe runs on workspace attach. A store it created before the
         // first Machine Flock sync would record an empty migration and hide every
         // config that the sync then delivers.
         if op["action"] == "_jobs"
             && !stores.contains_key(ws)
             && !self.is_remote_room_bootstrapped(ws, &room)
-            && !file.try_exists().map_err(|_| unavailable())?
+            && !file.path.try_exists().map_err(|_| unavailable())?
         {
             return Ok(json!([]));
         }
-        self.load_and_migrate_store(&mut stores, ws, mid, &file, &room, keep_all)?;
+        self.load_and_migrate_store(&mut stores, ws, mid, &file, &room)?;
         let store = stores.get_mut(ws).ok_or_else(unavailable)?;
         let now = op["_now"].as_u64().unwrap_or(0);
         let result = match op["action"].as_str() {
@@ -1124,7 +1222,8 @@ impl LoroEngineHub {
                         let Some(id) = entry["id"].as_str().filter(|s| !s.trim().is_empty()) else {
                             continue;
                         };
-                        let Some(display_name) = managed_builtin_display_name(cli_type) else {
+                        let Some(display_name) = auto_registered_builtin_display_name(cli_type)
+                        else {
                             continue;
                         };
                         if next.get("builtinAgentOptOut", cli_type).is_some() {
@@ -1245,13 +1344,20 @@ impl LoroEngineHub {
         mid: &str,
         store: &AgentStore,
     ) -> PortResult<bool> {
-        if !store.migrated {
+        // Before first sync completes, an untouched store must not touch the shared
+        // Machine Flock; explicit local mutations publish additively without pruning.
+        if !store.migrated
+            && store.rows.is_empty()
+            && store.pending_review.is_empty()
+            && store.deleted.is_empty()
+        {
             return Ok(false);
         }
-        // In an encrypted workspace a shared row this machine does not know is never usable, so
-        // it is removed. An ordinary workspace keeps it: a store that once missed the first sync
-        // must not erase the synced Agents it failed to import.
-        let prune_unknown = !self.is_ordinary_workspace(ws);
+        // After migration in an encrypted workspace, a shared row this machine does not know is
+        // never usable and is removed. Before migration finishes, or in an ordinary workspace,
+        // unknown shared rows are kept so synced Agents that have not been imported yet are not
+        // erased.
+        let prune_unknown = store.migrated && store.encrypted_owner.is_some();
         let mut changed = false;
         for family in ["agentConfig", "providerSetup"] {
             let mut desired = Rows::new();
@@ -1318,7 +1424,13 @@ impl LoroEngineHub {
                     self.flock_put(ws, room, &["builtinAgentOptOut", agent_type], &v)?;
                     changed = true;
                 }
-                None => {
+                None if store.migrated
+                    || store.rows.iter().any(|r| {
+                        r["key"][0] == "agentConfig"
+                            && auto_registered_builtin_agent_type(&r["value"])
+                                == Some(agent_type.as_str())
+                    }) =>
+                {
                     self.flock_delete(ws, room, &["builtinAgentOptOut", agent_type])?;
                     changed = true;
                 }
@@ -1477,7 +1589,7 @@ mod republish_tests {
         assert_eq!(pre["ok"], true);
         assert_eq!(pre["configs"], json!([]));
         assert!(
-            !hub.owner_path(&ws).expect("owner path").exists(),
+            !hub.owner_file(&ws).expect("owner file").path.exists(),
             "list before first sync must not persist an empty migrated store"
         );
 
@@ -1645,7 +1757,7 @@ mod republish_tests {
                 "local-only workspace {ws_id} must migrate immediately without remote sync: {listed}"
             );
             assert!(
-                hub.owner_path(&ws).expect("owner path").exists(),
+                hub.owner_file(&ws).expect("owner file").path.exists(),
                 "local-only workspace {ws_id} should persist migrated store immediately"
             );
         }
@@ -1710,24 +1822,16 @@ mod republish_tests {
     }
 
     fn write_empty_migrated_store(hub: &LoroEngineHub, ws: &WorkspaceId) -> PathBuf {
-        let path = hub.owner_path(ws).expect("owner path");
-        fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
-        fs::write(
-            &path,
-            serde_json::to_vec(&json!({
-                "version": 1,
-                "migrated": true,
-                "sequence": 0,
-                "rows": [],
-                "revisions": {},
-                "deleted": [],
-                "pendingReview": [],
-                "operations": []
-            }))
-            .expect("json"),
-        )
+        let file = hub.owner_file(ws).expect("owner file");
+        AgentStore {
+            version: 1,
+            migrated: true,
+            encrypted_owner: file.encrypted_owner.clone(),
+            ..AgentStore::default()
+        }
+        .persist(&file)
         .expect("write empty migrated store");
-        path
+        file.path
     }
 
     #[test]
@@ -1817,7 +1921,7 @@ mod republish_tests {
                 )
                 .expect("delete");
             assert_eq!(deleted["ok"], true);
-            hub.owner_path(&ws).expect("owner path")
+            hub.owner_file(&ws).expect("owner file").path
         };
 
         // Reopen with a stale synced row present alongside another config.
@@ -1843,6 +1947,40 @@ mod republish_tests {
                     .iter()
                     .any(|v| v == "cfg-only")
         );
+    }
+
+    #[test]
+    fn encrypted_store_rejects_a_misplaced_file_without_overwriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mid = MachineId("same-host".into());
+        let ws = WorkspaceId("encrypted".into());
+        let hub = LoroEngineHub::open_dir(dir.path(), mid).unwrap();
+        hub.configure_workspace_e2ee(&ws, [1; 32], [2; 32], &[])
+            .unwrap();
+        let path = write_empty_migrated_store(&hub, &ws);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        let mut contents: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        contents["encryptedOwner"] = json!("another-owner");
+        let bytes = serde_json::to_vec(&contents).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        hub.mark_remote_room_bootstrapped(&ws, &RoomKey::flock("encrypted:mf:same-host"));
+        assert!(hub.control_agents(&ws, json!({"action":"list"})).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

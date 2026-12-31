@@ -1,5 +1,15 @@
-import { describe, expect, it } from 'vitest';
-import { resolveCornerSlotPlacement } from '../src/components/chat/use-landing-corner-slot';
+// @vitest-environment jsdom
+import { act, createElement, useRef } from 'react';
+import { createRoot } from 'react-dom/client';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  resolveCornerSlotPlacement,
+  useLandingCornerSlotPlacement,
+} from '../src/components/chat/use-landing-corner-slot';
+
+(
+  globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
 
 /**
  * Geometry mirrored from the real landing at common pane shapes: a 296×156
@@ -32,7 +42,12 @@ describe('resolveCornerSlotPlacement', () => {
   });
 
   it('never lands on the composer when lifted — bottom edge clears its top edge', () => {
-    for (const [w, h] of [[1050, 800], [1152, 800], [1280, 633], [1400, 700]] as const) {
+    for (const [w, h] of [
+      [1050, 800],
+      [1152, 800],
+      [1280, 633],
+      [1400, 700],
+    ] as const) {
       const g = geometry(w, h);
       const placement = resolveCornerSlotPlacement(g);
       if (placement.mode !== 'lifted') continue;
@@ -54,5 +69,57 @@ describe('resolveCornerSlotPlacement', () => {
     expect(resolveCornerSlotPlacement({ ...g, card: { width: 0, height: 156 } })).toEqual({
       mode: 'hidden',
     });
+  });
+});
+describe('useLandingCornerSlotPlacement', () => {
+  it('shows a card that arrives after the pane was measured without one', () => {
+    const observed = new Map<Element, () => void>();
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(private readonly notify: () => void) {}
+        observe = (element: Element) => observed.set(element, this.notify);
+        disconnect = () => observed.clear();
+      }
+    );
+    vi.stubGlobal('requestAnimationFrame', (run: () => void) => (run(), 0));
+    const host = document.createElement('div');
+    const rects: Record<string, DOMRect> = {
+      screen: new DOMRect(0, 0, 1152, 800),
+      composer: new DOMRect(192, 660, 768, 140),
+      slot: new DOMRect(1136, 784, 0, 0),
+    };
+    const place = (name: string) => (element: HTMLElement | null) => {
+      if (element) element.getBoundingClientRect = () => rects[name]!;
+    };
+    function Landing() {
+      const screen = useRef<HTMLDivElement | null>(null);
+      const placement = useLandingCornerSlotPlacement(screen);
+      return createElement(
+        'div',
+        {
+          ref: (node: HTMLDivElement | null) => (
+            place('screen')(node),
+            void (screen.current = node)
+          ),
+        },
+        createElement('div', { 'data-lody-composer-box': '', ref: place('composer') }),
+        createElement(
+          'div',
+          { 'data-testid': 'chat-landing-corner-slot', ref: place('slot') },
+          placement.mode
+        )
+      );
+    }
+    const root = createRoot(host);
+    act(() => root.render(createElement(Landing)));
+    const slot = host.querySelector('[data-testid="chat-landing-corner-slot"]')!;
+    expect(slot.textContent).toBe('hidden');
+
+    rects.slot = new DOMRect(840, 628, 296, 156);
+    act(() => observed.get(slot)?.());
+    expect(slot.textContent).toBe('lifted');
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
   });
 });

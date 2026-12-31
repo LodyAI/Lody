@@ -11,12 +11,10 @@ import type * as acp from '@agentclientprotocol/sdk/unstable';
 import {
   sanitizeGoalObjective,
   trustsUntaggedAcpSessionTitle,
-  type AcpSessionNotification,
   type AgentConfigCliType,
   type SessionGoalAction,
   type SessionGoalContent,
 } from '@lody/shared';
-import { createAntigravityQuotaReader, isAntigravityRegistryAgent } from '../../antigravity-quota';
 import {
   asAgentWireSessionId,
   readLodyExtensionMeta,
@@ -60,6 +58,12 @@ const VersionOneSchema = z.object({ version: z.literal(1) });
 const GoalActionSchema = z.enum(['set', 'pause', 'resume', 'clear']);
 const EmptyStrictObjectSchema = z.object({}).strict();
 
+export const LodySteeringCapabilitySchema = VersionOneSchema.extend({
+  transport: z.enum(['request', 'prompt']),
+  upstreamTurn: z.enum(['same', 'handoff']),
+  configPolicy: z.enum(['active', 'apply']),
+});
+
 const LodyCapabilitiesSchema = z
   .object({
     sessionTitle: VersionOneSchema.optional().catch(undefined),
@@ -67,11 +71,7 @@ const LodyCapabilitiesSchema = z
     usage: VersionOneSchema.optional(),
     rateLimits: VersionOneSchema.extend({ query: z.literal(true).optional() }).optional(),
     forkAtTurn: VersionOneSchema.optional(),
-    steering: VersionOneSchema.extend({
-      transport: z.enum(['request', 'prompt']),
-      upstreamTurn: z.enum(['same', 'handoff']),
-      configPolicy: z.enum(['active', 'apply']),
-    }).optional(),
+    steering: LodySteeringCapabilitySchema.optional().catch(undefined),
     tasks: VersionOneSchema.extend({
       background: z.literal(true).optional(),
       scheduled: z.literal(true).optional(),
@@ -213,6 +213,15 @@ export type LodyExtensionEvent =
       readonly event: Extract<DomainActivityChangedEvent, { readonly authority: 'advisory' }>;
     }
   | { readonly type: 'promptSuggestion'; readonly update: LodyPromptSuggestion };
+
+export function parseLodySteeringCapability(
+  meta: Record<string, unknown> | null | undefined
+): NonNullable<LodyExtensionCapabilities['steering']> | null {
+  const raw = readLodyExtensionMeta(meta ?? undefined, 'steering', 'steering');
+  if (raw === undefined) return null;
+  const parsed = LodySteeringCapabilitySchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
 
 export function parseLodyExtensionCapabilities(
   meta: Record<string, unknown> | null | undefined
@@ -575,40 +584,14 @@ export const initializeAndQueryAcpRateLimits = (
   options?: {
     readonly versionCache?: ProtocolVersionCacheStore;
     readonly cacheKey?: ProtocolVersionCacheKey;
-    readonly agent?: { cliType: AgentConfigCliType; agentType: string; workdir: string };
   }
-): Promise<RateLimitsSnapshot> => {
-  const antigravity = createAntigravityQuotaReader();
-  return withStandaloneNegotiatedConnection(
+): Promise<RateLimitsSnapshot> =>
+  withStandaloneNegotiatedConnection(
     stream,
     'lody-rate-limits-probe',
     async (handshake) => {
       const capabilities = parseLodyExtensionCapabilities(getHandshakeCapabilitiesMeta(handshake));
       if (capabilities.rateLimits?.query !== true) {
-        if (
-          handshake.protocolVersion === 1 &&
-          options?.agent &&
-          isAntigravityRegistryAgent(options.agent) &&
-          handshake.initResponse.agentInfo?.name === 'antigravity-acp'
-        ) {
-          const conn = handshake.connection;
-          return await antigravity.read(
-            {
-              newSession: (params) => conn.newSession(params),
-              prompt: (params) => conn.prompt(params),
-              deleteSession: (params) => conn.deleteSession(params),
-              closed: new Promise<void>((resolve) => {
-                if (conn.signal.aborted) resolve();
-                else conn.signal.addEventListener('abort', () => resolve(), { once: true });
-              }),
-            },
-            options.agent.workdir,
-            {
-              deleteSession:
-                handshake.initResponse.agentCapabilities?.sessionCapabilities?.delete != null,
-            }
-          );
-        }
         throw new Error('Rate-limit query unsupported');
       }
       return await queryRateLimitsViaWire(handshake.connection);
@@ -617,11 +600,5 @@ export const initializeAndQueryAcpRateLimits = (
       signal,
       versionCache: options?.versionCache,
       cacheKey: options?.cacheKey,
-      v1Callbacks: {
-        sessionUpdate: async (params) => {
-          await antigravity.update(params as unknown as AcpSessionNotification);
-        },
-      },
     }
   );
-};

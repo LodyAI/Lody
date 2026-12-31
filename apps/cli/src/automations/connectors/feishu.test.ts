@@ -1,22 +1,20 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import type { BotConnectionConfig } from '@lody/shared';
-import { FeishuApiClient } from './feishu-api';
+import { FeishuApiClient } from './plugins/feishu/api';
 import {
   buildFeishuCardJson2Payloads,
-  extractFeishuMessageImages,
   extractFeishuReadableMessageText,
   hasFeishuMarkdownFormatting,
-  sniffAllowedSessionImage,
   splitFeishuMarkdownChunks,
   splitFeishuTextChunks,
-} from './feishu-format';
-import { FeishuWsClient, type FeishuWsSocketLike } from './feishu-ws';
+} from './plugins/feishu/format';
+import { FeishuWsClient, type FeishuWsSocketLike } from './plugins/feishu/ws';
 import {
   createFeishuConnectorPlugin,
   parseFeishuCardActionEvent,
   parseFeishuInboundMessage,
-} from './feishu';
+} from './plugins/feishu';
 import {
   decodePbbp2Frame,
   encodePbbp2Frame,
@@ -24,8 +22,9 @@ import {
   Pbbp2FrameType,
   Pbbp2HeaderKey,
   Pbbp2MessageType,
-} from './feishu-proto';
-import { ConnectorMediaError, type ConnectorHostContext } from './types';
+} from './plugins/feishu/proto';
+import { createDeferred } from './connector-test-harness.test-support';
+import type { ConnectorHostContext } from './types';
 
 const DEFAULT_NOW = 1_700_000_000_000;
 const DEFAULT_APP_ID = 'cli_a1b2c3d4e5f60001';
@@ -33,14 +32,6 @@ const WS_ENDPOINT_URL = 'https://open.feishu.cn/callback/ws/endpoint';
 
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status });
-
-function createDeferred<T = void>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
 
 function makeFeishuConfig(
   overrides: {
@@ -89,7 +80,10 @@ function makeApiFetch(
     tokenPrefix?: string;
     staticToken?: string;
     onMessage?: (body: Record<string, unknown>, url: string) => Response | undefined;
-    handle?: (url: string, init?: RequestInit) => Response | undefined;
+    handle?: (
+      url: string,
+      init?: RequestInit
+    ) => Response | Promise<Response | undefined> | undefined;
     fallbackStatus?: number;
   } = {}
 ) {
@@ -120,7 +114,7 @@ function makeApiFetch(
       return jsonResponse({ code: 0, msg: 'ok', tenant_access_token: token, expire: 7200 });
     }
 
-    const custom = options.handle?.(url, init);
+    const custom = await options.handle?.(url, init);
     if (custom) return custom;
 
     if (url.includes('/reactions')) {
@@ -298,8 +292,8 @@ describe('FeishuApiClient & text chunking', () => {
     expect(await api.getBotInfo()).toEqual({ appName: 'Chief', openId: 'ou_bot_chief_1' });
     expect(mock.getTokenCalls()).toBe(2);
 
-    const replyRes = await api.replyMessage({
-      messageId: 'om_in_1',
+    const replyRes = await api.send({
+      target: { kind: 'reply', chatId: '', messageId: 'om_in_1' },
       text: '已收到，正在处理 PR #42。',
       idempotencyKey: 'out:conn-1:assistant:t1',
     });
@@ -444,35 +438,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     await closeDone;
   });
 
-  it('skips redundant blocking bot/v3/info calls in startConnection when knownRemoteBot is provided', async () => {
-    const mock = makeApiFetch({
-      wsEndpoint: { url: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=1' },
-      fallbackStatus: 500,
-    });
-
-    const plugin = createFeishuConnectorPlugin({
-      createWebSocket: () => {
-        const sock = new FakeWsSocket();
-        queueMicrotask(() => sock.simulateOpen());
-        return sock;
-      },
-    });
-    const handle = await plugin.startConnection!({
-      connectionId: 'conn_fast',
-      config: makeFeishuConfig(),
-      secrets: { appSecret: 'sec_fast' },
-      knownRemoteBot: { name: 'Lody', id: 'ou_bot_lody' },
-      ctx: makePluginCtx(mock.fetchImpl),
-      onInput: async () => {},
-    });
-
-    expect(handle.remoteBotName).toBe('Lody');
-    expect(handle.remoteBotId).toBe('ou_bot_lody');
-    expect(mock.requestedUrls.some((u) => u.includes('/bot/v3/info'))).toBe(false);
-    expect(mock.requestedUrls.some((u) => u.includes('/tenant_access_token/'))).toBe(false);
-    await handle.dispose();
-  });
-
   it('maps every @mention in the same group to one shared group conversation key and separates distinct groups', () => {
     const groupConfig = makeFeishuConfig({ channel: { enableGroupAt: true } });
 
@@ -539,7 +504,9 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       }),
     });
     expect(topicMsg?.ref.conversationKey).toBe('group:tenant_1:oc_group_eng');
-    expect(topicMsg?.ref.threadId).toBe('omt_release_42');
+    expect(topicMsg?.ref.chatType === 'group' ? topicMsg.ref.threadId : undefined).toBe(
+      'omt_release_42'
+    );
     expect(topicMsg?.ref.parentMessageId).toBe('om_quoted_orig');
     expect(topicMsg?.ref.rootMessageId).toBe('om_quoted_root');
 
@@ -675,15 +642,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     expect(await api.getMessage('om_quoted_denied')).toBeUndefined();
     expect(mock.requestedUrls.filter((u) => u.includes('om_quoted_denied'))).toHaveLength(2);
 
-    const chats = await api.listChats();
-    expect(chats).toEqual([
-      { chatId: 'oc_eng', title: '研发群' },
-      { chatId: 'oc_ops', title: '告警群' },
-    ]);
-    expect(await api.listChats()).toEqual(chats);
-    expect(mock.requestedUrls.filter((u) => u.includes('/open-apis/im/v1/chats?'))).toHaveLength(1);
-    expect(await api.getChatName('oc_eng')).toBe('研发群');
-
     expect(
       extractFeishuReadableMessageText({
         messageType: 'file',
@@ -715,8 +673,8 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     const api = makeApiClient(mock.fetchImpl, { appId: 'cli_card_test', appSecret: 'secret-card' });
 
     expect(hasFeishuMarkdownFormatting('已收到，正在处理 PR #42。')).toBe(false);
-    await api.replyMessage({
-      messageId: 'om_in_plain',
+    await api.send({
+      target: { kind: 'reply', chatId: '', messageId: 'om_in_plain' },
       text: '已收到，正在处理 PR #42。',
       idempotencyKey: 'plain-1',
     });
@@ -731,10 +689,9 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       '```',
     ].join('\n');
     expect(hasFeishuMarkdownFormatting(mdReply)).toBe(true);
-    await api.replyMessage({
-      messageId: 'om_in_md',
+    await api.send({
+      target: { kind: 'reply', chatId: '', messageId: 'om_in_md', replyInThread: true },
       text: mdReply,
-      replyInThread: true,
       idempotencyKey: 'md-1',
     });
     expect(mock.sentRequests[1]?.body.msg_type).toBe('interactive');
@@ -752,8 +709,8 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       { tag: 'markdown', content: mdReply },
     ]);
 
-    await api.sendMessage({
-      chatId: 'oc_eng_alerts',
+    await api.send({
+      target: { kind: 'chat', chatId: 'oc_eng_alerts' },
       text: 'fallback plain text',
       card: {
         title: 'GitHub · acme/app',
@@ -814,8 +771,8 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
 
     rejectNextInteractiveWithCode = 230099;
     const beforeFallbackCount = mock.sentRequests.length;
-    await api.sendMessage({
-      chatId: 'oc_eng_alerts',
+    await api.send({
+      target: { kind: 'chat', chatId: 'oc_eng_alerts' },
       text: '**Bold fallback text**',
       idempotencyKey: 'fallback-case',
     });
@@ -828,8 +785,8 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     rejectNextInteractiveWithCode = 230011;
     const beforeNonRecoverableCount = mock.sentRequests.length;
     await expect(
-      api.replyMessage({
-        messageId: 'om_deleted',
+      api.send({
+        target: { kind: 'reply', chatId: '', messageId: 'om_deleted' },
         text: '**Should not retry on deleted message**',
         idempotencyKey: 'deleted-case',
       })
@@ -1136,306 +1093,5 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it('parses inbound pure image and rich-text post messages with images and strips bot mentions', () => {
-    const dmConfig = makeFeishuConfig({ channel: { enableDm: true, enableGroupAt: true } });
-
-    const pureImage = parseFeishuInboundMessage({
-      connectionId: 'conn_img',
-      config: dmConfig,
-      remoteBotOpenId: 'ou_bot',
-      envelope: {
-        header: { event_id: 'evt_img_1', event_type: 'im.message.receive_v1', tenant_key: 't1' },
-        event: {
-          sender: { sender_type: 'user', sender_id: { open_id: 'ou_user_1' } },
-          message: {
-            message_id: 'om_img_1',
-            chat_id: 'oc_dm_1',
-            chat_type: 'p2p',
-            message_type: 'image',
-            content: JSON.stringify({ image_key: 'img_v3_pure_1' }),
-          },
-        },
-      },
-      now: () => DEFAULT_NOW,
-    });
-    expect(pureImage).toMatchObject({
-      messageType: 'image',
-      text: '',
-      images: [{ imageKey: 'img_v3_pure_1', messageId: 'om_img_1' }],
-    });
-
-    const groupPost = parseFeishuInboundMessage({
-      connectionId: 'conn_img',
-      config: dmConfig,
-      remoteBotOpenId: 'ou_bot',
-      envelope: {
-        header: { event_id: 'evt_post_1', event_type: 'im.message.receive_v1', tenant_key: 't1' },
-        event: {
-          sender: { sender_type: 'user', sender_id: { open_id: 'ou_user_1' } },
-          message: {
-            message_id: 'om_post_1',
-            chat_id: 'oc_group_1',
-            chat_type: 'group',
-            message_type: 'post',
-            mentions: [
-              { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Lody' },
-              { key: '@_user_2', id: { open_id: 'ou_alice' }, name: 'Alice' },
-            ],
-            content: JSON.stringify({
-              title: '报错截图',
-              content: [
-                [
-                  { tag: 'at', user_id: 'ou_bot', user_name: 'Lody' },
-                  { tag: 'text', text: ' 看看 ' },
-                  { tag: 'at', user_id: 'ou_alice', user_name: 'Alice' },
-                  { tag: 'text', text: ' 发的这两张图' },
-                ],
-                [
-                  { tag: 'img', image_key: 'img_v3_a' },
-                  { tag: 'img', image_key: 'img_v3_b' },
-                  { tag: 'img', image_key: 'img_v3_a' },
-                ],
-              ],
-            }),
-          },
-        },
-      },
-      now: () => DEFAULT_NOW,
-    });
-    expect(groupPost).toMatchObject({
-      messageType: 'post',
-      mentionedBot: true,
-      text: '报错截图\n看看 @Alice 发的这两张图',
-      images: [
-        { imageKey: 'img_v3_a', messageId: 'om_post_1' },
-        { imageKey: 'img_v3_b', messageId: 'om_post_1' },
-      ],
-    });
-
-    // Locale-wrapped post payload (as returned by Feishu getMessage API)
-    const localeImages = extractFeishuMessageImages({
-      messageId: 'om_quoted_post',
-      messageType: 'post',
-      rawContent: JSON.stringify({
-        zh_cn: {
-          title: '发布检查',
-          content: [[{ tag: 'img', image_key: 'img_v3_locale' }]],
-        },
-      }),
-    });
-    expect(localeImages).toEqual([{ imageKey: 'img_v3_locale', messageId: 'om_quoted_post' }]);
-  });
-
-  it('sniffs PNG/JPEG/WebP/GIF magic bytes and rejects unsupported binary payloads', () => {
-    const png = Buffer.from(
-      '89504e470d0a1a0a0000000d4948445200000010000000080806000000000000',
-      'hex'
-    );
-    expect(sniffAllowedSessionImage(png)).toEqual({
-      mimeType: 'image/png',
-      width: 16,
-      height: 8,
-    });
-
-    const gif = Buffer.from([
-      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x20, 0x00, 0x10, 0x00, 0x00, 0x00,
-    ]);
-    expect(sniffAllowedSessionImage(gif)).toEqual({
-      mimeType: 'image/gif',
-      width: 32,
-      height: 16,
-    });
-
-    const jpeg = Buffer.from([
-      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x30, 0x00, 0x40, 0x03,
-    ]);
-    expect(sniffAllowedSessionImage(jpeg)).toEqual({
-      mimeType: 'image/jpeg',
-      width: 64,
-      height: 48,
-    });
-
-    const bmp = Buffer.from([0x42, 0x4d, 0x00, 0x00, 0x00, 0x00]);
-    expect(sniffAllowedSessionImage(bmp)).toBeNull();
-  });
-
-  it('downloads message images with token refresh, size cap, format check, and permission classification', async () => {
-    const png = Buffer.from(
-      '89504e470d0a1a0a0000000d4948445200000004000000020806000000000000',
-      'hex'
-    );
-    let resourceAttempt = 0;
-    const { fetchImpl } = makeApiFetch({
-      handle: (url) => {
-        if (url.includes('/resources/img_ok?type=image')) {
-          resourceAttempt += 1;
-          if (resourceAttempt === 1) {
-            return new Response(JSON.stringify({ code: 99991663, msg: 'token expired' }), {
-              status: 401,
-              headers: { 'content-type': 'application/json' },
-            });
-          }
-          return new Response(png, {
-            status: 200,
-            headers: {
-              'content-type': 'application/octet-stream',
-              'content-disposition': 'attachment; filename="shot.png"',
-            },
-          });
-        }
-        if (url.includes('/resources/img_denied?type=image')) {
-          return new Response(
-            JSON.stringify({ code: 99991672, msg: 'no permission im:resource' }),
-            {
-              status: 403,
-              headers: { 'content-type': 'application/json' },
-            }
-          );
-        }
-        if (url.includes('/resources/img_big?type=image')) {
-          return new Response(Buffer.alloc(1024), {
-            status: 200,
-            headers: { 'content-type': 'image/png', 'content-length': '1024' },
-          });
-        }
-        if (url.includes('/resources/img_bad?type=image')) {
-          return new Response(Buffer.from('not-an-image'), {
-            status: 200,
-            headers: { 'content-type': 'application/octet-stream' },
-          });
-        }
-        if (url.includes('/open-apis/im/v1/messages/om_quoted_img?user_id_type=open_id')) {
-          return jsonResponse({
-            code: 0,
-            data: {
-              items: [
-                {
-                  message_id: 'om_quoted_img',
-                  msg_type: 'image',
-                  body: { content: JSON.stringify({ image_key: 'img_from_quote' }) },
-                  sender: { id: 'ou_colleague', sender_type: 'user' },
-                },
-              ],
-            },
-          });
-        }
-        return undefined;
-      },
-    });
-
-    const api = new FeishuApiClient({
-      appId: DEFAULT_APP_ID,
-      appSecret: 'sec_img',
-      fetchImpl,
-      now: () => DEFAULT_NOW,
-    });
-
-    const downloaded = await api.downloadMessageImage({
-      messageId: 'om_1',
-      imageKey: 'img_ok',
-    });
-    expect(resourceAttempt).toBe(2);
-    expect(downloaded).toEqual({
-      bytes: png,
-      mimeType: 'image/png',
-      fileName: 'shot.png',
-      width: 4,
-      height: 2,
-    });
-
-    await expect(
-      api.downloadMessageImage({ messageId: 'om_1', imageKey: 'img_denied' })
-    ).rejects.toSatisfy(
-      (err: unknown) => err instanceof ConnectorMediaError && err.code === 'permission_denied'
-    );
-
-    await expect(
-      api.downloadMessageImage({ messageId: 'om_1', imageKey: 'img_big', maxBytes: 128 })
-    ).rejects.toSatisfy(
-      (err: unknown) => err instanceof ConnectorMediaError && err.code === 'too_large'
-    );
-
-    await expect(
-      api.downloadMessageImage({ messageId: 'om_1', imageKey: 'img_bad' })
-    ).rejects.toSatisfy(
-      (err: unknown) => err instanceof ConnectorMediaError && err.code === 'unsupported_format'
-    );
-
-    const quoted = await api.getMessage('om_quoted_img');
-    expect(quoted).toMatchObject({
-      messageId: 'om_quoted_img',
-      messageType: 'image',
-      text: '[图片]',
-      images: [{ imageKey: 'img_from_quote', messageId: 'om_quoted_img' }],
-    });
-  });
-
-  it('uploads outbound images via multipart FormData with SHA-256 caching and sends msg_type=image', async () => {
-    const png = Buffer.from(
-      '89504e470d0a1a0a0000000d4948445200000004000000020806000000000000',
-      'hex'
-    );
-    let uploadCalls = 0;
-    let lastImageType: FormDataEntryValue | null = null;
-    const { fetchImpl, sentRequests } = makeApiFetch({
-      handle: (url, init) => {
-        if (url.endsWith('/open-apis/im/v1/images')) {
-          uploadCalls += 1;
-          const form = init?.body as FormData;
-          lastImageType = form.get('image_type');
-          return jsonResponse({
-            code: 0,
-            msg: 'ok',
-            data: { image_key: `img_uploaded_${uploadCalls}` },
-          });
-        }
-        return undefined;
-      },
-    });
-
-    const api = new FeishuApiClient({
-      appId: DEFAULT_APP_ID,
-      appSecret: 'sec_out',
-      fetchImpl,
-      now: () => DEFAULT_NOW,
-    });
-
-    const replyRes = await api.replyImage({
-      messageId: 'om_in_1',
-      bytes: png,
-      mimeType: 'image/png',
-      fileName: 'chart.png',
-      replyInThread: true,
-      idempotencyKey: 'out:img:1',
-    });
-    expect(replyRes.messageId).toBeDefined();
-    expect(uploadCalls).toBe(1);
-    expect(lastImageType).toBe('message');
-
-    // Identical bytes reuse cached image_key instead of uploading a second time.
-    await api.sendImage({
-      chatId: 'oc_chat_1',
-      bytes: png,
-      mimeType: 'image/png',
-      fileName: 'chart.png',
-      idempotencyKey: 'out:img:2',
-    });
-    expect(uploadCalls).toBe(1);
-
-    expect(sentRequests).toHaveLength(2);
-    expect(sentRequests[0]!.url).toContain('/open-apis/im/v1/messages/om_in_1/reply');
-    expect(sentRequests[0]!.body).toMatchObject({
-      msg_type: 'image',
-      content: JSON.stringify({ image_key: 'img_uploaded_1' }),
-      reply_in_thread: true,
-    });
-    expect(sentRequests[1]!.url).toContain('/open-apis/im/v1/messages?receive_id_type=chat_id');
-    expect(sentRequests[1]!.body).toMatchObject({
-      receive_id: 'oc_chat_1',
-      msg_type: 'image',
-      content: JSON.stringify({ image_key: 'img_uploaded_1' }),
-    });
   });
 });

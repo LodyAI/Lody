@@ -420,14 +420,19 @@ pub fn purge_deleted_rooms_for_db(
                 if deleted_roost >= policy.max_deleted_purges_per_pass {
                     continue;
                 }
-                let Some(session_id) = room_id.strip_prefix("session-") else {
+                let Some(session_id) = room_id
+                    .strip_prefix(&ws.0)
+                    .and_then(|rest| rest.strip_prefix(":sh:"))
+                    .filter(|id| !id.is_empty())
+                else {
                     continue;
                 };
-                if session_id.is_empty() || is_doc_active(&room_id) {
+                let session_doc_id = format!("session-{session_id}");
+                if is_doc_active(&session_doc_id) {
                     continue;
                 }
-                match dp.is_meta_doc_deleted(&ws, &room_id) {
-                    Ok(true) if !is_doc_active(&room_id) => {
+                match dp.is_meta_doc_deleted(&ws, &session_doc_id) {
+                    Ok(true) if !is_doc_active(&session_doc_id) => {
                         match dp.delete_room(
                             &ws,
                             &DataPlaneRoom::RoostStream {
@@ -788,14 +793,12 @@ mod tests {
     fn purges_deleted_doc_roost_and_code_collab_flock_rooms_via_engine_and_respects_guards() {
         use base64::Engine as _;
         use base64::engine::general_purpose::STANDARD;
-        use lody_engine::roost_transport::roost_session_room_key;
         use lody_engine::{LoroEngineHub, RepoEngineClient};
         use lody_ports::{
             DataPlaneDelta, EnginePort, MachineId, SessionId, SessionMetaSnapshot,
             SessionRunStatus, UserId,
         };
         use serde_json::json;
-        use std::collections::BTreeMap;
 
         let tmp = tempfile::tempdir().unwrap();
         let ws = WorkspaceId("ws-purge".to_string());
@@ -819,8 +822,8 @@ mod tests {
             .unwrap();
         };
         let create_roost = |sid: &str| {
-            let key = roost_session_room_key(sid).unwrap();
-            hub.ensure_room(&ws, &key, BTreeMap::new()).unwrap();
+            let turn = json!({ "id": "t", "role": "user" });
+            dp.roost_append_raw_entry(&ws, sid, &turn).unwrap();
         };
         let create_flock = |fid: &str| {
             dp.flock_put_batch(
@@ -981,8 +984,8 @@ mod tests {
         for gone in [
             (ROOM_KIND_LORO_DOC, "session-del-tomb"),
             (ROOM_KIND_LORO_DOC, "session-del-via-writer"),
-            (ROOM_KIND_ROOST_STREAM, "session-del-tomb"),
-            (ROOM_KIND_ROOST_STREAM, "session-del-via-writer"),
+            (ROOM_KIND_ROOST_STREAM, "ws-purge:sh:del-tomb"),
+            (ROOM_KIND_ROOST_STREAM, "ws-purge:sh:del-via-writer"),
             (ROOM_KIND_FLOCK, "ws-purge:fi:del-tomb"),
             (ROOM_KIND_FLOCK, "ws-purge:fis:del-tomb"),
         ] {
@@ -997,9 +1000,9 @@ mod tests {
             (ROOM_KIND_LORO_DOC, "session-archived"),
             (ROOM_KIND_LORO_DOC, "session-del-active"),
             (ROOM_KIND_LORO_DOC, "machine-m1"),
-            (ROOM_KIND_ROOST_STREAM, "session-absent-e"),
-            (ROOM_KIND_ROOST_STREAM, "session-archived"),
-            (ROOM_KIND_ROOST_STREAM, "session-del-active"),
+            (ROOM_KIND_ROOST_STREAM, "ws-purge:sh:absent-e"),
+            (ROOM_KIND_ROOST_STREAM, "ws-purge:sh:archived"),
+            (ROOM_KIND_ROOST_STREAM, "ws-purge:sh:del-active"),
             (ROOM_KIND_FLOCK, "ws-purge:fi:archived"),
             (ROOM_KIND_FLOCK, "other-ws:fi:del-tomb"),
         ] {

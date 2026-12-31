@@ -1,11 +1,10 @@
-import { randomUUID } from 'node:crypto';
 import {
-  SESSION_IMAGE_ALLOWED_MIME_TYPES,
+  SESSION_FILE_MAX_COUNT,
   SESSION_IMAGE_MAX_COUNT,
-  SessionStatusFactory,
-  createSessionBotMarker,
   getSessionRoomId,
   isLoroRepoDocDeleted,
+  isRecord,
+  normalizeBotProactiveCard,
   type BotId,
   type BotProactiveCardSpec,
   type BotWorkItemDoc,
@@ -16,16 +15,23 @@ import {
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
-import { SessionImagePayloadSchema } from '@lody/shared/message-schemas';
-import { resolveSessionBotIdFromRepo, upsertBotWorkItemInRepo } from '@/bot/bot-catalog';
+import { SessionFileBlockSchema, SessionImagePayloadSchema } from '@lody/shared/message-schemas';
+import {
+  isBotRuntimeAgentAllowed,
+  resolveSessionBotIdFromRepo,
+  upsertBotWorkItemInRepo,
+} from '@/bot/bot-catalog';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
+import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import type { OrchestrationConnection } from '@/orchestration/platform/database';
 import { createSessionBackend } from '@/session/session-backend';
+import { archiveSessionBestEffort, createBotSessionDoc } from '@/bot/bot-lifecycle';
+import { withKeyedLock } from '@/utils/keyed-lock';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import type {
-  BotOutboundImageRef,
+  ChannelAttachment,
   ConnectorAuthKind,
   ConnectorCredentialProvider,
   ConnectorHostContext,
@@ -33,62 +39,50 @@ import type {
   ResolvedConnectorCredential,
 } from './types';
 
-const OUTBOUND_IMAGE_FILE_MAX_BYTES = 10 * 1024 * 1024;
-const ALLOWED_IMAGE_MIME_SET = new Set<string>(SESSION_IMAGE_ALLOWED_MIME_TYPES);
-
-export function isDeliverableImageFile(file: SessionFilePayload): boolean {
-  return (
-    ALLOWED_IMAGE_MIME_SET.has(file.mimeType.trim().toLowerCase()) &&
-    file.sizeBytes > 0 &&
-    file.sizeBytes <= OUTBOUND_IMAGE_FILE_MAX_BYTES
-  );
-}
-
-export function collectBotMessageOutboundImages(args: {
-  readonly images?: readonly SessionImagePayload[];
-  readonly files?: readonly SessionFilePayload[];
-}): BotOutboundImageRef[] {
-  const result: BotOutboundImageRef[] = [];
-  const seen = new Set<string>();
-  for (const image of args.images ?? []) {
-    if (result.length >= SESSION_IMAGE_MAX_COUNT) break;
-    const key = `image:${image.imageId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push({ kind: 'image', payload: image });
-  }
-  for (const file of args.files ?? []) {
-    if (result.length >= SESSION_IMAGE_MAX_COUNT) break;
-    if (!isDeliverableImageFile(file)) continue;
-    const key = `file:${file.fileId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push({ kind: 'file', payload: file });
-  }
-  return result;
-}
-
 function parseSessionImageRecord(raw: unknown): SessionImagePayload | null {
   const parsed = SessionImagePayloadSchema.safeParse(raw);
   return parsed.success ? (parsed.data as SessionImagePayload) : null;
 }
 
-function parseSessionFileImageRecord(raw: unknown): SessionFilePayload | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const rec = raw as Record<string, unknown>;
-  if (
-    rec.type !== 'file' ||
-    typeof rec.fileId !== 'string' ||
-    !rec.fileId.trim() ||
-    typeof rec.fileName !== 'string' ||
-    !rec.fileName.trim() ||
-    typeof rec.mimeType !== 'string' ||
-    typeof rec.sizeBytes !== 'number'
-  ) {
-    return null;
+function parseSessionFileRecord(raw: unknown): SessionFilePayload | null {
+  const parsed = SessionFileBlockSchema.safeParse(raw);
+  if (!parsed.success || parsed.data.sizeBytes <= 0) return null;
+  return parsed.data as SessionFilePayload;
+}
+
+export function channelAttachmentKey(attachment: ChannelAttachment): string {
+  return attachment.kind === 'image'
+    ? `image:${attachment.payload.imageId}`
+    : `file:${attachment.payload.fileId}`;
+}
+
+/**
+ * Deduplicates and bounds outbound channel attachments (at most `SESSION_IMAGE_MAX_COUNT`
+ * image blocks and `SESSION_FILE_MAX_COUNT` file blocks), leaving provider-specific
+ * image-vs-file transport tiering (e.g. Feishu 10 MB image vs 30 MB file) to the provider.
+ */
+export function dedupeChannelAttachments(
+  attachments: readonly ChannelAttachment[]
+): ChannelAttachment[] {
+  const result: ChannelAttachment[] = [];
+  const seen = new Set<string>();
+  let imageCount = 0;
+  let fileCount = 0;
+  for (const attachment of attachments) {
+    if (attachment.kind === 'image') {
+      if (imageCount >= SESSION_IMAGE_MAX_COUNT) continue;
+    } else {
+      if (fileCount >= SESSION_FILE_MAX_COUNT) continue;
+      if (attachment.payload.sizeBytes <= 0) continue;
+    }
+    const key = channelAttachmentKey(attachment);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(attachment);
+    if (attachment.kind === 'image') imageCount += 1;
+    else fileCount += 1;
   }
-  const candidate = rec as unknown as SessionFilePayload;
-  return isDeliverableImageFile(candidate) ? candidate : null;
+  return result;
 }
 
 export type LifecycleState = 'idle' | 'running' | 'disposing' | 'disposed';
@@ -144,25 +138,7 @@ export class LifecycleController {
   }
 }
 
-export function withKeyedLock<T>(
-  locks: Map<string, Promise<void>>,
-  key: string,
-  task: () => Promise<T>
-): Promise<T> {
-  const prev = locks.get(key) ?? Promise.resolve();
-  const next = prev.catch(() => undefined).then(task);
-  const tail = next.then(
-    () => undefined,
-    () => undefined
-  );
-  locks.set(key, tail);
-  void tail.finally(() => {
-    if (locks.get(key) === tail) {
-      locks.delete(key);
-    }
-  });
-  return next;
-}
+export { archiveSessionBestEffort, withKeyedLock };
 
 export interface BotTurnOutcomeInput {
   readonly sessionId: SessionId;
@@ -173,22 +149,11 @@ export interface BotTurnOutcomeInput {
   readonly errorMessage?: string;
 }
 
-export interface ExtractedBotMessage {
+interface ExtractedBotMessage {
   readonly id: string;
   readonly body: string;
   readonly card?: BotProactiveCardSpec;
-  readonly images?: readonly BotOutboundImageRef[];
-}
-
-export interface ExtractedAssistantReply {
-  readonly body: string;
-  readonly card?: BotProactiveCardSpec;
-  /** Outbound images attached to `bot_message` bubbles or standalone assistant image items. */
-  readonly images: readonly BotOutboundImageRef[];
-  /** Individual `bot_message` bubbles emitted in this turn (used to skip bubbles already sent live mid-turn). */
-  readonly botMessages: readonly ExtractedBotMessage[];
-  /** True when the turn invoked `lody_session_create` or `lody_session_chat`. */
-  readonly dispatchedWork: boolean;
+  readonly attachments: readonly ChannelAttachment[];
 }
 
 export type ActivePrimaryBotSessionResult =
@@ -293,8 +258,32 @@ export async function resolveActivePrimaryBotSession(
   const meta = await readAliveSessionMeta(manager, primarySessionId);
   if (!meta) return { ok: false, reason: 'archived' };
   if (meta.collaborationStopped) return { ok: false, reason: 'stopped' };
-  if (!meta.cliType || !meta.agentType) return { ok: false, reason: 'missing_runtime' };
+  if (!meta.cliType || !meta.agentType || !isBotRuntimeAgentAllowed(meta)) {
+    return { ok: false, reason: 'missing_runtime' };
+  }
   return { ok: true, meta, cliType: meta.cliType, agentType: meta.agentType };
+}
+
+export function formatPrimarySessionUnavailableReason(
+  reason: 'archived' | 'stopped' | 'missing_runtime'
+): { readonly text: string; readonly suffix: string } {
+  switch (reason) {
+    case 'archived':
+      return {
+        text: '当前 Bot 主对话已归档，请先在 Lody 中开启对话。',
+        suffix: 'no-primary',
+      };
+    case 'stopped':
+      return {
+        text: '当前 Bot 已暂停执行，请在 Lody 中恢复后再试。',
+        suffix: 'stopped',
+      };
+    case 'missing_runtime':
+      return {
+        text: 'Bot 尚未配置可用的 Agent 运行时，请先在 Lody 中完成配置。',
+        suffix: 'no-agent',
+      };
+  }
 }
 
 export async function createHiddenBotContextSession(args: {
@@ -310,52 +299,25 @@ export async function createHiddenBotContextSession(args: {
 }): Promise<{ sessionId: SessionId; meta: SessionMeta }> {
   const { manager, machineId, ownerUserId, primaryMeta, botId, contextKind, contextKey, now } =
     args;
-  const sessionId = randomUUID() as SessionId;
-  const meta: SessionMeta = {
-    id: sessionId,
+  return await createBotSessionDoc({
+    manager,
     machineId,
-    createdAt: new Date(now).toISOString(),
-    userId: ownerUserId || primaryMeta.userId,
-    status: SessionStatusFactory.idle(),
-    isArchived: false,
-    title: args.title.slice(0, 140),
-    titleSource: 'user',
+    ownerUserId: ownerUserId || primaryMeta.userId || '',
+    botId,
+    title: args.title,
+    now,
     cliType: primaryMeta.cliType,
     agentType: primaryMeta.agentType,
-    ...(primaryMeta.agentConfigId ? { agentConfigId: primaryMeta.agentConfigId } : {}),
-    ...(primaryMeta.historyBackend ? { historyBackend: primaryMeta.historyBackend } : {}),
-    ...(primaryMeta.project ? { project: primaryMeta.project } : {}),
-    ...(primaryMeta.repoFullName ? { repoFullName: primaryMeta.repoFullName } : {}),
-    ...(primaryMeta.baseBranch ? { baseBranch: primaryMeta.baseBranch } : {}),
-    unreadMessageAt: null,
-    bot: createSessionBotMarker({
-      ...(botId ? { botId } : {}),
-      contextKind,
-      contextKey,
-    }),
-  };
-
-  await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), meta);
-  await manager.getOrCreateSessionDoc(sessionId);
-  return { sessionId, meta };
-}
-
-export async function archiveSessionBestEffort(
-  manager: LoroDocumentManager,
-  sessionId: SessionId | null | undefined,
-  logger?: Logger,
-  tag?: string
-): Promise<void> {
-  if (!sessionId) return;
-  try {
-    const meta = await readAliveSessionMeta(manager, sessionId);
-    if (!meta) return;
-    await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), { isArchived: true });
-  } catch (error) {
-    logger?.debug(
-      `[${tag ?? 'bot-connectors'}] Failed to archive session ${sessionId}: ${formatErrorMessage(error)}`
-    );
-  }
+    fallbackAgentConfigId: primaryMeta.agentConfigId,
+    contextKind,
+    contextKey,
+    extraMeta: {
+      ...(primaryMeta.historyBackend ? { historyBackend: primaryMeta.historyBackend } : {}),
+      ...(primaryMeta.project ? { project: primaryMeta.project } : {}),
+      ...(primaryMeta.repoFullName ? { repoFullName: primaryMeta.repoFullName } : {}),
+      ...(primaryMeta.baseBranch ? { baseBranch: primaryMeta.baseBranch } : {}),
+    },
+  });
 }
 
 export async function upsertBotWorkItemBestEffort(args: {
@@ -435,129 +397,50 @@ export function createConnectorHostContext(args: {
   };
 }
 
-const EMPTY_ASSISTANT_REPLY: ExtractedAssistantReply = {
-  body: '',
-  images: [],
-  botMessages: [],
-  dispatchedWork: false,
-};
-
-export async function extractAssistantTurnOutcome(
+/** An empty list is a silent turn. An unavailable assistant entry is a read failure. */
+export async function readBotMessages(
   manager: LoroDocumentManager,
   contextSessionId: SessionId,
   assistantTurnId: string
-): Promise<ExtractedAssistantReply> {
+): Promise<readonly ExtractedBotMessage[] | undefined> {
   try {
     const record = await manager.repo.getDocMeta(getSessionRoomId(contextSessionId));
     const meta = record?.meta as SessionMeta | undefined;
     const doc = await manager.getOrCreateSessionDoc(contextSessionId);
     const backend = await createSessionBackend(doc, meta);
     const read = await backend.readTurn(assistantTurnId);
-    if (read.state !== 'ready') return EMPTY_ASSISTANT_REPLY;
+    if (read.state !== 'ready' || read.turn.role !== 'assistant') return undefined;
 
-    const botBodies: string[] = [];
-    const botImages: BotOutboundImageRef[] = [];
-    const botImageKeys = new Set<string>();
-    const botMessages: ExtractedBotMessage[] = [];
-    const fallbackTexts: string[] = [];
-    const fallbackImages: BotOutboundImageRef[] = [];
-    const fallbackImageKeys = new Set<string>();
-    let card: BotProactiveCardSpec | undefined;
-    let dispatchedWork = false;
-
-    const pushUniqueImage = (
-      target: BotOutboundImageRef[],
-      seen: Set<string>,
-      ref: BotOutboundImageRef
-    ) => {
-      if (target.length >= SESSION_IMAGE_MAX_COUNT) return;
-      const key =
-        ref.kind === 'image' ? `image:${ref.payload.imageId}` : `file:${ref.payload.fileId}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      target.push(ref);
-    };
-
+    const messages: ExtractedBotMessage[] = [];
     for (const item of read.turn.items ?? []) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      if (rec.type === 'bot_message') {
-        const itemId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
-        const itemBody = typeof rec.body === 'string' ? rec.body.trim() : '';
-        if (itemBody) botBodies.push(itemBody);
-        let itemCard: BotProactiveCardSpec | undefined;
-        if (rec.card && typeof rec.card === 'object') {
-          const candidateCard = rec.card as BotProactiveCardSpec;
-          itemCard = candidateCard;
-          if (Array.isArray(candidateCard.actions) && candidateCard.actions.length > 0) {
-            card = candidateCard;
-          }
-        }
-        const itemImages: BotOutboundImageRef[] = [];
-        const itemImageKeys = new Set<string>();
-        if (Array.isArray(rec.images)) {
-          for (const candidate of rec.images) {
-            const parsed = parseSessionImageRecord(candidate);
-            if (!parsed) continue;
-            const ref: BotOutboundImageRef = { kind: 'image', payload: parsed };
-            pushUniqueImage(itemImages, itemImageKeys, ref);
-            pushUniqueImage(botImages, botImageKeys, ref);
-          }
-        }
-        if (Array.isArray(rec.files)) {
-          for (const candidate of rec.files) {
-            const parsed = parseSessionFileImageRecord(candidate);
-            if (!parsed) continue;
-            const ref: BotOutboundImageRef = { kind: 'file', payload: parsed };
-            pushUniqueImage(itemImages, itemImageKeys, ref);
-            pushUniqueImage(botImages, botImageKeys, ref);
-          }
-        }
-        if (itemId && (itemBody || itemCard || itemImages.length > 0)) {
-          botMessages.push({
-            id: itemId,
-            body: itemBody,
-            ...(itemCard ? { card: itemCard } : {}),
-            ...(itemImages.length > 0 ? { images: itemImages } : {}),
-          });
-        }
-      } else if (rec.type === 'image') {
-        const { type: _, ...imageCandidate } = rec;
-        const parsed = parseSessionImageRecord(imageCandidate);
-        if (parsed) {
-          pushUniqueImage(fallbackImages, fallbackImageKeys, { kind: 'image', payload: parsed });
-        }
-      } else if (rec.type === 'image_group' && Array.isArray(rec.images)) {
-        for (const candidate of rec.images) {
-          const parsed = parseSessionImageRecord(candidate);
-          if (parsed) {
-            pushUniqueImage(fallbackImages, fallbackImageKeys, { kind: 'image', payload: parsed });
-          }
-        }
-      } else if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
-        fallbackTexts.push(rec.text.trim());
-      } else if (rec.type === 'tool_call' && rec.status !== 'failed') {
-        const toolName = typeof rec.toolName === 'string' ? rec.toolName : '';
-        const title = typeof rec.title === 'string' ? rec.title : '';
-        if (
-          toolName.includes('lody_session_create') ||
-          toolName.includes('lody_session_chat') ||
-          title.includes('lody_session_create') ||
-          title.includes('lody_session_chat')
-        ) {
-          dispatchedWork = true;
+      if (
+        !isRecord(item) ||
+        item.type !== 'bot_message' ||
+        typeof item.id !== 'string' ||
+        !item.id.trim()
+      )
+        continue;
+      const body = typeof item.body === 'string' ? item.body.trim() : '';
+      const card = normalizeBotProactiveCard(item.card);
+      const attachments: ChannelAttachment[] = [];
+      if (Array.isArray(item.images)) {
+        for (const candidate of item.images) {
+          const image = parseSessionImageRecord(candidate);
+          if (image) attachments.push({ kind: 'image', payload: image });
         }
       }
+      if (Array.isArray(item.files)) {
+        for (const candidate of item.files) {
+          const file = parseSessionFileRecord(candidate);
+          if (file) attachments.push({ kind: 'file', payload: file });
+        }
+      }
+      if (!body && !card && !attachments.length) continue;
+      messages.push({ id: item.id.trim(), body, card, attachments });
     }
-
-    return {
-      body: botBodies.length > 0 ? botBodies.join('\n\n') : fallbackTexts.join('\n\n'),
-      ...(card ? { card } : {}),
-      images: botImages.length > 0 ? botImages : fallbackImages,
-      botMessages,
-      dispatchedWork,
-    };
-  } catch {
-    return EMPTY_ASSISTANT_REPLY;
+    return messages;
+  } catch (error) {
+    reportIfWasmFault(error);
+    return undefined;
   }
 }

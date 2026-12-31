@@ -1,22 +1,27 @@
 #![forbid(unsafe_code)]
 
+mod support;
+
+use crate::support::DummyProjects;
+use crate::support::DummyWorktree;
+use crate::support::NoopDiff;
+use crate::support::RecordingAcpLauncher;
+use crate::support::StaticBackend;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flock::{Flock, FormatConfig};
-use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher};
+use lody_agent::ManagedArtifactInstaller;
 use lody_app::{AppCommand, AppResponse};
 use lody_engine::{EngineScheduleRepo, LoroEngineHub, RepoEngineClient, RoostHistoryStore};
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AuthMethodDescriptor,
-    BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
-    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, EnginePort,
-    LocalProjectId, LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId,
-    ManagedArtifactSource, PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort,
-    ScheduleCursorRecord, ScheduleLedgerPort, ScheduleLedgerRunRecord, ScheduleRepoPort,
-    ScheduleRunState, SequentialIdGenerator, SessionId, StaticMachineIdentity, StorageLeaseMode,
-    StreamsSyncToken, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
+    AcpLauncherPort, AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile,
+    CapabilitySet, ControlPlanePort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, EnginePort,
+    MachineAccessCheck, MachineAccessDecision, MachineId, ManagedArtifactSource, PortError,
+    PortErrorKind, PortResult, ProfileId, ScheduleCursorRecord, ScheduleLedgerPort,
+    ScheduleLedgerRunRecord, ScheduleRepoPort, ScheduleRunState, SequentialIdGenerator, SessionId,
+    StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken, UnavailableAutomationSandbox,
     UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
     UnavailablePtyPort, UserId, VerifiedPrincipal, VirtualClock, WellKnownDiscoveryDocument,
-    WorkspaceId, WorktreeLease, WorktreePort,
+    WorkspaceId,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_scripted_acp::RecordedAcpEvent;
@@ -29,7 +34,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Reopens a data directory whose previous engine was just dropped. The directory lock is released
@@ -216,108 +221,29 @@ fn import_flock_entries(
         .unwrap();
 }
 
-struct RecordingAcpLauncher {
-    inner: StdioAcpLauncher,
-    launches: Mutex<Vec<AcpSpawnSpec>>,
-}
-
-impl RecordingAcpLauncher {
-    fn new() -> Self {
-        Self {
-            inner: StdioAcpLauncher::new(2),
-            launches: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn launches(&self) -> Vec<AcpSpawnSpec> {
-        self.launches.lock().unwrap().clone()
-    }
-}
-
-impl AcpLauncherPort for RecordingAcpLauncher {
-    fn max_concurrent_starts(&self) -> usize {
-        self.inner.max_concurrent_starts()
-    }
-
-    fn launch_session(
-        &self,
-        spec: &AcpSpawnSpec,
-        sink: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        self.launches.lock().unwrap().push(spec.clone());
-        self.inner.launch_session(spec, sink)
-    }
-}
-
-struct DummyProjects;
-impl ProjectStorePort for DummyProjects {
-    fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
-        Ok(LocalProjectRecord {
-            project_id: LocalProjectId("p_unused".to_string()),
-            name: name.to_string(),
-            root_path: root.to_path_buf(),
-            git_summary: None,
-        })
-    }
-    fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-        Ok(None)
-    }
-    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-        Ok(Vec::new())
-    }
-}
-
-struct DummyDiff;
-impl DiffStorePort for DummyDiff {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
-    }
-}
-
-struct DummyWorktree;
-impl WorktreePort for DummyWorktree {
-    fn supports_git_worktree(&self) -> bool {
-        false
-    }
-    fn acquire_worktree(
-        &self,
-        pid: &LocalProjectId,
-        root: &Path,
-        sid: &SessionId,
-        base_branch: Option<&str>,
-    ) -> PortResult<WorktreeLease> {
-        Ok(WorktreeLease {
-            project_id: pid.clone(),
-            session_id: sid.clone(),
-            worktree_path: root.to_path_buf(),
-            branch_name: format!("branch-{}", sid.0),
-            base_branch: base_branch.map(ToOwned::to_owned),
-        })
-    }
-    fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-        Ok(())
-    }
+fn dummy_backend() -> Arc<StaticBackend<DummyControlPlane>> {
+    Arc::new(StaticBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("prof_test".to_string()),
+            server_origin: "https://cloud.example.test".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst_test".to_string(),
+                control_api_url: "https://cloud.example.test".to_string(),
+                auth_issuer_url: "https://cloud.example.test/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: Some("https://streams.example.test".to_string()),
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        cp: Arc::new(DummyControlPlane),
+    })
 }
 
 struct DummyControlPlane;
@@ -345,47 +271,6 @@ impl ControlPlanePort for DummyControlPlane {
         _token: &str,
     ) -> PortResult<bool> {
         Ok(true)
-    }
-}
-
-struct DummyBackend {
-    profile: BackendProfile,
-    cp: Arc<DummyControlPlane>,
-}
-
-impl DummyBackend {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            profile: BackendProfile {
-                profile_id: ProfileId("prof_test".to_string()),
-                server_origin: "https://cloud.example.test".to_string(),
-                discovery: WellKnownDiscoveryDocument {
-                    schema_version: 1,
-                    instance_id: "inst_test".to_string(),
-                    control_api_url: "https://cloud.example.test".to_string(),
-                    auth_issuer_url: "https://cloud.example.test/auth".to_string(),
-                    site_origin: None,
-                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
-                    streams_sync_url: Some("https://streams.example.test".to_string()),
-                    blob_service_url: None,
-                    artifact_mirror_url: None,
-                    preview_tunnel_url: None,
-                    iroh_relays: None,
-                    capabilities: CapabilitySet::default(),
-                },
-                network: BackendNetworkPolicy::default(),
-            },
-            cp: Arc::new(DummyControlPlane),
-        })
-    }
-}
-
-impl BackendPort for DummyBackend {
-    fn profile(&self) -> &BackendProfile {
-        &self.profile
-    }
-    fn control_plane(&self) -> &dyn ControlPlanePort {
-        self.cp.as_ref()
     }
 }
 
@@ -558,7 +443,7 @@ impl FixtureEnv {
                 automation_sandbox: Arc::new(UnavailableAutomationSandbox),
                 pr_poller_store: Arc::new(UnavailablePrPollerStore),
                 github_poller: Arc::new(UnavailableGithubPollerClient),
-                diff_store: Arc::new(DummyDiff),
+                diff_store: Arc::new(NoopDiff),
                 artifacts,
                 acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
                 pty: Arc::new(UnavailablePtyPort),
@@ -1495,12 +1380,8 @@ async fn ts_subset_pause_revoke_and_missing_agent_config_never_launch() {
 async fn ts_subset_negative_gates_never_dispatch() {
     #[derive(Clone, Copy)]
     enum GateMutation {
-        WithBackend,
         CloudWorkspaceId,
         MissingCatalog,
-        CredentialsJsonPresent,
-        E2eeCatalogMarker,
-        NonLocalCatalogSlug,
         EncryptedWorkspace,
         MissingMetaMachineOwner,
         MismatchedMetaMachineOwner,
@@ -1525,13 +1406,9 @@ async fn ts_subset_negative_gates_never_dispatch() {
         GithubProjectBadBranch,
     }
 
-    let cases: [(&str, GateMutation); 28] = [
-        ("backend_present", GateMutation::WithBackend),
+    let cases: [(&str, GateMutation); 24] = [
         ("cloud_ws_id", GateMutation::CloudWorkspaceId),
         ("missing_catalog", GateMutation::MissingCatalog),
-        ("credentials_json", GateMutation::CredentialsJsonPresent),
-        ("e2ee_catalog_marker", GateMutation::E2eeCatalogMarker),
-        ("non_local_slug", GateMutation::NonLocalCatalogSlug),
         ("encrypted_workspace", GateMutation::EncryptedWorkspace),
         ("missing_meta_owner", GateMutation::MissingMetaMachineOwner),
         (
@@ -1592,31 +1469,6 @@ async fn ts_subset_negative_gates_never_dispatch() {
         match mutation {
             GateMutation::MissingCatalog => {
                 fs::remove_file(env.data_dir.join("workspace-catalog.json")).unwrap();
-            }
-            GateMutation::CredentialsJsonPresent => {
-                fs::write(env.data_dir.join("credentials.json"), "{}").unwrap();
-            }
-            GateMutation::E2eeCatalogMarker => {
-                fs::write(env.data_dir.join("workspace-catalog.json.e2ee"), "{}").unwrap();
-            }
-            GateMutation::NonLocalCatalogSlug => {
-                fs::write(
-                    env.data_dir.join("workspace-catalog.json"),
-                    serde_json::to_string_pretty(&json!({
-                        "schemaVersion": 1,
-                        "identity": { "userId": env.owner },
-                        "machine": { "machineId": env.mid.0 },
-                        "workspaces": [{
-                            "workspaceId": env.ws.0,
-                            "name": "Remote",
-                            "slug": "team-space",
-                            "role": "owner",
-                            "state": "active"
-                        }]
-                    }))
-                    .unwrap(),
-                )
-                .unwrap();
             }
             GateMutation::EncryptedWorkspace => {
                 hub.configure_workspace_e2ee(&env.ws, [7u8; 32], [9u8; 32], &[])
@@ -1769,11 +1621,7 @@ async fn ts_subset_negative_gates_never_dispatch() {
 
         let now_ms: i64 = 1_776_000_070_000;
         let clock = Arc::new(VirtualClock::new(now_ms as u64));
-        let backend: Option<Arc<dyn BackendPort>> = match mutation {
-            GateMutation::WithBackend => Some(DummyBackend::new()),
-            _ => None,
-        };
-        let (runtime, _ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), backend);
+        let (runtime, _ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
         tick_schedules(&runtime, &env.ws, &env.owner, now_ms).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
 
@@ -2102,6 +1950,10 @@ async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_a
     //    no TS run may be overwritten or dispatched, and no 5s wake loop may be scheduled.
     for round in 0..2 {
         let hub = env.open_hub().await;
+        if round == 0 {
+            // Before the first start: a custom command that appears later waits for a review.
+            env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+        }
         let clock = Arc::new(VirtualClock::new(now_past_max_age as u64));
         let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, clock, None);
 
@@ -2142,8 +1994,6 @@ async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_a
     let dispatch_now: i64 = slot_ms + 30_000;
     {
         let hub = env.open_hub().await;
-        env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
-
         // Make `sched-ts-prep-only` definition fresh (`plannedAt` kept at slot_ms; `dispatch_now = slot_ms + 30s < maxAge`).
         seed_ts_schedule(
             &hub,
@@ -2724,112 +2574,59 @@ async fn ts_subset_create_pause_resume_executes_without_missed_replay_or_duplica
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ts_subset_create_and_resume_reject_cloud_encrypted_and_unsupported_with_zero_writes() {
-    // 1) Connected backend (`backend: Some`) must reject create and paused resume with zero writes.
-    {
-        let env = FixtureEnv::new("lw_neg_backend", "local:owner-1");
-        let hub = env.open_hub().await;
-        env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
-        let paused = make_ts_interval_definition(
-            "sched-paused-backend",
-            &env.owner,
-            &env.mid.0,
-            false,
-            "act-paused-be",
-            "cfg-ts-local-1",
-        );
-        seed_ts_schedule(
-            &hub,
-            &env.ws,
-            "sched-paused-backend",
-            &paused,
-            "paused",
-            false,
-            None,
-            None,
-        );
-        let (rt, _l, repo, acp) = env.open_runtime(
-            &hub,
-            Arc::new(VirtualClock::new(1_776_000_070_000)),
-            Some(DummyBackend::new()),
-        );
-        let human = local_human(&env.owner);
-        let draft = make_subset_interval_draft(&env.mid.0, "Subset Guard", "Guard check", "skip");
+async fn ts_subset_create_rejects_encrypted_agent_and_unsupported_requests_with_zero_writes() {
+    // Encrypted workspace, AgentSession principal, and unsupported fields fail closed.
+    let env = FixtureEnv::new("lw_neg_rt", "local:owner-1");
+    let hub = env.open_hub().await;
+    env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+    let enc_ws = WorkspaceId("lw_neg_enc".to_string());
+    hub.configure_workspace_e2ee(&enc_ws, [5u8; 32], [6u8; 32], &[])
+        .unwrap();
 
-        let c1 = c_cmd(&env.ws, "sched-be-new", "req-be-create", draft);
-        assert_eq!(
-            exec_err_kind(&rt, &human, c1).await,
-            PortErrorKind::Unavailable
-        );
-        assert_eq!(sched_enabled(&repo, &env.ws, "sched-be-new"), None);
+    let (rt, _l, repo, acp) =
+        env.open_runtime(&hub, Arc::new(VirtualClock::new(1_776_000_070_000)), None);
+    let human = local_human(&env.owner);
+    let agent = VerifiedPrincipal::AgentSession {
+        workspace_id: env.ws.clone(),
+        session_id: SessionId("sess-agent-neg".to_string()),
+        machine_id: env.mid.clone(),
+        account_id: Some(UserId(env.owner.clone())),
+    };
+    let draft = make_subset_interval_draft(&env.mid.0, "Subset Guard", "Guard check", "skip");
 
-        let c2 = act_cmd(&env.ws, "sched-paused-backend", "req-be-resume", 0);
-        assert_eq!(
-            exec_err_kind(&rt, &human, c2).await,
-            PortErrorKind::Unavailable
-        );
-        assert_eq!(
-            sched_enabled(&repo, &env.ws, "sched-paused-backend"),
-            Some(false)
-        );
-        assert_eq!(acp.launches().len(), 0);
-        rt.shutdown().await;
-    }
+    let c_enc = c_cmd(&enc_ws, "sched-enc-new", "req-enc-create", draft.clone());
+    let e_enc = rt.execute_async(&human, c_enc).await.unwrap_err();
+    assert_eq!(e_enc.code(), lody_ports::ErrorCode::CapabilityUnavailable);
 
-    // 2) Encrypted workspace, AgentSession principal, and unsupported fields fail closed.
-    {
-        let env = FixtureEnv::new("lw_neg_rt", "local:owner-1");
-        let hub = env.open_hub().await;
-        env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
-        let enc_ws = WorkspaceId("lw_neg_enc".to_string());
-        hub.configure_workspace_e2ee(&enc_ws, [5u8; 32], [6u8; 32], &[])
-            .unwrap();
+    let c_ag = c_cmd(
+        &env.ws,
+        "sched-agent-new",
+        "req-agent-create",
+        draft.clone(),
+    );
+    assert_eq!(
+        exec_err_kind(&rt, &agent, c_ag).await,
+        PortErrorKind::Forbidden
+    );
 
-        let (rt, _l, repo, acp) =
-            env.open_runtime(&hub, Arc::new(VirtualClock::new(1_776_000_070_000)), None);
-        let human = local_human(&env.owner);
-        let agent = VerifiedPrincipal::AgentSession {
-            workspace_id: env.ws.clone(),
-            session_id: SessionId("sess-agent-neg".to_string()),
-            machine_id: env.mid.clone(),
-            account_id: Some(UserId(env.owner.clone())),
-        };
-        let draft = make_subset_interval_draft(&env.mid.0, "Subset Guard", "Guard check", "skip");
-
-        let c_enc = c_cmd(&enc_ws, "sched-enc-new", "req-enc-create", draft.clone());
-        let e_enc = rt.execute_async(&human, c_enc).await.unwrap_err();
-        assert_eq!(e_enc.code(), lody_ports::ErrorCode::CapabilityUnavailable);
-
-        let c_ag = c_cmd(
-            &env.ws,
-            "sched-agent-new",
-            "req-agent-create",
-            draft.clone(),
-        );
-        assert_eq!(
-            exec_err_kind(&rt, &agent, c_ag).await,
-            PortErrorKind::Forbidden
-        );
-
-        let mut unsupported_draft = draft;
-        unsupported_draft["agent"] = json!({
-            "agentConfigId": "cfg-ts-local-1",
-            "memory": { "providerId": "mem-provider", "memoryId": "mem-1" }
-        });
-        let c_md = c_cmd(
-            &env.ws,
-            "sched-memory-new",
-            "req-memory-create",
-            unsupported_draft,
-        );
-        assert_eq!(
-            exec_err_kind(&rt, &human, c_md).await,
-            PortErrorKind::Unavailable
-        );
-        assert_eq!(sched_enabled(&repo, &env.ws, "sched-memory-new"), None);
-        assert_eq!(acp.launches().len(), 0);
-        rt.shutdown().await;
-    }
+    let mut unsupported_draft = draft;
+    unsupported_draft["agent"] = json!({
+        "agentConfigId": "cfg-ts-local-1",
+        "memory": { "providerId": "mem-provider", "memoryId": "mem-1" }
+    });
+    let c_md = c_cmd(
+        &env.ws,
+        "sched-memory-new",
+        "req-memory-create",
+        unsupported_draft,
+    );
+    assert_eq!(
+        exec_err_kind(&rt, &human, c_md).await,
+        PortErrorKind::Unavailable
+    );
+    assert_eq!(sched_enabled(&repo, &env.ws, "sched-memory-new"), None);
+    assert_eq!(acp.launches().len(), 0);
+    rt.shutdown().await;
 }
 
 struct HrRuntimeFixture {
@@ -3035,6 +2832,7 @@ async fn ts_subset_half_written_resume_recovers_across_resume_pause_and_delete()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ts_connected_plaintext_sync_gate_requires_sr_and_doc_current_connection_and_preserves_on_disconnect()
  {
+    use crate::support::StaticBackend;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct ToggleControlPlane {
@@ -3088,20 +2886,6 @@ async fn ts_connected_plaintext_sync_gate_requires_sr_and_doc_current_connection
             } else {
                 Ok(None)
             }
-        }
-    }
-
-    struct ToggleBackend {
-        profile: BackendProfile,
-        cp: Arc<ToggleControlPlane>,
-    }
-
-    impl BackendPort for ToggleBackend {
-        fn profile(&self) -> &BackendProfile {
-            &self.profile
-        }
-        fn control_plane(&self) -> &dyn ControlPlanePort {
-            self.cp.as_ref()
         }
     }
 
@@ -3169,8 +2953,8 @@ async fn ts_connected_plaintext_sync_gate_requires_sr_and_doc_current_connection
         authenticated: AtomicBool::new(true),
         user_id: env.owner.clone(),
     });
-    let backend: Arc<dyn BackendPort> = Arc::new(ToggleBackend {
-        profile: DummyBackend::new().profile().clone(),
+    let backend: Arc<dyn BackendPort> = Arc::new(StaticBackend {
+        profile: dummy_backend().profile().clone(),
         cp: Arc::clone(&cp),
     });
 
@@ -3501,7 +3285,7 @@ async fn ts_connected_plaintext_rejects_e2ee_wrong_author_wrong_machine_and_inva
 
     let clock = Arc::new(VirtualClock::new(now_ms as u64));
     let (runtime, ledger, _repo, acp) =
-        env.open_runtime(&hub, Arc::clone(&clock), Some(DummyBackend::new()));
+        env.open_runtime(&hub, Arc::clone(&clock), Some(dummy_backend()));
     ledger
         .commit_planned_slot(
             &ScheduleCursorRecord {
@@ -3744,7 +3528,7 @@ async fn ts_connected_plaintext_remote_pause_during_disconnect_never_fires_acros
     let pre_active_ms = active_from - 1_000;
     let clock = Arc::new(VirtualClock::new(pre_active_ms as u64));
     let (runtime, _ledger, _repo, acp) =
-        env.open_runtime(&hub, Arc::clone(&clock), Some(DummyBackend::new()));
+        env.open_runtime(&hub, Arc::clone(&clock), Some(dummy_backend()));
     tick_schedules(&runtime, &env.ws, &env.owner, pre_active_ms).await;
     assert_eq!(acp.launches().len(), 0);
     assert_no_schedule_runs(

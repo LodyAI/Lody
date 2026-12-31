@@ -3,11 +3,13 @@ use super::{
     CUSTODY_SUBDIR_NAME, E2eeMachineLifecycleController, atomic_write_private_file,
     identity_directory,
 };
-use crate::cloud_link::E2eeStreamsTarget;
 use lody_core::e2ee::private_session::{Keyring, MachineBranch, PairScope, Policy};
-use lody_ports::{PortError, PortResult};
+use lody_ports::{
+    PortError, PortResult, PrivateFrame, PrivateFrameError, PrivateRoomKeys, WorkspaceId,
+};
+use loro_e2ee_core::protocol::ledger::LedgerView;
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Arc};
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 pub(crate) struct Rooms {
     branch: Arc<MachineBranch>,
@@ -19,22 +21,7 @@ pub(crate) struct Rooms {
 fn pending() -> PortError {
     PortError::retryable("private session keys pending", None)
 }
-fn session(target: &E2eeStreamsTarget) -> Option<&str> {
-    match target {
-        E2eeStreamsTarget::Roost { session_id } => Some(session_id.as_str()),
-        E2eeStreamsTarget::Doc { doc_id } => doc_id.strip_prefix("session-"),
-        _ => None,
-    }
-    .filter(|s| s.starts_with("ps1_"))
-}
 impl Rooms {
-    pub(crate) fn keys(&self, target: &E2eeStreamsTarget) -> &Keyring {
-        if matches!(target, E2eeStreamsTarget::Doc { .. }) {
-            &self.control
-        } else {
-            &self.history
-        }
-    }
     fn new(
         branch: Arc<MachineBranch>,
         id: &str,
@@ -53,32 +40,7 @@ impl Rooms {
     }
 }
 impl E2eeMachineLifecycleController {
-    pub(crate) fn private_room(
-        &self,
-        ws: &str,
-        target: &E2eeStreamsTarget,
-    ) -> PortResult<Arc<Rooms>> {
-        let id = session(target).ok_or_else(pending)?;
-        let slot = self
-            .workspaces
-            .read()
-            .get(ws)
-            .cloned()
-            .ok_or_else(pending)?;
-        let g = slot.lock();
-        if g.mount_state.is_fail_closed() {
-            return Err(pending());
-        }
-        g.private_rooms.get(id).cloned().ok_or_else(pending)
-    }
-    pub(super) async fn ensure_private_room(
-        &self,
-        ws: &str,
-        target: &E2eeStreamsTarget,
-    ) -> PortResult<()> {
-        let Some(id) = session(target) else {
-            return Ok(());
-        };
+    pub(super) async fn ensure_private_room(&self, ws: &str, id: &str) -> PortResult<()> {
         let slot = self
             .workspaces
             .read()
@@ -211,5 +173,73 @@ impl E2eeMachineLifecycleController {
             cursor = next.to_owned();
         }
         Ok(())
+    }
+}
+
+impl E2eeMachineLifecycleController {
+    fn with_private_ring(
+        &self,
+        frame: &PrivateFrame<'_>,
+        use_ring: impl FnOnce(&Keyring, &LedgerView, &[u8; 32]) -> Result<Vec<u8>, PrivateFrameError>,
+    ) -> Result<Vec<u8>, PrivateFrameError> {
+        let slot = self.workspaces.read().get(&frame.workspace_id.0).cloned();
+        let slot = slot.ok_or(PrivateFrameError::MissingKey)?;
+        let g = slot.lock();
+        let (Some(rooms), Some(view), false) = (
+            g.private_rooms.get(frame.session_id),
+            g.cached_ledger_view.as_ref(),
+            g.mount_state.is_fail_closed(),
+        ) else {
+            return Err(PrivateFrameError::MissingKey);
+        };
+        let ring = if frame.resource.starts_with("doc:") {
+            &rooms.control
+        } else {
+            &rooms.history
+        };
+        use_ring(ring, view, &g.device_id)
+    }
+
+    fn has_private_room(&self, ws: &str, id: &str) -> bool {
+        let slot = self.workspaces.read().get(ws).cloned();
+        slot.is_some_and(|slot| slot.lock().private_rooms.contains_key(id))
+    }
+}
+
+/// The engine borrows this machine's keys here to sync private sessions.
+impl PrivateRoomKeys for E2eeMachineLifecycleController {
+    fn seal(
+        &self,
+        frame: &PrivateFrame<'_>,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, PrivateFrameError> {
+        self.with_private_ring(frame, |ring, view, device| {
+            ring.seal_frame(view, device, frame, plaintext)
+        })
+    }
+
+    fn open(
+        &self,
+        frame: &PrivateFrame<'_>,
+        author: &[u8; 32],
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, PrivateFrameError> {
+        self.with_private_ring(frame, |ring, view, _| {
+            ring.open_frame(view, author, frame, sealed)
+        })
+    }
+
+    fn load<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+        session_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = PortResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            // Known rooms miss a key only after the owner changed who may read them.
+            if self.has_private_room(&workspace_id.0, session_id) {
+                return self.refresh_private_rooms(&workspace_id.0).await;
+            }
+            self.ensure_private_room(&workspace_id.0, session_id).await
+        })
     }
 }

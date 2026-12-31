@@ -9,11 +9,14 @@ pub mod execution_approval;
 pub mod fs_util;
 pub mod profile;
 pub mod today;
+pub mod workspace_rooms;
 
 pub use control_plane::{
     AuthAndAccessPort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
-    NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort,
-    SessionSharePublishRequest, SessionShareRecord, SessionSharingPort, StreamsTokenPort,
+    MachineSessionReadGrants, MemberReadSharedSession, NotificationPort, PreviewTunnelPort,
+    PushDeviceRegistration, ScmControlPort, SessionSharePublishRequest, SessionShareRecord,
+    SessionSharingPort, StreamsTokenPort, VisibleLocalProjectRecord, VisibleMachineRecord,
+    WorkspaceVisibilityFacts, WorkspaceVisibilityPort,
 };
 pub use e2ee::{
     AttachmentContext, CODE_COLLAB_V3_E2EE_METHODS,
@@ -35,23 +38,24 @@ pub use e2ee::{
     MachineSharingPendingRequest, MachineSharingPin, MachineSharingPolicyBody,
     MachineSharingReadHeadReply, MachineSharingScope, MachineSharingSessionGrant,
     MachineSharingSessionLevel, MachineSharingState, MachineSharingV4, OriginalFetchPlan,
-    PendingRequestState, RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RPC_SECRET_ENVELOPE_V2_TYPE,
-    RPC_SECRET_PUBLIC_KEY_V2_TYPE, RPC_SECRET_V2_ALGORITHM, RPC_SECRET_V2_INFO, ReadFence,
-    RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2, RpcSecretV2,
-    VerifiedCachedPolicy, agent_config_exchange_context, authorize_remote_e2ee_rpc,
-    canonical_intent_digest, canonical_intent_json, canonicalize_permission_response_prompt,
+    PendingRequestState, RPC_SECRET_ENVELOPE_V2_TYPE, RPC_SECRET_PUBLIC_KEY_V2_TYPE,
+    RPC_SECRET_V2_ALGORITHM, RPC_SECRET_V2_INFO, ReadFence, RpcSecretEnvelopeV2,
+    RpcSecretPublicKeyV2, RpcSecretRecipientV2, RpcSecretV2, VerifiedCachedPolicy,
+    agent_config_exchange_context, authorize_remote_e2ee_rpc, canonical_intent_digest,
+    canonical_intent_json, canonicalize_permission_response_prompt,
     e2ee_code_collab_v3_request_envelope_bytes, e2ee_code_collab_v3_response_envelope_bytes,
     e2ee_code_collab_v3_sealed_envelope_bytes, e2ee_feature_target, e2ee_rpc_policy,
-    encrypt_rpc_secret_v2, encrypt_rpc_secret_v2_with_max_chars, has_unsafe_proto_key,
-    is_code_collab_v3_e2ee_method, is_e2ee_feature_method, is_e2ee_local_only_method,
-    is_js_whitespace, is_member_signable_input, js_trim, js_trim_start, machine_sharing_resource,
-    open_machine_sharing_frame_v1, open_xwing_sealed_box, permission_prompt_binding,
-    permission_response_content, seal_machine_sharing_frame_v1_with_nonce, seal_xwing_sealed_box,
-    strip_mirror_metadata, turn_execution_content, turn_execution_input_value,
-    update_machine_sharing_state,
+    encrypt_rpc_secret_v2, has_unsafe_proto_key, is_code_collab_v3_e2ee_method,
+    is_e2ee_feature_method, is_e2ee_local_only_method, is_js_whitespace, is_member_signable_input,
+    js_trim, js_trim_start, machine_sharing_resource, open_machine_sharing_frame_v1,
+    open_xwing_sealed_box, permission_prompt_binding, permission_response_content,
+    seal_machine_sharing_frame_v1_with_nonce, seal_xwing_sealed_box, strip_mirror_metadata,
+    turn_execution_content, turn_execution_input_value, update_machine_sharing_state,
 };
 pub use profile::{
     AuthIssuerUrl, BackendCapabilities, BackendNetworkPolicy, ControlApiUrl, MAX_SERVER_ID_LENGTH,
     OFFICIAL_CLOUD_SERVER_ID, ServerId, ServerProfile, SiteOrigin, StreamsSyncUrl,
-    WELL_KNOWN_CONFIGURATION_PATH, WellKnownDiscoveryDoc, normalize_server_origin,
+    WELL_KNOWN_CONFIGURATION_PATH, WellKnownDiscoveryDoc, canonical_http_origin,
+    normalize_server_origin,
 };
+pub use workspace_rooms::{EngineRooms, WorkspaceRooms, WorkspaceToken, WorkspaceTokens};

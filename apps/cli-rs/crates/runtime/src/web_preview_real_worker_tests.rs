@@ -1,5 +1,8 @@
 use super::*;
 use crate::DaemonDependencies;
+use crate::test_support::DisabledInbox;
+use crate::test_support::StaticBackend;
+use crate::test_support::UnresolvedArtifacts;
 use crate::tonbo_hold::test_support::{FakeClockAndTimers, FakeUnixHoldServer};
 use crate::tonbo_hold::{TonboHoldManager, TonboHoldOptions, TonboHoldSleep};
 use lody_app::AppCommand;
@@ -8,16 +11,12 @@ use lody_engine::{
     EngineScheduleRepo, FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore,
 };
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
-    AdmittedTurnInput, ArtifactRegistryPort, AuthMethodDescriptor, BackendNetworkPolicy,
-    BackendPort, BackendProfile, CapabilitySet, ClockPort, ControlPlanePort, DataPlanePushSink,
-    DataPlaneRoom, DataPlaneSyncPort, InboxStorePort, InstalledArtifact, MachineAccessCheck,
-    MachineAccessDecision, MachineId, ManagedArtifactSource, PortError, PortErrorKind, PortResult,
-    PreviewCandidateRecord, ProfileId, PtyPort, SequentialIdGenerator, SessionId,
-    StaticMachineIdentity, StorageLeaseMode, SubmissionStage, TerminalOpenSpec, TurnId,
-    UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
-    UnavailablePrPollerStore, UnavailableScheduleLedger, UserId, VerifiedPrincipal,
-    WellKnownDiscoveryDocument, WorkspaceId,
+    AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+    ClockPort, ControlPlanePort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
+    MachineAccessCheck, MachineAccessDecision, MachineId, ManagedArtifactSource, PortError,
+    PortErrorKind, PortResult, PreviewCandidateRecord, ProfileId, PtyPort, SequentialIdGenerator,
+    SessionId, TerminalOpenSpec, UserId, VerifiedPrincipal, WellKnownDiscoveryDocument,
+    WorkspaceId,
 };
 use lody_worktree::{GitWorktreeManager, LocalTurnDiffStore};
 use serde_json::{Value, json};
@@ -30,60 +29,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
-
-struct DisabledAgentAndInbox {
-    source: ManagedArtifactSource,
-}
-
-impl InboxStorePort for DisabledAgentAndInbox {
-    fn store_name(&self) -> &'static str {
-        "disabled"
-    }
-    fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
-        Err(PortError::capability_unavailable("inbox"))
-    }
-    fn claim_next_runnable(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<AdmittedTurnInput>> {
-        Ok(None)
-    }
-    fn update_submission_stage(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: SubmissionStage,
-    ) -> PortResult<()> {
-        Err(PortError::capability_unavailable("inbox"))
-    }
-    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Err(PortError::capability_unavailable("inbox"))
-    }
-}
-
-impl ArtifactRegistryPort for DisabledAgentAndInbox {
-    fn source(&self) -> &ManagedArtifactSource {
-        &self.source
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::capability_unavailable("artifacts"))
-    }
-}
-
-impl AcpLauncherPort for DisabledAgentAndInbox {
-    fn max_concurrent_starts(&self) -> usize {
-        1
-    }
-    fn launch_session(
-        &self,
-        _: &AcpSpawnSpec,
-        _: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        Err(PortError::capability_unavailable("acp"))
-    }
-}
 
 #[derive(Default)]
 struct NoopPushSink {
@@ -167,21 +112,6 @@ impl ControlPlanePort for MockCloudControl {
 
     fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
         Ok(Some(UserId("alice".to_string())))
-    }
-}
-
-struct MockCloudBackend {
-    profile: BackendProfile,
-    control: MockCloudControl,
-}
-
-impl BackendPort for MockCloudBackend {
-    fn profile(&self) -> &BackendProfile {
-        &self.profile
-    }
-
-    fn control_plane(&self) -> &dyn ControlPlanePort {
-        &self.control
     }
 }
 
@@ -885,7 +815,7 @@ async fn real_worker_full_lifecycle_local_http_ws_teammate_stop_tunnel_recovery_
     let (mock_runtime_port, stop_runtime_srv, runtime_srv_handle) = spawn_mock_503_runtime_server();
     let runtime_base_url = format!("http://127.0.0.1:{mock_runtime_port}");
 
-    let backend = Arc::new(MockCloudBackend {
+    let backend = Arc::new(StaticBackend {
         profile: BackendProfile {
             profile_id: ProfileId("sim-cloud".to_string()),
             server_origin: "http://127.0.0.1:0".to_string(),
@@ -905,12 +835,12 @@ async fn real_worker_full_lifecycle_local_http_ws_teammate_stop_tunnel_recovery_
             },
             network: BackendNetworkPolicy::default(),
         },
-        control: MockCloudControl {
+        control: Arc::new(MockCloudControl {
             accept_proof: AtomicBool::new(false),
             allowed_members: Mutex::new(HashSet::from(["teammate-ok".to_string()])),
             access_checks: Mutex::new(Vec::new()),
             verify_calls: Mutex::new(Vec::new()),
-        },
+        }),
     });
 
     let machine = MachineId("m-real-preview".to_string());
@@ -924,42 +854,22 @@ async fn real_worker_full_lifecycle_local_http_ws_teammate_stop_tunnel_recovery_
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: machine.clone(),
-            identity: Arc::new(StaticMachineIdentity(machine.clone())),
             default_cwd: dir.path().to_path_buf(),
-            shell_command: ("/bin/sh".into(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(RoostHistoryStore::new(Arc::clone(&hub))),
-            inbox: Arc::new(DisabledAgentAndInbox {
-                source: ManagedArtifactSource::Mirror {
-                    base_url: runtime_base_url.clone(),
-                },
-            }),
+            inbox: Arc::new(DisabledInbox),
             projects: Arc::new(FlockProjectStore::new(Arc::clone(&hub), ws.clone())),
             schedule_repo: Arc::new(EngineScheduleRepo::new(Arc::clone(&hub))),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store: Arc::new(LocalTurnDiffStore::new(dir.path())),
-            artifacts: Arc::new(DisabledAgentAndInbox {
-                source: ManagedArtifactSource::Mirror {
-                    base_url: runtime_base_url,
-                },
-            }),
-            acp: Arc::new(DisabledAgentAndInbox {
-                source: ManagedArtifactSource::Disabled,
-            }),
+            artifacts: Arc::new(UnresolvedArtifacts(ManagedArtifactSource::Mirror {
+                base_url: runtime_base_url,
+            })),
             pty: Arc::clone(&pty) as Arc<dyn PtyPort>,
             worktree: Arc::new(GitWorktreeManager::new(dir.path())),
             backend: Some(Arc::clone(&backend) as Arc<dyn BackendPort>),
             clock: Arc::clone(&timers) as Arc<dyn ClockPort>,
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::test_support::noop_deps(machine.clone())
         },
         Duration::from_secs(2),
     )
@@ -2013,7 +1923,7 @@ async fn real_worker_e2ee_preview_create_status_revoke_cross_member_and_no_plain
             source: Arc::clone(&source),
         });
 
-    let backend = Arc::new(MockCloudBackend {
+    let backend = Arc::new(StaticBackend {
         profile: BackendProfile {
             profile_id: ProfileId("sim-cloud-e2ee".to_string()),
             server_origin: "http://127.0.0.1:0".to_string(),
@@ -2033,12 +1943,12 @@ async fn real_worker_e2ee_preview_create_status_revoke_cross_member_and_no_plain
             },
             network: BackendNetworkPolicy::default(),
         },
-        control: MockCloudControl {
+        control: Arc::new(MockCloudControl {
             accept_proof: AtomicBool::new(true),
             allowed_members: Mutex::new(HashSet::from([bob_uid.to_string()])),
             access_checks: Mutex::new(Vec::new()),
             verify_calls: Mutex::new(Vec::new()),
-        },
+        }),
     });
 
     let hub = LoroEngineHub::in_memory(machine.clone());
@@ -2057,42 +1967,22 @@ async fn real_worker_e2ee_preview_create_status_revoke_cross_member_and_no_plain
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: machine.clone(),
-            identity: Arc::new(StaticMachineIdentity(machine.clone())),
             default_cwd: dir.path().to_path_buf(),
-            shell_command: ("/bin/sh".into(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(RoostHistoryStore::new(Arc::clone(&hub))),
-            inbox: Arc::new(DisabledAgentAndInbox {
-                source: ManagedArtifactSource::Mirror {
-                    base_url: "http://127.0.0.1:0".to_string(),
-                },
-            }),
+            inbox: Arc::new(DisabledInbox),
             projects: Arc::new(FlockProjectStore::new(Arc::clone(&hub), ws.clone())),
             schedule_repo: Arc::new(EngineScheduleRepo::new(Arc::clone(&hub))),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store: Arc::new(LocalTurnDiffStore::new(dir.path())),
-            artifacts: Arc::new(DisabledAgentAndInbox {
-                source: ManagedArtifactSource::Mirror {
-                    base_url: "http://127.0.0.1:0".to_string(),
-                },
-            }),
-            acp: Arc::new(DisabledAgentAndInbox {
-                source: ManagedArtifactSource::Disabled,
-            }),
+            artifacts: Arc::new(UnresolvedArtifacts(ManagedArtifactSource::Mirror {
+                base_url: "http://127.0.0.1:0".to_string(),
+            })),
             pty: Arc::clone(&pty) as Arc<dyn PtyPort>,
             worktree: Arc::new(GitWorktreeManager::new(dir.path())),
             backend: Some(Arc::clone(&backend) as Arc<dyn BackendPort>),
             clock: Arc::clone(&timers) as Arc<dyn ClockPort>,
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::test_support::noop_deps(machine.clone())
         },
         Duration::from_secs(2),
     )
@@ -2669,42 +2559,20 @@ fn build_device_preview_runtime(
     let pty = Arc::new(crate::pty::PortablePtyManager::new());
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: machine.clone(),
-            identity: Arc::new(StaticMachineIdentity(machine)),
             default_cwd: dir.to_path_buf(),
-            shell_command: ("/bin/sh".into(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(RoostHistoryStore::new(Arc::clone(&hub))),
-            inbox: Arc::new(DisabledAgentAndInbox {
-                source: ManagedArtifactSource::Mirror {
-                    base_url: runtime_base_url.clone(),
-                },
-            }),
+            inbox: Arc::new(DisabledInbox),
             projects: Arc::new(FlockProjectStore::new(Arc::clone(&hub), ws)),
             schedule_repo: Arc::new(EngineScheduleRepo::new(Arc::clone(&hub))),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store: Arc::new(LocalTurnDiffStore::new(dir)),
-            artifacts: Arc::new(DisabledAgentAndInbox {
-                source: ManagedArtifactSource::Mirror {
-                    base_url: runtime_base_url,
-                },
-            }),
-            acp: Arc::new(DisabledAgentAndInbox {
-                source: ManagedArtifactSource::Disabled,
-            }),
+            artifacts: Arc::new(UnresolvedArtifacts(ManagedArtifactSource::Mirror {
+                base_url: runtime_base_url,
+            })),
             pty: Arc::clone(&pty) as Arc<dyn PtyPort>,
             worktree: Arc::new(GitWorktreeManager::new(dir)),
-            backend: None,
-            clock: Arc::new(crate::SystemClock::new()),
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::test_support::noop_deps(machine.clone())
         },
         Duration::from_secs(2),
     )

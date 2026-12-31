@@ -686,6 +686,41 @@ Secret notes
       await rm(outsidePath, { recursive: true, force: true });
     }
   });
+
+  it('discovers Codex-magpie skills inside LODY_DATA_DIR even when LODY_DATA_DIR is outside homePath', async () => {
+    const homePath = await createTempProject();
+    const externalDataDir = await createTempProject();
+    const gateway = 'http://127.0.0.1:3425';
+    vi.stubEnv('LODY_DATA_DIR', externalDataDir);
+    try {
+      const magpieCodexSkills = join(
+        magpieProfileDirectory(
+          join(getLodyDataDir(undefined, homePath), 'magpie'),
+          gateway,
+          'codex'
+        ),
+        'skills',
+        'magpie-skills'
+      );
+      await mkdir(magpieCodexSkills, { recursive: true });
+      await writeFile(join(magpieCodexSkills, 'SKILL.md'), '---\nname: magpie-skills\n---\n');
+
+      const service = new LocalProjectControlService(createLogger());
+      const result = await service.listGlobalSkills({
+        homePath,
+        magpieGatewayUrl: gateway,
+      });
+
+      const codexGroup = result.groups.find(
+        (group) => group.dir === '~/.codex/skills/magpie-skills'
+      );
+      expect(codexGroup?.skills.map((skill) => skill.name)).toEqual(['magpie-skills']);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(homePath, { recursive: true, force: true });
+      await rm(externalDataDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('LocalProjectControlService image reads', () => {

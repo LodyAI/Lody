@@ -84,8 +84,8 @@ pub(crate) fn trigger_wake_reconnect(
     workspaces: &Arc<RwLock<FleetWorkspaceTable>>,
     tonbo_hold: &Arc<TonboHoldManager>,
 ) {
-    lody_telemetry::tracing::info!("system wake/resume detected; triggering immediate reconnect");
-    let wakes = workspaces.read().request_all_remote_reconnects();
+    lody_telemetry::tracing::info!("system wake/resume detected; waking workspace supervisors");
+    let wakes = workspaces.read().supervisor_wakes();
     for wake in wakes {
         wake.notify_one();
     }

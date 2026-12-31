@@ -910,3 +910,67 @@ async fn child_session_reruns_setup_on_parent_worktree_artifact_marker_and_coale
         "concurrent child reruns on the same worktree must execute setup only once"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_session_branch_preflight_rejects_invalid_branches_without_orphan_session() {
+    let fx = Fixture::new("s-preflight-unused", false);
+    let project = FlockProjectStore::local(Arc::clone(&fx.hub))
+        .register_project("project", &fx.path("project"))
+        .expect("register project");
+    let acp = Arc::new(ScriptedWorkdirAcpState::default());
+    let runtime = fx.start(&acp, None);
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+
+    let make_cmd =
+        |sid: &str, base: Option<&str>, new_br: Option<&str>| AppCommand::CreateSession {
+            workspace_id: fx.ws.clone(),
+            session_id: SessionId(sid.to_string()),
+            turn_id: TurnId(format!("t-{sid}")),
+            local_project_id: Some(project.project_id.clone()),
+            base_branch: base.map(str::to_owned),
+            new_branch: new_br.map(str::to_owned),
+            use_worktree: true,
+            adapter_id: "ok".to_string(),
+            custom_acp: None,
+            mcp_server_ids: vec![],
+            prompt: "hello".to_string(),
+            title: None,
+            mode_id: None,
+            model_id: None,
+        };
+
+    let missing = runtime
+        .execute_async(&caller, make_cmd("s-missing", Some("nope"), None))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.kind, PortErrorKind::NotFound);
+    assert!(missing.message().starts_with("BRANCH_NOT_FOUND:"));
+    assert!(
+        fx.hub
+            .read_session_meta_entry(&fx.ws, "s-missing")
+            .unwrap()
+            .is_none(),
+        "failed branch preflight must not persist an orphan session"
+    );
+
+    for (sid, colliding) in [("s-dup", "main"), ("s-ns", "main/sub")] {
+        let err = runtime
+            .execute_async(&caller, make_cmd(sid, Some("main"), Some(colliding)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert!(err.message().starts_with("BRANCH_ALREADY_EXISTS:"));
+        assert!(
+            fx.hub
+                .read_session_meta_entry(&fx.ws, sid)
+                .unwrap()
+                .is_none(),
+            "failed --new-branch preflight must not persist an orphan session"
+        );
+    }
+
+    runtime.shutdown().await;
+}

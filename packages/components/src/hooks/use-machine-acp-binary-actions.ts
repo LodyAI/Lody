@@ -18,7 +18,7 @@ export type MachineAcpBinaryActionArgs = Pick<
 >;
 export type BinaryStatus = Pick<
   MachineAcpBinaryStatusResponse,
-  'status' | 'version' | 'runtimeUpdate' | 'current' | 'required' | 'command'
+  'status' | 'platformArch' | 'version' | 'runtimeUpdate' | 'current' | 'required' | 'command'
 >;
 
 const installRequestsByRuntime = new WeakMap<WorkspaceRuntime, Map<string, Promise<void>>>();

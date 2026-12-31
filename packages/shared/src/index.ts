@@ -7,6 +7,7 @@ export * from './history-write-schema';
 export type * from './session-mirror';
 export type * from './session-control-plane';
 export * from './session-cancel-request';
+export * from './session-deletion';
 export * from './roost-cloud-history';
 export * from './roost-download-state';
 export * from './roost-stream-format';
@@ -27,6 +28,7 @@ export type {
 } from './ids';
 export * from './message';
 export * from './ai';
+export * from './acp-commands';
 export { displayItemHints, displayRevision } from './session-data/display-item';
 export * from './git-ref';
 export * from './acp-model-capabilities';
@@ -43,6 +45,18 @@ export * from './acp-startup-budget';
 export * from './image-file-types';
 export * from './custom-acp-command';
 export * from './session-image';
+export {
+  inspectSessionImageBytes,
+  parseAllowedSessionImageMimeType,
+  renameSessionImageFileNameForMime,
+  resolveSessionImageMimeType,
+  SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME,
+  SESSION_IMAGE_MIME_TYPE_BY_EXTENSION,
+  SESSION_IMAGE_SNIFF_MAX_BYTES,
+  type AllowedSessionImageMimeType,
+  type SessionImageInspection,
+  type UnsupportedRasterImageMimeType,
+} from './image-sniff';
 export * from './avatar';
 export * from './community';
 export * from './session-file';
@@ -107,7 +121,6 @@ export {
 } from './session-agent-switch';
 export * from './conversation-markdown';
 export * from './token-estimate';
-export * from './reliable-message';
 export * from './worktree-paths';
 export * from './loro-streams-auth';
 export * from './rpc-secret';
@@ -172,18 +185,19 @@ export * from './official-mcp-catalog';
 export * from './agent-role';
 export * from './agent-role-proposal';
 export * from './workspace-bot';
+export * from './bot-flock';
 export * from './workspace-flock';
 export * from './pinned-sections';
 export * from './status-view';
 export { FractionalIndex, type JitterOptions } from './vendor/loro-fractional-index';
 export * from './local-machine-rpc';
+export * from './pending-interaction';
 export * from './local-loro-data-plane';
 export * from './json-guards';
 export * from './password-validation';
 export * from './in-flight-dedupe';
 export * from './analytics';
 export * from './live-activity-summary';
-export * from './live-activity-permission-action';
 export * from './convex-site-url';
 export * from './terminal-protocol';
 export type { WebSocketMessage } from './message';

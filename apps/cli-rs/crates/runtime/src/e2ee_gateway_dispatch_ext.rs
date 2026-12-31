@@ -4,8 +4,8 @@ use lody_app::{
     SessionId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_core::e2ee::rpc_secret::{
-    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RpcSecretEnvelopeV2, RpcSecretPublicKeyV2,
-    RpcSecretRecipientV2, agent_config_exchange_context, encrypt_rpc_secret_v2_with_max_chars,
+    RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2, agent_config_exchange_context,
+    encrypt_rpc_secret_v2,
 };
 use lody_ports::MachineId;
 use parking_lot::Mutex;
@@ -29,7 +29,8 @@ pub trait E2eeLocalProjectControlPort: Send + Sync {
 }
 
 struct OpenAgentConfigExchange {
-    requester_device: String,
+    signer_device_id: String,
+    requester_transport_key_hex: String,
     recipient: RpcSecretRecipientV2,
     expires_at_ms: u64,
 }
@@ -499,6 +500,7 @@ pub(super) fn handle_machine_agent_config(
     service: &Arc<dyn ApplicationService>,
     exchanges: &AgentConfigExchangeStore,
     principal: &VerifiedPrincipal,
+    requester_transport_key_hex: &str,
     workspace_id: &WorkspaceId,
     machine_id: &MachineId,
     params: &Value,
@@ -513,7 +515,8 @@ pub(super) fn handle_machine_agent_config(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    let requester_device = verified_requester_device(principal)?;
+    // Keep the signer pinned across both calls. TS binds both envelopes to its transport key.
+    let signer_device_id = verified_requester_device(principal)?;
     let now_ms = service.clock().now_epoch_ms().as_u64();
     exchanges.expire(now_ms);
 
@@ -544,7 +547,8 @@ pub(super) fn handle_machine_agent_config(
                 open.insert(
                     exchange_id.clone(),
                     OpenAgentConfigExchange {
-                        requester_device: requester_device.to_string(),
+                        signer_device_id: signer_device_id.to_owned(),
+                        requester_transport_key_hex: requester_transport_key_hex.to_owned(),
                         recipient,
                         expires_at_ms: now_ms.saturating_add(AGENT_CONFIG_EXCHANGE_LIFETIME_MS),
                     },
@@ -571,9 +575,10 @@ pub(super) fn handle_machine_agent_config(
             let exchange_id = require_trimmed(&p.exchange_id, "exchangeId")?;
             let mut exchange = {
                 let mut open = exchanges.open.lock();
-                let matching = open
-                    .get(&exchange_id)
-                    .is_some_and(|ex| ex.requester_device == requester_device);
+                let matching = open.get(&exchange_id).is_some_and(|ex| {
+                    ex.signer_device_id == signer_device_id
+                        && ex.requester_transport_key_hex == requester_transport_key_hex
+                });
                 if !matching {
                     return Err(PortError::new(
                         PortErrorKind::InvalidInput,
@@ -591,14 +596,10 @@ pub(super) fn handle_machine_agent_config(
                 "operation",
                 &workspace_id.0,
                 &machine_id.0,
-                requester_device,
+                requester_transport_key_hex,
                 &exchange_id,
             )?;
-            let decrypted = exchange.recipient.decrypt_with_max_chars(
-                &p.operation_envelope,
-                &op_ctx,
-                RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-            );
+            let decrypted = exchange.recipient.decrypt(&p.operation_envelope, &op_ctx);
             exchange.recipient.dispose();
             let operation_raw = decrypted.map_err(|_| {
                 PortError::new(
@@ -624,15 +625,10 @@ pub(super) fn handle_machine_agent_config(
                 "outcome",
                 &workspace_id.0,
                 &machine_id.0,
-                requester_device,
+                requester_transport_key_hex,
                 &exchange_id,
             )?;
-            let outcome_envelope = encrypt_rpc_secret_v2_with_max_chars(
-                &p.response_key,
-                &outcome_json,
-                &out_ctx,
-                RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-            )?;
+            let outcome_envelope = encrypt_rpc_secret_v2(&p.response_key, &outcome_json, &out_ctx)?;
             Ok(json!({
                 "type": "machine/agent-config",
                 "action": "execute",

@@ -2,8 +2,9 @@
 
 use lody_kernel::{
     FinalizationContext, FinalizationStage, FrozenTurnInvocation, Generation, InboxAdmitOutcome,
-    KernelAction, KernelEvent, SessionPhase, SessionState, SteerOutcome, TurnOutcome,
-    TurnSourceKind, WarmAgentHandle, effective_permission_timeout_ms, plan_finalization, step,
+    KernelAction, KernelEvent, NativeSessionActivity, SessionPhase, SessionState, SteerOutcome,
+    TurnOutcome, TurnSourceKind, WarmAgentHandle, effective_permission_timeout_ms,
+    plan_finalization, step,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,13 +50,14 @@ enum OpKind {
     AgentEventVisible,
     AgentEventWhitespace,
     AgentEventToolCall,
+    AgentNativeActivity,
     TurnFinished,
     CrashRecovery,
     Archive,
 }
 
 impl OpKind {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::SubmitTurn,
         Self::Steer,
         Self::Cancel,
@@ -65,6 +67,7 @@ impl OpKind {
         Self::AgentEventVisible,
         Self::AgentEventWhitespace,
         Self::AgentEventToolCall,
+        Self::AgentNativeActivity,
         Self::TurnFinished,
         Self::CrashRecovery,
         Self::Archive,
@@ -77,7 +80,7 @@ struct ReferenceModel {
     now_ms: u64,
     active_generation: Option<Generation>,
     active_turn_id: Option<String>,
-    pending_permissions: BTreeMap<String, u64>,
+    pending_permissions: BTreeMap<String, Option<u64>>,
     retired_turns: BTreeSet<String>,
     known_turns: BTreeSet<String>,
     cancelling: bool,
@@ -208,6 +211,7 @@ fn make_agent(id: String) -> WarmAgentHandle {
         mcp_selection_digest: "mcp_v1".to_string(),
         owner_user_id: "u_sim".to_string(),
         advertises_session_activity: false,
+        reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
     }
 }
 
@@ -327,6 +331,38 @@ fn assert_step_invariants(
         );
     }
 
+    if let SessionPhase::Idle {
+        warm_agent: Some(a),
+        ..
+    } = &next_state.phase
+        && a.reuse_policy == lody_kernel::WarmAgentReusePolicy::RetireAfterTurn
+    {
+        assert!(
+            matches!(
+                next_state.native_activity,
+                NativeSessionActivity::Running
+                    | NativeSessionActivity::RequiresAction
+                    | NativeSessionActivity::Background
+            ),
+            "Idle.warm_agent may only retain a RetireAfterTurn agent while native activity is active, got {:?}",
+            next_state.native_activity
+        );
+    }
+    if actions
+        .iter()
+        .any(|a| matches!(a, KernelAction::ReuseWarmAgent { .. }))
+        && let SessionPhase::Preparing {
+            prior_warm_agent: Some(prior),
+            ..
+        } = &prev_state.phase
+    {
+        assert_eq!(
+            prior.reuse_policy,
+            lody_kernel::WarmAgentReusePolicy::Reusable,
+            "ReuseWarmAgent must never target a RetireAfterTurn agent"
+        );
+    }
+
     // Invariant C: Any Cancel / Archive / Shutdown cancels all pending permissions BEFORE interrupting agent.
     if matches!(
         event,
@@ -391,7 +427,7 @@ fn assert_step_invariants(
             *auto_resolve_at_ms,
             *requested_at_ms,
         );
-        let expected_deadline = requested_at_ms.saturating_add(expected_timeout);
+        let expected_deadline = expected_timeout.map(|ms| requested_at_ms.saturating_add(ms));
         let SessionPhase::Running(next_r) = &next_state.phase else {
             panic!("Running state must stay Running after permission request");
         };
@@ -417,7 +453,7 @@ fn assert_step_invariants(
         let expired: Vec<String> = prev_model
             .pending_permissions
             .iter()
-            .filter(|&(_, deadline)| *now_ms >= *deadline)
+            .filter(|&(_, deadline)| deadline.is_some_and(|dl| *now_ms >= dl))
             .map(|(id, _)| id.clone())
             .collect();
         for req_id in &expired {
@@ -458,7 +494,7 @@ fn reference_model_50_seeds_x_200_steps_satisfies_all_invariants() {
         let mut rng = SplitMix64::new(seed);
         let workspace_encrypted = seed_idx % 3 == 0;
         let mut state = SessionState::new(format!("sess_{seed_idx}"), workspace_encrypted, 0);
-        state.permission_timeout_ms = 1_000 + (rng.gen_range(5) as u64) * 500;
+        state.permission_timeout_ms = Some(1_000 + (rng.gen_range(5) as u64) * 500);
         let mut model = ReferenceModel::default();
 
         for step_idx in 0..200usize {
@@ -481,10 +517,11 @@ fn reference_model_50_seeds_x_200_steps_satisfies_all_invariants() {
                 } else {
                     covered_ops.insert("SubmitTurn");
                     model.agent_seq += 1;
-                    KernelEvent::AgentPrepared {
-                        generation,
-                        agent: make_agent(format!("agent_{}", model.agent_seq)),
+                    let mut agent = make_agent(format!("agent_{}", model.agent_seq));
+                    if rng.gen_range(4) == 0 {
+                        agent.reuse_policy = lody_kernel::WarmAgentReusePolicy::RetireAfterTurn;
                     }
+                    KernelEvent::AgentPrepared { generation, agent }
                 }
             } else if matches!(state.phase, SessionPhase::Settling { .. }) && rng.gen_range(3) < 2 {
                 let SessionPhase::Settling { generation, .. } = state.phase else {
@@ -670,6 +707,20 @@ fn reference_model_50_seeds_x_200_steps_satisfies_all_invariants() {
                             observed_at_ms: model.now_ms.saturating_add(5),
                         }
                     }
+                    OpKind::AgentNativeActivity => {
+                        covered_ops.insert("AgentNativeActivity");
+                        let generation = model.active_generation.unwrap_or(Generation(1));
+                        let activity = match rng.gen_range(4) {
+                            0 => NativeSessionActivity::Running,
+                            1 => NativeSessionActivity::RequiresAction,
+                            2 => NativeSessionActivity::Background,
+                            _ => NativeSessionActivity::Idle,
+                        };
+                        KernelEvent::AgentNativeActivityUpdated {
+                            generation,
+                            activity,
+                        }
+                    }
                     OpKind::TurnFinished => {
                         covered_ops.insert("TurnFinished");
                         let generation = model.active_generation.unwrap_or(Generation(1));
@@ -721,8 +772,8 @@ fn reference_model_50_seeds_x_200_steps_satisfies_all_invariants() {
 
     assert_eq!(
         covered_ops.len(),
-        12,
-        "all 12 operation categories must be exercised across 50x200 steps, got {covered_ops:?}"
+        13,
+        "all 13 operation categories must be exercised across 50x200 steps, got {covered_ops:?}"
     );
 
     // Exhaustively verify plan_finalization across every TurnOutcome x FinalizationContext boolean combination.

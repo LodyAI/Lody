@@ -777,6 +777,99 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     expect(hook.current.hosts).toHaveLength(1);
   });
 
+  it('useMachineGitHosts cancels an in-flight mount discover on host removal instead of resurrecting the removed host', async () => {
+    const manualHost = {
+      id: 'git.corp.internal',
+      kind: 'gitlab',
+      baseUrl: 'https://git.corp.internal',
+      authMode: 'pat',
+      source: 'manual',
+      hasToken: true,
+      status: 'connected',
+      account: 'owner',
+    } as const;
+    const mountDiscoverDeferred = createDeferred<MachineGitHostControlResult>();
+    let discoverCalls = 0;
+    const store = makeStore('ws-1' as WorkspaceId, async (_machineId, op) => {
+      if (op.action === 'list') {
+        return { type: 'machine/git-host-control', ok: true, hosts: [manualHost] };
+      }
+      if (op.action === 'discover') {
+        discoverCalls += 1;
+        if (discoverCalls === 1) return await mountDiscoverDeferred.promise;
+        return {
+          type: 'machine/git-host-control',
+          ok: true,
+          hosts: [],
+          discovered: [
+            {
+              id: manualHost.id,
+              baseUrl: manualHost.baseUrl,
+              kind: 'gitlab',
+              sshHosts: [],
+              sources: ['local-project'],
+              projectNames: ['app'],
+              hasCredential: false,
+              probeStatus: 'gitlab-auth-required',
+              alreadyConfigured: false,
+            },
+          ],
+        };
+      }
+      if (op.action === 'remove') {
+        return { type: 'machine/git-host-control', ok: true, hosts: [] };
+      }
+      return { type: 'machine/git-host-control', ok: false, error: 'unexpected' };
+    });
+
+    const fakeT = ((_key: string, fallback?: string) => fallback ?? '') as unknown as Parameters<
+      typeof useMachineGitHosts
+    >[2];
+    const hook = await mountHook(
+      store,
+      (p: { machineId: MachineId; enabled: boolean }) =>
+        useMachineGitHosts(p.machineId, p.enabled, fakeT),
+      { machineId: 'm-1' as MachineId, enabled: true }
+    );
+
+    expect(hook.current.hosts).toEqual([manualHost]);
+    expect(discoverCalls).toBe(1);
+
+    // Remove the host while mount-time discover #1 is still in flight.
+    await act(async () => {
+      await hook.current.removeRow(manualHost);
+    });
+    expect(discoverCalls).toBe(2);
+    expect(hook.current.hosts).toEqual([]);
+
+    // Resolving the stale pre-removal discover #1 must NOT resurrect the removed host.
+    await act(async () => {
+      mountDiscoverDeferred.resolve({
+        type: 'machine/git-host-control',
+        ok: true,
+        hosts: [manualHost],
+        discovered: [
+          {
+            id: manualHost.id,
+            baseUrl: manualHost.baseUrl,
+            kind: 'gitlab',
+            sshHosts: [],
+            sources: ['local-project'],
+            projectNames: ['app'],
+            hasCredential: true,
+            probeStatus: 'gitlab-ready',
+            alreadyConfigured: true,
+          },
+        ],
+      });
+      await mountDiscoverDeferred.promise;
+    });
+
+    expect(hook.current.hosts).toEqual([]);
+    expect(hook.current.instances).toHaveLength(1);
+    expect(hook.current.instances[0]?.candidate?.probeStatus).toBe('gitlab-auth-required');
+  });
+
   it('useMachineGitHosts wakes a sleeping cloud machine before asking it anything', async () => {
     const machineId = 'm-1' as MachineId;
     const reached: string[] = [];
@@ -885,7 +978,7 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     expect(reached).toEqual([]);
   });
 
-  it('lets the user leave a save that waits for a sleeping cloud machine and reports it later', async () => {
+  it('closes a save at once while a sleeping cloud machine wakes and reports it later', async () => {
     const machineId = 'm-1' as MachineId;
     const saved: string[] = [];
     const store = makeStore('ws-1' as WorkspaceId, async (_machineId, op) => {
@@ -959,9 +1052,7 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     });
     await act(async () => buttonNamed('Save')!.click());
 
-    // The dialog says why it is waiting and lets the user go.
-    await vi.waitFor(() => expect(document.body.textContent).toContain('Waking the cloud machine'));
-    await act(async () => buttonNamed('Continue in background')!.click());
+    // The machine is still asleep and nothing was stored, yet the dialog is gone.
     expect(document.body.textContent).not.toContain('Add GitLab instance');
     expect(saved).toEqual([]);
 

@@ -309,11 +309,11 @@ describe('SessionList opened-by rendering', () => {
       ?.querySelector('[data-session-row-leading-slot]');
     expect(openerLeading?.querySelectorAll('button')).toHaveLength(1);
     expect(openerLeading?.querySelector('[data-session-opened-by-toggle]')).not.toBeNull();
-    // A child keeps both connectors there instead.
+    // A child keeps its connector there instead.
     const childLeading = container
       ?.querySelector('[data-sidebar-session-id="opened-1"]')
       ?.querySelector('[data-session-row-leading-slot]');
-    expect(childLeading?.querySelectorAll('[data-session-tree-connector]')).toHaveLength(2);
+    expect(childLeading?.querySelector('[data-session-tree-connector="trunk"]')).not.toBeNull();
   });
 
   it('lets the disclosure toggle own keyboard activation without navigating', () => {

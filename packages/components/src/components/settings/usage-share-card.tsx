@@ -109,11 +109,12 @@ const styles = stylex.create({
   axisPortrait: { marginBlockEnd: space[2] },
   axisWide: { marginBlockEnd: space[1] },
   graphic: { height: '58px' },
-  axis: { position: 'relative', height: '12px' },
+  axis: { position: 'relative', minHeight: '15px' },
   axisLabel: {
     position: 'absolute',
     insetBlockStart: 0,
     lineHeight: 1,
+    fontVariantNumeric: 'tabular-nums',
     color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 70%, transparent)',
   },
   svg: { display: 'block', width: '100%', height: 'auto' },
@@ -149,12 +150,14 @@ const styles = stylex.create({
   splitValue: {
     marginInlineStart: 'auto',
     flexShrink: 0,
+    fontVariantNumeric: 'tabular-nums',
     color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 80%, transparent)',
   },
   splitPercent: {
     flexShrink: 0,
     textAlign: 'right',
     fontWeight: 400,
+    fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--foreground))',
   },
   splitPercentFull: { marginInlineStart: space[4], width: '40px' },
@@ -166,7 +169,6 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontWeight: 400,
-    lineHeight: 1,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--foreground))',
   },
@@ -175,7 +177,6 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    lineHeight: 1.25,
     color: 'hsl(var(--muted-foreground))',
   },
   heroValue: {
@@ -263,7 +264,6 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    lineHeight: 1.25,
     color: 'hsl(var(--muted-foreground))',
   },
   footerDomain: {

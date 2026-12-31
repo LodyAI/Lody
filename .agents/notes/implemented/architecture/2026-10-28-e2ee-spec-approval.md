@@ -292,3 +292,29 @@ The approved scope is what `main` implemented at `1fa79d4bd2679963dc2ec848bd9abd
 | `specs/session-sharing.md` | `b253fb58` | `bf524455` |
 
 Not covered: unimplemented steps, open questions, and anything a Spec marks as a known gap. A known gap stays a defect against the Spec and does not become approved behavior. Also not covered is the sentence “This guarantee covers Members and Guests, not Admins” in [control-plane availability](../../../../specs/e2ee/control-plane-availability.md): it was added on 2026-12-22 to describe the code, and whether to limit Admin records is still open. The approval does not establish an internal security review, an external audit or real-device acceptance.
+
+## Content plaintext size limit removed
+
+On 2026-12-25, the owner asked in the [source session](lody://session/1f509d43-e0be-4f73-ab67-058fc156d897) to remove the 16 MiB content plaintext limit instead of raising it: “我觉得不用限制，限制反而容易出问题，直接放开就好了” (no limit is needed; the limit itself causes problems, just open it up).
+
+The approved scope is §11's plaintext size sentence in [Formats](../../../../specs/e2ee/formats-v1.md) (English blob `715d328e`, Chinese blob `0fec1a57`) and the matching checks. Frame bytes are unchanged. Clients released before this change still reject content above 16 MiB. The rationale is in [content crypto](2026-10-11-e2ee-content-crypto.md).
+
+## Sealed RPC size limits removed
+
+On 2026-12-25, after an audit listed size limits that only made the app fail, the owner asked in the [source session](lody://session/1f509d43-e0be-4f73-ab67-058fc156d897) to remove them: “都直接去掉吧，看起来似乎都是没用的乱加的限制” (remove them all directly; they look like useless, arbitrary limits).
+
+The scope recorded here is §19.2's `sealed` length rule in [Formats](../../../../specs/e2ee/formats-v1.md) (English blob `9a2d5d7c`, Chinese blob `7bb277d0`) and the matching checks. The default maximum was sized for passwords and tokens but also carried encrypted Agent probe results, so a result above about 12 KB could not be returned. Envelope bytes are unchanged. Builds released before this change still reject envelopes above their own maximum.
+
+## Lifetime device, password change and sharing list limits removed
+
+In the [source session](lody://session/1f509d43-e0be-4f73-ab67-058fc156d897) on 2026-12-25, the owner was shown three limits written into the Specs, with a recommendation to keep the lifetime device caps, and answered: “都直接去掉吧，看起来似乎都是没用的乱加的限制” (remove them all directly; they look like useless, arbitrary limits). The recommendation was therefore not adopted.
+
+| Removed limit | Why it is not needed |
+| --- | --- |
+| 128 device admissions per membership and 512 cloud-machine admissions per workspace, counting removed ones | The active caps (32, 64 and 4,096) bound what a member can occupy, and the host's byte quota bounds ledger growth. A member who often replaces a machine key would have run out. |
+| Eight recovery passwords per vault | It only fixed the number of slots an unlocking device reads. The index revision bounds that scan instead. |
+| 4,096 projects, 4,096 sessions and 256 KiB per machine-sharing policy | The host bounds the frame it stores. |
+
+The approved scope is the matching sentences in [Formats](../../../../specs/e2ee/formats-v1.md) §1.1, §4.5, §4.8, §7.1 and §18.2, [control-plane availability](../../../../specs/e2ee/control-plane-availability.md), [recovery vault](../../../../specs/e2ee/recovery-vault.md) and the [whitepaper](../../../../specs/e2ee/whitepaper.md). Active caps and record bytes are unchanged.
+
+Builds released before this change reject data beyond the old limits: the whole ledger after a 129th or 513th admission, the vault after a ninth password, and a longer sharing policy. For the ledger, the hosted backend is the gate: while it is built with the old verifier it refuses such a record before commit, so it moves to the new one only after supported clients have. The vault and sharing cases have no such gate.

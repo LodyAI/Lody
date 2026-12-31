@@ -311,10 +311,7 @@ export function buildSlashHubRunConfigParts({
           options: permissionFace.options,
           onSelect: (value: string) => {
             if (permissionFace.source?.kind === 'configOption') {
-              onConfigOptionChange?.(
-                permissionFace.source.configId,
-                value as AcpConfigOptionValue
-              );
+              onConfigOptionChange?.(permissionFace.source.configId, value as AcpConfigOptionValue);
             } else {
               onModeChange?.(value);
             }

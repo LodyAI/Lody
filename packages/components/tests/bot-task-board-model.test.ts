@@ -66,7 +66,7 @@ function board(sessions: SessionMeta[], { live, ...rest }: BoardOptions = {}) {
     sessions,
     childSessionsByParent: buildChildSessionsByParent(sessions),
     coordinatorSessionId: coordinator.id,
-    currentUserId: 'user-1',
+    sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
     liveSessionStatuses: new Map(Object.entries(live ?? {})),
     sendStates: {},
     ...rest,
@@ -107,7 +107,44 @@ describe('project board', () => {
     expect(ids(result.accepted)).toEqual(['accepted']);
   });
 
-  it('numbers tasks by creation across archiving and manual work, and attaches PR state', () => {
+  it('lists what a task opened when the Bot hosts it, and never the Bot chat', () => {
+    const sessions = [
+      coordinator,
+      session('child', openedByCoord()),
+      session('grandchild', { openedBySessionId: 'child' as SessionId, awaitingUserSince: 5 }),
+    ];
+    const hostedSessionIds = new Set(['child', 'grandchild', 'coordinator']);
+    expect(ids(board(sessions).needsYou)).toEqual([]);
+    const result = board(sessions, { hostedSessionIds });
+    expect(ids(result.needsYou)).toEqual(['grandchild']);
+    expect(ids(Object.values(result).flat()).sort()).toEqual(['child', 'grandchild']);
+    expect(
+      countBotNeedsYouTasks({
+        sessions,
+        hostedSessionIds,
+        childSessionsByParent: buildChildSessionsByParent(sessions),
+        botSessionId: coordinator.id,
+        sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
+        liveSessionStatuses: new Map(),
+        sendStates: {},
+      })
+    ).toBe(1);
+  });
+
+  it('marks a conversation the user started and handed over, not one the Bot started', () => {
+    const sessions = [
+      coordinator,
+      session('child', { ...openedByCoord(), openedByBotId: 'atlas' as BotId }),
+      session('mine', { workItemId: 'mine', openedByBotId: 'atlas' as BotId }),
+    ];
+    const rows = Object.values(
+      board(sessions, { botId: 'atlas' as BotId, hostedSessionIds: new Set(['child']) })
+    ).flat();
+    expect(rows.filter((row) => row.isHandedOver).map((row) => row.session?.id)).toEqual(['mine']);
+    expect(rows).toHaveLength(2);
+  });
+
+  it('keeps accepted archived tasks out of active buckets and attaches PR state', () => {
     const result = board([
       coordinator,
       session('second', { ...openedByCoord(), createdAt: created(2) }),
@@ -116,11 +153,7 @@ describe('project board', () => {
       session('manual', { createdAt: created(0) }),
     ]);
     const rows = Object.values(result).flat();
-    const numberOf = (id: string) => rows.find((row) => row.session?.id === id)?.taskNumber;
-
-    expect(numberOf('second')).toBe(2);
-    expect(numberOf('third')).toBe(3);
-    expect(numberOf('manual')).toBeUndefined();
+    expect(rows.map((row) => row.session?.id).sort()).toEqual(['second', 'third']);
 
     const acceptedArchived = board([
       coordinator,
@@ -134,7 +167,6 @@ describe('project board', () => {
     ]);
     expect(acceptedArchived.accepted).toHaveLength(1);
     expect(acceptedArchived.accepted[0]?.session?.title).toBe('Desktop foreground notification');
-    expect(acceptedArchived.accepted[0]?.taskNumber).toBe(1);
 
     const withPr = board([
       coordinator,
@@ -172,6 +204,48 @@ describe('project board', () => {
     ]);
 
     expect(ids(Object.values(result).flat())).toEqual(['dispatched-elsewhere']);
+
+    const teamSessions = [
+      coordinator,
+      session('dispatched-elsewhere', {
+        ...openedByCoord(),
+        workItemId: 'wi-shared',
+        project: { kind: 'github', repoFullName: 'acme/other' },
+      }),
+      session('teammate', { userId: 'user-2', awaitingUserSince: 10 }),
+      session('teammate-dispatched', {
+        userId: 'user-2',
+        ...openedByCoord(),
+        workItemId: 'wi-shared',
+        awaitingUserSince: 20,
+      }),
+    ];
+    const teamResult = board(teamSessions, { sessionScope: { kind: 'team_shared' } });
+    expect(teamResult.needsYou).toHaveLength(1);
+    expect(teamResult.needsYou[0]?.members.map((m) => m.session.id).sort()).toEqual([
+      'dispatched-elsewhere',
+      'teammate-dispatched',
+    ]);
+    expect(
+      countBotNeedsYouTasks({
+        sessions: teamSessions,
+        childSessionsByParent: buildChildSessionsByParent(teamSessions),
+        botSessionId: coordinator.id,
+        sessionScope: { kind: 'team_shared' },
+        liveSessionStatuses: new Map(),
+        sendStates: {},
+      })
+    ).toBe(1);
+    expect(
+      countBotNeedsYouTasks({
+        sessions: teamSessions,
+        childSessionsByParent: buildChildSessionsByParent(teamSessions),
+        botSessionId: coordinator.id,
+        sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
+        liveSessionStatuses: new Map(),
+        sendStates: {},
+      })
+    ).toBe(0);
   });
 
   it('derives cross-project and cross-machine origins and counts Bot needs-you child tasks', () => {
@@ -223,14 +297,14 @@ describe('project board', () => {
         sessions: all,
         childSessionsByParent: buildChildSessionsByParent(all),
         botSessionId: bot.id,
-        currentUserId: 'user-1',
+        sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
         liveSessionStatuses: live,
         sendStates: {},
       })
     ).toBe(2);
   });
 
-  it('groups collaborating child sessions under one WorkItem while preserving T<n> numbering and multi-repo PRs', () => {
+  it('groups collaborating child sessions under one WorkItem and unions multi-repo PRs', () => {
     const soloFirst = session('solo-first', {
       ...openedByCoord(),
       createdAt: created(1),
@@ -297,9 +371,7 @@ describe('project board', () => {
     expect(rows).toHaveLength(3);
 
     const byWorkItem = new Map(rows.map((row) => [row.workItemId, row]));
-    expect(byWorkItem.get('solo-first')?.taskNumber).toBe(1);
-    expect(byWorkItem.get('impl-lead')?.taskNumber).toBe(2);
-    expect(byWorkItem.get('solo-third')?.taskNumber).toBe(3);
+    expect([...byWorkItem.keys()].sort()).toEqual(['impl-lead', 'solo-first', 'solo-third']);
 
     const grouped = byWorkItem.get('impl-lead')!;
     expect(grouped).toMatchObject({
@@ -392,7 +464,6 @@ describe('project board', () => {
       stage: 'proposed',
       isStandalone: true,
       session: null,
-      taskNumber: 1,
       pendingAction: 'Confirm whether to keep legacy cookie fallback.',
     });
     expect(result.accepted).toHaveLength(1);
@@ -400,7 +471,6 @@ describe('project board', () => {
       workItemId: 'wi-done',
       stage: 'done',
       isStandalone: true,
-      taskNumber: 2,
     });
     expect(summarizeBotTaskBoardPullRequests(result.review[0]!.pullRequests)).toEqual({
       total: 2,
@@ -581,7 +651,7 @@ describe('project board', () => {
         botSessionId: newSessionId,
         botId,
         workItems,
-        currentUserId: 'user-1',
+        sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
         liveSessionStatuses: live,
         sendStates: {},
       })

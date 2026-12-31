@@ -30,6 +30,7 @@ import { listAliveSessionMetas, sendDesktopSessionControl } from '@/lib/command-
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
 import { TonboHoldManager } from '@/lib/tonbo-hold';
 import { retireSorbetAcpService } from '@/lib/sorbet-service-retire';
+import { migrateLegacySorbetDataDirectory } from '@/lib/sorbet-legacy-migration';
 import { watchTonboResume } from '@/lib/tonbo-resume';
 import type { CliE2eeRemoteActivation, CliE2eeWorkspaceLegacy } from '@/lib/e2ee/workspace-legacy';
 import {
@@ -54,6 +55,7 @@ import {
   resolveWorkspaceLocalProjectRootPath,
   resolveWorkspaceLocalProjectRootPathWithRetry,
   resolveWorkspaceLocalProjectWithSyncOnMiss,
+  renameMachineLocalProject,
   upsertMachineLocalProject,
   readLocalProjectRootResolveSyncTimeoutMs,
 } from '@/lib/local-project-meta';
@@ -109,7 +111,7 @@ import { Logger } from '@/utils/logger';
 import { traceAsync } from '@/utils/trace-span';
 import type { CloudAccessSnapshot, CloudPort } from '@lody/platform';
 import {
-  CliType,
+  type AutoRegisteredBuiltinAgentType,
   MachineId,
   WorkspaceId,
   getServerNow,
@@ -228,7 +230,7 @@ export class LodyFleet {
   private pluginWorkspaceId?: string;
   private plugins?: PluginRuntime;
   private readonly logger: Logger;
-  private readonly builtinAgentConfigCliTypes: CliType[];
+  private readonly builtinAgentConfigCliTypes: AutoRegisteredBuiltinAgentType[];
   private readonly supportRegistryAgentTypes: string[];
   private readonly cliToken: string;
   private readonly userId: string;
@@ -330,7 +332,7 @@ export class LodyFleet {
   constructor(options: {
     resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
     logger: Logger;
-    builtinAgentConfigCliTypes: CliType[];
+    builtinAgentConfigCliTypes: AutoRegisteredBuiltinAgentType[];
     supportRegistryAgentTypes?: string[];
     cliToken: string;
     userId: string;
@@ -410,6 +412,16 @@ export class LodyFleet {
 
   async start(): Promise<void> {
     this.tonboHold.markActivity('daemon-start');
+    // MIGRATION: remove with sorbet-legacy-migration.ts in the next release.
+    try {
+      if (await migrateLegacySorbetDataDirectory()) {
+        this.logger.info('[sorbet] Moved the legacy Sorbet store to Sorbet data directory');
+      }
+    } catch (error) {
+      this.logger.warn(
+        `[sorbet] Legacy Sorbet store migration failed: ${formatErrorMessage(error)}`
+      );
+    }
     if (process.platform === 'linux' && process.env.LODY_MACHINE_HOST_TYPE === 'cloud') {
       this.stopTonboResumeWatch ??= watchTonboResume(getLodyDataDir(), () => {
         if (this.stopped || this.invalidTokenReported) return;
@@ -1885,7 +1897,7 @@ export class LodyFleet {
             manager: startedLody.documentManager,
             logger: workspaceLogger,
             enqueueSessionCheck: (sessionId) => startedLody.enqueueSessionCheck?.(sessionId),
-            imageStore: startedLody.getBotChannelImageStore?.(),
+            mediaStore: startedLody.getBotChannelMediaStore?.(),
             credentialProviders: [
               {
                 authKind: 'github',
@@ -3063,22 +3075,23 @@ export class LodyFleet {
 
   private async upsertProjectMetaInWorkspace(
     runtime: WorkspaceRuntimeState,
-    entry: { localProjectId: LocalProjectId; name: string; rootPath: string }
-  ): Promise<void> {
+    entry: { localProjectId: LocalProjectId; name: string; rootPath: string },
+    requestedName?: string
+  ): Promise<{ name: string }> {
     const repo = runtime.lody.documentManager.repo;
     const workspaceId = runtime.workspace.id as WorkspaceId;
     const existing = await readMachineLocalProjects(repo, workspaceId, this.machineId);
     const previous = existing[entry.localProjectId];
     const nowMs = getServerNow();
 
-    await upsertMachineLocalProject(
+    return await upsertMachineLocalProject(
       repo,
       workspaceId,
       this.machineId,
       {
         ...(previous ?? {}),
         id: entry.localProjectId,
-        name: entry.name,
+        name: previous?.name ?? entry.name,
         rootPath: entry.rootPath,
         createdAtMs: previous?.createdAtMs ?? nowMs,
         lastOpenedAtMs: nowMs,
@@ -3089,6 +3102,7 @@ export class LodyFleet {
         reason: 'local-project-add',
         refreshGitHubRemote: true,
         standaloneVisible: true,
+        name: requestedName,
       }
     );
   }
@@ -3519,12 +3533,18 @@ export class LodyFleet {
         }
 
         const addedProject = this.localProjectControlService.prepareProject(message.rootPath);
+        let name: string | undefined;
         for (const runtime of workspaceResolution.runtimes) {
-          await this.upsertProjectMetaInWorkspace(runtime, {
-            localProjectId: addedProject.localProjectId,
-            name: addedProject.name,
-            rootPath: addedProject.rootPath,
-          });
+          const stored = await this.upsertProjectMetaInWorkspace(
+            runtime,
+            {
+              localProjectId: addedProject.localProjectId,
+              name: addedProject.name,
+              rootPath: addedProject.rootPath,
+            },
+            message.name
+          );
+          name ??= stored.name;
         }
 
         return {
@@ -3532,7 +3552,7 @@ export class LodyFleet {
           type: 'local-project/add',
           result: {
             localProjectId: addedProject.localProjectId,
-            name: addedProject.name,
+            name: name ?? addedProject.name,
             rootPath: addedProject.rootPath,
             workspaceIds: workspaceResolution.runtimes.map(
               (runtime) => runtime.workspace.id as WorkspaceId
@@ -3562,6 +3582,31 @@ export class LodyFleet {
             localProjectId: message.localProjectId,
             name: existingProject.name,
             rootPath: existingProject.rootPath,
+            workspaceIds: [message.workspaceId],
+          },
+        };
+      }
+
+      if (message.type === 'local-project/rename') {
+        const runtime = await this.resolveWorkspaceRuntime(message.workspaceId);
+        const renamed = await renameMachineLocalProject(
+          runtime.lody.documentManager.repo,
+          runtime.workspace.id as WorkspaceId,
+          this.machineId,
+          message.localProjectId,
+          message.name,
+          runtime.lody.documentManager
+        );
+        if (!renamed) {
+          throw new Error(`Local project not found in workspace: ${message.localProjectId}`);
+        }
+        return {
+          ok: true,
+          type: 'local-project/rename',
+          result: {
+            localProjectId: message.localProjectId,
+            name: renamed.name,
+            rootPath: renamed.rootPath,
             workspaceIds: [message.workspaceId],
           },
         };

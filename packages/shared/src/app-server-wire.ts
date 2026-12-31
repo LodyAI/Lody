@@ -1,8 +1,8 @@
 /**
  * Pure TypeScript 18-byte big-endian hybrid wire frame codec, streaming
- * reassembler, P0/P1/P2 outbound scheduler, seq/ack replay window, and
- * MessagePort bridge protocol shared across CLI, Electron Main, utilityProcess
- * (`app-server-bridge`), Preload, and Renderer.
+ * reassembler, seq/ack replay window, and MessagePort bridge protocol shared
+ * across CLI, Electron Main, utilityProcess (`app-server-bridge`), Preload,
+ * and Renderer.
  *
  * Matches `apps/cli-rs/crates/lody-app-protocol/src/{frame,handshake,jsonrpc}.rs`
  * byte-for-byte with zero Node-specific dependencies.
@@ -134,7 +134,6 @@ export const METHOD_INITIALIZE = 'initialize' as const;
 export const METHOD_INITIALIZED = 'initialized' as const;
 export const METHOD_INITIALIZED_LEGACY = 'notifications/initialized' as const;
 
-export const METHOD_PROFILE_SWITCH = 'profile/switch' as const;
 export const METHOD_DAEMON_START = 'daemon/start' as const;
 export const METHOD_DAEMON_STOP = 'daemon/stop' as const;
 export const METHOD_DAEMON_STATUS = 'daemon/status' as const;
@@ -143,13 +142,7 @@ export const METHOD_UI_MINT_TOKEN = 'ui/mint-token' as const;
 export const METHOD_RUNNER_MINT_TOKEN = 'runner/mint-token' as const;
 
 export const METHOD_CLIENT_EXECUTE = 'client/execute' as const;
-export const METHOD_CLIENT_SUBSCRIBE_EVENTS = 'client/subscribe-events' as const;
-export const METHOD_CLIENT_UNSUBSCRIBE_EVENTS = 'client/unsubscribe-events' as const;
-export const METHOD_CLIENT_EVENT = 'client/event' as const;
-export const METHOD_DOC_BRIDGE_OPEN = 'doc-bridge/open' as const;
-export const METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE = 'doc-bridge/apply-local-update' as const;
-export const METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES = 'doc-bridge/subscribe-updates' as const;
-export const METHOD_DOC_BRIDGE_CLOSE = 'doc-bridge/close' as const;
+export const METHOD_DESKTOP_WORKSPACE_EVENT = 'desktop-workspace/event' as const;
 
 export type ClientRole = 'desktop_host' | 'ui_client' | 'agent_runner';
 
@@ -208,6 +201,13 @@ export const JSONRPC_ERROR_CODES = {
   UNAUTHORIZED: -32006,
 } as const;
 
+/**
+ * The utility process answers this itself when a window's connection to the app server is gone.
+ * Unless the user signed out, a new connection follows, so the page waits for it. The app
+ * server never sends this code.
+ */
+export const WINDOW_CONNECTION_LOST = -32050;
+
 export type RequestId = number | string;
 export type JsonRpcRequestId = RequestId;
 
@@ -254,6 +254,10 @@ export type BridgeBinaryInboundKind =
   | 'doc_open_snapshot'
   | 'doc_remote_update'
   | 'encrypted_attachment_chunk';
+
+/** In `workspaceIds`: every local workspace. They belong to this machine, so they open
+ * without an account. */
+export const LOCAL_WORKSPACES_SCOPE = 'lw_*';
 
 export interface AppServerWindowScope {
   accountId: string;
@@ -657,7 +661,9 @@ export function tryDecodeWireFramePrefix(raw: Uint8Array): DecodedWireFramePrefi
       throw new WireProtocolError('Invalid JSON wire frame header', { cause: error });
     }
     if (!isValidHybridHeaderShape(parsed) || parsed === undefined) {
-      throw new WireProtocolError('wire frame JSON header must be a valid HybridFrameHeader object');
+      throw new WireProtocolError(
+        'wire frame JSON header must be a valid HybridFrameHeader object'
+      );
     }
     header = parsed;
   }
@@ -1014,145 +1020,11 @@ export class WireMessageStreamDecoder {
   }
 }
 
-interface QueuedWireFrameEntry {
-  frame: WireFrame;
-  priority: WirePriority;
-  bytes: number;
-}
-
 function estimateWireFrameBytes(frame: WireFrame): number {
   const headerEstimate = isHybridHeaderEmpty(frame.header)
     ? 0
     : wireTextEncoder.encode(JSON.stringify(frame.header)).byteLength;
   return WIRE_FRAME_HEADER_BYTES + headerEstimate + frame.payload.byteLength;
-}
-
-function resolveFramePriority(frame: WireFrame, explicit?: WirePriority): WirePriority {
-  if (explicit) return explicit;
-  if (frame.header?.priority) return frame.header.priority;
-  return isControlWireFrameKind(frame.kind) ? 'p0' : 'p1';
-}
-
-/**
- * Priority-aware (`p0` > `p1` > `p2`) outbound frame queue enforcing the
- * 16 MiB byte budget and 4,096 message budget without head-of-line blocking.
- */
-export class WireOutboundScheduler {
-  private readonly maxBytes: number;
-  private readonly maxMessages: number;
-  private readonly lanes: Record<WirePriority, QueuedWireFrameEntry[]> = {
-    p0: [],
-    p1: [],
-    p2: [],
-  };
-  private totalBytes = 0;
-  private totalMessages = 0;
-
-  constructor(options: { maxBytes?: number; maxMessages?: number } = {}) {
-    this.maxBytes = options.maxBytes ?? OUTBOUND_BYTE_BUDGET_BYTES;
-    this.maxMessages = options.maxMessages ?? OUTBOUND_MESSAGE_BUDGET;
-  }
-
-  get bufferedBytes(): number {
-    return this.totalBytes;
-  }
-
-  get queuedCount(): number {
-    return this.totalMessages;
-  }
-
-  get byteBudgetRemaining(): number {
-    return Math.max(0, this.maxBytes - this.totalBytes);
-  }
-
-  get messageBudgetRemaining(): number {
-    return Math.max(0, this.maxMessages - this.totalMessages);
-  }
-
-  enqueue(frame: WireFrame, priority?: WirePriority): number {
-    const resolvedPriority = resolveFramePriority(frame, priority);
-    const bytes = estimateWireFrameBytes(frame);
-    if (this.totalMessages + 1 > this.maxMessages) {
-      throw new WireProtocolError(
-        `outbound queue message budget exceeded (${this.maxMessages})`
-      );
-    }
-    if (this.totalBytes + bytes > this.maxBytes) {
-      throw new WireProtocolError(
-        `outbound queue 16 MiB byte budget exceeded (${this.maxBytes})`
-      );
-    }
-    this.lanes[resolvedPriority].push({ frame, priority: resolvedPriority, bytes });
-    this.totalBytes += bytes;
-    this.totalMessages += 1;
-    return bytes;
-  }
-
-  enqueueMany(frames: readonly WireFrame[], priority?: WirePriority): number {
-    if (frames.length === 0) return 0;
-    const entries: QueuedWireFrameEntry[] = [];
-    let batchBytes = 0;
-    for (const frame of frames) {
-      const resolvedPriority = resolveFramePriority(frame, priority);
-      const bytes = estimateWireFrameBytes(frame);
-      entries.push({ frame, priority: resolvedPriority, bytes });
-      batchBytes += bytes;
-    }
-    if (this.totalMessages + entries.length > this.maxMessages) {
-      throw new WireProtocolError(
-        `outbound queue message budget exceeded (${this.maxMessages})`
-      );
-    }
-    if (this.totalBytes + batchBytes > this.maxBytes) {
-      throw new WireProtocolError(
-        `outbound queue 16 MiB byte budget exceeded (${this.maxBytes})`
-      );
-    }
-    for (const entry of entries) {
-      this.lanes[entry.priority].push(entry);
-    }
-    this.totalBytes += batchBytes;
-    this.totalMessages += entries.length;
-    return batchBytes;
-  }
-
-  dequeue(): QueuedWireFrameEntry | null {
-    for (const priority of ['p0', 'p1', 'p2'] as const) {
-      const lane = this.lanes[priority];
-      if (lane.length > 0) {
-        const entry = lane.shift()!;
-        this.totalBytes -= entry.bytes;
-        this.totalMessages -= 1;
-        return entry;
-      }
-    }
-    return null;
-  }
-
-  drain(limitBytes = Number.POSITIVE_INFINITY): WireFrame[] {
-    const drained: WireFrame[] = [];
-    let emittedBytes = 0;
-    while (this.totalMessages > 0) {
-      const peek = this.lanes.p0[0] ?? this.lanes.p1[0] ?? this.lanes.p2[0];
-      if (!peek) break;
-      if (drained.length > 0 && emittedBytes + peek.bytes > limitBytes) {
-        break;
-      }
-      const next = this.dequeue();
-      if (!next) break;
-      drained.push(next.frame);
-      emittedBytes += next.bytes;
-    }
-    return drained;
-  }
-
-  clear(): void {
-    this.lanes.p0.length = 0;
-    this.lanes.p1.length = 0;
-    this.lanes.p2.length = 0;
-    this.totalBytes = 0;
-    this.totalMessages = 0;
-  }
 }
 
 interface ReplayEntry {
@@ -1587,7 +1459,180 @@ export function parsePortServerMessage(raw: unknown): AppServerPortServerMessage
   }
 }
 
-/** Measure exact byte-credit cost of a `MessagePort` message using canonical encoding once. */
+const MAX_ESTIMATE_DEPTH = 64;
+const LAZY_CYCLE_SET_DEPTH = 8;
+
+function estimateJsonStringBytes(value: string, cap: number): number {
+  let total = 2;
+  for (let i = 0; i < value.length && total < cap; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) {
+      if (
+        code === 0x22 ||
+        code === 0x5c ||
+        code === 0x08 ||
+        code === 0x09 ||
+        code === 0x0a ||
+        code === 0x0c ||
+        code === 0x0d
+      ) {
+        total += 2;
+      } else if (code < 0x20) {
+        total += 6;
+      } else {
+        total += 1;
+      }
+    } else if (code < 0x800) {
+      total += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < value.length) {
+        const next = value.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          total += 4;
+          i += 1;
+        } else {
+          total += 6;
+        }
+      } else {
+        total += 6;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      total += 6;
+    } else {
+      total += 3;
+    }
+  }
+  return total;
+}
+
+function estimateJsonNumberBytes(value: number): number {
+  if (!Number.isFinite(value)) return 4;
+  if (value === 0) return 1;
+  if (Number.isSafeInteger(value)) {
+    let n = value < 0 ? -value : value;
+    let digits = value < 0 ? 1 : 0;
+    while (n >= 10) {
+      n = Math.floor(n / 10);
+      digits += 1;
+    }
+    return digits + 1;
+  }
+  // Conservative non-allocating upper bound for shortest IEEE-754 decimal output.
+  return value < 0 ? 25 : 24;
+}
+
+function estimateJsonValueBytes(
+  value: unknown,
+  cap: number,
+  depth: number,
+  seen: Set<object> | null,
+  strictJson: boolean
+): number {
+  if (cap <= 0 && !strictJson) return 0;
+  if (value === null) return 4;
+  switch (typeof value) {
+    case 'string':
+      return cap <= 0 ? 0 : estimateJsonStringBytes(value, cap);
+    case 'number':
+      return estimateJsonNumberBytes(value);
+    case 'boolean':
+      return value ? 4 : 5;
+    case 'undefined':
+    case 'function':
+    case 'symbol':
+      return 0;
+    case 'bigint':
+      if (strictJson) {
+        throw new TypeError('Do not know how to serialize a BigInt');
+      }
+      return 24;
+    case 'object':
+      break;
+  }
+
+  if (value instanceof Uint8Array) return value.byteLength;
+  if (value instanceof ArrayBuffer) return value.byteLength;
+  if (ArrayBuffer.isView(value)) return value.byteLength;
+  if (value instanceof Date) return 26;
+
+  if (depth >= MAX_ESTIMATE_DEPTH) return 2;
+
+  let activeSeen = seen;
+  let addedToSeen = false;
+  if (strictJson || activeSeen !== null || depth >= LAZY_CYCLE_SET_DEPTH) {
+    if (activeSeen === null) activeSeen = new Set<object>();
+    if (activeSeen.has(value)) {
+      if (strictJson) {
+        throw new TypeError('Converting circular structure to JSON');
+      }
+      return 4;
+    }
+    activeSeen.add(value);
+    addedToSeen = true;
+  }
+
+  try {
+    if (Array.isArray(value)) {
+      let total = 2;
+      for (let i = 0; i < value.length && (strictJson || total < cap); i += 1) {
+        if (i > 0) total += 1;
+        const item = value[i];
+        if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
+          total += 4;
+        } else {
+          total += estimateJsonValueBytes(item, cap - total, depth + 1, activeSeen, strictJson);
+        }
+      }
+      return total;
+    }
+
+    let total = 2;
+    let first = true;
+    const record = value as Record<string, unknown>;
+    for (const key in record) {
+      if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+      const prop = record[key];
+      if (prop === undefined || typeof prop === 'function' || typeof prop === 'symbol') continue;
+      if (!first) total += 1;
+      first = false;
+      total += (cap - total > 0 ? estimateJsonStringBytes(key, cap - total) : 0) + 1;
+      if (!strictJson && total >= cap) break;
+      total += estimateJsonValueBytes(prop, cap - total, depth + 1, activeSeen, strictJson);
+      if (!strictJson && total >= cap) break;
+    }
+    return total;
+  } finally {
+    if (addedToSeen) activeSeen!.delete(value);
+  }
+}
+
+export interface EstimateJsonWireBytesOptions {
+  /** Reject `bigint` and circular object references with `TypeError`, matching `JSON.stringify`. */
+  readonly strictJson?: boolean;
+}
+
+/**
+ * Estimate the UTF-8 JSON wire size of `value` without calling `JSON.stringify` or
+ * `TextEncoder.encode`. Exact for strings, safe integers, booleans, null, arrays,
+ * and plain objects; conservative for non-integer floats; counts raw `byteLength` for
+ * `Uint8Array`/`ArrayBuffer`/views; stops early at `maxBytes` and guards cycles/depth.
+ * When `options.strictJson` is `true`, throws `TypeError` on `bigint` or circular objects.
+ */
+export function estimateJsonWireBytes(
+  value: unknown,
+  maxBytes: number = MAX_REASSEMBLED_MESSAGE_BYTES,
+  options?: EstimateJsonWireBytesOptions
+): number {
+  const cap =
+    Number.isFinite(maxBytes) && maxBytes > 0
+      ? Math.trunc(maxBytes)
+      : MAX_REASSEMBLED_MESSAGE_BYTES;
+  const strictJson = options?.strictJson === true;
+  const estimated = estimateJsonValueBytes(value, cap, 0, null, strictJson);
+  return estimated > cap ? cap : estimated;
+}
+
+/** Measure exact or estimated byte-credit cost of a `MessagePort` message without serialization. */
 export function measurePortMessageBytes(
   msg: AppServerPortClientMessage | AppServerPortServerMessage
 ): number {
@@ -1600,7 +1645,7 @@ export function measurePortMessageBytes(
   if (msg.type === 'binary') {
     return Math.max(1, msg.payload.byteLength);
   }
-  return Math.max(1, wireTextEncoder.encode(JSON.stringify(msg)).byteLength);
+  return Math.max(1, estimateJsonWireBytes(msg));
 }
 
 /** Estimate byte-credit cost of a server-to-renderer `MessagePort` payload. */
@@ -1747,9 +1792,11 @@ export class CreditChannel<TQueued = unknown> {
       return { status: 'sent', chargeBytes, connectionEpoch: this.connectionEpochValue };
     }
     const normalizedRaw = Math.max(1, Math.trunc(rawBytes));
+    // One message larger than the whole budget still has to get through once it is next.
     if (
-      this.queue.length >= this.maxQueueMessages ||
-      this.queuedBytesValue + normalizedRaw > this.maxQueueBytes
+      this.queue.length > 0 &&
+      (this.queue.length >= this.maxQueueMessages ||
+        this.queuedBytesValue + normalizedRaw > this.maxQueueBytes)
     ) {
       this.queue.length = 0;
       this.queuedBytesValue = 0;

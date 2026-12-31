@@ -9,7 +9,7 @@ use lody_ports::{DataPlaneSyncPort, PortError, PortResult, UserId, WorkspaceId};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{canonicalize_json, err_struct};
+use super::err_struct;
 
 #[derive(Debug, Clone)]
 pub(super) struct ResolvedMcpRole {
@@ -18,26 +18,6 @@ pub(super) struct ResolvedMcpRole {
     pub(super) snapshot: Value,
     pub(super) prompt_prefix: Option<String>,
     pub(super) target: ParsedRoleTarget,
-}
-
-pub(super) struct McpCreateCanonicalInput<'a> {
-    pub(super) workspace_id: &'a str,
-    pub(super) invoking_session_id: &'a str,
-    pub(super) machine_id: &'a str,
-    pub(super) prompt: &'a str,
-    pub(super) work_context: &'a Value,
-    pub(super) agent_config_id: &'a str,
-    pub(super) resolved_role: Option<&'a ResolvedMcpRole>,
-    pub(super) title: Option<String>,
-    pub(super) standalone: bool,
-    pub(super) parent_conversation_id: &'a Option<Value>,
-    pub(super) use_current_session_as_parent: Option<bool>,
-    pub(super) delivery_mode: Option<String>,
-    pub(super) mode_id: Option<&'a str>,
-    pub(super) model_id: Option<&'a str>,
-    pub(super) config_option_values: &'a Option<Value>,
-    pub(super) mcp_server_ids: &'a Option<Vec<String>>,
-    pub(super) deadline_seconds: &'a Option<Value>,
 }
 
 pub(super) fn compose_agent_turn_prompt(
@@ -52,53 +32,6 @@ pub(super) fn compose_agent_turn_prompt(
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n")
-}
-
-pub(super) fn build_mcp_session_create_canonical_command(
-    input: &McpCreateCanonicalInput<'_>,
-) -> Value {
-    let mut obj = serde_json::Map::from_iter([
-        ("kind".to_string(), json!("session_create")),
-        ("workspaceId".to_string(), json!(input.workspace_id)),
-        (
-            "requesterSessionId".to_string(),
-            json!(input.invoking_session_id),
-        ),
-        ("machineId".to_string(), json!(input.machine_id)),
-        ("prompt".to_string(), json!(input.prompt)),
-        ("workContext".to_string(), input.work_context.clone()),
-        ("agentConfigId".to_string(), json!(input.agent_config_id)),
-        ("title".to_string(), json!(input.title)),
-        ("standalone".to_string(), json!(input.standalone)),
-        (
-            "parentConversationId".to_string(),
-            json!(input.parent_conversation_id),
-        ),
-        (
-            "useCurrentSessionAsParent".to_string(),
-            json!(input.use_current_session_as_parent),
-        ),
-        ("deliveryMode".to_string(), json!(input.delivery_mode)),
-        ("modeId".to_string(), json!(input.mode_id)),
-        ("modelId".to_string(), json!(input.model_id)),
-        (
-            "configOptionValues".to_string(),
-            json!(input.config_option_values),
-        ),
-        ("mcpServerIds".to_string(), json!(input.mcp_server_ids)),
-        ("deadlineSeconds".to_string(), json!(input.deadline_seconds)),
-    ]);
-    if let Some(role) = input.resolved_role {
-        obj.insert("agentRoleId".to_string(), json!(role.role_id));
-        obj.insert("agentRoleRevision".to_string(), json!(role.revision));
-        obj.insert("agentRoleSnapshot".to_string(), role.snapshot.clone());
-        if let Some(ref prefix) = role.prompt_prefix
-            && !prefix.trim().is_empty()
-        {
-            obj.insert("agentRolePromptPrefix".to_string(), json!(prefix));
-        }
-    }
-    canonicalize_json(&Value::Object(obj))
 }
 
 pub(super) fn resolve_mcp_session_create_role(
@@ -279,9 +212,23 @@ pub(crate) fn check_remote_gitlab_capability(
     Ok(())
 }
 
+pub(crate) struct ResolvedGitLabWorkContext {
+    pub(crate) project: Value,
+    pub(crate) base_url: String,
+    pub(crate) repo_path: String,
+    pub(crate) explicit_branch: Option<String>,
+    pub(crate) new_branch: Option<lody_ports::GitBranchName>,
+}
+
 pub(crate) fn resolve_gitlab_project(
     context: &Map<String, Value>,
 ) -> Result<Value, McpStructuredError> {
+    parse_gitlab_work_context(context).map(|resolved| resolved.project)
+}
+
+pub(crate) fn parse_gitlab_work_context(
+    context: &Map<String, Value>,
+) -> Result<ResolvedGitLabWorkContext, McpStructuredError> {
     let invalid = || {
         err_struct(
             "INVALID_INPUT",
@@ -290,9 +237,12 @@ pub(crate) fn resolve_gitlab_project(
         )
     };
     if context.get("kind").and_then(Value::as_str) != Some("gitlab")
-        || context
-            .keys()
-            .any(|k| !matches!(k.as_str(), "kind" | "repo" | "baseUrl" | "branch"))
+        || context.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "kind" | "repo" | "baseUrl" | "branch" | "newBranch"
+            )
+        })
     {
         return Err(invalid());
     }
@@ -306,26 +256,44 @@ pub(crate) fn resolve_gitlab_project(
         Some(Value::String(s)) => normalize_git_host_base_url(s).ok_or_else(invalid)?,
         Some(_) => return Err(invalid()),
     };
-    let branch = match context.get("branch") {
-        None | Some(Value::Null) => "main",
-        Some(Value::String(s))
-            if !s.trim().is_empty()
-                && !s.trim().starts_with('-')
-                && !s.contains(['\0', '\r', '\n']) =>
-        {
-            s.trim()
+    let explicit_branch = match context.get("branch") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if lody_ports::is_valid_git_branch_name(s.trim()) => {
+            Some(s.trim().to_owned())
         }
         Some(_) => return Err(invalid()),
     };
-    Ok(json!({
-        "kind": "gitlab",
-        "remoteRepo": {
-            "provider": "gitlab",
-            "baseUrl": base_url,
-            "repoPath": repo_segments.join("/"),
-        },
-        "branch": branch,
-    }))
+    let new_branch = match context.get("newBranch") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(lody_ports::GitBranchName::parse(s).map_err(|_| invalid())?),
+        Some(_) => return Err(invalid()),
+    };
+    let repo_path = repo_segments.join("/");
+    let mut out = Map::from_iter([
+        ("kind".to_string(), json!("gitlab")),
+        (
+            "remoteRepo".to_string(),
+            json!({
+                "provider": "gitlab",
+                "baseUrl": base_url,
+                "repoPath": repo_path,
+            }),
+        ),
+        (
+            "branch".to_string(),
+            json!(explicit_branch.as_deref().unwrap_or("main")),
+        ),
+    ]);
+    if let Some(ref nb) = new_branch {
+        out.insert("newBranch".to_string(), json!(nb.as_str()));
+    }
+    Ok(ResolvedGitLabWorkContext {
+        project: Value::Object(out),
+        base_url,
+        repo_path,
+        explicit_branch,
+        new_branch,
+    })
 }
 
 fn summarize_managed_remote_project(project: &Value) -> Option<Value> {

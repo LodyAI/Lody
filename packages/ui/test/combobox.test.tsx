@@ -49,7 +49,10 @@ describe('Combobox input', () => {
     await click(input());
     await typeInto(input(), 'zzz');
     expect(options()).toHaveLength(0);
-    expect(one('[role="listbox"]').parentElement?.textContent).toContain('No language matches.');
+    const list = one('[role="listbox"]');
+    const viewport = list.closest<HTMLElement>('[data-scroll-area-viewport]');
+    expect(viewport?.tabIndex).toBe(-1);
+    expect(list.closest('[data-side]')?.textContent).toContain('No language matches.');
   });
 
   test('the arrow keys walk the filtered list and Enter takes the highlighted row', async () => {

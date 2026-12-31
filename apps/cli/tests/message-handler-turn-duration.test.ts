@@ -64,14 +64,8 @@ type MessageHandlerHost = {
   ): Promise<void>;
   finalizeACPState(sessionId: SessionId, turnId?: string): Promise<void>;
   beginConversationTurn(sessionId: SessionId): string;
-  markACPNotificationsUnread(
-    sessionId: SessionId,
-    doc: SessionDocument,
-    notifications: readonly {
-      sessionId: string;
-      update: { sessionUpdate: 'agent_message_chunk'; content: { type: 'text'; text: string } };
-    }[]
-  ): Promise<void>;
+  enqueueACPUpdate: MessageHandler['enqueueACPUpdate'];
+  flushACPUpdatesNow: MessageHandler['flushACPUpdatesNow'];
 };
 
 const createHandlerHarness = async (
@@ -236,16 +230,17 @@ describe('MessageHandler turn duration (finalize stamps)', () => {
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     try {
-      await updateTestHistory(doc, (history) => [...history, assistantEntry()]);
       await doc.setLastMessageAt(TURN_STARTED_AT);
-      handler.beginConversationTurn(sessionId);
-      await handler.markACPNotificationsUnread(sessionId, doc, [
-        {
-          sessionId,
-          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } },
-        },
-      ]);
+      const turnId = handler.beginConversationTurn(sessionId);
+      handler.enqueueACPUpdate(sessionId, {
+        sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } },
+      });
+      await handler.flushACPUpdatesNow(sessionId);
       const backend = await createSessionBackend(doc);
+      expect(await backend.readHistory()).toMatchObject([
+        { id: turnId, items: [{ type: 'text', text: 'done' }] },
+      ]);
       const apply = backend.applyHistoryAction.bind(backend);
       vi.spyOn(backend, 'applyHistoryAction').mockImplementation(async (action) => {
         entered.resolve();

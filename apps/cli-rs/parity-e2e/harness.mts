@@ -28,6 +28,7 @@ export function appendSessionUserTurn(
     configOptionValues?: Record<string, unknown>;
     extraItems?: Array<Record<string, unknown>>;
     inputBlocks?: Array<Record<string, unknown>>;
+    e2eeIntent?: string;
   } = {}
 ) {
   const sessionMap = doc.getMap('session');
@@ -40,6 +41,7 @@ export function appendSessionUserTurn(
   turnMap.set('timestamp', new Date().toISOString());
   turnMap.set('status', 'pending');
   turnMap.set('finished', true);
+  if (opts.e2eeIntent) turnMap.set('e2eeIntent', opts.e2eeIntent);
 
   const itemsList = turnMap.setContainer('items', new LoroList());
   const textItem = itemsList.pushContainer(new LoroMap());
@@ -193,11 +195,13 @@ export class DataPlaneTestClient {
   private buf = '';
   public readonly messages: DataPlaneMessage[] = [];
   private closed = false;
+  private readonly socketPath: string;
+  private readonly token: string;
 
-  constructor(
-    private readonly socketPath: string,
-    private readonly token: string
-  ) {}
+  constructor(socketPath: string, token: string) {
+    this.socketPath = socketPath;
+    this.token = token;
+  }
 
   async connect(): Promise<void> {
     await new Promise<void>((resolve, reject) => {
@@ -432,9 +436,10 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
 
     hostPort = await getFreePort();
     env = {};
+    const preservedLodyEnv = new Set(['LODY_ACP_DIST_DIR', 'LODY_CLI_DIST_DIR']);
     for (const [k, v] of Object.entries(process.env)) {
       if (v === undefined) continue;
-      if (k.startsWith('LODY_') || k.startsWith('VITE_')) continue;
+      if ((k.startsWith('LODY_') && !preservedLodyEnv.has(k)) || k.startsWith('VITE_')) continue;
       env[k] = v;
     }
     env.HOME = homeDir;
@@ -995,13 +1000,31 @@ export function createGitFixtureRepo(rootDir: string): string {
   return repoDir;
 }
 
+const AGENT_CONFIG_PREPARE_RETRY_TIMEOUT_MS = 15_000;
+const AGENT_CONFIG_PREPARE_RETRY_INTERVAL_MS = 100;
+
+function isTransientAgentConfigPreparingResponse(saved: { status: number; json: any }): boolean {
+  if (saved.status !== 200 || saved.json?.ok !== true) return false;
+  const outcome = saved.json?.result?.outcome;
+  return (
+    outcome?.ok === false &&
+    outcome?.code === 'unavailable' &&
+    typeof outcome?.error === 'string' &&
+    /still preparing/i.test(outcome.error)
+  );
+}
+
 export async function registerMockAcpV2(
   daemon: DaemonHandle,
   dp: DataPlaneTestClient,
   agents: readonly { id: string; name: string; args: string[] }[] = [
     { id: 'cfg-parity-v2', name: 'Mock Parity V2', args: [createMockAcpV2Script(daemon.tmpRoot)] },
   ],
-  options: { mode?: 'auto' | 'rpc' } = {}
+  options: {
+    mode?: 'auto' | 'rpc';
+    rpcReadyTimeoutMs?: number;
+    rpcRetryIntervalMs?: number;
+  } = {}
 ) {
   const { machineId, workspaceId } = daemon;
   const room = { scope: 'flock-doc' as const, flockDocId: `${workspaceId}:mf:${machineId}` };
@@ -1018,22 +1041,46 @@ export async function registerMockAcpV2(
     customAcp: { command: process.execPath, args },
   }));
 
-  const useRpc = options.mode === 'rpc' && daemon.target === 'rust';
+  const useRpc = options.mode === 'rpc';
   if (useRpc) {
+    const rpcReadyTimeoutMs = options.rpcReadyTimeoutMs ?? AGENT_CONFIG_PREPARE_RETRY_TIMEOUT_MS;
+    const rpcRetryIntervalMs = options.rpcRetryIntervalMs ?? AGENT_CONFIG_PREPARE_RETRY_INTERVAL_MS;
     for (const config of configs) {
-      const saved = await daemon.machineRpc({
-        workspaceId,
-        machineId,
-        method: 'machine/agent-config',
-        params: {
-          action: 'save',
-          operationId: crypto.randomUUID(),
-          expectedRevision: null,
-          config,
-        },
-      });
-      if (saved.status !== 200 || !saved.json?.ok || !saved.json?.result?.outcome?.ok) {
-        throw new Error(`Failed to save mock Agent ${config.id}: ${JSON.stringify(saved.json)}`);
+      const operationId = crypto.randomUUID();
+      const deadline = Date.now() + rpcReadyTimeoutMs;
+      let attempts = 0;
+      while (true) {
+        attempts += 1;
+        const saved = await daemon.machineRpc({
+          workspaceId,
+          machineId,
+          method: 'machine/agent-config',
+          params: {
+            action: 'save',
+            operationId,
+            expectedRevision: null,
+            config,
+          },
+        });
+        if (
+          saved.status === 200 &&
+          saved.json?.ok === true &&
+          saved.json?.result?.outcome?.ok === true
+        ) {
+          break;
+        }
+        if (!isTransientAgentConfigPreparingResponse(saved)) {
+          throw new Error(
+            `Failed to save mock Agent ${config.id} (status=${saved.status}): ${JSON.stringify(saved.json)}`
+          );
+        }
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          throw new Error(
+            `Timed out after ${rpcReadyTimeoutMs}ms (${attempts} attempts) waiting for Agent store readiness while saving mock Agent ${config.id}: ${JSON.stringify(saved.json)}`
+          );
+        }
+        await sleep(Math.min(rpcRetryIntervalMs, remainingMs));
       }
     }
   } else {
@@ -1186,6 +1233,10 @@ rl.on('line', (line) => {
     }
     return;
   }
+  if (msg.id === 'perm-req-2' && msg.result) {
+    // The first call remains blocked. Its reply is what ends the turn.
+    return;
+  }
   if (msg.id === 'perm-req-1' && msg.result) {
     const outcome = msg.result?.outcome?.outcome;
     send({
@@ -1210,7 +1261,8 @@ rl.on('line', (line) => {
         update: {
           sessionUpdate: 'agent_message_chunk',
           messageId: 'perm-reply-' + turnCounter,
-          content: { type: 'text', text: 'Permission outcome=' + String(outcome) },
+          content: { type: 'text', text: 'Permission outcome=' + String(outcome)
+            + (msg.result.outcome?._meta?.claudeCode?.askUserQuestion?.answers?.Database === 'Postgres' ? ' answer=Postgres' : '') },
         },
       },
     });
@@ -1387,31 +1439,48 @@ rl.on('line', (line) => {
       return;
     }
     if (text.includes('NEED_PERMISSION')) {
-      send({
-        jsonrpc: '2.0',
-        method: 'session/update',
-        params: {
-          sessionId: 'acp-v2-sess-1',
-          update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-perm-1', title: 'Run shell command', status: 'pending', kind: 'execute' },
-        },
-      });
-      send({
-        jsonrpc: '2.0',
-        id: 'perm-req-1',
-        method: 'session/request_permission',
-        params: {
-          sessionId: 'acp-v2-sess-1',
-          title: 'Run shell command',
-          subject: {
-            type: 'tool_call',
-            toolCall: { toolCallId: 'tc-perm-1', title: 'Run shell command', status: 'pending', kind: 'execute' },
+      const plan = text.includes('NEED_PERMISSION plan');
+      const question = text.includes('NEED_PERMISSION question');
+      const parallel = text.includes('NEED_PERMISSION parallel');
+      const title = plan ? 'Approve implementation plan' : question ? 'Choose a database' : 'Run shell command';
+      const kind = plan ? 'switch_mode' : question ? 'think' : 'execute';
+      const meta = question ? {
+        claudeCode: {
+          requestType: 'askUserQuestion',
+          askUserQuestion: {
+            version: 1,
+            allowCustomAnswer: true,
+            questions: [{
+              question: 'Which database?', header: 'Database',
+              options: [{ label: 'Postgres', description: 'PostgreSQL' }], multiSelect: false,
+            }],
           },
-          options: [
-            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
-            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
-          ],
         },
-      });
+      } : undefined;
+      for (const n of parallel ? [1,2] : [1]) {
+        const toolCall = {
+          toolCallId: 'tc-perm-' + n, title, status: 'pending', kind,
+          ...(plan ? {rawInput: {plan: 'Use Postgres'}} : {}),
+        };
+        send({
+          jsonrpc: '2.0', method: 'session/update',
+          params: {
+            sessionId: 'acp-v2-sess-1',
+            update: {sessionUpdate: 'tool_call_update', ...toolCall},
+          },
+        });
+        send({
+          jsonrpc: '2.0', id: 'perm-req-' + n, method: 'session/request_permission',
+          params: {
+            sessionId: 'acp-v2-sess-1', title, _meta: meta,
+            subject: { type: 'tool_call', toolCall },
+            options: [
+              { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+            ],
+          },
+        });
+      }
       return;
     }
 

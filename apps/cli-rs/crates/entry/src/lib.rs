@@ -16,6 +16,7 @@ pub mod error_map;
 mod history_ipc;
 pub mod host;
 pub mod ipc;
+mod local_workspaces_ipc;
 mod machine_agent_config_ipc;
 mod machine_monitor_plane;
 mod machine_rpc_ipc;
@@ -33,6 +34,7 @@ mod plaintext_streams_parity;
 mod preview_ipc;
 mod project_history_ipc;
 mod project_ipc;
+mod remote_attach;
 mod remote_automation;
 pub mod runner;
 mod session_call_tool;
@@ -41,10 +43,13 @@ mod session_fork_ipc;
 mod session_inbox_ipc;
 mod session_title_goal_ipc;
 mod socket_paths;
+#[cfg(unix)]
+pub use socket_paths::resolve_private_short_socket_dir;
 mod startup_workspaces;
 pub mod terminal;
 mod today_assets_ipc;
 mod workspace_bundle_cli;
+mod workspace_move;
 pub use workspace_bundle_cli::{
     WORKSPACE_BUNDLE_PLAINTEXT_WARNING, WorkspaceExportArgs, WorkspaceImportArgs,
     format_import_plan,
@@ -63,11 +68,10 @@ pub use host::{
     dispatch_machine_rpc_value, prepare_daemon_host_context, read_daemon_update_status,
 };
 pub use ipc::{
-    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, DeferredRemoteSyncResolver,
-    LocalDaemonOptions, format_history_json, probe_live_daemon, query_live_daemon_machine_id,
-    resolve_local_machine_name, send_unix_http, send_unix_http_with_headers, serve_local_daemon,
-    serve_local_daemon_with_data_plane, serve_local_daemon_with_options,
-    serve_local_daemon_with_remote_sync,
+    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, DeferredRemoteSyncOutcome,
+    DeferredRemoteSyncResolver, LocalDaemonOptions, format_history_json, probe_live_daemon,
+    query_live_daemon_machine_id, resolve_local_machine_name, send_unix_http,
+    send_unix_http_with_headers, serve_local_daemon,
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort, ErrorCode,
@@ -211,7 +215,10 @@ enum DaemonSubcommand {
         #[arg(long = "exit-on-stdin-eof")]
         exit_on_stdin_eof: bool,
     },
-    Runner,
+    Runner {
+        #[arg(long = "paired-workspace", value_name = "ACCOUNT/WORKSPACE")]
+        paired_workspace: Option<String>,
+    },
     Stop,
     Status {
         #[arg(long)]
@@ -395,7 +402,10 @@ pub enum DispatchPlan {
         machine_name: Option<String>,
         paired_workspace: Option<String>,
     },
-    RunDaemonRunner,
+    RunDaemonRunner {
+        resume: bool,
+        paired_workspace: Option<String>,
+    },
     StopDaemon,
     DaemonAutostart {
         action: DaemonAutostartAction,
@@ -556,7 +566,10 @@ fn parse_cli_args_with_offer_env(
             json,
         }),
         Some(CliCommand::Logout { json }) => Ok(DispatchPlan::Logout { json }),
-        Some(CliCommand::DaemonRunner) => Ok(DispatchPlan::RunDaemonRunner),
+        Some(CliCommand::DaemonRunner) => Ok(DispatchPlan::RunDaemonRunner {
+            resume: true,
+            paired_workspace: None,
+        }),
         Some(CliCommand::Daemon { action }) => match action {
             Some(DaemonSubcommand::Start {
                 skip_auth_check,
@@ -579,7 +592,12 @@ fn parse_cli_args_with_offer_env(
                 machine_name: None,
                 paired_workspace: None,
             }),
-            Some(DaemonSubcommand::Runner) => Ok(DispatchPlan::RunDaemonRunner),
+            Some(DaemonSubcommand::Runner { paired_workspace }) => {
+                Ok(DispatchPlan::RunDaemonRunner {
+                    resume: false,
+                    paired_workspace,
+                })
+            }
             Some(DaemonSubcommand::Stop) => Ok(DispatchPlan::StopDaemon),
             Some(DaemonSubcommand::Status { json }) => Ok(DispatchPlan::OneShot(if json {
                 OneShotAction::StatusJson
@@ -798,15 +816,30 @@ pub fn notify_live_daemon_cloud_recheck(data_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(), String> {
-    if probe_live_daemon(data_dir).is_some() {
+pub fn start_daemon_detached(
+    data_dir: &Path,
+    clock: &dyn ClockPort,
+    paired_workspace: Option<&str>,
+) -> Result<(), String> {
+    let ready = || -> Result<bool, String> {
+        let Some(meta) = probe_live_daemon(data_dir) else {
+            return Ok(false);
+        };
+        if let Some(requested) = paired_workspace
+            && meta.paired_workspace.as_deref() != Some(requested.trim())
+        {
+            return Err("the running daemon is not serving this pairing; stop it before changing workspaces".into());
+        }
+        Ok(true)
+    };
+    if ready()? {
         return Ok(());
     }
     // Never spawn a second runner while an existing runner holds `runner.lock`.
     if runner::is_runner_lock_held(data_dir) {
         let started = clock.now_monotonic_ms();
         while clock.now_monotonic_ms().elapsed_since(started) < 15_000 {
-            if probe_live_daemon(data_dir).is_some() {
+            if ready()? {
                 return Ok(());
             }
             if !runner::is_runner_lock_held(data_dir) {
@@ -814,7 +847,7 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
             }
             std::thread::sleep(Duration::from_millis(30));
         }
-        if probe_live_daemon(data_dir).is_some() {
+        if ready()? {
             return Ok(());
         }
         if runner::is_runner_lock_held(data_dir) {
@@ -822,15 +855,19 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
         }
     }
     let exe = std::env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;
+    let mut args = vec!["daemon", "runner"];
+    if let Some(reference) = paired_workspace {
+        args.extend(["--paired-workspace", reference]);
+    }
     #[cfg(windows)]
     {
-        lody_win_pipe_acl::spawn_detached_nul_stdio(&exe, &["daemon", "runner"])
+        lody_win_pipe_acl::spawn_detached_nul_stdio(&exe, &args)
             .map_err(|e| format!("spawn daemon runner: {e}"))?;
     }
     #[cfg(not(windows))]
     {
         Command::new(exe)
-            .args(["daemon", "runner"])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -840,7 +877,7 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
 
     let started = clock.now_monotonic_ms();
     while clock.now_monotonic_ms().elapsed_since(started) < 15_000 {
-        if probe_live_daemon(data_dir).is_some() {
+        if ready()? {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(30));
@@ -1382,15 +1419,11 @@ pub fn execute_offline_oneshot_with_data_dir(
             path, workspace, ..
         } => {
             let (workspace_id, _) = resolve_project_workspace(service, &caller, workspace)?;
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "project".to_string());
             let resp = service.execute(
                 &caller,
                 AppCommand::RegisterWorkspaceProject {
                     workspace_id: workspace_id.clone(),
-                    name,
+                    name: None,
                     root_path: path,
                 },
             )?;

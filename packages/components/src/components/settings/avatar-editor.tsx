@@ -1,3 +1,4 @@
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Pencil } from 'lucide-react';
@@ -114,29 +115,29 @@ export function AvatarEditor({
     if (!open) setCropFile(null);
   };
 
-  const handleCropConfirm = async (file: File, crop: AvatarCropArea): Promise<boolean> => {
-    setIsUploading(true);
-    try {
-      let croppedFile: File;
-      try {
-        croppedFile = await cropAvatarFile(file, crop);
-      } catch {
-        toast.error(t('settings.avatar.crop.failed'));
-        return false;
-      }
-
-      try {
-        await onUpload(croppedFile);
-        return true;
-      } catch (error) {
-        toast.error(t('settings.profile.avatar.uploadFailed'), {
-          description: describeAccountActionError(error, t),
-        });
-        return false;
-      }
-    } finally {
-      setIsUploading(false);
-    }
+  const handleCropConfirm = (file: File, crop: AvatarCropArea) => {
+    void runConfirmedAction(
+      t,
+      async () => {
+        setIsUploading(true);
+        try {
+          let croppedFile: File;
+          try {
+            croppedFile = await cropAvatarFile(file, crop);
+          } catch {
+            throw new Error(t('settings.avatar.crop.failed'));
+          }
+          try {
+            await onUpload(croppedFile);
+          } catch (error) {
+            throw new Error(describeAccountActionError(error, t));
+          }
+        } finally {
+          setIsUploading(false);
+        }
+      },
+      { failureTitle: t('settings.profile.avatar.uploadFailed') }
+    );
   };
 
   const avatar =

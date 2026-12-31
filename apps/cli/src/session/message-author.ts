@@ -3,10 +3,10 @@ import {
   findAcpCapabilityModelName,
   getStaticBuiltinAcpCapabilities,
   resolveAgentBrandId,
+  resolveConfiguredModelId,
   getWorkspaceFlockDocId,
-  listWorkspaceAgentRoles,
+  readWorkspaceAgentRolesFromFlock,
   snapshotAgentRole,
-  readWorkspaceFlockRowsFromFlock,
   type AgentConfigMeta,
   type AgentMessageAuthor,
   type ModelInfo,
@@ -73,7 +73,7 @@ export async function resolveSessionMessageAuthor(
       : undefined;
   if (!role && roleId && workspaceId) {
     const handle = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
-    const matchedRole = listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(handle.flock)).find(
+    const matchedRole = readWorkspaceAgentRolesFromFlock(handle.flock).find(
       (candidate) =>
         candidate.id === roleId &&
         candidate.revision === inputConfig?.agentRoleRevision &&
@@ -82,12 +82,8 @@ export async function resolveSessionMessageAuthor(
     );
     role = matchedRole ? snapshotAgentRole(matchedRole) : undefined;
   }
-  const configuredModelId =
-    inputConfig?.modelId ??
-    (typeof inputConfig?.configOptionValues?.model === 'string'
-      ? inputConfig.configOptionValues.model
-      : undefined);
-  const targetModelId = modelInfo?.modelId?.trim() || configuredModelId?.trim();
+  const configuredModelId = resolveConfiguredModelId(inputConfig);
+  const targetModelId = modelInfo?.modelId?.trim() || configuredModelId;
   const needsModelNameLookup =
     Boolean(targetModelId) && (!modelInfo?.name?.trim() || modelInfo.name.trim() === targetModelId);
   const modelName = needsModelNameLookup

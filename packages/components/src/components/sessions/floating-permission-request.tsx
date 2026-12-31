@@ -1,3 +1,4 @@
+import { hasSeparatePlanItem, resolvePlanExitMarkdown } from '../ai-gui/plan-surface';
 import {
   useCallback,
   useEffect,
@@ -7,12 +8,13 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { ChevronDown, CircleStop } from 'lucide-react';
+import { AlertCircle, ChevronDown, CircleStop } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import { Button, ButtonGroup } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
-import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { corner, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { themeEasing, themeSpace } from '../../style/theme-scale.stylex';
 import {
   createAskUserQuestionPermissionOutcome,
@@ -48,7 +50,6 @@ import {
   hasPendingPermissionRequest,
   isSessionActiveForPendingRequests,
   RequestPositionControl,
-  RequestQueueStrip,
   usePendingRequestQueue,
   type PendingAskUserQuestion,
   type PendingPermission,
@@ -89,6 +90,16 @@ const styles = stylex.create({
     marginInline: themeSpace[3],
     marginBottom: themeSpace[2],
   },
+  questionHeaderStrip: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: '2px',
+    marginBottom: space[1],
+    fontSize: text.footnoteSize,
+    color: colors.tertiaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
   /**
    * It stands in the composer's place, so it is the composer's rung and scale:
    * a card of small controls, not a dialog. The question, what it is about,
@@ -96,8 +107,9 @@ const styles = stylex.create({
    */
   card: {
     boxSizing: 'border-box',
+    width: '100%',
     minWidth: 0,
-    maxWidth: '100%',
+    maxWidth: 'min(100%, 56rem)',
     display: 'flex',
     flexDirection: 'column',
     gap: space[2],
@@ -146,10 +158,13 @@ const styles = stylex.create({
   subject: {
     boxSizing: 'border-box',
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'baseline',
-    gap: space[3],
+    columnGap: space[3],
+    rowGap: space[1],
     maxHeight: '9.5em',
     overflowY: 'auto',
+    scrollbarWidth: 'thin',
     overscrollBehavior: 'contain',
     paddingInline: space[3],
     paddingBlock: space[2],
@@ -159,16 +174,34 @@ const styles = stylex.create({
     fontFamily: MONO,
     fontSize: text.footnoteSize,
     lineHeight: '18px',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
+    outline: {
+      default: 'none',
+      ':focus-visible': '2px solid transparent',
+    },
+    outlineOffset: '-2px',
   },
-  subjectBody: { flexGrow: 1, minWidth: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' },
-  subjectLine: { display: 'block' },
+  subjectBody: { flexGrow: 1, minWidth: 0, whiteSpace: 'pre-wrap', overflowWrap: 'break-word' },
+  subjectLine: { display: 'block', overflowWrap: 'anywhere' },
+  subjectEmpty: {
+    fontStyle: 'italic',
+    color: `color-mix(in oklab, ${colors.label} 15%, ${colors.secondaryLabel})`,
+  },
   subjectWhere: {
-    flexShrink: 0,
-    maxWidth: '40%',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    color: colors.tertiaryLabel,
+    marginInlineStart: 'auto',
+    maxWidth: '100%',
+    overflowWrap: 'anywhere',
+    color: `color-mix(in oklab, ${colors.label} 15%, ${colors.secondaryLabel})`,
+  },
+  subjectCue: {
+    margin: 0,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
   },
 
   status: {
@@ -176,6 +209,17 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
+  },
+  statusRow: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: space[1.5],
+  },
+  statusIcon: {
+    flexShrink: 0,
+    width: '14px',
+    height: '14px',
+    marginTop: '1px',
   },
   statusError: { color: colors.destructive },
 
@@ -197,6 +241,10 @@ const styles = stylex.create({
     minWidth: 0,
     maxWidth: '100%',
   },
+  answerButton: {
+    minWidth: '24px',
+    minHeight: '24px',
+  },
   optionLabel: {
     minWidth: 0,
     maxWidth: '32em',
@@ -206,6 +254,22 @@ const styles = stylex.create({
   menuLabel: { paddingBlock: space[1.5], textAlign: 'start' },
   menuChevron: { width: '12px', height: '12px', flexShrink: 0 },
 });
+
+function resolveOptionDisplayName(option: PermissionOption, t: TFunction): string {
+  if (option.name.trim().length > 0) return option.name;
+  switch (resolvePermissionOptionTone(option)) {
+    case 'allow':
+      return t('sessions.permission.fallbackAllowOnce', 'Allow once');
+    case 'allowAlways':
+      return t('sessions.permission.fallbackAllowAlways', 'Always allow');
+    case 'reject':
+      return t('sessions.permission.fallbackRejectOnce', 'Decline');
+    case 'rejectAlways':
+      return t('sessions.permission.fallbackRejectAlways', 'Always decline');
+    default:
+      return option.optionId.trim() || t('sessions.permission.otherChoices', 'Choose an answer');
+  }
+}
 
 export interface PermissionPromptProps {
   toolCall: ToolCallContent;
@@ -221,6 +285,8 @@ export interface PermissionPromptProps {
   position?: RequestPosition;
   /** Stop the agent instead of answering. */
   onStop?: () => void;
+  /** True while a stop request is in flight for the active turn. */
+  isStopping?: boolean;
   /** Take keyboard focus on arrival when nothing else holds it. */
   autoFocus?: boolean;
   className?: string;
@@ -248,16 +314,21 @@ export function PermissionPrompt({
   isReady = true,
   position,
   onStop,
+  isStopping = false,
   autoFocus = false,
   className,
 }: PermissionPromptProps) {
   const { t } = useTranslation();
   const cardRef = useRef<HTMLDivElement>(null);
+  const subjectRef = useRef<HTMLDivElement>(null);
   const answerRefs = useRef(new Map<string, HTMLButtonElement>());
   const questionKind = resolvePermissionQuestionKind(toolCall.kind);
   const heading = resolvePermissionHeading(permission) ?? t(QUESTION_KEYS[questionKind]);
   const reason = resolvePermissionReason(permission);
   const subject = resolvePermissionSubject(toolCall);
+  const showEmptyCommand =
+    questionKind === 'command' &&
+    (!subject || (subject.type === 'command' && !subject.command.trim()));
   const subjectText =
     subject?.type === 'text' && !restates(subject.text, heading) ? subject.text : null;
   const suggestedOptionId = resolveSuggestedOptionId(permission);
@@ -313,15 +384,30 @@ export function PermissionPrompt({
       if (dismissOptionId && !disabled) {
         event.preventDefault();
         onSelect(dismissOptionId);
+      } else if (permission.options.length === 0 && onStop && isReady) {
+        event.preventDefault();
+        onStop();
       }
+      return;
+    }
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl === subjectRef.current) {
+      return;
+    }
+    if (
+      activeEl instanceof HTMLElement &&
+      activeEl.hasAttribute('data-permission-more-trigger') &&
+      (event.key === 'ArrowDown' || event.key === 'ArrowUp')
+    ) {
       return;
     }
     const forward = event.key === 'ArrowDown' || event.key === 'ArrowRight';
     const backward = event.key === 'ArrowUp' || event.key === 'ArrowLeft';
     if (!forward && !backward) return;
+    if (answers.length === 0) return;
     event.preventDefault();
     const currentIndex = answers.findIndex(
-      (option) => answerRefs.current.get(option.optionId) === document.activeElement
+      (option) => answerRefs.current.get(option.optionId) === activeEl
     );
     if (currentIndex === -1) {
       // The first step lands on the suggestion, whichever arrow it was: its
@@ -341,12 +427,13 @@ export function PermissionPrompt({
 
   const renderFamily = (family: { main: PermissionOption; more: PermissionOption[] }) => {
     const { main, more } = family;
+    const mainDisplayName = resolveOptionDisplayName(main, t);
     const description = resolvePermissionOptionDescription(main);
     const tone = resolvePermissionOptionTone(main);
     // Keep sentences in the reading surface. Full-width characters consume
     // two places in this conservative compact-control label budget.
     const menuOnly =
-      Array.from(main.name).reduce(
+      Array.from(mainDisplayName).reduce(
         (width, character) => width + (character.codePointAt(0)! > 255 ? 2 : 1),
         0
       ) > 32;
@@ -364,7 +451,9 @@ export function PermissionPrompt({
             data-tone={resolvePermissionOptionTone(option)}
             onClick={() => onSelect(option.optionId)}
           >
-            <span {...stylex.props(styles.optionLabel, styles.menuLabel)}>{option.name}</span>
+            <span {...stylex.props(styles.optionLabel, styles.menuLabel)}>
+              <bdi dir="auto">{resolveOptionDisplayName(option, t)}</bdi>
+            </span>
           </Menu.Item>
         ))}
       </Menu.Content>
@@ -380,11 +469,17 @@ export function PermissionPrompt({
         <Menu.Root key={main.optionId}>
           <Menu.Trigger
             render={
-              <Button ref={registerAnswer} variant={variant} size="small" disabled={disabled} />
+              <Button
+                ref={registerAnswer}
+                variant={variant}
+                size="small"
+                disabled={disabled}
+                xstyle={styles.answerButton}
+              />
             }
           >
             {sendingFamily === family ? <Spinner size="small" /> : null}
-            {label}
+            <bdi dir="auto">{label}</bdi>
             <ChevronDown aria-hidden="true" {...stylex.props(styles.menuChevron)} />
           </Menu.Trigger>
           {renderOptions(
@@ -400,6 +495,7 @@ export function PermissionPrompt({
           variant={variant}
           size="small"
           disabled={disabled}
+          xstyle={styles.answerButton}
           title={description ?? undefined}
           aria-keyshortcuts={main.optionId === dismissOptionId ? 'Escape' : undefined}
           data-testid={`permission-option-${main.optionId}`}
@@ -407,7 +503,7 @@ export function PermissionPrompt({
           onClick={() => onSelect(main.optionId)}
         >
           {sendingFamily === family ? <Spinner size="small" /> : null}
-          {main.name}
+          <bdi dir="auto">{mainDisplayName}</bdi>
         </Button>
         {more.length > 0 ? (
           <Menu.Root>
@@ -418,6 +514,8 @@ export function PermissionPrompt({
                   size="small"
                   icon
                   disabled={disabled}
+                  xstyle={styles.answerButton}
+                  data-permission-more-trigger=""
                   aria-label={t('sessions.permission.moreAnswers', 'More answers')}
                 />
               }
@@ -435,6 +533,7 @@ export function PermissionPrompt({
     <div
       ref={cardRef}
       role="group"
+      data-native-tab-scope=""
       data-testid="permission-request-card"
       tabIndex={-1}
       aria-label={heading}
@@ -443,9 +542,19 @@ export function PermissionPrompt({
     >
       <div {...stylex.props(styles.header)}>
         <div {...stylex.props(styles.headerText)}>
-          <p {...stylex.props(styles.title)}>{heading}</p>
-          {reason ? <p {...stylex.props(styles.description)}>{reason}</p> : null}
-          {subjectText ? <p {...stylex.props(styles.description)}>{subjectText}</p> : null}
+          <p {...stylex.props(styles.title)} dir="auto">
+            {heading}
+          </p>
+          {reason ? (
+            <p {...stylex.props(styles.description)} dir="auto">
+              {reason}
+            </p>
+          ) : null}
+          {subjectText ? (
+            <p {...stylex.props(styles.description)} dir="auto">
+              {subjectText}
+            </p>
+          ) : null}
         </div>
         {(position && position.total > 1) || onStop ? (
           <div {...stylex.props(styles.corner)}>
@@ -455,51 +564,85 @@ export function PermissionPrompt({
                 variant="ghost"
                 size="small"
                 icon
-                aria-label={t('sessions.permission.stop', 'Stop the agent')}
-                title={t('sessions.permission.stop', 'Stop the agent')}
+                disabled={isStopping || !isReady}
+                aria-busy={isStopping}
+                aria-label={
+                  isStopping
+                    ? t('sessions.stopping', 'Stopping…')
+                    : t('sessions.permission.stop', 'Stop the agent')
+                }
+                title={
+                  isStopping
+                    ? t('sessions.stopping', 'Stopping…')
+                    : t('sessions.permission.stop', 'Stop the agent')
+                }
                 onClick={onStop}
               >
-                <CircleStop aria-hidden="true" />
+                {isStopping ? <Spinner size="small" /> : <CircleStop aria-hidden="true" />}
               </Button>
             ) : null}
           </div>
         ) : null}
       </div>
 
-      {subject && subject.type !== 'text' ? (
-        <div
-          {...stylex.props(styles.subject)}
-          aria-label={t('sessions.permission.subject', 'What the agent wants to do')}
-        >
-          <span {...stylex.props(styles.subjectBody)}>
-            {subject.type === 'command'
-              ? subject.command
-              : subject.paths.map((path) => (
+      {(subject && subject.type !== 'text') || showEmptyCommand ? (
+        <>
+          <div
+            ref={subjectRef}
+            role="region"
+            tabIndex={0}
+            {...stylex.props(styles.subject)}
+            aria-label={t('sessions.permission.subject', 'What the agent wants to do')}
+          >
+            <span {...stylex.props(styles.subjectBody)}>
+              {showEmptyCommand ? (
+                <span {...stylex.props(styles.subjectEmpty)}>
+                  {t('sessions.permission.emptyCommand', '(empty command)')}
+                </span>
+              ) : subject?.type === 'command' ? (
+                <bdi dir="auto">{subject.command}</bdi>
+              ) : subject?.type === 'paths' ? (
+                subject.paths.map((path) => (
                   <span key={path} {...stylex.props(styles.subjectLine)}>
-                    {path}
+                    <bdi dir="auto">{path}</bdi>
                   </span>
-                ))}
-          </span>
-          {subject.type === 'command' && subject.cwd ? (
-            <span {...stylex.props(styles.subjectWhere)} title={subject.cwd}>
-              {t('sessions.permission.inDirectory', 'in {{path}}', { path: subject.cwd })}
+                ))
+              ) : null}
             </span>
+            {subject?.type === 'command' && subject.cwd ? (
+              <span {...stylex.props(styles.subjectWhere)} title={subject.cwd}>
+                <bdi dir="auto">
+                  {t('sessions.permission.inDirectory', 'in {{path}}', { path: subject.cwd })}
+                </bdi>
+              </span>
+            ) : null}
+          </div>
+          {subject?.type === 'paths' && subject.paths.length > 6 ? (
+            <p {...stylex.props(styles.subjectCue)}>
+              {t('sessions.permission.filesCount', '{{count}} files — scroll to review all', {
+                count: subject.paths.length,
+              })}
+            </p>
           ) : null}
-        </div>
+        </>
       ) : null}
 
       {subject?.type === 'command' && subject.truncated ? (
-        <p role="note" {...stylex.props(styles.status, styles.statusError)}>
-          {t(
-            'sessions.permission.commandTruncated',
-            'This command is longer than 1 KB and only its beginning is shown. Approve only if you trust the rest.'
-          )}
+        <p role="note" {...stylex.props(styles.status, styles.statusRow, styles.statusError)}>
+          <AlertCircle aria-hidden="true" {...stylex.props(styles.statusIcon)} />
+          <span>
+            {t(
+              'sessions.permission.commandTruncated',
+              'This command is longer than 1 KB and only its beginning is shown. Approve only if you trust the rest.'
+            )}
+          </span>
         </p>
       ) : null}
 
       {error ? (
-        <p role="alert" {...stylex.props(styles.status, styles.statusError)}>
-          {error}
+        <p role="alert" {...stylex.props(styles.status, styles.statusRow, styles.statusError)}>
+          <AlertCircle aria-hidden="true" {...stylex.props(styles.statusIcon)} />
+          <span>{error}</span>
         </p>
       ) : !isReady ? (
         <p {...stylex.props(styles.status)}>
@@ -507,7 +650,36 @@ export function PermissionPrompt({
         </p>
       ) : null}
 
-      <div {...stylex.props(styles.footer)}>{families.map(renderFamily)}</div>
+      {families.length === 0 ? (
+        <p role="status" {...stylex.props(styles.status, styles.statusRow)}>
+          <AlertCircle aria-hidden="true" {...stylex.props(styles.statusIcon)} />
+          <span>
+            {t(
+              'sessions.permission.noOptions',
+              'No approval options were provided for this request.'
+            )}
+          </span>
+        </p>
+      ) : null}
+
+      {families.length > 0 ? (
+        <div {...stylex.props(styles.footer)}>{families.map(renderFamily)}</div>
+      ) : onStop ? (
+        <div {...stylex.props(styles.footer)}>
+          <Button
+            variant="secondary"
+            size="small"
+            disabled={!isReady || isStopping}
+            aria-busy={isStopping}
+            onClick={onStop}
+          >
+            {isStopping ? <Spinner size="small" /> : <CircleStop aria-hidden="true" />}
+            {isStopping
+              ? t('sessions.stopping', 'Stopping…')
+              : t('sessions.permission.stop', 'Stop the agent')}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -543,6 +715,7 @@ const QUESTION_KEYS: Record<PermissionQuestionKind, string> = {
 };
 
 export interface FloatingPermissionRequestProps {
+  interactions?: import('./use-pending-interactions').InteractionQueue;
   onRespond?: () => void;
   onResolved?: (
     requestId: string,
@@ -557,8 +730,13 @@ export interface FloatingPermissionRequestProps {
   sessionHistory: PendingPermissionHistorySource;
   /** Stop the agent instead of answering; the composer holding Stop is hidden. */
   onStop?: () => void;
+  /** True while a stop request is in flight for the active turn. */
+  isStopping?: boolean;
+  /** Take keyboard focus on arrival when nothing else holds it (defaults to true). */
+  autoFocus?: boolean;
 }
 
+const requestKey = (entry: PendingPermission) => entry.interactionId ?? entry.permission.requestId;
 type Sending = { requestId: string; optionId: string } | null;
 type SendError = { requestId: string; message: string } | null;
 
@@ -573,6 +751,7 @@ type SendError = { requestId: string; message: string } | null;
  * them, and answering one brings up the next in the same place.
  */
 export function FloatingPermissionRequest({
+  interactions,
   onRespond,
   onResolved,
   liftAboveKeyboard = false,
@@ -580,6 +759,8 @@ export function FloatingPermissionRequest({
   sessionStatus,
   sessionHistory,
   onStop,
+  isStopping = false,
+  autoFocus = true,
 }: FloatingPermissionRequestProps) {
   const { t } = useTranslation();
   const { respondToPermission, isReady } = usePermissionResponse();
@@ -588,15 +769,16 @@ export function FloatingPermissionRequest({
   const [sendError, setSendError] = useState<SendError>(null);
 
   const pendingList = useMemo(() => {
+    if (interactions) return interactions.pending;
     if (!isSessionActiveForPendingRequests(sessionStatus)) return [];
     return findPendingPermissions(sessionHistory);
-  }, [sessionStatus, sessionHistory]);
+  }, [interactions, sessionStatus, sessionHistory]);
 
   useKeyboardAwareScrollIntoView(askQuestionScrollRef);
 
   const { current, position } = usePendingRequestQueue(
     pendingList,
-    (entry) => entry.permission.requestId
+    (entry) => entry.interactionId ?? entry.permission.requestId
   );
 
   const respond = useCallback(
@@ -607,13 +789,15 @@ export function FloatingPermissionRequest({
     ) => {
       if (!isReady || sending) return;
       onRespond?.();
-      setSending({ requestId: entry.permission.requestId, optionId });
+      setSending({ requestId: requestKey(entry), optionId });
       setSendError(null);
       try {
-        await respondToPermission(sessionId, entry.permission.requestId, outcome, {
-          turnId: entry.turnId,
-          prompt: extractPermissionResponsePrompt(entry.toolCall) ?? null,
-        });
+        if (interactions) await interactions.respond(entry, outcome);
+        else
+          await respondToPermission(sessionId, entry.permission.requestId, outcome, {
+            turnId: entry.turnId,
+            prompt: extractPermissionResponsePrompt(entry.toolCall) ?? null,
+          });
         onResolved?.(
           entry.permission.requestId,
           entry.askQuestionMeta !== null ? 'elicitation' : 'permission',
@@ -623,7 +807,7 @@ export function FloatingPermissionRequest({
       } catch (error) {
         console.error('Failed to respond to permission request:', error);
         setSendError({
-          requestId: entry.permission.requestId,
+          requestId: requestKey(entry),
           message: t(
             'sessions.permission.sendFailed',
             "Your answer didn't reach the agent. Try again."
@@ -633,15 +817,64 @@ export function FloatingPermissionRequest({
         setSending(null);
       }
     },
-    [isReady, onResolved, onRespond, respondToPermission, sending, sessionId, t]
+    [interactions, isReady, onResolved, onRespond, respondToPermission, sending, sessionId, t]
   );
 
-  if (!current) return null;
+  if (!current) {
+    if (!interactions?.waiting) return null;
+    return (
+      <div {...stylex.props(styles.permissionBody)}>
+        <ConversationColumn>
+          <div {...stylex.props(styles.questionHeaderStrip)} role="status">
+            {interactions.loading ? (
+              <Spinner size="small" />
+            ) : interactions.failed ? (
+              t('sessions.permission.unavailable', 'Could not load the request from the agent.')
+            ) : (
+              t('sessions.permission.checking', 'Waiting for the agent’s request…')
+            )}
+            <Button variant="ghost" size="small" onClick={interactions.retry}>
+              {t('common.retry', 'Retry')}
+            </Button>
+            {onStop ? (
+              <Button variant="ghost" size="small" disabled={isStopping} onClick={onStop}>
+                {t('sessions.permission.stop', 'Stop the agent')}
+              </Button>
+            ) : null}
+          </div>
+        </ConversationColumn>
+      </div>
+    );
+  }
 
-  const requestId = current.permission.requestId;
+  // The transcript normally renders the plan above the prompt. If that turn
+  // is still missing, the person must be able to review what they approve.
+  const plan =
+    current.interactionId && current.toolCall.kind === 'switch_mode'
+      ? resolvePlanExitMarkdown(current.toolCall)
+      : null;
+  const showPlan =
+    plan &&
+    !sessionHistory?.some((turn) => {
+      if (turn?.id !== current.turnId) return false;
+      const items = (turn.items ?? []) as MessageContent[];
+      return (
+        hasSeparatePlanItem(items) ||
+        items.some(
+          (item) =>
+            item.type === 'tool_call' &&
+            item.toolCallId === current.toolCall.toolCallId &&
+            resolvePlanExitMarkdown(item) === plan
+        )
+      );
+    });
+  const requestId = requestKey(current);
   const sendingOptionId = sending?.requestId === requestId ? sending.optionId : null;
   const error = sendError?.requestId === requestId ? sendError.message : null;
   const isCurrentQuestion = current.askQuestionMeta !== null;
+  const stopLabel = isStopping
+    ? t('sessions.stopping', 'Stopping…')
+    : t('sessions.permission.stop', 'Stop the agent');
 
   // Keep each pending form mounted across request navigation. Only the current
   // one is visible and answerable; removing a request releases its local draft.
@@ -657,14 +890,32 @@ export function FloatingPermissionRequest({
         viewportRef={askQuestionScrollRef}
       >
         <ConversationColumn>
-          <RequestQueueStrip position={position} />
+          {position || onStop ? (
+            <div {...stylex.props(styles.questionHeaderStrip)}>
+              {position ? <RequestPositionControl position={position} /> : null}
+              {onStop ? (
+                <Button
+                  variant="ghost"
+                  size="small"
+                  icon
+                  disabled={isStopping || !isReady}
+                  aria-busy={isStopping}
+                  aria-label={stopLabel}
+                  title={stopLabel}
+                  onClick={onStop}
+                >
+                  {isStopping ? <Spinner size="small" /> : <CircleStop aria-hidden="true" />}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
           {pendingList
             .filter((entry): entry is PendingAskUserQuestion => entry.askQuestionMeta !== null)
             .map((entry) => {
-              const isCurrent = entry.permission.requestId === requestId;
+              const isCurrent = requestKey(entry) === requestId;
               return (
                 <div
-                  key={`${sessionId}:${entry.permission.requestId}`}
+                  key={`${sessionId}:${entry.interactionId ?? entry.permission.requestId}`}
                   hidden={!isCurrent}
                   inert={!isCurrent}
                 >
@@ -672,11 +923,9 @@ export function FloatingPermissionRequest({
                     entry={entry}
                     isReady={isReady && isCurrent}
                     sendingOptionId={
-                      sending?.requestId === entry.permission.requestId ? sending.optionId : null
+                      sending?.requestId === requestKey(entry) ? sending.optionId : null
                     }
-                    error={
-                      sendError?.requestId === entry.permission.requestId ? sendError.message : null
-                    }
+                    error={sendError?.requestId === requestKey(entry) ? sendError.message : null}
                     onRespond={respond}
                   />
                 </div>
@@ -687,6 +936,16 @@ export function FloatingPermissionRequest({
       {!isCurrentQuestion ? (
         <div {...stylex.props(styles.permissionBody)}>
           <ConversationColumn>
+            {showPlan ? (
+              <div
+                {...stylex.props(styles.subject)}
+                tabIndex={0}
+                role="region"
+                aria-label={t('sessions.permission.subject', 'What the agent wants to do')}
+              >
+                <span {...stylex.props(styles.subjectBody)}>{plan}</span>
+              </div>
+            ) : null}
             <PermissionPrompt
               key={`${sessionId}:${requestId}`}
               toolCall={current.toolCall}
@@ -696,7 +955,8 @@ export function FloatingPermissionRequest({
               error={error}
               position={position}
               onStop={onStop}
-              autoFocus
+              isStopping={isStopping}
+              autoFocus={autoFocus}
               onSelect={(optionId) => {
                 void respond(current, optionId, { outcome: 'selected', optionId });
               }}

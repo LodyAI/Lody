@@ -20,6 +20,7 @@ import {
   MobileSettingsRowGroup,
   MobileSettingsSection,
 } from '@/components/mobile/mobile-settings-row';
+import { LocalProjectNameField } from '@/components/local-projects/local-project-name-field';
 import { MobileAcpHistorySheet } from '@/components/mobile/mobile-acp-history-sheet';
 import { MobileWorktreeConfigSheet } from '@/components/mobile/mobile-worktree-config-sheet';
 import { MobileSettingsFoldPanels } from './mobile-settings-fold-panels';
@@ -119,6 +120,7 @@ export function MobileLocalProjectSettings({
   const {
     sections,
     isLoading,
+    onRename,
     onSharedWithTeamChange,
     onSyncHistory,
     onImportHistory,
@@ -188,6 +190,15 @@ export function MobileLocalProjectSettings({
         upper={
           <>
             {intro}
+            <MobileSettingsSection>
+              <MobileSettingsRow label={t('workspace.projects.name', 'Name')} stack>
+                <LocalProjectNameField
+                  key={row.key}
+                  project={row.project}
+                  onRename={(name) => onRename(row, name)}
+                />
+              </MobileSettingsRow>
+            </MobileSettingsSection>
             {teamSharingAvailable &&
               legacyQueriesEnabled &&
               (() => {

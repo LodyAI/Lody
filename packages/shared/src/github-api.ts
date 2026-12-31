@@ -395,6 +395,53 @@ export class GitHubAuthError extends Error {
 }
 
 /**
+ * Thrown when GitHub rejects a request due to primary or secondary rate limits
+ * (typically HTTP 403 with `x-ratelimit-remaining: 0` or HTTP 429).
+ */
+export class GitHubRateLimitError extends Error {
+  readonly code = 'github_rate_limit';
+  readonly status: number;
+  readonly resetAtMs: number | null;
+
+  constructor(options: { status: number; resetAtMs?: number | null; message?: string }) {
+    const resetHint =
+      typeof options.resetAtMs === 'number' && Number.isFinite(options.resetAtMs)
+        ? ` Resets at ${new Date(options.resetAtMs).toLocaleTimeString()}.`
+        : '';
+    super(
+      options.message ??
+        `GitHub API rate limit exceeded.${resetHint} Authenticate with gh on this machine or link this repository in Settings -> Integrations -> GitHub for higher limits.`
+    );
+    this.name = 'GitHubRateLimitError';
+    this.status = options.status;
+    this.resetAtMs =
+      typeof options.resetAtMs === 'number' && Number.isFinite(options.resetAtMs)
+        ? options.resetAtMs
+        : null;
+  }
+}
+
+export function parseGitHubRateLimitResetMs(headers: Headers): number | null {
+  const raw = headers.get('x-ratelimit-reset');
+  if (!raw) return null;
+  const epochSec = Number(raw.trim());
+  if (!Number.isFinite(epochSec) || epochSec <= 0) return null;
+  return epochSec * 1000;
+}
+
+export function isGitHubRateLimitResponse(
+  status: number,
+  headers: Headers,
+  bodyText: string
+): boolean {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  if (headers.get('x-ratelimit-remaining')?.trim() === '0') return true;
+  const lower = bodyText.toLowerCase();
+  return lower.includes('rate limit') || lower.includes('secondary rate limit');
+}
+
+/**
  * Thrown when a GitHub App installation lacks the permission to access a
  * resource (e.g. missing `checks:read`). Callers should surface a CTA to
  * update the app installation permissions.
@@ -550,6 +597,29 @@ async function readGitHubFileTextWithLimit(
   return new TextDecoder().decode(await readGitHubFileBytesWithLimit(response, options));
 }
 
+const PUBLIC_GITHUB_ETAG_CACHE_MAX_ENTRIES = 128;
+
+type PublicGitHubEtagCacheEntry = {
+  etag: string;
+  text: string;
+};
+
+const publicGitHubEtagCache = new Map<string, PublicGitHubEtagCacheEntry>();
+
+function touchPublicGitHubEtagCache(key: string, entry: PublicGitHubEtagCacheEntry): void {
+  publicGitHubEtagCache.delete(key);
+  publicGitHubEtagCache.set(key, entry);
+  while (publicGitHubEtagCache.size > PUBLIC_GITHUB_ETAG_CACHE_MAX_ENTRIES) {
+    const oldest = publicGitHubEtagCache.keys().next().value;
+    if (oldest === undefined) break;
+    publicGitHubEtagCache.delete(oldest);
+  }
+}
+
+export function clearPublicGitHubEtagCacheForTest(): void {
+  publicGitHubEtagCache.clear();
+}
+
 async function requestGithubJson<T>(
   url: string,
   token: string,
@@ -562,16 +632,41 @@ async function requestGithubJson<T>(
       headers.set(key, value);
     });
   }
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const usePublicEtag = !token && method === 'GET';
+  const etagKey = usePublicEtag
+    ? `${url}|${headers.get('x-github-api-version') ?? ''}|${headers.get('accept') ?? ''}`
+    : null;
+  const cached = etagKey ? publicGitHubEtagCache.get(etagKey) : undefined;
+  if (cached && !headers.has('if-none-match')) {
+    headers.set('if-none-match', cached.etag);
+  }
   const res = await fetch(url, {
     ...init,
     headers,
   });
+  if (res.status === 304 && cached) {
+    touchPublicGitHubEtagCache(etagKey!, cached);
+    return schema.parse(JSON.parse(cached.text) as unknown);
+  }
   const text = await res.text();
   if (!res.ok) {
     if (res.status === 401) {
       throw new GitHubAuthError();
     }
+    if (isGitHubRateLimitResponse(res.status, res.headers, text)) {
+      throw new GitHubRateLimitError({
+        status: res.status,
+        resetAtMs: parseGitHubRateLimitResetMs(res.headers),
+      });
+    }
     throw new Error(`GitHub API error: ${res.status} ${text}`);
+  }
+  if (etagKey) {
+    const etag = res.headers.get('etag')?.trim();
+    if (etag) {
+      touchPublicGitHubEtagCache(etagKey, { etag, text });
+    }
   }
   const json = JSON.parse(text) as unknown;
   return schema.parse(json);
@@ -1600,6 +1695,12 @@ async function githubFetchFileBodyAtCommit<T>(
   }
 
   const body = await res.text();
+  if (isGitHubRateLimitResponse(res.status, res.headers, body)) {
+    throw new GitHubRateLimitError({
+      status: res.status,
+      resetAtMs: parseGitHubRateLimitResetMs(res.headers),
+    });
+  }
   if (res.status === 403 && body.toLowerCase().includes('too large')) {
     const rawUrl = `https://raw.githubusercontent.com/${repoFullName}/${encodeURIComponent(
       commitHash
@@ -2910,11 +3011,12 @@ export function isGitHubAutoMergeCleanStatusError(error: unknown): boolean {
 export async function githubBranchExists(
   token: string,
   repoFullName: string,
-  branchName: string
+  branchName: string,
+  options?: { signal?: AbortSignal }
 ): Promise<boolean> {
   const encoded = encodeGitHubPath(branchName);
   const url = `https://api.github.com/repos/${repoFullName}/branches/${encoded}`;
-  const res = await fetch(url, { headers: authHeaders(token) });
+  const res = await fetch(url, { headers: authHeaders(token), signal: options?.signal });
   if (res.status === 200) return true;
   if (res.status === 404) return false;
   const text = await res.text();
@@ -3288,6 +3390,12 @@ export async function githubFetchCheckRuns(
     if (res.status === 401) {
       throw new GitHubAuthError();
     }
+    if (isGitHubRateLimitResponse(res.status, res.headers, text)) {
+      throw new GitHubRateLimitError({
+        status: res.status,
+        resetAtMs: parseGitHubRateLimitResetMs(res.headers),
+      });
+    }
     if (res.status === 403 || res.status === 503) {
       throw new GitHubPermissionError({
         resource: 'check-runs',
@@ -3368,7 +3476,10 @@ const GithubRepoPullRequestsGraphQlResponseSchema = z
             nameWithOwner: z.string().optional(),
             pullRequests: z
               .object({
-                nodes: z.array(GithubRepoPullRequestsGraphQlNodeSchema.nullable()).nullable().optional(),
+                nodes: z
+                  .array(GithubRepoPullRequestsGraphQlNodeSchema.nullable())
+                  .nullable()
+                  .optional(),
               })
               .passthrough()
               .nullable()
@@ -3393,6 +3504,20 @@ const GithubRepoPullRequestsGraphQlResponseSchema = z
       .optional(),
   })
   .passthrough();
+
+const GithubPullRequestsByNumberGraphQlResponseSchema = z.object({
+  data: z
+    .object({
+      repository: z
+        .object({ nameWithOwner: z.string() })
+        .catchall(GithubRepoPullRequestsGraphQlNodeSchema.nullable())
+        .nullable()
+        .optional(),
+    })
+    .nullable()
+    .optional(),
+  errors: z.array(z.object({ message: z.string(), type: z.string().optional() })).optional(),
+});
 
 const GithubRepoPullRequestRestItemSchema = z
   .object({
@@ -3419,7 +3544,9 @@ const GithubRepoPullRequestRestItemSchema = z
 
 const GithubRepoPullRequestsRestListSchema = z.array(GithubRepoPullRequestRestItemSchema);
 
-function mapGraphQlRollupCiState(state: string | null | undefined): SessionPullRequestCiState | null {
+function mapGraphQlRollupCiState(
+  state: string | null | undefined
+): SessionPullRequestCiState | null {
   switch (state) {
     case 'SUCCESS':
       return 's';
@@ -3462,7 +3589,9 @@ function mapGraphQlMergeState(args: {
   }
 }
 
-function mapGraphQlReviewDecision(value: string | null | undefined): PrOverviewReviewDecision | null {
+function mapGraphQlReviewDecision(
+  value: string | null | undefined
+): PrOverviewReviewDecision | null {
   if (value === 'APPROVED' || value === 'CHANGES_REQUESTED' || value === 'REVIEW_REQUIRED') {
     return value;
   }
@@ -3476,6 +3605,151 @@ function parseIsoTimestampMs(value: string | null | undefined): number | undefin
 }
 
 const DEFAULT_REPO_PRS_TIMEOUT_MS = 15_000;
+
+async function postPullRequestGraphQl(
+  token: string,
+  request: { query: string; variables: Record<string, unknown> },
+  init: { cache?: RequestCache; signal: AbortSignal }
+): Promise<unknown> {
+  const res = await fetch('https://api.github.com/graphql', {
+    method: 'POST',
+    headers: { ...authHeaders(token), 'content-type': 'application/json' },
+    body: JSON.stringify(request),
+    cache: init.cache,
+    signal: init.signal,
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    if (res.status === 401) {
+      throw new GitHubAuthError();
+    }
+    if (res.status === 403 || res.status === 404) {
+      throw new GitHubPermissionError({
+        resource: 'pull-requests',
+        status: res.status,
+      });
+    }
+    throw new Error(`GitHub API error: ${res.status} ${text}`);
+  }
+  return JSON.parse(text) as unknown;
+}
+
+function mapGraphQlPullRequestSummary(
+  node: z.infer<typeof GithubRepoPullRequestsGraphQlNodeSchema>,
+  canonicalRepo: string
+): RemotePullRequestSummary {
+  const repoKey = remoteRepoKey({
+    provider: 'github',
+    baseUrl: DEFAULT_GITHUB_BASE_URL,
+    repoPath: canonicalRepo,
+  });
+  const status: PrStatus =
+    node.state === 'MERGED'
+      ? 'merged'
+      : node.state === 'CLOSED'
+        ? 'closed'
+        : node.isDraft
+          ? 'draft'
+          : 'open';
+  const merge = mapGraphQlMergeState({
+    status,
+    isInMergeQueue: node.isInMergeQueue,
+    mergeStateStatus: node.mergeStateStatus,
+    mergeable: node.mergeable,
+  });
+  const ci = mapGraphQlRollupCiState(node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state);
+  const displayStatus = resolveSessionPullRequestDisplayStatus(status, merge);
+  const canonicalUrl = formatPullRequestUrl({
+    provider: 'github',
+    repoFullName: canonicalRepo,
+    number: node.number,
+  });
+  const parsedUrl = parsePullRequestUrl(canonicalUrl);
+  const updatedAtMs = parseIsoTimestampMs(node.updatedAt) ?? 0;
+  const createdAtMs = parseIsoTimestampMs(node.createdAt);
+
+  return {
+    key: parsedUrl?.key ?? canonicalUrl.toLowerCase(),
+    provider: 'github',
+    baseUrl: DEFAULT_GITHUB_BASE_URL,
+    repoFullName: canonicalRepo,
+    repoKey,
+    number: node.number,
+    url: canonicalUrl,
+    title: node.title,
+    status,
+    displayStatus,
+    ...(node.author?.login ? { authorLogin: node.author.login } : {}),
+    ...(node.author?.avatarUrl ? { authorAvatarUrl: node.author.avatarUrl } : {}),
+    ...(node.headRefName ? { headRefName: node.headRefName } : {}),
+    ...(node.baseRefName ? { baseRefName: node.baseRefName } : {}),
+    updatedAtMs,
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    ci,
+    merge,
+    reviewDecision: mapGraphQlReviewDecision(node.reviewDecision),
+    ...(typeof node.comments?.totalCount === 'number'
+      ? { commentCount: node.comments.totalCount }
+      : {}),
+    ...(typeof node.additions === 'number' ? { additions: node.additions } : {}),
+    ...(typeof node.deletions === 'number' ? { deletions: node.deletions } : {}),
+  };
+}
+
+/** Upper bound of pull requests one {@link githubFetchPullRequestsByNumber} call reads. */
+export const MAX_PULL_REQUESTS_BY_NUMBER = 50;
+
+/**
+ * Status summaries of specific pull requests in one GraphQL request, whatever
+ * their age. A number that is not a readable pull request is left out; CI,
+ * review and diff fields are not requested.
+ */
+export async function githubFetchPullRequestsByNumber(
+  token: string,
+  repoFullName: string,
+  numbers: readonly number[],
+  options?: GitHubReadRequestOptions
+): Promise<RemotePullRequestSummary[]> {
+  const requested = [...new Set(numbers)].filter((n) => Number.isSafeInteger(n) && n > 0);
+  if (requested.length === 0) return [];
+  if (requested.length > MAX_PULL_REQUESTS_BY_NUMBER) {
+    throw new Error(`Cannot read more than ${MAX_PULL_REQUESTS_BY_NUMBER} pull requests at once`);
+  }
+  const [owner, name] = repoFullName.trim().split('/');
+  const fields = 'number title url state isDraft isInMergeQueue updatedAt';
+  const query = `query PullRequestsByNumber($owner: String!, $name: String!) {
+    repository(owner: $owner, name: $name) {
+      nameWithOwner
+      ${requested.map((n) => `pr${n}: pullRequest(number: ${n}) { ${fields} }`).join('\n      ')}
+    }
+  }`;
+  const { data, errors = [] } = GithubPullRequestsByNumberGraphQlResponseSchema.parse(
+    await postPullRequestGraphQl(
+      token.trim(),
+      { query, variables: { owner, name } },
+      { cache: options?.cache, signal: AbortSignal.timeout(DEFAULT_REPO_PRS_TIMEOUT_MS) }
+    )
+  );
+  const repo = data?.repository;
+  if (!repo) {
+    const denied = errors.find((e) => e.type === 'FORBIDDEN' || e.type === 'NOT_FOUND');
+    if (denied) {
+      throw new GitHubPermissionError({
+        resource: 'pull-requests',
+        status: denied.type === 'NOT_FOUND' ? 404 : 403,
+        message: denied.message,
+      });
+    }
+    throw new Error(errors.map((e) => e.message).join('; ') || 'GitHub returned no repository');
+  }
+  // An unknown number resolves to null beside its own error; the others stay valid.
+  return requested.flatMap((n) => {
+    const node = repo[`pr${n}`];
+    return node && typeof node === 'object'
+      ? [mapGraphQlPullRequestSummary(node, repo.nameWithOwner)]
+      : [];
+  });
+}
 
 export interface GitHubFetchRepoPullRequestsOptions extends GitHubReadRequestOptions {
   /** Which PR states to request. Defaults to `'open'`. */
@@ -3631,31 +3905,13 @@ export async function githubFetchRepoPullRequests(
     }
   }`;
 
-  const res = await fetch('https://api.github.com/graphql', {
-    method: 'POST',
-    headers: { ...authHeaders(trimmedToken), 'content-type': 'application/json' },
-    body: JSON.stringify({
-      query,
-      variables: { owner, name, first: limit, states: graphQlStates },
-    }),
-    cache: options?.cache,
-    signal: requestSignal,
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    if (res.status === 401) {
-      throw new GitHubAuthError();
-    }
-    if (res.status === 403 || res.status === 404) {
-      throw new GitHubPermissionError({
-        resource: 'pull-requests',
-        status: res.status,
-      });
-    }
-    throw new Error(`GitHub API error: ${res.status} ${text}`);
-  }
+  const body = await postPullRequestGraphQl(
+    trimmedToken,
+    { query, variables: { owner, name, first: limit, states: graphQlStates } },
+    { cache: options?.cache, signal: requestSignal }
+  );
 
-  const parsed = GithubRepoPullRequestsGraphQlResponseSchema.parse(JSON.parse(text) as unknown);
+  const parsed = GithubRepoPullRequestsGraphQlResponseSchema.parse(body);
   const repo = parsed.data?.repository;
   const nodes = repo?.pullRequests?.nodes;
   if (!nodes) {
@@ -3674,68 +3930,11 @@ export async function githubFetchRepoPullRequests(
   }
 
   const canonicalRepo = repo.nameWithOwner?.trim() || trimmedRepo;
-  const repoKey = remoteRepoKey({
-    provider: 'github',
-    baseUrl: DEFAULT_GITHUB_BASE_URL,
-    repoPath: canonicalRepo,
-  });
 
   const summaries: RemotePullRequestSummary[] = [];
   for (const node of nodes) {
     if (!node) continue;
-    const status: PrStatus =
-      node.state === 'MERGED'
-        ? 'merged'
-        : node.state === 'CLOSED'
-          ? 'closed'
-          : node.isDraft
-            ? 'draft'
-            : 'open';
-    const merge = mapGraphQlMergeState({
-      status,
-      isInMergeQueue: node.isInMergeQueue,
-      mergeStateStatus: node.mergeStateStatus,
-      mergeable: node.mergeable,
-    });
-    const ci = mapGraphQlRollupCiState(
-      node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state
-    );
-    const displayStatus = resolveSessionPullRequestDisplayStatus(status, merge);
-    const canonicalUrl = formatPullRequestUrl({
-      provider: 'github',
-      repoFullName: canonicalRepo,
-      number: node.number,
-    });
-    const parsedUrl = parsePullRequestUrl(canonicalUrl);
-    const updatedAtMs = parseIsoTimestampMs(node.updatedAt) ?? 0;
-    const createdAtMs = parseIsoTimestampMs(node.createdAt);
-
-    summaries.push({
-      key: parsedUrl?.key ?? canonicalUrl.toLowerCase(),
-      provider: 'github',
-      baseUrl: DEFAULT_GITHUB_BASE_URL,
-      repoFullName: canonicalRepo,
-      repoKey,
-      number: node.number,
-      url: canonicalUrl,
-      title: node.title,
-      status,
-      displayStatus,
-      ...(node.author?.login ? { authorLogin: node.author.login } : {}),
-      ...(node.author?.avatarUrl ? { authorAvatarUrl: node.author.avatarUrl } : {}),
-      ...(node.headRefName ? { headRefName: node.headRefName } : {}),
-      ...(node.baseRefName ? { baseRefName: node.baseRefName } : {}),
-      updatedAtMs,
-      ...(createdAtMs !== undefined ? { createdAtMs } : {}),
-      ci,
-      merge,
-      reviewDecision: mapGraphQlReviewDecision(node.reviewDecision),
-      ...(typeof node.comments?.totalCount === 'number'
-        ? { commentCount: node.comments.totalCount }
-        : {}),
-      ...(typeof node.additions === 'number' ? { additions: node.additions } : {}),
-      ...(typeof node.deletions === 'number' ? { deletions: node.deletions } : {}),
-    });
+    summaries.push(mapGraphQlPullRequestSummary(node, canonicalRepo));
   }
   return summaries;
 }

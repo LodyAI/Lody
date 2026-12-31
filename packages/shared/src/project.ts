@@ -168,12 +168,14 @@ export type LocalProjectHistoryCatalogs = Partial<
 >;
 
 export type ProjectRef =
-  | { kind: 'github'; repoFullName: string; branch: string }
-  | { kind: 'gitlab'; remoteRepo: GitLabRepoRef; branch: string }
+  | { kind: 'github'; repoFullName: string; branch: string; newBranch?: string }
+  | { kind: 'gitlab'; remoteRepo: GitLabRepoRef; branch: string; newBranch?: string }
   | {
       kind: 'local';
       localProjectId: LocalProjectId;
       branch?: string;
+      /** Explicit new branch name to create from `branch` (or default/current HEAD). */
+      newBranch?: string;
       githubRepoFullName?: string;
       /** Provider-neutral remote repository identity observed for this local project. */
       remoteRepo?: RemoteRepoRef;
@@ -207,6 +209,21 @@ export type LocalProjectMeta = {
   currentBranch?: string | null;
 };
 
+/** Longest name a user may give a local project. Folder names are not cut to it. */
+export const LOCAL_PROJECT_NAME_MAX_LENGTH = 100;
+
+/** A user-typed project name on one line, or `null` when nothing is left of it. */
+export function normalizeLocalProjectName(raw: string): string | null {
+  const name = raw.replace(/[\s\p{Cc}]+/gu, ' ').trim();
+  return name || null;
+}
+
+/** The name a project has until it is given another: its folder's. */
+export function getLocalProjectFolderName(rootPath: string): string {
+  const separator = rootPath.startsWith('/') ? '/' : /[\\/]/;
+  return rootPath.split(separator).filter(Boolean).at(-1) ?? rootPath;
+}
+
 const DEFAULT_BASE_BRANCH = 'main';
 
 function getTrimmedNonEmptyString(value: unknown): string | undefined {
@@ -222,6 +239,63 @@ export function getProjectRefBranch(project: unknown): string | undefined {
     return undefined;
   }
   return getTrimmedNonEmptyString((project as { branch?: unknown }).branch);
+}
+
+/**
+ * Pure validator matching `git check-ref-format --branch` rules for a user-supplied
+ * branch name. Rejects leading `-`, `HEAD`, `@`, `..`, `@{`, control/whitespace chars,
+ * git ref metacharacters, empty or dot-prefixed/lock-suffixed path segments.
+ */
+export function isValidGitBranchName(raw: string): boolean {
+  const name = raw.trim();
+  if (!name || name !== raw) return false;
+  if (name.startsWith('-') || name === 'HEAD' || name === '@') return false;
+  if (name.startsWith('/') || name.endsWith('/') || name.endsWith('.')) return false;
+  if (name.includes('..') || name.includes('@{') || name.includes('//')) return false;
+  if (/[\x00-\x20\x7f~^:?*[\\]/.test(name)) return false;
+  const segments = name.split('/');
+  for (const segment of segments) {
+    if (!segment || segment.startsWith('.') || segment.endsWith('.lock')) return false;
+  }
+  return true;
+}
+
+/** Whether `candidate` collides with any existing local branch name (exact or ref-namespace prefix). */
+export function hasGitBranchRefConflict(
+  candidate: string,
+  existingBranches: Iterable<string>
+): boolean {
+  for (const existing of existingBranches) {
+    if (
+      existing === candidate ||
+      existing.startsWith(`${candidate}/`) ||
+      candidate.startsWith(`${existing}/`)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type SessionBranchErrorKind = 'github' | 'gitlab' | 'local';
+
+export function formatBranchNotFoundError(kind: SessionBranchErrorKind, branch: string): string {
+  if (kind === 'local') {
+    return `BRANCH_NOT_FOUND: Local project branch not found: ${branch}. --branch selects an existing branch; omit --branch to use the current/default branch, or pass --new-branch <name> to create a new branch.`;
+  }
+  const label = kind === 'gitlab' ? 'GitLab' : 'GitHub';
+  return `BRANCH_NOT_FOUND: ${label} branch "${branch}" was not found on origin. --branch selects an existing base branch; push it first, omit --branch to use the repository default branch (auto-creating a session/<id> branch), or pass --new-branch <name> to create a new branch.`;
+}
+
+export function formatBranchAlreadyExistsError(
+  kind: SessionBranchErrorKind,
+  branch: string
+): string {
+  if (kind === 'local') {
+    return `BRANCH_ALREADY_EXISTS: Local project branch "${branch}" already exists. Pass --branch "${branch}" to use it, or choose a different --new-branch name.`;
+  }
+  const label = kind === 'gitlab' ? 'GitLab' : 'GitHub';
+  return `BRANCH_ALREADY_EXISTS: ${label} branch "${branch}" already exists on origin. Pass --branch "${branch}" to start from it, or choose a different --new-branch name.`;
 }
 
 export function resolveProjectGitHubRepo(project: unknown): string | undefined {
@@ -323,12 +397,13 @@ export function resolveProjectFromSessionMeta(
 
   const rawProject = meta?.project as
     | (
-        | { kind: 'github'; repoFullName?: unknown; branch?: unknown }
-        | { kind: 'gitlab'; remoteRepo?: unknown; branch?: unknown }
+        | { kind: 'github'; repoFullName?: unknown; branch?: unknown; newBranch?: unknown }
+        | { kind: 'gitlab'; remoteRepo?: unknown; branch?: unknown; newBranch?: unknown }
         | {
             kind: 'local';
             localProjectId?: unknown;
             branch?: unknown;
+            newBranch?: unknown;
             githubRepoFullName?: unknown;
             remoteRepo?: unknown;
             useWorktree?: unknown;
@@ -340,14 +415,26 @@ export function resolveProjectFromSessionMeta(
     const repoFullName = getTrimmedNonEmptyString(rawProject.repoFullName);
     if (!repoFullName) return undefined;
     const projectBranch = getTrimmedNonEmptyString(rawProject.branch) ?? resolvedDefaultBranch;
-    return { kind: 'github', repoFullName, branch: projectBranch };
+    const newBranch = getTrimmedNonEmptyString(rawProject.newBranch);
+    return {
+      kind: 'github',
+      repoFullName,
+      branch: projectBranch,
+      ...(newBranch ? { newBranch } : {}),
+    };
   }
 
   if (rawProject?.kind === 'gitlab') {
     const remoteRepo = normalizeRemoteRepoRef(rawProject.remoteRepo);
     if (!remoteRepo || remoteRepo.provider !== 'gitlab') return undefined;
     const projectBranch = getTrimmedNonEmptyString(rawProject.branch) ?? resolvedDefaultBranch;
-    return { kind: 'gitlab', remoteRepo, branch: projectBranch };
+    const newBranch = getTrimmedNonEmptyString(rawProject.newBranch);
+    return {
+      kind: 'gitlab',
+      remoteRepo,
+      branch: projectBranch,
+      ...(newBranch ? { newBranch } : {}),
+    };
   }
 
   if (rawProject?.kind === 'local') {
@@ -357,6 +444,7 @@ export function resolveProjectFromSessionMeta(
     }
     const projectBranch =
       getTrimmedNonEmptyString(rawProject.branch) ?? getTrimmedNonEmptyString(preferredBranch);
+    const newBranch = getTrimmedNonEmptyString(rawProject.newBranch);
     const githubRepoFullName =
       getTrimmedNonEmptyString(rawProject.githubRepoFullName) ??
       getTrimmedNonEmptyString(meta?.repoFullName);
@@ -367,6 +455,7 @@ export function resolveProjectFromSessionMeta(
       ...(githubRepoFullName ? { githubRepoFullName } : {}),
       ...(remoteRepo ? { remoteRepo } : {}),
       ...(projectBranch ? { branch: projectBranch } : {}),
+      ...(newBranch ? { newBranch } : {}),
       ...(typeof rawProject.useWorktree === 'boolean'
         ? { useWorktree: rawProject.useWorktree }
         : {}),

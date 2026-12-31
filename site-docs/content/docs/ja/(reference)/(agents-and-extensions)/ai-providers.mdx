@@ -15,22 +15,26 @@ Lody は、2 つのランタイム管理モデルにわたる 11 種類の組み
 
 | プロバイダー | ランタイム管理 | 補足 |
 | --- | --- | --- |
-| **Codex** | Lody 管理 | Lody が自動でダウンロード・更新。分離されたマルチアカウントプロファイルに対応 |
-| **Claude** | Lody 管理 | Lody が自動でダウンロード・更新。分離されたマルチアカウントプロファイルに対応 |
-| **Antigravity** | Lody 管理 | Lody が自動でダウンロード・更新。マシン既定のログインのみ対応 |
-| **Grok** | Lody 管理 | Lody が自動でダウンロード・更新。分離されたマルチアカウントプロファイルに対応 |
-| **Pi** | Lody 管理 | Lody が自動でダウンロード・更新 |
-| **Kimi Code** | Lody 管理 | Lody が自動でダウンロード・更新。マシン既定のログインのみ対応 |
-| **Devin** | Lody 管理 | Lody が自動でダウンロード・更新 |
-| **DeepSeek Harness** | 同梱 / ローカル（`lody dsh`） | `lody dsh` で実行。[`lody dsh plugin`](/ja/docs/cli-automation#lody-dsh) でプラグインを管理 |
+| **Codex** | Lody 管理 | 初回利用時にダウンロードし Lody が更新。分離されたマルチアカウントプロファイルに対応 |
+| **Claude Code** | Lody 管理 | 初回利用時にダウンロードし Lody が更新。分離されたマルチアカウントプロファイルに対応 |
+| **Antigravity** | Lody 管理 | 初回利用時にダウンロードし Lody が更新。ローカル環境を自動検出。マシン既定のログインのみ対応 |
+| **Grok** | Lody 管理 | 初回利用時にダウンロードし Lody が更新。分離されたマルチアカウントプロファイルに対応 |
+| **Pi** | Lody 管理 | 初回利用時にダウンロードし Lody が更新。ローカル環境を自動検出 |
+| **Kimi Code** | Lody 管理 | 初回利用時にダウンロードし Lody が更新。マシン既定のログインのみ対応 |
+| **Devin** | Lody 管理 | 初回利用時にダウンロードし Lody が更新。ローカル環境を自動検出 |
+| **DeepSeek Harness** | 同梱 / ローカル（`lody dsh`） | `lody dsh` で実行。`DEEPSEEK_API_KEY` または `($DSH_HOME \|\| ~/.dsh)/settings.yaml` の検出時に自動登録（`lody start --cli-types deepseek` にも対応）。[`lody dsh plugin`](/ja/docs/cli-automation/#lody-dsh) でプラグインを管理 |
 | **Bub** | ローカル CLI（`bub acp`） | ホストマシンにインストールされた `bub` CLI と ACP プラグインを使用 |
 | **Dimcode** | ローカル CLI（`dimcode acp`） | ホストマシンにインストールされた `dimcode` バイナリを使用 |
 | **MiniMax Code** | ローカル CLI（`mcode`） | Lody の互換プロキシ経由でユーザー導入の `mcode` CLI を使用。分離プロファイル対応 |
+
+DeepSeek Harness のデスクトップ導入、`dsh web` と Tailscale の QR ペアリング、Liveshare との比較、チーム共有については、[DeepSeek Harness をデスクトップ・モバイル・共有ホストで使う](/ja/blog/guides/deepseek-harness-desktop-mobile-remote/)をご覧ください。
 
 ### Lody 管理ランタイムの更新
 
 Lody 管理の 7 プロバイダーについては、**Settings → AI Providers** の各項目にインストール済みバージョンが表示されます。
 
+- **オンデマンド初回ダウンロード：** オンボーディング、エージェント追加、自動機能リフレッシュ時に管理ランタイムを事前ダウンロードしなくなりました。初回実行時、または **Download**・**Test**・**Refresh** のクリックやサインイン時に初めてダウンロードされます。すでにインストール済みのランタイムは引き続きバックグラウンドで更新されます。
+- **ローカル環境の自動検出：** マシン接続時に、両デーモンがローカルの **Antigravity**、**Devin**、**Pi**、および **DeepSeek Harness**（`DEEPSEEK_API_KEY` または `($DSH_HOME || ~/.dsh)/settings.yaml`、および `lody start --cli-types deepseek` 経由）環境を自動検出して登録します。
 - 初回導入は **Download**、新しい対応バージョンがある場合は **Update to**、ネットワークエラー後は **Retry download** をクリックします。
 - 同じマシン上で同一の管理ランタイムを使う複数の設定は、1 つの検証済みダウンロードを共有します。
 - すでに稼働中のセッションは現在のランタイムバージョンを維持し、次回の起動から自動で新バージョンへ切り替わります。
@@ -131,5 +135,11 @@ Lody は **Launch command** をバイナリと引数リストに分割して直�
   </Card>
   <Card href="/ja/docs/mcp" title="MCP サーバー">
     公式ワンクリック MCP 連携またはカスタム stdio / Streamable HTTP サーバーを接続します。
+  </Card>
+  <Card href="/ja/blog/guides/switch-claude-code-codex-antigravity/" title="Claude Code・Codex・Antigravity を切り替える">
+    利用上限に達したときも、同じ会話とリポジトリのまま別エージェントへ引き継ぐ手順。
+  </Card>
+  <Card href="/ja/blog/guides/deepseek-harness-desktop-mobile-remote/" title="DeepSeek Harness をデスクトップ・スマホ・共有ホストで使う">
+    DeepSeek Harness の導入、リモート接続、各種リモート操作手段の比較ガイド。
   </Card>
 </Cards>

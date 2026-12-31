@@ -59,7 +59,11 @@ const styles = stylex.create({
     paddingInlineEnd: 5,
     borderWidth: 0,
     borderRadius: radius.full,
-    backgroundColor: { default: colors.wellBackground, ':hover': colors.hoverFill },
+    backgroundColor: {
+      default: colors.wellBackground,
+      ':hover': colors.hoverFill,
+      ':is([aria-expanded="true"])': colors.hoverFill,
+    },
     color: colors.label,
     fontFamily: 'inherit',
     fontSize: text.footnoteSize,
@@ -84,11 +88,13 @@ export function BotTaskBoardPrMenu({
   pr,
   showRepoPrefix = false,
   onOpenPr,
+  onMenuOpenChange,
 }: {
   sessionId: string;
   pr: SessionPullRequestView;
   showRepoPrefix?: boolean;
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
+  onMenuOpenChange?: (open: boolean) => void;
 }) {
   const { t } = useTranslation();
   const postHog = usePostHog();
@@ -272,6 +278,7 @@ export function BotTaskBoardPrMenu({
       onOpenChange={(nextOpen) => {
         if (nextOpen) setActivated(true);
         setOpen(nextOpen);
+        onMenuOpenChange?.(nextOpen);
       }}
     >
       <Menu.Trigger

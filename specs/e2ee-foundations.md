@@ -413,9 +413,8 @@ signature instead of a device signature
 ([proposal §5](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#5-device-signatures)):
 the sealed plaintext becomes `[policy, signerKeyBundle, compositeSignature]` in a
 content v1 frame, the frame keeps its outer device signature, which the hosted backend
-checks without decrypting, and the plaintext limit grows by 7,168 bytes to 269,312 bytes
-to fit the bundle and signature (269,487 bytes for the whole frame) while the policy's own
-256 KiB CBOR limit stays unchanged.
+checks without decrypting, and neither the policy nor the frame has a format size
+limit; the hosted backend bounds the frame it accepts.
 Within a generation, server CAS orders immutable originals and checks current
 ledger generation plus full head status/scope/position in the same transaction.
 Old pending requests cannot cross removal, even when numeric positions match.

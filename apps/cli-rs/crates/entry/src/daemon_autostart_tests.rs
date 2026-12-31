@@ -158,7 +158,13 @@ mod tests {
 
         let plan_runner =
             crate::parse_cli_args(&["daemon-runner"].map(str::to_string)).expect("daemon-runner");
-        assert_eq!(plan_runner, crate::DispatchPlan::RunDaemonRunner);
+        assert_eq!(
+            plan_runner,
+            crate::DispatchPlan::RunDaemonRunner {
+                resume: true,
+                paired_workspace: None
+            }
+        );
 
         let plan_install = crate::parse_cli_args(
             &["daemon", "autostart", "install", "--json"].map(str::to_string),

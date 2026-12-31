@@ -4,6 +4,14 @@ import {
   SESSION_IMAGE_MAX_COUNT,
   SESSION_IMAGE_MAX_SIZE_BYTES,
 } from './ai';
+import { normalizeImageMimeHint } from './image-sniff';
+
+/** Anthropic/Bedrock Base64 payload cap (5 MiB encoded string). */
+export const SESSION_IMAGE_MAX_BASE64_BYTES = 5 * 1024 * 1024;
+
+/** Maximum raw byte length whose standard Base64 encoding stays <= 5 MiB. */
+export const SESSION_IMAGE_PROMPT_MAX_RAW_BYTES =
+  Math.floor(SESSION_IMAGE_MAX_BASE64_BYTES / 4) * 3;
 
 export {
   SESSION_IMAGE_ALLOWED_EXTENSIONS,
@@ -268,12 +276,15 @@ export type SessionImageCompressionPlan =
 /**
  * Maximum file size accepted into a composer image draft before send-time
  * compression. Compressible allowlisted photos (e.g. `image/jpeg`) are allowed
- * up to 50 MiB so send-time compression can shrink them under 5 MiB; PNG/WebP/
- * GIF stay gated at 5 MiB so oversized screenshots, alpha assets, and animations
- * explicitly degrade to file attachments or notify the user without loss.
+ * up to 50 MiB so send-time compression can shrink them under the 5 MiB Base64
+ * prompt ceiling (`SESSION_IMAGE_PROMPT_MAX_RAW_BYTES`, 3.75 MiB raw).
+ * PNG/WebP/GIF stay gated at 5 MiB (`SESSION_IMAGE_MAX_SIZE_BYTES`) so
+ * mislabeled JPEGs up to 5 MiB enter draft intake to be sniffed and compressed
+ * at send time, while uncompressible screenshots/animations above 3.75 MiB raw
+ * degrade cleanly to file attachments without loss.
  */
 export function getSessionImageDraftMaxBytes(mimeType: string): number {
-  const mime = mimeType.trim().toLowerCase();
+  const mime = normalizeImageMimeHint(mimeType) ?? '';
   if (sessionImageAllowedMimeSet.has(mime) && sessionImagePhotoMimeSet.has(mime)) {
     return SESSION_IMAGE_COMPRESS_MAX_INPUT_BYTES;
   }
@@ -294,9 +305,9 @@ export function getSessionImageDraftMaxBytes(mimeType: string): number {
  *   downscaled and NEVER lossy-compressed; only verified bit-exact lossless
  *   re-encoding at original pixel dimensions is allowed when supported.
  * - Animated images (GIF, animated WebP, APNG) are NEVER flattened.
- * - Oversized (> 5 MiB) screenshots, transparent images, or animations
- *   explicitly fall back to file attachment (`fallback-file`) instead of
- *   silently dropping frames, alpha, or resolution.
+ * - Oversized (> 5 MiB Base64 / 3.75 MiB raw, SESSION_IMAGE_PROMPT_MAX_RAW_BYTES)
+ *   screenshots, transparent images, or animations explicitly fall back to file
+ *   attachment (`fallback-file`) instead of silently dropping frames, alpha, or resolution.
  * - Ordinary opaque non-long photos (`jpeg`, mobile `heic`/`heif`, etc.) get
  *   moderate compression (`<= 2048px`, `q=0.82`) and keep the original when
  *   already valid and savings are below 15%.
@@ -314,9 +325,9 @@ export function planSessionImageCompression(
     return { action: 'reject', reason: 'invalid' };
   }
 
-  const mime = input.mimeType.trim().toLowerCase();
+  const mime = normalizeImageMimeHint(input.mimeType) ?? '';
   const isAllowlisted = sessionImageAllowedMimeSet.has(mime);
-  const originalValid = isAllowlisted && input.sizeBytes <= SESSION_IMAGE_MAX_SIZE_BYTES;
+  const originalValid = isAllowlisted && input.sizeBytes <= SESSION_IMAGE_PROMPT_MAX_RAW_BYTES;
   const isPhotoMime = sessionImagePhotoMimeSet.has(mime);
 
   if (input.animated === true || (mime === 'image/gif' && input.animated !== false)) {
@@ -378,7 +389,7 @@ export function planSessionImageCompression(
         action: 'lossless-only',
         width: input.width,
         height: input.height,
-        maxBytes: SESSION_IMAGE_MAX_SIZE_BYTES,
+        maxBytes: SESSION_IMAGE_PROMPT_MAX_RAW_BYTES,
         originalValid,
         minSaving: SESSION_IMAGE_MIN_SAVING,
       };
@@ -406,7 +417,7 @@ export function planSessionImageCompression(
     height,
     quality: SESSION_IMAGE_PHOTO_QUALITY,
     minQuality: SESSION_IMAGE_QUALITY_MIN,
-    maxBytes: SESSION_IMAGE_MAX_SIZE_BYTES,
+    maxBytes: SESSION_IMAGE_PROMPT_MAX_RAW_BYTES,
     originalValid,
     minSaving: SESSION_IMAGE_MIN_SAVING,
   };

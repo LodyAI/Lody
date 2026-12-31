@@ -6,7 +6,10 @@ import {
   getAcpCapabilityCacheKey,
   getAcpCapabilityCacheEntryAuthority,
   isManagedRemoteProject,
+  isWorktreeBackedForkSource,
+  machineSupportsSessionForkNewSession,
   resolveForkableAcpOrigin,
+  type MachineProtocolCapabilityCarrier,
   type MachineViewMeta,
   type MachineId,
   type SessionMeta,
@@ -14,7 +17,8 @@ import {
 
 export function useSessionForkCapabilities(
   machineId: MachineId | null | undefined,
-  capabilities: MachineViewMeta['acpCapabilities']
+  capabilities: MachineViewMeta['acpCapabilities'],
+  machine?: MachineProtocolCapabilityCarrier | null
 ) {
   useMachineFlockAgentConfigsForMachineIds([machineId]);
   const configs = useAtomValue(getAgentConfigsByMachineAtomFamily(machineId ?? undefined));
@@ -64,5 +68,20 @@ export function useSessionForkCapabilities(
     },
     [capabilities, configs]
   );
-  return { canForkSession, canForkSessionToWorktree };
+  const canForkSessionToNewSession = useCallback(
+    (target: SessionMeta, rootSession?: SessionMeta | null): boolean => {
+      if (!machineSupportsSessionForkNewSession(machine)) return false;
+      if (!canForkSession(target)) return false;
+      if (target.parentSessionId && !rootSession) return false;
+      if (
+        isWorktreeBackedForkSource(target) ||
+        isWorktreeBackedForkSource(rootSession ?? undefined)
+      ) {
+        return false;
+      }
+      return true;
+    },
+    [canForkSession, machine]
+  );
+  return { canForkSession, canForkSessionToWorktree, canForkSessionToNewSession };
 }

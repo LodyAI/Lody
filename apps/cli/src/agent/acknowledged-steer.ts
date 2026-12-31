@@ -1,6 +1,12 @@
 import type { PromptRequest, SessionConfigOption } from './drivers/protocol-driver';
-import type { AcpConfigOptionValue, SessionTurnInputConfig } from '@lody/shared';
-import { LODY_EXTENSION_METHODS, type LodySteeringCapability } from 'acp-extension-core';
+import { parseLodySteeringCapability } from './drivers/extensions/lody-extensions';
+import {
+  isAcpFastModeConfigId,
+  normalizeAcpSpeedTierValue,
+  type AcpConfigOptionValue,
+  type SessionTurnInputConfig,
+} from '@lody/shared';
+import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
 import { z } from 'zod';
 
 const BaseCapabilitySchema = z.object({
@@ -19,13 +25,19 @@ const AppliedParamsSchema = z.object({
   steerId: z.string().min(1),
 });
 
-export type AcknowledgedSteerCapability = {
-  transport: LodySteeringCapability['transport'];
-  promptMetaNamespace?: 'lody' | 'claudeCode';
-  requestMethod?: string;
-  appliedNotificationMethod: string;
-  upstreamTurn: 'handoff' | 'same';
-  configPolicy: 'apply' | 'active';
+export type AcknowledgedSteerCapability = (
+  | {
+      readonly transport: 'request';
+      readonly requestMethod: string;
+    }
+  | {
+      readonly transport: 'prompt';
+      readonly promptMetaNamespace?: 'lody' | 'claudeCode';
+    }
+) & {
+  readonly appliedNotificationMethod: string;
+  readonly upstreamTurn: 'handoff' | 'same';
+  readonly configPolicy: 'apply' | 'active';
 };
 
 const normalizeMethod = (method: string): string => method.replace(/^_/, '');
@@ -33,28 +45,24 @@ const normalizeMethod = (method: string): string => method.replace(/^_/, '');
 export function parseAcknowledgedSteerCapability(
   meta: Record<string, unknown> | null | undefined
 ): AcknowledgedSteerCapability | null {
-  const lody = meta?.lody;
-  const canonical =
-    typeof lody === 'object' && lody !== null
-      ? z
-          .object({
-            version: z.literal(1),
-            transport: z.enum(['request', 'prompt']),
-            upstreamTurn: z.enum(['same', 'handoff']),
-            configPolicy: z.enum(['active', 'apply']),
-          })
-          .safeParse((lody as Record<string, unknown>).steering)
-      : null;
-  if (canonical?.success) {
-    return {
-      transport: canonical.data.transport,
-      ...(canonical.data.transport === 'request'
-        ? { requestMethod: LODY_EXTENSION_METHODS.sessionSteer }
-        : { promptMetaNamespace: 'lody' as const }),
-      appliedNotificationMethod: normalizeMethod(LODY_EXTENSION_METHODS.sessionSteerApplied),
-      upstreamTurn: canonical.data.upstreamTurn,
-      configPolicy: canonical.data.configPolicy,
-    };
+  const canonical = parseLodySteeringCapability(meta);
+  if (canonical) {
+    const appliedNotificationMethod = normalizeMethod(LODY_EXTENSION_METHODS.sessionSteerApplied);
+    return canonical.transport === 'request'
+      ? {
+          transport: 'request',
+          requestMethod: LODY_EXTENSION_METHODS.sessionSteer,
+          appliedNotificationMethod,
+          upstreamTurn: canonical.upstreamTurn,
+          configPolicy: canonical.configPolicy,
+        }
+      : {
+          transport: 'prompt',
+          promptMetaNamespace: 'lody',
+          appliedNotificationMethod,
+          upstreamTurn: canonical.upstreamTurn,
+          configPolicy: canonical.configPolicy,
+        };
   }
 
   // One-release compatibility for runtimes predating Core v0.1.
@@ -94,6 +102,7 @@ export function buildSteerRequestMeta(
   capability: AcknowledgedSteerCapability,
   steerId: string
 ): PromptRequest['_meta'] | undefined {
+  if (capability.transport !== 'prompt') return undefined;
   if (capability.promptMetaNamespace === 'lody') {
     return { lody: { steer: { id: steerId } } };
   }
@@ -108,6 +117,17 @@ export function parseSteerAppliedParams(
 ): { sessionId: string; steerId: string } | null {
   const parsed = AppliedParamsSchema.safeParse(params);
   return parsed.success ? parsed.data : null;
+}
+
+function areEquivalentFastModeValues(
+  configId: string,
+  requested: AcpConfigOptionValue,
+  other: AcpConfigOptionValue | undefined
+): boolean {
+  if (!isAcpFastModeConfigId(configId) || other === undefined) return false;
+  const requestedTier = normalizeAcpSpeedTierValue(requested);
+  const otherTier = normalizeAcpSpeedTierValue(other);
+  return requestedTier !== undefined && requestedTier === otherTier;
 }
 
 export function findActiveSteerConfigMismatch(
@@ -125,9 +145,19 @@ export function findActiveSteerConfigMismatch(
     label: string,
     requested: AcpConfigOptionValue | undefined,
     current: AcpConfigOptionValue | undefined,
-    activeRequested?: AcpConfigOptionValue
+    activeRequested?: AcpConfigOptionValue,
+    configId?: string
   ) => {
-    if (requested !== undefined && requested !== current && requested !== activeRequested) {
+    if (
+      requested !== undefined &&
+      requested !== current &&
+      requested !== activeRequested &&
+      !(
+        configId &&
+        (areEquivalentFastModeValues(configId, requested, current) ||
+          areEquivalentFastModeValues(configId, requested, activeRequested))
+      )
+    ) {
       mismatches.push(`${label} requested ${String(requested)}, active ${String(current)}`);
     }
   };
@@ -149,7 +179,8 @@ export function findActiveSteerConfigMismatch(
       `config ${configId}`,
       requested,
       byId.get(configId)?.currentValue,
-      activeTurnInputConfig?.configOptionValues?.[configId]
+      activeTurnInputConfig?.configOptionValues?.[configId],
+      configId
     );
   }
   return mismatches.length > 0 ? mismatches.join('; ') : null;

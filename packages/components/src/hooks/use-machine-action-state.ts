@@ -100,10 +100,11 @@ export function useMachineActionState({
   );
 
   const handleDelete = useCallback(async () => {
+    if (deleting) return;
+    setDeleteOpen(false);
+    setDeleting(true);
     try {
-      setDeleting(true);
       await onDelete(machine);
-      setDeleteOpen(false);
     } catch (error) {
       toast.error(t('workspace.machines.deleteFailed', 'Failed to delete machine'), {
         description: error instanceof Error ? error.message : String(error),
@@ -111,7 +112,7 @@ export function useMachineActionState({
     } finally {
       setDeleting(false);
     }
-  }, [machine, onDelete, t]);
+  }, [deleting, machine, onDelete, t]);
 
   const handlePing = useCallback(async () => {
     if (!onPing || pinging) return;

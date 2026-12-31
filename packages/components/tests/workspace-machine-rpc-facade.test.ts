@@ -1,5 +1,6 @@
 import { createStore, type PlatformSessionState, type SessionAccessPort } from '@lody/platform';
 import { createStreamsCodeCollabV3ReadAdapter } from '../src/providers/streams-code-collab-v3-adapter';
+import { createAppServerPlaintextRpcClient } from '../src/providers/app-server-plaintext-rpc-client';
 import { acquireSessionAccessStore } from '../src/lib/session-access-store';
 import { cloudOperations } from '../src/lib/cloud-api-operations';
 import {
@@ -311,6 +312,117 @@ describe('createWorkspaceMachineRpcFacade', () => {
       });
     }
   );
+
+  it('binds a remote answer to the exact bytes delivered to its owner without disclosing the answer to the proof issuer', async () => {
+    const operations: unknown[] = [];
+    const uninstall = installCloudHttpPort({
+      authBaseUrl: 'https://auth.test',
+      serverBaseUrl: null,
+      mintAutomationControlProof: async (intent) => {
+        operations.push(intent.operation);
+        return {
+          runtimeNonce: intent.runtimeNonce,
+          requestId: intent.requestId,
+          requestToken: 'proof',
+        };
+      },
+    });
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getSessionToken: () => 'token',
+      getMachineProtocolCapabilities: async () => ({
+        pendingInteractions: 1,
+        remoteAutomationControl: 1,
+        rpcSecretV2: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
+          requestAutomationControlHandshake: async () => ({
+            success: true,
+            runtimeNonce: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          }),
+          requestSessionAutomationControl: async ({
+            operation,
+          }: {
+            operation: { commandJson: string };
+          }) => {
+            expect(operations).toEqual([
+              {
+                type: 'interactions',
+                digest: createHash('sha256').update(operation.commandJson).digest('hex'),
+              },
+            ]);
+            const { reply } = JSON.parse(operation.commandJson);
+            expect(reply.outcome._meta.answer).toBe('private response');
+            return {
+              sessionId,
+              success: true,
+              result: {
+                type: 'interactions',
+                result: {
+                  type: 'session/respond-interaction_response',
+                  sessionId,
+                  responseId: reply.responseId,
+                  disposition: 'accepted',
+                },
+              },
+            };
+          },
+        }) as never,
+    });
+    try {
+      expect(
+        await facade.requestSessionInteractions(remoteMachineId, sessionId, 'user', {
+          action: 'respond',
+          reply: {
+            interactionId: crypto.randomUUID(),
+            turnId: 'turn',
+            requestId: 'request',
+            responseId: crypto.randomUUID(),
+            outcome: {
+              outcome: 'selected',
+              optionId: 'confirm',
+              _meta: { answer: 'private response' },
+            },
+          },
+        })
+      ).toMatchObject({ disposition: 'accepted' });
+    } finally {
+      uninstall();
+    }
+  });
+
+  it('rejects a mismatched encrypted interaction snapshot without reading a plaintext channel', async () => {
+    const plaintext = vi.fn();
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: plaintext,
+      requestEncryptedFeature: async (request) => {
+        expect(request).toMatchObject({
+          method: 'session/list-interactions',
+          params: { sessionId },
+        });
+        return {
+          ok: true,
+          result: { type: 'session/list-interactions_response', sessionId: 'other', pending: [] },
+        };
+      },
+    });
+    await expect(
+      facade.requestSessionInteractions(remoteMachineId, sessionId, 'user', { action: 'list' })
+    ).rejects.toThrow('target mismatch');
+    expect(plaintext).not.toHaveBeenCalled();
+  });
 
   it('retrieves every remote wait page using a separately authorized cursor', async () => {
     const claims: unknown[] = [];
@@ -2014,77 +2126,6 @@ describe('local MCP discovery routing', () => {
         params: { patch: { locale: null }, includeLocale: true },
       },
     ]);
-  });
-  it('gates the tools policy on Host settings v5', async () => {
-    let version = 4;
-    const requests: Array<{ method: string; params?: unknown }> = [];
-    const facade = createWorkspaceMachineRpcFacade({
-      workspaceId,
-      getMachineProtocolCapabilities: async () => ({ sorbetHostSettingsRemote: version }),
-      targetRouter: {
-        getPlaneForMachine: () => 'cloud',
-        resolvePlaneForMachine: async () => 'cloud',
-      },
-      getMachineRpcClient: async () => {
-        throw new Error('Unexpected plaintext RPC');
-      },
-      requestEncryptedFeature: async (request) => {
-        requests.push(request);
-        if (
-          request.method !== 'sorbet/host-settings-get' &&
-          request.method !== 'sorbet/host-settings-update'
-        ) {
-          throw new Error('Unexpected method');
-        }
-        return {
-          ok: true,
-          result: {
-            type: request.method,
-            settings:
-              version === 5
-                ? { sandboxMode: 'workspace-write', tools: { edit: { mode: 'anchored' } } }
-                : { sandboxMode: 'workspace-write' },
-          },
-        };
-      },
-    });
-    const read = () =>
-      facade.requestLocalSorbetHostSettings(remoteMachineId, {
-        method: 'sorbet/host-settings-get',
-        params: {},
-      });
-    expect((await read()).settings).toEqual({ sandboxMode: 'workspace-write' });
-    expect(requests.at(-1)?.params).toEqual({
-      includeHarnessFeedback: true,
-      includeLocale: true,
-    });
-    await expect(
-      facade.requestLocalSorbetHostSettings(remoteMachineId, {
-        method: 'sorbet/host-settings-update',
-        params: { patch: { tools: { edit: { mode: 'anchored' } } } },
-      })
-    ).rejects.toThrow('Tool policy is unsupported');
-
-    version = 5;
-    expect((await read()).settings.tools).toEqual({ edit: { mode: 'anchored' } });
-    expect(requests.at(-1)?.params).toEqual({
-      includeHarnessFeedback: true,
-      includeLocale: true,
-      includeTools: true,
-    });
-    expect(
-      (
-        await facade.requestLocalSorbetHostSettings(remoteMachineId, {
-          method: 'sorbet/host-settings-update',
-          params: { patch: { tools: { edit: { mode: 'anchored' } } } },
-        })
-      ).settings.tools
-    ).toEqual({ edit: { mode: 'anchored' } });
-    expect(requests.at(-1)?.params).toEqual({
-      patch: { tools: { edit: { mode: 'anchored' } } },
-      includeLocale: true,
-      includeTools: true,
-    });
   });
   it('routes sorbet/plugins-* over E2EE when sorbetPluginsRemote is advertised and refuses older daemons', async () => {
     let caps: Record<string, number> = {};
@@ -4120,10 +4161,23 @@ describe('Agent configuration control', () => {
       await shared.store.refresh();
       expect(await readContext()).toBeNull();
       expect(sent).toHaveLength(0);
+      // Explicit null from a backend or proxy is normalized like an omitted field
+      // so older Hosts still fall back cleanly, while malformed values map to null
+      // and block fallback.
+      const decodedNull = cloudOperations.machines.listSessionAccess.decode!([
+        { ...view, codeCollabV3StreamsContext: null },
+      ]);
+      if (!decodedNull.ok) throw Error('Lost access row for explicit null');
+      expect(decodedNull.data[0]?.codeCollabV3StreamsContext).toBeUndefined();
+      rows = decodedNull.data;
+      await shared.store.refresh();
+      expect(await readContext()).toBeNull();
+      expect(sent).toHaveLength(0);
       const decoded = cloudOperations.machines.listSessionAccess.decode!([
         { ...view, codeCollabV3StreamsContext: { ...context, hostInstance: '' } },
       ]);
       if (!decoded.ok) throw Error('Lost access row');
+      expect(decoded.data[0]?.codeCollabV3StreamsContext).toBeNull();
       rows = decoded.data;
       await shared.store.refresh();
       expect(await readContext()).toEqual({ status: 'error', code: 'unavailable' });
@@ -4206,6 +4260,17 @@ describe('Agent configuration control', () => {
       expect(await readContext()).toMatchObject({ status: 'ok' });
       expect(await query()).toEqual(page);
       expect(issued[2]!.callerDeviceId).not.toBe(issued[0]!.callerDeviceId);
+      const revokedNull = cloudOperations.machines.listSessionAccess.decode!([
+        { ...view, codeCollabV3StreamsContext: null },
+      ]);
+      if (!revokedNull.ok) throw Error('Lost access row for revoked null');
+      rows = revokedNull.data;
+      await shared.store.refresh();
+      expect(await readContext()).toEqual({ status: 'error', code: 'permission_denied' });
+      expect(await query()).toEqual({ status: 'error', code: 'permission_denied' });
+      rows = [view];
+      await shared.store.refresh();
+      expect(await readContext()).toMatchObject({ status: 'ok' });
       rows = [{ ...view, canManage: false }];
       await shared.store.refresh();
       expect(await readContext()).toEqual({ status: 'error', code: 'permission_denied' });
@@ -4874,5 +4939,222 @@ describe('Agent configuration control', () => {
         length: 5,
       })
     ).toEqual({ status: 'error', code: 'permission_denied' });
+  });
+});
+
+describe('app-server plaintext RPC client gateway error recovery', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function createBridge(handlers?: {
+    onAppend?: (payload: unknown) => Promise<unknown>;
+    onEnsure?: (payload: unknown) => Promise<unknown>;
+  }) {
+    const ensures: Array<{ streamId: string }> = [];
+    const observes: Array<{ observationId: string; streamId: string; offset: string }> = [];
+    const listeners = new Map<string, Set<(payload: unknown) => void>>();
+    const bridge = {
+      nativeWorkspaceMeta: true,
+      appServerStreams: true,
+      invoke: vi.fn(async (channel: string, payload?: unknown) => {
+        if (channel === 'nativeWorkspaceMeta.ensurePlaintextRpcStream') {
+          ensures.push(payload as { streamId: string });
+          if (handlers?.onEnsure) return await handlers.onEnsure(payload);
+          return null;
+        }
+        if (channel === 'nativeWorkspaceMeta.appendPlaintextRpcRequest') {
+          if (handlers?.onAppend) return await handlers.onAppend(payload);
+          return null;
+        }
+        if (channel === 'nativeWorkspaceMeta.observePlaintextRpcResponse') {
+          observes.push(payload as { observationId: string; streamId: string; offset: string });
+          return null;
+        }
+        return null;
+      }),
+      on: vi.fn((channel: string, listener: (payload: unknown) => void) => {
+        const set = listeners.get(channel) ?? new Set();
+        set.add(listener);
+        listeners.set(channel, set);
+        return () => set.delete(listener);
+      }),
+      send: vi.fn(),
+    };
+    const emit = (channel: string, payload: unknown) => {
+      for (const listener of listeners.get(channel) ?? []) listener(payload);
+    };
+    return { bridge, ensures, observes, emit };
+  }
+
+  it('recovers from 404 by ensuring the response stream and reopening from -1', async () => {
+    const workspaceId = 'ws-plain-404' as WorkspaceId;
+    const machineId = 'machine-1' as MachineId;
+    let lastRequestId: string | undefined;
+    const { bridge, ensures, observes, emit } = createBridge({
+      onAppend: async (raw) => {
+        lastRequestId = (raw as { payload?: { id?: string } }).payload?.id;
+        return null;
+      },
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: createAppServerPlaintextRpcClient(bridge, workspaceId),
+    });
+    try {
+      const firstCall = client.requestMachinePing({ requestId: 'ping-404', timeoutMs: 5_000 });
+      await vi.waitFor(() => expect(observes).toHaveLength(1));
+      const obs1 = observes[0]!;
+      expect(obs1.offset).toBe('-1');
+      const ensuresBefore = ensures.length;
+
+      // Advance offset to '5' with an unrelated batch, then fail the live read with 404.
+      emit('nativeWorkspaceMeta.rpc', {
+        observationId: obs1.observationId,
+        event: { kind: 'batch', messages: [], nextOffset: '5' },
+      });
+      emit('nativeWorkspaceMeta.rpc', {
+        observationId: obs1.observationId,
+        event: { kind: 'error', status: 404, message: 'rpc_stream_http_404' },
+      });
+
+      await vi.waitFor(() => expect(observes).toHaveLength(2));
+      expect(ensures.slice(ensuresBefore).some((e) => e.streamId === obs1.streamId)).toBe(true);
+      const obs2 = observes[1]!;
+      expect(obs2.offset).toBe('-1');
+      await vi.waitFor(() => expect(lastRequestId).toBeTruthy());
+
+      emit('nativeWorkspaceMeta.rpc', {
+        observationId: obs2.observationId,
+        event: {
+          kind: 'batch',
+          nextOffset: '6',
+          messages: [
+            {
+              jsonrpc: '2.0',
+              id: lastRequestId,
+              method: 'machine/ping',
+              rpcVersion: '1',
+              machineId,
+              result: {
+                type: 'machine/ping_response',
+                machineId,
+                requestId: 'ping-404',
+                success: true,
+                message: 'pong',
+              },
+            },
+          ],
+        },
+      });
+      expect(await firstCall).toEqual({
+        type: 'machine/ping_response',
+        machineId,
+        requestId: 'ping-404',
+        success: true,
+        message: 'pong',
+      });
+    } finally {
+      client.stop();
+    }
+  });
+
+  it('recovers from 410 by reopening from -1 without re-ensuring the response stream', async () => {
+    const workspaceId = 'ws-plain-410' as WorkspaceId;
+    const machineId = 'machine-1' as MachineId;
+    let lastRequestId: string | undefined;
+    const { bridge, ensures, observes, emit } = createBridge({
+      onAppend: async (raw) => {
+        lastRequestId = (raw as { payload?: { id?: string } }).payload?.id;
+        return null;
+      },
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: createAppServerPlaintextRpcClient(bridge, workspaceId),
+    });
+    try {
+      const firstCall = client.requestMachinePing({ requestId: 'ping-410', timeoutMs: 5_000 });
+      await vi.waitFor(() => expect(observes).toHaveLength(1));
+      const obs1 = observes[0]!;
+      const ensuresBefore = ensures.length;
+
+      emit('nativeWorkspaceMeta.rpc', {
+        observationId: obs1.observationId,
+        event: { kind: 'batch', messages: [], nextOffset: '5' },
+      });
+      emit('nativeWorkspaceMeta.rpc', {
+        observationId: obs1.observationId,
+        event: { kind: 'error', status: 410, message: 'rpc_stream_http_410' },
+      });
+
+      await vi.waitFor(() => expect(observes).toHaveLength(2));
+      expect(ensures).toHaveLength(ensuresBefore);
+      const obs2 = observes[1]!;
+      expect(obs2.offset).toBe('-1');
+      await vi.waitFor(() => expect(lastRequestId).toBeTruthy());
+
+      emit('nativeWorkspaceMeta.rpc', {
+        observationId: obs2.observationId,
+        event: {
+          kind: 'batch',
+          nextOffset: '6',
+          messages: [
+            {
+              jsonrpc: '2.0',
+              id: lastRequestId,
+              method: 'machine/ping',
+              rpcVersion: '1',
+              machineId,
+              result: {
+                type: 'machine/ping_response',
+                machineId,
+                requestId: 'ping-410',
+                success: true,
+                message: 'pong',
+              },
+            },
+          ],
+        },
+      });
+      expect(await firstCall).toEqual({
+        type: 'machine/ping_response',
+        machineId,
+        requestId: 'ping-410',
+        success: true,
+        message: 'pong',
+      });
+    } finally {
+      client.stop();
+    }
+  });
+
+  it('classifies append 404 errors as machine_rpc_unavailable', async () => {
+    const workspaceId = 'ws-plain-append-404' as WorkspaceId;
+    const machineId = 'machine-1' as MachineId;
+    const { bridge } = createBridge({
+      onAppend: async () => {
+        throw new Error(
+          "Error invoking remote method 'nativeWorkspaceMeta.appendPlaintextRpcRequest': Error: rpc_stream_http_404"
+        );
+      },
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId,
+      streamClient: createAppServerPlaintextRpcClient(bridge, workspaceId),
+    });
+    try {
+      const outcome = await client.callRaw({
+        method: 'machine/ping',
+        params: { requestId: 'ping-append-404' },
+        timeoutMs: 5_000,
+      });
+      expect(outcome).toMatchObject({ ok: false, code: 'machine_rpc_unavailable' });
+    } finally {
+      client.stop();
+    }
   });
 });

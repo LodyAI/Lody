@@ -17,7 +17,11 @@ mod recovery;
 #[path = "e2ee_machine_controller_store.rs"]
 pub(crate) mod store;
 
-pub use pairing::{PairingConfirmation, PairingEvent};
+pub use pairing::{
+    PairingConfirmation, PairingEvent, is_loopback_http_url_str,
+    validate_discovered_pairing_profile_transport, validate_offer_endpoints_against_profile,
+    validate_pairing_origin_transport,
+};
 pub use store::LocalFsE2eeWipeFence;
 use store::{
     FileE2eeStore, PENDING_WIPE_FILE, RUNTIME_STATE_FILE, atomic_write_private_file,
@@ -43,17 +47,18 @@ use lody_core::e2ee::machine_custody::{
     MachineKekCustodyError, WrappedKekBlob as CoreWrappedKekBlob,
 };
 use lody_core::e2ee::machine_pairing::{
-    E2eeMachineBootstrapReply, E2eeMachinePairingClaimRequest, KeyBundle,
-    LocalE2eeActivateRequestV2, LocalE2eeActivateResponse, LocalE2eePairingRequestV2,
-    LocalE2eePrepareReplyV2, LocalE2eePrepareRequestV2, LocalE2eePrepareResponseV2,
-    LocalE2eePrepareSupersededResponse, LocalE2eeResetRequest, LocalE2eeResetResponse,
-    MachineBootstrapV2, MachineKeyProtection, RemoteMachineCommandV2, RemoteMachineOfferContext,
+    E2eeMachineBootstrapReply, E2eeMachinePairingClaimRequest, LocalE2eeActivateRequestV2,
+    LocalE2eeActivateResponse, LocalE2eePairingRequestV2, LocalE2eePrepareReplyV2,
+    LocalE2eePrepareRequestV2, LocalE2eePrepareResponseV2, LocalE2eePrepareSupersededResponse,
+    LocalE2eeResetRequest, LocalE2eeResetResponse, MachineBootstrapV2, MachineKeyProtection,
+    RemoteMachineCommandV2, RemoteMachineOfferContext,
 };
 use lody_core::e2ee::retained_binding::{
-    RetainedBinding, RetainedModeVerdict, classify_retained_e2ee_mode, delete_retained_binding,
-    identity_directory, read_retained_binding, write_retained_binding,
+    REMOTE_BOOTSTRAP_FILE, RUST_REMOTE_BOOTSTRAP_FILE, RetainedBinding, RetainedModeVerdict,
+    classify_retained_e2ee_mode, delete_retained_binding, identity_directory,
+    read_retained_binding, write_retained_binding,
 };
-use lody_ports::{ClockPort, ErrorCode, PortError, PortErrorKind, PortResult};
+use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult};
 use lody_telemetry::ResultObserveExt as _;
 use loro_e2ee::custody::{
     open_device_credential, open_device_secrets, open_installed_epoch, seal_device_credential,
@@ -62,12 +67,9 @@ use loro_e2ee::custody::{
 use loro_e2ee::loro_e2ee_core::SignatureSeed;
 use loro_e2ee::loro_e2ee_core::pq_sig::derive_device_p384_key;
 use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::{NodeDeviceKind, NodeDeviceSecrets};
-use loro_e2ee::loro_e2ee_core::protocol::ledger::{
-    DeviceStatus, LedgerStateSnapshot, LedgerTip, LedgerView, MembershipId, RecordBody,
-    decode_record, hash_record_bytes,
-};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::{LedgerStateSnapshot, LedgerView, MembershipId};
 use loro_e2ee::loro_e2ee_core::protocol::pairing::UnsignedMachineBootstrapV2;
-use loro_e2ee::loro_e2ee_core::{DeviceId, GroupId, ProtocolProfile};
+use loro_e2ee::loro_e2ee_core::{DeviceId, ProtocolProfile};
 use loro_e2ee::{
     ClockSample, CoreLedgerVerifier, CustodyContainer, CustodyScope, E2eeBackend, E2eeClock,
     E2eeRuntime, E2eeRuntimeConfig, E2eeStore, GroupLocalState, KekCustody, KekError, KeyringError,
@@ -91,12 +93,11 @@ use zeroize::Zeroizing;
 const DEFAULT_BASE_KEY_ID: &str = "e2ee-dek-v1";
 const REMOTE_PAIR_MAX_POLL_ATTEMPTS: usize = 120;
 const REMOTE_PAIR_POLL_INTERVAL_MS: u64 = 1_000;
-const LEDGER_PAGE_SIZE: u32 = 128;
 const PREPARED_KEK_ID_PREFIX: &str = "e2ee-prepared-secret-v1";
 const CONTROLLER_INDEX_FILE: &str = "controller-index.json";
 const PREPARED_DIR_NAME: &str = "prepared";
-const REMOTE_BOOTSTRAP_FILE: &str = "remote-bootstrap.json";
 const ACTIVATION_FILE: &str = "activation.json";
+const RUST_ACTIVATION_FILE: &str = "rust-activation.json";
 const CUSTODY_SUBDIR_NAME: &str = "custody";
 const E2EE_DIR_NAME: &str = "e2ee";
 
@@ -467,9 +468,26 @@ impl E2eeClock for ClockPortE2eeClock {
 // 4. Persisted Index & Prepared Secrets (Sealed Under KEK, Zero Plaintext)
 // ---------------------------------------------------------------------------
 
+/// Selects the receipt to verify for this Rust device, independent of older TS files.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PairingProof {
+    Local { alongside_ts: bool },
+    Remote,
+}
+
+fn activation_file(alongside_ts: bool) -> &'static str {
+    if alongside_ts {
+        RUST_ACTIVATION_FILE
+    } else {
+        ACTIVATION_FILE
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedWorkspaceIndexEntry {
+    pairing_proof: Option<PairingProof>,
     account_id: String,
     workspace_id: String,
     genesis_hex: String,
@@ -518,6 +536,7 @@ pub(super) struct IncompatibleWorkspaceRecord {
 }
 
 struct ManagedWorkspace {
+    pairing_proof: PairingProof,
     private_rooms: BTreeMap<String, Arc<private::Rooms>>,
     workspace_id: String,
     account_id: String,
@@ -805,6 +824,7 @@ impl E2eeMachineLifecycleController {
             kek_adapter,
             Arc::clone(&keyring_adapter) as Arc<dyn KeyringSync>,
         );
+        rt_cfg.writer = lody_ports::MACHINE_WRITER_ID.to_string();
         rt_cfg.key_id = DEFAULT_BASE_KEY_ID.to_string();
         rt_cfg.profile = ProtocolProfile::LODY_V1;
         rt_cfg.wiper = keyring_adapter;
@@ -950,7 +970,7 @@ impl E2eeMachineLifecycleController {
             .await?;
 
         let (secrets, device_credential, _credential_hash, prepare_response) =
-            generate_prepare_material(&req, &self.cfg.machine_id, protection)?;
+            pairing::generate_prepare_material(&req, &self.cfg.machine_id, protection)?;
 
         // Seal temporary prepared secrets under KEK before persisting to disk.
         let dek = Zeroizing::new(random_32()?);
@@ -1050,6 +1070,43 @@ impl E2eeMachineLifecycleController {
         Ok(LocalE2eePrepareReplyV2::Prepare(prepare_response))
     }
 
+    fn retain_pairing_binding(
+        &self,
+        account_id: &str,
+        workspace_id: &str,
+        genesis_hash: &[u8; 32],
+        genesis_record_hex: String,
+    ) -> PortResult<()> {
+        // V2 TS bindings pin the hash without embedding the genesis record.
+        // Recheck after admission and leave a matching original byte-for-byte intact.
+        match read_retained_binding(&self.cfg.data_dir, account_id, workspace_id)? {
+            Some(binding)
+                if binding.genesis_hash != to_lower_hex(genesis_hash)
+                    || binding
+                        .genesis_record_hex
+                        .as_ref()
+                        .is_some_and(|record| record != &genesis_record_hex) =>
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_binding_conflict",
+                ));
+            }
+            Some(_) => {}
+            None => write_retained_binding(
+                &self.cfg.data_dir,
+                account_id,
+                &RetainedBinding {
+                    workspace_id: workspace_id.to_string(),
+                    genesis_hash: to_lower_hex(genesis_hash),
+                    genesis_record_hex: Some(genesis_record_hex),
+                },
+            )?,
+        }
+
+        Ok(())
+    }
+
     async fn handle_activate(&self, req: LocalE2eeActivateRequestV2) -> PortResult<()> {
         req.validate()?;
         if req.machine_id != self.cfg.machine_id {
@@ -1136,7 +1193,7 @@ impl E2eeMachineLifecycleController {
         )?;
 
         // Fetch & verify full ledger events from genesis, verifying checkpoint pin & admission.
-        let (view, genesis_record_hex) = fetch_and_verify_ledger_for_join(
+        let (view, genesis_record_hex) = pairing::fetch_and_verify_ledger_for_join(
             e2ee_backend.as_ref(),
             req.genesis_hash,
             Some((req.checkpoint_position, req.checkpoint_hash)),
@@ -1145,7 +1202,17 @@ impl E2eeMachineLifecycleController {
             &prepared_resp.device_id,
             &prepared_req.membership_id,
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            if err.kind == PortErrorKind::Unauthorized && JoinLedgerNotAuthenticated::is_error(&err) {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %req.workspace_id,
+                    "local e2ee activate rejected with e2ee_not_authenticated; CLI bearer token missing or rejected"
+                );
+                return PortError::new(PortErrorKind::Unauthorized, "e2ee_account_unavailable");
+            }
+            err
+        })?;
 
         let ledger_snapshot = view.inspect_state();
         let owner_user_id = ledger_snapshot
@@ -1154,19 +1221,19 @@ impl E2eeMachineLifecycleController {
             .map(|m| m.user_id)
             .unwrap_or_else(|| hash_account_id(&req.account_id));
 
-        // Write anti-downgrade binding.json before unlocking local custody.
-        write_retained_binding(
-            &self.cfg.data_dir,
+        self.retain_pairing_binding(
             &req.account_id,
-            &RetainedBinding {
-                workspace_id: req.workspace_id.clone(),
-                genesis_hash: to_lower_hex(&req.genesis_hash),
-                genesis_record_hex: Some(genesis_record_hex),
-            },
+            &req.workspace_id,
+            &req.genesis_hash,
+            genesis_record_hex,
         )?;
+        let id_dir = identity_directory(&self.cfg.data_dir, &req.account_id, &req.workspace_id)?;
+        let alongside_ts = recovery::has_ts_device(&id_dir).map_err(map_io_err)?;
+        let pairing_proof = PairingProof::Local { alongside_ts };
 
         // Seal custody container & persist into FileE2eeStore, then unlock + sync mailbox + keyring.
         Box::pin(self.install_custody_and_unlock(
+            pairing_proof,
             &req.account_id,
             &req.workspace_id,
             req.genesis_hash,
@@ -1190,8 +1257,7 @@ impl E2eeMachineLifecycleController {
                 rec.latest_pending_session = None;
             }
         }
-        // Persist activation marker alongside binding.json.
-        let id_dir = identity_directory(&self.cfg.data_dir, &req.account_id, &req.workspace_id)?;
+
         let activation_json = serde_json::to_vec(&json!({
             "machineId": self.cfg.machine_id,
             "accountId": req.account_id,
@@ -1201,7 +1267,10 @@ impl E2eeMachineLifecycleController {
             "pairingSessionId": hex::encode(req.pairing_session_id),
         }))
         .map_err(|e| PortError::new(PortErrorKind::Internal, format!("encode activation: {e}")))?;
-        atomic_write_private_file(&id_dir.join(ACTIVATION_FILE), &activation_json)?;
+        atomic_write_private_file(
+            &id_dir.join(activation_file(alongside_ts)),
+            &activation_json,
+        )?;
         self.persist_workspace_index_entry(
             &req.account_id,
             &req.workspace_id,
@@ -1209,7 +1278,7 @@ impl E2eeMachineLifecycleController {
             prepared_req.membership_id,
             owner_user_id,
             prepared_resp.device_id,
-            true,
+            pairing_proof,
         )?;
         self.bump_state_watch();
         Ok(())
@@ -1218,6 +1287,7 @@ impl E2eeMachineLifecycleController {
     #[allow(clippy::too_many_arguments)]
     async fn install_custody_and_unlock(
         &self,
+        pairing_proof: PairingProof,
         account_id: &str,
         workspace_id: &str,
         genesis_hash: [u8; 32],
@@ -1364,6 +1434,7 @@ impl E2eeMachineLifecycleController {
             .unwrap_or_default();
 
         let managed = ManagedWorkspace {
+            pairing_proof,
             private_rooms: BTreeMap::new(),
             workspace_id: workspace_id.to_string(),
             account_id: account_id.to_string(),
@@ -1533,7 +1604,7 @@ impl E2eeMachineLifecycleController {
     pub async fn pair_remote_offer_with_events(
         &self,
         offer_token: &str,
-        on_event: impl FnMut(PairingEvent<'_>) -> PortResult<()> + Send,
+        mut on_event: impl FnMut(PairingEvent<'_>) -> PortResult<()> + Send,
     ) -> PortResult<Value> {
         let command = RemoteMachineCommandV2::decode_payload(offer_token)?;
         let offer = &command.offer;
@@ -1584,6 +1655,21 @@ impl E2eeMachineLifecycleController {
             }
         }
 
+        let id_dir =
+            identity_directory(&self.cfg.data_dir, &offer.account_id, &offer.workspace_id)?;
+        on_event(PairingEvent::Connecting)?;
+        let route = self
+            .pairing_route(
+                &command,
+                recovery::has_ts_device(&id_dir).map_err(map_io_err)?,
+            )
+            .await?;
+        if recovery::requires_os_custody(&id_dir) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "e2ee_identity_lost: legacy TS custody requires OS protection",
+            ));
+        }
         let (custody, protection) = self
             .custody_protection_for_prepare(&offer.account_id, &offer.workspace_id)
             .await?;
@@ -1606,11 +1692,10 @@ impl E2eeMachineLifecycleController {
         let claim_req =
             E2eeMachinePairingClaimRequest::from_command(&command, material)?.with_details();
         let material = &claim_req.material;
-        let outcome = self
-            .claim_until_admitted(&command, &claim_req, on_event)
+        let summary = self
+            .claim_until_admitted(&command, &route, &claim_req, on_event)
             .await?;
-        let summary = outcome.summary;
-        let described = outcome.described;
+        let described = route.described;
 
         let cred_hex = Zeroizing::new(hex::encode(*device_credential));
         let access = E2eeDeviceAccessArgs::new(
@@ -1637,7 +1722,7 @@ impl E2eeMachineLifecycleController {
             &cred_hex,
             Arc::clone(&custody),
         )?;
-        let (view, genesis_record_hex) = fetch_and_verify_ledger_for_join(
+        let (view, genesis_record_hex) = pairing::fetch_and_verify_ledger_for_join(
             e2ee_backend.as_ref(),
             offer.genesis_hash,
             Some((offer.checkpoint_position, offer.checkpoint_hash)),
@@ -1655,17 +1740,15 @@ impl E2eeMachineLifecycleController {
             .map(|m| m.user_id)
             .unwrap_or_else(|| hash_account_id(&offer.account_id));
 
-        write_retained_binding(
-            &self.cfg.data_dir,
+        self.retain_pairing_binding(
             &offer.account_id,
-            &RetainedBinding {
-                workspace_id: offer.workspace_id.clone(),
-                genesis_hash: to_lower_hex(&offer.genesis_hash),
-                genesis_record_hex: Some(genesis_record_hex),
-            },
+            &offer.workspace_id,
+            &offer.genesis_hash,
+            genesis_record_hex,
         )?;
 
         let mount_state = Box::pin(self.install_custody_and_unlock(
+            PairingProof::Remote,
             &offer.account_id,
             &offer.workspace_id,
             offer.genesis_hash,
@@ -1681,7 +1764,7 @@ impl E2eeMachineLifecycleController {
         ))
         .await?;
 
-        // Sign and persist MachineBootstrapV2 (`remote-bootstrap.json`).
+        // Sign for this device only. The TS device needs its own signature on rollback.
         let unsigned_boot = UnsignedMachineBootstrapV2 {
             account_id: offer.account_id.clone(),
             workspace_id: offer.workspace_id.clone(),
@@ -1694,15 +1777,18 @@ impl E2eeMachineLifecycleController {
         let sig_seed = SignatureSeed::from_bytes(secrets.signature_seed);
         let signed_boot =
             MachineBootstrapV2::sign(unsigned_boot, &sig_seed, &ProtocolProfile::LODY_V1)?;
-        let id_dir =
-            identity_directory(&self.cfg.data_dir, &offer.account_id, &offer.workspace_id)?;
+        let boot_path = if recovery::has_ts_device(&id_dir).map_err(map_io_err)? {
+            id_dir.join(RUST_REMOTE_BOOTSTRAP_FILE)
+        } else {
+            lody_core::e2ee::retained_binding::remote_bootstrap_path(&id_dir)
+        };
         let boot_bytes = serde_json::to_vec_pretty(&signed_boot).map_err(|e| {
             PortError::new(
                 PortErrorKind::Internal,
                 format!("encode remote-bootstrap.json: {e}"),
             )
         })?;
-        atomic_write_private_file(&id_dir.join(REMOTE_BOOTSTRAP_FILE), &boot_bytes)?;
+        atomic_write_private_file(&boot_path, &boot_bytes)?;
 
         self.persist_workspace_index_entry(
             &offer.account_id,
@@ -1711,7 +1797,7 @@ impl E2eeMachineLifecycleController {
             offer.membership_id,
             owner_user_id,
             material.device_id,
-            true,
+            PairingProof::Remote,
         )?;
         self.remove_prepared_sealed(
             &offer.account_id,
@@ -1844,8 +1930,8 @@ impl E2eeMachineLifecycleController {
             return Ok(next);
         }
 
-        match self.read_ledger_recorded(&slot).await {
-            Ok(()) => {}
+        let verified = match self.read_ledger_recorded(&slot).await {
+            Ok(verified) => verified,
             Err(RuntimeError::UpgradeRequired { .. }) => {
                 return self.handle_upgrade_halt(&slot, &runtime).await;
             }
@@ -1914,10 +2000,32 @@ impl E2eeMachineLifecycleController {
                     format!("e2ee sync_ledger failed: {err}"),
                 ));
             }
-        }
+        };
 
-        // Sync mailbox envelopes + apply keyring + inspect runtime snapshot (write grace, upgrade, etc.).
-        if let Err(err) = runtime.sync_envelopes().await {
+        // Atomic member removal stages the new key before committing the ledger. The
+        // publisher need not stay online long enough to deliver a mailbox copy.
+        let mut received = false;
+        if let Some((view, epoch)) = verified
+            && epoch != 0
+            && !runtime.installed_epochs().await.contains(&epoch)
+        {
+            let (backend, device_id) = {
+                let guard = slot.lock();
+                (Arc::clone(&guard.e2ee_backend), guard.device_id)
+            };
+            match backend
+                .receive_staged_epoch(&runtime, &view, epoch, device_id)
+                .await
+            {
+                Ok(installed) => received = installed,
+                Err(_) => lody_telemetry::tracing::debug!(
+                    workspace_id,
+                    epoch,
+                    "staged epoch unavailable; trying mailbox"
+                ),
+            }
+        }
+        if !received && let Err(err) = runtime.sync_envelopes().await {
             lody_telemetry::tracing::debug!(
                 workspace_id = workspace_id,
                 error = %err,
@@ -1994,6 +2102,19 @@ impl E2eeMachineLifecycleController {
         let next = {
             let mut guard = slot.lock();
             let derived = derive_mount_state_from_snapshot(genesis_hash, &rt_snap);
+            if let E2eeWorkspaceMountState::Unlocked {
+                active_epoch: epoch,
+                ..
+            } = derived
+                && !rt_snap.installed_epochs.contains(&epoch)
+                && !matches!(guard.mount_state, E2eeWorkspaceMountState::Unlocked { active_epoch, .. } if active_epoch == epoch)
+            {
+                lody_telemetry::tracing::warn!(
+                    workspace_id,
+                    epoch,
+                    "current epoch key missing; encrypted messages pending, retrying key delivery"
+                );
+            }
             guard.mount_state = derived.clone();
             guard.write_grace_deadline_ms = rt_snap.write_grace_deadline_ms;
             guard.installed_epochs = rt_snap.installed_epochs;
@@ -2189,7 +2310,13 @@ impl E2eeMachineLifecycleController {
         let id_dir = identity_directory(&self.cfg.data_dir, account_id, workspace_id)?;
         self.erase_identity_plugins_in_dir(workspace_id, &id_dir)
             .await;
-        for file_name in [RUNTIME_STATE_FILE, ACTIVATION_FILE, REMOTE_BOOTSTRAP_FILE] {
+        for file_name in [
+            RUNTIME_STATE_FILE,
+            ACTIVATION_FILE,
+            RUST_ACTIVATION_FILE,
+            REMOTE_BOOTSTRAP_FILE,
+            RUST_REMOTE_BOOTSTRAP_FILE,
+        ] {
             let path = id_dir.join(file_name);
             if path.exists() {
                 fs::remove_file(&path).log_debug_if_err("e2ee_machine_controller.wipe_rm_file");
@@ -2330,7 +2457,9 @@ impl E2eeMachineLifecycleController {
                 "binding.json",
                 RUNTIME_STATE_FILE,
                 ACTIVATION_FILE,
+                RUST_ACTIVATION_FILE,
                 REMOTE_BOOTSTRAP_FILE,
+                RUST_REMOTE_BOOTSTRAP_FILE,
                 PENDING_WIPE_FILE,
             ] {
                 let p = dir.join(name);
@@ -2483,6 +2612,8 @@ impl E2eeMachineLifecycleController {
                 "epoch": active_epoch,
                 "activeEpoch": active_epoch,
                 "installedEpochs": guard.installed_epochs,
+                "currentKeyPending": matches!(guard.mount_state, E2eeWorkspaceMountState::AwaitingKeyInstall { .. })
+                    || active_epoch.is_some_and(|epoch| !guard.installed_epochs.contains(&epoch)),
                 "allowsReads": guard.mount_state.allows_reads(),
                 "allowsWrites": guard.mount_state.allows_writes(),
                 "allowsSyncPulls": guard.mount_state.allows_sync_pulls(),
@@ -2572,53 +2703,6 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
         Ok(slot.lock().mount_state.allows_sync_pulls())
     }
 
-    fn allows_remote_writes(&self, workspace_id: &str) -> PortResult<bool> {
-        if self
-            .catalog_downgrade_conflicts
-            .read()
-            .contains(workspace_id)
-        {
-            return Ok(false);
-        }
-        let Some(slot) = self.workspaces.read().get(workspace_id).cloned() else {
-            return Ok(false);
-        };
-        Ok(slot.lock().mount_state.allows_writes())
-    }
-
-    async fn prepare_streams_target(
-        &self,
-        ws: &str,
-        target: &crate::cloud_link::E2eeStreamsTarget,
-    ) -> PortResult<()> {
-        self.ensure_private_room(ws, target).await
-    }
-
-    async fn refresh_private_history(&self, ws: &str) -> PortResult<()> {
-        self.refresh_private_rooms(ws).await
-    }
-    fn seal_streams_payload(
-        &self,
-        ws: &str,
-        target: &crate::cloud_link::E2eeStreamsTarget,
-        items: &[Vec<u8>],
-    ) -> PortResult<Vec<u8>> {
-        crate::e2ee_streams_crypto::seal_streams_payload_for_controller(self, ws, target, items)
-    }
-
-    fn open_streams_payload(
-        &self,
-        ws: &str,
-        target: &crate::cloud_link::E2eeStreamsTarget,
-        kind: crate::cloud_link::E2eeStreamsPayloadKind,
-        off: Option<&str>,
-        wire: &[u8],
-    ) -> PortResult<Vec<Vec<u8>>> {
-        crate::e2ee_streams_crypto::open_streams_payload_for_controller(
-            self, ws, target, kind, off, wire,
-        )
-    }
-
     async fn verify_machine_registration(
         &self,
         workspace_id: &str,
@@ -2657,6 +2741,7 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
             )
             .with_cli_token(self.cli_token.read().clone())
         };
+        // The backend checks each grant, even after a successful pairing preflight.
         let token = self
             .machine_backend
             .content_streams_token(&access, None, false)
@@ -2664,6 +2749,8 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
         Ok(LoroStreamsAuthToken {
             token: token.token.expose_secret().to_string(),
             gateway_base_url: token.gateway_base_url,
+            shard_host_suffix: token.shard_host_suffix,
+            route_candidates: token.route_candidates,
             expires_in_secs: token.expires_in,
         })
     }
@@ -2785,193 +2872,23 @@ fn derive_mount_state_from_snapshot(
     E2eeWorkspaceMountState::AwaitingKeyInstall { genesis_hash }
 }
 
-#[allow(clippy::type_complexity)]
-fn generate_prepare_material(
-    req: &LocalE2eePrepareRequestV2,
-    machine_id: &str,
-    protection: MachineKeyProtection,
-) -> PortResult<(
-    NodeDeviceSecrets,
-    Zeroizing<[u8; 32]>,
-    [u8; 32],
-    LocalE2eePrepareResponseV2,
-)> {
-    let transport_seed = random_32()?;
-    let encryption_seed = random_32()?;
-    let signature_seed = random_32()?;
-    let device_credential = Zeroizing::new(random_32()?);
-    let credential_hash: [u8; 32] = Sha256::digest(*device_credential).into();
+#[derive(Debug)]
+struct JoinLedgerNotAuthenticated;
 
-    let secrets = NodeDeviceSecrets {
-        transport_seed,
-        encryption_seed,
-        signature_seed,
-    };
-    let profile = ProtocolProfile::LODY_V1;
-    let identity = secrets
-        .derive_identity(&profile)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("derive identity: {e}")))?;
-    let key_bundle = KeyBundle {
-        control_public_key: identity.control_public_key,
-        signing_public_key: identity.signing_public_key,
-        encryption_public_key: identity.encryption_public_key,
-        transport_public_key: identity.transport_public_key,
-    };
-    key_bundle
-        .validate()
-        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("key bundle: {e}")))?;
-
-    let sig_seed = SignatureSeed::from_bytes(secrets.signature_seed);
-    let response = LocalE2eePrepareResponseV2::build_signed(
-        machine_id.to_string(),
-        req.genesis_hash,
-        req.membership_id,
-        req.pairing_session_id,
-        key_bundle,
-        credential_hash,
-        protection,
-        &sig_seed,
-        &profile,
-    )?;
-    Ok((secrets, device_credential, credential_hash, response))
+impl fmt::Display for JoinLedgerNotAuthenticated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("e2ee_not_authenticated")
+    }
 }
 
-async fn fetch_and_verify_ledger_for_join(
-    backend: &dyn E2eeBackend,
-    genesis_hash: GroupId,
-    pinned_checkpoint: Option<(u64, [u8; 32])>,
-    approver_device_id: &[u8; 32],
-    approver_signing_public_key: &[u8; 97],
-    machine_device_id: &[u8; 32],
-    expected_membership_id: &[u8; 16],
-) -> PortResult<(LedgerView, String)> {
-    let mut after_seq = 0u64;
-    let mut all_events = Vec::new();
-    for _page in 0..1024 {
-        let batch = backend
-            .fetch_ledger_events(&genesis_hash, after_seq, LEDGER_PAGE_SIZE)
-            .await
-            .map_err(|err| {
-                PortError::new(
-                    PortErrorKind::Unavailable,
-                    format!("fetch ledger for join failed: {err}"),
-                )
-            })?;
-        if batch.events.is_empty() {
-            break;
-        }
-        after_seq = batch.events.last().map_or(after_seq, |ev| ev.seq);
-        let more = batch.has_more;
-        all_events.extend(batch.events);
-        if !more {
-            break;
-        }
-    }
-    if all_events.is_empty() {
-        return Err(PortError::new(
-            PortErrorKind::Unauthorized,
-            "e2ee_pairing_invalid_command: workspace ledger is empty",
-        ));
-    }
+impl std::error::Error for JoinLedgerNotAuthenticated {}
 
-    let refs: Vec<&[u8]> = all_events
-        .iter()
-        .map(|ev| ev.signed_event_cbor.as_slice())
-        .collect();
-    let profile = ProtocolProfile::LODY_V1;
-    let last_hash = hash_record_bytes(refs[refs.len() - 1], &profile)
-        .map_err(|e| PortError::new(PortErrorKind::Unauthorized, format!("hash tip: {e}")))?;
-    let tip = LedgerTip {
-        head: last_hash,
-        length: refs.len() as u64,
-    };
-    let view = CoreLedgerVerifier::default()
-        .verify_ledger(genesis_hash, &refs, tip, &profile)
-        .map_err(|err| {
-            let code = if err.code
-                == loro_e2ee::loro_e2ee_core::protocol::ledger::LedgerErrorCode::UpgradeRequired
-            {
-                ErrorCode::CapabilityUnavailable
-            } else {
-                ErrorCode::Unauthorized
-            };
-            PortError::with_code(code, format!("e2ee ledger verify failed: {err}"))
-        })?;
-
-    if let Some((ckpt_pos, ckpt_hash)) = pinned_checkpoint
-        && !view.has_verified_tip(LedgerTip {
-            head: ckpt_hash,
-            length: ckpt_pos + 1,
-        })
-    {
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
-            "e2ee_pairing_conflict: ledger history does not contain pinned checkpoint",
-        ));
+impl JoinLedgerNotAuthenticated {
+    fn is_error(err: &PortError) -> bool {
+        err.source
+            .as_deref()
+            .is_some_and(|source| source.is::<Self>())
     }
-
-    let approver_pk = view
-        .historical_device_signing_key(approver_device_id)
-        .ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Unauthorized,
-                "e2ee_pairing_invalid_command: approver device not in verified ledger",
-            )
-        })?;
-    if approver_pk != approver_signing_public_key {
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
-            "e2ee_pairing_conflict: approver signing public key mismatch",
-        ));
-    }
-
-    match view.classify_device(machine_device_id) {
-        DeviceStatus::Active => {}
-        DeviceStatus::MemberRemoved => {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "e2ee_member_removed",
-            ));
-        }
-        DeviceStatus::Revoked => {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_pairing_conflict: machine device was revoked",
-            ));
-        }
-        DeviceStatus::Unknown => {
-            return Err(PortError::new(
-                PortErrorKind::Unauthorized,
-                "e2ee_pairing_unconfirmed: machine device not admitted on ledger",
-            ));
-        }
-    }
-    let active_dev = view.active_device(machine_device_id).ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::Unauthorized,
-            "machine device missing from active ledger devices",
-        )
-    })?;
-    if &active_dev.membership_id != expected_membership_id {
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
-            "e2ee_pairing_conflict: admitted membership does not match offer",
-        ));
-    }
-    let decoded_gen = decode_record(refs[0], &profile).map_err(|e| {
-        PortError::new(
-            PortErrorKind::Unauthorized,
-            format!("decode genesis record: {e}"),
-        )
-    })?;
-    if !matches!(decoded_gen.body, RecordBody::Genesis { .. }) {
-        return Err(PortError::new(
-            PortErrorKind::Unauthorized,
-            "ledger record 0 is not a valid genesis record",
-        ));
-    }
-    let genesis_record_hex = hex::encode(refs[0]);
-    Ok((view, genesis_record_hex))
 }
 
 fn hash_account_id(account_id: &str) -> [u8; 32] {

@@ -144,12 +144,19 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   support; keep it visible but disabled when that conversation's machine is explicitly offline. That
   offline rule lives ONLY in `getSideChatLauncherState` — the shared fork entry point stays
   offline-clickable.
-  Right-panel selection, collapse, route changes, and component cleanup must never delete it. Only explicit
-  tab close (× or the native close action) terminates the ACP runtime and then permanently deletes the Session doc; if either
-  step fails, keep the tab so the user can retry. This doc cleanup supplies the exact side Session id
-  and does not wait for the global metadata cache. Parent-session permanent deletion instead
-  discovers direct `parentSessionId` children and requires the complete metadata cache before it
-  selects that destructive set.
+  Right-panel selection, collapse, route changes, and component cleanup must never delete it. Explicit
+  tab close (× or the native close action) closes immediately via `closeSideChatSession`
+  (optimistically removing the tab, persisting `isTabClosed: true`, and hiding it from the side panel
+  across devices while keeping its content and surfacing it in the Closed conversations list to reopen
+  into the right panel), then requests ACP termination without holding the UI if the Side Chat is still
+  closed. If persisting `isTabClosed` fails, roll back the tab and report the error; if only termination
+  fails or times out, keep the Side Chat closed and show a non-modal warning that its agent may still be
+  running. An unused Side Chat keeps a safe stop-before-delete order (falling back to `isTabClosed: true`
+  if stop fails, and deleting only if never used and the caller may permanently delete it). In an
+  archived workspace, `archivedSideSessionsAtomFamily` keeps open Side Chats visible in the right panel
+  and closed Side Chats reachable in the Closed conversations list, review-only. Parent-session
+  permanent deletion instead discovers direct `parentSessionId` children and requires the complete metadata
+  cache before it selects that destructive set.
   Native fork handoff keeps the source conversation active after RPC acknowledgement while the
   new child tab mounts and syncs in the background; activate it only after its real chat surface
   reports durable history ready, so the user never sees the target's transient empty state.

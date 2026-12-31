@@ -59,10 +59,11 @@
   dispatchable under the dispatch watcher's retry owner, at most 30 seconds apart
   because Automation conditions recover without a Session document change, never
   redispatched on every Session check.
-- Session actions use normal admission/queue/Stop/permission owners. Idle maintenance
-  expires on new input. Settled groups include unfinished automation and native work.
-  Stop blocks continuation admission, not authorized condition reads; only explicit
-  user restoration clears it. A stopped target is blocked, never a check error.
+- Session actions use admission/queue/Stop/permission owners. Maintenance
+  freezes assistant/input/runtime boundaries; drift or later input supersedes it.
+  Start exempts only its queued input; passive waits permit compaction.
+  Full settlement includes unfinished automation/native work. Stop blocks admission,
+  not reads; explicit restoration clears it. Stopped targets block without failing checks.
 - Capacity recovery handles quota and structured Codex overload under one Session
   setting. Fresh available observations wake the same receipt; reset times trigger a
   recheck, never permission to dispatch. Unknown quota waits for new evidence. Enabling

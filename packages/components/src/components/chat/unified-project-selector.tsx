@@ -26,6 +26,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { popup } from '@lody/ui/popup/popup.tokens.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
 
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
@@ -72,16 +73,6 @@ const styles = stylex.create({
     },
   },
   content: { width: 'min(20rem, calc(100vw - 2rem))' },
-  search: {
-    marginBottom: 'calc(var(--spacing) * 1)',
-    height: 'calc(var(--spacing) * 8)',
-    borderRadius: 'var(--radius-md)',
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: 'color-mix(in oklab, hsl(var(--border) / 1) 50%, transparent)',
-    backgroundColor: 'hsl(var(--input-field) / 1)',
-    paddingBlock: 'calc(var(--spacing) * 0)',
-  },
   option: { gap: 'calc(var(--spacing) * 2)', paddingBlock: 'calc(var(--spacing) * 1.5)' },
   optionStart: { alignItems: 'flex-start' },
   optionCenter: { alignItems: 'center' },
@@ -200,16 +191,8 @@ const styles = stylex.create({
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
-  /** The first property-row face: the pointer's fill, and the same while open. */
-  triggerPropertyRowHover: {
-    backgroundColor: {
-      default: 'transparent',
-      ':hover': themeColors.hover,
-      ':is([data-state="open"])': themeColors.hover,
-    },
-  },
   /**
-   * The second property-row face: a faint ink wash instead of the pointer's
+   * The property-row face: a faint ink wash instead of the pointer's
    * fill. In a dark scope it uses the existing faint white ink wash.
    */
   triggerPropertyRowInk: {
@@ -221,7 +204,7 @@ const styles = stylex.create({
           '@media (hover: hover)': 'color-mix(in oklab, var(--color-white) 8%, transparent)',
         },
       },
-      ':is([data-state="open"])': {
+      ':is([aria-expanded="true"])': {
         default: 'hsl(var(--foreground) / 0.05)',
         [DARK_SCOPE]: 'color-mix(in oklab, var(--color-white) 8%, transparent)',
       },
@@ -236,7 +219,11 @@ const styles = stylex.create({
     gap: themeSpace[1.5],
     borderRadius: themeRadius.md,
     paddingInline: themeSpace[2],
-    color: { default: 'hsl(var(--foreground) / 0.8)', ':hover': themeColors.foreground },
+    color: {
+      default: 'hsl(var(--foreground) / 0.8)',
+      ':hover': themeColors.foreground,
+      ':is([aria-expanded="true"])': themeColors.foreground,
+    },
     transitionProperty:
       'color, background-color, border-color, text-decoration-color, fill, stroke',
     transitionDuration: '150ms',
@@ -773,7 +760,6 @@ export function UnifiedProjectSelectorView({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [pendingProjectShare, setPendingProjectShare] = useState<UnifiedProjectOption | null>(null);
-  const [isSharingProject, setIsSharingProject] = useState(false);
   const deferredQuery = useDeferredValue(query);
 
   const options = useMemo<UnifiedProjectOption[]>(() => {
@@ -952,7 +938,7 @@ export function UnifiedProjectSelectorView({
                   !isPropertyRow && contextPill.interactive,
                   !isPropertyRow && open && contextPill.open,
                   isPropertyRow && styles.triggerPropertyRow,
-                  isPropertyRow && styles.triggerPropertyRowHover,
+                  isPropertyRow && styles.triggerPropertyRowInk,
                   !isPropertyRow && styles.triggerChip,
                   !isPropertyRow && selectedPrivateSharing && styles.triggerChipShared,
                   value.kind === 'none' && styles.triggerEmpty
@@ -971,49 +957,19 @@ export function UnifiedProjectSelectorView({
                 {triggerIcon}
               </span>
               <span {...stylex.props(styles.triggerLabel)}>{triggerLabel}</span>
+              {isPropertyRow ? (
+                <ChevronDown {...stylex.props(styles.triggerChevron)} aria-hidden="true" />
+              ) : null}
             </button>
           }
-        >
-          <button
-            type="button"
-            className={[
-              stylex.props(
-                !isPropertyRow && contextPill.surface,
-                !isPropertyRow && composerSurface.contextLabel,
-                !isPropertyRow && contextPill.interactive,
-                !isPropertyRow && open && contextPill.open,
-                isPropertyRow && styles.triggerPropertyRow,
-                isPropertyRow && styles.triggerPropertyRowInk,
-                !isPropertyRow && styles.triggerChip,
-                !isPropertyRow && selectedPrivateSharing && styles.triggerChipShared,
-                value.kind === 'none' && styles.triggerEmpty
-              ).className,
-              className,
-            ]
-              .filter(Boolean)
-              .join(' ')}
-          >
-            <span
-              {...stylex.props(
-                styles.triggerGlyph,
-                !isPropertyRow && value.kind !== 'none' && styles.triggerGlyphFade
-              )}
-            >
-              {triggerIcon}
-            </span>
-            <span {...stylex.props(styles.triggerLabel)}>{triggerLabel}</span>
-            {isPropertyRow ? (
-              <ChevronDown {...stylex.props(styles.triggerChevron)} aria-hidden="true" />
-            ) : null}
-          </button>
-        </Menu.Trigger>
+        />
         <Menu.Content
           side={contentSide}
           align="start"
           collisionAvoidance={
             contentSide === 'bottom'
               ? undefined
-              : { side: 'none', align: 'none', fallbackAxisSide: 'none' }
+              : { side: 'none', align: 'shift', fallbackAxisSide: 'none' }
           }
           xstyle={styles.content}
           className={contentClassName}
@@ -1023,7 +979,6 @@ export function UnifiedProjectSelectorView({
             value={query}
             onValueChange={setQuery}
             placeholder={t('chat.projectPicker.searchPlaceholder', 'Search projects')}
-            xstyle={styles.search}
           />
           <div
             className={['scrollbar-pro', stylex.props(styles.list).className]
@@ -1166,34 +1121,37 @@ export function UnifiedProjectSelectorView({
       <ProjectShareDialog
         open={pendingProjectShare !== null}
         state={pendingProjectShare?.sharing ?? null}
-        isSharing={isSharingProject}
         onOpenChange={(nextOpen) => {
-          if (!nextOpen && !isSharingProject) setPendingProjectShare(null);
+          if (!nextOpen) setPendingProjectShare(null);
         }}
         onConfirm={() => {
           const pending = pendingProjectShare;
           if (!pending || pending.selection.kind !== 'local' || !onShareLocalProjectWithTeam) {
             return;
           }
-          setIsSharingProject(true);
-          void onShareLocalProjectWithTeam(pending.selection)
-            .then(() => {
+          const { selection, label } = pending;
+          setPendingProjectShare(null);
+          void runConfirmedAction(
+            t,
+            async () => {
+              try {
+                await onShareLocalProjectWithTeam(selection);
+              } catch (error) {
+                const fallback = t('common.tryAgain', 'Please try again');
+                throw new Error(getShareErrorMessage?.(error, fallback) ?? fallback);
+              }
               toast.success(
                 t(
                   'workspace.projects.sharedWithTeamToast',
                   '“{{project}}” is now shared with the team',
-                  { project: pending.label }
+                  { project: label }
                 )
               );
-              setPendingProjectShare(null);
-            })
-            .catch((error: unknown) => {
-              const fallback = t('common.tryAgain', 'Please try again');
-              toast.error(t('workspace.projects.shareFailed', 'Failed to update project sharing'), {
-                description: getShareErrorMessage?.(error, fallback) ?? fallback,
-              });
-            })
-            .finally(() => setIsSharingProject(false));
+            },
+            {
+              failureTitle: t('workspace.projects.shareFailed', 'Failed to update project sharing'),
+            }
+          );
         }}
       />
     </div>

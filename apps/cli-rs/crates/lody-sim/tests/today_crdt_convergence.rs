@@ -2,7 +2,7 @@ mod common;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use common::{SharedBlindRepo, SimClientNode, render_today_outline};
+use common::{SimClientNode, assert_cloud_stores_only_ciphertext, render_today_outline};
 use lody_client::today::{
     TODAY_MENTION_CHAR, TodayCommand, TodayManager, TodayMention, TodayNodeView, TodayOutline,
     TodayPasteKind, TodaySetTodoState, get_today_doc_id, parse_today_date,
@@ -18,6 +18,7 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
     MemberEvidenceFields, sign_member_evidence_with_rnd,
 };
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::KeyBundle;
+use loro_repo_engine::SimStreamsCloud;
 use serde_json::json;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -392,7 +393,7 @@ async fn loop_8_today_three_client_zero_webview_e2ee_encrypted_convergence() {
     tokio::time::pause();
     let tmp = TempDir::new().expect("tempdir");
     let cloud = Arc::new(SimControlCloud::default());
-    let repo = Arc::new(SharedBlindRepo::open(tmp.path()));
+    let streams = SimStreamsCloud::new();
     let clock = Arc::new(SimClock::default());
     let ws = WorkspaceId("ws-today-e2ee-3way".to_string());
 
@@ -400,33 +401,30 @@ async fn loop_8_today_three_client_zero_webview_e2ee_encrypted_convergence() {
         "today_a",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         true,
-        None,
     )
     .await;
     let client_b = SimClientNode::create(
         "today_b",
         tmp.path(),
         "alice@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         false,
-        None,
     )
     .await;
     let client_c = SimClientNode::create(
         "today_c",
         tmp.path(),
         "carol@lody",
-        Arc::clone(&cloud),
-        &repo,
+        cloud.clone(),
+        &streams,
         Arc::clone(&clock),
         true,
-        None,
     )
     .await;
 
@@ -584,27 +582,15 @@ async fn loop_8_today_three_client_zero_webview_e2ee_encrypted_convergence() {
             },
         )
         .expect("A seed");
-    client_a
-        .runtime
-        .doc_bridge()
-        .apply_local_update(
-            &doc_id,
-            client_a
-                .today
-                .export_snapshot_bytes(&ws.0, page_user, date.as_str())
-                .expect("A snap"),
-        )
-        .await
-        .expect("A push encrypted");
+    let baseline = client_a
+        .today
+        .export_snapshot_bytes(&ws.0, page_user, date.as_str())
+        .expect("A snap");
+    client_a.push_doc(&ws, &doc_id, baseline).await;
 
     // Clients B and C pull encrypted baseline through doc_bridge.
     for node in [&client_b, &client_c] {
-        let bytes = node
-            .runtime
-            .doc_bridge()
-            .open_doc(&doc_id)
-            .await
-            .expect("open encrypted doc");
+        let bytes = node.pull_doc(&ws, &doc_id).await;
         node.today
             .apply_remote_update(&ws.0, page_user, date.as_str(), &bytes)
             .expect("apply baseline");
@@ -630,21 +616,12 @@ async fn loop_8_today_three_client_zero_webview_e2ee_encrypted_convergence() {
             .today
             .export_all_updates_bytes(&ws.0, page_user, date.as_str())
             .expect("export updates");
-        node.runtime
-            .doc_bridge()
-            .apply_local_update(&doc_id, delta)
-            .await
-            .expect("push encrypted delta");
+        node.push_doc(&ws, &doc_id, delta).await;
     }
 
-    // All 3 clients pull the merged encrypted state from SharedBlindRepo and converge 100%!
+    // All 3 clients pull the merged encrypted state from the cloud and converge 100%!
     for node in [&client_a, &client_b, &client_c] {
-        let merged = node
-            .runtime
-            .doc_bridge()
-            .open_doc(&doc_id)
-            .await
-            .expect("open merged encrypted doc");
+        let merged = node.pull_doc(&ws, &doc_id).await;
         node.today
             .apply_remote_update(&ws.0, page_user, date.as_str(), &merged)
             .expect("apply merged");
@@ -660,12 +637,9 @@ async fn loop_8_today_three_client_zero_webview_e2ee_encrypted_convergence() {
     assert_eq!(sa.2, sb.2);
     assert_eq!(sb.2, sc.2);
 
-    // Confirm blind_repo.sqlite on disk never leaked any Today plaintext strings.
-    let blind_disk = repo.raw_disk_bytes();
-    assert!(
-        !blind_disk
-            .windows(b"E2EE_SHARED_ROOT".len())
-            .any(|w| w == b"E2EE_SHARED_ROOT"),
-        "Today plaintext leaked into blind_repo.sqlite!"
-    );
+    assert_cloud_stores_only_ciphertext(
+        &streams,
+        &["E2EE_SHARED_ROOT", "E2EE_TASK_ONE", "E2EE_TASK_TWO"],
+    )
+    .await;
 }

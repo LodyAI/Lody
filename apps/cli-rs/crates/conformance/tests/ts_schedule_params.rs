@@ -1,21 +1,25 @@
 #![forbid(unsafe_code)]
 
+mod support;
+
+use crate::support::DummyProjects;
+use crate::support::NoopDiff;
+use crate::support::RecordingAcpLauncher;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher};
+use lody_agent::ManagedArtifactInstaller;
 use lody_app::{AppCommand, AppResponse};
 use lody_engine::{EngineScheduleRepo, LoroEngineHub, RepoEngineClient, RoostHistoryStore};
 use lody_ports::backend::GithubRepository;
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AuthMethodDescriptor,
-    BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
-    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, EnginePort,
-    LocalProjectId, LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId,
-    ManagedArtifactSource, PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort,
-    ScheduleLedgerPort, ScheduleRepoPort, ScheduleRunState, SequentialIdGenerator, SessionId,
-    StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken, TurnDiffSummary, TurnId,
-    UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
-    UnavailablePrPollerStore, UnavailablePtyPort, UserId, VerifiedPrincipal, VirtualClock,
-    WellKnownDiscoveryDocument, WorkspaceId, WorkspaceSecurityMode, WorktreeLease, WorktreePort,
+    AcpLauncherPort, AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile,
+    CapabilitySet, ControlPlanePort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, EnginePort,
+    LocalProjectId, MachineAccessCheck, MachineAccessDecision, MachineId, ManagedArtifactSource,
+    PortError, PortErrorKind, PortResult, ProfileId, ScheduleLedgerPort, ScheduleRepoPort,
+    ScheduleRunState, SequentialIdGenerator, SessionId, StaticMachineIdentity, StorageLeaseMode,
+    StreamsSyncToken, UnavailableAutomationSandbox, UnavailableAutomationStore,
+    UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort, UserId,
+    VerifiedPrincipal, VirtualClock, WellKnownDiscoveryDocument, WorkspaceId,
+    WorkspaceSecurityMode, WorktreeLease, WorktreePort,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_sqlite::{SqliteDataLayout, SqliteScheduleLedgerStore, SqliteStore};
@@ -76,85 +80,6 @@ fn scripted_acp_binary() -> PathBuf {
         bin_path
     })
     .clone()
-}
-
-struct RecordingAcpLauncher {
-    inner: StdioAcpLauncher,
-    launches: Mutex<Vec<AcpSpawnSpec>>,
-}
-
-impl RecordingAcpLauncher {
-    fn new() -> Self {
-        Self {
-            inner: StdioAcpLauncher::new(2),
-            launches: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn launches(&self) -> Vec<AcpSpawnSpec> {
-        self.launches.lock().unwrap().clone()
-    }
-}
-
-impl AcpLauncherPort for RecordingAcpLauncher {
-    fn max_concurrent_starts(&self) -> usize {
-        self.inner.max_concurrent_starts()
-    }
-
-    fn launch_session(
-        &self,
-        spec: &AcpSpawnSpec,
-        sink: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        self.launches.lock().unwrap().push(spec.clone());
-        self.inner.launch_session(spec, sink)
-    }
-}
-
-struct DummyProjects;
-impl ProjectStorePort for DummyProjects {
-    fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
-        Ok(LocalProjectRecord {
-            project_id: LocalProjectId("p_unused".to_string()),
-            name: name.to_string(),
-            root_path: root.to_path_buf(),
-            git_summary: None,
-        })
-    }
-    fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-        Ok(None)
-    }
-    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-        Ok(Vec::new())
-    }
-}
-
-struct DummyDiff;
-impl DiffStorePort for DummyDiff {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
-    }
 }
 
 struct ManagedGithubWorktreeStub {
@@ -512,6 +437,16 @@ fn seed_ts_schedule(
         ),
         ("definitionFingerprint".to_string(), json!(fp)),
     ]);
+    if let Some(role) = definition
+        .pointer("/agent/agentRole")
+        .and_then(Value::as_object)
+        && let Some(role_id) = role.get("id").and_then(Value::as_str)
+    {
+        row.insert("agentRoleId".to_string(), json!(role_id));
+        if let Some(snap) = role.get("snapshot") {
+            row.insert("agentRoleSnapshot".to_string(), snap.clone());
+        }
+    }
     if let Some(proj) = definition.get("project").and_then(Value::as_object)
         && let Some(kind) = proj.get("kind").and_then(Value::as_str)
     {
@@ -733,7 +668,7 @@ impl TestEnv {
             automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
             github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(DummyDiff),
+            diff_store: Arc::new(NoopDiff),
             artifacts,
             acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
             pty: Arc::new(UnavailablePtyPort),
@@ -976,6 +911,102 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         false,
     );
 
+    // 4. Role-backed schedule with unlisted modelId and reasoning_effort still launches.
+    let mut def_role_unlisted_model = make_base_definition(
+        "sched-role-unlisted-model",
+        &env.owner,
+        &env.mid.0,
+        "act-role-model-1",
+        "cfg-agent-1",
+    );
+    def_role_unlisted_model.as_object_mut().unwrap().insert(
+        "agent".into(),
+        json!({
+            "agentConfigId": "cfg-agent-1",
+            "modelId": "missing-model",
+            "configOptionValues": {
+                "reasoning_effort": "xhigh"
+            },
+            "agentRole": {
+                "id": "role-unlisted-1",
+                "revision": 1
+            }
+        }),
+    );
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-role-unlisted-model",
+        &def_role_unlisted_model,
+        "run role unlisted model",
+        false,
+    );
+
+    // 5. Custom-agent Role pinning configOptionValues.model + reasoning_effort still launches.
+    let mut def_role_custom_unlisted_model = make_base_definition(
+        "sched-role-custom-unlisted-model",
+        &env.owner,
+        &env.mid.0,
+        "act-role-custom-model-1",
+        "cfg-agent-1",
+    );
+    def_role_custom_unlisted_model
+        .as_object_mut()
+        .unwrap()
+        .insert(
+            "agent".into(),
+            json!({
+                "agentConfigId": "cfg-agent-1",
+                "configOptionValues": {
+                    "model": "missing-custom-model",
+                    "reasoning_effort": "xhigh"
+                },
+                "agentRole": {
+                    "id": "role-unlisted-custom-1",
+                    "revision": 1
+                }
+            }),
+        );
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-role-custom-unlisted-model",
+        &def_role_custom_unlisted_model,
+        "run role custom unlisted model",
+        false,
+    );
+
+    // 6. Role-backed schedule with wrong value type for select effort still fails closed.
+    let mut def_role_bad_effort_type = make_base_definition(
+        "sched-role-bad-effort-type",
+        &env.owner,
+        &env.mid.0,
+        "act-role-bad-type-1",
+        "cfg-agent-1",
+    );
+    def_role_bad_effort_type.as_object_mut().unwrap().insert(
+        "agent".into(),
+        json!({
+            "agentConfigId": "cfg-agent-1",
+            "modelId": "missing-model",
+            "configOptionValues": {
+                "reasoning_effort": true
+            },
+            "agentRole": {
+                "id": "role-bad-type-1",
+                "revision": 1
+            }
+        }),
+    );
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-role-bad-effort-type",
+        &def_role_bad_effort_type,
+        "run role bad effort type",
+        false,
+    );
+
     let now_ms: i64 = 1_776_000_070_000;
     let clock = Arc::new(VirtualClock::new(now_ms as u64));
     let wt = Arc::new(ManagedGithubWorktreeStub::new(
@@ -984,12 +1015,12 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
     let (runtime, ledger, acp) = env.open_runtime(&hub, clock, None, wt);
 
     tick_schedules(&runtime, &env.ws, &env.owner, now_ms).await;
-    wait_for_launch(&acp, 1).await;
+    wait_for_launch(&acp, 3).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         acp.launches().len(),
-        1,
-        "only valid elevated schedule launches"
+        3,
+        "valid elevated and role-backed unlisted-model schedules launch"
     );
 
     let rk_ok = lody_kernel::schedule_run_key("sched-elevated-ok", "act-elev-1", 1_776_000_060_000);
@@ -1000,6 +1031,48 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         .unwrap();
     assert_eq!(icfg["modeId"], json!("agent-full-access"));
     assert_eq!(icfg["modelId"], json!("gpt-5"));
+
+    let rk_role = lody_kernel::schedule_run_key(
+        "sched-role-unlisted-model",
+        "act-role-model-1",
+        1_776_000_060_000,
+    );
+    let run_role = ledger.get_run(&rk_role).unwrap().expect("role run");
+    let payload_role: Value = serde_json::from_str(&run_role.payload_json).unwrap();
+    let icfg_role = payload_role
+        .pointer("/prepared/userTurn/inputConfig")
+        .unwrap();
+    assert_eq!(icfg_role["modelId"], json!("missing-model"));
+    assert_eq!(icfg_role["agentRoleId"], json!("role-unlisted-1"));
+    assert_eq!(
+        icfg_role["configOptionValues"],
+        json!({ "reasoning_effort": "xhigh" })
+    );
+
+    let rk_role_custom = lody_kernel::schedule_run_key(
+        "sched-role-custom-unlisted-model",
+        "act-role-custom-model-1",
+        1_776_000_060_000,
+    );
+    let run_role_custom = ledger
+        .get_run(&rk_role_custom)
+        .unwrap()
+        .expect("custom role run");
+    let payload_role_custom: Value = serde_json::from_str(&run_role_custom.payload_json).unwrap();
+    let icfg_role_custom = payload_role_custom
+        .pointer("/prepared/userTurn/inputConfig")
+        .unwrap();
+    assert_eq!(
+        icfg_role_custom["configOptionValues"],
+        json!({
+            "model": "missing-custom-model",
+            "reasoning_effort": "xhigh"
+        })
+    );
+    assert_eq!(
+        icfg_role_custom["agentRoleId"],
+        json!("role-unlisted-custom-1")
+    );
     assert_eq!(
         icfg["configOptionValues"],
         json!({
@@ -1031,6 +1104,23 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         json!("OWNER_OR_AGENT_UNAVAILABLE")
     );
     assert_eq!(payload_model["attempts"], json!(0));
+
+    let rk_bad_type = lody_kernel::schedule_run_key(
+        "sched-role-bad-effort-type",
+        "act-role-bad-type-1",
+        1_776_000_060_000,
+    );
+    let run_bad_type = ledger
+        .get_run(&rk_bad_type)
+        .unwrap()
+        .expect("bad effort type run");
+    assert_eq!(run_bad_type.state, ScheduleRunState::RetryWait);
+    let payload_bad_type: Value = serde_json::from_str(&run_bad_type.payload_json).unwrap();
+    assert_eq!(
+        payload_bad_type["errorCode"],
+        json!("OWNER_OR_AGENT_UNAVAILABLE")
+    );
+    assert_eq!(payload_bad_type["attempts"], json!(0));
 
     runtime.shutdown().await;
 }

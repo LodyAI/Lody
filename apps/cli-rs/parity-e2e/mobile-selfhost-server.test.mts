@@ -43,6 +43,9 @@ import {
   presenceShared,
   Flock,
   LoroDoc,
+  LoroList,
+  LoroMap,
+  LoroText,
   REPO_ROOT,
   appendSessionUserTurn,
   createTinyPngBuffer,
@@ -65,6 +68,7 @@ import {
   CodeCollabV3SaveConflictResponseSchema,
   CodeCollabV3SaveCommitOkSchema,
 } from '../../../packages/shared/src/code-collab-v3.ts';
+import { streamsSnapshotCodec } from '../../../packages/shared/src/streams-snapshot-codec.ts';
 import { ensureDevTlsCerts, startMobileSelfhostServer } from './mobile-selfhost-server.mts';
 
 for (const key of [
@@ -767,7 +771,7 @@ test(
       metaFlock.free?.();
 
       await t.test(
-        'ordinary Code Collab signs and resumes saves through the real Rust host',
+        'ordinary Code Collab signs and resumes saves by default through the real Rust host',
         async () => {
           const machineId = server.readyInfo.machineId;
           const context = await waitUntil(async () => {
@@ -1387,6 +1391,33 @@ test('--split-origins separates Convex, site and worker HTTPS routes', async (t)
   );
   assert.equal(upload.status, 200);
   assert.partialDeepStrictEqual(await upload.json(), { image: { type: 'image' } });
+});
+
+test('a separate Streams gateway cannot serve the Worker routes or accept traffic on its behalf', async (t) => {
+  const certDir = mkdtempSync(join(tmpdir(), 'lody-streams-'));
+  t.after(() => rmSync(certDir, { recursive: true, force: true }));
+  const server = await startMobileSelfhostServer({
+    splitOrigins: true,
+    splitStreams: true,
+    certDir,
+    port: 0,
+    startDaemon: false,
+    seedE2ee: false,
+  });
+  t.after(() => server.close());
+  const dispatcher = new Agent({ connect: { ca: readFileSync(server.caCertPath!, 'utf8') } });
+  t.after(() => dispatcher.close());
+  const { convexUrl, siteUrl, workerUrl, streamsUrl } = server.readyInfo;
+  assert.ok(streamsUrl);
+  assert.equal(new Set([convexUrl, siteUrl, workerUrl, streamsUrl]).size, 4);
+  const get = (url: string) => undiciFetch(url, { dispatcher });
+  const discovery = await get(convexUrl + '/.well-known/lody-configuration');
+  assert.partialDeepStrictEqual(await discovery.json(), {
+    streamsSyncUrl: streamsUrl,
+    blobServiceUrl: workerUrl,
+  });
+  assert.equal((await get(workerUrl + '/ds/lody-ec/workspace:meta')).status, 404);
+  assert.equal((await get(streamsUrl + '/api/auth/get-session')).status, 404);
 });
 
 async function openTestCustody(dir: string) {
@@ -2524,3 +2555,229 @@ test(
     metaFlock.free?.();
   }
 );
+
+test('GET /__state decodes zstd-compacted Riverrun snapshots, ignores missing streams, and logs decode errors', async (t) => {
+  const certDir = mkdtempSync(join(tmpdir(), 'lody-mobile-zstd-'));
+  t.after(() => rmSync(certDir, { recursive: true, force: true }));
+  const server = await startMobileSelfhostServer({
+    port: 0,
+    certDir,
+    startDaemon: false,
+    seedE2ee: false,
+  });
+  t.after(() => server.close());
+  const dispatcher = new Agent({ connect: { ca: readFileSync(server.caCertPath!, 'utf8') } });
+  t.after(() => dispatcher.close());
+
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((arg) => String(arg)).join(' '));
+  };
+  t.after(() => {
+    console.warn = originalWarn;
+  });
+
+  type DiagnosticState = {
+    sessions: Array<{
+      id: string;
+      title: string | null;
+      messageCount: number;
+      latestUserText: string | null;
+      latestAssistantText: string | null;
+    }>;
+    recentErrors: Array<{ at: string; route: string; message: string }>;
+  };
+
+  const getState = async (): Promise<DiagnosticState> => {
+    const resp = await undiciFetch(`${server.httpsOrigin}/__state`, { dispatcher });
+    assert.equal(resp.status, 200);
+    return (await resp.json()) as DiagnosticState;
+  };
+
+  const riverrunAuth = async () => 'parity-cloud-streams-token';
+  const ensureRiverrunStream = async (streamUrl: string) => {
+    const resp = await fetch(streamUrl, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/octet-stream',
+        authorization: `Bearer ${await riverrunAuth()}`,
+      },
+    });
+    assert.ok(resp.status === 200 || resp.status === 201 || resp.status === 409);
+    await resp.arrayBuffer();
+  };
+
+  const assertStoredSnapshotIsZstd = async (streamUrl: string, label: string) => {
+    const resp = await fetch(`${streamUrl}/snapshot`, {
+      headers: { authorization: `Bearer ${await riverrunAuth()}` },
+      redirect: 'follow',
+    });
+    assert.equal(resp.status, 200, `${label} GET /snapshot returned ${resp.status}`);
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    assert.ok(bytes.byteLength >= 4, `${label} snapshot unexpectedly short: ${bytes.byteLength}`);
+    assert.deepEqual(
+      [...bytes.subarray(0, 4)],
+      [0x28, 0xb5, 0x2f, 0xfd],
+      `${label} snapshot does not start with zstd frame magic`
+    );
+  };
+
+  // Phase 1: missing :meta stream (404) stays silent.
+  const emptyState = await getState();
+  assert.deepEqual(emptyState.sessions, []);
+  assert.deepEqual(emptyState.recentErrors, []);
+  assert.deepEqual([...warnings], []);
+
+  // Phase 2: zstd-compacted :meta and :s:<sid>, plus a missing :s:<missingSid>.
+  const wsId = server.readyInfo.workspaceId;
+  const sid = randomUUID();
+  const missingSid = randomUUID();
+  const corruptSid = randomUUID();
+  const metaStreamUrl = `${server.riverrunOrigin}/ds/lody/${encodeURIComponent(`${wsId}:meta`)}`;
+  const sessStreamUrl = `${server.riverrunOrigin}/ds/lody/${encodeURIComponent(`${wsId}:s:${sid}`)}`;
+  await ensureRiverrunStream(metaStreamUrl);
+  await ensureRiverrunStream(sessStreamUrl);
+
+  const metaFlock = new Flock('zstd-test-meta');
+  const metaCrdt = new streamsFlock.StreamsCrdt({
+    streamUrl: metaStreamUrl,
+    adapter: streamsFlock.createFlockAdapter(metaFlock),
+    snapshotCodec: streamsSnapshotCodec,
+    auth: riverrunAuth,
+  });
+  const sessDoc = new LoroDoc();
+  const sessCrdt = new streamsLoro.StreamsCrdt({
+    streamUrl: sessStreamUrl,
+    adapter: streamsLoro.createLoroDocAdapter(sessDoc),
+    snapshotCodec: streamsSnapshotCodec,
+    auth: riverrunAuth,
+  });
+  try {
+    const machineRoomId = `machine-${server.readyInfo.machineId}`;
+    metaFlock.set(['e', machineRoomId], true);
+    metaFlock.set(['m', machineRoomId, 'id'], server.readyInfo.machineId);
+    for (const [roomSid, title] of [
+      [sid, 'Compacted Session'],
+      [missingSid, 'Missing Stream Session'],
+    ] as const) {
+      const roomId = `session-${roomSid}`;
+      metaFlock.set(['e', roomId], true);
+      metaFlock.set(['m', roomId, 'id'], roomSid);
+      metaFlock.set(['m', roomId, 'title'], title);
+      metaFlock.set(['m', roomId, 'machineId'], server.readyInfo.machineId);
+      metaFlock.set(['m', roomId, 'agentType'], server.readyInfo.agentType);
+    }
+    assert.equal((await metaCrdt.sync()).ok, true);
+    const metaSnap = await metaCrdt.uploadSnapshotForTesting();
+    assert.equal(metaSnap.ok, true, `meta snapshot upload failed: ${JSON.stringify(metaSnap)}`);
+    await assertStoredSnapshotIsZstd(metaStreamUrl, ':meta');
+
+    appendSessionUserTurn(sessDoc, sid, 'turn-user-1', 'hello compacted world', {
+      userId: server.readyInfo.testAccount.userId,
+      agentType: server.readyInfo.agentType,
+    });
+    const assistantTurn = sessDoc.getList('history').pushContainer(new LoroMap());
+    assistantTurn.set('id', 'turn-assistant-1');
+    assistantTurn.set('role', 'assistant');
+    assistantTurn.set('userTurnId', 'turn-user-1');
+    assistantTurn.set('finished', true);
+    const assistantItems = assistantTurn.setContainer('items', new LoroList());
+    const assistantTextItem = assistantItems.pushContainer(new LoroMap());
+    assistantTextItem.set('type', 'text');
+    assistantTextItem.setContainer('text', new LoroText()).insert(0, 'compacted reply ok');
+    sessDoc.commit();
+    assert.equal((await sessCrdt.sync()).ok, true);
+    const sessSnap = await sessCrdt.uploadSnapshotForTesting();
+    assert.equal(sessSnap.ok, true, `session snapshot upload failed: ${JSON.stringify(sessSnap)}`);
+    await assertStoredSnapshotIsZstd(sessStreamUrl, `:s:${sid}`);
+
+    const compactedState = await getState();
+    const healthy = compactedState.sessions.find((s) => s.id === sid);
+    assert.ok(healthy, `Expected healthy session ${sid} in /__state`);
+    assert.equal(healthy.title, 'Compacted Session');
+    assert.equal(healthy.messageCount, 2);
+    assert.equal(healthy.latestUserText, 'hello compacted world');
+    assert.equal(healthy.latestAssistantText, 'compacted reply ok');
+
+    const missing = compactedState.sessions.find((s) => s.id === missingSid);
+    assert.ok(missing, `Expected missing-stream session ${missingSid} in /__state`);
+    assert.equal(missing.messageCount, 0);
+    assert.equal(missing.latestUserText, null);
+    assert.equal(missing.latestAssistantText, null);
+
+    assert.deepEqual(compactedState.recentErrors, []);
+    assert.deepEqual([...warnings], []);
+
+    // Phase 3: corrupted snapshot decode failure logs a warning and records an error
+    // while keeping null semantics for the broken session and serving healthy sessions.
+    const corruptStreamUrl = `${server.riverrunOrigin}/ds/lody/${encodeURIComponent(`${wsId}:s:${corruptSid}`)}`;
+    await ensureRiverrunStream(corruptStreamUrl);
+    const corruptDoc = new LoroDoc();
+    const corruptCrdt = new streamsLoro.StreamsCrdt({
+      streamUrl: corruptStreamUrl,
+      adapter: streamsLoro.createLoroDocAdapter(corruptDoc),
+      snapshotCodec: streamsSnapshotCodec,
+      auth: riverrunAuth,
+    });
+    try {
+      appendSessionUserTurn(corruptDoc, corruptSid, 'turn-corrupt-1', 'seed corrupt stream');
+      const corruptSync = await corruptCrdt.sync();
+      assert.equal(corruptSync.ok, true);
+      const putCorruptSnap = await fetch(
+        `${corruptStreamUrl}/snapshot/${encodeURIComponent(corruptSync.value.cursor.nextOffset)}`,
+        {
+          method: 'PUT',
+          headers: {
+            'content-type': 'application/octet-stream',
+            authorization: `Bearer ${await riverrunAuth()}`,
+          },
+          body: new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0xff, 0xff, 0xff, 0xff]),
+        }
+      );
+      assert.ok(
+        putCorruptSnap.ok,
+        `PUT corrupt snapshot failed: ${putCorruptSnap.status} ${await putCorruptSnap.text()}`
+      );
+    } finally {
+      await corruptCrdt.close().catch(() => {});
+      corruptDoc.free();
+    }
+
+    const corruptRoomId = `session-${corruptSid}`;
+    metaFlock.set(['e', corruptRoomId], true);
+    metaFlock.set(['m', corruptRoomId, 'id'], corruptSid);
+    metaFlock.set(['m', corruptRoomId, 'title'], 'Corrupt Snapshot Session');
+    metaFlock.set(['m', corruptRoomId, 'machineId'], server.readyInfo.machineId);
+    metaFlock.set(['m', corruptRoomId, 'agentType'], server.readyInfo.agentType);
+    assert.equal((await metaCrdt.sync()).ok, true);
+
+    const stateWithCorrupt = await getState();
+    const healthyAfter = stateWithCorrupt.sessions.find((s) => s.id === sid);
+    assert.ok(healthyAfter, `Expected healthy session ${sid} after corrupt session`);
+    assert.equal(healthyAfter.messageCount, 2);
+    assert.equal(healthyAfter.latestAssistantText, 'compacted reply ok');
+
+    const corrupt = stateWithCorrupt.sessions.find((s) => s.id === corruptSid);
+    assert.ok(corrupt, `Expected corrupt session ${corruptSid} in /__state`);
+    assert.equal(corrupt.messageCount, 0);
+    assert.equal(corrupt.latestAssistantText, null);
+
+    assert.ok(
+      warnings.some((line) => line.includes('readSessionDoc') && line.includes(corruptSid)),
+      `Expected console.warn for readSessionDoc ${corruptSid}, got: ${JSON.stringify(warnings)}`
+    );
+    assert.ok(
+      stateWithCorrupt.recentErrors.some(
+        (entry) =>
+          entry.route === `riverrun:readSessionDoc:${corruptSid}` && entry.message.length > 0
+      ),
+      `Expected recentErrors entry for ${corruptSid}, got: ${JSON.stringify(stateWithCorrupt.recentErrors)}`
+    );
+  } finally {
+    await sessCrdt.close().catch(() => {});
+    await metaCrdt.close().catch(() => {});
+    sessDoc.free();
+    metaFlock.free?.();
+  }
+});

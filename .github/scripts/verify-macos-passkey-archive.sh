@@ -14,13 +14,7 @@ archive_suffix="${LODY_PASSKEY_ARCHIVE_SUFFIX:-}"
 verify_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/macos-passkey-verify.XXXXXX")"
 trap 'rm -rf "${verify_dir}"' EXIT
 
-arches="${LODY_PASSKEY_ARCHES:-arm64 x64}"
-for arch in ${arches}; do
-  macho_arch="${arch}"
-  if [[ "${arch}" == "x64" ]]; then
-    macho_arch="x86_64"
-  fi
-
+for arch in arm64; do
   archive="apps/electron/dist/Lody-${version}-${arch}${archive_suffix}.zip"
   if [[ ! -f "${archive}" ]]; then
     echo "Missing macOS Electron archive: ${archive}"
@@ -69,7 +63,7 @@ for arch in ${arches}; do
     echo "Missing Contents/Resources/passkey_bridge.node in ${app}"
     exit 1
   fi
-  lipo "${addon}" -verify_arch "${macho_arch}"
+  lipo "${addon}" -verify_arch "${arch}"
   codesign --verify --strict "${addon}"
 
   app_ent="${verify_dir}/${arch}-app-entitlements.plist"
@@ -111,4 +105,4 @@ for arch in ${arches}; do
   fi
 done
 
-echo "Verified signed macOS Passkey archives for ${arches} (${app_name} ${version})"
+echo "Verified signed macOS Passkey archive for arm64 (${app_name} ${version})"

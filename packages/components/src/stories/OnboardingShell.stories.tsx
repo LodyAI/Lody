@@ -1,7 +1,18 @@
+import { useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { Button } from '@lody/ui/button';
 import { OnboardingBackdrop, OnboardingShell } from '@/components/onboarding';
+import {
+  OnboardingBackButton,
+  OnboardingNextButton,
+  OnboardingShellHost,
+} from '@/components/onboarding/onboarding-shell';
+import {
+  getDesktopOnboardingSteps,
+  OnboardingStepsProvider,
+  type OnboardingStepKey,
+} from '@/components/onboarding/onboarding-steps';
 const storyLayoutStyles = stylex.create({
   canvas: {
     borderRadius: 'var(--radius-md)',
@@ -102,7 +113,58 @@ export const ProjectsStep: Story = {
         Back
       </Button>
     ),
-    primaryAction: <Button size="large">Finish</Button>,
+    primaryAction: <Button size="large">Next</Button>,
     children: <div {...stylex.props(storyLayoutStyles.canvas)}>Body slot</div>,
   },
+};
+
+const INTERACTIVE_STEPS = getDesktopOnboardingSteps({
+  cloudAccount: true,
+  multiWorkspace: true,
+  localWorkspaces: true,
+  soleWorkspace: false,
+});
+const SETUP_STEPS: readonly OnboardingStepKey[] = INTERACTIVE_STEPS.filter(
+  (step) => step !== 'ceremony'
+);
+
+function InteractiveProgressFlow() {
+  const [index, setIndex] = useState(0);
+  const stepKey = SETUP_STEPS[index] ?? 'login';
+  const isFirst = index === 0;
+  const isLast = index === SETUP_STEPS.length - 1;
+
+  return (
+    <OnboardingStepsProvider steps={INTERACTIVE_STEPS}>
+      <OnboardingShellHost>
+        <OnboardingShell
+          stepKey={stepKey}
+          title={`Step: ${stepKey}`}
+          description="Use Back and Next to verify segmented step progress and direction-aware motion."
+          secondaryAction={
+            isFirst ? undefined : (
+              <OnboardingBackButton onClick={() => setIndex((i) => Math.max(0, i - 1))} />
+            )
+          }
+          primaryAction={
+            <OnboardingNextButton
+              finish={isLast}
+              onClick={() => setIndex((i) => (isLast ? 0 : i + 1))}
+            />
+          }
+        >
+          <div {...stylex.props(storyLayoutStyles.canvas)}>Active step: {stepKey}</div>
+        </OnboardingShell>
+      </OnboardingShellHost>
+    </OnboardingStepsProvider>
+  );
+}
+
+export const InteractiveStepTransitions: Story = {
+  args: {
+    stepKey: 'login',
+    title: 'Step: login',
+    children: null,
+  },
+  render: () => <InteractiveProgressFlow />,
 };

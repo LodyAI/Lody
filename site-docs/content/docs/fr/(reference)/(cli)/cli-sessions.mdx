@@ -99,10 +99,13 @@ Enregistrez et listez des répertoires de projets locaux, ou parcourez à distan
 | --- | --- |
 | `lody project add [path]` | Enregistrer un répertoire de projet local sur cette machine |
 | `lody project list` | Lister les projets locaux via le daemon local, ou interroger le catalogue cloud de l'espace de travail |
+| `lody project rename <project> <name>` | Changer le nom affiché par Lody pour un projet, désigné par ID, nom ou chemin |
 | `lody project delete` | Supprimer des projets locaux enregistrés |
 
 ```bash
 lody project add .
+lody project add ./api --name "Billing API"
+lody project rename ./api "Payments API"
 lody project list
 lody project list --workspace my-team --kind local --machine build-box --json
 lody project list --workspace my-team --kind github --all-pages --json

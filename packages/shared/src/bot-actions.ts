@@ -266,7 +266,6 @@ export type OpenBotCardCandidate = {
   readonly bubbleBody?: string;
   readonly actionTexts?: readonly string[];
   readonly linkedSessionIds?: readonly string[];
-  readonly taskNumbers?: readonly number[];
   readonly taskTitles?: readonly string[];
   readonly prNumbers?: readonly number[];
 };
@@ -342,7 +341,7 @@ function extractCardMatchTokens(text: string): string[] {
   const tokens = new Set<string>();
   for (const match of lowered.matchAll(/[a-z0-9_-]{2,}/gu)) {
     const word = match[0];
-    if (word && !LATIN_STOPWORDS.has(word) && !/^t\d+$/u.test(word)) {
+    if (word && !LATIN_STOPWORDS.has(word)) {
       tokens.add(word);
     }
   }
@@ -362,8 +361,8 @@ function extractCardMatchTokens(text: string): string[] {
 
 /**
  * Resolves which open proactive coordinator card(s) a user's composer message
- * refers to, combining explicit reply anchors, `T<n>` / `#PR` / session-link
- * references, CJK/Latin topic overlap, and immediate-turn adjacency.
+ * refers to, combining explicit reply anchors, `#PR` / session-link references,
+ * CJK/Latin topic overlap, and immediate-turn adjacency.
  */
 export function matchUserMessageToOpenBotCards(input: BotUserCardMatchInput): string[] {
   const { openCards } = input;
@@ -385,10 +384,6 @@ export function matchUserMessageToOpenBotCards(input: BotUserCardMatchInput): st
   if (!trimmed) return [];
 
   const mentionedSessions = new Set<string>(extractLinkedSessionIdsFromText(trimmed));
-  const mentionedTasks = new Set<number>();
-  for (const m of trimmed.matchAll(/(?:^|[^a-z0-9])t(\d{1,4})(?=$|[^a-z0-9])/giu)) {
-    mentionedTasks.add(Number(m[1]));
-  }
   const mentionedPrs = new Set<number>();
   for (const m of trimmed.matchAll(/(?:^|[^\w/])#(\d{1,7})\b/gu)) {
     mentionedPrs.add(Number(m[1]));
@@ -399,9 +394,6 @@ export function matchUserMessageToOpenBotCards(input: BotUserCardMatchInput): st
     let score = 0;
     if (card.linkedSessionIds?.some((sid) => mentionedSessions.has(sid))) {
       score += 120;
-    }
-    if (card.taskNumbers?.some((num) => mentionedTasks.has(num))) {
-      score += 100;
     }
     if (card.prNumbers?.some((pr) => mentionedPrs.has(pr))) {
       score += 100;

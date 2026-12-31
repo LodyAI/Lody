@@ -5,6 +5,13 @@ import { localizeSitePath, SITE_LOCALE_META, type SiteLocale } from '@site/src/s
 
 import { ArrowRight, Download, ExternalLink, FlaskConical } from 'lucide-react';
 import { GOOGLE_PLAY_URL } from './landing-platform-download';
+import {
+  resolveStableDesktopDownloadUrl,
+  resolveStableLinuxX64AppImageAlias,
+  resolveStableLinuxX64DebAlias,
+  stableAndroidRelease,
+  stableDesktopRelease,
+} from '../lib/stable-downloads';
 import { PlatformIcon } from './platform-icon';
 import { useEffect, useMemo, useState } from 'react';
 
@@ -27,23 +34,6 @@ type Platform = {
   description: string;
   downloads: DownloadItem[];
 };
-
-type VersionMetadata = {
-  version?: string;
-  releaseDate?: string;
-  // Maps each stable "Lody-latest-*" filename to its version-pinned counterpart
-  // (e.g. "Lody-latest-arm64.dmg" -> "Lody-0.62.0-arm64.dmg").
-  downloads?: Record<string, string>;
-};
-
-type AndroidReleaseMetadata = {
-  downloadUrl?: string;
-  versionDownloadUrl?: string;
-};
-
-const DOWNLOAD_BASE = 'https://updates.lody.ai/production';
-const MOBILE_ANDROID_DOWNLOAD_BASE = 'https://updates.lody.ai/mobile/production';
-const MOBILE_ANDROID_FALLBACK_DOWNLOAD_URL = `${MOBILE_ANDROID_DOWNLOAD_BASE}/lody-android-latest.apk`;
 
 /** App Store product page — CN vs US storefront (main branch DownloadPage.vue). */
 const APP_STORE_HREF_EN = 'https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528';
@@ -100,7 +90,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: 'Download Nightly',
     },
     platforms: {
-      mac: 'Universal desktop app for macOS with Apple Silicon and Intel builds.',
+      mac: 'Desktop app for Macs with Apple Silicon.',
       win: 'Signed Windows installer for x64 machines.',
       linux: 'Linux builds for AppImage and Debian/Ubuntu environments.',
       ios: 'Get Lody on the App Store.',
@@ -127,7 +117,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: '前往 Nightly 下载',
     },
     platforms: {
-      mac: '适用于 macOS 的桌面应用，提供 Apple Silicon 和 Intel 构建。',
+      mac: '适用于搭载 Apple 芯片的 Mac 的桌面应用。',
       win: '适用于 x64 Windows 机器的签名安装包。',
       linux: '适用于 AppImage 与 Debian/Ubuntu 环境的 Linux 构建。',
       ios: '在 App Store 安装 Lody。',
@@ -154,7 +144,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: '前往 Nightly 下載',
     },
     platforms: {
-      mac: '適用於 macOS 的桌面應用程式，提供 Apple Silicon 與 Intel 版本。',
+      mac: '適用於搭載 Apple 晶片的 Mac 的桌面應用程式。',
       win: '適用於 x64 Windows 電腦的已簽署安裝程式。',
       linux: '適用於 AppImage 與 Debian/Ubuntu 環境的 Linux 版本。',
       ios: '在 App Store 取得 Lody。',
@@ -182,7 +172,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: 'Nightly ダウンロードへ',
     },
     platforms: {
-      mac: 'Apple Silicon と Intel 向けビルドを備えた macOS 用デスクトップアプリ。',
+      mac: 'Apple Silicon 搭載 Mac 用デスクトップアプリ。',
       win: 'x64 環境向けの署名済み Windows インストーラー。',
       linux: 'AppImage および Debian/Ubuntu 環境向けの Linux ビルド。',
       ios: 'App Store から Lody をインストール。',
@@ -210,7 +200,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: 'Nightly 다운로드로 이동',
     },
     platforms: {
-      mac: 'Apple Silicon 및 Intel 빌드를 지원하는 macOS용 데스크톱 앱.',
+      mac: 'Apple Silicon Mac용 데스크톱 앱.',
       win: 'x64 Windows PC용 서명된 설치 파일.',
       linux: 'AppImage 및 Debian/Ubuntu 환경용 Linux 빌드.',
       ios: 'App Store에서 Lody를 설치하세요.',
@@ -238,7 +228,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: 'Descargar Nightly',
     },
     platforms: {
-      mac: 'Aplicación de escritorio universal para macOS con compilaciones para Apple Silicon e Intel.',
+      mac: 'Aplicación de escritorio para Mac con Apple Silicon.',
       win: 'Instalador firmado de Windows para equipos x64.',
       linux: 'Compilaciones de Linux para AppImage y entornos Debian/Ubuntu.',
       ios: 'Descarga Lody en el App Store.',
@@ -266,7 +256,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: 'Télécharger Nightly',
     },
     platforms: {
-      mac: 'Application de bureau universelle pour macOS avec versions Apple Silicon et Intel.',
+      mac: 'Application de bureau pour les Mac avec Apple Silicon.',
       win: 'Installateur Windows signé pour machines x64.',
       linux: 'Versions Linux pour AppImage et environnements Debian/Ubuntu.',
       ios: "Téléchargez Lody sur l'App Store.",
@@ -294,7 +284,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: 'Перейти к загрузке Nightly',
     },
     platforms: {
-      mac: 'Настольное приложение для macOS со сборками для Apple Silicon и Intel.',
+      mac: 'Настольное приложение для Mac с Apple Silicon.',
       win: 'Подписанный установщик Windows для систем x64.',
       linux: 'Сборки Linux для AppImage и систем Debian/Ubuntu.',
       ios: 'Установите Lody из App Store.',
@@ -304,43 +294,12 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
   },
 };
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-function parseDownloadsMap(value: unknown): Record<string, string> {
-  if (!isObject(value)) return {};
-  const map: Record<string, string> = {};
-  for (const [key, mapped] of Object.entries(value)) {
-    if (typeof mapped === 'string' && mapped.length > 0) map[key] = mapped;
-  }
-  return map;
-}
-
-function parseVersionMetadata(value: unknown): VersionMetadata {
-  if (!isObject(value)) return {};
-  return {
-    version: typeof value.version === 'string' ? value.version : undefined,
-    releaseDate: typeof value.releaseDate === 'string' ? value.releaseDate : undefined,
-    downloads: parseDownloadsMap(value.downloads),
-  };
-}
-
-function parseAndroidReleaseMetadata(value: unknown): AndroidReleaseMetadata {
-  if (!isObject(value)) return {};
-  return {
-    downloadUrl: typeof value.downloadUrl === 'string' ? value.downloadUrl : undefined,
-    versionDownloadUrl:
-      typeof value.versionDownloadUrl === 'string' ? value.versionDownloadUrl : undefined,
-  };
-}
-
 // Prefer the version-pinned asset so the URL reflects the exact release; fall back to the
 // stable "latest" filename when the metadata hasn't loaded or lacks a mapping.
 function getDownloadUrl(item: DownloadItem, downloads: Record<string, string>) {
   if (item.href) return item.href;
   if (!item.file) return '#';
-  return `${DOWNLOAD_BASE}/${downloads[item.file] ?? item.file}`;
+  return resolveStableDesktopDownloadUrl(item.file, downloads);
 }
 
 function getItemKey(item: DownloadItem) {
@@ -368,66 +327,27 @@ function formatDate(value: string, locale: DownloadLocale) {
   }
 }
 
-// Reuse in-flight reads and recent results across route changes. A failed refresh
-// keeps the last usable version and retries on the next visit.
-function manifest<T>(url: string, parse: (value: unknown) => T, initial: T) {
-  let current = initial;
-  let updated = 0;
-  let pending: Promise<T> | undefined;
-  return {
-    read: () => current,
-    refresh() {
-      if (Date.now() - updated < 60_000) return Promise.resolve(current);
-      pending ??= fetch(url)
-        .then(async (response) => {
-          if (!response.ok) return current;
-          const next = parse(await response.json());
-          current = next;
-          updated = Date.now();
-          return current;
-        })
-        .catch(() => current)
-        .finally(() => {
-          pending = undefined;
-        });
-      return pending;
-    },
-  };
-}
-const desktopRelease = manifest<VersionMetadata>(
-  `${DOWNLOAD_BASE}/version.json`,
-  (value) => {
-    const data = parseVersionMetadata(value);
-    if (!data.version || !data.releaseDate) throw new Error('Missing release information');
-    return data;
-  },
-  parseVersionMetadata(import.meta.env.LODY_STABLE_RELEASE)
-);
-const androidRelease = manifest(
-  `${MOBILE_ANDROID_DOWNLOAD_BASE}/version.json`,
-  (value) => {
-    const data = parseAndroidReleaseMetadata(value);
-    return (
-      data.versionDownloadUrl?.trim() ||
-      data.downloadUrl?.trim() ||
-      MOBILE_ANDROID_FALLBACK_DOWNLOAD_URL
-    );
-  },
-  MOBILE_ANDROID_FALLBACK_DOWNLOAD_URL
-);
 const emptyDownloads: Record<string, string> = {};
 
 export function DownloadPage({ locale }: { locale: DownloadLocale }) {
   const t = copy[locale];
   const [{ version, releaseDate, downloads = emptyDownloads }, setDesktop] = useState(
-    desktopRelease.read
+    stableDesktopRelease.read
   );
   const [detected, setDetected] = useState<PlatformKey | ''>('');
-  const [androidDownloadUrl, setAndroidDownloadUrl] = useState(androidRelease.read);
+  const [androidDownloadUrl, setAndroidDownloadUrl] = useState(stableAndroidRelease.read);
   useEffect(() => {
+    let active = true;
     setDetected(detectPlatform(window.navigator.userAgent));
-    void desktopRelease.refresh().then(setDesktop);
-    void androidRelease.refresh().then(setAndroidDownloadUrl);
+    void stableDesktopRelease.refresh().then((next) => {
+      if (active) setDesktop(next);
+    });
+    void stableAndroidRelease.refresh().then((next) => {
+      if (active) setAndroidDownloadUrl(next);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const platformGroups = useMemo<Platform[][]>(() => {
@@ -436,10 +356,7 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
         key: 'mac',
         name: 'macOS',
         description: t.platforms.mac,
-        downloads: [
-          { label: 'Apple Silicon', file: 'Lody-latest-arm64.dmg' },
-          { label: 'Intel', file: 'Lody-latest-x64.dmg' },
-        ],
+        downloads: [{ label: 'Apple Silicon', file: 'Lody-latest-arm64.dmg' }],
       },
       {
         key: 'win',
@@ -454,15 +371,11 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
         downloads: [
           {
             label: 'AppImage · x86-64',
-            file: downloads['Lody-latest-x64.AppImage']
-              ? 'Lody-latest-x64.AppImage'
-              : 'Lody-latest-x86_64.AppImage',
+            file: resolveStableLinuxX64AppImageAlias(downloads),
           },
           {
             label: 'Debian / Ubuntu · x86-64',
-            file: downloads['Lody-latest-x64.deb']
-              ? 'Lody-latest-x64.deb'
-              : 'Lody-latest-amd64.deb',
+            file: resolveStableLinuxX64DebAlias(downloads),
           },
           ...[
             { label: 'AppImage · ARM64', file: 'Lody-latest-arm64.AppImage' },

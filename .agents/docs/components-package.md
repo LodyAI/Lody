@@ -554,6 +554,9 @@ and then persists the complete Project. The `projectFolderSelection` capability
 keeps older daemons on the existing-source path. GitHub-backed directories retain
 portable repository-member semantics.
 
+A local project's display name is its row's `name`. `LocalProjectNameField` edits it in
+desktop and mobile Web settings; emptying the field restores the folder name.
+
 Machine-local registrations carry optional `standaloneVisible` (legacy default:
 true). Lists use the standalone projection; member sources, repository-copy
 selection and session access use all accessible registrations. Explicit Add
@@ -579,8 +582,8 @@ identity, detaches the channel abort signal from `/ds/ws` probes, and pre-warms 
 `autoCreate`-enabled response channel on cloud attach (retrying on token refresh or
 `online`) when WS and dispatch are enabled.
 Presence retains its sharded HTTP URL for fallback. Disposable eager-sync workers
-receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.26.2,
-and `@loro-dev/streams-client` 0.17.2 packages implement URL override, Repo
+receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.28.0,
+and `@loro-dev/streams-client` 0.19.0 packages implement URL override, Repo
 forwarding, per-lease WS pool auth failover, startup/outage WS recovery, wake
 liveness probing (`verifyLive`), and ephemeral error self-healing while keeping
 WS default off. Physical connection reuse is not proven by HTTP compatibility
@@ -637,9 +640,27 @@ inside `session-attachment-preparation.ts`:
   and animated GIF/WebP/APNG stay untouched in Web/Electron without decoding.
 - **Draft intake vs send-time fallback**: `getSessionImageDraftMaxBytes` allows
   compressible photos (`image/jpeg`) up to 50 MiB into image drafts while gating
-  PNG/WebP/GIF at 5 MiB. Any oversized protected or animated image that reaches send
-  time returns `kind: 'fallback-file'` and uploads intact through the file path rather
-  than dropping frames, alpha, or resolution.
+  PNG/WebP/GIF at 5 MiB (`SESSION_IMAGE_MAX_SIZE_BYTES`, kept unchanged for storage/wire
+  compatibility). Send-time compression and oversized screenshot fallback enforce the
+  5 MiB Base64 prompt ceiling (`SESSION_IMAGE_PROMPT_MAX_RAW_BYTES`, 3.75 MiB raw),
+  returning `kind: 'fallback-file'` for uncompressible screenshots or animations above
+  that bound so they upload intact through the file path rather than dropping frames,
+  alpha, or resolution.
+- **Magic-byte sniffing and reconciliation**: `@lody/shared` (`image-sniff.ts`) and Rust
+  `lody-ports` (`image_sniff.rs`) both override mismatched declared MIME types and
+  extensions whenever leading bytes match an allowed session raster (`PNG`, `JPEG`, `WebP`,
+  `GIF`), reject or degrade known non-image/active payloads (`PDF`, `ZIP`, `SVG`, `XML`,
+  `HTML`, `<script>`) and non-allowlisted rasters (`BMP`, `TIFF`, `AVIF`, `HEIC`, `HEIF`,
+  `ICO`), and fall back to normalized hints for unrecognized synthetic bytes. Client
+  send-time preparation (`compressSessionImage`) sniffs leading
+  bytes once and returns a branded `CanonicalSessionImageFile` required by
+  `uploadSessionImage` (preserving synchronous `authorizePlaintextAttachmentUpload`
+  initiation). Both TS and Rust CLIs enforce strict sniffing on upload/prepare ingestion
+  (including E2EE IPC and encrypted MCP uploads) and permissive self-healing on
+  read/download and ACP V1+V2 wire egress so legacy, E2EE, bot, and MCP history self-heal
+  before reaching model APIs. Legacy `local_attachment` images whose leading bytes are a
+  recognized unsupported raster or non-image omit the ACP `image` block and preserve their
+  resource-link MIME type instead of relabeling to `image/png`.
 - **Electron local handoff invariant**: `ElectronLocalAttachmentDraft` makes
   `localSourcePath` mutually exclusive with compressed image bytes, so `prepareDraftAttachments`
   cannot silently read the uncompressed disk file after compressing a dropped photo.

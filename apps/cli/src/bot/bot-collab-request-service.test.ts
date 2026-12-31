@@ -3,14 +3,16 @@ import { LoroRepo } from 'loro-repo';
 import {
   WORKSPACE_BOT_VERSION,
   derivePrimaryBotId,
+  getBotRequestsFlockDocId,
+  getBotStateFlockDocId,
   getSessionRoomId,
   getWorkspaceFlockDocId,
   parseBotCollabResultWakePrompt,
+  readBotRequestsForBotFromFlock,
   readSessionBotContextKind,
-  readWorkspaceBotRequestsFromFlock,
-  writeWorkspaceBotRequestToFlock,
+  writeBotRequestToFlock,
+  writeBotWorkItemToBotFlock,
   writeWorkspaceBotToFlock,
-  writeWorkspaceBotWorkItemToFlock,
   type BotCollabRequestDoc,
   type MachineId,
   type SessionId,
@@ -56,6 +58,10 @@ afterEach(async () => {
 async function createTestHarness() {
   const repo = await LoroRepo.create({});
   const { flock } = await repo.openFlockDoc(flockDocId);
+  const { flock: requestsFlock } = await repo.openFlockDoc(getBotRequestsFlockDocId(workspaceId));
+  const { flock: aliceBotFlock } = await repo.openFlockDoc(
+    getBotStateFlockDocId(workspaceId, alicePrimaryBotId)
+  );
   const docs = new Map<SessionId, SessionDocument>();
 
   const manager = {
@@ -93,7 +99,18 @@ async function createTestHarness() {
   const readQueue = async (sessionId: SessionId) =>
     (await (await manager.getOrCreateSessionDoc(sessionId)).getDocState())?.mq ?? [];
 
-  return { repo, flock, docs, manager, getMeta, setMeta, readReceipt, readQueue };
+  return {
+    repo,
+    flock,
+    requestsFlock,
+    aliceBotFlock,
+    docs,
+    manager,
+    getMeta,
+    setMeta,
+    readReceipt,
+    readQueue,
+  };
 }
 
 type TestHarness = Awaited<ReturnType<typeof createTestHarness>>;
@@ -141,7 +158,7 @@ async function seedAlicePrimary(fixture: TestHarness, overrides: Partial<Workspa
     ...overrides,
   });
   writeWorkspaceBotToFlock(fixture.flock, aliceBot);
-  writeWorkspaceBotWorkItemToFlock(fixture.flock, alicePrimaryBotId, {
+  writeBotWorkItemToBotFlock(fixture.aliceBotFlock, {
     id: 'wi-release',
     title: 'Android v2.1 Release',
     stage: 'working',
@@ -182,7 +199,7 @@ function seedRequest(
     updatedAt: 1000,
     ...overrides,
   } as BotCollabRequestDoc;
-  writeWorkspaceBotRequestToFlock(fixture.flock, alicePrimaryBotId, req);
+  writeBotRequestToFlock(fixture.requestsFlock, req);
   return req;
 }
 
@@ -194,7 +211,7 @@ async function completeExecTurn(
     | { readonly outcomeKind: 'succeeded'; readonly text: string; readonly timestamp: number }
     | { readonly outcomeKind: 'failed' }
 ) {
-  const row = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[requestId];
+  const row = readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)[requestId];
   if (!row || row.status !== 'running') {
     throw new Error(`Expected running request ${requestId}`);
   }
@@ -275,7 +292,7 @@ describe('BotCollabRequestService', () => {
       },
     });
 
-    const stored = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+    const stored = readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)[
       'req-reject'
     ];
     expect(stored).toMatchObject({
@@ -359,7 +376,7 @@ describe('BotCollabRequestService', () => {
     expect(approveRes).toMatchObject({ ok: true, requestId: 'req-approve', status: 'running' });
     expect(await fixture.readQueue(alicePrimarySessionId)).toHaveLength(0);
 
-    const runningRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+    const runningRow = readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)[
       'req-approve'
     ]!;
     if (runningRow.status !== 'running') throw new Error('Expected running row');
@@ -394,7 +411,7 @@ describe('BotCollabRequestService', () => {
       reviewBeforeSend: false,
     });
     expect(memApproveRes).toMatchObject({ ok: true, status: 'running' });
-    const memRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+    const memRow = readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)[
       'req-approve-mem'
     ]!;
     if (memRow.status !== 'running') throw new Error('Expected running row');
@@ -420,7 +437,7 @@ describe('BotCollabRequestService', () => {
     expect(settled).toBe(true);
 
     expect(
-      readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)['req-approve']
+      readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)['req-approve']
     ).toMatchObject({
       status: 'completed',
       replyText: 'Android v2.1 is scheduled for next Tuesday after QA.',
@@ -475,7 +492,7 @@ describe('BotCollabRequestService', () => {
       timestamp: clock,
     });
 
-    const draftRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+    const draftRow = readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)[
       'req-draft'
     ]!;
     expect(draftRow.status).toBe('draft_ready');
@@ -502,7 +519,7 @@ describe('BotCollabRequestService', () => {
     });
     expect(sent).toMatchObject({ ok: true, status: 'completed' });
     expect(
-      readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)['req-draft']
+      readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)['req-draft']
     ).toMatchObject({
       status: 'completed',
       replyText: 'Alice is focused on the Android v2.1 release.',
@@ -625,29 +642,14 @@ describe('BotCollabRequestService', () => {
       isArchived: false,
       bot: { version: 1, contextKind: 'trigger', contextKey: 'trigger:1' },
     });
-    const bobMemberTriageSession: SessionMeta = {
-      id: 'sess-bob-triage-chat' as SessionId,
-      machineId: aliceMachine,
-      userId: 'bob',
-      isArchived: false,
-      createdAt: '2026-12-06T00:00:00.000Z',
-      status: { type: 'idle' },
-      bot: { version: 1, botId: aliceSharedSpecialist.id, memberUserId: 'bob' },
-    };
-
     const expandedText = `Ask [Bot: Alice (botId: ${alicePrimaryBotId})], then [Bot: Bob Bot (botId: ${bobPrimaryBotId})], [Bot: Release Bot (botId: ${bobSpecialistBot.id})] and [Bot: Triage Bot (botId: ${aliceSharedSpecialist.id})], ignoring [Bot: Secret (botId: ${alicePrivateSpecialist.id})]`;
-    const resolveMentions = (
-      sessionId: SessionId,
-      text = expandedText,
-      metas: readonly SessionMeta[] = [bobMemberTriageSession]
-    ) =>
+    const resolveMentions = (sessionId: SessionId, text = expandedText) =>
       resolveBotMentionsPromptHeader({
         repo: fixture.manager.repo,
         workspaceId,
         sessionId,
         requesterUserId: 'bob',
         inputBlocks: [{ type: 'text', text }],
-        listSessionMetas: async () => metas,
         resolveUserDisplayName: async (uid) => (uid === 'alice' ? 'Alice A' : undefined),
       });
 
@@ -658,26 +660,25 @@ describe('BotCollabRequestService', () => {
     expect(header).toContain('lody_bot_request');
     expect(header).toContain(`sessionId: "${bobSpecialistBot.activeSessionId}"`);
     expect(header).toContain('lody_session_chat');
-    expect(header).toContain(`sessionId: "${bobMemberTriageSession.id}"`);
+    expect(header).toContain(`sessionId: "${aliceSharedSpecialist.activeSessionId}"`);
     expect(header).not.toContain(alicePrivateSpecialist.id);
     expect(header).not.toContain('Secret Bot');
 
     const ordinaryHeader = await resolveMentions(bobChatSessionId);
     expect(ordinaryHeader).toContain(`sessionId: "${bobPrimarySessionId}"`);
     expect(ordinaryHeader).toContain(`sessionId: "${bobSpecialistBot.activeSessionId}"`);
-    expect(ordinaryHeader).toContain(`sessionId: "${bobMemberTriageSession.id}"`);
+    expect(ordinaryHeader).toContain(`sessionId: "${aliceSharedSpecialist.activeSessionId}"`);
     expect(ordinaryHeader).not.toContain(alicePrimaryBotId);
     expect(ordinaryHeader).not.toContain(alicePrivateSpecialist.id);
     expect(ordinaryHeader).not.toContain('lody_bot_request');
 
-    const ordinaryWithoutMemberSession = await resolveMentions(
-      bobChatSessionId,
-      `Check [Bot: Triage Bot (botId: ${aliceSharedSpecialist.id})]`,
-      []
+    const insideSharedThread = await resolveMentions(
+      aliceSharedSpecialist.activeSessionId,
+      `Check [Bot: Triage Bot (botId: ${aliceSharedSpecialist.id})]`
     );
-    expect(ordinaryWithoutMemberSession).toContain(aliceSharedSpecialist.id);
-    expect(ordinaryWithoutMemberSession).toContain('No direct conversation exists yet');
-    expect(ordinaryWithoutMemberSession).not.toContain(aliceSharedSpecialist.activeSessionId);
+    expect(insideSharedThread).toContain(aliceSharedSpecialist.id);
+    expect(insideSharedThread).not.toContain('lody_session_chat');
+    expect(insideSharedThread).not.toContain('lody_bot_request');
 
     expect(
       await resolveMentions(triggerSessionId, `[Bot: Alice (botId: ${alicePrimaryBotId})] hi`)
@@ -858,7 +859,7 @@ describe('BotCollabRequestService', () => {
     ).toMatchObject({ ok: false });
 
     const readRequest = (id: string) =>
-      readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[id];
+      readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)[id];
     const ackPlain = await service.handleAction(alicePrimarySessionId, {
       kind: 'acknowledge',
       toBotId: alicePrimaryBotId,
@@ -913,5 +914,130 @@ describe('BotCollabRequestService', () => {
         ],
       },
     });
+  });
+
+  it('wakes the requester Primary Bot latest activeSessionId on live Flock switch and avoids duplicate wakes for already-woken origin turns', async () => {
+    const fixture = await createTestHarness();
+    const bobOldMachine = 'machine-bob-old' as MachineId;
+    const bobNewMachine = 'machine-bob-new' as MachineId;
+    const bobOldSessionId = 'session-bob-old' as SessionId;
+    const bobNewSessionId = 'session-bob-new' as SessionId;
+    const bobPrimaryBotId = derivePrimaryBotId(workspaceId, 'bob');
+    const baseNow = Date.parse('2026-12-27T08:00:00.000Z');
+
+    // Start with Bob's Primary Bot on bobOldMachine.
+    const oldBot = makeBot({
+      id: bobPrimaryBotId,
+      kind: 'primary',
+      ownerUserId: 'bob',
+      visibility: 'workspace',
+      name: 'Bob Assistant',
+      activeSessionId: bobOldSessionId,
+      machineId: bobOldMachine,
+      revision: 1,
+    });
+    writeWorkspaceBotToFlock(fixture.flock, oldBot);
+    await fixture.setMeta(bobOldSessionId, {
+      id: bobOldSessionId,
+      machineId: bobOldMachine,
+      userId: 'bob',
+      createdAt: new Date(baseNow - 20_000).toISOString(),
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      isArchived: false,
+      bot: { version: 1, botId: bobPrimaryBotId },
+    });
+
+    // Request 1 already settled and was woken on the old host before switching.
+    seedRequest(fixture, 'req-already-woken', {
+      fromSessionId: bobOldSessionId,
+      fromBotId: bobPrimaryBotId,
+      prompt: 'Already handled on old machine',
+      status: 'completed',
+      wakeOnSettle: true,
+      replyText: 'Handled on old host.',
+      createdAt: baseNow - 15_000,
+      updatedAt: baseNow - 10_000,
+      completedAt: baseNow - 10_000,
+    });
+
+    const enqueueOld = vi.fn();
+    const oldMachineService = createService(fixture, {
+      userId: 'bob',
+      machineId: bobOldMachine,
+      now: () => baseNow + 1_000,
+      enqueueSessionCheck: enqueueOld,
+    });
+    await oldMachineService.scanSettledOutgoingRequests();
+    expect(enqueueOld).toHaveBeenCalledWith(bobOldSessionId);
+
+    // Request 2 settles while the old machine is not scanning, and Bob switches machines
+    // while newMachineService is already running and watching `{workspaceId}:wf`.
+    seedRequest(fixture, 'req-after-switch', {
+      fromSessionId: bobOldSessionId,
+      fromBotId: bobPrimaryBotId,
+      prompt: 'Check release status',
+      status: 'completed',
+      wakeOnSettle: true,
+      replyText: 'Release is green.',
+      createdAt: baseNow - 5_000,
+      updatedAt: baseNow,
+      completedAt: baseNow,
+    });
+
+    let resolveWoken!: (sessionId: SessionId) => void;
+    const wokenPromise = new Promise<SessionId>((resolve) => {
+      resolveWoken = resolve;
+    });
+    const enqueueNew = vi.fn((sessionId: SessionId) => {
+      resolveWoken(sessionId);
+    });
+    const newMachineService = createService(fixture, {
+      userId: 'bob',
+      machineId: bobNewMachine,
+      now: () => baseNow + 1_000,
+      enqueueSessionCheck: enqueueNew,
+    });
+    await newMachineService.start();
+    expect(enqueueNew).not.toHaveBeenCalled();
+
+    // Archive old session, create new session on bobNewMachine, and switch WorkspaceBot in Flock.
+    await fixture.setMeta(bobOldSessionId, {
+      id: bobOldSessionId,
+      machineId: bobOldMachine,
+      userId: 'bob',
+      createdAt: new Date(baseNow - 20_000).toISOString(),
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      isArchived: true,
+      bot: { version: 1, botId: bobPrimaryBotId },
+    });
+    await fixture.setMeta(bobNewSessionId, {
+      id: bobNewSessionId,
+      machineId: bobNewMachine,
+      userId: 'bob',
+      createdAt: new Date(baseNow).toISOString(),
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      isArchived: false,
+      bot: { version: 1, botId: bobPrimaryBotId },
+    });
+    writeWorkspaceBotToFlock(fixture.flock, {
+      ...oldBot,
+      machineId: bobNewMachine,
+      activeSessionId: bobNewSessionId,
+      revision: 2,
+    });
+
+    // Wait for the `{workspaceId}:wf` Flock watcher to enqueue the wake turn, then flush.
+    await expect(wokenPromise).resolves.toBe(bobNewSessionId);
+    await newMachineService.scanSettledOutgoingRequests();
+    await newMachineService.dispose();
+
+    // Only `req-after-switch` is woken on bobNewSessionId; `req-already-woken` must NOT duplicate.
+    expect(enqueueNew).toHaveBeenCalledTimes(1);
+    expect(enqueueNew).toHaveBeenCalledWith(bobNewSessionId);
+    const queued = await fixture.readQueue(bobNewSessionId);
+    expect(queued.map((entry) => entry.userTurnId)).toEqual(['bot_collab_result:req-after-switch']);
   });
 });

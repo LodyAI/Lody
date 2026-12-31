@@ -65,7 +65,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   en: {
     skipToContent: 'Skip to content',
     title: ['One workspace', 'for all your coding agents'],
-    lead: 'Keep using your existing Codex, Claude\u00a0Code or Antigravity subscription.\nWork across your devices and share live sessions with your team.',
+    lead: 'Keep using your existing Codex, Claude\u00a0Code or Antigravity subscription.\nWork across your devices and share sessions when you need to.',
     acp: 'ACP agents',
     workspace: 'Adjust the homepage ripples and light rays in a Lody conversation.',
     agents: 'Bring your own subscription or API key',
@@ -148,7 +148,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: 'Other platforms',
     labels: {
       macArm: 'Download for macOS',
-      macIntel: 'Intel Mac',
       win: 'Download for Windows',
       linux: 'Download for Linux',
       ios: 'App Store',
@@ -162,7 +161,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       '继续使用你已有的 Codex、',
       'Claude\u00a0Code 或 Antigravity 订阅',
       '在不同设备间无缝切换，',
-      '随时与队友共享会话、接力开发',
+      '需要时随时共享会话、接力开发',
     ],
     acp: 'ACP Agent',
     workspace: '在 Lody 对话里调整首页的波纹速度和光束',
@@ -227,7 +226,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: '其他平台',
     labels: {
       macArm: '下载 macOS 版',
-      macIntel: 'Intel Mac',
       win: '下载 Windows 版',
       linux: '下载 Linux 版',
       ios: '前往 App Store',
@@ -241,7 +239,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       '沿用你現有的 Codex、',
       'Claude\u00a0Code 或 Antigravity 訂閱',
       '換台裝置也能繼續開發，',
-      '隨時與隊友共享工作階段、接手工作',
+      '需要時隨時共享工作階段、接手工作',
     ],
     acp: 'ACP Agent',
     workspace: '在 Lody 對話中調整首頁的波紋速度和光束',
@@ -306,7 +304,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: '其他平台',
     labels: {
       macArm: '下載 macOS 版',
-      macIntel: 'Intel Mac',
       win: '下載 Windows 版',
       linux: '下載 Linux 版',
       ios: '前往 App Store',
@@ -316,7 +313,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   ja: {
     skipToContent: 'メインコンテンツへスキップ',
     title: ['コーディングエージェントを', 'ひとつのワークスペースに'],
-    lead: 'Codex、Claude\u00a0Code、Antigravity の契約はそのまま。端末を切り替えて作業を続けたり、進行中のセッションをチームで共有したりできます',
+    lead: 'Codex、Claude\u00a0Code、Antigravity の契約はそのまま。端末を切り替えて作業を続けたり、必要に応じてセッションを共有したりできます',
     acp: 'ACP 対応',
     workspace: 'Lody の会話でトップページの波紋の速さと光の筋を調整',
     agents: 'お使いのサブスクリプションや API キーをそのまま利用',
@@ -387,7 +384,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: '他のプラットフォーム',
     labels: {
       macArm: 'macOS 版をダウンロード',
-      macIntel: 'Intel Mac',
       win: 'Windows 版をダウンロード',
       linux: 'Linux 版をダウンロード',
       ios: 'App Store',
@@ -397,7 +393,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   ko: {
     skipToContent: '본문으로 건너뛰기',
     title: ['모든 코딩 에이전트를', '한 작업 공간에서'],
-    lead: 'Codex, Claude\u00a0Code, Antigravity 구독을 그대로 사용하세요. 기기를 옮겨 가며 작업하고 진행 중인 세션을 팀원과 공유할 수 있어요',
+    lead: 'Codex, Claude\u00a0Code, Antigravity 구독을 그대로 사용하세요. 기기를 옮겨 가며 작업하고 필요할 때 세션을 공유할 수 있어요',
     acp: 'ACP 에이전트',
     workspace: 'Lody 대화에서 홈페이지의 물결 속도와 빛줄기를 조절하는 모습',
     agents: '기존 구독이나 API 키를 그대로 사용하세요',
@@ -467,7 +463,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: '다른 플랫폼',
     labels: {
       macArm: 'macOS용 다운로드',
-      macIntel: 'Intel Mac',
       win: 'Windows용 다운로드',
       linux: 'Linux용 다운로드',
       ios: 'App Store에서 받기',
@@ -477,7 +472,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   es: {
     skipToContent: 'Ir al contenido principal',
     title: ['Todos tus agentes de código', 'en un solo espacio'],
-    lead: 'Sigue usando tu suscripción a Codex, Claude\u00a0Code o Antigravity. Cambia de dispositivo y comparte sesiones en curso con tu equipo.',
+    lead: 'Sigue usando tu suscripción a Codex, Claude\u00a0Code o Antigravity. Cambia de dispositivo y comparte sesiones en curso cuando lo necesites.',
     acp: 'agentes ACP',
     workspace:
       'Ajusta la velocidad de las ondas y los rayos de luz de la portada desde una conversación de Lody.',
@@ -567,7 +562,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: 'Otras plataformas',
     labels: {
       macArm: 'Descargar para macOS',
-      macIntel: 'Mac Intel',
       win: 'Descargar para Windows',
       linux: 'Descargar para Linux',
       ios: 'App Store',
@@ -577,7 +571,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   fr: {
     skipToContent: 'Aller au contenu principal',
     title: ['Tous vos agents de code', 'dans un seul espace'],
-    lead: 'Gardez votre abonnement à Codex, Claude\u00a0Code ou Antigravity. Passez d’un appareil à l’autre et partagez vos sessions en cours avec votre équipe.',
+    lead: 'Gardez votre abonnement à Codex, Claude\u00a0Code ou Antigravity. Passez d’un appareil à l’autre et partagez vos sessions en cours quand vous le souhaitez.',
     acp: 'agents ACP',
     workspace:
       'Réglez la vitesse des ondulations et les rayons de lumière de la page d’accueil dans une conversation Lody.',
@@ -664,7 +658,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: 'Autres plateformes',
     labels: {
       macArm: 'Télécharger pour macOS',
-      macIntel: 'Mac Intel',
       win: 'Télécharger pour Windows',
       linux: 'Télécharger pour Linux',
       ios: 'App Store',
@@ -674,7 +667,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   ru: {
     skipToContent: 'Перейти к основному содержимому',
     title: ['Все агенты для кода', 'в одном пространстве'],
-    lead: 'Используйте свою подписку на Codex, Claude\u00a0Code или Antigravity. Работайте на разных устройствах и делитесь активными сеансами с командой.',
+    lead: 'Используйте свою подписку на Codex, Claude\u00a0Code или Antigravity. Работайте на разных устройствах и делитесь сеансами, когда это нужно.',
     acp: 'агенты ACP',
     workspace: 'Настройка скорости волн и лучей света на главной странице в чате Lody.',
     agents: 'Используйте свою подписку или API-ключ',
@@ -753,7 +746,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     otherPlatforms: 'Другие платформы',
     labels: {
       macArm: 'Скачать для macOS',
-      macIntel: 'Intel Mac',
       win: 'Скачать для Windows',
       linux: 'Скачать для Linux',
       ios: 'App Store',

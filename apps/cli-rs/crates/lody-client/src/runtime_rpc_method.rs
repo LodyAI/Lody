@@ -77,6 +77,7 @@ pub enum RuntimeRpcMethod {
     E2eeMachineSharingList,
     E2eeMachineSharingUpdate,
     E2eeManageList,
+    E2eeLedgerHistory,
     E2eeManageAction,
     E2eeMemberRetire,
     E2eeRecovery,
@@ -174,6 +175,7 @@ impl RuntimeRpcMethod {
             "e2eeMachineSharingList" => Self::E2eeMachineSharingList,
             "e2eeMachineSharingUpdate" => Self::E2eeMachineSharingUpdate,
             "e2eeManageList" => Self::E2eeManageList,
+            "e2eeLedgerHistory" => Self::E2eeLedgerHistory,
             "e2eeManageAction" => Self::E2eeManageAction,
             "e2eeMemberRetire" => Self::E2eeMemberRetire,
             "e2eeRecovery" => Self::E2eeRecovery,
@@ -409,6 +411,7 @@ impl RuntimeRpcMethod {
             | Self::E2eeMachineSharingList
             | Self::E2eeMachineSharingUpdate
             | Self::E2eeManageList
+            | Self::E2eeLedgerHistory
             | Self::E2eeManageAction
             | Self::E2eeMemberRetire
             | Self::E2eeRecovery

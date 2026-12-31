@@ -258,9 +258,7 @@ export function isOwnPrimaryBotSession(
   );
 }
 
-export async function sendBotSessionControl<
-  TResponseType extends LocalSessionControlResponse['type'],
->(
+async function sendBotSessionControl<TResponseType extends LocalSessionControlResponse['type']>(
   request: LocalSessionControlRequest,
   responseType: TResponseType
 ): Promise<

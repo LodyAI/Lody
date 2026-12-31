@@ -4,18 +4,15 @@ use crate::mcp_session_read_helpers::normalize_meta_from_fields;
 use lody_app::{
     SessionInboxDeliverMetadata, SessionInboxDeliverOutcome, SessionInboxDeliverRequest,
 };
+use lody_ports::names_local_workspace;
 use lody_ports::{
     DataPlaneRoom, LocalProjectId, LoroSessionDocMutation, MachineAccessCheck,
-    MachineAccessDecision, PortError, PortErrorKind, PortResult, TurnId, UserId, VerifiedPrincipal,
-    WorkspaceId, WorkspaceSecurityMode,
+    MachineAccessDecision, PortError, PortErrorKind, PortResult, RemoteRoomConnectionSyncStatus,
+    TurnId, UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-
-fn is_local_workspace(ws: &WorkspaceId) -> bool {
-    ws.0 == "local" || ws.0.starts_with("lw_")
-}
 
 fn format_iso_utc(epoch_ms: i64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(epoch_ms)
@@ -147,7 +144,7 @@ impl DaemonRuntime {
             let Some(id) = row["workspaceId"].as_str().filter(|s| !s.is_empty()) else {
                 return false;
             };
-            if is_local_workspace(&WorkspaceId(id.to_string())) {
+            if names_local_workspace(id) {
                 return false;
             }
             let active = row["state"].as_str().is_none_or(|s| s == "active");
@@ -155,8 +152,27 @@ impl DaemonRuntime {
         })
     }
 
+    /// A Session missing here may simply not have arrived while a mount is still syncing its list.
+    fn has_mount_waiting_for_first_sync(&self) -> bool {
+        let syncs = self.remote_sync_handle.read().is_some();
+        self.workspaces.read().list_views().iter().any(|mount| {
+            matches!(mount.security_mode, WorkspaceSecurityMode::Unknown)
+                || (syncs
+                    && !names_local_workspace(&mount.workspace_id.0)
+                    && self.data_plane.as_ref().is_some_and(|dp| {
+                        matches!(
+                            dp.remote_room_connection_sync_status(
+                                &mount.workspace_id,
+                                &DataPlaneRoom::Meta,
+                            ),
+                            Ok(RemoteRoomConnectionSyncStatus::Syncing { .. })
+                        )
+                    }))
+        })
+    }
+
     fn is_inbox_startup_sync_pending(&self) -> bool {
-        if self.workspaces.read().has_pending_initial_sync() {
+        if self.has_mount_waiting_for_first_sync() {
             return true;
         }
         if self.has_unattached_active_catalog_workspace() {
@@ -170,7 +186,7 @@ impl DaemonRuntime {
                 .read()
                 .list_views()
                 .iter()
-                .any(|v| !is_local_workspace(&v.workspace_id));
+                .any(|v| !names_local_workspace(&v.workspace_id.0));
             if !has_cloud_mount {
                 return true;
             }
@@ -184,7 +200,7 @@ impl DaemonRuntime {
         owner_user_id: &str,
         local_project_id: Option<LocalProjectId>,
     ) -> EditAccessOutcome {
-        if is_local_workspace(ws) {
+        if names_local_workspace(&ws.0) {
             return EditAccessOutcome::Allowed;
         }
         let Some(backend) = self.deps.backend.as_ref() else {
@@ -261,7 +277,7 @@ impl DaemonRuntime {
                 reason: "session_not_found".to_string(),
             });
         };
-        if self.workspaces.read().is_revoked(&ws) {
+        if crate::cloud_mounts::is_cloud_workspace_removed(self, &ws) {
             return Ok(SessionInboxDeliverOutcome::Unsubscribe {
                 reason: "workspace_unavailable".to_string(),
             });
@@ -291,7 +307,8 @@ impl DaemonRuntime {
             });
         }
 
-        let effective_user_id = if !owner_user_id.trim().is_empty() {
+        let effective_user_id = if !owner_user_id.trim().is_empty() && !names_local_workspace(&ws.0)
+        {
             owner_user_id.to_string()
         } else {
             meta.owner_user_id.clone().unwrap_or_default()

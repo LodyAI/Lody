@@ -70,10 +70,14 @@ UI remains separate work; users must not delete these records to retry pairing.
 
 When an entry's loss is confirmed ([the bar](../../specs/e2ee/client-custody.md#after-confirmed-removal-or-revocation)),
 the pin becomes `cancelled` and its `lost` field names the installation whose KEK must go.
-Once the entry has drained, the facade deletes that KEK and clears the name. It retries on
+Once the entry has drained, the facade deletes that KEK and removes it from the deletion queue. It retries on
 the next use of the workspace and once per account at start, without a network call. Until
 a new pairing or restore, every use of that workspace answers with the same loss code.
 A failed deletion never blocks pairing again.
+For a new member invitation, the pending pin retains the confirmed removal code and
+installation ID through retries. Older pins kept only the code after deletion.
+Only member removal permits replacing an approved join. A cancelled pin alone,
+device revocation or an uncertain result does not.
 
 Content calls preserve the public runtime's synchronous snapshot boundary through
 the lazy facade: bytes, room and context are captured before lookup. The facade

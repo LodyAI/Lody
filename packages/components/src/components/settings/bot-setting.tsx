@@ -18,22 +18,23 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import { ArrowUpRight, Laptop, Sparkles, SquarePen } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  currentWorkspaceIdAtom,
-  currentWorkspaceSlugAtom,
-  getAllAgentConfigAtom,
-  settingsDialogOpenAtom,
-} from '@/atoms';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom, settingsDialogOpenAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { BotAvatarPicker, BotSoulField } from '@/components/bot/bot-form-primitives';
 import {
   saveBotProfileAndTitle,
+  syncBotAvatarMutation,
   useResetBotConversation,
 } from '@/components/bot/bot-session-lifecycle';
+import { SwitchBotMachineDialog } from '@/components/bot/switch-bot-machine-dialog';
+import { useBotRunConfigSummary } from '@/components/bot/bot-run-config';
 import { LodyBotMascot } from '@/components/bot/lody-bot-icon';
 import { MemoryBindingPicker } from '@/components/memory/memory-binding-picker';
-import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import {
+  useEffectiveOnlineMachineIds,
+  useMachineOnlineStatus,
+} from '@/hooks/use-machine-online-status';
 import {
   createBotMemoryRepo,
   resolveMemoryRepoTargetMachineId,
@@ -43,6 +44,7 @@ import {
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import {
+  resolveBotAvatarUrl,
   useWorkspaceBotActions,
   useWorkspaceBotsCatalog,
 } from '@/hooks/use-workspace-bots-catalog';
@@ -50,16 +52,29 @@ import { toast } from '@/lib/toast';
 import { settingContainerClass } from '.';
 import { CompactRow, CompactSection } from './compact-layout';
 import { SettingsPageActions, SettingsPageLead } from './settings-page-header';
+import { settingsSurface as surface } from './surface';
 
 const styles = stylex.create({
   nameInputWrap: {
     width: 'min(280px, 100%)',
   },
+  soulRow: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    minWidth: 0,
+    paddingInline: space[4],
+    paddingBlock: space[2],
+  },
+  soulLabel: {
+    display: 'block',
+  },
   promptWrap: {
     display: 'flex',
     flexDirection: 'column',
     gap: space[1.5],
-    width: 'min(400px, 100%)',
+    width: '100%',
+    minWidth: 0,
   },
   promptTextarea: {
     minHeight: 140,
@@ -101,6 +116,12 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
+  machineRowActions: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[2],
+    flexWrap: 'wrap',
+  },
   emptyCard: {
     display: 'flex',
     flexDirection: 'column',
@@ -115,6 +136,7 @@ const styles = stylex.create({
     fontSize: text.titleSize,
     lineHeight: text.titleLeading,
     fontWeight: 600,
+    textWrap: 'balance',
     color: colors.label,
   },
   emptyBody: {
@@ -122,6 +144,7 @@ const styles = stylex.create({
     maxWidth: 380,
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
 });
@@ -132,7 +155,6 @@ const AVATAR_DATA_ATTRS = {
   preview: 'data-bot-settings-avatar-preview',
   defaultImg: 'data-bot-settings-avatar-default',
   upload: 'data-bot-settings-upload-btn',
-  reset: 'data-bot-settings-reset-avatar',
 } as const;
 
 const SOUL_DATA_ATTRS = {
@@ -157,6 +179,7 @@ interface BotSettingViewProps {
   readonly targetMachineId?: MachineId | null;
   readonly machineName?: string | null;
   readonly agentName?: string | null;
+  readonly modelSummary?: string | null;
   readonly saving?: boolean;
   readonly creatingNewConversation?: boolean;
   readonly onSave: (next: {
@@ -165,6 +188,7 @@ interface BotSettingViewProps {
     avatarUrl: string | null;
   }) => Promise<void> | void;
   readonly onNewConversation?: () => void;
+  readonly onSwitchMachine?: () => void;
   readonly onOpenBot?: () => void;
   readonly onStartOnboarding?: () => void;
 }
@@ -185,10 +209,12 @@ export function BotSettingView({
   targetMachineId,
   machineName,
   agentName,
+  modelSummary,
   saving = false,
   creatingNewConversation = false,
   onSave,
   onNewConversation,
+  onSwitchMachine,
   onOpenBot,
   onStartOnboarding,
 }: BotSettingViewProps) {
@@ -296,6 +322,7 @@ export function BotSettingView({
             size="small"
             layout="row"
             defaultVariant="idle"
+            allowReset={false}
             dataAttrs={AVATAR_DATA_ATTRS}
           />
         </CompactRow>
@@ -326,8 +353,14 @@ export function BotSettingView({
           disabled={soulDisabled}
           textareaXstyle={styles.promptTextarea}
           dataAttrs={SOUL_DATA_ATTRS}
-          renderField={({ label, hint, loading, resetButton, control }) => (
-            <CompactRow alignTop label={label} helper={hint}>
+          renderField={({ id, label, hint, loading, resetButton, control }) => (
+            <div {...stylex.props(styles.soulRow)} data-bot-settings-soul-row="">
+              <div {...stylex.props(surface.rowText)}>
+                <label htmlFor={id} {...stylex.props(surface.rowLabel, styles.soulLabel)}>
+                  {label}
+                </label>
+                {hint ? <p {...stylex.props(surface.rowHelper)}>{hint}</p> : null}
+              </div>
               <div {...stylex.props(styles.promptWrap)}>
                 {loading ? (
                   <span {...stylex.props(styles.soulStatusRow)}>
@@ -343,7 +376,7 @@ export function BotSettingView({
                   <div {...stylex.props(styles.resetFieldRow)}>{resetButton}</div>
                 ) : null}
               </div>
-            </CompactRow>
+            </div>
           )}
         />
 
@@ -380,19 +413,43 @@ export function BotSettingView({
         </div>
       </CompactSection>
 
-      {machineName || agentName || onNewConversation ? (
+      {machineName || agentName || modelSummary || onNewConversation ? (
         <CompactSection title={t('settings.bot.runtimeSection', 'Runtime')}>
           {machineName ? (
             <CompactRow label={t('bot.onboarding.machineLabel', 'Machine')}>
-              <span {...stylex.props(styles.metaValue)}>
-                <Laptop size={13} aria-hidden="true" />
-                {machineName}
-              </span>
+              <div {...stylex.props(styles.machineRowActions)}>
+                <span {...stylex.props(styles.metaValue)}>
+                  <Laptop size={13} aria-hidden="true" />
+                  {machineName}
+                </span>
+                {onSwitchMachine ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="small"
+                    data-bot-settings-switch-machine=""
+                    onClick={onSwitchMachine}
+                  >
+                    {t('bot.switchMachine.action', 'Change machine')}
+                  </Button>
+                ) : null}
+              </div>
             </CompactRow>
           ) : null}
           {agentName ? (
-            <CompactRow label={t('bot.onboarding.agentLabel', 'Agent (Lody Agent / Pi)')}>
+            <CompactRow label={t('bot.onboarding.agentLabel', 'Lody Agent')}>
               <span {...stylex.props(styles.metaValue)}>{agentName}</span>
+            </CompactRow>
+          ) : null}
+          {modelSummary ? (
+            <CompactRow
+              label={t('chat.runConfig.modelLabel', 'Model')}
+              helper={t(
+                'bot.runConfig.sharedHelper',
+                'Shared across main chat and all connected channels. Quick-switch it anytime from the chat bar.'
+              )}
+            >
+              <span {...stylex.props(styles.metaValue)}>{modelSummary}</span>
             </CompactRow>
           ) : null}
           {onNewConversation ? (
@@ -433,17 +490,18 @@ export function BotSetting() {
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
-  const onlineMachineIds = useOnlineMachineIds();
+  const effectiveOnlineMachineIds = useEffectiveOnlineMachineIds();
   const setSettingsOpen = useSetAtom(settingsDialogOpenAtom);
-  const { primaryBot } = useWorkspaceBotsCatalog();
+  const { primaryBot, avatarsByBotId } = useWorkspaceBotsCatalog();
+  const primaryBotAvatarUrl = resolveBotAvatarUrl(primaryBot, avatarsByBotId);
   const { upsert: upsertBot } = useWorkspaceBotActions();
   const { repos: memoryRepos } = useMemoryRepos();
   const { readFile, writeFile } = useMemoryRepoActions();
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
-  const allAgentConfigs = useAtomValue(getAllAgentConfigAtom);
   const { updateSessionMetadata } = useSessionActions();
   const { resetBotConversation, creating: creatingNewConversation } = useResetBotConversation();
   const [saving, setSaving] = useState(false);
+  const [switchMachineOpen, setSwitchMachineOpen] = useState(false);
 
   const defaultSoulTone = t('bot.soul.defaultTone', DEFAULT_BOT_SOUL_TONE);
   const primaryBotId = primaryBot?.id ?? null;
@@ -477,13 +535,6 @@ export function BotSetting() {
         : undefined
     );
   }, [primaryBotId, primaryMemoryId, primaryMemoryProviderId]);
-
-  const effectiveOnlineMachineIds = useMemo(() => {
-    if (!localMachineId || onlineMachineIds.has(localMachineId)) return onlineMachineIds;
-    const next = new Set(onlineMachineIds);
-    next.add(localMachineId);
-    return next;
-  }, [localMachineId, onlineMachineIds]);
 
   const selectedMemoryId = isLodyMemoryBinding(selectedMemory) ? selectedMemory.memoryId : null;
   const hasExternalMemoryBinding = selectedMemory != null && selectedMemoryId === null;
@@ -562,7 +613,7 @@ export function BotSetting() {
           setInitialSoul(response.file.content);
           setSoulDisabled(false);
           setSoulHelperNote(null);
-        } else if (response.errorCode === 'not_found') {
+        } else if (!response.ok && response.errorCode === 'not_found') {
           loadedMemoryKeyRef.current = scopeKey;
           setInitialSoul('');
           setSoulDisabled(false);
@@ -597,10 +648,12 @@ export function BotSetting() {
   const machineName = primaryBot
     ? machines.get(primaryBot.machineId)?.name?.trim() || primaryBot.machineId
     : null;
-  const agentName = useMemo(() => {
-    if (!primaryBot?.agentConfigId) return null;
-    return allAgentConfigs.find((cfg) => cfg.id === primaryBot.agentConfigId)?.name ?? null;
-  }, [allAgentConfigs, primaryBot?.agentConfigId]);
+  const { committedAgentConfig, summaryLabel: modelSummary } = useBotRunConfigSummary({
+    bot: primaryBot,
+    machineId: primaryBot?.machineId,
+    agentConfigId: primaryBot?.agentConfigId,
+  });
+  const agentName = committedAgentConfig?.name ?? null;
 
   const handleCreateMemory = async (repoName: string) => {
     if (!primaryBot || !runtime || !workspaceId || runtime.workspaceId !== workspaceId) {
@@ -673,11 +726,21 @@ export function BotSetting() {
         setInitialSoul(soul);
       }
 
+      const nextAvatarRev = runtime
+        ? await syncBotAvatarMutation({
+            runtime,
+            botId: primaryBot.id,
+            currentAvatarRev: primaryBot.avatarRev,
+            currentAvatarUrl: primaryBotAvatarUrl,
+            nextAvatarUrl: avatarUrl,
+          })
+        : primaryBot.avatarRev;
+
       await saveBotProfileAndTitle({
         bot: primaryBot,
         patch: {
           name,
-          avatarUrl: avatarUrl ?? undefined,
+          avatarRev: nextAvatarRev,
           memory: finalMemory,
         },
         upsertBot,
@@ -695,13 +758,18 @@ export function BotSetting() {
     }
   };
 
-  const handleOpenBot = () => {
-    if (!workspaceSlug || !primaryBot) return;
+  const navigateToBot = (botId: string) => {
+    if (!workspaceSlug) return;
     setSettingsOpen(false);
     void router.navigate({
       to: '/$workspaceName/bots/$botId',
-      params: { workspaceName: workspaceSlug, botId: primaryBot.id },
+      params: { workspaceName: workspaceSlug, botId },
     });
+  };
+
+  const handleOpenBot = () => {
+    if (!primaryBot) return;
+    navigateToBot(primaryBot.id);
   };
 
   const handleStartOnboarding = () => {
@@ -716,38 +784,44 @@ export function BotSetting() {
   const handleNewConversation = () => {
     if (!primaryBot || !workspaceSlug) return;
     void resetBotConversation(primaryBot, {
-      onCreated: (botId) => {
-        setSettingsOpen(false);
-        void router.navigate({
-          to: '/$workspaceName/bots/$botId',
-          params: { workspaceName: workspaceSlug, botId },
-        });
-      },
+      onCreated: (botId) => navigateToBot(botId),
     });
   };
 
   return (
-    <BotSettingView
-      hasBot={Boolean(primaryBot)}
-      initialName={primaryBot?.name ?? DEFAULT_BOT_NAME}
-      initialSoul={initialSoul}
-      soulLoading={soulLoading}
-      soulDisabled={soulDisabled}
-      soulHelperNote={soulHelperNote}
-      initialAvatarUrl={primaryBot?.avatarUrl ?? null}
-      initialMemoryBinding={primaryBot?.memory ?? null}
-      memoryBinding={selectedMemory ?? null}
-      onMemoryBindingChange={setSelectedMemory}
-      onCreateMemory={primaryBot ? handleCreateMemory : undefined}
-      targetMachineId={primaryBotMachineId}
-      machineName={machineName}
-      agentName={agentName}
-      saving={saving}
-      creatingNewConversation={creatingNewConversation}
-      onSave={handleSave}
-      onNewConversation={primaryBot ? handleNewConversation : undefined}
-      onOpenBot={primaryBot ? handleOpenBot : undefined}
-      onStartOnboarding={handleStartOnboarding}
-    />
+    <>
+      <BotSettingView
+        hasBot={Boolean(primaryBot)}
+        initialName={primaryBot?.name ?? DEFAULT_BOT_NAME}
+        initialSoul={initialSoul}
+        soulLoading={soulLoading}
+        soulDisabled={soulDisabled}
+        soulHelperNote={soulHelperNote}
+        initialAvatarUrl={primaryBotAvatarUrl}
+        initialMemoryBinding={primaryBot?.memory ?? null}
+        memoryBinding={selectedMemory ?? null}
+        onMemoryBindingChange={setSelectedMemory}
+        onCreateMemory={primaryBot ? handleCreateMemory : undefined}
+        targetMachineId={primaryBotMachineId}
+        machineName={machineName}
+        agentName={agentName}
+        modelSummary={modelSummary}
+        saving={saving}
+        creatingNewConversation={creatingNewConversation}
+        onSave={handleSave}
+        onNewConversation={primaryBot ? handleNewConversation : undefined}
+        onSwitchMachine={primaryBot ? () => setSwitchMachineOpen(true) : undefined}
+        onOpenBot={primaryBot ? handleOpenBot : undefined}
+        onStartOnboarding={handleStartOnboarding}
+      />
+      {primaryBot ? (
+        <SwitchBotMachineDialog
+          open={switchMachineOpen}
+          onOpenChange={setSwitchMachineOpen}
+          bot={primaryBot}
+          onSwitched={(nextBot) => navigateToBot(nextBot.id)}
+        />
+      ) : null}
+    </>
   );
 }

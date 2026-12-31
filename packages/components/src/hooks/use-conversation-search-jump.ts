@@ -9,6 +9,7 @@ const HIGHLIGHT_DURATION_MS = 2200;
 
 export interface ConversationSearchJumpChatStream {
   scrollToIndex: (index: number, smooth?: boolean) => void;
+  revealContent?: (content: Range | Element, options?: { smooth?: boolean }) => void;
 }
 
 export interface UseConversationSearchJumpOptions {
@@ -103,7 +104,10 @@ export function useConversationSearchJump({
 
         if (target) {
           revealed = true;
-          target.scrollIntoView({ block: 'center', inline: 'nearest' });
+          // Route reveal through the scroll engine instead of raw `scrollIntoView`
+          // so the engine remains the viewport's sole scrollTop writer and clears
+          // the top inset / edge fades cleanly.
+          chatStreamRef.current?.revealContent?.(target, { smooth: false });
           highlightedEl = target;
           target.setAttribute('data-search-jump-highlighted', 'true');
           if (typeof target.animate === 'function') {

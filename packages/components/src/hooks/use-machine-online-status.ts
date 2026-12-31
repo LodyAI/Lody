@@ -1,5 +1,7 @@
+import { useMemo } from 'react';
 import { useAtomValue } from 'jotai';
 import type { LodyMachinePresenceResources, MachineId } from '@lody/shared';
+import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
   machineOnlineStatusAtomFamily,
   machinePresenceResourcesAtomFamily,
@@ -22,6 +24,18 @@ export function useMachineOnlineStatus(
 /** Effective online machine ids for UI display (includes ready cloud machines). */
 export function useOnlineMachineIds(): ReadonlySet<MachineId> {
   return useAtomValue(onlineMachineIdsAtom);
+}
+
+/** Online machine ids including the locally probed desktop daemon. */
+export function useEffectiveOnlineMachineIds(): ReadonlySet<MachineId> {
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const onlineMachineIds = useOnlineMachineIds();
+  return useMemo(() => {
+    if (!localMachineId || onlineMachineIds.has(localMachineId)) return onlineMachineIds;
+    const next = new Set(onlineMachineIds);
+    next.add(localMachineId);
+    return next;
+  }, [localMachineId, onlineMachineIds]);
 }
 
 /** Machine ids with a fresh ephemeral Loro presence heartbeat (daemon actually reachable). */

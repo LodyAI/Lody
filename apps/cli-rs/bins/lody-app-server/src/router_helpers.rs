@@ -1,9 +1,6 @@
-use crate::queue::{OutboundEnqueueError, OutboundMessageSpec, OutboundQueue};
-use lody_app_protocol::{
-    ClientRole, HybridFrameHeader, RequestId, WIRE_FLAG_CAS_REF, WireFrameKind, WirePriority,
-    authorize_ui_client_command, error_codes,
-};
-use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
+use crate::queue::{OutboundEnqueueError, OutboundQueue};
+use lody_app_protocol::{ClientRole, RequestId, authorize_ui_client_command, error_codes};
+use lody_ports::PortResult;
 use lody_telemetry::ErrorClass;
 use serde_json::Value;
 use std::sync::Arc;
@@ -11,32 +8,12 @@ use std::sync::Arc;
 pub(crate) fn authorize_app_server_ui_command(
     command: &lody_app_protocol::ClientCommandDto,
 ) -> PortResult<()> {
-    match command {
-        lody_app_protocol::ClientCommandDto::E2ee { action, .. }
-            if action.trim().eq_ignore_ascii_case("rewrap_kek") =>
-        {
-            Ok(())
-        }
-        lody_app_protocol::ClientCommandDto::Extended { namespace, .. }
-            if namespace
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("agentsubsystem") =>
-        {
-            Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "UiClient is forbidden from invoking agentSubsystem via extended lane",
-            ))
-        }
-        _ => authorize_ui_client_command(command),
-    }
+    authorize_ui_client_command(command)
 }
 
 pub(crate) fn is_priority_p0_command(cmd: &lody_client::ClientCommand) -> bool {
     let action = match cmd {
-        lody_client::ClientCommand::Session { action, .. }
-        | lody_client::ClientCommand::Automation { action, .. }
-        | lody_client::ClientCommand::Extended { action, .. } => action.as_str(),
+        lody_client::ClientCommand::Extended { action, .. } => action.as_str(),
         _ => return false,
     };
     let lower = action.trim().to_ascii_lowercase();
@@ -44,80 +21,6 @@ pub(crate) fn is_priority_p0_command(cmd: &lody_client::ClientCommand) -> bool {
         || lower.contains("stop")
         || lower.contains("abort")
         || lower.contains("interrupt")
-}
-
-pub(crate) fn client_event_matches_filters(
-    dto: &lody_app_protocol::ClientEventDto,
-    filters: &[String],
-) -> bool {
-    if filters.is_empty() {
-        return true;
-    }
-    let cat = match &dto.kind {
-        lody_app_protocol::ClientEventKindDto::Catalog(_) => Some("catalog"),
-        lody_app_protocol::ClientEventKindDto::Session(_) => Some("session"),
-        lody_app_protocol::ClientEventKindDto::E2ee(_) => Some("e2ee"),
-        lody_app_protocol::ClientEventKindDto::Status(_) => Some("status"),
-        lody_app_protocol::ClientEventKindDto::NeedsResync { .. } => None,
-    };
-    cat.is_none_or(|c| filters.iter().any(|f| f == c))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn enqueue_doc_frame_parts(
-    outbound: &Arc<OutboundQueue>,
-    cas: &Arc<crate::cas::CasStore>,
-    cas_enabled: bool,
-    cas_threshold: usize,
-    priority: WirePriority,
-    kind: WireFrameKind,
-    correlation_id: Option<String>,
-    ws_id: &WorkspaceId,
-    doc_id: &str,
-    bytes: Vec<u8>,
-) -> PortResult<Result<(), OutboundEnqueueError>> {
-    let byte_len = bytes.len();
-    if cas_enabled && byte_len >= cas_threshold {
-        let (cas_ref, lease) = cas.write_blob_leased_async(bytes).await?;
-        let hdr = HybridFrameHeader {
-            correlation_id,
-            workspace_id: Some(ws_id.0.clone()),
-            stream_key: Some(doc_id.to_string()),
-            total_bytes: Some(byte_len as u64),
-            priority: Some(priority),
-            cas_ref: Some(cas_ref),
-            ..HybridFrameHeader::default()
-        };
-        Ok(outbound.try_enqueue_message(OutboundMessageSpec {
-            priority,
-            kind,
-            base_flags: WIRE_FLAG_CAS_REF,
-            stream_id: None,
-            header: Some(hdr),
-            payload: &[],
-            record_in_replay: true,
-            cas_lease: Some(lease),
-        }))
-    } else {
-        let hdr = HybridFrameHeader {
-            correlation_id,
-            workspace_id: Some(ws_id.0.clone()),
-            stream_key: Some(doc_id.to_string()),
-            total_bytes: Some(byte_len as u64),
-            priority: Some(priority),
-            ..HybridFrameHeader::default()
-        };
-        Ok(outbound.try_enqueue_message(OutboundMessageSpec {
-            priority,
-            kind,
-            base_flags: 0,
-            stream_id: None,
-            header: Some(hdr),
-            payload: &bytes,
-            record_in_replay: true,
-            cas_lease: None,
-        }))
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -184,31 +87,6 @@ pub(crate) fn handle_forward_enqueue_err(
     }
 }
 
-pub(crate) fn format_scoped_doc_key(
-    workspace_id: &str,
-    doc_id: &str,
-) -> PortResult<(WorkspaceId, String, String)> {
-    let ws = workspace_id.trim();
-    let doc = doc_id.trim();
-    if ws.is_empty() {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "workspaceId must not be empty",
-        ));
-    }
-    if doc.is_empty() {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "docId must not be empty",
-        ));
-    }
-    Ok((
-        WorkspaceId(ws.to_string()),
-        doc.to_string(),
-        format!("ws::{ws}::{doc}"),
-    ))
-}
-
 pub(crate) fn format_request_id(id: &RequestId) -> String {
     match id {
         RequestId::Number(n) => n.to_string(),
@@ -225,12 +103,127 @@ pub(crate) fn extract_workspace_id(params: &Value) -> Option<String> {
         .get("workspaceId")
         .or_else(|| params.get("workspace_id"))
         .or_else(|| {
-            params
-                .get("command")
-                .and_then(|c| c.get("workspace_id").or_else(|| c.get("workspaceId")))
+            params.get("command").and_then(|c| {
+                c.get("workspace_id")
+                    .or_else(|| c.get("workspaceId"))
+                    .or_else(|| {
+                        c.get("payload")
+                            .and_then(|p| p.get("workspaceId").or_else(|| p.get("workspace_id")))
+                    })
+            })
         })
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn is_safe_trace_id(raw: &str) -> bool {
+    (1..=128).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+}
+
+fn extract_payload_id(payload: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| payload.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| is_safe_trace_id(s))
+        .map(ToOwned::to_owned)
+}
+
+/// Extracts non-secret structural tracing metadata `(op, workspace_id, session_id)` for a
+/// `ClientCommand` executed over `client/execute`.
+pub(crate) fn extract_client_command_trace_meta(
+    cmd: &lody_client::ClientCommand,
+) -> (String, Option<String>, Option<String>) {
+    match cmd {
+        lody_client::ClientCommand::Auth { action, .. } => (format!("auth.{action}"), None, None),
+        lody_client::ClientCommand::Workspace {
+            action,
+            workspace_id,
+            ..
+        } => (
+            format!("workspace.{action}"),
+            workspace_id.as_ref().map(|ws| ws.0.clone()),
+            None,
+        ),
+        lody_client::ClientCommand::Session {
+            action,
+            workspace_id,
+            session_id,
+            ..
+        } => (
+            format!("session.{action}"),
+            Some(workspace_id.0.clone()),
+            session_id.as_ref().map(|sid| sid.0.clone()),
+        ),
+        lody_client::ClientCommand::History {
+            action,
+            workspace_id,
+            session_id,
+            ..
+        } => (
+            format!("history.{action}"),
+            Some(workspace_id.0.clone()),
+            Some(session_id.0.clone()),
+        ),
+        lody_client::ClientCommand::Project {
+            action,
+            workspace_id,
+            ..
+        } => (
+            format!("project.{action}"),
+            Some(workspace_id.0.clone()),
+            None,
+        ),
+        lody_client::ClientCommand::Schedule {
+            action,
+            workspace_id,
+            ..
+        } => (
+            format!("schedule.{action}"),
+            Some(workspace_id.0.clone()),
+            None,
+        ),
+        lody_client::ClientCommand::Automation {
+            action,
+            workspace_id,
+            ..
+        } => (
+            format!("automation.{action}"),
+            Some(workspace_id.0.clone()),
+            None,
+        ),
+        lody_client::ClientCommand::Machine {
+            action,
+            workspace_id,
+            ..
+        } => (
+            format!("machine.{action}"),
+            workspace_id.as_ref().map(|ws| ws.0.clone()),
+            None,
+        ),
+        lody_client::ClientCommand::E2ee {
+            workspace_id,
+            action,
+            payload,
+        } => {
+            let op = format!("e2ee.{action}");
+            let session_id = extract_payload_id(payload, &["sessionId", "session_id"]);
+            (op, Some(workspace_id.0.clone()), session_id)
+        }
+        lody_client::ClientCommand::Extended {
+            namespace,
+            action,
+            payload,
+            ..
+        } => {
+            let op = format!("{namespace}.{action}");
+            let ws = extract_payload_id(payload, &["workspaceId", "workspace_id"]);
+            let session_id = extract_payload_id(payload, &["sessionId", "session_id", "docId"]);
+            (op, ws, session_id)
+        }
+    }
 }

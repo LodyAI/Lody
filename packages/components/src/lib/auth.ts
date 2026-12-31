@@ -1,3 +1,4 @@
+import { writeCloudWorkspaceSnapshot } from './cloud-workspace-snapshot';
 import { logoutPush } from './push-notifications';
 import { createAuthClient } from 'better-auth/react';
 import { withSessionGatedOrganizationQueries } from './organization-session-queries';
@@ -11,8 +12,10 @@ import {
 import { getAuthResponseError, type AuthResponseError } from './auth-response';
 import { deferredPostHog } from './deferred-posthog';
 import { registerAuthClient } from './auth-client-singleton';
-import { replaceAppWindowLocation } from './app-location';
+import { isLocalWorkspaceId } from '@lody/shared/platform-kind';
+import { getAppCurrentPathWithSearch, replaceAppWindowLocation } from './app-location';
 import { setLoginHintCookie } from './login-hint-cookie';
+import { localWorkspacesSupported, writeLastLocalWorkspace } from './app-composition';
 import { clearPreferredWorkspaceSlug } from './workspace';
 
 type BetterAuthClientOptions = NonNullable<Parameters<typeof createAuthClient>[0]>;
@@ -227,6 +230,7 @@ export const clearLocalAuthState = () => {
   clearStoredAuthToken();
   clearAuthBootstrapSnapshot();
   clearPreferredWorkspaceSlug();
+  writeCloudWorkspaceSnapshot(null);
   if (typeof window !== 'undefined') {
     try {
       deferredPostHog.reset();
@@ -246,6 +250,7 @@ export const dropReplacedAuthState = (authClient: LodyAuthClient) => {
 };
 
 export const persistAuthToken = (token: string) => {
+  writeLastLocalWorkspace(null);
   writeStoredAuthToken(token);
 };
 
@@ -295,5 +300,13 @@ export const signOutWithoutRedirect = async (
 
 export const signOutWithAuthClient = async (authClient: LodyAuthClient) => {
   await signOutWithoutRedirect(authClient);
+  const currentRoot = getAppCurrentPathWithSearch().split('?')[0]?.split('/')[1] ?? '';
+  if (
+    currentRoot === 'login' ||
+    isLocalWorkspaceId(currentRoot) ||
+    (currentRoot === '' && localWorkspacesSupported())
+  ) {
+    return;
+  }
   replaceAppWindowLocation(`${import.meta.env.BASE_URL}login`);
 };

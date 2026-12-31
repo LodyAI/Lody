@@ -229,6 +229,8 @@ export interface ChatLandingViewProps {
   skillAgent?: SkillMentionAgent;
   /** Page title displayed above the composer */
   title: string;
+  /** Optional subtle notice rendered above the greeting on narrow or mobile screens. */
+  topNotice?: ReactNode;
   /** Current prompt value */
   promptValue: string;
   /** Callback when prompt changes */
@@ -251,7 +253,9 @@ export interface ChatLandingViewProps {
   /** Callback when pasted text draft ranges change */
   onPastedTextDraftsChange?: (drafts: PastedTextDraft[]) => void;
   onMentionRangesChange?: (ranges: MentionRange[]) => void;
+  mentionActionsRef?: Ref<CombinedMentionTextareaHandle>;
   persistedMentions?: readonly PersistedMentionRange[];
+  draftKey?: string;
   /** Pending image drafts shown above the textarea */
   imageItems?: ChatComposerImageItem[];
   /** Whether the unified attachment picker should be disabled */
@@ -408,7 +412,9 @@ export function ChatLandingView({
   pastedTextDrafts = [],
   onPastedTextDraftsChange,
   onMentionRangesChange,
+  mentionActionsRef: forwardedMentionActionsRef,
   persistedMentions,
+  draftKey,
   imageItems = [],
   attachmentAddDisabled = false,
   onAttachmentAddClick,
@@ -426,6 +432,7 @@ export function ChatLandingView({
   composerStatusMessage,
   composerStatusTone = 'info',
   contextSwitch,
+  topNotice,
   ambient,
   cornerAccessory,
   submitDisabled = false,
@@ -463,6 +470,19 @@ export function ChatLandingView({
   // A dialog's backdrop covers the sidebar, so no session can be dragged in.
   const { mentionActionsRef, dropZone, pointerDropRef, overlayActive } = useSessionMentionDrop(
     !isMobile && !submissionPending && !isDialogLayout
+  );
+  const composedMentionActionsRef = useCallback(
+    (handle: CombinedMentionTextareaHandle | null) => {
+      mentionActionsRef.current = handle;
+      if (!forwardedMentionActionsRef) return;
+      if (typeof forwardedMentionActionsRef === 'function') {
+        forwardedMentionActionsRef(handle);
+      } else {
+        (forwardedMentionActionsRef as { current: CombinedMentionTextareaHandle | null }).current =
+          handle;
+      }
+    },
+    [forwardedMentionActionsRef, mentionActionsRef]
   );
   // A folder is not an attachment — it becomes a `@path` mention, through the
   // same handle the session drop uses, so it lands in this composer's draft.
@@ -704,9 +724,10 @@ export function ChatLandingView({
         promptEnterKeyHint={promptEnterKeyHint}
         pastedTextDrafts={submissionPending ? [] : pastedTextDrafts}
         onPastedTextDraftsChange={submissionPending ? undefined : onPastedTextDraftsChange}
-        onMentionRangesChange={onMentionRangesChange}
-        mentionActionsRef={mentionActionsRef}
+        onMentionRangesChange={submissionPending ? undefined : onMentionRangesChange}
+        mentionActionsRef={composedMentionActionsRef}
         persistedMentions={persistedMentions}
+        draftKey={draftKey}
         imageItems={submissionPending ? [] : imageItems}
         attachmentAddDisabled={submissionPending || attachmentAddDisabled}
         onAttachmentAddClick={onAttachmentAddClick}
@@ -734,6 +755,7 @@ export function ChatLandingView({
     return (
       <MobileChatLandingScreen
         title={title}
+        topNotice={topNotice}
         contextSwitch={contextSwitch}
         composer={composerNode}
         noMachineHint={noMachineHintNode}
@@ -757,6 +779,7 @@ export function ChatLandingView({
   return (
     <WebChatLandingScreen
       title={title}
+      topNotice={topNotice}
       dropActive={overlayActive}
       dropKind="session-mention"
       dropHandlers={dropZone.handlers}

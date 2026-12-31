@@ -2,8 +2,9 @@
 //! machine sharing policies, and member/device management on [`LoroE2eeRuntimeEngine`].
 
 use super::custody::{
-    PersistedLinkSecret, PersistedPendingJoin, UnsealedWorkspaceCustody, load_link_secrets,
-    load_pending_joins, save_link_secrets, save_pending_joins, unseal_custody_blob,
+    LocalOnlyOfflineBackend, PersistedLinkSecret, PersistedPendingJoin, UnsealedWorkspaceCustody,
+    load_link_secrets, load_pending_joins, save_link_secrets, save_pending_joins,
+    unseal_custody_blob,
 };
 use super::lifecycle::map_runtime_err;
 use super::pins::VerifiedPinProof;
@@ -53,14 +54,14 @@ use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
 use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
     MemberEvidenceFields, decode_member_evidence, sign_member_evidence_with_rnd,
 };
-use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{KeyBundle, Role, UserId};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, KeyBundle, Role, UserId};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{LedgerView, MembershipId, hash_record_bytes};
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     DeviceCredentialBinding, MemberOfferBodyV2, MemberOfferMode, sign_device_credential_binding,
     verify_device_credential_binding,
 };
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
-use loro_e2ee::{CustodyScope, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig, SimControlCloud};
+use loro_e2ee::{CustodyScope, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -129,18 +130,13 @@ pub(super) fn encode_s5<T: Serialize>(method: &str, val: T) -> PortResult<Value>
 
 impl LoroE2eeRuntimeEngine {
     pub(super) fn require_cloud_rpc(&self) -> PortResult<Arc<dyn E2eeCloudRpcPort>> {
-        self.cloud_rpc
-            .as_ref()
-            .map(Arc::clone)
+        self.cloud_rpc()
             .ok_or_else(|| PortError::capability_unavailable("e2ee_cloud_rpc"))
     }
 
     pub(super) async fn current_account_id(&self) -> PortResult<String> {
-        let user = self
-            .control_backend
-            .auth_and_access()
-            .current_user_id()
-            .await?;
+        let backend = self.control_backend();
+        let user = backend.auth_and_access().current_user_id().await?;
         let account_id = user
             .map(|u| u.0.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -175,19 +171,25 @@ impl LoroE2eeRuntimeEngine {
             "e2eeRefresh" => self.s5_e2ee_refresh(params).await,
             "e2eeCreateWorkspace" => self.s5_e2ee_create_workspace(params).await,
             "e2eeAutoPair" => self.s5_e2ee_auto_pair(params).await,
-            "e2eePairStart" => self.s5_e2ee_pair_start(params).await,
-            "e2eePairPoll" => self.s5_e2ee_pair_poll(params).await,
+            "e2eePairStart" => Box::pin(self.s5_e2ee_pair_start(params)).await,
+            "e2eePairPoll" => Box::pin(self.s5_e2ee_pair_poll(params)).await,
             "e2eePairListPending" => self.s5_e2ee_pair_list_pending(params).await,
-            "e2eePairApprove" => self.s5_e2ee_pair_approve(params).await,
-            "e2eeMachineOffer" => self.s5_e2ee_machine_offer(params).await,
+            "e2eePairApprove" => Box::pin(self.s5_e2ee_pair_approve(params)).await,
+            "e2eeMachineOffer" => Box::pin(self.s5_e2ee_machine_offer(params)).await,
             "e2eeInviteCreate" => s5_invite_create(self, params).await,
-            "e2eeInviteJoin" => Box::pin(s5_invite_join(self, params)).await,
+            "e2eeInviteJoin" => {
+                let account_id = self.current_account_id().await?;
+                Box::pin(s5_invite_join(self, params, &account_id)).await
+            }
             "e2eeInviteListPending" => s5_invite_list_pending(self, params).await,
             "e2eeInviteDecide" => Box::pin(s5_invite_decide(self, params)).await,
             "e2eeInviteRevoke" => s5_invite_revoke(self, params).await,
             "e2eeMachineSharingList" => s5_machine_sharing_list(self, params).await,
             "e2eeMachineSharingUpdate" => s5_machine_sharing_update(self, params).await,
             "e2eeManageList" => s5_manage_list(self, params).await,
+            "e2eeLedgerHistory" => {
+                Box::pin(super::ledger_history::s5_ledger_history(self, params)).await
+            }
             "e2eeManageAction" => Box::pin(s5_manage_action(self, params)).await,
             "e2eeMemberRetire" => s5_member_retire(self, params).await,
             "e2eeRecovery" => Box::pin(s5_recovery(self, params)).await,
@@ -243,7 +245,7 @@ impl LoroE2eeRuntimeEngine {
             self.workspace_security_mode(&ws),
             WorkspaceSecurityMode::Encrypted { .. }
         ) {
-            match self.handle_sync_ledger(&ws, &json!({})).await {
+            match self.handle_sync_ledger(&ws, &json!({}), false).await {
                 Ok(_) => {
                     drop(self.handle_sync_envelopes(&ws).await);
                 }
@@ -297,14 +299,15 @@ impl LoroE2eeRuntimeEngine {
         };
         let request_id = hex::encode(random_bytes::<16>()?);
         let temp_ws = WorkspaceId(format!("create-{request_id}"));
-        let setup_cloud = Arc::new(SimControlCloud::default());
+        let setup_cloud = Arc::new(LocalOnlyOfflineBackend::local_create_capture());
+        let backend = self.control_backend();
         let setup_cfg = E2eeRuntimeConfig::new(
-            self.control_backend.profile().server_id.as_str(),
+            backend.profile().server_id.as_str(),
             temp_ws.0.clone(),
             Arc::clone(&setup_cloud) as Arc<dyn E2eeBackend>,
             Arc::clone(&self.store),
             Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
-            Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>,
+            Arc::clone(&self.keyring_sync),
         );
         let rt_temp = Arc::new(E2eeRuntime::new(setup_cfg));
         let user_bytes = Self::account_user_id_bytes(&account_id);
@@ -327,7 +330,7 @@ impl LoroE2eeRuntimeEngine {
 
         let temp_scope = CustodyScope {
             server_id: self
-                .control_backend
+                .control_backend()
                 .profile()
                 .server_id
                 .as_str()
@@ -419,13 +422,23 @@ impl LoroE2eeRuntimeEngine {
             real_ws.clone(),
             GenesisHash::from_bytes(gid),
         ))?;
+        let mut created_records = BTreeMap::new();
+        for ev in &ledger_page.events {
+            if ev.seq > 0 {
+                created_records.insert(ev.seq - 1, hex::encode(&ev.signed_event_cbor));
+            }
+        }
+        if !created_records.is_empty() {
+            drop(self.persist_workspace_records(&real_ws, created_records, None));
+        }
         let real_rt = self
             .resolve_runtime_for_command(&real_ws, Some(gid))
             .await?;
-        Box::pin(real_rt.unlock())
+        let guard = Box::pin(self.unlock_runtime_with_at_rest_key(&real_ws, &real_rt))
             .await
             .map_err(|e| self.handle_runtime_err(&real_ws, e))?;
-        self.finish_workspace_unlock(&real_ws).await?;
+        self.finish_workspace_unlock_with_guard(&real_ws, guard)
+            .await?;
         drop(self.refresh_and_emit_status(&real_ws).await?);
 
         let (recovery_bundle_json, recovery_file_name) =
@@ -838,6 +851,34 @@ pub(super) enum PendingJoinClaimOutcome {
     Committed(E2eeInviteJoinResult),
 }
 
+pub(super) fn check_join_account(expected: &str, actual: &str) -> PortResult<()> {
+    if actual != expected {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_account_mismatch",
+        ));
+    }
+    Ok(())
+}
+
+// Both submit and claim return the relay's request. An email invitation can have the
+// same request id for different accounts, so match the signed original as well.
+fn check_member_join_reply(
+    ws: &WorkspaceId,
+    pending: &PersistedPendingJoin,
+    reply: &Value,
+) -> PortResult<()> {
+    if pending.workspace_id != ws.0
+        || reply["workspaceId"] != ws.0
+        || reply["accountId"] != pending.account_id
+        || reply["requestId"] != pending.request_id_hex
+        || reply["keyPackageHex"] != pending.key_package_json
+    {
+        return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
+    }
+    Ok(())
+}
+
 pub(super) async fn try_claim_and_unlock_pending_join(
     engine: &LoroE2eeRuntimeEngine,
     ws: &WorkspaceId,
@@ -866,15 +907,8 @@ pub(super) async fn claim_pending_join_from_anchor(
             request_id: claim_req_id.to_string(),
         })
         .await?;
+    check_member_join_reply(ws, &pending, &claim_reply)?;
     let claim_state = claim_reply["state"].as_str().unwrap_or("");
-    if let Some(claim_ws) = claim_reply.get("workspaceId").and_then(Value::as_str)
-        && claim_ws != ws.0
-    {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "e2eeMembers:claim workspaceId mismatch",
-        ));
-    }
     if matches!(claim_state, "rejected" | "cancelled") {
         remove_pending_join_for_workspace(engine, &ws.0).await?;
         return Err(PortError::new(
@@ -969,7 +1003,7 @@ pub(super) async fn claim_pending_join_from_anchor(
         .map_err(|_| PortError::new(PortErrorKind::Forbidden, "bad credential length"))?;
 
     let server_id = engine
-        .control_backend
+        .control_backend()
         .profile()
         .server_id
         .as_str()
@@ -1070,7 +1104,8 @@ async fn s5_invite_create(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         .insert(invite_role_key(&p.workspace_id, &token_hex), p.role);
 
     let web_origin = {
-        let profile = engine.control_backend.profile();
+        let backend = engine.control_backend();
+        let profile = backend.profile();
         match profile.typed_site_origin().ok().flatten() {
             Some(site) => site.as_str().trim_end_matches('/').to_string(),
             None => profile
@@ -1191,18 +1226,8 @@ async fn submit_and_finalize_pending_join(
         })
         .await?;
 
-    if submitted["workspaceId"].as_str() != Some(pending_rec.workspace_id.as_str()) {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "e2eeMembers:submit workspaceId mismatch against invite offer",
-        ));
-    }
-
-    let request_id = submitted["requestId"]
-        .as_str()
-        .or_else(|| submitted["id"].as_str())
-        .unwrap_or(&pending_rec.request_id_hex)
-        .to_string();
+    check_member_join_reply(ws, &pending_rec, &submitted)?;
+    let request_id = pending_rec.request_id_hex.clone();
     let status = submitted["state"].as_str().unwrap_or("pending").to_string();
 
     pending_rec.server_request_id = Some(request_id.clone());
@@ -1238,6 +1263,7 @@ async fn submit_and_finalize_pending_join(
 pub(super) async fn s5_invite_join(
     engine: &LoroE2eeRuntimeEngine,
     params: Value,
+    account_id: &str,
 ) -> PortResult<Value> {
     let p: E2eeInviteJoinParams = decode_s5("e2eeInviteJoin", params)?;
     let (token_opt, offer_opt, share_secret_opt) = parse_invite_join_input(&p);
@@ -1257,6 +1283,7 @@ pub(super) async fn s5_invite_join(
     if let Some(mut saved) = existing_pending
         && token_opt.as_deref().is_none_or(|t| t == saved.token)
     {
+        check_join_account(account_id, &saved.account_id)?;
         let ws = WorkspaceId(saved.workspace_id.clone());
         if saved.server_request_id.is_none() {
             let cloud = engine.require_cloud_rpc()?;
@@ -1319,7 +1346,6 @@ pub(super) async fn s5_invite_join(
         }
     }
 
-    let account_id = engine.current_account_id().await?;
     let cloud = engine.require_cloud_rpc()?;
     let token = token_opt.ok_or_else(|| {
         PortError::new(
@@ -1480,6 +1506,7 @@ pub(super) async fn s5_invite_join(
     if let Some(mut saved) = load_pending_join_for_workspace(engine, &workspace_id).await?
         && saved.token == token
     {
+        check_join_account(account_id, &saved.account_id)?;
         if saved.server_request_id.is_some() {
             match Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await? {
                 PendingJoinClaimOutcome::Committed(claimed) => {
@@ -1568,7 +1595,7 @@ pub(super) async fn s5_invite_join(
     let mut request_id_bytes = [0u8; 16];
     request_id_bytes.copy_from_slice(&req_hash[..16]);
     let request_id_hex = hex::encode(request_id_bytes);
-    let user_id = user_id_from_account(&account_id)?;
+    let user_id = user_id_from_account(account_id)?;
 
     let rnd = random_bytes::<32>()?;
     let member_fields = MemberEvidenceFields {
@@ -1629,7 +1656,7 @@ pub(super) async fn s5_invite_join(
         request_id_hex,
         server_request_id: None,
         request_mac,
-        account_id,
+        account_id: account_id.to_string(),
         device_id_hex,
         signature_seed_b64: Zeroizing::new(BASE64_STANDARD.encode(*sig_seed_raw)),
         encryption_seed_b64: Zeroizing::new(BASE64_STANDARD.encode(*enc_seed_raw)),
@@ -2425,12 +2452,12 @@ async fn s5_machine_sharing_update(
     )
 }
 
-async fn fetch_member_profiles(
+pub(super) async fn fetch_member_profiles(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &str,
 ) -> BTreeMap<String, (Option<String>, Option<String>)> {
     let mut out = BTreeMap::new();
-    let Some(cloud) = engine.cloud_rpc.as_ref() else {
+    let Some(cloud) = engine.cloud_rpc() else {
         return out;
     };
     let Ok(list_val) = cloud
@@ -2580,7 +2607,7 @@ async fn s5_manage_list(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         });
     }
 
-    let delivery_summary = if let Some(cloud) = engine.cloud_rpc.as_ref()
+    let delivery_summary = if let Some(cloud) = engine.cloud_rpc()
         && let Ok(cred_hex) =
             super::custody::resolve_active_device_credential_hex(engine, &ws, None).await
         && let Ok(batch) = cloud
@@ -2650,9 +2677,46 @@ async fn s5_manage_action(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
             )
         }
         E2eeManageActionKind::RotateEpoch => {
-            let (epoch, _state) = engine
-                .rotate_epoch_typed(&ws, loro_e2ee::RotationKind::PublishEpoch)
-                .await?;
+            let rt = engine.resolve_runtime_for_command(&ws, None).await?;
+            let completed = Box::pin(engine.run_resume_pending_rotations(&rt))
+                .await
+                .map_err(|e| engine.finish_runtime_err(&ws, e))?;
+            let snap = rt
+                .sync_ledger()
+                .await
+                .map_err(|e| engine.finish_runtime_err(&ws, e))?;
+            let own_dev = rt.device_id().await.and_then(|did| snap.devices.get(&did));
+            let may_rotate = own_dev.is_some_and(|d| d.kind == DeviceKind::Personal)
+                && own_dev
+                    .and_then(|d| snap.members.get(&d.membership_id))
+                    .is_some_and(|m| matches!(m.role, Role::Owner | Role::Admin));
+            if !may_rotate {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_management_unauthorized",
+                ));
+            }
+            if !snap.rotation_required {
+                let _state = engine.refresh_and_emit_status(&ws).await?;
+                return encode_s5(
+                    "e2eeManageAction",
+                    E2eeManageActionResult {
+                        ok: true,
+                        epoch: Some(i64::from(snap.epoch)),
+                        status: if completed.is_empty() {
+                            "not_required"
+                        } else {
+                            "rotated"
+                        }
+                        .to_string(),
+                    },
+                );
+            }
+            let epoch =
+                Box::pin(engine.run_rotate_epoch(&rt, loro_e2ee::RotationKind::PublishEpoch))
+                    .await
+                    .map_err(|e| engine.finish_runtime_err(&ws, e))?;
+            let _state = engine.refresh_and_emit_status(&ws).await?;
             encode_s5(
                 "e2eeManageAction",
                 E2eeManageActionResult {

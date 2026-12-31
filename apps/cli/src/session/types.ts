@@ -66,6 +66,8 @@ export interface SessionConfig {
   githubRepo?: string;
   /** Selected base branch for worktree/session startup. */
   branch?: string;
+  /** Explicit new branch name to create from `branch` (or default base) on first startup. */
+  newBranch?: string;
   /** Existing session branch to reattach when restoring a cleaned-up archived worktree. */
   restoreBranchName?: string;
   /** Internally captured, verified commit used as the exact worktree start point. */

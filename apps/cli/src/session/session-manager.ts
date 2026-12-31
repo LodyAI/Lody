@@ -282,6 +282,7 @@ export interface ISession {
     agentType: AgentType;
   };
   getMemoryBinding?(): SessionConfig['memory'];
+  getExposeBotTools?(): import('@/mcp/lody-mcp-http-protocol').BotToolsExposure;
   getMcpServerIds?(): Readonly<SessionConfig['mcpServerIds']>;
   getMcpMount?(): SessionMcpMount | undefined;
   getWorkdir(): string;
@@ -2013,11 +2014,16 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           await parentSessionDoc.setBaseBranch(sharedBaseRef);
           await this.workspaceDocument.persistPendingChanges('session-local-base-ref');
         }
-        const sharedWorktree = await worktreeManager.createWorktree(
-          config.parentSessionId,
-          sharedBaseRef,
-          parentMeta?.branchName?.trim() || undefined
-        );
+        const restoreBranchName = parentMeta?.branchName?.trim() || undefined;
+        const sharedWorktree = await worktreeManager.createWorktree(config.parentSessionId, {
+          target: restoreBranchName
+            ? {
+                kind: 'restore',
+                branchName: restoreBranchName,
+                fallbackBaseBranch: sharedBaseRef,
+              }
+            : { kind: 'fresh', baseBranch: sharedBaseRef },
+        });
         if (sharedWorktree.localBase) {
           if (sharedWorktree.localBase.baseRef !== sharedBaseRef) {
             await parentSessionDoc.setBaseBranch(sharedWorktree.localBase.baseRef);
@@ -2083,13 +2089,18 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       this.logger.debug(
         `[${config.sessionId}] Shared parent worktree missing for ${config.parentSessionId}; creating it now`
       );
-      const sharedWorktree = await worktreeManager.createWorktree(
-        config.parentSessionId,
-        parentMeta?.baseBranch?.trim() || config.branch,
-        parentMeta?.branchName?.trim() || undefined,
-        undefined,
-        await resolveAuth()
-      );
+      const restoreBranchName = parentMeta?.branchName?.trim() || undefined;
+      const baseBranch = parentMeta?.baseBranch?.trim() || config.branch;
+      const sharedWorktree = await worktreeManager.createWorktree(config.parentSessionId, {
+        target: restoreBranchName
+          ? {
+              kind: 'restore',
+              branchName: restoreBranchName,
+              fallbackBaseBranch: baseBranch,
+            }
+          : { kind: 'fresh', baseBranch },
+        auth: await resolveAuth(),
+      });
       await parentSessionDoc.setBranchName(sharedWorktree.branch);
       await parentSessionDoc.setIsWorktree(true);
       return sharedWorktree.hostPath;
@@ -2535,13 +2546,23 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
               config,
               credentials
             ).then((broker) => (broker ? ({ kind: 'github-broker', broker } as const) : undefined));
-      const worktreeInfo = await worktreeManager.createWorktree(
-        config.sessionId!,
-        config.branch,
-        config.restoreBranchName,
-        config.worktreeStartPoint,
-        worktreeAuth
-      );
+      const worktreeInfo = await worktreeManager.createWorktree(config.sessionId!, {
+        target: config.restoreBranchName
+          ? {
+              kind: 'restore',
+              branchName: config.restoreBranchName,
+              fallbackBaseBranch: config.branch,
+              exactStartPoint: config.worktreeStartPoint,
+            }
+          : config.worktreeStartPoint
+            ? { kind: 'fork', exactStartPoint: config.worktreeStartPoint }
+            : {
+                kind: 'fresh',
+                baseBranch: config.branch,
+                newBranchName: config.newBranch,
+              },
+        auth: worktreeAuth,
+      });
       branchName = worktreeInfo.branch;
       if (!config.deferWorktreeMetaPersistence) {
         await sessionDoc.setBranchName(worktreeInfo.branch);

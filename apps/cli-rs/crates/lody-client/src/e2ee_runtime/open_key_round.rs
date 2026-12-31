@@ -438,7 +438,7 @@ impl LoroE2eeRuntimeEngine {
         else {
             return;
         };
-        let Some(cloud) = self.cloud_rpc.as_ref().map(Arc::clone) else {
+        let Some(cloud) = self.cloud_rpc() else {
             return;
         };
 
@@ -478,7 +478,7 @@ impl LoroE2eeRuntimeEngine {
             account_id: account_id.to_owned(),
             workspace_id: workspace_id.clone(),
             server_id: self
-                .control_backend
+                .control_backend()
                 .profile()
                 .server_id
                 .as_str()
@@ -774,10 +774,11 @@ mod tests {
                 store,
                 Arc::clone(&clock) as Arc<dyn ClockPort>,
             )
+            .with_keyring_sync(Arc::new(loro_e2ee::DirectKeyringSync::new()))
+            .with_wiper(Arc::new(loro_e2ee::NoopNamespaceWiper))
             .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn loro_e2ee::E2eeBackend>)
             .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
         );
-        engine.set_detached_keyring(true);
         engine
             .pins
             .load_and_bind(&dir, ServerId::official_cloud().as_str())
@@ -941,6 +942,8 @@ mod tests {
             )
             .await
             .unwrap();
+        // The round this open started also writes to the ledger; seed only after it is done.
+        engine.open_key_rounds.wait_idle_for_tests(&ws).await;
         let (missing_secrets, missing_did) = admit_peer_device(
             &engine,
             &sim_cloud,
@@ -1127,6 +1130,8 @@ mod tests {
             )
             .await
             .unwrap();
+        // The round this open started also writes to the ledger; seed only after it is done.
+        engine.open_key_rounds.wait_idle_for_tests(&ws).await;
         let (_s1, did_a) = admit_peer_device(
             &engine,
             &sim_cloud,
@@ -1235,6 +1240,56 @@ mod tests {
             "auth revocation must stop the round before later recipients"
         );
         assert!(cloud.puts.lock().is_empty());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn releasing_one_desktop_reader_keeps_other_and_cancels_key_round_only_when_empty() {
+        let (dir, engine, _cloud, _sim_cloud, _clock, ws, _genesis) =
+            make_fixture("multi-reader", "2w8hg7s65mt3pgj9a1bnwsbcedx48w4").await;
+        engine
+            .open_key_rounds
+            .set_timing_for_tests(60_000, 10 * 60_000);
+
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": "2w8hg7s65mt3pgj9a1bnwsbcedx48w4", "readerOwner": "win-1" }),
+            )
+            .await
+            .expect("open win-1");
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": "2w8hg7s65mt3pgj9a1bnwsbcedx48w4", "readerOwner": "win-2" }),
+            )
+            .await
+            .expect("open win-2");
+
+        assert!(engine.open_key_rounds.is_running_for_tests(&ws));
+        assert_eq!(
+            engine.desktop_readers.read().get(&ws).map(|m| m.len()),
+            Some(2)
+        );
+
+        engine.release_desktop_reader(&ws, "win-1");
+        assert!(engine.open_key_rounds.is_running_for_tests(&ws));
+        let remaining = engine
+            .desktop_readers
+            .read()
+            .get(&ws)
+            .cloned()
+            .expect("win-2 must stay active");
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining.contains_key("win-2"));
+
+        engine.release_desktop_reader(&ws, "win-2");
+        assert!(engine.desktop_readers.read().get(&ws).is_none());
+        engine.open_key_rounds.wait_idle_for_tests(&ws).await;
+        assert!(!engine.open_key_rounds.is_running_for_tests(&ws));
+
         drop(std::fs::remove_dir_all(&dir));
     }
 }

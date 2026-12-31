@@ -230,7 +230,7 @@ async fn start_test_uds_daemon(
     let dp = Arc::clone(&h.hub) as Arc<dyn DataPlaneSyncPort>;
     let task = tokio::spawn(async move {
         drop(
-            lody_entry::serve_local_daemon_with_options(
+            lody_entry::serve_local_daemon(
                 &data_dir,
                 &home_dir,
                 "local",

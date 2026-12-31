@@ -65,13 +65,9 @@ pub(crate) fn has_active_goal(
         .and_then(|m| m.get("historyBackend"))
         .and_then(Value::as_str)
         == Some("roost");
-    let entries = if is_roost {
-        dp.roost_read_raw_entries(workspace_id, session_id)
-            .unwrap_or_default()
-    } else {
-        dp.read_loro_session_history_entries(workspace_id, session_id)
-            .unwrap_or_default()
-    };
+    let entries = dp
+        .read_history_entries(workspace_id, session_id, is_roost)
+        .unwrap_or_default();
     let latest_history_goal = entries.iter().rev().find_map(|entry| {
         if entry.get("type").and_then(Value::as_str) == Some("goal") {
             return Some(entry);

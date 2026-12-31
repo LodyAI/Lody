@@ -9,6 +9,7 @@
 
 use crate::DaemonRuntime;
 use crate::loro_workdir::resolve_loro_session_workdir;
+use crate::text::non_empty_str;
 use lody_ports::{
     AcpForkRequest, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, LoroMetaSessionInfo,
     LoroSessionDocMutation, PortError, PortErrorKind, PortResult, SessionForkErrorCode,
@@ -84,13 +85,26 @@ fn is_assistant(entry: &Value) -> bool {
     entry.get("role").and_then(Value::as_str) == Some("assistant")
 }
 
-fn non_empty_str(value: Option<&Value>) -> Option<&str> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+fn is_worktree_backed_source(info: &LoroMetaSessionInfo, fields: &Map<String, Value>) -> bool {
+    if fields.get("projectRun").is_some_and(|run| !run.is_null()) {
+        return true;
+    }
+    if info.is_worktree || info.use_worktree {
+        return true;
+    }
+    if matches!(info.project_kind.as_deref(), Some("github" | "gitlab")) {
+        return true;
+    }
+    if info.project_kind.is_none()
+        && info
+            .repo_full_name
+            .as_deref()
+            .is_some_and(|repo| !repo.trim().is_empty())
+    {
+        return true;
+    }
+    false
 }
-
 /// Port of TS `cloneHistoryThroughTurn`: returns `None` when `source_turn_id` is not a
 /// finished assistant turn, or when it is an older turn without a persisted `acpTurnId`
 /// (only an exact provider boundary may fork before later assistant turns).
@@ -264,6 +278,7 @@ pub(crate) async fn launch_pending_fork_port(
     gitlab_config_entries: Vec<(String, String)>,
     git_identity_patch: crate::git_identity::GitIdentityEnvPatch,
     github_cred_launch: Option<crate::gh_shim::GithubSessionEnvLaunch>,
+    identity: lody_env::AgentSessionIdentity,
 ) -> PortResult<Arc<dyn lody_ports::AcpSessionPort>> {
     let launched = tokio::task::spawn_blocking(move || {
         crate::managed_profile::launch_acp_session_with_profile(
@@ -292,6 +307,7 @@ pub(crate) async fn launch_pending_fork_port(
                 }
                 spec.resume_session_id = None;
                 spec.session_config = session_config;
+                identity.apply(&mut spec.env);
                 Ok(())
             },
             |spec| deps.acp.launch_session_fork(spec, &fork, sink),
@@ -433,12 +449,8 @@ impl RuntimeSessionFork {
 
         let source_is_roost = source.history_backend.as_deref() == Some("roost");
         let read_history = |sid: &str, roost: bool| {
-            if roost {
-                dp.roost_read_raw_entries(workspace_id, sid)
-            } else {
-                dp.read_loro_session_history_entries(workspace_id, sid)
-            }
-            .map_err(|e| ForkFailure::new(E::HistoryCloneFailed, e.message().to_string()))
+            dp.read_history_entries(workspace_id, sid, roost)
+                .map_err(|e| ForkFailure::new(E::HistoryCloneFailed, e.message().to_string()))
         };
 
         if let Some(existing) = read_fields(target)? {
@@ -562,8 +574,62 @@ impl RuntimeSessionFork {
                 )
                 .await?,
             )
+        } else if spec.is_new_session() {
+            if spec.side_panel_placement {
+                return Err(ForkFailure::new(
+                    E::ForkUnavailable,
+                    "A standalone fork cannot use child-session placement.",
+                ));
+            }
+            let parent_fields = if let Some(parent_id) = source.parent_session_id.as_deref() {
+                let parent_info = dp
+                    .read_session_meta_entry(workspace_id, parent_id)
+                    .map_err(|e| ForkFailure::new(E::InternalError, e.message().to_string()))?
+                    .filter(|p| !p.is_deleted)
+                    .ok_or_else(|| {
+                        ForkFailure::new(
+                            E::ForkUnavailable,
+                            "The parent session is unavailable for a standalone fork.",
+                        )
+                    })?;
+                let fields = read_fields(parent_id)?.ok_or_else(|| {
+                    ForkFailure::new(
+                        E::ForkUnavailable,
+                        "The parent session is unavailable for a standalone fork.",
+                    )
+                })?;
+                if is_worktree_backed_source(&parent_info, &fields) {
+                    return Err(ForkFailure::new(
+                        E::ForkUnavailable,
+                        "Worktree-backed sessions must fork into a new worktree rather than a standalone session.",
+                    ));
+                }
+                Some(fields)
+            } else {
+                None
+            };
+            if is_worktree_backed_source(&source, &source_fields) {
+                return Err(ForkFailure::new(
+                    E::ForkUnavailable,
+                    "Worktree-backed sessions must fork into a new worktree rather than a standalone session.",
+                ));
+            }
+            if let Some(project) = parent_fields
+                .as_ref()
+                .and_then(|f| f.get("project"))
+                .filter(|v| !v.is_null())
+                .or_else(|| source_fields.get("project").filter(|v| !v.is_null()))
+            {
+                meta.insert("project".to_string(), project.clone());
+            }
+            for key in ["baseBranch", "branchName", "bot"] {
+                if let Some(v) = source_fields.get(key) {
+                    meta.insert(key.to_string(), v.clone());
+                }
+            }
+            None
         } else {
-            for key in ["project", "baseBranch", "branchName", "isWorktree"] {
+            for key in ["project", "baseBranch", "branchName", "isWorktree", "bot"] {
                 if let Some(v) = source_fields.get(key) {
                     meta.insert(key.to_string(), v.clone());
                 }
@@ -767,7 +833,13 @@ impl RuntimeSessionFork {
             let sid = SessionId(target.to_string());
             let base_for_wt = base.clone();
             tokio::task::spawn_blocking(move || {
-                wt.checkout_gitlab(checkout, &sid, base_for_wt.as_deref(), None)
+                wt.checkout_gitlab(
+                    checkout,
+                    &sid,
+                    lody_ports::WorktreeBranchMode::Auto {
+                        base: base_for_wt.as_deref(),
+                    },
+                )
             })
             .await
             .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.to_string()))?
@@ -780,14 +852,17 @@ impl RuntimeSessionFork {
                 crate::loro_workdir::authorize_github_checkout(deps, workspace_id, source, repo)
                     .await
                     .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message()))?;
-            crate::loro_workdir::prepare_github_worktree_with_fork(
+            crate::loro_workdir::prepare_github_worktree(
                 Arc::clone(&deps.worktree),
-                SessionId(target.to_string()),
-                repo,
-                base.as_deref(),
-                None,
-                credential,
-                base.as_deref(),
+                crate::loro_workdir::GithubWorktreeRequest {
+                    session: SessionId(target.to_string()),
+                    repo,
+                    branch: base.as_deref(),
+                    restore: None,
+                    credential,
+                    local_fork_source: base.as_deref(),
+                    new_branch: None,
+                },
             )
             .await
             .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message()))?

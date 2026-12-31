@@ -50,6 +50,7 @@ export function resolveSessionInfoBarGitHubActionIds({
   prQueuedForMerge = false,
   prAutoMergeEnabled = false,
   canEnableAutoMerge = false,
+  isReadySettling = false,
 }: {
   canShowGitHubActions: boolean;
   /** Direct GitHub mutation API is available, independently of summary observation. */
@@ -76,6 +77,8 @@ export function resolveSessionInfoBarGitHubActionIds({
   prAutoMergeEnabled?: boolean;
   /** Viewer can enable GitHub auto-merge ("Merge when ready") on this PR. */
   canEnableAutoMerge?: boolean;
+  /** Ready-for-review write is in flight or waiting for post-draft mergeability. */
+  isReadySettling?: boolean;
 }): SessionInfoBarGitHubActionId[] {
   if (!canShowGitHubActions || isAgentBusy) return [];
 
@@ -126,6 +129,9 @@ export function resolveSessionInfoBarGitHubActionIds({
       } else if (canEnableAutoMerge && (prMergeState === 'b' || prMergeState === 'h')) {
         actions.push('merge-when-ready');
       }
+    }
+    if (isReadySettling && canMutatePr && actions.length === 0) {
+      actions.push('ready-for-review');
     }
     return actions;
   }

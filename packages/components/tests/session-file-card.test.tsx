@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import { MessageChannel, receiveMessageOnPort } from 'node:worker_threads';
+import { JSDOM } from 'jsdom';
+import { STATIC_HTML_PREVIEW_PORT, STATIC_HTML_PREVIEW_URL } from '@lody/shared/local-file-preview';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { SessionChatActionContext } from '../src/components/ai-gui/view';
 import { SessionReadonlyContext } from '../src/components/ai-gui/session-readonly-context';
@@ -470,7 +473,10 @@ describe('attachment preview routing', () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
-    await act(async () => root.render(createElement(Provider, { store }, element)));
+    const render = (content: ReturnType<typeof createElement>) =>
+      act(async () => root.render(createElement(Provider, { store }, content)));
+    await render(element);
+    return render;
   };
 
   beforeEach(() => {
@@ -535,6 +541,91 @@ describe('attachment preview routing', () => {
     expect(container.textContent).toContain('Synthetic notes');
     expect(container.querySelector('button[aria-label="Download"]')).not.toBeNull();
     expect(container.querySelector('button[aria-label="Close"]')).toBeNull();
+  });
+
+  it('runs complete desktop attachments only in the active, isolated preview', async () => {
+    const html = `<form><button>Send</button></form><output></output><script>
+      const output = document.querySelector('output');
+      output.textContent = 'Ready';
+      document.addEventListener('submit', event => {
+        event.preventDefault();
+        output.textContent = 'Sent';
+      });
+    </script>`;
+    const attachment = file({ sizeBytes: html.length });
+    vi.mocked(globalThis.fetch).mockImplementation(async () => new Response(html));
+    window.__LODY_ELECTRON__ = true;
+    const proto = HTMLIFrameElement.prototype;
+    const original = Object.getOwnPropertyDescriptor(proto, 'credentialless');
+    Object.defineProperty(proto, 'credentialless', { configurable: true, value: false });
+    const request = (source: Window, origin = 'null') => {
+      const { port1, port2 } = new MessageChannel();
+      try {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            source,
+            origin,
+            data: { type: STATIC_HTML_PREVIEW_PORT },
+            ports: [port2 as unknown as MessagePort],
+          })
+        );
+        return receiveMessageOnPort(port1)?.message;
+      } finally {
+        port1.close();
+        port2.close();
+      }
+    };
+    const pane = (active: boolean) =>
+      createElement(SessionFileAttachmentPane, {
+        file: attachment,
+        sessionId: 'session' as never,
+        active,
+      });
+    try {
+      const render = await mount(pane(true));
+      const frame = container.querySelector('iframe')!;
+      expect(frame.src).toBe(STATIC_HTML_PREVIEW_URL);
+      expect(frame.hasAttribute('srcdoc')).toBe(false);
+      expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+      expect(frame.hasAttribute('credentialless')).toBe(true);
+      const child = frame.contentWindow!;
+      expect(request(window)).toBeUndefined();
+      expect(request(child, 'https://unrelated.invalid')).toBeUndefined();
+      const content = new JSDOM(request(child), {
+        runScripts: 'dangerously',
+        pretendToBeVisual: true,
+      });
+      try {
+        const doc = content.window.document;
+        expect(doc.querySelector('output')?.textContent).toBe('Ready');
+        doc.querySelector('button')!.click();
+        expect(doc.querySelector('output')?.textContent).toBe('Sent');
+      } finally {
+        content.window.close();
+      }
+      expect(request(child)).toBeUndefined();
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('button[aria-label="Hide preview"]')!.click()
+      );
+      expect(frame.isConnected).toBe(false);
+      expect(container.querySelector('pre')?.textContent).toBe(html);
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('button[aria-label="Preview"]')!.click()
+      );
+      const fresh = container.querySelector('iframe')!;
+      expect(fresh).not.toBe(frame);
+      expect(request(child)).toBeUndefined();
+      expect(request(fresh.contentWindow!)).toBeTypeOf('string');
+      await render(pane(false));
+      expect(fresh.isConnected).toBe(false);
+      expect(container.querySelector('iframe')).toBeNull();
+      await render(pane(true));
+      expect(container.querySelector('iframe')?.src).toBe(STATIC_HTML_PREVIEW_URL);
+    } finally {
+      delete window.__LODY_ELECTRON__;
+      if (original) Object.defineProperty(proto, 'credentialless', original);
+      else Reflect.deleteProperty(proto, 'credentialless');
+    }
   });
 
   it('shows the load failure with a download fallback in the side-panel tab', async () => {

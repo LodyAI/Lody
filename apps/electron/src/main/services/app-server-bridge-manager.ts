@@ -7,8 +7,7 @@ import {
   MessageChannelMain,
   utilityProcess,
   type IpcMainEvent,
-  type MessagePortMain,
-  type WebContents
+  type MessagePortMain
 } from 'electron'
 import { nodeProcessLive } from '@lody/shared/node/process'
 import {
@@ -16,7 +15,7 @@ import {
   APP_SERVER_BRIDGE_PORT_CHANNEL,
   APP_SERVER_BRIDGE_REISSUE_CHANNEL,
   type AppServerWindowScope
-} from '../../shared/app-server-wire'
+} from '@lody/shared/app-server-wire'
 import type { BridgeToMainMessage, MainToBridgeMessage } from '../app-server-bridge'
 import { getDesktopLog } from '../desktop-log'
 import { redactDesktopLogText, type DesktopLog } from '../desktop-log-core'
@@ -300,6 +299,9 @@ export interface AppServerBridgeConfig {
   accountEpoch: number
   workspaceEpoch: number
   clientInstanceId?: string
+  daemonRunFilePath?: string
+  fallbackTerminalSocketPath?: string
+  localAgentEnabled?: boolean
 }
 
 export interface AppServerBridgeManagerOptions {
@@ -311,6 +313,9 @@ export interface AppServerBridgeManagerOptions {
   zombieProbeDelayMs?: number
   baseEnv?: Record<string, string | undefined>
   resolveConfig: () => Promise<AppServerBridgeConfig> | AppServerBridgeConfig
+  resolveWindowScope?: (
+    sender: BridgeSenderLike
+  ) => AppServerWindowScope | Promise<AppServerWindowScope>
   senderValidation?: BridgeSenderValidationOptions
   forkUtilityProcess?: (spec: UtilityProcessForkSpec) => ManagedUtilityChild
   createMessageChannel?: () => BridgeChannelPair
@@ -341,6 +346,8 @@ interface RegisteredWindowRecord {
   scope: AppServerWindowScope
   hooksAttached: boolean
   detachListeners?: () => void
+  reconnectTimer: ReturnType<typeof setTimeout> | null
+  reconnectAttempts: number
 }
 
 function sameWorkspaceIds(left: readonly string[], right: readonly string[]): boolean {
@@ -409,6 +416,9 @@ export class AppServerBridgeManager {
   private readonly zombieProbeDelayMs: number
   private readonly baseEnv?: Record<string, string | undefined>
   private readonly resolveConfig: () => Promise<AppServerBridgeConfig> | AppServerBridgeConfig
+  private readonly resolveWindowScope?: (
+    sender: BridgeSenderLike
+  ) => AppServerWindowScope | Promise<AppServerWindowScope>
   private readonly senderValidation: BridgeSenderValidationOptions
   private readonly forkUtilityProcess: (spec: UtilityProcessForkSpec) => ManagedUtilityChild
   private readonly createMessageChannel: () => BridgeChannelPair
@@ -446,6 +456,7 @@ export class AppServerBridgeManager {
   private disposed = false
   private currentAccountEpoch = 0
   private currentWorkspaceEpoch = 0
+  private dataPlaneEnabled: boolean | undefined = undefined
   private readonly activeWindows = new Map<number, RegisteredWindowRecord>()
 
   constructor(options: AppServerBridgeManagerOptions) {
@@ -458,6 +469,7 @@ export class AppServerBridgeManager {
     this.zombieProbeDelayMs = options.zombieProbeDelayMs ?? BRIDGE_ZOMBIE_PROBE_DELAY_MS
     this.baseEnv = options.baseEnv
     this.resolveConfig = options.resolveConfig
+    this.resolveWindowScope = options.resolveWindowScope
     this.senderValidation = options.senderValidation ?? {
       isRegisteredSender: (sender) => {
         for (const win of productWindows) {
@@ -513,6 +525,60 @@ export class AppServerBridgeManager {
     if (!this.activeInstance) {
       this.spawnBridgeInstance(false)
     }
+    await this.waitUntilReady()
+  }
+
+  /**
+   * Resets the crash circuit breaker and spawns a fresh `app-server-bridge`
+   * utility process on explicit user recovery.
+   */
+  async retryRecovery(): Promise<void> {
+    if (this.disposed || this.shuttingDown) {
+      throw new Error('AppServerBridgeManager has been shut down')
+    }
+    if (this.bridgeReady && this.activeInstance) {
+      this.crashTracker.reset()
+      return
+    }
+    if (this.restartTimer !== null) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    const stale = this.activeInstance
+    if (stale) {
+      stale.crashHandled = true
+      this.activeInstance = null
+      this.ipcReady = false
+      this.bridgeReady = false
+      try {
+        terminateUtilityChild(stale.child)
+      } catch {}
+    }
+    this.crashTracker.reset()
+    if (!this.unsubscribeGone) {
+      this.unsubscribeGone = this.subscribeChildProcessGone((details) => {
+        this.handleChildProcessGone(details)
+      })
+    }
+    this.spawnBridgeInstance(true)
+    await this.waitUntilReady()
+  }
+
+  async reconfigure(): Promise<void> {
+    if (this.disposed || this.shuttingDown) {
+      throw new Error('AppServerBridgeManager has been shut down')
+    }
+    if (!this.activeInstance || !this.ipcReady) {
+      await this.retryRecovery()
+      return
+    }
+    const instance = this.activeInstance
+    this.bridgeReady = false
+    await this.configureBridgeInstanceAsync(instance)
     await this.waitUntilReady()
   }
 
@@ -659,6 +725,103 @@ export class AppServerBridgeManager {
     return { ok: true, windowId }
   }
 
+  /** Re-issues a fresh MessagePort pair to a single live window (e.g. after per-window disconnect). */
+  async reissueWindowPort(
+    windowId: number,
+    resolveScopeForSender?: (
+      sender: BridgeSenderLike
+    ) => AppServerWindowScope | Promise<AppServerWindowScope>
+  ): Promise<boolean> {
+    const instance = this.activeInstance
+    if (!instance || !this.bridgeReady || this.shuttingDown || this.disposed) {
+      return false
+    }
+    const record = this.activeWindows.get(windowId)
+    if (!record) return false
+    if (record.reconnectTimer !== null) {
+      clearTimeout(record.reconnectTimer)
+      record.reconnectTimer = null
+    }
+    if (record.sender.isDestroyed()) {
+      record.detachListeners?.()
+      this.activeWindows.delete(windowId)
+      return false
+    }
+    let nextScope: AppServerWindowScope
+    if (resolveScopeForSender) {
+      try {
+        const resolved = await resolveScopeForSender(record.sender)
+        nextScope = {
+          accountId: resolved.accountId,
+          workspaceIds: [...resolved.workspaceIds],
+          accountEpoch: Math.max(resolved.accountEpoch, this.currentAccountEpoch),
+          workspaceEpoch: Math.max(resolved.workspaceEpoch, this.currentWorkspaceEpoch)
+        }
+      } catch {
+        return false
+      }
+    } else {
+      nextScope = {
+        accountId: record.scope.accountId,
+        workspaceIds: [...record.scope.workspaceIds],
+        accountEpoch: Math.max(record.scope.accountEpoch, this.currentAccountEpoch),
+        workspaceEpoch: Math.max(record.scope.workspaceEpoch, this.currentWorkspaceEpoch)
+      }
+    }
+    if (
+      this.activeInstance !== instance ||
+      !this.bridgeReady ||
+      this.shuttingDown ||
+      this.disposed ||
+      this.activeWindows.get(windowId) !== record
+    ) {
+      return false
+    }
+    const portLeaseId = randomUUID()
+    const reissueNonce = randomUUID()
+    const { port1, port2 } = this.createMessageChannel()
+    instance.child.postMessage(
+      {
+        type: 'attach-window',
+        windowId,
+        portLeaseId,
+        scope: nextScope
+      },
+      [port2]
+    )
+    if (record.sender.isDestroyed()) {
+      try {
+        port1.close()
+      } catch {}
+      instance.child.postMessage({
+        type: 'detach-window',
+        windowId,
+        portLeaseId,
+        reason: 'sender_destroyed_race'
+      })
+      record.detachListeners?.()
+      this.activeWindows.delete(windowId)
+      return false
+    }
+    try {
+      record.sender.postMessage(APP_SERVER_BRIDGE_REISSUE_CHANNEL, reissueNonce, [port1])
+      record.portLeaseId = portLeaseId
+      record.scope = nextScope
+      return true
+    } catch {
+      try {
+        port1.close()
+      } catch {}
+      instance.child.postMessage({
+        type: 'detach-window',
+        windowId,
+        portLeaseId,
+        reason: 'reissue_post_message_failed'
+      })
+      return false
+    }
+  }
+
   /** Re-issues fresh connection-epoch MessagePort pairs to live windows after bridge reconnect. */
   async reissueActiveWindowPorts(
     resolveScopeForSender?: (
@@ -670,33 +833,7 @@ export class AppServerBridgeManager {
       return 0
     }
     let reissued = 0
-    for (const [windowId, record] of [...this.activeWindows.entries()]) {
-      if (record.sender.isDestroyed()) {
-        record.detachListeners?.()
-        this.activeWindows.delete(windowId)
-        continue
-      }
-      let nextScope: AppServerWindowScope
-      if (resolveScopeForSender) {
-        try {
-          const resolved = await resolveScopeForSender(record.sender)
-          nextScope = {
-            accountId: resolved.accountId,
-            workspaceIds: [...resolved.workspaceIds],
-            accountEpoch: Math.max(resolved.accountEpoch, this.currentAccountEpoch),
-            workspaceEpoch: Math.max(resolved.workspaceEpoch, this.currentWorkspaceEpoch)
-          }
-        } catch {
-          continue
-        }
-      } else {
-        nextScope = {
-          accountId: record.scope.accountId,
-          workspaceIds: [...record.scope.workspaceIds],
-          accountEpoch: Math.max(record.scope.accountEpoch, this.currentAccountEpoch),
-          workspaceEpoch: Math.max(record.scope.workspaceEpoch, this.currentWorkspaceEpoch)
-        }
-      }
+    for (const windowId of [...this.activeWindows.keys()]) {
       if (
         this.activeInstance !== instance ||
         !this.bridgeReady ||
@@ -705,56 +842,26 @@ export class AppServerBridgeManager {
       ) {
         break
       }
-      const portLeaseId = randomUUID()
-      const reissueNonce = randomUUID()
-      const { port1, port2 } = this.createMessageChannel()
-      instance.child.postMessage(
-        {
-          type: 'attach-window',
-          windowId,
-          portLeaseId,
-          scope: nextScope
-        },
-        [port2]
-      )
-      if (record.sender.isDestroyed()) {
-        try {
-          port1.close()
-        } catch {}
-        instance.child.postMessage({
-          type: 'detach-window',
-          windowId,
-          portLeaseId,
-          reason: 'sender_destroyed_race'
-        })
-        record.detachListeners?.()
-        this.activeWindows.delete(windowId)
-        continue
-      }
-      try {
-        record.sender.postMessage(APP_SERVER_BRIDGE_REISSUE_CHANNEL, reissueNonce, [port1])
-        record.portLeaseId = portLeaseId
-        record.scope = nextScope
+      if (await this.reissueWindowPort(windowId, resolveScopeForSender)) {
         reissued += 1
-      } catch {
-        try {
-          port1.close()
-        } catch {}
-        instance.child.postMessage({
-          type: 'detach-window',
-          windowId,
-          portLeaseId,
-          reason: 'reissue_post_message_failed'
-        })
       }
     }
     return reissued
   }
 
-  updateAccessFence(accountEpoch: number, workspaceEpoch: number, reason?: string): void {
+  updateAccessFence(
+    accountEpoch: number,
+    workspaceEpoch: number,
+    reason?: string,
+    workspaceId?: string
+  ): void {
     if (accountEpoch < this.currentAccountEpoch || workspaceEpoch < this.currentWorkspaceEpoch) {
       return
     }
+    const scopedWorkspaceId =
+      typeof workspaceId === 'string' && workspaceId.trim().length > 0
+        ? workspaceId.trim()
+        : undefined
     this.currentAccountEpoch = accountEpoch
     this.currentWorkspaceEpoch = workspaceEpoch
     for (const record of this.activeWindows.values()) {
@@ -768,12 +875,32 @@ export class AppServerBridgeManager {
       type: 'bridge:access-fence',
       accountEpoch,
       workspaceEpoch,
-      ...(reason ? { reason } : {})
+      ...(reason ? { reason } : {}),
+      ...(scopedWorkspaceId ? { workspaceId: scopedWorkspaceId } : {})
+    })
+  }
+
+  setDataPlaneEnabled(enabled: boolean): void {
+    this.dataPlaneEnabled = enabled
+    this.activeInstance?.child.postMessage({
+      type: 'bridge:data-plane-control',
+      enabled
+    })
+  }
+
+  wakeDataPlane(): void {
+    this.activeInstance?.child.postMessage({
+      type: 'bridge:data-plane-control',
+      wake: true
     })
   }
 
   detachWindow(windowId: number, reason = 'window_detached'): void {
     const existing = this.activeWindows.get(windowId)
+    if (existing?.reconnectTimer) {
+      clearTimeout(existing.reconnectTimer)
+      existing.reconnectTimer = null
+    }
     existing?.detachListeners?.()
     this.activeWindows.delete(windowId)
     this.activeInstance?.child.postMessage({
@@ -806,10 +933,19 @@ export class AppServerBridgeManager {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
+    for (const record of this.activeWindows.values()) {
+      if (record.reconnectTimer !== null) {
+        clearTimeout(record.reconnectTimer)
+        record.reconnectTimer = null
+      }
+      record.detachListeners?.()
+    }
+    this.activeWindows.clear()
     this.rejectReadyWaiters(new Error('AppServerBridgeManager shutting down'))
 
     const instance = this.activeInstance
     if (!instance) {
+      this.instancesByServiceName.clear()
       this.unsubscribeGone?.()
       this.unsubscribeGone = null
       for (const timer of this.zombieTimers) clearTimeout(timer)
@@ -858,6 +994,7 @@ export class AppServerBridgeManager {
     }
 
     this.activeInstance = null
+    this.instancesByServiceName.clear()
     this.unsubscribeGone?.()
     this.unsubscribeGone = null
   }
@@ -870,8 +1007,13 @@ export class AppServerBridgeManager {
   ): void {
     const existing = this.activeWindows.get(windowId)
     if (existing) {
+      if (existing.reconnectTimer !== null) {
+        clearTimeout(existing.reconnectTimer)
+        existing.reconnectTimer = null
+      }
       existing.portLeaseId = portLeaseId
       existing.scope = scope
+      existing.reconnectAttempts = 0
       return
     }
     const record: RegisteredWindowRecord = {
@@ -879,7 +1021,9 @@ export class AppServerBridgeManager {
       portLeaseId,
       sender,
       scope,
-      hooksAttached: true
+      hooksAttached: true,
+      reconnectTimer: null,
+      reconnectAttempts: 0
     }
     this.activeWindows.set(windowId, record)
 
@@ -895,6 +1039,10 @@ export class AppServerBridgeManager {
 
     const teardown = (reason: string): void => {
       if (this.activeWindows.get(windowId) === record) {
+        if (record.reconnectTimer !== null) {
+          clearTimeout(record.reconnectTimer)
+          record.reconnectTimer = null
+        }
         detachListeners()
         this.activeWindows.delete(windowId)
         this.activeInstance?.child.postMessage({
@@ -911,29 +1059,82 @@ export class AppServerBridgeManager {
     sender.on('destroyed', onDestroyed)
   }
 
+  private async configureBridgeInstanceAsync(instance: ActiveChildInstance): Promise<void> {
+    const cfg = await Promise.resolve(this.resolveConfig())
+    if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
+    this.currentAccountEpoch = Math.max(this.currentAccountEpoch, cfg.accountEpoch)
+    this.currentWorkspaceEpoch = Math.max(this.currentWorkspaceEpoch, cfg.workspaceEpoch)
+    const effectiveLocalAgentEnabled =
+      this.dataPlaneEnabled !== undefined ? this.dataPlaneEnabled : cfg.localAgentEnabled
+    instance.child.postMessage({
+      type: 'bridge:configure',
+      endpoint: cfg.endpoint,
+      uiToken: cfg.uiToken,
+      ...(cfg.clientInstanceId ? { clientInstanceId: cfg.clientInstanceId } : {}),
+      ...(cfg.daemonRunFilePath ? { daemonRunFilePath: cfg.daemonRunFilePath } : {}),
+      ...(cfg.fallbackTerminalSocketPath
+        ? { fallbackTerminalSocketPath: cfg.fallbackTerminalSocketPath }
+        : {}),
+      ...(effectiveLocalAgentEnabled !== undefined
+        ? { localAgentEnabled: effectiveLocalAgentEnabled }
+        : {}),
+      accountEpoch: this.currentAccountEpoch,
+      workspaceEpoch: this.currentWorkspaceEpoch
+    })
+  }
+
   private configureBridgeInstance(instance: ActiveChildInstance): void {
-    void Promise.resolve(this.resolveConfig())
-      .then((cfg) => {
-        if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
-        this.currentAccountEpoch = Math.max(this.currentAccountEpoch, cfg.accountEpoch)
-        this.currentWorkspaceEpoch = Math.max(this.currentWorkspaceEpoch, cfg.workspaceEpoch)
-        instance.child.postMessage({
-          type: 'bridge:configure',
-          endpoint: cfg.endpoint,
-          uiToken: cfg.uiToken,
-          ...(cfg.clientInstanceId ? { clientInstanceId: cfg.clientInstanceId } : {}),
-          accountEpoch: this.currentAccountEpoch,
-          workspaceEpoch: this.currentWorkspaceEpoch
-        })
-      })
-      .catch((err) => {
-        if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
-        this.getLog().error(
-          'app-server-bridge',
-          `Failed to resolve config for ${instance.serviceName}: ${err instanceof Error ? err.message : String(err)}`
-        )
-        this.rejectReadyWaiters(err instanceof Error ? err : new Error(String(err)))
-      })
+    void this.configureBridgeInstanceAsync(instance).catch((err) => {
+      if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
+      this.getLog().error(
+        'app-server-bridge',
+        `Failed to resolve config for ${instance.serviceName}: ${err instanceof Error ? err.message : String(err)}`
+      )
+      this.rejectReadyWaiters(err instanceof Error ? err : new Error(String(err)))
+    })
+  }
+
+  private scheduleWindowReconnect(
+    instance: ActiveChildInstance,
+    windowId: number,
+    portLeaseId: string
+  ): void {
+    if (
+      this.shuttingDown ||
+      this.disposed ||
+      this.activeInstance !== instance ||
+      !this.bridgeReady
+    ) {
+      return
+    }
+    const record = this.activeWindows.get(windowId)
+    if (!record || record.portLeaseId !== portLeaseId || record.sender.isDestroyed()) {
+      return
+    }
+    if (record.reconnectTimer !== null) {
+      clearTimeout(record.reconnectTimer)
+      record.reconnectTimer = null
+    }
+    const delayMs =
+      BRIDGE_RESTART_BACKOFF_MS[
+        Math.min(record.reconnectAttempts, BRIDGE_RESTART_BACKOFF_MS.length - 1)
+      ] ?? 3000
+    record.reconnectAttempts += 1
+    record.reconnectTimer = setTimeout(() => {
+      record.reconnectTimer = null
+      if (
+        this.shuttingDown ||
+        this.disposed ||
+        this.activeInstance !== instance ||
+        !this.bridgeReady ||
+        this.activeWindows.get(windowId) !== record ||
+        record.portLeaseId !== portLeaseId
+      ) {
+        return
+      }
+      void this.reissueWindowPort(windowId)
+    }, delayMs)
+    record.reconnectTimer.unref?.()
   }
 
   private scheduleSocketReconnect(instance: ActiveChildInstance): void {
@@ -1015,7 +1216,9 @@ export class AppServerBridgeManager {
       if (msg.type === 'bridge:ready') {
         const shouldNotifyRestarted = isRestart || this.hasEverBeenReady
         this.hasEverBeenReady = true
-        this.reconnectAttempts = 0
+        if (msg.connectionEpoch > 0) {
+          this.reconnectAttempts = 0
+        }
         this.bridgeReady = true
         this.resolveReadyWaiters()
         this.onReady?.({
@@ -1024,6 +1227,39 @@ export class AppServerBridgeManager {
         })
         if (shouldNotifyRestarted) {
           this.onBridgeRestarted?.()
+        }
+        return
+      }
+
+      if (msg.type === 'bridge:window-ready') {
+        if (msg.connectionEpoch > 0) {
+          this.reconnectAttempts = 0
+        }
+        const record = this.activeWindows.get(msg.windowId)
+        if (record && record.portLeaseId === msg.portLeaseId) {
+          record.reconnectAttempts = 0
+        }
+        return
+      }
+
+      if (msg.type === 'bridge:window-disconnected') {
+        this.getLog().warn(
+          'app-server-bridge',
+          `Bridge window ${msg.windowId} disconnected (${serviceName}): ${redactDesktopLogText(msg.reason)}`
+        )
+        this.scheduleWindowReconnect(instance, msg.windowId, msg.portLeaseId)
+        return
+      }
+
+      if (msg.type === 'bridge:access-fence-applied') {
+        if (
+          msg.workspaceId &&
+          msg.reason !== 'account_signed_out' &&
+          Array.isArray(msg.fencedWindowIds)
+        ) {
+          for (const windowId of msg.fencedWindowIds) {
+            void this.reissueWindowPort(windowId, this.resolveWindowScope)
+          }
         }
         return
       }
@@ -1054,8 +1290,11 @@ export class AppServerBridgeManager {
         this.ipcReady = false
         this.bridgeReady = false
       }
-      if (this.shuttingDown || this.disposed) return
       const reason = instance.goneDetails?.reason ?? (code === 0 ? 'clean-exit' : 'abnormal-exit')
+      if (this.instancesByServiceName.get(instance.serviceName) === instance) {
+        this.instancesByServiceName.delete(instance.serviceName)
+      }
+      if (this.shuttingDown || this.disposed) return
       this.handleUnexpectedTermination(instance, reason, `exitCode=${code}`)
     })
   }
@@ -1097,9 +1336,17 @@ export class AppServerBridgeManager {
     const instance = this.instancesByServiceName.get(targetName)
     if (!instance) return
     instance.goneDetails = details
-    if (this.shuttingDown || this.disposed) return
+    if (this.shuttingDown || this.disposed) {
+      if (this.instancesByServiceName.get(targetName) === instance) {
+        this.instancesByServiceName.delete(targetName)
+      }
+      return
+    }
     if (FATAL_GONE_REASONS.has(details.reason)) {
       this.handleUnexpectedTermination(instance, details.reason, `exitCode=${details.exitCode}`)
+      if (this.instancesByServiceName.get(targetName) === instance) {
+        this.instancesByServiceName.delete(targetName)
+      }
     }
   }
 
@@ -1233,8 +1480,4 @@ export function registerBridgePortBroker(
   return () => {
     ipcMain.removeListener(APP_SERVER_BRIDGE_ACQUIRE_CHANNEL, handler)
   }
-}
-
-export function getMainWebContentsSender(webContents: WebContents): BridgeSenderLike {
-  return webContents as unknown as BridgeSenderLike
 }

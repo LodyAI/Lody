@@ -15,12 +15,95 @@ use tokio_util::task::TaskTracker;
 /// Electron's `CLI_QUIT_GRACE_MS` (10s).
 pub const DEFAULT_DAEMON_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 
-/// Resolved cloud sync bridge and optional confirmed account user id.
-pub type DeferredRemoteSyncResult = Option<(Arc<dyn lody_app::RemoteSyncBridge>, Option<String>)>;
+/// Result of resolving an embedded daemon's background cloud sync bridge.
+///
+/// Explicitly separates confirmed unauthenticated startup (`Unauthenticated`) from
+/// transient cloud/auth failures (`Unavailable`) so a signed-in user never gets a
+/// spurious default `slug: "local"` workspace fabricated on startup or while offline.
+#[must_use]
+pub enum DeferredRemoteSyncOutcome {
+    /// Confirmed signed-in cloud account ready to attach.
+    Attached {
+        bridge: Arc<dyn lody_app::RemoteSyncBridge>,
+        authenticated_user_id: Option<String>,
+    },
+    /// Confirmed unauthenticated (no active cloud session or credentials).
+    /// Only this outcome may provision a default data-dir local workspace.
+    Unauthenticated,
+    /// Cloud sync could not attach right now (for example offline/transient error,
+    /// host RPC failure, or rejected credentials). Auth state is NOT confirmed
+    /// unauthenticated, so no default local workspace may be fabricated.
+    Unavailable,
+}
 
 /// Boxed future returned by [`DeferredRemoteSyncResolver::resolve`].
 pub type DeferredRemoteSyncFuture<'a> =
-    std::pin::Pin<Box<dyn Future<Output = DeferredRemoteSyncResult> + Send + 'a>>;
+    std::pin::Pin<Box<dyn Future<Output = DeferredRemoteSyncOutcome> + Send + 'a>>;
+
+/// Linear zero-sized witness proving no cloud account is attached, pending deferred
+/// resolution, or transiently unavailable.
+///
+/// Its private field ensures it can only be minted by [`StartupRemoteSync::classify`]
+/// (when neither immediate nor deferred cloud sync is configured) or
+/// [`DeferredRemoteSyncOutcome::classify`] (when deferred resolution confirms
+/// [`DeferredRemoteSyncOutcome::Unauthenticated`]). Requiring this proof in
+/// `ensure_local_catalog` makes fabricating a default `slug: "local"` workspace
+/// while cloud auth is pending or unavailable a compile-time error.
+#[derive(Debug)]
+pub(crate) struct UnauthenticatedLocalCatalogProof(());
+
+#[cfg(test)]
+impl UnauthenticatedLocalCatalogProof {
+    pub(crate) fn for_test() -> Self {
+        Self(())
+    }
+}
+
+pub(crate) enum StartupRemoteSync {
+    Immediate(Arc<dyn lody_app::RemoteSyncBridge>),
+    Deferred(Arc<dyn DeferredRemoteSyncResolver>),
+    LocalOnly(UnauthenticatedLocalCatalogProof),
+}
+
+impl StartupRemoteSync {
+    pub(crate) fn classify(
+        remote_sync: Option<Arc<dyn lody_app::RemoteSyncBridge>>,
+        deferred_remote_sync: Option<Arc<dyn DeferredRemoteSyncResolver>>,
+    ) -> Self {
+        match (remote_sync, deferred_remote_sync) {
+            (Some(bridge), _) => Self::Immediate(bridge),
+            (None, Some(resolver)) => Self::Deferred(resolver),
+            (None, None) => Self::LocalOnly(UnauthenticatedLocalCatalogProof(())),
+        }
+    }
+}
+
+pub(crate) enum ClassifiedDeferredRemoteSync {
+    Attached {
+        bridge: Arc<dyn lody_app::RemoteSyncBridge>,
+        authenticated_user_id: Option<String>,
+    },
+    Unauthenticated(UnauthenticatedLocalCatalogProof),
+    Unavailable,
+}
+
+impl DeferredRemoteSyncOutcome {
+    pub(crate) fn classify(self) -> ClassifiedDeferredRemoteSync {
+        match self {
+            Self::Attached {
+                bridge,
+                authenticated_user_id,
+            } => ClassifiedDeferredRemoteSync::Attached {
+                bridge,
+                authenticated_user_id,
+            },
+            Self::Unauthenticated => {
+                ClassifiedDeferredRemoteSync::Unauthenticated(UnauthenticatedLocalCatalogProof(()))
+            }
+            Self::Unavailable => ClassifiedDeferredRemoteSync::Unavailable,
+        }
+    }
+}
 
 /// Resolves an embedded daemon's cloud sync bridge and confirmed account user id asynchronously
 /// after local IPC is already serving so slow/hanging cloud endpoints never block local startup.
@@ -589,6 +672,7 @@ mod stop_stale_record_tests {
                 token: Some("synthetic-token".to_string()),
                 data_plane_socket_path: None,
                 terminal_socket_path: None,
+                paired_workspace: None,
             };
             fs::write(
                 DaemonRunMetadata::file_path(dir.path()),

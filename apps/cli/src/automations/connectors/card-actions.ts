@@ -4,7 +4,7 @@ import {
   formatBotChannelMessagePrompt,
   getSessionRoomId,
   isLoroRepoDocDeleted,
-  verifyWorkspaceBotOwnership,
+  verifyWorkspaceBot,
   type BotActionSpec,
   type BotConnectionConfig,
   type BotId,
@@ -13,11 +13,13 @@ import {
   type ExternalConversationMessage,
   type SessionId,
   type SessionMeta,
+  type VerifiedWorkspaceBot,
 } from '@lody/shared';
-import { readWorkspaceBotByIdFromRepo } from '@/bot/bot-catalog';
+import { readWorkspaceBotByIdFromRepo, resolveBotHostStatus } from '@/bot/bot-catalog';
 import { enqueueBotSessionTurn } from '@/bot/bot-turn-enqueue';
 import { formatErrorMessage } from '@/utils/format-error';
 import {
+  formatPrimarySessionUnavailableReason,
   parseJsonSafely,
   pruneRowsByLimit,
   resolveActivePrimaryBotSession,
@@ -25,11 +27,11 @@ import {
   summarizeSingleLine,
   upsertBotWorkItemBestEffort,
 } from './dispatch';
+import { sendDirectChannelReply } from './delivery';
 import {
-  findBoundIdentity,
+  authorizeChannelActor,
   findChannelContextBySession,
   getConnectionRow,
-  listConnectionIdentities,
   parseConnectionConfig,
   pluginDisplayName,
   stageChannelInboundTurn,
@@ -90,9 +92,9 @@ export function registerInteractiveCardActions(
   ctx.connection.withImmediate(() => {
     const insertStmt = ctx.connection.raw.prepare(
       `INSERT INTO bot_channel_card_actions (
-        token, card_group_id, connection_id, context_session_id, chat_id, chat_type,
+        token, card_group_id, connection_id, context_session_id, chat_id, group_scope_id, chat_type,
         anchor_message_id, action_id, label, intent_json, card_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     for (const action of built.actions.slice(0, 6)) {
       const label = action.label.trim();
@@ -104,6 +106,7 @@ export function registerInteractiveCardActions(
         args.ctxRow.connection_id,
         args.ctxRow.context_session_id,
         args.ctxRow.chat_id,
+        args.ctxRow.group_scope_id ?? null,
         args.ctxRow.chat_type || 'p2p',
         args.ctxRow.last_inbound_message_id ?? null,
         action.id,
@@ -171,41 +174,6 @@ function revertClaimedCardAction(
   }
 }
 
-async function notifyCardActionUnavailable(
-  ctx: Pick<ChannelRuntimeContext, 'getHandle' | 'logger'>,
-  args: {
-    readonly connectionId: string;
-    readonly ctxRow: StoredChannelContextRow;
-    readonly replyTargetMessageId?: string;
-    readonly preferQuoteReply: boolean;
-    readonly text: string;
-    readonly idempotencyKey: string;
-  }
-): Promise<void> {
-  const messenger = ctx.getHandle(args.connectionId)?.messenger;
-  if (!messenger) return;
-  try {
-    if (args.preferQuoteReply && args.replyTargetMessageId) {
-      await messenger.replyMessage({
-        messageId: args.replyTargetMessageId,
-        text: args.text,
-        ...(args.ctxRow.thread_id ? { replyInThread: true } : {}),
-        idempotencyKey: args.idempotencyKey,
-      });
-      return;
-    }
-    await messenger.sendMessage({
-      chatId: args.ctxRow.chat_id,
-      text: args.text,
-      idempotencyKey: args.idempotencyKey,
-    });
-  } catch (error) {
-    ctx.logger.debug(
-      `[bot-connections] Failed to send card action reply on ${args.connectionId}: ${formatErrorMessage(error)}`
-    );
-  }
-}
-
 async function dispatchClaimedCardAction(args: {
   readonly ctx: ChannelRuntimeContext;
   readonly connectionId: string;
@@ -242,56 +210,54 @@ async function dispatchClaimedCardAction(args: {
   const preferQuoteReply =
     (config.channel.replyToMessage || ctxRow.chat_type === 'group') &&
     Boolean(replyTargetMessageId);
-  const unavailableIdempotencyKey = `${connectionId}:${action.eventId ?? `${actionRow.token}:${now}`}:unavailable`;
+  const unavailableSuffix = `${action.eventId ?? `${actionRow.token}:${now}`}:unavailable`;
+
+  const abortAction = async (reasonText?: string): Promise<void> => {
+    revertClaimedCardAction(ctx, {
+      cardGroupId: actionRow.card_group_id,
+      resolvedAt: now,
+      operatorId: action.operatorId,
+    });
+    if (reasonText) {
+      await sendDirectChannelReply(ctx, ctx.getHandle(connectionId)?.messenger, {
+        connectionId,
+        chatId: ctxRow.chat_id,
+        ...(replyTargetMessageId ? { messageId: replyTargetMessageId } : {}),
+        ...(ctxRow.thread_id ? { threadId: ctxRow.thread_id } : {}),
+        preferQuoteReply,
+        text: reasonText,
+        idempotencySuffix: unavailableSuffix,
+      });
+    }
+  };
 
   let stagedInboundTurnId: string | null = null;
   let enqueued = false;
   try {
     const botId = (connRow.bot_id as BotId | null) ?? (ctxRow.bot_id as BotId | null) ?? null;
-    const botDoc = botId
-      ? await readWorkspaceBotByIdFromRepo(ctx.manager.repo, ctx.workspaceId, botId)
-      : null;
-    if (botDoc?.isArchived) {
-      revertClaimedCardAction(ctx, {
-        cardGroupId: actionRow.card_group_id,
-        resolvedAt: now,
-        operatorId: action.operatorId,
-      });
-      await notifyCardActionUnavailable(ctx, {
-        connectionId,
-        ctxRow,
-        replyTargetMessageId,
-        preferQuoteReply,
-        text: '当前 Bot 已归档，无法执行该操作。',
-        idempotencyKey: unavailableIdempotencyKey,
-      });
+    const hostStatus = await resolveBotHostStatus(
+      ctx.manager.repo,
+      ctx.workspaceId,
+      ctx.machineId,
+      botId
+    );
+    if (hostStatus.kind !== 'hosted') {
+      if (hostStatus.kind === 'moved') {
+        ctx.onBotMoved?.(connectionId);
+        await abortAction();
+      } else {
+        await abortAction(hostStatus.transient ? undefined : '当前 Bot 已归档，无法执行该操作。');
+      }
       return;
     }
+    const resolvedVerifiedBot: VerifiedWorkspaceBot | null = hostStatus.bot;
     const primarySessionId =
-      botDoc?.activeSessionId ??
+      resolvedVerifiedBot?.activeSessionId ??
       (ctxRow.primary_session_id as SessionId) ??
       (connRow.bot_session_id as SessionId);
     const primary = await resolveActivePrimaryBotSession(ctx.manager, primarySessionId);
     if (!primary.ok) {
-      const content =
-        primary.reason === 'archived'
-          ? '当前 Bot 主对话已归档，请先在 Lody 中开启对话。'
-          : primary.reason === 'stopped'
-            ? '当前 Bot 已暂停执行，请在 Lody 中恢复后再试。'
-            : 'Bot 尚未配置可用的 Agent 运行时。';
-      revertClaimedCardAction(ctx, {
-        cardGroupId: actionRow.card_group_id,
-        resolvedAt: now,
-        operatorId: action.operatorId,
-      });
-      await notifyCardActionUnavailable(ctx, {
-        connectionId,
-        ctxRow,
-        replyTargetMessageId,
-        preferQuoteReply,
-        text: content,
-        idempotencyKey: unavailableIdempotencyKey,
-      });
+      await abortAction(formatPrimarySessionUnavailableReason(primary.reason).text);
       return;
     }
 
@@ -300,29 +266,13 @@ async function dispatchClaimedCardAction(args: {
       .catch(() => undefined);
     const contextMeta = contextRecord?.meta as SessionMeta | undefined;
     if (!contextRecord || !contextMeta || isLoroRepoDocDeleted(contextRecord)) {
-      revertClaimedCardAction(ctx, {
-        cardGroupId: actionRow.card_group_id,
-        resolvedAt: now,
-        operatorId: action.operatorId,
-      });
-      await notifyCardActionUnavailable(ctx, {
-        connectionId,
-        ctxRow,
-        replyTargetMessageId,
-        preferQuoteReply,
-        text: '关联的渠道对话上下文已不存在。',
-        idempotencyKey: unavailableIdempotencyKey,
-      });
+      await abortAction('关联的渠道对话上下文已不存在。');
       return;
     }
 
     const latestConnRow = getConnectionRow(ctx.connection, connectionId);
     if (!latestConnRow || !latestConnRow.enabled) {
-      revertClaimedCardAction(ctx, {
-        cardGroupId: actionRow.card_group_id,
-        resolvedAt: now,
-        operatorId: action.operatorId,
-      });
+      await abortAction();
       return;
     }
 
@@ -331,18 +281,27 @@ async function dispatchClaimedCardAction(args: {
         ? `[用户点击了卡片按钮「${actionRow.label}」]\n${intent.prompt}`
         : `[用户点击了卡片按钮「${actionRow.label}」，请向会话 ${intent.sessionId} 发送以下指令]\n${intent.prompt}`;
 
+    const baseSyntheticRef = {
+      pluginId: ctxRow.plugin_id as ConnectorPluginId,
+      connectionId,
+      conversationKey: ctxRow.conversation_key,
+      tenantKey: action.tenantKey || ctxRow.tenant_key,
+      chatId: ctxRow.chat_id,
+      senderId: action.operatorId,
+      messageId: anchorMessageId,
+    };
     const syntheticMessage: ExternalConversationMessage = {
-      ref: {
-        pluginId: ctxRow.plugin_id as ConnectorPluginId,
-        connectionId,
-        conversationKey: ctxRow.conversation_key,
-        tenantKey: action.tenantKey || ctxRow.tenant_key,
-        chatId: ctxRow.chat_id,
-        chatType: ctxRow.chat_type === 'group' ? 'group' : 'p2p',
-        ...(ctxRow.thread_id ? { threadId: ctxRow.thread_id } : {}),
-        senderId: action.operatorId,
-        messageId: anchorMessageId,
-      },
+      ref:
+        ctxRow.chat_type === 'group'
+          ? {
+              ...baseSyntheticRef,
+              chatType: 'group',
+              ...(ctxRow.thread_id ? { threadId: ctxRow.thread_id } : {}),
+            }
+          : {
+              ...baseSyntheticRef,
+              chatType: 'p2p',
+            },
       ...(action.eventId ? { eventId: action.eventId } : {}),
       occurredAt: action.occurredAt || now,
       text: actionPromptText,
@@ -358,17 +317,15 @@ async function dispatchClaimedCardAction(args: {
       ctxRow.work_item_id || `ch_${connectionId.slice(0, 16)}_${contextSessionId.slice(0, 8)}`;
     const effectiveBotId =
       botId ?? (await resolveBotIdForSession(ctx.manager, ctx.workspaceId, primarySessionId));
-    const effectiveBot =
-      botDoc ??
+    const verifiedBot =
+      resolvedVerifiedBot ??
       (effectiveBotId
-        ? await readWorkspaceBotByIdFromRepo(ctx.manager.repo, ctx.workspaceId, effectiveBotId)
+        ? verifyWorkspaceBot(
+            await readWorkspaceBotByIdFromRepo(ctx.manager.repo, ctx.workspaceId, effectiveBotId),
+            ctx.workspaceId
+          )
         : null);
-    const botMemory =
-      effectiveBot &&
-      !effectiveBot.isArchived &&
-      verifyWorkspaceBotOwnership(effectiveBot, ctx.workspaceId)
-        ? effectiveBot.memory
-        : undefined;
+    const botMemory = verifiedBot && !verifiedBot.isArchived ? verifiedBot.memory : undefined;
     const providerLabel = pluginDisplayName(ctx.registry, ctxRow.plugin_id);
 
     if (effectiveBotId) {
@@ -381,7 +338,6 @@ async function dispatchClaimedCardAction(args: {
         tag: 'bot-connections',
         updater: (existing) => ({
           id: workItemId,
-          ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
           title: ctxRow.title,
           stage: 'working',
           origin: 'channel',
@@ -412,6 +368,8 @@ async function dispatchClaimedCardAction(args: {
 
     await enqueueBotSessionTurn({
       manager: ctx.manager,
+      workspaceId: ctx.workspaceId,
+      bot: verifiedBot,
       sessionId: contextSessionId,
       machineId: ctx.machineId,
       meta: { ...contextMeta, cliType: primary.cliType, agentType: primary.agentType },
@@ -462,21 +420,19 @@ export function handleChannelCardAction(
     return { toast: { type: 'warning', content: '该卡片按钮已失效，请重新发消息。' } };
   }
 
-  const identity = findBoundIdentity(
-    ctx.connection,
-    connectionId,
-    action.operatorId,
-    action.tenantKey
-  );
   const ownerUserId = connRow.owner_user_id || ctx.userId;
-  const isOwner = Boolean(identity && identity.lody_user_id === ownerUserId);
-  const hasBoundOwner = listConnectionIdentities(ctx.connection, connectionId).some(
-    (bound) => bound.lodyUserId === ownerUserId
-  );
-  const isAuthorizedGroup =
-    actionRow.chat_type === 'group' &&
-    hasBoundOwner &&
-    config.channel.allowedGroupIds.includes(actionRow.chat_id);
+  const auth = authorizeChannelActor(ctx.connection, {
+    connectionId,
+    ownerUserId,
+    externalUserId: action.operatorId,
+    tenantKey: action.tenantKey,
+    chatType: actionRow.chat_type,
+    scopeIds: actionRow.group_scope_id
+      ? [actionRow.chat_id, actionRow.group_scope_id]
+      : [actionRow.chat_id],
+    allowedGroupIds: config.channel.allowedGroupIds,
+  });
+  const { isOwner, isAuthorizedGroup } = auth;
   if (!isOwner && !isAuthorizedGroup) {
     return { toast: { type: 'warning', content: '当前没有操作该卡片的权限。' } };
   }

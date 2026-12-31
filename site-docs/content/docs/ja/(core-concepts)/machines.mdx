@@ -74,7 +74,9 @@ loginctl enable-linger "$USER"
 </Tab>
 </Tabs>
 
-インストーラーはチェックサムを検証し、`~/.local/bin` に `lody` をインストールしたうえでマシンをペアリングし、デーモン（`lody daemon start`）の起動とログイン時の自動起動登録を行います。`npm`/`npx` でのインストールやデーモンオプションは [CLI リファレンス](/ja/docs/cli)を参照してください。
+インストーラーはチェックサムを検証し、`~/.local/bin` に `lody` をインストールしたうえでマシンをペアリングし、デーモン（`lody daemon start`）の起動とログイン時の自動起動登録を行います。`npm`/`npx` でのインストールやデーモンオプションは [CLI リファレンス](/ja/docs/cli/)を参照してください。
+
+ヘッドレスの Linux マシン上で Claude Code や Codex を動かし、iOS・Android から操作したい場合は、[Claude Code・Codex をスマホ（iOS / Android）からリモート操作する 4 つの方法](/ja/blog/guides/remote-control-claude-code-codex-from-phone/)（`/rc`、Tailscale + `tmux`、Happy との比較）もご覧ください。
 
 </Step>
 </Steps>
@@ -95,7 +97,7 @@ loginctl enable-linger "$USER"
 **Settings → Machines** を開くと、ワークスペースに接続されたすべてのマシンを確認・操作できます。
 
 - **検索と絞り込み：** マシン名、所有者、OS で絞り込み（`Search name, owner, or OS…`）できるため、大規模なチームでも目的のサーバーを素早く見つけられます。
-- **一括アップデート：** **Update all my machines** をクリックすると、各マシンの設定チャンネルに応じた最新リリースをまとめて展開します。管理下のデーモンは起動検証を行い、新バージョンの起動に失敗した場合は自動でロールバックします。
+- **一括アップデート：** **Update all my machines** をクリックすると、各マシンの設定チャンネルに応じた最新リリースをまとめて展開します。管理下のデーモンは起動検証を行い、新バージョンの起動に失敗した場合は自動でロールバックします。 Intel Mac は現在のバージョンのままになります。新しいリリースには Apple シリコンが必要です。
 - **ライブのリソース使用状況：** マシンビューから CPU、メモリ、常駐エージェントセッションを確認できます。詳しくは[デバイスリソース監視](/ja/docs/device-resource-monitoring)をご覧ください。
 
 ### マシン単位の操作

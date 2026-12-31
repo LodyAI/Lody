@@ -15,6 +15,8 @@ export const PLATFORM_CAPABILITIES = [
   'cloudAccount',
   /** Workspace switcher / creation / management UI. */
   'multiWorkspace',
+  /** Workspaces kept in folders on this computer, opened next to cloud ones. */
+  'localWorkspaces',
   /** Billing, subscription and checkout surfaces. */
   'billing',
   /** Cloud-aggregated token and cost reporting. */
@@ -56,6 +58,10 @@ export function createCapabilitySet(
 /** The open-source local platform: no cloud-backed capability is available. */
 export const LOCAL_PLATFORM_CAPABILITIES: PlatformCapabilities = createCapabilitySet([]);
 
-/** The cloud platform baseline: every capability (entitlement gating happens elsewhere). */
-export const CLOUD_PLATFORM_CAPABILITIES: PlatformCapabilities =
-  createCapabilitySet(PLATFORM_CAPABILITIES);
+/**
+ * The cloud platform baseline: every capability the cloud provides (entitlement gating
+ * happens elsewhere). `localWorkspaces` depends on the host, so its assembly adds it.
+ */
+export const CLOUD_PLATFORM_CAPABILITIES: PlatformCapabilities = createCapabilitySet(
+  PLATFORM_CAPABILITIES.filter((capability) => capability !== 'localWorkspaces')
+);

@@ -1,7 +1,6 @@
 use super::*;
 use crate::rpc::roost_access::{
-    RoostBillableCountCache, RoostReadSync, count_roost_billable_user_turns,
-    find_latest_roost_user_turn, find_roost_turn_by_id, read_full_roost_history,
+    RoostReadSync, find_latest_roost_user_turn, find_roost_turn_by_id, read_full_roost_history,
 };
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{SessionId, WorkspaceId};
@@ -9,7 +8,9 @@ use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, RemoteHealthState, RemoteStatus, RepoError, RoostQuery,
     RpcResult, ServerMessage, TxId, decode_json_body, encode_length_prefixed,
 };
-use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+use loro_repo_client::{
+    ClientOptions, FramedStreamTransport, Namespace, NamespaceConfig, RepoClient,
+};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -354,6 +355,7 @@ fn spawn_mock_roost_server(
                                     health: RemoteHealthState::Current,
                                     last_error: None,
                                     blocked_rooms: Vec::new(),
+                                    upload_failures: Vec::new(),
                                 }],
                             },
                         }
@@ -645,8 +647,18 @@ async fn out_of_order_supersession_duplicate_events_and_cursor_reset_preserve_su
     srv.abort();
 }
 
+async fn visible_user_turns(ns: &Namespace, ws: &WorkspaceId, sid: &SessionId) -> Vec<String> {
+    read_full_roost_history(ns, ws, sid, RoostReadSync::LocalOnly, false, None)
+        .await
+        .expect("full history")
+        .iter()
+        .filter(|entry| entry["role"] == "user")
+        .map(|entry| entry["id"].as_str().expect("entry id").to_string())
+        .collect()
+}
+
 #[tokio::test]
-async fn explicit_roost_read_apis_apply_state_patches_count_billable_and_read_full_history() {
+async fn explicit_roost_read_apis_apply_state_patches_and_read_full_history() {
     let owner = "b".repeat(64);
     let state = Arc::new(Mutex::new(MockRoostState::new()));
     let t_u1 = hex_tid(1);
@@ -773,37 +785,20 @@ async fn explicit_roost_read_apis_apply_state_patches_count_billable_and_read_fu
             .expect("latest user exists");
     assert_eq!(latest_user["id"], json!("u-5"));
 
-    // 3. count_roost_billable_user_turns counts ONLY `u-1` and `u-5` (excludes abandoned,
-    // unverified sealed, suppressed, and assistant turns!), and recalculates when suppression clears!
-    let billable_cache = RoostBillableCountCache::new();
-    let count_suppressed = count_roost_billable_user_turns(
-        &ns,
-        &ws,
-        &sid,
-        RoostReadSync::LocalOnly,
-        false,
-        None,
-        Some(&billable_cache),
-    )
-    .await
-    .expect("count with suppression");
-    assert_eq!(count_suppressed, 2);
+    // 3. Unverified and suppressed turns are not visible. The suppressed one appears once its
+    // upload is confirmed.
+    assert_eq!(
+        visible_user_turns(&ns, &ws, &sid).await,
+        ["u-1", "u-abandoned", "u-5"]
+    );
 
     clear_room_unconfirmed_uploads(&roost, &HashSet::new())
         .await
         .expect("clear suppression");
-    let count_after_clear = count_roost_billable_user_turns(
-        &ns,
-        &ws,
-        &sid,
-        RoostReadSync::LocalOnly,
-        false,
-        None,
-        Some(&billable_cache),
-    )
-    .await
-    .expect("count after clear");
-    assert_eq!(count_after_clear, 3);
+    assert_eq!(
+        visible_user_turns(&ns, &ws, &sid).await,
+        ["u-1", "u-abandoned", "u-suppressed", "u-5"]
+    );
 
     // 4. read_full_roost_history returns all non-abandoned/verified visible turns including state patches!
     let full = read_full_roost_history(&ns, &ws, &sid, RoostReadSync::LocalOnly, false, None)
@@ -946,7 +941,7 @@ async fn frame_budget_invalid_patch_halves_without_reset_and_scan_uses_adaptive_
 }
 
 #[tokio::test]
-async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_index_and_cache() {
+async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_index() {
     let state = Arc::new(Mutex::new(MockRoostState::new()));
     let t1 = "01900000000000000000000000000011";
     let t2 = "01900000000000000000000000000012";
@@ -966,20 +961,8 @@ async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_i
     let sid = SessionId("s-downgrade".to_string());
     let ns = client.namespace(&ws.0, NamespaceConfig::default());
     let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
-    let cache = RoostBillableCountCache::new();
 
-    let count_initial = count_roost_billable_user_turns(
-        &ns,
-        &ws,
-        &sid,
-        RoostReadSync::LocalOnly,
-        false,
-        None,
-        Some(&cache),
-    )
-    .await
-    .expect("initial count");
-    assert_eq!(count_initial, 2);
+    assert_eq!(visible_user_turns(&ns, &ws, &sid).await, ["u-1", "u-2"]);
 
     // Mutate `t1` into an unverified seal (`sealed=true, body_verified=false`) and emit Event::Changed!
     {
@@ -990,20 +973,11 @@ async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_i
         st.events.push((next_c, t1.to_string()));
     }
 
-    let count_after_downgrade = count_roost_billable_user_turns(
-        &ns,
-        &ws,
-        &sid,
-        RoostReadSync::LocalOnly,
-        false,
-        None,
-        Some(&cache),
-    )
-    .await
-    .expect("count after downgrade");
+    let after_downgrade = visible_user_turns(&ns, &ws, &sid).await;
     assert_eq!(
-        count_after_downgrade, 1,
-        "downgraded unverified-seal primary must be removed from biz/turn index and billable count"
+        after_downgrade,
+        ["u-2"],
+        "downgraded unverified-seal primary must be removed from biz/turn index"
     );
     let biz_u1 = read_biz_entries_batch(&roost, &["u-1".to_string()])
         .await
@@ -1016,7 +990,7 @@ async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_i
     );
 
     // Simulate room reset/compaction: cursor shrinks below stored cursor (3 -> 2), then grows
-    // back to cursor 3 with 3 valid user turns -> new random `generation` busts cache at same cursor!
+    // back to cursor 3 with 3 valid user turns -> the index must be rebuilt although the cursor is the same.
     let meta_before_reset = ensure_client_roost_index_caught_up(&roost, false)
         .await
         .expect("meta before reset");
@@ -1038,7 +1012,7 @@ async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_i
         meta_after_reset.generation, meta_before_reset.generation,
         "room reset must regenerate McIndexMeta::generation"
     );
-    // Push a 3rd user turn so event_cursor == 3 (identical to pre-reset cursor!) with count == 3.
+    // Push a 3rd user turn so event_cursor == 3, the same as before the reset.
     {
         let mut st = state.lock();
         let t3 = "01900000000000000000000000000013";
@@ -1046,20 +1020,11 @@ async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_i
             t3, "owner1", true, true, "u-c", "user", "handled",
         ));
     }
-    let count_same_cursor = count_roost_billable_user_turns(
-        &ns,
-        &ws,
-        &sid,
-        RoostReadSync::LocalOnly,
-        false,
-        None,
-        Some(&cache),
-    )
-    .await
-    .expect("count at same cursor after reset");
+    let after_reset = visible_user_turns(&ns, &ws, &sid).await;
     assert_eq!(
-        count_same_cursor, 3,
-        "fresh index generation must prevent stale cache hit at identical event_cursor=3"
+        after_reset,
+        ["u-a", "u-b", "u-c"],
+        "a reset room must show its new turns even at the old event cursor"
     );
 
     srv.abort();

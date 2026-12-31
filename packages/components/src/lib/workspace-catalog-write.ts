@@ -1,8 +1,16 @@
 import {
+  BOT_AVATAR_ROW_VERSION,
+  botAvatarsFlockKeys,
+  botRequestsFlockKeys,
+  botStateFlockKeys,
+  getBotAvatarsFlockDocId,
+  getBotRequestsFlockDocId,
+  getBotStateFlockDocId,
   getMachineFlockDocId,
   getProjectMcpKey,
   getWorkspaceFlockDocId,
   machineFlockKeys,
+  normalizeBotAvatarRow,
   normalizeMcpDefaultSelection,
   normalizeMemberGitIdentityPreference,
   normalizeBotCollabRequestDoc,
@@ -144,7 +152,7 @@ export const writeWorkspaceBot = (
   bot: WorkspaceBot
 ): Promise<void> => putRow(deps, workspaceFlockKeys.bot(bot.id), serializeWorkspaceBotRow(bot));
 
-/** Write a Bot-owned WorkItem row (`['botWorkItem', botId, workItemId]`) in Workspace Flock. */
+/** Write a Bot-owned WorkItem row (`['workItem', workItemId]`) in its lazy per-Bot state Flock. */
 export const writeWorkspaceBotWorkItem = (
   deps: WorkspaceCatalogWriteDeps,
   botId: BotId,
@@ -152,17 +160,66 @@ export const writeWorkspaceBotWorkItem = (
 ): Promise<void> => {
   const normalized = normalizeBotWorkItemDoc(workItem, workItem.id);
   if (!normalized) throw new Error('Invalid Bot WorkItem');
-  return putRow(deps, workspaceFlockKeys.botWorkItem(botId, normalized.id), normalized);
+  return putFlockRow(
+    deps,
+    getBotStateFlockDocId(deps.workspaceId, botId),
+    botStateFlockKeys.workItem(normalized.id),
+    normalized,
+    'Bot state flock'
+  );
 };
 
-/** Write a cross-member Bot collaboration request (`['botRequest', toBotId, requestId]`) in Workspace Flock. */
+/** Write a cross-member Bot collaboration request (`['request', toBotId, requestId]`) in `{workspaceId}:br`. */
 export const writeWorkspaceBotCollabRequest = (
   deps: WorkspaceCatalogWriteDeps,
   request: BotCollabRequestDoc
 ): Promise<void> => {
   const normalized = normalizeBotCollabRequestDoc(request, request.id);
   if (!normalized) throw new Error('Invalid Bot collaboration request');
-  return putRow(deps, workspaceFlockKeys.botRequest(normalized.toBotId, normalized.id), normalized);
+  return putFlockRow(
+    deps,
+    getBotRequestsFlockDocId(deps.workspaceId),
+    botRequestsFlockKeys.request(normalized.toBotId, normalized.id),
+    normalized,
+    'Bot requests flock'
+  );
+};
+
+/** Write a custom Bot avatar blob (`['avatar', botId]`) in lazy `{workspaceId}:ba` and return its new `avatarRev`. */
+export const writeWorkspaceBotAvatar = async (
+  deps: WorkspaceCatalogWriteDeps,
+  botId: BotId,
+  dataUrl: string
+): Promise<string> => {
+  const rev =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  const normalized = normalizeBotAvatarRow({
+    v: BOT_AVATAR_ROW_VERSION,
+    rev,
+    dataUrl,
+    updatedAt: Date.now(),
+  });
+  if (!normalized) throw new Error('Invalid Bot avatar image');
+  await putFlockRow(
+    deps,
+    getBotAvatarsFlockDocId(deps.workspaceId),
+    botAvatarsFlockKeys.avatar(botId),
+    normalized,
+    'Bot avatars flock'
+  );
+  return normalized.rev;
+};
+
+/** Delete a Bot's custom avatar blob (`['avatar', botId]`) from `{workspaceId}:ba`. */
+export const deleteWorkspaceBotAvatar = async (
+  deps: WorkspaceCatalogWriteDeps,
+  botId: BotId
+): Promise<void> => {
+  const docId = getBotAvatarsFlockDocId(deps.workspaceId);
+  await deps.writer.flockRowDelete(docId, botAvatarsFlockKeys.avatar(botId));
+  void uploadFlockDoc(deps, docId, 'Bot avatars flock');
 };
 
 /** Write a Project group — created or edited. Each content change bumps `revision`. */

@@ -16,11 +16,10 @@ type BuiltInCommandDefinition = {
   paletteVisibility?: CommandPaletteVisibility;
 };
 
-// Placeholder registrations so EVERY shortcut shows up in the command palette / keyboard
-// settings even on screens where the real (mounted) command isn't active. `when: () => false`
-// keeps them non-executable; a mounted real command replaces the placeholder by id. Titles
-// carry a `titleKey` (not a pre-translated string) because this module registers outside
-// React and can't call `t()` — display surfaces translate via the key instead.
+// Experiments register their own shortcuts only while enabled.
+// Standard shortcuts stay in keyboard settings via non-executable placeholders
+// until a mounted command replaces them by id. Display surfaces translate each
+// `titleKey` because these placeholders are registered outside React.
 const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
   {
     id: 'nav.back',
@@ -62,12 +61,6 @@ const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
     id: 'today.open',
     titleKey: 'commands.today.open',
     title: 'Open Today',
-    category: 'Navigation',
-  },
-  {
-    id: 'inbox.toggle',
-    titleKey: 'commands.inbox.toggle',
-    title: 'Toggle Inbox',
     category: 'Navigation',
   },
   {

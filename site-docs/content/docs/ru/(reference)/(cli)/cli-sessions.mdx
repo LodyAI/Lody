@@ -99,10 +99,13 @@ echo '{"text":"CI build #412 failed on linux-x64"}' | \
 | --- | --- |
 | `lody project add [path]` | Зарегистрировать локальную папку проекта на этой машине |
 | `lody project list` | Вывести локальные проекты через локальный демон или запросить облачный каталог пространства |
+| `lody project rename <project> <name>` | Изменить отображаемое в Lody имя проекта, указав ID, имя или путь |
 | `lody project delete` | Удалить зарегистрированные локальные проекты |
 
 ```bash
 lody project add .
+lody project add ./api --name "Billing API"
+lody project rename ./api "Payments API"
 lody project list
 lody project list --workspace my-team --kind local --machine build-box --json
 lody project list --workspace my-team --kind github --all-pages --json

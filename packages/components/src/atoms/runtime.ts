@@ -161,7 +161,10 @@ export type SessionDocStore = {
    * after it. Present on remote documents, whose `setState` only schedules the
    * commit; use `commitSessionState`, which also covers a local replica.
    */
-  commitState?: (updater: SessionDocUpdater) => Promise<{ frontiers: unknown }>;
+  commitState?: (
+    updater: SessionDocUpdater,
+    options?: { optimistic?: boolean }
+  ) => Promise<{ frontiers: unknown }>;
   subscribe: (listener: (state: SessionDocState) => void) => () => void;
   /** Windowed read access to the session's turns; see `lib/conversation-view`. */
   readonly history: ConversationView;
@@ -359,6 +362,11 @@ export type WorkspaceRuntime = {
     sourceId: string,
     sessionIds: readonly SessionId[] | null
   ) => void;
+  /**
+   * Nudge the background eager-sync coordinator to catch up a session in the
+   * off-thread worker without materializing a foreground UI store.
+   */
+  requestSessionPrefetch?: (sessionId: SessionId) => void;
   setAuthToken: (token: string | null) => Promise<void>;
   subscribePromptSuggestion: (
     machineId: MachineId,
@@ -492,6 +500,12 @@ export type WorkspaceRuntime = {
       pauseInbox?: boolean;
     }
   ) => Promise<SessionCancelResponse | null>;
+  requestSessionInteractions?: (
+    machineId: MachineId,
+    sessionId: SessionId,
+    requesterUserId: string,
+    command: import('@lody/shared').InteractionCommand
+  ) => Promise<import('@lody/shared').InteractionResult>;
   requestSessionLiveStatus?: (
     machineId: MachineId,
     sessionId: SessionId,
@@ -866,6 +880,34 @@ export type WorkspaceRuntime = {
         >
       | Pick<
           Extract<import('@lody/shared').LocalMachineRpcRequest, { method: 'sorbet/models-list' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-endpoints-list' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-endpoints-set' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-endpoints-reset' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/local-providers-probe' }
+          >,
           'method' | 'params'
         >
   ) => Promise<import('@lody/shared/local-machine-rpc').SorbetProvidersResult>;

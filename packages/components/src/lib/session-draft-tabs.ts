@@ -127,8 +127,7 @@ const persistedSidePanelStateSchema = z
       : state.tab && instanceIds.has(state.tab)
         ? state.tab
         : null;
-    const rawActiveTabId =
-      state.activeTabId !== undefined ? state.activeTabId : legacyActiveTabId;
+    const rawActiveTabId = state.activeTabId !== undefined ? state.activeTabId : legacyActiveTabId;
     const parsedActive = rawActiveTabId ? parseSidePanelTabId(rawActiveTabId) : null;
     const activeTabId =
       rawActiveTabId &&
@@ -411,8 +410,7 @@ export const persistOffSessionDetachedClose = (
   const stored = readStoredLastActiveTabState(rootSessionId);
   if (!stored) return;
 
-  const currentViewerTabs =
-    stored.viewerTabs ?? (stored.viewerTab ? [stored.viewerTab] : []);
+  const currentViewerTabs = stored.viewerTabs ?? (stored.viewerTab ? [stored.viewerTab] : []);
   const nextViewerTabs = currentViewerTabs.filter((tab) => tab.id !== tabId);
   const currentSidePanel = stored.sidePanel;
   const nextInstances = currentSidePanel

@@ -123,9 +123,7 @@ export function usePulseTurnSampler(options: {
   // only stale entries are actually refetched.
   const fingerprint = useMemo(
     () =>
-      targetSessions
-        .map((s) => s.session.sessionId + ':' + s.status + ':' + s.updatedAt)
-        .join('|'),
+      targetSessions.map((s) => s.session.sessionId + ':' + s.status + ':' + s.updatedAt).join('|'),
     [targetSessions]
   );
 

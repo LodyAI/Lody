@@ -4,6 +4,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { SessionPullRequestView } from '@lody/shared';
 import { CheckCircle2, Clock } from 'lucide-react';
+import { useCallback, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
 import { botSurface } from './bot-surface';
@@ -17,6 +18,8 @@ import { BotTaskBoardPrMenu } from './bot-task-board-pr-menu';
 import { themeColors } from '../../style/theme-colors.stylex';
 
 const MAX_STACKED_PR_AVATARS = 4;
+const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
+const STACK_FAN_EASE = 'cubic-bezier(0.2, 0, 0, 1)';
 
 const styles = stylex.create({
   clusterTrigger: {
@@ -55,11 +58,19 @@ const styles = stylex.create({
     boxShadow: `0 0 0 1.5px ${colors.elevatedBackground}`,
     backgroundColor: colors.wellBackground,
     flexShrink: 0,
-    transitionProperty: 'transform',
-    transitionDuration: '120ms',
+    transitionProperty: 'margin-inline-start, transform',
+    transitionDuration: { default: '180ms', [REDUCED_MOTION]: '0ms' },
+    transitionTimingFunction: STACK_FAN_EASE,
   },
   avatarOverlap: {
-    marginInlineStart: -6,
+    marginInlineStart: {
+      default: -6,
+      [stylex.when.ancestor(':hover')]: 2,
+      [stylex.when.ancestor(':focus-visible')]: 2,
+    },
+  },
+  avatarFanned: {
+    marginInlineStart: 2,
   },
   avatarOverflow: {
     fontSize: 10,
@@ -103,6 +114,8 @@ const styles = stylex.create({
     gap: space[1.5],
     minWidth: 260,
     maxWidth: 360,
+    maxHeight: 280,
+    overflowY: 'auto',
     padding: space[2],
   },
   popoverHeader: {
@@ -199,26 +212,58 @@ function PrCiStatusChip({ pr }: { pr: SessionPullRequestView }) {
 }
 
 /**
- * Overlapping avatar-style PR stack for task cards.
- * Keeps multi-PR / multi-repo tasks compact on the card face while opening a
- * full per-PR status & merge menu popover on click.
+ * Overlapping avatar-style PR stack for task cards and thread headers.
+ * Keeps multi-PR / multi-repo tasks compact while fanning out the stacked PR
+ * icons on hover and expanding the per-PR status & merge menu popover on hover
+ * or click.
  */
 export function BotTaskBoardPrStack({
   row,
+  fallbackSessionId,
+  popoverAlign = 'end',
   onOpenPr,
 }: {
   row: Pick<BotTaskBoardRow, 'session' | 'members' | 'pullRequests'>;
+  fallbackSessionId?: string;
+  popoverAlign?: 'start' | 'end';
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
 }) {
   const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const openChildMenusRef = useRef(0);
+  const handlePopoverOpenChange = useCallback(
+    (nextOpen: boolean, eventDetails?: { reason?: string; cancel?: () => void }) => {
+      if (
+        !nextOpen &&
+        openChildMenusRef.current > 0 &&
+        eventDetails?.reason !== 'escape-key' &&
+        eventDetails?.reason !== 'trigger-press'
+      ) {
+        eventDetails?.cancel?.();
+        return;
+      }
+      if (!nextOpen) {
+        openChildMenusRef.current = 0;
+      }
+      setOpen(nextOpen);
+    },
+    []
+  );
+  const handleChildMenuOpenChange = useCallback((menuOpen: boolean) => {
+    openChildMenusRef.current = Math.max(0, openChildMenusRef.current + (menuOpen ? 1 : -1));
+  }, []);
+
   const { pullRequests } = row;
   if (pullRequests.length === 0) return null;
+
+  const ownerSessionIdForPr = (prUrl: string) =>
+    resolveOwnerSessionForPullRequest(row, prUrl) || fallbackSessionId || '';
 
   if (pullRequests.length === 1) {
     const pr = pullRequests[0]!;
     return (
       <BotTaskBoardPrMenu
-        sessionId={resolveOwnerSessionForPullRequest(row, pr.url)}
+        sessionId={ownerSessionIdForPr(pr.url)}
         pr={pr}
         showRepoPrefix={false}
         onOpenPr={onOpenPr}
@@ -275,15 +320,18 @@ export function BotTaskBoardPrStack({
                   });
 
   return (
-    <Popover.Root>
+    <Popover.Root open={open} onOpenChange={handlePopoverOpenChange}>
       <Popover.Trigger
+        openOnHover
+        delay={180}
+        closeDelay={180}
         render={
           <button
             type="button"
             data-bot-task-board-pr-stack=""
             title={pullRequests.map(formatPrTooltip).join('\n')}
             onClick={(event) => event.stopPropagation()}
-            {...stylex.props(styles.clusterTrigger)}
+            {...stylex.props(stylex.defaultMarker(), styles.clusterTrigger)}
           >
             <span {...stylex.props(styles.avatarStack)} aria-hidden="true">
               {visiblePrs.map((pr, index) => {
@@ -295,6 +343,7 @@ export function BotTaskBoardPrStack({
                     {...stylex.props(
                       styles.avatarCircle,
                       index > 0 && styles.avatarOverlap,
+                      index > 0 && open && styles.avatarFanned,
                       tone === 'open' && botSurface.prAvatarOpen,
                       tone === 'merged' && botSurface.prAvatarMerged,
                       tone === 'warning' && botSurface.prAvatarWarning,
@@ -311,6 +360,7 @@ export function BotTaskBoardPrStack({
                   {...stylex.props(
                     styles.avatarCircle,
                     styles.avatarOverlap,
+                    open && styles.avatarFanned,
                     styles.avatarOverflow
                   )}
                 >
@@ -332,7 +382,7 @@ export function BotTaskBoardPrStack({
           </button>
         }
       />
-      <Popover.Content side="bottom" align="end" padding="none" gap="none">
+      <Popover.Content side="bottom" align={popoverAlign} padding="none" gap="none">
         <div {...stylex.props(styles.popoverBody)} onClick={(event) => event.stopPropagation()}>
           <div {...stylex.props(styles.popoverHeader)}>
             <span>
@@ -344,10 +394,11 @@ export function BotTaskBoardPrStack({
           {pullRequests.map((pr) => (
             <div key={pr.url} {...stylex.props(styles.popoverRow)}>
               <BotTaskBoardPrMenu
-                sessionId={resolveOwnerSessionForPullRequest(row, pr.url)}
+                sessionId={ownerSessionIdForPr(pr.url)}
                 pr={pr}
                 showRepoPrefix={showRepo}
                 onOpenPr={onOpenPr}
+                onMenuOpenChange={handleChildMenuOpenChange}
               />
               <PrCiStatusChip pr={pr} />
             </div>

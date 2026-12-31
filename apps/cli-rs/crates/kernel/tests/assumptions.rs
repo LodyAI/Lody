@@ -46,6 +46,7 @@ fn agent_handle(id: &str) -> WarmAgentHandle {
         mcp_selection_digest: "mcp_v1".to_string(),
         owner_user_id: "u_1".to_string(),
         advertises_session_activity: false,
+        reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
     }
 }
 
@@ -997,19 +998,19 @@ fn dispatch_receipts_queue_allocator_and_crash_recovery_are_deterministic() {
 
 #[test]
 fn policy_and_kernel_step_enforce_retry_exclusions_perm_timeout_and_out_of_turn_updates() {
-    assert_eq!(DEFAULT_PERMISSION_TIMEOUT_MS, 20 * 60 * 1_000);
+    assert_eq!(DEFAULT_PERMISSION_TIMEOUT_MS, None);
     assert_eq!(
         effective_permission_timeout_ms(DEFAULT_PERMISSION_TIMEOUT_MS, None, 1_000),
-        DEFAULT_PERMISSION_TIMEOUT_MS
+        None
     );
     assert_eq!(
         effective_permission_timeout_ms(DEFAULT_PERMISSION_TIMEOUT_MS, Some(5_000), 1_000),
-        4_000
+        Some(4_000)
     );
-    // autoResolveAt cannot extend beyond default cap.
+    // autoResolveAt cannot extend beyond an explicit cap.
     assert_eq!(
-        effective_permission_timeout_ms(10_000, Some(9_999_999), 1_000),
-        10_000
+        effective_permission_timeout_ms(Some(10_000), Some(9_999_999), 1_000),
+        Some(10_000)
     );
 
     // Stale ACP pre-event retry excludes encrypted workspaces, inbox turns, and batches.
@@ -1048,7 +1049,7 @@ fn policy_and_kernel_step_enforce_retry_exclusions_perm_timeout_and_out_of_turn_
 
     // Step test: permission timeout via AdvanceClock, cancel-perm-before-interrupt, and out-of-turn config updates.
     let mut s = SessionState::new("s_step", false, 0);
-    s.permission_timeout_ms = 500;
+    s.permission_timeout_ms = Some(500);
     s.last_observed_clock_ms = 1_000;
     let (s, _) = step(
         s,
@@ -1452,4 +1453,296 @@ fn d04_kernel_cancel_validates_target_turn_id_dedups_markers_and_guards_pause_in
     );
     assert!(s9.inbox.paused);
     let _ = s9;
+}
+
+#[test]
+fn cancel_requested_interrupts_live_out_of_turn_work_and_leaves_quiet_idle_warm_agent_alone() {
+    let finish = |state, turn_id, generation, agent, text: Option<(&str, u64)>| {
+        let (s, _) = step(
+            state,
+            KernelEvent::SubmitInput {
+                invocation: human_turn(turn_id, "run"),
+            },
+        );
+        let (mut s, _) = step(s, KernelEvent::AgentPrepared { generation, agent });
+        if let Some((t, ms)) = text {
+            s = step(
+                s,
+                KernelEvent::AgentOutputChunk {
+                    generation,
+                    text: t.to_string(),
+                    observed_at_ms: ms,
+                },
+            )
+            .0;
+        }
+        let (s, _) = step(s, KernelEvent::AgentPromptFinished { generation });
+        step(s, KernelEvent::SettlingCompleted { generation }).0
+    };
+    let cancel = |state, target: Option<&str>, marker: &str| {
+        step(
+            state,
+            KernelEvent::CancelRequested {
+                target_turn_id: target.map(str::to_string),
+                pause_inbox: false,
+                marker: Some(marker.to_string()),
+            },
+        )
+    };
+
+    let mut s = SessionState::new("s_oot_cancel", false, 0);
+    s.last_observed_clock_ms = 10_000;
+
+    // 1. Late stream after Completed: stale target ignored; matching target interrupts Generation(1).
+    s = finish(
+        s,
+        "turn_1",
+        Generation(1),
+        agent_handle("a1"),
+        Some(("hello", 10_100)),
+    );
+    s = step(
+        s,
+        KernelEvent::AgentOutputChunk {
+            generation: Generation(1),
+            text: "late".to_string(),
+            observed_at_ms: 10_200,
+        },
+    )
+    .0;
+    let (s, stale) = cancel(s, Some("assistant-stale"), "cancel-request:stale");
+    assert!(stale.is_empty() && s.has_live_out_of_turn_work(10_200));
+
+    let (s, late) = cancel(s, Some("assistant-turn_1"), "cancel-request:late");
+    assert!(late.contains(&KernelAction::InterruptAgent {
+        generation: Generation(1)
+    }));
+    assert!(
+        late.contains(&KernelAction::ClearRunningPresence) && !s.has_live_out_of_turn_work(10_200)
+    );
+
+    // 2. Quiet idle warm session must not be interrupted.
+    let (mut s, quiet) = cancel(s, None, "cancel-request:quiet");
+    assert!(
+        !quiet
+            .iter()
+            .any(|a| matches!(a, KernelAction::InterruptAgent { .. }))
+    );
+
+    // 3. SilentNoOutput (retained_turn = None) + NativeRunning: blank target rejected; fallback interrupts Generation(2).
+    let mut native_agent = agent_handle("a1");
+    native_agent.advertises_session_activity = true;
+    s = finish(s, "turn_2", Generation(2), native_agent, None);
+    s = step(
+        s,
+        KernelEvent::AgentNativeActivityUpdated {
+            generation: Generation(2),
+            activity: NativeSessionActivity::Running,
+        },
+    )
+    .0;
+    assert!(!s.cancel_target_matches("   "));
+    let (s, native) = cancel(s, Some("s_oot_cancel"), "cancel-request:native");
+    assert!(native.contains(&KernelAction::InterruptAgent {
+        generation: Generation(2)
+    }));
+    assert_eq!(s.native_activity, NativeSessionActivity::Idle);
+}
+
+#[test]
+fn retire_after_turn_agent_waits_for_native_work_then_retires_and_is_never_reused() {
+    let run_turn_with_quarantined_agent = |activity: NativeSessionActivity| {
+        let s0 = SessionState::new("s_quarantine", false, 0);
+        let (s1, prep_actions) = step(
+            s0,
+            KernelEvent::SubmitInput {
+                invocation: human_turn("t1", "hi"),
+            },
+        );
+        let gen1 = match prep_actions.as_slice() {
+            [KernelAction::PrepareNewAgent { generation, .. }] => *generation,
+            other => panic!("expected PrepareNewAgent, got {other:?}"),
+        };
+        let mut quarantined = agent_handle("a_quarantined");
+        quarantined.reuse_policy = lody_kernel::WarmAgentReusePolicy::RetireAfterTurn;
+        quarantined.advertises_session_activity = true;
+        let (mut s2, _) = step(
+            s1,
+            KernelEvent::AgentPrepared {
+                generation: gen1,
+                agent: quarantined,
+            },
+        );
+        s2.native_activity = activity;
+        let (s2, _) = step(
+            s2,
+            KernelEvent::AgentOutputChunk {
+                generation: gen1,
+                text: "working".to_string(),
+                observed_at_ms: 100,
+            },
+        );
+        let (s3, finish_actions) = step(s2, KernelEvent::AgentPromptFinished { generation: gen1 });
+        (gen1, s3, finish_actions)
+    };
+
+    // Case A: no active native work -> retires immediately on SettlingCompleted.
+    let (gen_idle, s3_idle, finish_idle) =
+        run_turn_with_quarantined_agent(NativeSessionActivity::Idle);
+    assert!(finish_idle.iter().any(|a| matches!(
+        a,
+        KernelAction::BeginSettling { finalization_ctx, .. }
+            if !finalization_ctx.has_native_background_work
+    )));
+    let (s4_idle, settle_idle) = step(
+        s3_idle,
+        KernelEvent::SettlingCompleted {
+            generation: gen_idle,
+        },
+    );
+    assert!(settle_idle.iter().any(|a| matches!(
+        a,
+        KernelAction::RetireAgent { agent_instance_id } if agent_instance_id == "a_quarantined"
+    )));
+    assert!(matches!(
+        s4_idle.phase,
+        SessionPhase::Idle {
+            warm_agent: None,
+            ..
+        }
+    ));
+
+    // Case B: active native work -> keeps agent alive until native activity goes Idle.
+    let (gen_run, s3_run, finish_run) =
+        run_turn_with_quarantined_agent(NativeSessionActivity::Running);
+    assert!(finish_run.iter().any(|a| matches!(
+        a,
+        KernelAction::BeginSettling { finalization_ctx, .. }
+            if finalization_ctx.has_native_background_work
+    )));
+    let (s4_run, settle_run) = step(
+        s3_run,
+        KernelEvent::SettlingCompleted {
+            generation: gen_run,
+        },
+    );
+    assert!(
+        !settle_run
+            .iter()
+            .any(|a| matches!(a, KernelAction::RetireAgent { .. })),
+        "must not retire degraded agent while native background work is Running"
+    );
+    assert!(settle_run.iter().any(|a| matches!(
+        a,
+        KernelAction::PublishRunningPresence {
+            reason: PresencePublishReason::NativeWorkRunning
+        }
+    )));
+    assert!(matches!(
+        s4_run.phase,
+        SessionPhase::Idle {
+            warm_agent: Some(ref a),
+            ..
+        } if a.reuse_policy == lody_kernel::WarmAgentReusePolicy::RetireAfterTurn
+    ));
+
+    // Still ineligible for reuse if a new turn arrives while native work is active.
+    let (_, next_actions) = step(
+        s4_run.clone(),
+        KernelEvent::SubmitInput {
+            invocation: human_turn("t2", "hi"),
+        },
+    );
+    assert!(next_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::RetireAgent { agent_instance_id } if agent_instance_id == "a_quarantined"
+    )));
+    assert!(
+        next_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::PrepareNewAgent { .. }))
+    );
+    assert!(
+        !next_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::ReuseWarmAgent { .. }))
+    );
+
+    // Once native work finishes cleanly, the agent retires and completes the deferred work.
+    let (s5_run, idle_actions) = step(
+        s4_run,
+        KernelEvent::AgentNativeActivityUpdated {
+            generation: gen_run,
+            activity: NativeSessionActivity::Idle,
+        },
+    );
+    assert!(idle_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::CompleteNativeBackgroundWork {
+            turn_id,
+            interrupted: false
+        } if turn_id == "t1"
+    )));
+    assert!(idle_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::RetireAgent { agent_instance_id } if agent_instance_id == "a_quarantined"
+    )));
+    assert!(matches!(
+        s5_run.phase,
+        SessionPhase::Idle {
+            warm_agent: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn stale_acp_retry_guards_and_non_detaching_turn_failure() {
+    use KernelEvent::*;
+    let generation = Generation(1);
+    let invocation = human_turn("t1", "hi");
+    let agent = agent_handle("a1");
+    let mut state = SessionState::new("s", false, 0);
+    step(&mut state, SubmitInput { invocation });
+    step(&mut state, AgentPrepared { generation, agent });
+    let running = |s: &SessionState| match &s.phase {
+        SessionPhase::Running(r) => (
+            r.can_retry_stale_acp_before_events(false),
+            r.produced_visible_output,
+        ),
+        _ => panic!("expected running turn"),
+    };
+    assert_eq!(running(&state), (true, false));
+    let mut single = state.clone();
+    if let SessionPhase::Running(r) = &mut single.phase {
+        r.single_submission_only = true;
+    }
+    assert!(!running(&single).0);
+
+    let accepted = step(state.clone(), AgentPromptAccepted { generation }).0;
+    assert_eq!(running(&accepted), (false, false));
+    let invocation = human_turn("t2", "steer");
+    let mut steered = step(state.clone(), RequestSteer { invocation }).0;
+    let applied = SteerVerdictReceived {
+        generation,
+        outcome: SteerOutcome::Applied,
+    };
+    step(&mut steered, applied);
+    assert!(!running(&steered).0);
+
+    let code = "missing".into();
+    let (_, actions) = step(&mut state, AgentTurnFailed { generation, code });
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::DetachAgentBackgroundCleanup { .. }))
+    );
+    step(&mut state, SettlingCompleted { generation });
+    assert!(matches!(
+        state.phase,
+        SessionPhase::Idle {
+            warm_agent: Some(_),
+            ..
+        }
+    ));
 }

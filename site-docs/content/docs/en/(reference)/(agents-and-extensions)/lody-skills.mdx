@@ -1,6 +1,6 @@
 ---
 title: Lody Skills
-description: Install official Agent Skills from LodyAI/skills (lody and lody-cli) so external agents and bots—such as Grok Bot, Muse, Claude Code, or Codex—can understand Lody and dispatch or monitor tasks via the Lody CLI.
+description: "Install official Agent Skills from LodyAI/skills (lody and lody-cli) so external agents like Claude Code, Codex, or bots can dispatch Lody CLI tasks."
 ---
 
 # Lody Skills
@@ -114,10 +114,10 @@ lody session history <sessionId> --json
 </Steps>
 
 <Callout type="idea" title="Use Agent Roles for one-flag dispatching">
-Define reusable [Agent Roles](/docs/agent-roles) (for example `Reviewer`, `Frontend`, or `Release`) so external agents only need `--agent-role <name>` instead of juggling separate `--machine`, `--agent-config`, `--model`, and `--mode` flags on every dispatch.
+Define reusable [Agent Roles](/docs/agent-roles) (for example `Reviewer`, `Frontend`, or `Release`) so external agents only need `--agent-role <name>` instead of passing separate `--machine`, `--agent-config`, `--model`, and `--mode` flags on every dispatch.
 </Callout>
 
-## Built-in Safety & Reliability Guardrails
+## Safety defaults
 
 Installing `lody-cli` avoids the most common failure modes when an external agent tries to guess CLI flags on its own:
 

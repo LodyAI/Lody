@@ -4,6 +4,7 @@ import { useRef, useState } from 'react';
 import { Clock, ChevronLeft, ChevronRight, Paperclip, Plug, Plus, Settings2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import {
   describeMcpConnection,
   describeMcpServer,
@@ -89,7 +90,7 @@ const styles = stylex.create({
   itemMobile: {
     gap: 'calc(var(--spacing) * 2.5)',
     paddingBlock: 'calc(var(--spacing) * 2.5)',
-    fontSize: '15px',
+    fontSize: text.calloutSize,
   },
   back: { fontWeight: 'var(--font-weight-medium)' },
   content: { width: 'max-content' },
@@ -135,7 +136,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
-  rowNameMobile: { fontSize: '15px' },
+  rowNameMobile: { fontSize: text.calloutSize },
   rowDetail: {
     overflow: 'hidden',
     display: '-webkit-box',
@@ -158,7 +159,7 @@ const styles = stylex.create({
     paddingInline: themeSpace[2.5],
     paddingBottom: themeSpace[1.5],
     paddingTop: themeSpace[1.5],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: '1.375',
     color: themeColors.mutedForeground,
   },

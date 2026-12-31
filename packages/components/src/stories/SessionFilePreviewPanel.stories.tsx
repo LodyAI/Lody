@@ -235,6 +235,7 @@ export const MobileTextAttachment: Story = {
 const sidePanel = (args: React.ComponentProps<typeof SessionFilePreviewPanel>) => (
   <div {...stylex.props(storyStyles.pane)}>
     <SessionSidePanelTabBar
+      scopeKey={`story-file-preview:${args.file.fileId}`}
       tabs={[
         {
           id: `attachment:${args.file.fileId}`,

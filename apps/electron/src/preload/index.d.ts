@@ -63,6 +63,10 @@ type LodyIpcBridge = {
 declare global {
   interface Window extends BetterAuthElectronBridges {
     __LODY_ELECTRON__?: true
+    /** Local workspaces open next to cloud ones (cloud desktop build on the Rust engine). */
+    __LODY_LOCAL_WORKSPACES__?: true
+    /** Electron main held a stored cloud auth session when this window started. */
+    __LODY_DESKTOP_SIGNED_IN__?: true
     __LODY_PLATFORM__?: LodyPlatformInfo
     __LODY_WEB_UTILS__?: { getPathForFile: (file: File) => string }
     __LODY_APP_INFO__?: LodyNativeAppInfo

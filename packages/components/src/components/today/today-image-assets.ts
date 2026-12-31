@@ -352,7 +352,9 @@ export async function storeTodayImage(
       bytes,
       encrypted: env.encrypted,
       signal: options.signal,
-      ...(onProgress ? { onProgress: (sent: number, total: number) => onProgress(sent / total) } : {}),
+      ...(onProgress
+        ? { onProgress: (sent: number, total: number) => onProgress(sent / total) }
+        : {}),
     });
     ref = {
       assetId,

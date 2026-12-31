@@ -13,6 +13,7 @@ import {
 import type { ChatStreamItem } from '@/components/ai-gui/view';
 import type { TurnIndexRow } from '@/lib/conversation-view';
 import { extractBubbleLinkedSessionIds } from './bot-action-engine';
+import type { BotTaskBoardRow } from './bot-task-board-model';
 
 export const BOT_THREAD_PANEL_TAB_PREFIX = 'bot-thread:';
 
@@ -359,4 +360,31 @@ export function collectThreadLinkedSessionIds(
   }
 
   return ids;
+}
+
+export type ThreadLinkedTaskEntry = {
+  readonly key: string;
+  readonly sessionId: SessionId;
+  readonly task: BotTaskBoardRow | undefined;
+};
+
+/**
+ * Collapses linked child session IDs from a thread into one header entry per
+ * logical WorkItem so multi-session WorkItems never duplicate task chips or
+ * pull request badges in the thread header.
+ */
+export function dedupeThreadLinkedTasks(
+  linkedSessionIds: readonly SessionId[],
+  tasks: ReadonlyMap<string, BotTaskBoardRow>
+): ThreadLinkedTaskEntry[] {
+  const entries: ThreadLinkedTaskEntry[] = [];
+  const seenKeys = new Set<string>();
+  for (const sessionId of linkedSessionIds) {
+    const task = tasks.get(sessionId);
+    const key = task?.workItemId || sessionId;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    entries.push({ key, sessionId, task });
+  }
+  return entries;
 }

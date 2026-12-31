@@ -6,7 +6,7 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use loro_e2ee_core::{
-    content::{ContentPurpose, MAX_CONTENT_BYTES},
+    content::ContentPurpose,
     kdf::hkdf_sha256,
     pq_sig::device_verify,
     protocol::ledger::{DeviceKind, LedgerView},
@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 
 #[path = "private_delivery.rs"]
 mod delivery;
+#[path = "private_frame.rs"]
+mod frame;
 #[path = "private_policy.rs"]
 mod policy;
 pub use delivery::Personal;
@@ -329,9 +331,6 @@ impl Keyring {
         workspace: &[u8; 32],
         plain: &[u8],
     ) -> Result<Vec<u8>> {
-        if plain.len() > MAX_CONTENT_BYTES - OVERHEAD {
-            return Err(PrivateError::Context);
-        }
         let mut nonce = [0u8; 24];
         getrandom::fill(&mut nonce).map_err(|_| PrivateError::Unavailable)?;
         self.seal_with_nonce(scope, workspace, plain, nonce)
@@ -364,7 +363,7 @@ impl Keyring {
         workspace: &[u8; 32],
         frame: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>> {
-        if !(OVERHEAD..=MAX_CONTENT_BYTES).contains(&frame.len()) || !frame.starts_with(b"LPS1") {
+        if frame.len() < OVERHEAD || !frame.starts_with(b"LPS1") {
             return Err(PrivateError::Context);
         }
         let id = (

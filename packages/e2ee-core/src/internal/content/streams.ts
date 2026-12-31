@@ -22,7 +22,6 @@ import type { DeviceKeySigner } from '../crypto/device-signer';
 import {
   CONTENT_OVERHEAD_BYTES,
   encodeSnapshotContinuationOffset,
-  MAX_CONTENT_BYTES,
   copyContentAdditionalData,
   inspectContentFrame,
   type ContentPurpose,
@@ -357,11 +356,8 @@ export function makeStreamsUpdateBinding(input: {
         lease(
           Effect.gen(function* () {
             const selected = yield* Effect.fromResult(context(request.context));
-            if (
-              !(request.plaintext instanceof Uint8Array) ||
-              request.plaintext.byteLength > MAX_CONTENT_BYTES - extra
-            )
-              return yield* error('content-too-large');
+            if (!(request.plaintext instanceof Uint8Array))
+              return yield* error('invalid-content-plaintext');
             const header = selected.header;
             const binding = yield* Effect.fromResult(
               Result.try({
@@ -442,7 +438,6 @@ function captureStreamsUpdateBatch(input: {
       device = input.device;
     if (
       !(candidate instanceof Uint8Array) ||
-      candidate.length > MAX_CONTENT_BYTES ||
       !candidate.length ||
       !['loro', 'flock', 'roost'].includes(model)
     )
@@ -507,7 +502,7 @@ type SnapshotAdmission = Omit<StreamsAdmission, 'body' | 'model'> & {
 };
 function captureStreamsSnapshot(input: SnapshotAdmission) {
   return Result.gen(function* () {
-    if (!(input.body instanceof Uint8Array) || input.body.length > MAX_CONTENT_BYTES)
+    if (!(input.body instanceof Uint8Array))
       return yield* Result.fail(error('invalid-streams-snapshot'));
     const body = new Uint8Array(input.body);
     if (

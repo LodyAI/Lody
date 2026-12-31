@@ -1,16 +1,16 @@
-import { CliType, SUPPORTED_CLI_TYPES } from '@lody/shared';
+import { DEFAULT_BUILTIN_AGENT_TYPES, type DefaultBuiltinAgentType } from '@lody/shared';
 
-export type CliAvailability = Record<CliType, string | false>;
+export type CliAvailability = Record<DefaultBuiltinAgentType, string | false>;
 
 export type ResolveCliTypesSelectionParams = {
-  requestedCliTypes?: CliType[];
+  requestedCliTypes?: DefaultBuiltinAgentType[];
   availability: CliAvailability;
 };
 
 export function resolveCliTypesSelection(params: ResolveCliTypesSelectionParams): {
-  configuredCliTypes: CliType[];
-  cliTypes: CliType[];
-  missing: CliType[];
+  configuredCliTypes: DefaultBuiltinAgentType[];
+  cliTypes: DefaultBuiltinAgentType[];
+  missing: DefaultBuiltinAgentType[];
   invalid: string[];
   isDefaultSelection: boolean;
 } {
@@ -19,7 +19,7 @@ export function resolveCliTypesSelection(params: ResolveCliTypesSelectionParams)
   const invalid = hasRequestedCliTypes
     ? requestedCliTypes.filter((type) => !isSupportedCliType(type))
     : [];
-  const configuredCliTypes: CliType[] = hasRequestedCliTypes
+  const configuredCliTypes: DefaultBuiltinAgentType[] = hasRequestedCliTypes
     ? requestedCliTypes.filter(isSupportedCliType)
     : getDefaultCliTypes(params.availability);
   const missing = configuredCliTypes.filter((type) => !params.availability[type]);
@@ -33,11 +33,11 @@ export function resolveCliTypesSelection(params: ResolveCliTypesSelectionParams)
   };
 }
 
-function getDefaultCliTypes(availability: CliAvailability): CliType[] {
-  const installedCliTypes = SUPPORTED_CLI_TYPES.filter((type) => !!availability[type]);
+function getDefaultCliTypes(availability: CliAvailability): DefaultBuiltinAgentType[] {
+  const installedCliTypes = DEFAULT_BUILTIN_AGENT_TYPES.filter((type) => !!availability[type]);
   return installedCliTypes;
 }
 
-function isSupportedCliType(value: string): value is CliType {
-  return SUPPORTED_CLI_TYPES.includes(value as CliType);
+function isSupportedCliType(value: string): value is DefaultBuiltinAgentType {
+  return (DEFAULT_BUILTIN_AGENT_TYPES as readonly string[]).includes(value);
 }

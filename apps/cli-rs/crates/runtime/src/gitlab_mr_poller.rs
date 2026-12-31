@@ -8,8 +8,8 @@
 use crate::DaemonRuntime;
 use crate::app_service::git_hosts::store::GitHostStore;
 use crate::app_service::git_hosts::types::{
-    GitHostAuthMode, GitHostKind, GitHostTlsConfig, GitLabInstanceConfig,
-    normalize_git_host_base_url,
+    DEFAULT_GITLAB_BASE_URL, GitHostAuthMode, GitHostKind, GitHostTlsConfig, GitLabInstanceConfig,
+    derive_git_host_instance_id, normalize_git_host_base_url,
 };
 use crate::pr_poller_runner::{
     PrPollPassSummary, PullRequestLiveSignals, inherit_parent_pull_requests,
@@ -24,8 +24,8 @@ use lody_kernel::{
     try_consume_scope_token,
 };
 use lody_ports::{
-    AutomationReceiptState, AutomationWorkspaceScope, GithubPollError, MachinePrPollSessionMeta,
-    PrPollerScopeBucket, SessionRunStatus,
+    AutomationReceiptState, AutomationWorkspaceScope, GithubMergeQueueFailure, GithubPollError,
+    MachinePrPollSessionMeta, PrPollerScopeBucket, SessionRunStatus,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -98,8 +98,10 @@ pub struct GitLabMrObservation {
     pub head_repository: Option<String>,
     pub updated_at_ms: i64,
     pub ci_state: Option<String>,
+    pub head_ci_state: Option<String>,
     pub merge_state: Option<String>,
     pub queued_for_merge: bool,
+    pub merge_queue_failure: Option<GithubMergeQueueFailure>,
 }
 
 #[derive(Debug, Clone)]
@@ -1196,10 +1198,23 @@ pub(crate) fn resolve_gitlab_instance(
     entries: &[GitLabInstanceConfig],
 ) -> Option<GitLabInstanceConfig> {
     let normalized = normalize_git_host_base_url(base_url)?;
-    entries
+    if let Some(inst) = entries
         .iter()
         .find(|inst| inst.base_url.eq_ignore_ascii_case(&normalized))
-        .cloned()
+    {
+        return Some(inst.clone());
+    }
+    let id = derive_git_host_instance_id(GitHostKind::Gitlab, &normalized)?;
+    Some(GitLabInstanceConfig {
+        id,
+        kind: GitHostKind::Gitlab,
+        display_name: (normalized == DEFAULT_GITLAB_BASE_URL).then(|| "GitLab".to_owned()),
+        base_url: normalized,
+        ssh_hosts: None,
+        auth_mode: GitHostAuthMode::Auto,
+        env_var: None,
+        tls: None,
+    })
 }
 
 fn build_mr_graphql_fields(omit: &HashSet<String>) -> String {
@@ -1481,6 +1496,34 @@ fn is_merged_results_or_train_pipeline(event_type: Option<&str>, ref_name: Optio
     false
 }
 
+fn is_merge_train_pipeline(event_type: Option<&str>, ref_name: Option<&str>) -> bool {
+    if let Some(ev) = event_type
+        && ev.trim().eq_ignore_ascii_case("merge_train")
+    {
+        return true;
+    }
+    if let Some(r) = ref_name {
+        let trimmed = r.trim().to_ascii_lowercase();
+        if let Some(rest) = trimmed.strip_prefix("refs/merge-requests/")
+            && let Some((num, suffix)) = rest.split_once('/')
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+            && suffix == "train"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_merge_error(raw: Option<&str>) -> Option<String> {
+    let collapsed = raw?.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(collapsed.chars().take(200).collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_mr_observation(
     iid: u64,
@@ -1493,9 +1536,10 @@ fn build_mr_observation(
     updated_at: &str,
     head_sha: Option<&str>,
     has_conflicts: Option<bool>,
-    auto_merge_enabled: bool,
+    auto_merge_enabled: Option<bool>,
     auto_merge_strategy: Option<&str>,
     merge_ongoing: bool,
+    merge_error: Option<&str>,
     merge_status: Option<&str>,
     detailed_merge_status: Option<&str>,
     pipeline_status: Option<&str>,
@@ -1557,22 +1601,59 @@ fn build_mr_observation(
     {
         merge_state = Some("b");
     }
+    let base_ci_state = ci_state;
+    let train_pipeline = is_merge_train_pipeline(pipeline_event_type, pipeline_ref);
+    let normalized_merge_error = normalize_merge_error(merge_error);
+    let mut merge_queue_failure = None;
+    if !is_terminal {
+        if normalized_merge_error
+            .as_deref()
+            .is_some_and(|msg| msg.to_ascii_lowercase().contains("conflict"))
+        {
+            merge_state = Some("d");
+        } else if (!pipeline_stale && ci_state == Some("f") && train_pipeline)
+            || (normalized_merge_error.is_some() && !matches!(merge_state, Some("d" | "b")))
+        {
+            ci_state = Some("f");
+            let commit_sha = (train_pipeline)
+                .then_some(pipeline_sha_trimmed)
+                .flatten()
+                .map(ToOwned::to_owned);
+            merge_queue_failure = Some(GithubMergeQueueFailure {
+                commit_sha,
+                reason: normalized_merge_error.clone(),
+            });
+        }
+    }
     let strategy_norm = auto_merge_strategy
         .map(str::trim)
         .unwrap_or("")
         .to_ascii_lowercase();
+    let is_merge_train_strategy =
+        strategy_norm == "merge_train" || strategy_norm.contains("merge_train");
     let queued_for_merge = status == "open"
         && (is_locked
             || merge_ongoing
-            || strategy_norm == "merge_train"
-            || (auto_merge_enabled
+            || ((auto_merge_enabled == Some(true)
+                || (is_merge_train_strategy && auto_merge_enabled != Some(false)))
                 && ci_state != Some("f")
-                && !matches!(merge_state, Some("d" | "b" | "h"))));
+                && !matches!(merge_state, Some("d" | "b" | "h"))
+                && normalized_merge_error.is_none()));
     let canonical_state = match status {
         "merged" => "merged",
         "closed" => "closed",
         _ => "open",
     };
+    let head_ci_state = merge_queue_failure
+        .is_some()
+        .then(|| {
+            if train_pipeline {
+                Some("p".to_owned())
+            } else {
+                base_ci_state.map(str::to_owned)
+            }
+        })
+        .flatten();
     Some(GitLabMrObservation {
         iid,
         url: url.to_owned(),
@@ -1585,8 +1666,10 @@ fn build_mr_observation(
         head_repository,
         updated_at_ms,
         ci_state: ci_state.map(str::to_owned),
+        head_ci_state,
         merge_state: merge_state.map(str::to_owned),
         queued_for_merge,
+        merge_queue_failure,
     })
 }
 
@@ -1612,13 +1695,12 @@ pub fn parse_graphql_mr_node(node: &Value) -> Option<GitLabMrObservation> {
         node.get("updatedAt").and_then(Value::as_str)?,
         node.get("diffHeadSha").and_then(Value::as_str),
         node.get("conflicts").and_then(Value::as_bool),
-        node.get("autoMergeEnabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        node.get("autoMergeEnabled").and_then(Value::as_bool),
         node.get("autoMergeStrategy").and_then(Value::as_str),
         node.get("mergeOngoing")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        node.get("mergeError").and_then(Value::as_str),
         node.get("mergeStatus").and_then(Value::as_str),
         node.get("detailedMergeStatus").and_then(Value::as_str),
         pipeline
@@ -1634,14 +1716,15 @@ pub fn parse_graphql_mr_node(node: &Value) -> Option<GitLabMrObservation> {
 
 pub fn parse_rest_mr_item(item: &Value) -> Option<GitLabMrObservation> {
     let pipeline = item.get("head_pipeline");
-    let auto_merge = item
-        .get("auto_merge_enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || item
-            .get("merge_when_pipeline_succeeds")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    let auto_merge = match (
+        item.get("auto_merge_enabled").and_then(Value::as_bool),
+        item.get("merge_when_pipeline_succeeds")
+            .and_then(Value::as_bool),
+    ) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    };
     build_mr_observation(
         value_to_iid(item.get("iid"))?,
         item.get("web_url").and_then(Value::as_str)?,
@@ -1658,6 +1741,7 @@ pub fn parse_rest_mr_item(item: &Value) -> Option<GitLabMrObservation> {
         auto_merge,
         None,
         false,
+        item.get("merge_error").and_then(Value::as_str),
         item.get("merge_status").and_then(Value::as_str),
         item.get("detailed_merge_status").and_then(Value::as_str),
         pipeline
@@ -1756,9 +1840,6 @@ pub async fn collect_workspace_gitlab_mr_poll_targets(
     workspace_id: &WorkspaceId,
 ) -> Vec<GitLabMrTargetSpec> {
     let instances = known_gitlab_instances(runtime);
-    if instances.is_empty() {
-        return Vec::new();
-    }
     let auto_scope = AutomationWorkspaceScope {
         machine_id: runtime.deps.machine_id.clone(),
         workspace_id: workspace_id.clone(),
@@ -1936,10 +2017,23 @@ pub async fn poll_gitlab_targets(
         return Ok(PrPollPassSummary::default());
     };
     let store = Arc::new(GitHostStore::new(data_dir, Arc::clone(&runtime.deps.clock)));
-    let instances: HashMap<String, GitLabInstanceConfig> = store
+    poll_gitlab_targets_with_store(runtime, store, targets, now_ms).await
+}
+
+async fn poll_gitlab_targets_with_store(
+    runtime: &DaemonRuntime,
+    store: Arc<GitHostStore>,
+    targets: &[GitLabMrTargetSpec],
+    now_ms: i64,
+) -> PortResult<PrPollPassSummary> {
+    let stored_instances: Vec<GitLabInstanceConfig> = store
         .list_entries(false)
         .into_iter()
-        .map(|e| (e.config.id.clone(), e.config))
+        .map(|e| e.config)
+        .collect();
+    let instances: HashMap<String, GitLabInstanceConfig> = stored_instances
+        .iter()
+        .map(|c| (c.id.clone(), c.clone()))
         .collect();
 
     let mut by_host: BTreeMap<String, Vec<GitLabMrTargetSpec>> = BTreeMap::new();
@@ -1954,7 +2048,12 @@ pub async fn poll_gitlab_targets(
         .map(|(instance_id, host_targets)| {
             let rt = runtime.clone();
             let store = Arc::clone(&store);
-            let instance = instances.get(&instance_id).cloned();
+            let instance = instances.get(&instance_id).cloned().or_else(|| {
+                host_targets
+                    .first()
+                    .and_then(|spec| resolve_gitlab_instance(&spec.base_url, &stored_instances))
+                    .filter(|inst| inst.id == instance_id)
+            });
             async move {
                 let Some(instance) = instance else {
                     return PrPollPassSummary::default();
@@ -2214,44 +2313,8 @@ async fn poll_gitlab_host(
                 spec.base_url, spec.repo_path, obs.iid
             );
             let mr_key = canonical_url.to_ascii_lowercase();
-            let checks = PrCheckStatus::from_compact_ci_state(obs.ci_state.as_deref()).as_str();
-            let mergeability = PrMergeability::from_compact_merge_state(
-                obs.queued_for_merge,
-                obs.merge_state.as_deref(),
-            )
-            .as_str();
-            let mut data = serde_json::Map::new();
-            data.insert("provider".to_owned(), json!("gitlab"));
-            data.insert("url".to_owned(), json!(obs.url));
-            data.insert("prUrl".to_owned(), json!(obs.url));
-            data.insert("repository".to_owned(), json!(spec.repo_path));
-            data.insert("repoFullName".to_owned(), json!(spec.repo_path));
-            data.insert("prNumber".to_owned(), json!(obs.iid));
-            data.insert("state".to_owned(), json!(obs.state));
-            data.insert("status".to_owned(), json!(obs.status));
-            data.insert("draft".to_owned(), json!(obs.draft));
-            data.insert("merged".to_owned(), json!(obs.merged));
-            data.insert("headSha".to_owned(), json!(obs.head_sha));
-            data.insert("branch".to_owned(), json!(obs.head_ref_name));
-            data.insert("headRepository".to_owned(), json!(obs.head_repository));
-            data.insert("updatedAt".to_owned(), json!(obs.updated_at_ms));
-            data.insert("providerUpdatedAt".to_owned(), json!(obs.updated_at_ms));
-            data.insert("checks".to_owned(), json!(checks));
-            data.insert("mergeability".to_owned(), json!(mergeability));
-            if let Some(ref ci) = obs.ci_state {
-                data.insert("ciState".to_owned(), json!(ci));
-            }
-            if let Some(ref ms) = obs.merge_state {
-                data.insert("mergeState".to_owned(), json!(ms));
-            }
-            if obs.queued_for_merge {
-                data.insert("queuedForMerge".to_owned(), json!(true));
-            }
-            let cp = json!({
-                "revision": format!("{}:{}:{}:{}:{}:{}", obs.status, obs.merged, obs.head_sha, obs.updated_at_ms, checks, mergeability),
-                "observedAt": now_ms,
-                "data": Value::Object(data),
-            });
+            let cp = build_gitlab_pr_checkpoint(&spec.repo_path, &obs, now_ms);
+            let checks_none = cp.pointer("/data/checks").and_then(Value::as_str) == Some("none");
             let auto_scope = AutomationWorkspaceScope {
                 machine_id: runtime.deps.machine_id.clone(),
                 workspace_id: spec.workspace_id.clone(),
@@ -2349,10 +2412,30 @@ async fn poll_gitlab_host(
                                 && r.state == AutomationReceiptState::Waiting
                                 && r.evidence.as_ref().is_some_and(|ev| !ev.is_empty())
                         });
+                let delivery_wake = checks_none
+                    && deps_w
+                        .automation_store
+                        .list_enabled_policy_rules(&auto_scope, "auto-deliver")
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|rule| {
+                            rule.pointer("/scope/sessionId")
+                                .and_then(Value::as_str)
+                                .is_some_and(|sid| {
+                                    spec_c
+                                        .checkpoint_session_ids
+                                        .iter()
+                                        .any(|target| target.0 == sid)
+                                })
+                        });
                 deps_w
                     .pr_poller_store
                     .write_target_last_success(&tk, now_ms)?;
-                Ok(changed_any || invalidated_any || meta_updated || has_waiting_receipt)
+                Ok(changed_any
+                    || invalidated_any
+                    || meta_updated
+                    || has_waiting_receipt
+                    || delivery_wake)
             })
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
@@ -2366,6 +2449,73 @@ async fn poll_gitlab_host(
         }
     }
     Ok(summary)
+}
+
+pub(crate) fn build_gitlab_pr_checkpoint(
+    repo_path: &str,
+    obs: &GitLabMrObservation,
+    now_ms: i64,
+) -> Value {
+    let checks = if obs.merge_queue_failure.is_some() {
+        PrCheckStatus::Failed
+    } else {
+        PrCheckStatus::from_compact_ci_state(obs.ci_state.as_deref())
+    }
+    .as_str();
+    let mergeability =
+        PrMergeability::from_compact_merge_state(obs.queued_for_merge, obs.merge_state.as_deref())
+            .as_str();
+    let mq_rev = match obs.merge_queue_failure.as_ref() {
+        Some(mq) => match mq.reason.as_deref().filter(|s| !s.is_empty()) {
+            Some(reason) => format!(
+                ":mqfail:{}:{reason}",
+                mq.commit_sha.as_deref().unwrap_or("")
+            ),
+            None => format!(":mqfail:{}", mq.commit_sha.as_deref().unwrap_or("")),
+        },
+        None => String::new(),
+    };
+    let mut data = serde_json::Map::new();
+    data.insert("provider".to_owned(), json!("gitlab"));
+    data.insert("url".to_owned(), json!(obs.url));
+    data.insert("prUrl".to_owned(), json!(obs.url));
+    data.insert("repository".to_owned(), json!(repo_path));
+    data.insert("repoFullName".to_owned(), json!(repo_path));
+    data.insert("prNumber".to_owned(), json!(obs.iid));
+    data.insert("state".to_owned(), json!(obs.state));
+    data.insert("status".to_owned(), json!(obs.status));
+    data.insert("draft".to_owned(), json!(obs.draft));
+    data.insert("merged".to_owned(), json!(obs.merged));
+    data.insert("headSha".to_owned(), json!(obs.head_sha));
+    data.insert("branch".to_owned(), json!(obs.head_ref_name));
+    data.insert("headRepository".to_owned(), json!(obs.head_repository));
+    data.insert("updatedAt".to_owned(), json!(obs.updated_at_ms));
+    data.insert("providerUpdatedAt".to_owned(), json!(obs.updated_at_ms));
+    data.insert("checks".to_owned(), json!(checks));
+    data.insert("mergeability".to_owned(), json!(mergeability));
+    if let Some(ref ci) = obs.ci_state {
+        data.insert("ciState".to_owned(), json!(ci));
+    }
+    if let Some(ref ms) = obs.merge_state {
+        data.insert("mergeState".to_owned(), json!(ms));
+    }
+    if obs.queued_for_merge {
+        data.insert("queuedForMerge".to_owned(), json!(true));
+    }
+    if let Some(ref mq) = obs.merge_queue_failure
+        && let Ok(val) = serde_json::to_value(mq)
+    {
+        data.insert("mergeQueueFailure".to_owned(), val);
+        data.insert(
+            "headChecks".to_owned(),
+            json!(PrCheckStatus::from_compact_ci_state(obs.head_ci_state.as_deref()).as_str()),
+        );
+    }
+    json!({
+        "revision": format!("{}:{}:{}:{}:{}:{}{}", obs.status, obs.merged, obs.head_sha, obs.updated_at_ms, checks, mergeability, mq_rev),
+        "observedAt": now_ms,
+        "data": Value::Object(data),
+    })
 }
 
 #[cfg(test)]

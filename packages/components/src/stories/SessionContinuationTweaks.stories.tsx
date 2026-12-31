@@ -51,6 +51,20 @@ const meta = {
       compactWhenIdle: false,
       autoDeliver: false,
     },
+    compactWhenIdleOptions: null,
+    compactDetection: {
+      nativeCompact: 'supported',
+      context: { used: 42_000, size: 200_000 },
+      promptCache: {
+        retention: 'short',
+        ttlMs: 300_000,
+        warm: true,
+        lastSettledAtUnixMs: 1_790_000_000_000,
+        expiresAtUnixMs: 1_790_000_300_000,
+        compactedSince: false,
+        observedAt: 1_790_000_000_000,
+      },
+    },
     onChange: fn(),
   },
   render: (args) => <StatefulTweaks {...args} />,
@@ -60,6 +74,37 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Default: Story = {};
+
+export const CompactEnabled: Story = {
+  args: {
+    value: {
+      recoverCapacity: false,
+      archiveAfterMerge: true,
+      compactWhenIdle: true,
+      autoDeliver: false,
+    },
+    compactWhenIdleOptions: {
+      contextTokens: 160_000,
+      cacheTtlMs: 300_000,
+      leadTimeMs: 60_000,
+    },
+  },
+};
+
+export const CompactUnavailable: Story = {
+  args: {
+    compactDetection: {
+      nativeCompact: 'unavailable',
+      context: { used: 42_000, size: 200_000 },
+      promptCache: {
+        retention: 'short',
+        ttlMs: 300_000,
+        warm: true,
+        compactedSince: false,
+      },
+    },
+  },
+};
 
 export const QuotaUnavailable: Story = {
   args: {

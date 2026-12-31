@@ -1,4 +1,5 @@
 import {
+  botWatchdogTurnId,
   getServerNow,
   getSessionRoomId,
   isBotBackgroundContextSession,
@@ -32,11 +33,7 @@ import type { LodyOperationCoordinator } from '@/orchestration/operation-coordin
 import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import {
-  readBotWorkItemsForSession,
-  readMergedBotWorkItems,
-  resolveSessionBotIdFromRepo,
-} from './bot-catalog';
+import { isBotRuntimeAgentAllowed, readBotCoordinatorWorkContext } from './bot-catalog';
 
 interface BotTurnPromptHeaders {
   readonly replyContextHeader?: string;
@@ -78,8 +75,8 @@ export class BotRuntimeService {
         (await listAliveSessionMetas(deps.workspaceDocument)).map((row) => row.meta),
       readSessionMeta: (sessionId) =>
         getAliveDocMeta<SessionMeta>(deps.workspaceDocument, getSessionRoomId(sessionId)),
-      readBotWorkItems: (coordinatorSessionId) =>
-        readBotWorkItemsForSession(deps.workspaceDocument, deps.workspaceId, coordinatorSessionId),
+      readCoordinatorWorkContext: (coordinator) =>
+        readBotCoordinatorWorkContext(deps.workspaceDocument, deps.workspaceId, coordinator),
       hasLocalActiveTurn: deps.hasLocalActiveTurn,
       readMachinePresence: async (targetMachineId) =>
         classifyMachinePresence(
@@ -116,15 +113,23 @@ export class BotRuntimeService {
         return buildChildTurnWatchdogSnapshot(assistantTurn, meta);
       },
       dispatchWake: async ({ coordinator, payload, prompt }) => {
-        if (!coordinator.cliType || !coordinator.agentType || !coordinator.userId) return;
+        if (
+          !coordinator.cliType ||
+          !coordinator.agentType ||
+          !coordinator.userId ||
+          !isBotRuntimeAgentAllowed(coordinator)
+        ) {
+          return;
+        }
         await enqueueBotSessionTurn({
           manager: deps.workspaceDocument,
+          workspaceId: deps.workspaceId,
           sessionId: coordinator.id,
           machineId: deps.machineId,
           meta: coordinator,
           userId: coordinator.userId,
           prompt,
-          operationId: `watchdog:${payload.childSessionId}:${payload.userTurnId}:${payload.reason}`,
+          operationId: botWatchdogTurnId(payload),
           now: getServerNow(),
           enqueueSessionCheck: deps.enqueueSessionCheck,
         });
@@ -254,8 +259,6 @@ export class BotRuntimeService {
         requesterUserId: args.requesterUserId,
         inputBlocks: args.inputBlocks,
         authoredInputBlocks: args.authoredInputBlocks,
-        listSessionMetas: async () =>
-          (await listAliveSessionMetas(this.deps.workspaceDocument)).map((entry) => entry.meta),
         resolveUserDisplayName: this.deps.resolveUserDisplayName,
       });
     } catch (error) {
@@ -314,26 +317,18 @@ export class BotRuntimeService {
       }
       const cursorStore = this.deps.operationCoordinator.getBotCursorStore();
       if (!cursorStore) return undefined;
-      const [sessionDoc, aliveSessions, coordinatorBotId] = await Promise.all([
-        this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId),
+      const [aliveSessions, coordinatorContext] = await Promise.all([
         listAliveSessionMetas(this.deps.workspaceDocument),
-        resolveSessionBotIdFromRepo(this.deps.workspaceDocument.repo, workspaceId, ownMeta),
+        readBotCoordinatorWorkContext(this.deps.workspaceDocument, workspaceId, ownMeta),
       ]);
-      const docState = await sessionDoc.getDocState();
-      const mergedWorkItems = await readMergedBotWorkItems({
-        repo: this.deps.workspaceDocument.repo,
-        workspaceId,
-        meta: ownMeta,
-        sessionWorkItems: docState?.workItems,
-      });
       return await resolveBotProjectFactsDelta({
         workspaceId,
         coordinatorSessionId: sessionId,
-        coordinatorBotId,
-        coordinatorUserId: ownMeta.userId,
+        coordinatorBotId: coordinatorContext.botId,
+        childScope: coordinatorContext.childScope,
         userTurnId,
         allSessionMetas: aliveSessions.map((entry) => entry.meta),
-        rawWorkItems: mergedWorkItems,
+        rawWorkItems: coordinatorContext.workItems,
         cursorStore,
         readChildTail: async (childSessionId, previousLatestUserMsgId) => {
           const childMeta = await this.readAliveSessionMeta(childSessionId);

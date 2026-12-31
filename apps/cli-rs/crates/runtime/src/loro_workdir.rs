@@ -201,28 +201,31 @@ pub(crate) fn github_checkout_environment(
     )
 }
 
+pub(crate) struct GithubWorktreeRequest<'a> {
+    pub(crate) session: SessionId,
+    pub(crate) repo: &'a str,
+    pub(crate) branch: Option<&'a str>,
+    pub(crate) restore: Option<&'a str>,
+    pub(crate) credential: Option<lody_ports::backend::GithubReadCredential>,
+    pub(crate) local_fork_source: Option<&'a str>,
+    pub(crate) new_branch: Option<&'a str>,
+}
+
 /// Admission is checked on the execution machine before the first fetch.
 /// Both read-only lookups and resuming a checkout must work without GitHub.
 pub(crate) async fn prepare_github_worktree(
     port: Arc<dyn lody_ports::WorktreePort>,
-    session: SessionId,
-    repo: &str,
-    branch: Option<&str>,
-    restore: Option<&str>,
-    credential: Option<lody_ports::backend::GithubReadCredential>,
+    req: GithubWorktreeRequest<'_>,
 ) -> PortResult<WorktreeLease> {
-    prepare_github_worktree_with_fork(port, session, repo, branch, restore, credential, None).await
-}
-
-pub(crate) async fn prepare_github_worktree_with_fork(
-    port: Arc<dyn lody_ports::WorktreePort>,
-    session: SessionId,
-    repo: &str,
-    branch: Option<&str>,
-    restore: Option<&str>,
-    credential: Option<lody_ports::backend::GithubReadCredential>,
-    local_fork_source: Option<&str>,
-) -> PortResult<WorktreeLease> {
+    let GithubWorktreeRequest {
+        session,
+        repo,
+        branch,
+        restore,
+        credential,
+        local_fork_source,
+        new_branch,
+    } = req;
     let id = LocalProjectId(github_cache_key(repo)?);
     if let Some(c) = &credential
         && !c.repository.eq_ignore_ascii_case(repo)
@@ -246,8 +249,16 @@ pub(crate) async fn prepare_github_worktree_with_fork(
     let base = branch.filter(|b| *b != "HEAD").map(str::to_owned);
     let saved = restore.map(str::to_owned);
     let fork_source = local_fork_source.map(str::to_owned);
+    let validated_new = new_branch
+        .map(lody_ports::GitBranchName::parse)
+        .transpose()?;
     let repo_owned = repo.to_ascii_lowercase();
     tokio::task::spawn_blocking(move || {
+        let mode = lody_ports::WorktreeBranchMode::from_parts(
+            base.as_deref(),
+            saved.as_deref(),
+            validated_new.as_ref(),
+        );
         if let Some(c) = credential {
             let repository = c.repository.to_ascii_lowercase();
             let environment = github_checkout_environment(&c);
@@ -256,12 +267,7 @@ pub(crate) async fn prepare_github_worktree_with_fork(
                 environment,
                 local_fork_source: fork_source,
             };
-            return port.checkout_private_github(
-                checkout,
-                &session,
-                base.as_deref(),
-                saved.as_deref(),
-            );
+            return port.checkout_private_github(checkout, &session, mode);
         }
         if fork_source.is_some() {
             let checkout = lody_ports::execution::GithubCheckout {
@@ -269,14 +275,9 @@ pub(crate) async fn prepare_github_worktree_with_fork(
                 environment: lody_env::github_isolated_env(),
                 local_fork_source: fork_source,
             };
-            return port.checkout_private_github(
-                checkout,
-                &session,
-                base.as_deref(),
-                saved.as_deref(),
-            );
+            return port.checkout_private_github(checkout, &session, mode);
         }
-        port.acquire_or_restore_worktree(&id, &bare, &session, base.as_deref(), saved.as_deref())
+        port.acquire_worktree_with_mode(&id, &bare, &session, mode)
     })
     .await
     .map_err(|_| {
@@ -445,11 +446,56 @@ async fn resolve_loro_session_workdir_inner(
             ));
         }
         if !wants_worktree {
+            let mut persist_branch_name = None;
+            if create_worktree_if_missing
+                && meta.acp_session_id.is_none()
+                && meta.branch_name.is_none()
+            {
+                let validated_new = meta
+                    .project_new_branch
+                    .as_deref()
+                    .map(lody_ports::GitBranchName::parse)
+                    .transpose()?;
+                let base_c = meta.project_branch.clone();
+                if validated_new.is_some() || base_c.is_some() {
+                    let wt_port = Arc::clone(&deps.worktree);
+                    let root_c = project_root.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let target = if let Some(ref name) = validated_new {
+                            lody_ports::DirectCheckoutTarget::NewBranch {
+                                name,
+                                base: base_c.as_deref(),
+                            }
+                        } else {
+                            lody_ports::DirectCheckoutTarget::Existing(
+                                base_c.as_deref().unwrap_or_default(),
+                            )
+                        };
+                        wt_port.checkout_local_branch(&root_c, target)
+                    })
+                    .await
+                    .map_err(|err| {
+                        PortError::with_code(
+                            ErrorCode::WorkdirUnavailable,
+                            format!("Branch checkout task failed: {err}"),
+                        )
+                    })?;
+                    if !outcome.success {
+                        return Err(PortError::with_code(
+                            ErrorCode::WorkdirUnavailable,
+                            outcome
+                                .error
+                                .unwrap_or_else(|| "Failed to checkout branch".into()),
+                        ));
+                    }
+                    persist_branch_name = outcome.current_branch;
+                }
+            }
             return Ok(ResolvedLoroWorkdir {
                 cwd: project_root,
                 worktree_lease: None,
                 persist_is_worktree: false,
-                persist_branch_name: None,
+                persist_branch_name,
                 persist_base_branch: None,
                 gitlab_config_entries: Vec::new(),
                 session_worktree: None,
@@ -540,13 +586,21 @@ async fn resolve_loro_session_workdir_inner(
         let root_for_wt = project_root.clone();
         let sid_for_wt = sid.clone();
         let restore_branch_name = meta.branch_name.clone();
+        let validated_new = meta
+            .project_new_branch
+            .as_deref()
+            .map(lody_ports::GitBranchName::parse)
+            .transpose()?;
         let lease = tokio::task::spawn_blocking(move || {
-            wt_port.acquire_or_restore_worktree(
+            wt_port.acquire_worktree_with_mode(
                 &pid_for_wt,
                 &root_for_wt,
                 &sid_for_wt,
-                requested_base.as_deref(),
-                restore_branch_name.as_deref(),
+                lody_ports::WorktreeBranchMode::from_parts(
+                    requested_base.as_deref(),
+                    restore_branch_name.as_deref(),
+                    validated_new.as_ref(),
+                ),
             )
         })
         .await
@@ -584,13 +638,18 @@ async fn resolve_loro_session_workdir_inner(
             };
             let lease = prepare_github_worktree(
                 Arc::clone(&deps.worktree),
-                sid,
-                repo,
-                meta.project_branch
-                    .as_deref()
-                    .or(meta.base_branch.as_deref()),
-                meta.branch_name.as_deref(),
-                credential,
+                GithubWorktreeRequest {
+                    session: sid,
+                    repo,
+                    branch: meta
+                        .project_branch
+                        .as_deref()
+                        .or(meta.base_branch.as_deref()),
+                    restore: meta.branch_name.as_deref(),
+                    credential,
+                    local_fork_source: None,
+                    new_branch: meta.project_new_branch.as_deref(),
+                },
             )
             .await
             .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.message()))?;
@@ -661,9 +720,22 @@ async fn resolve_loro_session_workdir_inner(
                 .filter(|b| *b != "HEAD")
                 .map(str::to_owned);
             let restore = meta.branch_name.clone();
+            let validated_new = meta
+                .project_new_branch
+                .as_deref()
+                .map(lody_ports::GitBranchName::parse)
+                .transpose()?;
             let sid_for_wt = sid.clone();
             let lease = tokio::task::spawn_blocking(move || {
-                wt_port.checkout_gitlab(checkout, &sid_for_wt, base.as_deref(), restore.as_deref())
+                wt_port.checkout_gitlab(
+                    checkout,
+                    &sid_for_wt,
+                    lody_ports::WorktreeBranchMode::from_parts(
+                        base.as_deref(),
+                        restore.as_deref(),
+                        validated_new.as_ref(),
+                    ),
+                )
             })
             .await
             .map_err(|_| {
@@ -966,6 +1038,7 @@ fn arm_setup_cancel(
 pub(crate) struct PreparedLoroTurnStart {
     pub cfg: AgentConfigRecord,
     pub managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
+    pub session_defaults: Option<Value>,
     pub workflow_provider_lease_id: Option<String>,
     pub cwd: PathBuf,
     pub fingerprint: String,
@@ -999,7 +1072,8 @@ pub(crate) async fn prepare_loro_turn_start(
         explicit_config_id.as_deref(),
         agent_role_id,
     );
-    let (cfg, managed_profile, workflow_provider_lease_id) = if is_plugin_provider {
+    let (cfg, managed_profile, session_defaults, workflow_provider_lease_id) = if is_plugin_provider
+    {
         let Some(acquire_cb) = workflow_provider_acquire.cloned() else {
             let err = PortError::new(
                 lody_ports::PortErrorKind::Unavailable,
@@ -1057,7 +1131,7 @@ pub(crate) async fn prepare_loro_turn_start(
             })
             .and_then(|r| r);
         match lease_res {
-            Ok(lease) => (lease.config, None, Some(lease.lease_id)),
+            Ok(lease) => (lease.config, None, None, Some(lease.lease_id)),
             Err(error) => {
                 fail_loro_agent_config_resolution(
                     sink,
@@ -1082,7 +1156,7 @@ pub(crate) async fn prepare_loro_turn_start(
         )
         .await
         {
-            Ok((cfg, profile)) => (cfg, profile, None),
+            Ok((cfg, profile, session_defaults)) => (cfg, profile, session_defaults, None),
             Err(error) => {
                 fail_loro_agent_config_resolution(
                     sink,
@@ -1148,6 +1222,7 @@ pub(crate) async fn prepare_loro_turn_start(
     Ok(PreparedLoroTurnStart {
         cfg,
         managed_profile,
+        session_defaults,
         workflow_provider_lease_id,
         cwd,
         fingerprint,

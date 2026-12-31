@@ -1,8 +1,11 @@
+import { useQuery } from '@tanstack/react-query';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { useLegacyWorkspaceMutation } from '@/hooks/use-legacy-workspace-query';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
+import { useSeatInvitePreviewRefresh } from '@/hooks/use-seat-invite-preview-refresh';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
@@ -34,7 +37,13 @@ import { isElectronRenderer } from '@/lib/electron';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { useAppCapability } from '@/lib/app-platform';
 import { clearPreferredWorkspaceSlugIfMatch } from '@/lib/workspace';
-import { generateWebCliApiKey, listWebCliApiKeys, revokeWebCliApiKey } from '@/lib/cli-api-key';
+import { generateWebCliApiKey, revokeWebCliApiKey } from '@/lib/cli-api-key';
+import { useLodyQueryClient } from '@/lib/query-client';
+import {
+  accountQueryKeys,
+  cliApiKeysQueryOptions,
+  linkedAccountsQueryOptions,
+} from '@/queries/settings';
 import {
   buildOrganizationMemberRemovalRequest,
   buildOrganizationMemberRoleUpdateRequest,
@@ -53,6 +62,7 @@ import { DeletedWorkspaceBilling } from './deleted-workspace-billing';
 import { AccountMachinesOverview } from './account-machines-overview';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { AccountActionError } from '@/lib/account-action-error';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 
 const styles = stylex.create({
   empty: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
@@ -60,6 +70,8 @@ const styles = stylex.create({
 
 const getInviteLink = (invitation: Invitation) => getAppShareUrl(`/invite/${invitation.id}`);
 const FREE_WORKSPACE_MEMBER_LIMIT_REACHED_CODE = 'free_workspace_member_limit_reached';
+const EMPTY_CLI_API_KEYS: CliApiKeyRecord[] = [];
+const EMPTY_LINKED_ACCOUNTS: LinkedAccountInfo[] = [];
 
 type UpdateUserAvatarState = {
   url: string;
@@ -134,7 +146,8 @@ function CloudAccountSettings({
   encryptedMembers: ((context: EncryptedMembersContext) => ReactNode) | undefined;
   workspaceSecuritySlot: ReactNode;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const billingLocale = i18n ? toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language) : undefined;
   const authClient = useAuthClient();
   const transferOwnership = useLegacyWorkspaceMutation(
     cloudOperations.auth.transferWorkspaceOwnership
@@ -172,7 +185,7 @@ function CloudAccountSettings({
   );
   // Admission accrues any additional seat fee; collection is deferred to the billing date.
   const refreshAdmissionBilling = useCloudAction(
-    cloudOperations.billing.purchaseWorkspaceMemberSeat
+    cloudOperations.billing.refreshWorkspaceSeatInvitePreview
   );
   const [seatPolicyRefreshKey, refreshSeatPolicy] = useState(0);
   const seatInvitePreview = useCloudQuery(
@@ -184,6 +197,10 @@ function CloudAccountSettings({
         }
       : 'skip'
   );
+  const { refreshSeatPreview, refreshingSeatPreview } = useSeatInvitePreviewRefresh({
+    workspaceId: activeOrganizationId && !encrypted ? activeOrganizationId : null,
+    preview: seatInvitePreview,
+  });
   useReferralPolicyRefresh(
     seatInvitePreview?.status === 'billed'
       ? (seatInvitePreview.policyNextChangeAt ?? seatInvitePreview.promoEndsAt)
@@ -196,8 +213,8 @@ function CloudAccountSettings({
     activeOrganizationId ? { workspaceId: activeOrganizationId } : 'skip'
   );
   const deleteBillingGuard = useMemo(
-    () => deriveWorkspaceDeleteBillingGuard(billingOverview, Date.now()),
-    [billingOverview]
+    () => deriveWorkspaceDeleteBillingGuard(billingOverview, Date.now(), billingLocale),
+    [billingOverview, billingLocale]
   );
 
   const sortedMembers = useMemo(() => {
@@ -225,16 +242,44 @@ function CloudAccountSettings({
 
   const [pendingInvitations, setPendingInvitations] = useState<Invitation[]>([]);
   const [memberLimitReachedFromError, setMemberLimitReachedFromError] = useState(false);
-  const [cliApiKeys, setCliApiKeys] = useState<CliApiKeyRecord[]>([]);
-  const [isLoadingCliApiKeys, setIsLoadingCliApiKeys] = useState(false);
   const [isCreatingCliApiKey, setIsCreatingCliApiKey] = useState(false);
   const [generatedCliApiKey, setGeneratedCliApiKey] = useState<string | null>(null);
   const [revokingCliApiKeyId, setRevokingCliApiKeyId] = useState<string | null>(null);
-  const [linkedAccounts, setLinkedAccounts] = useState<LinkedAccountInfo[]>([]);
-  const [isLoadingLinkedAccounts, setIsLoadingLinkedAccounts] = useState(false);
   const sessionToken = rawSession?.session?.token ?? session?.session?.token ?? null;
   const authBaseUrl = import.meta.env.VITE_CONVEX_SITE_URL;
   const canGenerateCliApiKey = Boolean(authBaseUrl && sessionToken);
+  const queryClient = useLodyQueryClient();
+  const cliApiKeysQuery = useQuery(
+    cliApiKeysQueryOptions({
+      userId: currentUserId,
+      authBaseUrl,
+      sessionToken,
+    }),
+    queryClient
+  );
+  const cliApiKeys =
+    currentUserId && authBaseUrl && sessionToken
+      ? (cliApiKeysQuery.data ?? EMPTY_CLI_API_KEYS)
+      : EMPTY_CLI_API_KEYS;
+  const isLoadingCliApiKeys = Boolean(
+    currentUserId && authBaseUrl && sessionToken && cliApiKeysQuery.isLoading
+  );
+  const listAccounts = useMemo(
+    () =>
+      typeof authClient.listAccounts === 'function' ? () => authClient.listAccounts() : undefined,
+    [authClient]
+  );
+  const linkedAccountsQuery = useQuery(
+    linkedAccountsQueryOptions({
+      userId: currentUserId,
+      listAccounts,
+    }),
+    queryClient
+  );
+  const linkedAccounts = currentUserId
+    ? (linkedAccountsQuery.data ?? EMPTY_LINKED_ACCOUNTS)
+    : EMPTY_LINKED_ACCOUNTS;
+  const isLoadingLinkedAccounts = Boolean(currentUserId && linkedAccountsQuery.isLoading);
   // Names the machines each CLI token signs in, and marks this computer's.
   const machineMetaMap = useAtomValue(getMachineMetaMapAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
@@ -302,36 +347,60 @@ function CloudAccountSettings({
     setMemberLimitReachedFromError(false);
   }, [activeOrganizationId]);
 
-  const refreshCliApiKeys = useCallback(async () => {
-    if (!authBaseUrl || !sessionToken) {
-      setCliApiKeys([]);
-      setIsLoadingCliApiKeys(false);
-      return;
-    }
-
-    setIsLoadingCliApiKeys(true);
-    try {
-      const result = await listWebCliApiKeys({ authBaseUrl, sessionToken });
-      if (!result.ok) {
-        toast.error(t('settings.account.cliAuth.loadFailed'), {
-          description: result.error,
-        });
-        return;
-      }
-      setCliApiKeys(result.records);
-    } catch (error) {
-      console.error('Failed to list CLI API keys:', error);
-      toast.error(t('settings.account.cliAuth.loadFailed'), {
-        description: t('common.tryAgain'),
-      });
-    } finally {
-      setIsLoadingCliApiKeys(false);
-    }
-  }, [authBaseUrl, sessionToken, t]);
+  const lastToastedErrorAtRef = useRef(cliApiKeysQuery.errorUpdatedAt);
+  const tRef = useRef(t);
+  tRef.current = t;
 
   useEffect(() => {
-    void refreshCliApiKeys();
-  }, [refreshCliApiKeys]);
+    if (
+      !cliApiKeysQuery.isError ||
+      cliApiKeysQuery.isFetching ||
+      cliApiKeysQuery.errorUpdatedAt <= lastToastedErrorAtRef.current
+    ) {
+      return;
+    }
+    lastToastedErrorAtRef.current = cliApiKeysQuery.errorUpdatedAt;
+    toast.error(tRef.current('settings.account.cliAuth.loadFailed'), {
+      description:
+        cliApiKeysQuery.error instanceof Error
+          ? cliApiKeysQuery.error.message
+          : tRef.current('common.tryAgain'),
+    });
+  }, [
+    cliApiKeysQuery.error,
+    cliApiKeysQuery.errorUpdatedAt,
+    cliApiKeysQuery.isError,
+    cliApiKeysQuery.isFetching,
+  ]);
+
+  const lastFetchTokenRef = useRef<string | null>(sessionToken);
+  const wasFetchingCliApiKeysRef = useRef(cliApiKeysQuery.isFetching);
+  const refetchCliApiKeys = cliApiKeysQuery.refetch;
+  useEffect(() => {
+    if (cliApiKeysQuery.isFetching && !wasFetchingCliApiKeysRef.current) {
+      lastFetchTokenRef.current = sessionToken;
+    }
+    wasFetchingCliApiKeysRef.current = cliApiKeysQuery.isFetching;
+    if (
+      !cliApiKeysQuery.isFetching &&
+      cliApiKeysQuery.isError &&
+      currentUserId &&
+      authBaseUrl &&
+      sessionToken !== null &&
+      lastFetchTokenRef.current !== null &&
+      lastFetchTokenRef.current !== sessionToken
+    ) {
+      lastFetchTokenRef.current = sessionToken;
+      void refetchCliApiKeys();
+    }
+  }, [
+    authBaseUrl,
+    cliApiKeysQuery.isError,
+    cliApiKeysQuery.isFetching,
+    currentUserId,
+    refetchCliApiKeys,
+    sessionToken,
+  ]);
 
   const handleInviteMember = async (
     email: string,
@@ -350,19 +419,14 @@ function CloudAccountSettings({
         return result.data as Invitation;
       }
       if (result.error?.code === FREE_WORKSPACE_MEMBER_LIMIT_REACHED_CODE) {
+        // The invite dialog has closed; reopening it shows what the limit means.
         setMemberLimitReachedFromError(true);
-        return null;
+        throw new Error(t('workspace.invite.limitTitle'));
       }
-      if (result.error) {
-        throw new Error(result.error.message || 'Failed to create invitation');
-      }
-      return null;
+      throw new Error(t('workspace.invite.errorDescription'));
     } catch (error) {
       console.error('Failed to invite member:', error);
-      toast.error(t('workspace.invite.error'), {
-        description: t('workspace.invite.errorDescription'),
-      });
-      return null;
+      throw error;
     }
   };
 
@@ -423,36 +487,6 @@ function CloudAccountSettings({
     },
     [activeOrganization, updateOrganization]
   );
-
-  // Load the user's linked OAuth + email/password accounts for the Profile
-  // "Connected accounts" list. `credential` means an email/password login exists.
-  useEffect(() => {
-    if (!currentUserId) return undefined;
-    let cancelled = false;
-    setIsLoadingLinkedAccounts(true);
-    void (async () => {
-      try {
-        const result = await authClient.listAccounts();
-        if (cancelled) return;
-        const accounts = Array.isArray(result?.data) ? result.data : [];
-        setLinkedAccounts(
-          accounts.map((account) => ({
-            id: account.id,
-            providerId: account.providerId,
-            accountId: account.accountId,
-            createdAt: account.createdAt ?? null,
-          }))
-        );
-      } catch (error) {
-        console.error('Failed to list linked accounts:', error);
-      } finally {
-        if (!cancelled) setIsLoadingLinkedAccounts(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [authClient, currentUserId]);
 
   const hasPasswordCredential = useMemo(
     () => linkedAccounts.some((account) => account.providerId === 'credential'),
@@ -609,13 +643,16 @@ function CloudAccountSettings({
 
         setGeneratedCliApiKey(result.apiKey);
         const record = result.record;
-        if (record) {
-          setCliApiKeys((records) => [
-            record,
-            ...records.filter((existingRecord) => existingRecord.id !== record.id),
-          ]);
-        } else {
-          void refreshCliApiKeys();
+        if (currentUserId) {
+          const queryKey = accountQueryKeys.cliApiKeys(currentUserId);
+          if (record) {
+            queryClient.setQueryData<CliApiKeyRecord[]>(queryKey, (records = []) => [
+              record,
+              ...records.filter((existingRecord) => existingRecord.id !== record.id),
+            ]);
+          } else {
+            void queryClient.invalidateQueries({ queryKey, exact: true });
+          }
         }
 
         try {
@@ -638,7 +675,7 @@ function CloudAccountSettings({
         setIsCreatingCliApiKey(false);
       }
     },
-    [authBaseUrl, refreshCliApiKeys, sessionToken, t]
+    [authBaseUrl, currentUserId, queryClient, sessionToken, t]
   );
 
   const handleCopyGeneratedCliApiKey = useCallback(async () => {
@@ -672,7 +709,12 @@ function CloudAccountSettings({
           return;
         }
 
-        setCliApiKeys((records) => records.filter((record) => record.id !== keyId));
+        if (currentUserId) {
+          queryClient.setQueryData<CliApiKeyRecord[]>(
+            accountQueryKeys.cliApiKeys(currentUserId),
+            (records = []) => records.filter((record) => record.id !== keyId)
+          );
+        }
         toast.success(t('settings.account.cliAuth.revoked'));
       } catch (error) {
         console.error('Failed to revoke CLI API key:', error);
@@ -683,44 +725,63 @@ function CloudAccountSettings({
         setRevokingCliApiKeyId(null);
       }
     },
-    [authBaseUrl, sessionToken, t]
+    [authBaseUrl, currentUserId, queryClient, sessionToken, t]
   );
 
+  /** The person kept working meanwhile; only a page of the workspace that is gone moves. */
+  const leaveRemovedWorkspace = (slug: string | undefined) => {
+    if (!slug) return;
+    clearPreferredWorkspaceSlugIfMatch(slug);
+    if (router.state.location.pathname.split('/')[1] === slug) void router.navigate({ to: '/' });
+  };
+
   const handleLeaveOrganization = async () => {
-    try {
-      const slug = activeOrganization?.slug;
-      if (activeOrganization) {
-        await leaveOrganization(activeOrganization.id);
+    const organization = activeOrganization;
+    if (!organization) return;
+    await runConfirmedAction(
+      t,
+      async () => {
+        try {
+          await leaveOrganization(organization.id);
+        } catch (error) {
+          console.error('Failed to leave workspace:', error);
+          throw new Error(t('common.tryAgain'));
+        }
+        leaveRemovedWorkspace(organization.slug);
+      },
+      {
+        pendingTitle: t('common.processing'),
+        failureTitle: t('common.error'),
+        offerRetry: false,
       }
-      if (slug) clearPreferredWorkspaceSlugIfMatch(slug);
-      void router.navigate({ to: '/' });
-    } catch (error) {
-      console.error('Failed to leave workspace:', error);
-      toast.error(t('common.error'), {
-        description: t('common.tryAgain'),
-      });
-    }
+    );
   };
 
   const handleDeleteOrganization = async () => {
-    try {
-      const slug = activeOrganization?.slug;
-      if (activeOrganization) {
-        await deleteOrganization(activeOrganization.id);
+    const organization = activeOrganization;
+    if (!organization) return;
+    await runConfirmedAction(
+      t,
+      async () => {
+        try {
+          await deleteOrganization(organization.id);
+        } catch (error) {
+          console.error('Failed to delete workspace:', error);
+          throw isE2eeActionTimeoutError(error)
+            ? new Error(t('e2ee.delete.timeout'))
+            : new Error(t('common.tryAgain'));
+        }
+        leaveRemovedWorkspace(organization.slug);
+      },
+      {
+        pendingTitle: t('common.processing'),
+        failureTitle: t('common.error'),
+        offerRetry: false,
       }
-      if (slug) clearPreferredWorkspaceSlugIfMatch(slug);
-      void router.navigate({ to: '/' });
-    } catch (error) {
-      console.error('Failed to delete workspace:', error);
-      toast.error(t('common.error'), {
-        description: isE2eeActionTimeoutError(error)
-          ? t('e2ee.delete.timeout')
-          : t('common.tryAgain'),
-      });
-    }
+    );
   };
 
-  const handleDeleteAccount = useCallback(async () => {
+  const deleteAccount = useCallback(async () => {
     try {
       // Each service checks ownership. A refused workspace must not block account deletion.
       const ownedOrgs = organizations ?? [];
@@ -753,12 +814,16 @@ function CloudAccountSettings({
       await signOut();
     } catch (error) {
       console.error('Failed to delete account:', error);
-      toast.error(t('common.error'), {
-        description: t('common.tryAgain'),
-      });
-      throw error;
+      throw new Error(t('common.tryAgain'));
     }
   }, [authClient, organizations, platform.e2eeWorkspaces, signOut, t]);
+  const handleDeleteAccount = useCallback(async () => {
+    await runConfirmedAction(t, deleteAccount, {
+      pendingTitle: t('common.processing'),
+      failureTitle: t('common.error'),
+      offerRetry: false,
+    });
+  }, [deleteAccount, t]);
 
   if (orgLoading) {
     return (
@@ -873,6 +938,8 @@ function CloudAccountSettings({
       memberLimitReached={memberLimitReachedFromError || memberLimitState?.canInvite === false}
       billingUiAvailable={billingUiAvailable}
       seatPreview={seatInvitePreview}
+      onRefreshSeatPreview={refreshSeatPreview}
+      refreshingSeatPreview={refreshingSeatPreview}
       onSignOut={() => {
         void signOut();
       }}

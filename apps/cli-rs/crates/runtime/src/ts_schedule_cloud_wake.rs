@@ -216,8 +216,7 @@ pub(crate) async fn verify_cloud_requester_access(
     if !matches!(
         runtime.resolve_workspace_mode(workspace_id),
         Ok(WorkspaceSecurityMode::Plaintext)
-    ) || workspace_id.0 == "local"
-        || workspace_id.0.starts_with("lw_")
+    ) || lody_ports::names_local_workspace(&workspace_id.0)
     {
         return Err(PortError::capability_unavailable(
             "e2eeScheduleAuthorization",
@@ -269,8 +268,7 @@ pub(crate) async fn upsert_cloud_alarm_or_abort(
     if !matches!(
         runtime.resolve_workspace_mode(workspace_id),
         Ok(WorkspaceSecurityMode::Plaintext)
-    ) || workspace_id.0 == "local"
-        || workspace_id.0.starts_with("lw_")
+    ) || lody_ports::names_local_workspace(&workspace_id.0)
     {
         return Err(PortError::capability_unavailable(
             "e2eeScheduleAuthorization",
@@ -315,8 +313,7 @@ pub(crate) async fn delete_cloud_alarm_or_abort(
     if !matches!(
         runtime.resolve_workspace_mode(workspace_id),
         Ok(WorkspaceSecurityMode::Plaintext)
-    ) || workspace_id.0 == "local"
-        || workspace_id.0.starts_with("lw_")
+    ) || lody_ports::names_local_workspace(&workspace_id.0)
     {
         return Err(PortError::capability_unavailable(
             "e2eeScheduleAuthorization",

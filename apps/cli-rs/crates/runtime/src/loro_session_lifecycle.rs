@@ -89,16 +89,18 @@ pub(crate) fn collect_busy_or_draining_session_ids(
     let map = slots.lock();
     let mut busy = Vec::new();
     for ((_, sid), slot) in &*map {
-        let guard = slot.lock();
-        if guard.drain_active
-            || guard.in_flight_turn_id.is_some()
-            || guard.state.is_busy()
-            || guard.state.has_live_out_of_turn_work(now_ms)
-        {
+        if is_busy_or_draining(&slot.lock(), now_ms) {
             busy.push(sid.clone());
         }
     }
     busy
+}
+
+pub(crate) fn is_busy_or_draining(slot: &SessionSlot, now_ms: u64) -> bool {
+    slot.drain_active
+        || slot.in_flight_turn_id.is_some()
+        || slot.state.is_busy()
+        || slot.state.has_live_out_of_turn_work(now_ms)
 }
 
 #[derive(Default)]
@@ -293,6 +295,7 @@ pub(crate) async fn promote_first_queued_loro(
     session_id: &str,
     is_roost: bool,
     slot: &Arc<Mutex<SessionSlot>>,
+    expected_user_turn_id: Option<&str>,
 ) -> bool {
     let now_ms = deps.clock.now_epoch_ms().as_u64();
     let new_turn_id = slot.lock().state.promotion_allocator.next_turn_id(now_ms);
@@ -304,6 +307,7 @@ pub(crate) async fn promote_first_queued_loro(
         new_turn_id,
         deps.clock.now_iso_utc(),
         Some(now_ms),
+        expected_user_turn_id.map(str::to_owned),
     )
     .await;
     if let Some(promoted_id) = promoted {
@@ -458,7 +462,7 @@ pub(crate) async fn dp_scan_machine_session_lifecycle(
     dp: Arc<dyn DataPlaneSyncPort>,
     ws: WorkspaceId,
     mid: String,
-) -> PortResult<Option<MachineSessionLifecycleScan>> {
+) -> PortResult<MachineSessionLifecycleScan> {
     match tokio::task::spawn_blocking(move || dp.scan_machine_session_lifecycle(&ws, &mid)).await {
         Ok(res) => res,
         Err(err) => Err(lody_ports::PortError::new(
