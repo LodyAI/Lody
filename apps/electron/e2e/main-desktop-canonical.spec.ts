@@ -764,6 +764,27 @@ test('main desktop canonical: 10,000-message session cold open uses bounded Roos
     expect(findForbiddenLegacyRpcs(beforeScrollLines)).toEqual([])
     expect(findForbiddenScanLines(beforeScrollLines, true)).toEqual([])
 
+    // Verify canonical sidebar navigation rendered real seeded projects & sessions (never empty state).
+    await expect(page.locator('[data-sidebar-empty-state]')).toHaveCount(0)
+    const sampleRepoGroup = page
+      .locator('[data-local-project-sortable-id]')
+      .filter({ hasText: 'sample-repo' })
+      .first()
+    const betaRepoGroup = page
+      .locator('[data-local-project-sortable-id]')
+      .filter({ hasText: 'beta-repo' })
+      .first()
+    await expect(sampleRepoGroup).toBeVisible({ timeout: 15000 })
+    await expect(betaRepoGroup).toBeVisible({ timeout: 15000 })
+    await expect(sampleRepoGroup.getByText('Large history').first()).toBeVisible({ timeout: 15000 })
+    await expect(sampleRepoGroup.getByText('Session 57').first()).toBeVisible({ timeout: 15000 })
+    await expect(sampleRepoGroup.getByText('Session 58').first()).toBeVisible({ timeout: 15000 })
+    await expect(betaRepoGroup.getByText('Session 54').first()).toBeVisible({ timeout: 15000 })
+
+    const navCaptures = parseTraceFields(beforeScrollLines, 'Next navigation capture')
+    expect(navCaptures.some((f) => f.part === 'groups')).toBe(true)
+    expect(navCaptures.some((f) => f.part === 'roots')).toBe(true)
+
     const coldSeeks = parseTraceFields(beforeScrollLines, 'Next history seek')
     expect(coldSeeks.length).toBe(1)
     expect(coldSeeks[0]).toMatchObject({ tail: true, partial: true, limit: 24 })
@@ -812,6 +833,35 @@ test('main desktop canonical: 10,000-message session cold open uses bounded Roos
       coldScanned,
       coldSeek: coldSeeks[0] ?? null
     })
+
+    // Verify canonical sidebar pagination across page 1 (50 rows) into page 2 via view/read(after).
+    const showMoreBtn = sampleRepoGroup.locator('[data-sidebar-show-more]').first()
+    await expect(showMoreBtn).toBeVisible({ timeout: 10000 })
+    for (let clicks = 0; clicks < 14; clicks += 1) {
+      if (
+        await sampleRepoGroup
+          .getByText('Session 00')
+          .first()
+          .isVisible()
+          .catch(() => false)
+      ) {
+        break
+      }
+      if (!(await showMoreBtn.isVisible().catch(() => false))) break
+      await showMoreBtn.click()
+      await page.waitForTimeout(50)
+    }
+    await expect(sampleRepoGroup.getByText('Session 00').first()).toBeVisible({ timeout: 15000 })
+    const afterSidebarPageLines = await readDaemonTrace(ctx.dataDir)
+    const afterSidebarRootsCaptures = parseTraceFields(
+      afterSidebarPageLines,
+      'Next navigation capture'
+    ).filter((f) => f.part === 'roots')
+    expect(afterSidebarRootsCaptures.length).toBeGreaterThanOrEqual(3)
+    expect(findForbiddenLegacyRpcs(afterSidebarPageLines)).toEqual([])
+    const afterSidebarSample = await sampleMemory(ctx, 'after-sidebar-page-2', page)
+    expect(afterSidebarSample.postGcBytes).toBeLessThan(MAX_RENDERER_BYTES)
+
     expect(ctx.pageErrors).toEqual([])
     expect(ctx.reactErrors).toEqual([])
     expect(ctx.canonicalBusyErrors).toEqual([])
@@ -876,6 +926,7 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
     await expect.poll(() => existsSync(join(holdBarrier, 'entered')), { timeout: 30000 }).toBe(true)
     await expect(stopButton).toBeVisible({ timeout: 15000 })
 
+    const traceBeforeSteer = (await readDaemonTrace(ctx.dataDir)).length
     await fileInput.setInputFiles(attachmentPath)
     await composer.fill(`[MARK:${steerToken}]`)
     await expect(sendButton).toBeEnabled({ timeout: 15000 })
@@ -885,7 +936,9 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
       .poll(
         async () => {
           const methods = new Set(
-            parseRpcCompleted(await readDaemonTrace(ctx.dataDir)).map((e) => e.method)
+            parseRpcCompleted((await readDaemonTrace(ctx.dataDir)).slice(traceBeforeSteer)).map(
+              (e) => e.method
+            )
           )
           return methods.has('attachment/stage') && methods.has('input/submit')
         },

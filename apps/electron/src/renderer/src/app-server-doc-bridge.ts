@@ -1,6 +1,7 @@
 import { formatE2eeDeviceLabel } from '@lody/shared/e2ee-device-notes'
 import { METHOD_CLIENT_EXECUTE } from '@lody/shared/app-server-wire'
 import { base64ToBytes, bytesToBase64 } from '@lody/shared/local-loro-data-plane'
+import type { CanonicalNavigationTransport } from '@lody/components/hooks/use-navigation-view'
 import type {
   CanonicalWorkspaceInputTransport,
   CanonicalWorkspaceTransportProvider
@@ -700,6 +701,7 @@ export interface CanonicalWorkspaceClientRegistry {
   getClient(workspaceId: string): Promise<CanonicalWorkspaceClient>
   createHistoryTransport(workspaceId: string, sessionId: string): CanonicalHistoryTransport
   createInputTransport(workspaceId: string): CanonicalWorkspaceInputTransport
+  createNavigationTransport(workspaceId: string): CanonicalNavigationTransport
   forgetWorkspace(workspaceId: string): void
   dispose(): void
   readonly provider: CanonicalWorkspaceTransportProvider
@@ -928,10 +930,51 @@ export function createCanonicalWorkspaceClientRegistry(options: {
     }
   })
 
+  const createNavigationTransport = (workspaceId: string): CanonicalNavigationTransport => ({
+    async watchGroups(params, onEvent) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createNavigationTransport().watchGroups(params, onEvent)
+    },
+    async watchRoots(params, onEvent) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createNavigationTransport().watchRoots(params, onEvent)
+    },
+    async watchChildren(params, onEvent) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createNavigationTransport().watchChildren(params, onEvent)
+    },
+    async readMoreGroups(params) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createNavigationTransport().readMoreGroups(params)
+    },
+    async readMoreRoots(params) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createNavigationTransport().readMoreRoots(params)
+    },
+    async readMoreChildren(params) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createNavigationTransport().readMoreChildren(params)
+    },
+    async locate(params) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createNavigationTransport().locate(params)
+    },
+    async moveSession(sessionId, to, beforeId) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createNavigationTransport().moveSession(sessionId, to, beforeId)
+    },
+    async moveSection(sectionId, beforeId) {
+      const wsClient = await getClient(workspaceId)
+      return await wsClient.createNavigationTransport().moveSection(sectionId, beforeId)
+    }
+  })
+
   const provider: CanonicalWorkspaceTransportProvider = {
     createHistoryTransport: (workspaceId, sessionId) =>
       disposed ? null : createHistoryTransport(workspaceId, sessionId),
     createInputTransport: (workspaceId) => (disposed ? null : createInputTransport(workspaceId)),
+    createNavigationTransport: (workspaceId) =>
+      disposed ? null : createNavigationTransport(workspaceId),
     disposeWorkspace: (workspaceId) => forgetWorkspace(workspaceId)
   }
 
@@ -939,6 +982,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
     getClient,
     createHistoryTransport,
     createInputTransport,
+    createNavigationTransport,
     forgetWorkspace,
     dispose,
     provider

@@ -17,6 +17,16 @@ import {
 import { bytesToBase64 } from '@lody/shared/local-loro-data-plane'
 import type { AppServerInputReceipt } from '@lody/components/lib/app-server-input-owner'
 import type {
+  CanonicalNavigationTransport,
+  NavGroupRow,
+  NavLocateRow,
+  NavPage,
+  NavSessionRow,
+  NavigationList,
+  NavigationPart,
+  NavigationWatchEvent
+} from '@lody/components/hooks/use-navigation-view'
+import type {
   CanonicalWorkspaceAttachmentUpload,
   CanonicalWorkspaceSendMode
 } from '@lody/components/providers/canonical-app-server-registry'
@@ -389,6 +399,7 @@ export interface CanonicalWorkspaceClient {
   ): Promise<boolean>
   createHistoryTransport(sessionId: string): CanonicalHistoryTransport
   createInputTransport(sessionId: string, machineId?: string): CanonicalInputTransport
+  createNavigationTransport(): CanonicalNavigationTransport
 }
 
 interface ParsedCall {
@@ -480,6 +491,15 @@ function toCanonicalError(reason: unknown): Error {
     }
     if (reason.code === JSONRPC_ERROR_CODES.CANCELLED) {
       return createAbortError(reason.message)
+    }
+    if (reason.code === JSONRPC_ERROR_CODES.CONFLICT) {
+      const wireCode =
+        isPlainRecord(reason.data) && typeof reason.data.code === 'string'
+          ? reason.data.code
+          : reason.message
+      const normalized =
+        wireCode === 'closed' || wireCode === 'gap' || wireCode === 'stale' ? wireCode : 'stale'
+      return new CanonicalClientError(normalized, reason.message, { cause: reason })
     }
     if (
       reason.code === JSONRPC_ERROR_CODES.INVALID_PARAMS ||
@@ -711,6 +731,136 @@ function toNextHistoryPage(page: CanonicalPage): NextHistoryPage {
       sync: page.sync,
       ...(page.syncDetail !== undefined ? { syncDetail: page.syncDetail } : {})
     }
+  }
+}
+
+const DEFAULT_NAVIGATION_WINDOW_BYTES = 65_536
+const NAVIGATION_MAX_PAGE_LIMIT = 128
+
+function clampNavigationRows(limit: number): number {
+  if (!Number.isFinite(limit)) return NAVIGATION_MAX_PAGE_LIMIT
+  return Math.max(1, Math.min(NAVIGATION_MAX_PAGE_LIMIT, Math.floor(limit)))
+}
+
+function buildWireNavigationList(list: NavigationList): Record<string, unknown> {
+  if (list.kind === 'active') {
+    const wire: Record<string, unknown> = {
+      kind: 'active',
+      scope: list.scope,
+      groupBy: list.groupBy,
+      zone: list.zone
+    }
+    if (list.owners !== undefined) wire.owners = list.owners
+    if (list.machines !== undefined) wire.machines = list.machines
+    if (list.projects !== undefined) wire.projects = list.projects
+    if (list.search !== undefined) wire.search = list.search
+    return wire
+  }
+  const wire: Record<string, unknown> = {
+    kind: 'archive',
+    scope: list.scope,
+    projectGroup: list.projectGroup,
+    sort: list.sort
+  }
+  if (list.search !== undefined) wire.search = list.search
+  return wire
+}
+
+function buildWireNavigationPart(part: NavigationPart): Record<string, unknown> {
+  switch (part.kind) {
+    case 'groups':
+      return { kind: 'groups' }
+    case 'roots':
+      return { kind: 'roots', group: part.group, layout: part.layout }
+    case 'children':
+      return { kind: 'children', parent: part.parent, layout: part.layout }
+    case 'locate':
+      return {
+        kind: 'locate',
+        sessionId: part.sessionId,
+        ...(part.layout !== undefined ? { layout: part.layout } : {})
+      }
+  }
+}
+
+function buildNavigationQuery(
+  workspaceId: string,
+  list: NavigationList,
+  part: NavigationPart
+): Record<string, unknown> {
+  return {
+    kind: 'navigation',
+    workspaceId,
+    list: buildWireNavigationList(list),
+    part: buildWireNavigationPart(part)
+  }
+}
+
+function unwrapNavGroupRow(row: CanonicalRow): NavGroupRow | null {
+  const detail = row.detail
+  if (!isPlainRecord(detail) || detail.kind === 'unavailable') return null
+  if (detail.kind !== 'navGroup' || !isPlainRecord(detail.group)) return null
+  return detail.group as unknown as NavGroupRow
+}
+
+function unwrapNavSessionRow(row: CanonicalRow): NavSessionRow | null {
+  const detail = row.detail
+  if (!isPlainRecord(detail) || detail.kind === 'unavailable') return null
+  if (detail.kind !== 'navSession' || !isPlainRecord(detail.session)) return null
+  return detail.session as unknown as NavSessionRow
+}
+
+function unwrapNavLocateRow(row: CanonicalRow): NavLocateRow | null {
+  const detail = row.detail
+  if (!isPlainRecord(detail) || detail.kind === 'unavailable') return null
+  if (detail.kind !== 'navLocate' || !isPlainRecord(detail.locate)) return null
+  return detail.locate as unknown as NavLocateRow
+}
+
+function toNavPage<T>(page: CanonicalPage, unwrap: (row: CanonicalRow) => T | null): NavPage<T> {
+  const items: T[] = []
+  for (const row of page.items) {
+    const item = unwrap(row)
+    if (item !== null) items.push(item)
+  }
+  return {
+    layoutRevision: page.revision,
+    items,
+    after: page.after,
+    hasAfter: page.after !== null,
+    consistency: page.consistency
+  }
+}
+
+function mapWatchEventToNavigation<T>(
+  event: CanonicalWatchEvent,
+  unwrap: (row: CanonicalRow) => T | null
+): NavigationWatchEvent<T> | null {
+  switch (event.kind) {
+    case 'snapshot':
+      return { kind: 'snapshot', page: toNavPage(event.page, unwrap) }
+    case 'replacePage':
+      return { kind: 'replace', page: toNavPage(event.page, unwrap) }
+    case 'replaceRow': {
+      const item = unwrap(event.row)
+      if (item === null) {
+        return { kind: 'remove', layoutRevision: event.revision, ids: [event.row.id] }
+      }
+      return { kind: 'upsert', layoutRevision: event.revision, items: [item] }
+    }
+    case 'append':
+      return null
+    case 'closed':
+      return {
+        kind: 'closed',
+        ...(event.reason !== undefined ? { reason: event.reason } : {})
+      }
+    case 'invalidated':
+      return {
+        kind: 'invalidated',
+        scopeId: event.scopeId,
+        ...(event.reason !== undefined ? { reason: event.reason } : {})
+      }
   }
 }
 
@@ -1971,6 +2121,104 @@ export function createCanonicalWorkspaceClient(
     }
   })
 
+  const createNavigationTransport = (): CanonicalNavigationTransport => ({
+    watchGroups(params, onEvent) {
+      return watch(
+        buildNavigationQuery(workspaceId, params.list, { kind: 'groups' }),
+        {
+          at: 'head',
+          rows: clampNavigationRows(params.limit),
+          bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+        },
+        (event) => {
+          const mapped = mapWatchEventToNavigation(event, unwrapNavGroupRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    watchRoots(params, onEvent) {
+      return watch(
+        buildNavigationQuery(workspaceId, params.list, params.part),
+        {
+          at: 'head',
+          rows: clampNavigationRows(params.limit),
+          bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+        },
+        (event) => {
+          const mapped = mapWatchEventToNavigation(event, unwrapNavSessionRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    watchChildren(params, onEvent) {
+      return watch(
+        buildNavigationQuery(workspaceId, params.list, params.part),
+        {
+          at: 'head',
+          rows: clampNavigationRows(params.limit),
+          bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+        },
+        (event) => {
+          const mapped = mapWatchEventToNavigation(event, unwrapNavSessionRow)
+          if (mapped) onEvent(mapped)
+        }
+      )
+    },
+    async readMoreGroups(params) {
+      const page = await readPage(
+        buildNavigationQuery(workspaceId, params.list, { kind: 'groups' }),
+        {
+          at: { after: params.after },
+          rows: clampNavigationRows(params.limit),
+          bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+        }
+      )
+      return toNavPage(page, unwrapNavGroupRow)
+    },
+    async readMoreRoots(params) {
+      const page = await readPage(buildNavigationQuery(workspaceId, params.list, params.part), {
+        at: { after: params.after },
+        rows: clampNavigationRows(params.limit),
+        bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+      })
+      return toNavPage(page, unwrapNavSessionRow)
+    },
+    async readMoreChildren(params) {
+      const page = await readPage(buildNavigationQuery(workspaceId, params.list, params.part), {
+        at: { after: params.after },
+        rows: clampNavigationRows(params.limit),
+        bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+      })
+      return toNavPage(page, unwrapNavSessionRow)
+    },
+    async locate(params) {
+      const page = await readPage(buildNavigationQuery(workspaceId, params.list, params.part), {
+        at: 'tail',
+        rows: 1,
+        bytes: DEFAULT_NAVIGATION_WINDOW_BYTES
+      })
+      const first = page.items[0]
+      if (!first) return null
+      return unwrapNavLocateRow(first)
+    },
+    moveSession() {
+      return Promise.reject(
+        new CanonicalClientError(
+          'unsupported',
+          'Canonical navigation moveSession method is not yet available in lody-app-protocol'
+        )
+      )
+    },
+    moveSection() {
+      return Promise.reject(
+        new CanonicalClientError(
+          'unsupported',
+          'Canonical navigation moveSection method is not yet available in lody-app-protocol'
+        )
+      )
+    }
+  })
+
   return {
     workspaceId,
     getAttachInfo: () => attachInfo,
@@ -1990,7 +2238,8 @@ export function createCanonicalWorkspaceClient(
     stageAttachments,
     cancelAttachmentStaging,
     createHistoryTransport,
-    createInputTransport
+    createInputTransport,
+    createNavigationTransport
   }
 }
 

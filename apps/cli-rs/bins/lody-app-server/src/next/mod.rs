@@ -47,6 +47,7 @@ mod terminate;
 mod test_support;
 mod workflow;
 
+mod navigation_source;
 mod source;
 mod status;
 mod watch;

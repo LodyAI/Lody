@@ -14,225 +14,12 @@ use lody_client::desktop_workspace::{
 };
 use lody_ports::{PortError, PortErrorKind};
 use parking_lot::Mutex;
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Weak},
-};
+use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
 
-/// Only the two edges that were actually delivered are kept. The connection
-/// owns these tokens. A different window, projection, direction or revision
-/// cannot accidentally resume a read.
-#[derive(Default)]
-pub(super) struct Cursors {
-    pages: VecDeque<Cursor>,
-    children: VecDeque<ChildCursor>,
-    loro_bodies: VecDeque<LoroBodyHint>,
-    roost_bodies: VecDeque<RoostBodyHint>,
-}
-
-struct Cursor {
-    token: String,
-    query: Arc<Query>,
-    revision: u64,
-    older: bool,
-    anchor: Anchor,
-}
-
-struct ChildCursor {
-    token: String,
-    parent_id: String,
-    revision: u64,
-    after_id: String,
-}
-
-/// Server-side pointer from a delivered Loro row identity to its
-/// `(room_tx_id, idx)`. Never stores body text and never leaves the host.
-struct LoroBodyHint {
-    session_id: SessionId,
-    id: String,
-    version: Revision,
-    room_tx_id: u64,
-    /// `None` poisons an ambiguous duplicate `(session_id, id, version)` at `room_tx_id`.
-    idx: Option<u64>,
-}
-
-/// Server-side pointer from a delivered Roost row identity to its 32-hex
-/// primary turn key. Never stores body text and never leaves the host.
-struct RoostBodyHint {
-    session_id: SessionId,
-    id: String,
-    version: Revision,
-    key: String,
-}
-
-const MAX_CHILD_CURSORS: usize = 64;
-const MAX_LORO_BODY_HINTS: usize = 256;
-const MAX_ROOST_BODY_HINTS: usize = 256;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Anchor {
-    List(String),
-    History { key: String, include_sibling: bool },
-    Loro(u64),
-}
-
-impl Cursors {
-    pub(super) fn clear(&mut self) {
-        self.pages.clear();
-        self.children.clear();
-        self.loro_bodies.clear();
-        self.roost_bodies.clear();
-    }
-    fn upsert_roost_body(
-        &mut self,
-        session_id: &SessionId,
-        id: String,
-        version: Revision,
-        key: String,
-    ) {
-        if let Some(pos) = self
-            .roost_bodies
-            .iter()
-            .position(|h| &h.session_id == session_id && h.id == id && h.version == version)
-        {
-            self.roost_bodies.remove(pos);
-        } else if self.roost_bodies.len() >= MAX_ROOST_BODY_HINTS {
-            self.roost_bodies.pop_front();
-        }
-        self.roost_bodies.push_back(RoostBodyHint {
-            session_id: session_id.clone(),
-            id,
-            version,
-            key,
-        });
-    }
-    fn seek_roost_body(
-        &self,
-        session_id: &SessionId,
-        id: &str,
-        version: Revision,
-    ) -> Option<String> {
-        self.roost_bodies
-            .iter()
-            .rev()
-            .find(|h| &h.session_id == session_id && h.id == id && h.version == version)
-            .map(|h| h.key.clone())
-    }
-    fn upsert_loro_body(
-        &mut self,
-        session_id: &SessionId,
-        id: String,
-        version: Revision,
-        room_tx_id: u64,
-        idx: Option<u64>,
-    ) {
-        if let Some(pos) = self
-            .loro_bodies
-            .iter()
-            .position(|h| &h.session_id == session_id && h.id == id && h.version == version)
-        {
-            let Some(mut hint) = self.loro_bodies.remove(pos) else {
-                return;
-            };
-            if hint.room_tx_id > room_tx_id {
-                self.loro_bodies.insert(pos, hint);
-                return;
-            }
-            if hint.room_tx_id == room_tx_id {
-                hint.idx = match (hint.idx, idx) {
-                    (Some(prev), Some(next)) if prev == next => Some(prev),
-                    _ => None,
-                };
-            } else {
-                hint.room_tx_id = room_tx_id;
-                hint.idx = idx;
-            }
-            self.loro_bodies.push_back(hint);
-            return;
-        }
-        if self.loro_bodies.len() >= MAX_LORO_BODY_HINTS {
-            self.loro_bodies.pop_front();
-        }
-        self.loro_bodies.push_back(LoroBodyHint {
-            session_id: session_id.clone(),
-            id,
-            version,
-            room_tx_id,
-            idx,
-        });
-    }
-    fn seek_loro_body(
-        &self,
-        session_id: &SessionId,
-        id: &str,
-        version: Revision,
-    ) -> Result<(u64, u64), Error> {
-        self.loro_bodies
-            .iter()
-            .rev()
-            .find(|h| &h.session_id == session_id && h.id == id && h.version == version)
-            .and_then(|h| h.idx.map(|idx| (h.room_tx_id, idx)))
-            .ok_or(Error::Stale)
-    }
-    fn seek(&self, query: &Query, at: &Position) -> Result<Option<(u64, Anchor)>, Error> {
-        let (token, older) = match at {
-            Position::Head | Position::Tail | Position::Anchor(_) | Position::Around(_) => {
-                return Ok(None);
-            }
-            Position::Before(s) => (s, true),
-            Position::After(s) => (s, false),
-        };
-        self.pages
-            .iter()
-            .rev()
-            .find(|c| &c.token == token && c.older == older && c.query.as_ref() == query)
-            .map(|c| Some((c.revision, c.anchor.clone())))
-            .ok_or(Error::Stale)
-    }
-    fn remember(&mut self, edge: Cursor) {
-        if self.pages.iter().any(|c| c.token == edge.token) {
-            return;
-        }
-        if self.pages.len() >= 256 {
-            self.pages.pop_front();
-        }
-        self.pages.push_back(edge);
-    }
-    pub(super) fn seek_child(&self, parent_id: &str, token: &str) -> Result<(u64, String), Error> {
-        self.children
-            .iter()
-            .rev()
-            .find(|c| c.token == token && c.parent_id == parent_id)
-            .map(|c| (c.revision, c.after_id.clone()))
-            .ok_or(Error::Stale)
-    }
-    pub(super) fn remember_child(
-        &mut self,
-        parent_id: &str,
-        revision: u64,
-        after_id: &str,
-    ) -> String {
-        if let Some(existing) =
-            self.children.iter().rev().find(|c| {
-                c.parent_id == parent_id && c.revision == revision && c.after_id == after_id
-            })
-        {
-            return existing.token.clone();
-        }
-        let token = uuid::Uuid::new_v4().simple().to_string();
-        if self.children.len() >= MAX_CHILD_CURSORS {
-            self.children.pop_front();
-        }
-        self.children.push_back(ChildCursor {
-            token: token.clone(),
-            parent_id: parent_id.to_owned(),
-            revision,
-            after_id: after_id.to_owned(),
-        });
-        token
-    }
-}
+#[cfg(test)]
+use lody_mobile_projection::next_cursors::MAX_LORO_BODY_HINTS;
+pub(super) use lody_mobile_projection::next_cursors::{Anchor, Cursors, PageCursor};
 
 /// The local Desktop server has one verified owner. Do not pin a window,
 /// repository or projection after its last connected reader has gone away.
@@ -253,6 +40,7 @@ impl ListRegistry {
             owner: owner.clone(),
             source: meta.clone(),
             state: Mutex::default(),
+            nav: Mutex::default(),
             readers: ReaderGroup::default(),
         });
         *entry = Arc::downgrade(&index);
@@ -344,11 +132,12 @@ fn badge_frame(revision: u32, unread: u32, waiting: u32) -> Frame {
 }
 
 pub(super) struct ListIndex {
-    owner: Owner,
+    pub(super) owner: Owner,
     // Identity only. Use the caller's live handle for every read so closing
     // the first window never cancels the other readers.
     source: NextMeta,
     state: Mutex<IndexState>,
+    pub(super) nav: Mutex<super::navigation_source::NavCache>,
     readers: ReaderGroup<Host>,
 }
 
@@ -388,7 +177,7 @@ fn log_list_index(
     );
 }
 
-fn check_cancelled(cancel: &CancellationToken) -> Result<(), Error> {
+pub(super) fn check_cancelled(cancel: &CancellationToken) -> Result<(), Error> {
     if cancel.is_cancelled() {
         Err(Error::Closed)
     } else {
@@ -597,6 +386,10 @@ impl ListIndex {
     }
 }
 
+pub(super) fn nav_row(message: Message, before: Option<Anchor>, after: Option<Anchor>) -> Row {
+    Row { message, before, after, loro_idx: None, roost_key: None }
+}
+
 pub(super) struct Row {
     message: Message,
     before: Option<Anchor>,
@@ -646,13 +439,11 @@ impl LocalWindow for Source {
         let mut staged = Vec::new();
         let mut cursors = self.cursors.lock();
         let mut make = |older: bool, anchor: Anchor| {
-            if let Some(c) = cursors.pages.iter().rev().find(|c| {
-                c.revision == revision && c.older == older && c.anchor == anchor && c.query == query
-            }) {
-                return c.token.clone();
+            if let Some(token) = cursors.find_page_token(&query, revision, older, &anchor) {
+                return token;
             }
             let token = uuid::Uuid::new_v4().simple().to_string();
-            staged.push(Cursor {
+            staged.push(PageCursor {
                 token: token.clone(),
                 query: query.clone(),
                 revision,
@@ -752,12 +543,7 @@ impl LocalWindow for Source {
                     let (id, version, idx, eligible) = staged_loro.swap_remove(pos);
                     if eligible
                         || idx.is_none()
-                        || cursors.loro_bodies.iter().any(|hint| {
-                            &hint.session_id == session_id
-                                && hint.id == id
-                                && hint.version == version
-                                && hint.room_tx_id == revision
-                        })
+                        || cursors.has_loro_body_hint(session_id, &id, version, revision)
                     {
                         cursors.upsert_loro_body(session_id, id, version, revision, idx);
                     }
@@ -788,7 +574,9 @@ impl Host {
         let reverse = !matches!(window.at, Position::Head | Position::After(_));
         let limit = usize::from(window.rows);
         let frame = match query {
-            Query::Navigation { .. } => return Err(Error::Unsupported),
+            Query::Navigation { list, part, .. } => {
+                super::navigation_source::capture(self, list, part, seek, &window.at, limit).await?
+            }
             Query::Badge { .. } => {
                 if window.at != Position::Tail || window.rows != 1 {
                     return Err(Error::InvalidRequest);
@@ -1002,7 +790,7 @@ pub(super) fn anchor_source_for_test(frame: Frame, cursors: Arc<Mutex<Cursors>>)
 
 #[cfg(test)]
 pub(super) fn cursor_count(cursors: &Arc<Mutex<Cursors>>) -> usize {
-    cursors.lock().pages.len()
+    cursors.lock().page_count()
 }
 
 #[cfg(test)]
@@ -2882,7 +2670,7 @@ mod tests {
                 Some(i as u64),
             );
         }
-        assert_eq!(cursors.lock().loro_bodies.len(), MAX_LORO_BODY_HINTS);
+        assert_eq!(cursors.lock().loro_body_count(), MAX_LORO_BODY_HINTS);
         assert_eq!(
             cursors
                 .lock()
@@ -2898,7 +2686,7 @@ mod tests {
             Ok((12, MAX_LORO_BODY_HINTS as u64))
         );
         cursors.lock().clear();
-        assert!(cursors.lock().loro_bodies.is_empty());
+        assert_eq!(cursors.lock().loro_body_count(), 0);
 
         // Missing/unknown history backend fails closed with Unauthorized (never falls back).
         let empty = serde_json::Map::new();

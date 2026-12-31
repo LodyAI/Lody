@@ -1144,4 +1144,235 @@ mod tests {
         assert_eq!(client.check_retention(300_009), "keep");
         assert_eq!(client.check_retention(300_010), "mask");
     }
+
+    #[test]
+    fn navigation_watch_read_and_details_round_trip_through_wasm_client() {
+        use lody_app_protocol::next::{
+            NavCountKind, NavGroupDetail, NavGroupKind, NavLocateDetail, NavSessionDetail,
+            NavSidebarItemKind, NavigationGroupBy, NavigationList, NavigationPart, NavigationScope,
+            RowDetail,
+        };
+
+        let nav_list = || {
+            Box::new(NavigationList::Active {
+                scope: NavigationScope::Mine,
+                owners: None,
+                machines: None,
+                projects: None,
+                group_by: NavigationGroupBy::Status,
+                zone: "UTC".into(),
+                search: None,
+            })
+        };
+        let nav_page = |rev: u32, id: &str, detail: RowDetail| Page {
+            revision: Revision(rev),
+            items: vec![Message {
+                id: TurnId(id.into()),
+                version: Revision(rev),
+                body: String::new(),
+                detail: Some(detail),
+            }],
+            info: PageInfo {
+                before: None,
+                after: None,
+                consistency: Consistency::Snapshot,
+                coverage: Coverage::Complete,
+                sync: Sync::Local,
+                coverage_reason: None,
+                anchor: None,
+                sync_detail: None,
+            },
+        };
+        let nav_reply = |id: u32, push: Option<Push>, page: Page| {
+            serde_json::to_string(&Reply {
+                id,
+                result: Snapshot {
+                    scope_id: SCOPE,
+                    push,
+                    page,
+                },
+            })
+            .unwrap()
+        };
+        let group_detail = |count: u32| {
+            RowDetail::NavGroup(Box::new(NavGroupDetail {
+                key: "focus".into(),
+                kind: NavGroupKind::Focus,
+                label: "Focus".into(),
+                count,
+                count_kind: NavCountKind::Exact,
+                collapsed_by_default: Some(false),
+                machine_id: None,
+                local_project_id: None,
+                repo_full_name: None,
+                pin_section_id: None,
+                order_key: None,
+                has_waiting_permission: Some(false),
+                has_unread: Some(true),
+                can_manage: Some(true),
+            }))
+        };
+        let session_detail = |id: &str| {
+            RowDetail::NavSession(Box::new(NavSessionDetail {
+                id: id.into(),
+                kind: NavSidebarItemKind::Chat,
+                title: "Nav session".into(),
+                group_key: "focus".into(),
+                section_label: Some("Focus".into()),
+                subtitle: None,
+                repo_full_name: None,
+                repo_provider: None,
+                branch_name: None,
+                machine_id: Some("m1".into()),
+                machine_name: None,
+                local_project_id: None,
+                history_backend: None,
+                latest_message_at: 1_760_000_000_000,
+                opened_by_session_id: None,
+                opener_root_session_id: None,
+                opened_by_row_session_id: None,
+                has_children: false,
+                child_count: None,
+                child_count_kind: None,
+                is_pinned: Some(false),
+                follows_parent: Some(false),
+                placeholder_for_id: None,
+                placeholder_parent_row_id: None,
+                order_key: None,
+                snoozed_until: None,
+                settled_at: None,
+                focus_restored_at: None,
+                last_read_at: None,
+                is_working: Some(false),
+                has_unread_messages: Some(true),
+                is_offline: Some(false),
+                is_waiting_permission: Some(false),
+                has_failed_turn: Some(false),
+                delivery_stalled: Some(false),
+                woken: Some(false),
+                idle: Some(false),
+                tab_summary: None,
+                folded_activity: None,
+                pr: None,
+                diff_stats: None,
+                owner: None,
+                is_worktree: Some(false),
+                external_history_provider: None,
+                sharing: None,
+                project_group: Some(false),
+                can_manage: Some(true),
+                can_prefer: Some(true),
+                read_only: Some(false),
+            }))
+        };
+        let locate_detail = RowDetail::NavLocate(Box::new(NavLocateDetail {
+            session_id: "s-child".into(),
+            group_key: "focus".into(),
+            parent_id: Some("s-root".into()),
+            layout_revision: 2,
+            is_placeholder: None,
+        }));
+
+        let mut client = Client::new(SCOPE, CAPS);
+        let push = Some(Push {
+            frames: 2,
+            bytes: 4_096,
+            replace: true,
+        });
+
+        // Watch Groups + receive NavGroup + live Change::Replace with bumped layout_revision.
+        let watch_groups = serde_json::to_string(&Watch {
+            query: Query::Navigation {
+                workspace_id: WorkspaceId("lw_test".into()),
+                list: nav_list(),
+                part: Box::new(NavigationPart::Groups {}),
+            },
+            window: Window {
+                at: Position::Head,
+                rows: 16,
+                bytes: 32_768,
+            },
+            push,
+            replace: None,
+        })
+        .unwrap();
+        let w_call: Call = serde_json::from_str(&client.watch(&watch_groups).unwrap()).unwrap();
+        let groups_val: serde_json::Value = serde_json::from_str(
+            &client
+                .receive(&nav_reply(w_call.id, push, nav_page(1, "focus", group_detail(1))))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(groups_val["revision"], 1);
+        assert_eq!(groups_val["items"][0]["detail"]["kind"], "navGroup");
+        assert_eq!(groups_val["items"][0]["detail"]["group"]["kind"], "focus");
+
+        let replace = serde_json::to_string(&Notice::Changed(Changed {
+            watch_id: WatchId(w_call.id),
+            seq: 1,
+            change: Change::Replace {
+                base: Revision(1),
+                page: nav_page(2, "focus", group_detail(2)),
+            },
+        }))
+        .unwrap();
+        let replaced: serde_json::Value =
+            serde_json::from_str(&client.notice(&replace).unwrap()).unwrap();
+        assert_eq!(replaced["page"]["revision"], 2);
+        assert_eq!(replaced["page"]["items"][0]["detail"]["group"]["count"], 2);
+        assert_eq!(replaced["ack"]["params"]["revision"], 2);
+
+        // Read Roots (NavSession).
+        let read_roots = serde_json::to_string(&PageRequest {
+            query: Query::Navigation {
+                workspace_id: WorkspaceId("lw_test".into()),
+                list: nav_list(),
+                part: Box::new(NavigationPart::Roots {
+                    group: "focus".into(),
+                    layout: 2,
+                }),
+            },
+            window: Window {
+                at: Position::Head,
+                rows: 16,
+                bytes: 32_768,
+            },
+        })
+        .unwrap();
+        let r_call: Call = serde_json::from_str(&client.read(&read_roots).unwrap()).unwrap();
+        let roots_val: serde_json::Value = serde_json::from_str(
+            &client
+                .receive(&nav_reply(r_call.id, None, nav_page(2, "s-root", session_detail("s-root"))))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(roots_val["items"][0]["detail"]["kind"], "navSession");
+        assert_eq!(roots_val["items"][0]["detail"]["session"]["kind"], "chat");
+        assert_eq!(roots_val["items"][0]["detail"]["session"]["id"], "s-root");
+
+        // Read Locate (NavLocate).
+        let read_locate = serde_json::to_string(&PageRequest {
+            query: Query::Navigation {
+                workspace_id: WorkspaceId("lw_test".into()),
+                list: nav_list(),
+                part: Box::new(NavigationPart::Locate {
+                    session_id: "s-child".into(),
+                    layout: Some(2),
+                }),
+            },
+            window: Window::tail(1, 32_768),
+        })
+        .unwrap();
+        let l_call: Call = serde_json::from_str(&client.read(&read_locate).unwrap()).unwrap();
+        let locate_val: serde_json::Value = serde_json::from_str(
+            &client
+                .receive(&nav_reply(l_call.id, None, nav_page(2, "s-child", locate_detail)))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(locate_val["items"][0]["detail"]["kind"], "navLocate");
+        assert_eq!(locate_val["items"][0]["detail"]["locate"]["groupKey"], "focus");
+        assert_eq!(locate_val["items"][0]["detail"]["locate"]["parentId"], "s-root");
+        assert_eq!(locate_val["items"][0]["detail"]["locate"]["layoutRevision"], 2);
+    }
 }

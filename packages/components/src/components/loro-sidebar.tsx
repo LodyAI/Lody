@@ -103,6 +103,7 @@ import {
 } from './session-list';
 import {
   SidebarUpdatedSessionList,
+  type SidebarBucketCount,
   type SidebarStatusTiers,
   type SidebarUpdatedBucketKey,
   type SidebarUpdatedItem,
@@ -807,6 +808,7 @@ export interface LoroSidebarProps {
   onSetPinSectionHidden?: (sectionKey: string, hidden: boolean) => void;
   /** Extra top-level rows revealed per pin section, keyed by `pinSectionKey(section.id)`. */
   pinnedRevealedRows?: Readonly<Record<string, number>>;
+  pinnedHasMore?: Readonly<Record<string, boolean>>;
   onShowMorePinSection?: (sectionKey: string) => void;
   onShowLessPinSection?: (sectionKey: string) => void;
   /** Create, rename, delete and move between pin sections; absent hides those controls. */
@@ -821,6 +823,9 @@ export interface LoroSidebarProps {
    * top-level rows "Show more" has uncovered beyond it.
    */
   updatedRevealedRows?: Partial<Record<SidebarUpdatedBucketKey, number>>;
+  updatedHasMoreByBucket?: Partial<Record<SidebarUpdatedBucketKey, boolean>>;
+  updatedBucketCounts?: Partial<Record<SidebarUpdatedBucketKey, SidebarBucketCount>>;
+  hasCanonicalSidebarContent?: boolean;
   /**
    * Loading state for the 'updated' organize mode. When true and there are no
    * items yet, the list renders a skeleton instead of the empty state — keeps
@@ -1479,12 +1484,16 @@ export const LoroSidebar = memo(function LoroSidebar({
   hiddenPinSectionKeys,
   onSetPinSectionHidden,
   pinnedRevealedRows,
+  pinnedHasMore,
   onShowMorePinSection,
   onShowLessPinSection,
   pinSectionActions,
   updatedSelectedItemId,
   updatedBucketsCollapsed,
   updatedRevealedRows,
+  updatedHasMoreByBucket,
+  updatedBucketCounts,
+  hasCanonicalSidebarContent = false,
   updatedIsLoading = false,
   showUpdatedProjectNames = true,
   onShowUpdatedProjectNamesChange,
@@ -1865,8 +1874,11 @@ export const LoroSidebar = memo(function LoroSidebar({
     !topContent &&
     !hasPinnedItems &&
     !afterSessionListContent &&
+    !hasCanonicalSidebarContent &&
     !statusTiers?.later.length &&
     !statusTiers?.settled.length &&
+    !updatedBucketCounts?.later?.count &&
+    !updatedBucketCounts?.settled?.count &&
     !sessionListProps?.isLoading;
   const chatScopeIsFiltered = chatScope === 'my' || chatScopeNarrowed;
   const workspaceEmptyState = isWorkspaceEmpty ? (
@@ -2598,6 +2610,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                         hiddenSectionKeys={hiddenPinSectionKeys}
                         onSetSectionHidden={onSetPinSectionHidden}
                         revealedRowsBySection={pinnedRevealedRows}
+                        hasMoreBySection={pinnedHasMore}
                         onShowMoreSection={onShowMorePinSection}
                         onShowLessSection={onShowLessPinSection}
                         headerAction={sectionHeaderFilterAction ?? undefined}
@@ -2635,6 +2648,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                           labels={mergedLabels.updated}
                           collapsedBuckets={updatedBucketsCollapsed}
                           revealedRowsByBucket={updatedRevealedRows}
+                          hasMoreByBucket={updatedHasMoreByBucket}
+                          bucketCounts={updatedBucketCounts}
                           onSelectItem={onSelectUpdatedItem}
                           onToggleBucket={onToggleUpdatedBucket}
                           onShowMore={onShowMoreUpdatedRows}
@@ -2728,6 +2743,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                                 labels={mergedLabels.updated}
                                 collapsedBuckets={updatedBucketsCollapsed}
                                 revealedRowsByBucket={updatedRevealedRows}
+                                hasMoreByBucket={updatedHasMoreByBucket}
+                                bucketCounts={updatedBucketCounts}
                                 onSelectItem={onSelectUpdatedItem}
                                 onToggleBucket={onToggleUpdatedBucket}
                                 onShowMore={onShowMoreUpdatedRows}

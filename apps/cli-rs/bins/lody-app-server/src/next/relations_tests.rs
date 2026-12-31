@@ -420,9 +420,16 @@ fn children_index_excludes_top_level_tracks_moves_deletes_and_filters_foreign_se
 #[test]
 fn child_cursors_are_opaque_scoped_and_live_verification_fails_closed() {
     let mut cursors = Cursors::default();
-    let tok_a = cursors.remember_child("p-a", 7, "c-1");
+    let tok_a = cursors.remember_child_with("p-a", 7, "c-1", || {
+        uuid::Uuid::new_v4().simple().to_string()
+    });
     assert_ne!(tok_a, "c-1"); // never exposes raw child ID in cursor token
-    assert_eq!(cursors.remember_child("p-a", 7, "c-1"), tok_a);
+    assert_eq!(
+        cursors.remember_child_with("p-a", 7, "c-1", || {
+            uuid::Uuid::new_v4().simple().to_string()
+        }),
+        tok_a
+    );
     assert_eq!(cursors.seek_child("p-a", &tok_a), Ok((7, "c-1".to_owned())));
     // Guessing a child ID or replaying across parents fails closed with Stale.
     assert_eq!(cursors.seek_child("p-a", "c-1"), Err(Error::Stale));

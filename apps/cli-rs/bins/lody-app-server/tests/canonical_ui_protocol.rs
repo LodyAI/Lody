@@ -8,11 +8,12 @@ use lody_app_protocol::next::{
     WorkspaceDetachResult,
 };
 use lody_app_protocol::{
-    APP_PROTOCOL_VERSION, ClientRole, DaemonStartParams, InitializeParams, InitializeResult,
-    InitializedNotification, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE, METHOD_CALL_CANCEL, METHOD_INITIALIZE,
-    METHOD_INITIALIZED, METHOD_INPUT_SUBMIT, METHOD_SCOPE_INVALIDATED, METHOD_TURN_STOP,
-    METHOD_VIEW_ACK, METHOD_VIEW_CHANGED, METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE,
+    APP_PROTOCOL_VERSION, ClientCommandDto, ClientExecuteParams, ClientRole, DaemonStartParams,
+    InitializeParams, InitializeResult, InitializedNotification, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE,
+    METHOD_CALL_CANCEL, METHOD_CLIENT_EXECUTE, METHOD_INITIALIZE, METHOD_INITIALIZED,
+    METHOD_INPUT_SUBMIT, METHOD_SCOPE_INVALIDATED, METHOD_TURN_STOP, METHOD_VIEW_ACK,
+    METHOD_VIEW_CHANGED, METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE,
     METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH, RequestId, WireFrame, WireFrameKind,
     WireFrameReassembler, error_codes, split_into_wire_chunks,
 };
@@ -36,6 +37,7 @@ struct Pipe {
     stream: UnixStream,
     buf: Vec<u8>,
     reassembler: WireFrameReassembler,
+    notices: std::collections::VecDeque<Value>,
     seq: u32,
     ack: u32,
 }
@@ -46,6 +48,7 @@ impl Pipe {
             stream: UnixStream::connect(path).await.expect("connect"),
             buf: Vec::with_capacity(8192),
             reassembler: WireFrameReassembler::new(),
+            notices: std::collections::VecDeque::new(),
             seq: 0,
             ack: 0,
         }
@@ -98,12 +101,20 @@ impl Pipe {
         }
     }
 
+    async fn next_notice(&mut self) -> Value {
+        if let Some(msg) = self.notices.pop_front() {
+            return msg;
+        }
+        self.recv_json().await
+    }
+
     async fn request(&mut self, id: RequestId, method: &str, params: Value) -> Value {
         self.send(&JsonRpcRequest::new(id.clone(), method, Some(params)))
             .await;
         loop {
             let msg = self.recv_json().await;
             if msg.get("method").is_some() {
+                self.notices.push_back(msg);
                 continue;
             }
             assert_eq!(msg["id"], serde_json::to_value(&id).expect("id json"));
@@ -760,6 +771,567 @@ async fn canonical_ui_methods_flow_without_next_ready_and_return_real_jsonrpc_er
     let detached2: WorkspaceDetachResult =
         serde_json::from_value(detach_again["result"].clone()).expect("detach again");
     assert!(!detached2.detached);
+
+    ui.close().await;
+    server.shutdown().await;
+    state.agent_subsystem.shutdown().await;
+    state.shutdown_storage().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let dir = tmp.path().join("d");
+    let env = HostEnv::from_lookup(|key| match key {
+        keys::HOME => Some(tmp.path().to_string_lossy().into_owned()),
+        keys::LODY_DATA_DIR => Some(dir.to_string_lossy().into_owned()),
+        keys::LODY_PLATFORM => Some("local".to_owned()),
+        keys::LODY_MCP_HTTP_DISABLED => Some("1".to_owned()),
+        keys::USER => Some("tester".to_owned()),
+        _ => None,
+    })
+    .expect("env");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+    fs::create_dir_all(&dir).expect("create data dir");
+    let machine_id = LocalMachineIdentityStore::new(MachineIdentityConfig {
+        data_dir: dir.clone(),
+        is_default_data_dir: false,
+        namespace: env.platform.namespace().to_string(),
+        user_identity: env.user_identity.clone(),
+        state_anchor_dir: env.state_anchor_dir.clone(),
+        platform: HostEnv::os_platform_tag(),
+    })
+    .with_clock(Arc::clone(&clock) as Arc<dyn ClockPort>)
+    .get_or_create_machine_id()
+    .expect("machine id");
+
+    let ws = WorkspaceId("lw_nav".to_owned());
+    let base_ts = 1_759_999_000_000u64;
+    let total_bulk = 2_000usize;
+    {
+        let hub = LoroEngineHub::open_dir(&dir, machine_id.clone()).expect("open hub");
+        let machine_key = format!("machine-{}", machine_id.0);
+        let mut owned_paths: Vec<(String, String, Value)> = Vec::with_capacity(total_bulk * 7 + 40);
+        owned_paths.push(("m".into(), machine_key, json!({})));
+        let mut push_session = |sid: &str, title: &str, ts: u64, extra: &[(&str, Value)]| {
+            let doc = format!("session-{sid}");
+            owned_paths.push(("e".into(), doc.clone(), json!(true)));
+            owned_paths.push(("m".into(), format!("{doc}\0machineId"), json!(machine_id.0)));
+            owned_paths.push(("m".into(), format!("{doc}\0userId"), json!("local:owner")));
+            owned_paths.push(("m".into(), format!("{doc}\0historyBackend"), json!("roost")));
+            owned_paths.push(("m".into(), format!("{doc}\0title"), json!(title)));
+            owned_paths.push(("m".into(), format!("{doc}\0status"), json!({"type":"idle"})));
+            owned_paths.push(("m".into(), format!("{doc}\0lastMessageAt"), json!(ts)));
+            for (k, v) in extra {
+                owned_paths.push(("m".into(), format!("{doc}\0{k}"), v.clone()));
+            }
+        };
+        push_session("s-pin", "Pinned root", base_ts + 9_000, &[("isPinned", json!(true))]);
+        push_session(
+            "s-parent",
+            "Parent root",
+            base_ts + 8_000,
+            &[("orderKey", json!("a0"))],
+        );
+        push_session(
+            "s-child",
+            "Child session",
+            base_ts + 8_500,
+            &[("openedBySessionId", json!("s-parent"))],
+        );
+        push_session(
+            "s-settled",
+            "Settled root",
+            base_ts + 100,
+            &[("settledAt", json!(base_ts + 200))],
+        );
+        for i in 0..total_bulk {
+            let sid = format!("bulk-{i:04}");
+            let title = format!("Bulk {i:04}");
+            push_session(&sid, &title, base_ts + (i as u64), &[]);
+        }
+
+        // Write in bounded chunks using flock_put_batch with exact Meta keys.
+        let mut ops: Vec<Vec<String>> = Vec::with_capacity(owned_paths.len());
+        for (ns, key, _) in &owned_paths {
+            let mut segs = vec![ns.clone()];
+            for part in key.split('\0') {
+                segs.push(part.to_owned());
+            }
+            ops.push(segs);
+        }
+        // First entry was machine ownerUserId; rewrite it cleanly.
+        let mut batch: Vec<(&[&str], &Value)> = Vec::new();
+        let owner_val = json!("local:owner");
+        let machine_doc = format!("machine-{}", machine_id.0);
+        let owner_key = ["m", machine_doc.as_str(), "ownerUserId"];
+        batch.push((&owner_key, &owner_val));
+        hub.flock_put_batch(&ws, &DataPlaneRoom::Meta, &batch)
+            .expect("seed machine owner");
+
+        let seg_refs: Vec<Vec<&str>> = ops
+            .iter()
+            .skip(1)
+            .map(|segs| segs.iter().map(String::as_str).collect())
+            .collect();
+        for chunk in (0..seg_refs.len()).step_by(500) {
+            let end = (chunk + 500).min(seg_refs.len());
+            let pairs: Vec<(&[&str], &Value)> = (chunk..end)
+                .map(|idx| (seg_refs[idx].as_slice(), &owned_paths[idx + 1].2))
+                .collect();
+            hub.flock_put_batch(&ws, &DataPlaneRoom::Meta, &pairs)
+                .expect("seed bulk meta batch");
+        }
+    }
+
+    let mut cfg =
+        AppServerAssemblyConfig::new(dir.clone(), "host-nav".to_owned(), None, clock, ids);
+    cfg.desktop_host_managed = true;
+    cfg.daemon_config.desktop_host_managed = true;
+    cfg.daemon_config.host_env = Some(env);
+    cfg.daemon_config.enable_local_ipc = false;
+    let state = Box::pin(build_assembled_server_state(cfg))
+        .await
+        .expect("assemble");
+    fs::write(dir.join("local-identity.json"), br#"{"userId":"local:owner"}"#).expect("identity");
+    fs::write(
+        dir.join("workspace-catalog.json"),
+        br#"{"workspaces":[{"workspaceId":"lw_nav","role":"owner","state":"active","slug":"local"}]}"#,
+    )
+    .expect("catalog");
+    state
+        .ports
+        .host_control
+        .start_daemon(DaemonStartParams::default(), 1)
+        .await
+        .expect("start daemon");
+
+    let socket = tmp.path().join("nav.sock");
+    let server = start_uds_server(&socket, Arc::clone(&state)).expect("uds server");
+    let (token, _) = state.tokens.mint_ui_token(
+        state.ports.ids.as_ref(),
+        state.ports.clock.as_ref(),
+        None,
+        None,
+    );
+    let mut ui = Pipe::connect(&socket).await;
+    handshake(&mut ui, &token).await;
+
+    let attach = ui
+        .request(
+            RequestId::Number(1),
+            METHOD_WORKSPACE_ATTACH,
+            json!({ "workspaceId": "lw_nav" }),
+        )
+        .await;
+    assert!(attach.get("error").is_none(), "{attach}");
+
+    let list = json!({
+        "kind": "active",
+        "scope": "mine",
+        "groupBy": "status",
+        "zone": "UTC"
+    });
+
+    // Watch groups (initial snapshot carries layout_revision in page.revision).
+    let watch_groups = ui
+        .request(
+            RequestId::Number(10),
+            METHOD_VIEW_WATCH,
+            json!({
+                "query": {
+                    "kind": "navigation",
+                    "workspaceId": "lw_nav",
+                    "list": list,
+                    "part": { "kind": "groups" }
+                },
+                "window": { "at": "head", "rows": 20, "bytes": 32768 },
+                "push": { "frames": 2, "bytes": 32768, "replace": true }
+            }),
+        )
+        .await;
+    assert!(watch_groups.get("error").is_none(), "{watch_groups}");
+    let layout_rev = watch_groups["result"]["page"]["revision"]
+        .as_u64()
+        .expect("layout revision");
+    assert!(layout_rev >= 1, "{watch_groups}");
+    let group_keys: Vec<&str> = watch_groups["result"]["page"]["items"]
+        .as_array()
+        .expect("group items")
+        .iter()
+        .map(|it| it["id"].as_str().expect("group id"))
+        .collect();
+    assert_eq!(group_keys, vec!["pinned", "focus", "later", "settled"]);
+    assert_eq!(
+        watch_groups["result"]["page"]["items"][0]["detail"]["kind"],
+        "navGroup"
+    );
+    assert_eq!(
+        watch_groups["result"]["page"]["items"][0]["detail"]["group"]["kind"],
+        "pinned"
+    );
+    assert_eq!(
+        watch_groups["result"]["page"]["items"][1]["detail"]["group"]["count"],
+        (total_bulk + 2) as u64
+    );
+
+    // Bounded forward pagination over 2,001 focus roots with Head -> After -> Before.
+    let head_roots = ui
+        .request(
+            RequestId::Number(20),
+            METHOD_VIEW_READ,
+            json!({
+                "query": {
+                    "kind": "navigation",
+                    "workspaceId": "lw_nav",
+                    "list": list,
+                    "part": { "kind": "roots", "group": "focus", "layout": layout_rev }
+                },
+                "window": { "at": "head", "rows": 50, "bytes": 65536 }
+            }),
+        )
+        .await;
+    assert!(head_roots.get("error").is_none(), "{head_roots}");
+    assert!(head_roots["result"]["page"]["before"].is_null());
+    let after_tok = head_roots["result"]["page"]["after"]
+        .as_str()
+        .expect("after cursor")
+        .to_owned();
+    let head_ids: Vec<&str> = head_roots["result"]["page"]["items"]
+        .as_array()
+        .expect("head items")
+        .iter()
+        .map(|it| it["id"].as_str().expect("root id"))
+        .collect();
+    assert!(!head_ids.is_empty());
+    assert!(head_ids.len() <= 50);
+    assert_eq!(head_ids[0], "s-parent");
+    assert_eq!(
+        head_roots["result"]["page"]["items"][0]["detail"]["kind"],
+        "navSession"
+    );
+    assert_eq!(
+        head_roots["result"]["page"]["items"][0]["detail"]["session"]["hasChildren"],
+        true
+    );
+
+    let next_roots = ui
+        .request(
+            RequestId::Number(21),
+            METHOD_VIEW_READ,
+            json!({
+                "query": {
+                    "kind": "navigation",
+                    "workspaceId": "lw_nav",
+                    "list": list,
+                    "part": { "kind": "roots", "group": "focus", "layout": layout_rev }
+                },
+                "window": { "at": { "after": after_tok }, "rows": 50, "bytes": 65536 }
+            }),
+        )
+        .await;
+    assert!(next_roots.get("error").is_none(), "{next_roots}");
+    let next_ids: Vec<&str> = next_roots["result"]["page"]["items"]
+        .as_array()
+        .expect("next items")
+        .iter()
+        .map(|it| it["id"].as_str().expect("root id"))
+        .collect();
+    assert!(!next_ids.is_empty());
+    assert!(next_ids.iter().all(|id| !head_ids.contains(id)));
+    let before_tok = next_roots["result"]["page"]["before"]
+        .as_str()
+        .expect("before cursor")
+        .to_owned();
+
+    let back_roots = ui
+        .request(
+            RequestId::Number(22),
+            METHOD_VIEW_READ,
+            json!({
+                "query": {
+                    "kind": "navigation",
+                    "workspaceId": "lw_nav",
+                    "list": list,
+                    "part": { "kind": "roots", "group": "focus", "layout": layout_rev }
+                },
+                "window": { "at": { "before": before_tok }, "rows": 50, "bytes": 65536 }
+            }),
+        )
+        .await;
+    assert!(back_roots.get("error").is_none(), "{back_roots}");
+    let back_ids: Vec<&str> = back_roots["result"]["page"]["items"]
+        .as_array()
+        .expect("back items")
+        .iter()
+        .map(|it| it["id"].as_str().expect("root id"))
+        .collect();
+    assert_eq!(back_ids[back_ids.len() - 1], head_ids[head_ids.len() - 1]);
+
+    // Tail read returns the final visual page (after == null, before != null, non-reversed order).
+    let tail_roots = ui
+        .request(
+            RequestId::Number(23),
+            METHOD_VIEW_READ,
+            json!({
+                "query": {
+                    "kind": "navigation",
+                    "workspaceId": "lw_nav",
+                    "list": list,
+                    "part": { "kind": "roots", "group": "focus", "layout": layout_rev }
+                },
+                "window": { "at": "tail", "rows": 10, "bytes": 65536 }
+            }),
+        )
+        .await;
+    assert!(tail_roots.get("error").is_none(), "{tail_roots}");
+    assert!(tail_roots["result"]["page"]["after"].is_null());
+    assert!(tail_roots["result"]["page"]["before"].is_string());
+    let tail_ids: Vec<&str> = tail_roots["result"]["page"]["items"]
+        .as_array()
+        .expect("tail items")
+        .iter()
+        .map(|it| it["id"].as_str().expect("root id"))
+        .collect();
+    assert_eq!(tail_ids.len(), 10);
+    // Ascending IDs follow manual orderKey `"a0"`, so tail is `bulk-1990..=bulk-1999`.
+    assert_eq!(tail_ids[0], "bulk-1990");
+    assert_eq!(tail_ids[tail_ids.len() - 1], "bulk-1999");
+
+    // Children page under s-parent.
+    let children = ui
+        .request(
+            RequestId::Number(24),
+            METHOD_VIEW_READ,
+            json!({
+                "query": {
+                    "kind": "navigation",
+                    "workspaceId": "lw_nav",
+                    "list": list,
+                    "part": { "kind": "children", "parent": "s-parent", "layout": layout_rev }
+                },
+                "window": { "at": "head", "rows": 10, "bytes": 16384 }
+            }),
+        )
+        .await;
+    assert!(children.get("error").is_none(), "{children}");
+    assert_eq!(children["result"]["page"]["items"].as_array().expect("children").len(), 1);
+    assert_eq!(children["result"]["page"]["items"][0]["id"], "s-child");
+
+    // Locate returns groupKey, parentId, and layoutRevision for nested child and bulk session.
+    let locate_child = ui
+        .request(
+            RequestId::Number(25),
+            METHOD_VIEW_READ,
+            json!({
+                "query": {
+                    "kind": "navigation",
+                    "workspaceId": "lw_nav",
+                    "list": list,
+                    "part": { "kind": "locate", "sessionId": "s-child", "layout": layout_rev }
+                },
+                "window": { "at": "tail", "rows": 1, "bytes": 16384 }
+            }),
+        )
+        .await;
+    assert!(locate_child.get("error").is_none(), "{locate_child}");
+    assert_eq!(
+        locate_child["result"]["page"]["items"][0]["detail"],
+        json!({
+            "kind": "navLocate",
+            "locate": {
+                "sessionId": "s-child",
+                "groupKey": "focus",
+                "parentId": "s-parent",
+                "layoutRevision": layout_rev
+            }
+        })
+    );
+
+    let locate_bulk = ui
+        .request(
+            RequestId::Number(26),
+            METHOD_VIEW_READ,
+            json!({
+                "query": {
+                    "kind": "navigation",
+                    "workspaceId": "lw_nav",
+                    "list": list,
+                    "part": { "kind": "locate", "sessionId": "bulk-1500", "layout": layout_rev }
+                },
+                "window": { "at": "tail", "rows": 1, "bytes": 16384 }
+            }),
+        )
+        .await;
+    assert!(locate_bulk.get("error").is_none(), "{locate_bulk}");
+    assert_eq!(
+        locate_bulk["result"]["page"]["items"][0]["detail"]["locate"]["groupKey"],
+        "focus"
+    );
+
+    let locate_missing = ui
+        .request(
+            RequestId::Number(27),
+            METHOD_VIEW_READ,
+            json!({
+                "query": {
+                    "kind": "navigation",
+                    "workspaceId": "lw_nav",
+                    "list": list,
+                    "part": { "kind": "locate", "sessionId": "does-not-exist" }
+                },
+                "window": { "at": "tail", "rows": 1, "bytes": 16384 }
+            }),
+        )
+        .await;
+    assert!(locate_missing.get("error").is_none(), "{locate_missing}");
+    assert!(locate_missing["result"]["page"]["items"].as_array().expect("empty").is_empty());
+
+    // Live structural Meta update via nextManage (archive -> restore) bumps layout_revision
+    // monotonically even across A -> B -> A and pushes view/changed.
+    let archive_req = serde_json::to_value(ClientExecuteParams {
+        command: ClientCommandDto::Extended {
+            namespace: "desktopWorkspace".to_owned(),
+            action: "nextManage".to_owned(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": "lw_nav",
+                "data": { "action": "archive", "sessionId": "bulk-0000", "archived": true }
+            }),
+        },
+    })
+    .expect("archive params");
+    let archive_resp = ui
+        .request(RequestId::Number(28), METHOD_CLIENT_EXECUTE, archive_req)
+        .await;
+    assert!(archive_resp.get("error").is_none(), "{archive_resp}");
+    assert_eq!(
+        archive_resp["result"]["reply"]["data"]["value"], true,
+        "{archive_resp}"
+    );
+
+    let new_rev = loop {
+        let msg = ui.next_notice().await;
+        if msg["method"] == METHOD_VIEW_CHANGED && msg["params"]["watchId"] == 10 {
+            let rev = msg["params"]["revision"]
+                .as_u64()
+                .or_else(|| msg["params"]["page"]["revision"].as_u64())
+                .unwrap_or_else(|| panic!("changed revision missing: {msg}"));
+            assert!(rev > layout_rev, "{msg}");
+            break rev;
+        }
+    };
+
+    // Stale layout on roots, children, and locate fails with Error::Stale.
+    for (req_id, part) in [
+        (30, json!({ "kind": "roots", "group": "focus", "layout": layout_rev })),
+        (31, json!({ "kind": "children", "parent": "s-parent", "layout": layout_rev })),
+        (32, json!({ "kind": "locate", "sessionId": "s-child", "layout": layout_rev })),
+    ] {
+        let stale = ui
+            .request(
+                RequestId::Number(req_id),
+                METHOD_VIEW_READ,
+                json!({
+                    "query": {
+                        "kind": "navigation",
+                        "workspaceId": "lw_nav",
+                        "list": list,
+                        "part": part
+                    },
+                    "window": {
+                        "at": if req_id == 32 { "tail" } else { "head" },
+                        "rows": if req_id == 32 { 1 } else { 10 },
+                        "bytes": 16384
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(stale["error"]["code"], NextError::Stale.to_jsonrpc_code(), "{stale}");
+    }
+
+    // Fresh layout_rev succeeds and bulk-0000 is no longer in the active list.
+    let located_archived = ui
+        .request(
+            RequestId::Number(33),
+            METHOD_VIEW_READ,
+            json!({
+                "query": {
+                    "kind": "navigation",
+                    "workspaceId": "lw_nav",
+                    "list": list,
+                    "part": { "kind": "locate", "sessionId": "bulk-0000", "layout": new_rev }
+                },
+                "window": { "at": "tail", "rows": 1, "bytes": 16384 }
+            }),
+        )
+        .await;
+    assert!(located_archived.get("error").is_none(), "{located_archived}");
+    assert!(
+        located_archived["result"]["page"]["items"]
+            .as_array()
+            .expect("items")
+            .is_empty()
+    );
+
+    // Restore bulk-0000 (A -> B -> A): layout_revision must strictly advance past new_rev.
+    ui.send(&JsonRpcNotification::new(
+        METHOD_VIEW_ACK,
+        Some(json!({ "watchId": 10, "seenSeq": 1, "revision": new_rev })),
+    ))
+    .await;
+    let restore_req = serde_json::to_value(ClientExecuteParams {
+        command: ClientCommandDto::Extended {
+            namespace: "desktopWorkspace".to_owned(),
+            action: "nextManage".to_owned(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": "lw_nav",
+                "data": { "action": "archive", "sessionId": "bulk-0000", "archived": false }
+            }),
+        },
+    })
+    .expect("restore params");
+    let restore_resp = ui
+        .request(RequestId::Number(34), METHOD_CLIENT_EXECUTE, restore_req)
+        .await;
+    assert!(restore_resp.get("error").is_none(), "{restore_resp}");
+    assert_eq!(
+        restore_resp["result"]["reply"]["data"]["value"], true,
+        "{restore_resp}"
+    );
+    let rev3 = loop {
+        let msg = ui.next_notice().await;
+        if msg["method"] == METHOD_VIEW_CHANGED && msg["params"]["watchId"] == 10 {
+            let rev = msg["params"]["revision"]
+                .as_u64()
+                .or_else(|| msg["params"]["page"]["revision"].as_u64())
+                .unwrap_or_else(|| panic!("restored revision missing: {msg}"));
+            assert!(rev > new_rev, "{msg}");
+            break rev;
+        }
+    };
+    let located_restored = ui
+        .request(
+            RequestId::Number(35),
+            METHOD_VIEW_READ,
+            json!({
+                "query": {
+                    "kind": "navigation",
+                    "workspaceId": "lw_nav",
+                    "list": list,
+                    "part": { "kind": "locate", "sessionId": "bulk-0000", "layout": rev3 }
+                },
+                "window": { "at": "tail", "rows": 1, "bytes": 16384 }
+            }),
+        )
+        .await;
+    assert!(located_restored.get("error").is_none(), "{located_restored}");
+    assert_eq!(
+        located_restored["result"]["page"]["items"][0]["detail"]["locate"]["layoutRevision"],
+        rev3
+    );
 
     ui.close().await;
     server.shutdown().await;

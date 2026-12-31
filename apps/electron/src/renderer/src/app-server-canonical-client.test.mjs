@@ -1381,3 +1381,436 @@ void test('submit, lookupReceipt, and stopTurn accept ScopedResult without id (m
   srv.assertNoLegacyWireTraffic()
   srv.close()
 })
+
+void test('createNavigationTransport encodes Query::Navigation wire envelopes, unwraps RowDetail, paginates with head/after, locates with tail/1, maps -32004 to stale, and propagates watch/close + scope/invalidated', async () => {
+  const srv = setupBridge()
+  const wasm = createHarnessWasm()
+  let groupsWatchId = 0
+  let rootsWatchId = 0
+  const watchRequests = []
+  const readRequests = []
+
+  srv.setHandler((msg) => {
+    if (msg.method === METHOD_WORKSPACE_ATTACH) {
+      srv.reply(msg.id, VALID_ATTACH)
+      return
+    }
+    if (msg.method === METHOD_VIEW_WATCH) {
+      watchRequests.push(msg.params)
+      const part = msg.params.query.part
+      if (part.kind === 'groups') {
+        groupsWatchId = msg.id
+        srv.reply(msg.id, {
+          scopeId: 11,
+          push: { frames: 2, bytes: 65536, replace: true },
+          page: makeWirePage(
+            7,
+            [
+              {
+                id: 'focus',
+                version: 1,
+                body: '',
+                detail: {
+                  kind: 'navGroup',
+                  group: {
+                    key: 'focus',
+                    kind: 'focus',
+                    label: 'Focus',
+                    count: 3,
+                    countKind: 'exact',
+                    hasUnread: true
+                  }
+                }
+              },
+              {
+                id: 'hidden',
+                version: 1,
+                body: '',
+                detail: { kind: 'unavailable' }
+              }
+            ],
+            { after: 'focus' }
+          )
+        })
+        return
+      }
+      if (part.kind === 'roots') {
+        if (part.group === 'stale-group') {
+          srv.replyError(msg.id, -32004, 'layout changed')
+          return
+        }
+        rootsWatchId = msg.id
+        srv.reply(msg.id, {
+          scopeId: 11,
+          push: { frames: 2, bytes: 65536, replace: true },
+          page: makeWirePage(
+            7,
+            [
+              {
+                id: 's1',
+                version: 1,
+                body: '',
+                detail: {
+                  kind: 'navSession',
+                  session: {
+                    id: 's1',
+                    kind: 'chat',
+                    title: 'First',
+                    groupKey: 'focus',
+                    latestMessageAt: 1000,
+                    hasChildren: true
+                  }
+                }
+              },
+              {
+                id: 'missing-row',
+                version: 1,
+                body: '',
+                detail: { kind: 'unavailable' }
+              }
+            ],
+            { after: 's1' }
+          )
+        })
+        return
+      }
+      if (part.kind === 'children') {
+        srv.reply(msg.id, {
+          scopeId: 11,
+          push: { frames: 2, bytes: 65536, replace: true },
+          page: makeWirePage(7, [
+            {
+              id: 'c1',
+              version: 1,
+              body: '',
+              detail: {
+                kind: 'navSession',
+                session: {
+                  id: 'c1',
+                  kind: 'chat',
+                  title: 'Child 1',
+                  groupKey: 'focus',
+                  latestMessageAt: 1001,
+                  hasChildren: false
+                }
+              }
+            }
+          ])
+        })
+        return
+      }
+    }
+    if (msg.method === METHOD_VIEW_READ) {
+      readRequests.push(msg.params)
+      const part = msg.params.query.part
+      if (part.kind === 'locate') {
+        if (part.sessionId === 'missing') {
+          srv.reply(msg.id, {
+            scopeId: 11,
+            page: makeWirePage(7, [])
+          })
+          return
+        }
+        srv.reply(msg.id, {
+          scopeId: 11,
+          page: makeWirePage(7, [
+            {
+              id: part.sessionId,
+              version: 1,
+              body: '',
+              detail: {
+                kind: 'navLocate',
+                locate: {
+                  sessionId: part.sessionId,
+                  groupKey: 'focus',
+                  parentId: 's1',
+                  layoutRevision: 7
+                }
+              }
+            }
+          ])
+        })
+        return
+      }
+      if (part.kind === 'groups') {
+        srv.reply(msg.id, {
+          scopeId: 11,
+          page: makeWirePage(7, [
+            {
+              id: 'settled',
+              version: 1,
+              body: '',
+              detail: {
+                kind: 'navGroup',
+                group: {
+                  key: 'settled',
+                  kind: 'settled',
+                  label: 'Settled',
+                  count: 1,
+                  countKind: 'exact'
+                }
+              }
+            }
+          ])
+        })
+        return
+      }
+      if (part.kind === 'roots') {
+        srv.reply(msg.id, {
+          scopeId: 11,
+          page: makeWirePage(7, [
+            {
+              id: 's2',
+              version: 1,
+              body: '',
+              detail: {
+                kind: 'navSession',
+                session: {
+                  id: 's2',
+                  kind: 'local',
+                  title: 'Second',
+                  groupKey: 'focus',
+                  latestMessageAt: 2000,
+                  hasChildren: false
+                }
+              }
+            }
+          ])
+        })
+        return
+      }
+      if (part.kind === 'children') {
+        srv.reply(msg.id, {
+          scopeId: 11,
+          page: makeWirePage(7, [
+            {
+              id: 'c2',
+              version: 1,
+              body: '',
+              detail: {
+                kind: 'navSession',
+                session: {
+                  id: 'c2',
+                  kind: 'chat',
+                  title: 'Child 2',
+                  groupKey: 'focus',
+                  latestMessageAt: 2001,
+                  hasChildren: false
+                }
+              }
+            }
+          ])
+        })
+        return
+      }
+    }
+    if (msg.method === METHOD_WATCH_CLOSE) {
+      srv.reply(msg.id, {})
+    }
+  })
+
+  const client = createCanonicalWorkspaceClient({
+    bridge: srv.bridge,
+    wasm,
+    workspaceId: 'lw_alpha'
+  })
+  await client.attach()
+  const nav = client.createNavigationTransport()
+
+  // Unrestricted owners omitted; explicit empty machines array preserved.
+  const activeList = {
+    kind: 'active',
+    scope: 'mine',
+    machines: [],
+    groupBy: 'status',
+    zone: 'UTC'
+  }
+  const groupEvents = []
+  const groupsHandle = await nav.watchGroups({ list: activeList, limit: 999 }, (ev) =>
+    groupEvents.push(ev)
+  )
+  assert.deepEqual(watchRequests[0].query, {
+    kind: 'navigation',
+    workspaceId: 'lw_alpha',
+    list: {
+      kind: 'active',
+      scope: 'mine',
+      machines: [],
+      groupBy: 'status',
+      zone: 'UTC'
+    },
+    part: { kind: 'groups' }
+  })
+  assert.equal('owners' in watchRequests[0].query.list, false)
+  assert.equal('projects' in watchRequests[0].query.list, false)
+  assert.deepEqual(watchRequests[0].window, { at: 'head', rows: 128, bytes: 65536 })
+  assert.equal(groupEvents[0].kind, 'snapshot')
+  assert.equal(groupEvents[0].page.layoutRevision, 7)
+  assert.equal(groupEvents[0].page.hasAfter, true)
+  assert.equal(groupEvents[0].page.after, 'focus')
+  assert.deepEqual(
+    groupEvents[0].page.items.map((g) => g.key),
+    ['focus']
+  )
+
+  const rootEvents = []
+  const rootsHandle = await nav.watchRoots(
+    { list: activeList, part: { kind: 'roots', group: 'focus', layout: 7 }, limit: 50 },
+    (ev) => rootEvents.push(ev)
+  )
+  assert.deepEqual(watchRequests[1].query.part, { kind: 'roots', group: 'focus', layout: 7 })
+  assert.deepEqual(watchRequests[1].window, { at: 'head', rows: 50, bytes: 65536 })
+  assert.deepEqual(
+    rootEvents[0].page.items.map((r) => r.id),
+    ['s1']
+  )
+
+  // replaceRow with navSession emits upsert; unavailable emits remove.
+  srv.notify(METHOD_VIEW_CHANGED, {
+    watchId: rootsWatchId,
+    seq: 1,
+    state: 'replaceRow',
+    revision: 7,
+    row: {
+      id: 's1',
+      version: 2,
+      body: '',
+      detail: {
+        kind: 'navSession',
+        session: {
+          id: 's1',
+          kind: 'chat',
+          title: 'First Updated',
+          groupKey: 'focus',
+          latestMessageAt: 1500,
+          hasChildren: true
+        }
+      }
+    }
+  })
+  assert.deepEqual(rootEvents[1], {
+    kind: 'upsert',
+    layoutRevision: 7,
+    items: [
+      {
+        id: 's1',
+        kind: 'chat',
+        title: 'First Updated',
+        groupKey: 'focus',
+        latestMessageAt: 1500,
+        hasChildren: true
+      }
+    ]
+  })
+  srv.notify(METHOD_VIEW_CHANGED, {
+    watchId: rootsWatchId,
+    seq: 2,
+    state: 'replaceRow',
+    revision: 7,
+    row: { id: 's1', version: 3, body: '', detail: { kind: 'unavailable' } }
+  })
+  assert.deepEqual(rootEvents[2], { kind: 'remove', layoutRevision: 7, ids: ['s1'] })
+
+  // Children watch and after-cursor reads.
+  const childEvents = []
+  await nav.watchChildren(
+    { list: activeList, part: { kind: 'children', parent: 's1', layout: 7 }, limit: 25 },
+    (ev) => childEvents.push(ev)
+  )
+  assert.deepEqual(
+    childEvents[0].page.items.map((c) => c.id),
+    ['c1']
+  )
+
+  const moreGroups = await nav.readMoreGroups({
+    list: activeList,
+    layout: 7,
+    after: 'focus',
+    limit: 20
+  })
+  assert.deepEqual(readRequests[0].query.part, { kind: 'groups' })
+  assert.deepEqual(readRequests[0].window, { at: { after: 'focus' }, rows: 20, bytes: 65536 })
+  assert.deepEqual(
+    moreGroups.items.map((g) => g.key),
+    ['settled']
+  )
+
+  const moreRoots = await nav.readMoreRoots({
+    list: activeList,
+    part: { kind: 'roots', group: 'focus', layout: 7 },
+    after: 's1',
+    limit: 20
+  })
+  assert.deepEqual(readRequests[1].window, { at: { after: 's1' }, rows: 20, bytes: 65536 })
+  assert.deepEqual(
+    moreRoots.items.map((r) => r.id),
+    ['s2']
+  )
+
+  const moreChildren = await nav.readMoreChildren({
+    list: activeList,
+    part: { kind: 'children', parent: 's1', layout: 7 },
+    after: 'c1',
+    limit: 20
+  })
+  assert.deepEqual(readRequests[2].window, { at: { after: 'c1' }, rows: 20, bytes: 65536 })
+  assert.deepEqual(
+    moreChildren.items.map((c) => c.id),
+    ['c2']
+  )
+
+  // Locate MUST use window { at: 'tail', rows: 1, bytes: 65536 }.
+  const hit = await nav.locate({
+    list: activeList,
+    part: { kind: 'locate', sessionId: 'c1', layout: 7 }
+  })
+  assert.deepEqual(readRequests[3].window, { at: 'tail', rows: 1, bytes: 65536 })
+  assert.deepEqual(hit, {
+    sessionId: 'c1',
+    groupKey: 'focus',
+    parentId: 's1',
+    layoutRevision: 7
+  })
+  const miss = await nav.locate({
+    list: activeList,
+    part: { kind: 'locate', sessionId: 'missing' }
+  })
+  assert.equal(miss, null)
+
+  // JSON-RPC -32004 (CONFLICT) maps cleanly to CanonicalClientError('stale').
+  await assert.rejects(
+    () =>
+      nav.watchRoots(
+        { list: activeList, part: { kind: 'roots', group: 'stale-group', layout: 6 }, limit: 10 },
+        () => {}
+      ),
+    (err) => err instanceof CanonicalClientError && err.code === 'stale'
+  )
+
+  // Unimplemented protocol writes fail explicitly as unsupported.
+  await assert.rejects(
+    () => nav.moveSession('s1', { area: 'focus' }, null),
+    (err) => err instanceof CanonicalClientError && err.code === 'unsupported'
+  )
+  await assert.rejects(
+    () => nav.moveSection('sec-1', null),
+    (err) => err instanceof CanonicalClientError && err.code === 'unsupported'
+  )
+
+  // Closing a watch sends control watch/close.
+  await rootsHandle.close()
+  const closeMsgs = srv.sent.filter((m) => m.method === METHOD_WATCH_CLOSE)
+  assert.equal(closeMsgs.length, 1)
+  assert.equal(closeMsgs[0].control, true)
+  assert.deepEqual(closeMsgs[0].params, { watchId: rootsWatchId })
+
+  // scope/invalidated notifies surviving navigation watches.
+  srv.notify(METHOD_SCOPE_INVALIDATED, { scopeId: 11 }, true)
+  assert.equal(groupEvents[groupEvents.length - 1].kind, 'invalidated')
+  assert.equal(groupEvents[groupEvents.length - 1].scopeId, 11)
+  assert.ok(groupsWatchId > 0)
+
+  await groupsHandle.close()
+  srv.assertNoLegacyWireTraffic()
+  srv.close()
+})

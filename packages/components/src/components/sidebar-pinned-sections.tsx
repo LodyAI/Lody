@@ -147,6 +147,8 @@ export type SidebarPinnedSectionsProps = {
   previewMax?: number;
   /** Extra top-level rows revealed per section, keyed by `pinSectionKey(section.id)`. */
   revealedRowsBySection?: Readonly<Record<string, number>>;
+  /** Optional per-section server-side pagination flag (canonical `Query::Navigation` `hasAfter`). */
+  hasMoreBySection?: Readonly<Record<string, boolean>>;
   onShowMoreSection?: (sectionKey: string) => void;
   onShowLessSection?: (sectionKey: string) => void;
   /** The sidebar filter, rendered on the first header. */
@@ -183,6 +185,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   onSetSectionHidden,
   previewMax = 5,
   revealedRowsBySection,
+  hasMoreBySection,
   onShowMoreSection,
   onShowLessSection,
   headerAction,
@@ -627,6 +630,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
                 onDropPinnedSession={headerOnly ? undefined : dropBySection.get(sectionId)}
                 previewMax={previewMax}
                 revealedRowsByBucket={revealedRows > 0 ? { all: revealedRows } : undefined}
+                hasMoreByBucket={hasMoreBySection?.[sectionKey] ? { all: true } : undefined}
                 onShowMore={
                   !headerOnly && onShowMoreSection ? () => onShowMoreSection(sectionKey) : undefined
                 }

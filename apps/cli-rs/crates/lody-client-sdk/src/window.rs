@@ -13,10 +13,10 @@ use lody_app_protocol::next::{
     Watch, WatchId, decode,
 };
 
-/// Outstanding subscriptions in one window, including initial reads.
-pub const MAX_WATCHES: usize = 16;
+/// Outstanding subscriptions in one window, including initial reads (aligned with S18 server cap).
+pub const MAX_WATCHES: usize = 64;
 /// Ordinary requests. A separate control slot remains available for stop.
-pub const MAX_PENDING: usize = 32;
+pub const MAX_PENDING: usize = 96;
 
 enum Pending {
     Watch(WatchId),

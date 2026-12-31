@@ -38,7 +38,19 @@ import { Menu } from '@/ui/menu';
 import { Input } from '@lody/ui/input';
 import { archiveSearchFieldTheme } from './archive-search.stylex';
 import { Tooltip } from '@lody/ui/tooltip';
-import { currentWorkspaceSlugAtom, setMobileDrawerOpenAtom, userAtom } from '@/atoms';
+import {
+  currentWorkspaceIdAtom,
+  currentWorkspaceSlugAtom,
+  setMobileDrawerOpenAtom,
+  userAtom,
+} from '@/atoms';
+import {
+  useNavigationView,
+  type ArchiveSort,
+  type NavSessionRow,
+  type NavigationList,
+} from '@/hooks/use-navigation-view';
+import { getCanonicalWorkspaceTransportProvider } from '../../providers/canonical-app-server-registry';
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
 import { archiveScopeAtom } from '@/atoms/sidebar-state';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
@@ -1752,13 +1764,49 @@ export function ArchiveSessionList({
   );
 }
 
+function navArchiveRowToSessionMeta(row: NavSessionRow): SessionMeta {
+  const project =
+    row.kind === 'local' && row.localProjectId
+      ? { kind: 'local' as const, localProjectId: row.localProjectId as never }
+      : row.repoFullName
+        ? {
+            kind: (row.repoProvider ?? 'github') as 'github' | 'gitlab',
+            repoFullName: row.repoFullName,
+          }
+        : undefined;
+  return {
+    id: row.id as SessionId,
+    title: row.title,
+    createdAt: row.latestMessageAt,
+    lastMessageAt: row.latestMessageAt,
+    archived: true,
+    userId: row.owner?.id ?? '',
+    machineId: (row.machineId ?? '') as MachineId,
+    cliType: '',
+    agentType: '',
+    ...(row.repoFullName ? { repoFullName: row.repoFullName } : {}),
+    ...(row.branchName ? { branchName: row.branchName } : {}),
+    ...(row.openedBySessionId ? { openedBySessionId: row.openedBySessionId as SessionId } : {}),
+    ...(project ? { project } : {}),
+  } as unknown as SessionMeta;
+}
+
 export function ArchiveView() {
   const { t } = useTranslation();
   const listScopeId = useId();
   const router = useRouter();
   const isMobile = useIsMobile();
   const user = useAtomValue(userAtom);
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const navTransport = useMemo(
+    () =>
+      workspaceId
+        ? (getCanonicalWorkspaceTransportProvider()?.createNavigationTransport?.(workspaceId) ??
+          null)
+        : null,
+    [workspaceId]
+  );
   const handleBack = () => {
     if (router.history.canGoBack()) {
       router.history.back();
@@ -1780,7 +1828,7 @@ export function ArchiveView() {
     visibleMachineIds,
     openLocalProjectMachineIds,
     visibleLocalProjectKeys,
-  } = useVisibleArchivedSessionMetas();
+  } = useVisibleArchivedSessionMetas({ workspaceId, enabled: !navTransport });
   const rejectHistoryWrite = useCallback(
     (ids: string[]) => {
       if (!ids.some((id) => historyOnlySessionIds.has(id))) return false;
@@ -1804,6 +1852,23 @@ export function ArchiveView() {
   const [searchQuery, setSearchQuery] = useState('');
   const [sortMode, setSortMode] = useState<ArchiveSortMode>('newest');
   const [groupMode, setGroupMode] = useState<ArchiveGroupMode>('flat');
+  const archiveNavSort: ArchiveSort =
+    sortMode === 'oldest' ? 'updatedAsc' : sortMode === 'title' ? 'titleAsc' : 'updatedDesc';
+  const archiveNavList = useMemo<NavigationList>(
+    () => ({
+      kind: 'archive',
+      scope: archiveScope === 'my' ? 'mine' : 'team',
+      projectGroup: groupMode === 'project' ? 'project' : '',
+      ...(searchQuery.trim() ? { search: searchQuery.trim() } : {}),
+      sort: archiveNavSort,
+    }),
+    [archiveScope, groupMode, searchQuery, archiveNavSort]
+  );
+  const archiveNavigationView = useNavigationView({
+    transport: navTransport,
+    list: archiveNavList,
+    enabled: Boolean(navTransport),
+  });
   const { activeOrganization } = useOrganization();
   const { members: directoryMembers } = useWorkspaceMembers();
   const machineMetaMap = useAtomValue(getMachineMetaMapAtom);
@@ -2002,12 +2067,59 @@ export function ArchiveView() {
   // Track collapsed state for each group
   const [collapsedState, setCollapsedState] = useState<Record<string, boolean>>({});
 
+  useEffect(() => {
+    if (!navTransport || !archiveNavigationView.groups) return;
+    for (const group of archiveNavigationView.groups.items) {
+      archiveNavigationView.setGroupExpanded(group.key, collapsedState[group.key] !== true);
+    }
+  }, [
+    navTransport,
+    archiveNavigationView.groups,
+    archiveNavigationView.setGroupExpanded,
+    collapsedState,
+  ]);
+
+  const canonicalArchiveProjection = useMemo(() => {
+    if (!navTransport) return null;
+    const activeLayout = archiveNavigationView.layoutRevision;
+    const groups: ArchivedSessionGroup[] = [];
+    const sessions: SessionMeta[] = [];
+    const hasMoreGroupKeys: string[] = [];
+    for (const group of archiveNavigationView.groups?.items ?? []) {
+      const rootsSlice = archiveNavigationView.rootsByGroup[group.key];
+      const validSlice =
+        rootsSlice && (activeLayout === null || rootsSlice.layoutRevision === activeLayout)
+          ? rootsSlice
+          : null;
+      const groupSessions = (validSlice?.items ?? [])
+        .filter((row) => row.placeholderForId == null)
+        .map(navArchiveRowToSessionMeta);
+      for (const s of groupSessions) sessions.push(s);
+      if (validSlice?.hasAfter) hasMoreGroupKeys.push(group.key);
+      groups.push({
+        key: group.key,
+        kind: group.kind === 'localProject' ? 'local' : group.kind === 'chats' ? 'chat' : 'repo',
+        label: group.label,
+        sessions: groupSessions,
+        collapsed: collapsedState[group.key] ?? false,
+      });
+    }
+    return { groups, sessions, hasMoreGroupKeys };
+  }, [
+    navTransport,
+    archiveNavigationView.groups,
+    archiveNavigationView.rootsByGroup,
+    archiveNavigationView.layoutRevision,
+    collapsedState,
+  ]);
+
   const groupedSessions: ArchivedSessionGroup[] = useMemo(() => {
+    if (canonicalArchiveProjection) return canonicalArchiveProjection.groups;
     return baseGroups.map((group) => ({
       ...group,
       collapsed: collapsedState[group.key] ?? false,
     }));
-  }, [baseGroups, collapsedState]);
+  }, [canonicalArchiveProjection, baseGroups, collapsedState]);
 
   const handleToggleCollapse = (groupKey: string) => {
     setCollapsedState((prev) => ({
@@ -2403,39 +2515,59 @@ export function ArchiveView() {
   const archiveContent = (
     <div {...stylex.props(styles.content)}>
       <div {...stylex.props(styles.toolbarBand)}>{archiveToolbar}</div>
-      {groupedSessions.length === 0 || filteredArchivedSessions.length === 0 ? (
+      {groupedSessions.length === 0 ||
+      (canonicalArchiveProjection
+        ? canonicalArchiveProjection.sessions.length === 0
+        : filteredArchivedSessions.length === 0) ? (
         <div {...stylex.props(styles.empty)}>
           <Archive {...stylex.props(styles.emptyGlyph)} />
           <p {...stylex.props(styles.emptyTitle)}>{emptyLabel}</p>
           <p {...stylex.props(styles.emptyDescription)}>{emptyDescription}</p>
         </div>
       ) : (
-        <ArchiveSessionList
-          groups={groupedSessions}
-          now={now}
-          onRestore={handleRestore}
-          onDelete={handleDelete}
-          onNavigate={handleNavigateToSession}
-          onToggleCollapse={handleToggleCollapse}
-          restoreLabel={restoreLabel}
-          restoreUnavailableLabel={restoreUnavailableLabel}
-          removedProjectLabel={removedProjectLabel}
-          restoreActionLabel={restoreActionLabel}
-          deleteLabel={deleteLabel}
-          deleteActionLabel={deleteActionLabel}
-          canDeleteSession={canDeleteArchiveSession}
-          chatLabel={chatLabel}
-          isMobile={isMobile}
-          isMultiSelectMode={isMultiSelectMode}
-          selectedIds={selectedIds}
-          onToggleSelect={handleToggleSelect}
-          onToggleGroupSelect={handleToggleGroupSelect}
-          onEnterMultiSelect={handleEnterMultiSelect}
-          membersByUserId={membersByUserId}
-          hideGroupHeader={groupMode === 'flat'}
-          listScopeId={listScopeId}
-          resetScrollKey={`${archiveScope}:${groupMode}:${sortMode}:${normalizedSearchQuery}`}
-        />
+        <>
+          <ArchiveSessionList
+            groups={groupedSessions}
+            now={now}
+            onRestore={handleRestore}
+            onDelete={handleDelete}
+            onNavigate={handleNavigateToSession}
+            onToggleCollapse={handleToggleCollapse}
+            restoreLabel={restoreLabel}
+            restoreUnavailableLabel={restoreUnavailableLabel}
+            removedProjectLabel={removedProjectLabel}
+            restoreActionLabel={restoreActionLabel}
+            deleteLabel={deleteLabel}
+            deleteActionLabel={deleteActionLabel}
+            canDeleteSession={canDeleteArchiveSession}
+            chatLabel={chatLabel}
+            isMobile={isMobile}
+            isMultiSelectMode={isMultiSelectMode}
+            selectedIds={selectedIds}
+            onToggleSelect={handleToggleSelect}
+            onToggleGroupSelect={handleToggleGroupSelect}
+            onEnterMultiSelect={handleEnterMultiSelect}
+            membersByUserId={membersByUserId}
+            hideGroupHeader={groupMode === 'flat'}
+            listScopeId={listScopeId}
+            resetScrollKey={`${archiveScope}:${groupMode}:${sortMode}:${normalizedSearchQuery}`}
+          />
+          {canonicalArchiveProjection && canonicalArchiveProjection.hasMoreGroupKeys.length > 0 ? (
+            <div style={{ display: 'flex', justifyContent: 'center', padding: '12px 0' }}>
+              <Button
+                variant="secondary"
+                size="small"
+                onClick={() => {
+                  for (const key of canonicalArchiveProjection.hasMoreGroupKeys) {
+                    void archiveNavigationView.loadMoreRoots(key);
+                  }
+                }}
+              >
+                {t('sessions.showMore', 'Show more')}
+              </Button>
+            </div>
+          ) : null}
+        </>
       )}
     </div>
   );

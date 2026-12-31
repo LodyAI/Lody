@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
 import { ONLY_CHATS_KEY, type SidebarNavItem } from '../src/atoms/focus-layer';
-import { buildSidebarNavigationItems } from '../src/components/sidebar-navigation-model';
+import {
+  buildCanonicalSidebarProjection,
+  buildSidebarNavigationItems,
+  buildSidebarNavigationItemsFromNavigation,
+} from '../src/components/sidebar-navigation-model';
+import type {
+  NavigationSidebarSource,
+  NavGroupRow,
+  NavSessionRow,
+} from '../src/hooks/use-navigation-view';
 import {
   toStatusViewSession,
   type SidebarUpdatedItem,
@@ -618,5 +627,475 @@ describe('sidebar navigation model opened-by tree', () => {
     ]);
     // The deleted project's group honours its fold.
     expect(sessionIds(items)).toEqual(['busy-row']);
+  });
+});
+
+function makeNavSource(
+  overrides: Partial<NavigationSidebarSource> & {
+    groups: NavGroupRow[];
+    layoutRevision?: number;
+  }
+): NavigationSidebarSource {
+  const layoutRevision = overrides.layoutRevision ?? 1;
+  return {
+    groups: {
+      layoutRevision,
+      items: overrides.groups,
+      after: null,
+      hasAfter: false,
+      isLoadingMore: false,
+    },
+    rootsByGroup: overrides.rootsByGroup ?? {},
+    childrenByParent: overrides.childrenByParent ?? {},
+    layoutRevision,
+    expandedGroups: overrides.expandedGroups ?? new Set(),
+    expandedParents: overrides.expandedParents ?? new Set(),
+    isInvalidated: overrides.isInvalidated ?? false,
+    isLoading: overrides.isLoading ?? false,
+    error: overrides.error ?? null,
+    setGroupExpanded: () => undefined,
+    toggleGroup: () => undefined,
+    setParentExpanded: () => undefined,
+    toggleParent: () => undefined,
+    loadMoreGroups: async () => undefined,
+    loadMoreRoots: async () => undefined,
+    loadMoreChildren: async () => undefined,
+    locate: async () => null,
+    moveSession: async () => undefined,
+    moveSection: async () => undefined,
+  };
+}
+
+function makeNavSession(
+  overrides: Partial<NavSessionRow> & { id: string; groupKey?: string }
+): NavSessionRow {
+  return {
+    kind: 'chat',
+    title: overrides.id,
+    groupKey: overrides.groupKey ?? 'focus',
+    latestMessageAt: 1_700_000_000_000,
+    hasChildren: false,
+    ...overrides,
+  };
+}
+
+describe('buildSidebarNavigationItemsFromNavigation', () => {
+  it('excludes placeholders, respects collapsed groups/parents, only walks loaded children, and emits show-more', () => {
+    const navigation = makeNavSource({
+      layoutRevision: 3,
+      groups: [
+        {
+          key: 'local-proj',
+          kind: 'localProject',
+          label: 'Local App',
+          count: 2,
+          countKind: 'exact',
+          machineId: 'm1',
+          localProjectId: 'p1',
+        },
+        { key: 'settled', kind: 'settled', label: 'Settled', count: 2, countKind: 'atLeast' },
+        { key: 'collapsed-group', kind: 'repo', label: 'Repo', count: 1, countKind: 'exact' },
+      ],
+      expandedGroups: new Set(['local-proj', 'settled']),
+      expandedParents: new Set(['expanded-parent', 'unloaded-parent']),
+      rootsByGroup: {
+        'local-proj': {
+          layoutRevision: 3,
+          items: [
+            makeNavSession({ id: 'expanded-parent', groupKey: 'local-proj', hasChildren: true }),
+            makeNavSession({ id: 'collapsed-parent', groupKey: 'local-proj', hasChildren: true }),
+            makeNavSession({ id: 'unloaded-parent', groupKey: 'local-proj', hasChildren: true }),
+          ],
+          after: 'unloaded-parent',
+          hasAfter: true,
+          isLoadingMore: false,
+        },
+        settled: {
+          layoutRevision: 3,
+          items: [
+            makeNavSession({
+              id: 'placeholder:live-parent',
+              groupKey: 'settled',
+              placeholderForId: 'live-parent',
+            }),
+            makeNavSession({
+              id: 'settled-row',
+              groupKey: 'settled',
+              placeholderParentRowId: 'placeholder:live-parent',
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+        'collapsed-group': {
+          layoutRevision: 3,
+          items: [makeNavSession({ id: 'hidden-by-group', groupKey: 'collapsed-group' })],
+          after: null,
+          hasAfter: true,
+          isLoadingMore: false,
+        },
+      },
+      childrenByParent: {
+        'expanded-parent': {
+          layoutRevision: 3,
+          items: [
+            makeNavSession({ id: 'child-1', groupKey: 'local-proj' }),
+            makeNavSession({
+              id: 'placeholder:child',
+              groupKey: 'local-proj',
+              placeholderForId: 'real-child',
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+        'collapsed-parent': {
+          layoutRevision: 3,
+          items: [makeNavSession({ id: 'hidden-child', groupKey: 'local-proj' })],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+      },
+    });
+
+    const items = buildSidebarNavigationItemsFromNavigation({
+      navigation,
+      organizeMode: 'workspace',
+      collapsedBuckets: { 'collapsed-group': true },
+      collapsedParents: { 'collapsed-parent': true },
+    });
+
+    expect(items).toEqual([
+      { kind: 'local-project', machineId: 'm1', localProjectId: 'p1', collapsed: false },
+      { kind: 'session', sessionId: 'expanded-parent', groupKey: 'local-project:m1:p1' },
+      { kind: 'session', sessionId: 'child-1', groupKey: 'local-project:m1:p1' },
+      { kind: 'session', sessionId: 'collapsed-parent', groupKey: 'local-project:m1:p1' },
+      { kind: 'session', sessionId: 'unloaded-parent', groupKey: 'local-project:m1:p1' },
+      { kind: 'show-more', groupKey: 'local-project:m1:p1' },
+      { kind: 'group-header', groupKey: 'settled', collapsed: false },
+      { kind: 'session', sessionId: 'settled-row', groupKey: 'settled' },
+      { kind: 'group-header', groupKey: 'collapsed-group', collapsed: true },
+    ]);
+  });
+
+  it('drops mismatched-layout slices and returns empty when invalidated', () => {
+    const staleSliceNav = makeNavSource({
+      layoutRevision: 4,
+      groups: [{ key: 'focus', kind: 'focus', label: 'Focus', count: 1, countKind: 'exact' }],
+      expandedGroups: new Set(['focus']),
+      rootsByGroup: {
+        focus: {
+          layoutRevision: 3,
+          items: [makeNavSession({ id: 'stale-row' })],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+      },
+    });
+    expect(
+      buildSidebarNavigationItemsFromNavigation({
+        navigation: staleSliceNav,
+        organizeMode: 'status',
+      })
+    ).toEqual([{ kind: 'group-header', groupKey: 'focus', collapsed: false }]);
+
+    const invalidatedNav = makeNavSource({
+      layoutRevision: 4,
+      isInvalidated: true,
+      groups: [{ key: 'focus', kind: 'focus', label: 'Focus', count: 1, countKind: 'exact' }],
+      expandedGroups: new Set(['focus']),
+    });
+    expect(
+      buildSidebarNavigationItemsFromNavigation({
+        navigation: invalidatedNav,
+        organizeMode: 'status',
+      })
+    ).toEqual([]);
+  });
+});
+
+describe('buildCanonicalSidebarProjection', () => {
+  it('maps pinned sections, status tiers, placeholder parents, hasMore flags, and workspace groups cleanly without SessionMeta[]', () => {
+    const nav = makeNavSource({
+      layoutRevision: 9,
+      groups: [
+        { key: 'pinned', kind: 'pinned', label: 'Pinned', count: 1, countKind: 'exact' },
+        {
+          key: 'pin:sec-1',
+          kind: 'pinSection',
+          pinSectionId: 'sec-1',
+          label: 'Important',
+          count: 1,
+          countKind: 'exact',
+        },
+        {
+          key: 'focus',
+          kind: 'focus',
+          label: 'Focus',
+          count: 2,
+          countKind: 'exact',
+          hasUnread: true,
+        },
+        { key: 'settled', kind: 'settled', label: 'Settled', count: 2, countKind: 'atLeast' },
+        {
+          key: 'repo:loro-dev/lody',
+          kind: 'repo',
+          label: 'loro-dev/lody',
+          repoFullName: 'loro-dev/lody',
+          count: 1,
+          countKind: 'exact',
+        },
+        { key: 'chats', kind: 'chats', label: 'Chats', count: 1, countKind: 'exact' },
+      ],
+      expandedGroups: new Set([
+        'pinned',
+        'pin:sec-1',
+        'focus',
+        'settled',
+        'repo:loro-dev/lody',
+        'chats',
+      ]),
+      expandedParents: new Set(['f1']),
+      rootsByGroup: {
+        pinned: {
+          layoutRevision: 9,
+          items: [makeNavSession({ id: 'p1', groupKey: 'pinned', isPinned: true })],
+          after: 'p1',
+          hasAfter: true,
+          isLoadingMore: false,
+        },
+        'pin:sec-1': {
+          layoutRevision: 9,
+          items: [makeNavSession({ id: 'ps1', groupKey: 'pin:sec-1', isPinned: true })],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+        focus: {
+          layoutRevision: 9,
+          items: [
+            makeNavSession({
+              id: 'f1',
+              groupKey: 'focus',
+              hasChildren: true,
+              hasUnreadMessages: true,
+              canManage: true,
+            }),
+          ],
+          after: 'f1',
+          hasAfter: true,
+          isLoadingMore: false,
+        },
+        settled: {
+          layoutRevision: 9,
+          items: [
+            makeNavSession({
+              id: 'placeholder:f1',
+              groupKey: 'settled',
+              placeholderForId: 'f1',
+              title: 'Parent',
+            }),
+            makeNavSession({
+              id: 'st1',
+              groupKey: 'settled',
+              placeholderParentRowId: 'f1',
+              settledAt: 1_700_000_000_000,
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+        'repo:loro-dev/lody': {
+          layoutRevision: 9,
+          items: [
+            makeNavSession({
+              id: 'r1',
+              groupKey: 'repo:loro-dev/lody',
+              repoFullName: 'loro-dev/lody',
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+        chats: {
+          layoutRevision: 9,
+          items: [makeNavSession({ id: 'ch1', groupKey: 'chats' })],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+      },
+      childrenByParent: {
+        f1: {
+          layoutRevision: 9,
+          items: [makeNavSession({ id: 'f1-child', groupKey: 'focus' })],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+      },
+    });
+
+    const projection = buildCanonicalSidebarProjection(nav);
+
+    expect(
+      projection.pinnedSections.map((s) => ({ id: s.id, ids: s.items.map((i) => i.id) }))
+    ).toEqual([
+      { id: null, ids: ['p1'] },
+      { id: 'sec-1', ids: ['ps1'] },
+    ]);
+    expect(projection.pinnedHasMore).toEqual({ default: true });
+    expect(projection.groupKeyByPinSectionKey).toEqual({ default: 'pinned', 'sec-1': 'pin:sec-1' });
+    expect(projection.updatedHasMoreByBucket).toEqual({ focus: true });
+    expect(projection.groupKeyByBucket).toEqual({ focus: 'focus', settled: 'settled' });
+    expect(
+      projection.statusTiers.focus.map((r) => ({ id: r.id, children: r.children.map((c) => c.id) }))
+    ).toEqual([{ id: 'f1', children: ['f1-child'] }]);
+    expect(projection.statusTiers.settled.map((r) => r.id)).toEqual(['st1']);
+    expect(projection.statusTiers.placeholderParents?.get('f1')?.title).toBe('Parent');
+    expect(projection.workspaceRepos).toEqual([
+      { repoFullName: 'loro-dev/lody', collapsed: false },
+    ]);
+    expect(projection.workspaceRepoSessions.map((r) => r.sessionId)).toEqual(['r1']);
+    expect(projection.workspaceChatSessions.map((r) => r.sessionId)).toEqual(['ch1']);
+    expect(projection.hasUnread).toBe(true);
+    expect(projection.hasAnyGroups).toBe(true);
+    expect(projection.bucketCountByKey).toEqual({
+      focus: { count: 2, countKind: 'exact' },
+      settled: { count: 2, countKind: 'atLeast' },
+    });
+  });
+
+  it('projects LocalProject groups with children, pagination, collapsed Later/Settled counts, and hasAnyGroups', () => {
+    const nav = makeNavSource({
+      layoutRevision: 12,
+      groups: [
+        {
+          key: 'localProject:m1:proj-other',
+          kind: 'localProject',
+          label: 'beta-repo',
+          machineId: 'm1',
+          localProjectId: 'proj-other',
+          count: 15,
+          countKind: 'exact',
+        },
+        {
+          key: 'projectGroup:pg-1',
+          kind: 'projectGroup',
+          label: 'Multi Repo',
+          count: 1,
+          countKind: 'exact',
+        },
+        {
+          key: 'later',
+          kind: 'later',
+          label: 'Later',
+          count: 4,
+          countKind: 'exact',
+          collapsedByDefault: true,
+        },
+        {
+          key: 'settled',
+          kind: 'settled',
+          label: 'Settled',
+          count: 23,
+          countKind: 'atLeast',
+          collapsedByDefault: true,
+        },
+      ],
+      expandedGroups: new Set(['localProject:m1:proj-other', 'projectGroup:pg-1']),
+      expandedParents: new Set(['lp-1']),
+      rootsByGroup: {
+        'localProject:m1:proj-other': {
+          layoutRevision: 12,
+          items: [
+            makeNavSession({
+              id: 'lp-1',
+              kind: 'local',
+              title: 'Beta task',
+              groupKey: 'localProject:m1:proj-other',
+              machineId: 'm1',
+              localProjectId: 'proj-other',
+              branchName: 'feat/nav',
+              hasChildren: true,
+              hasUnreadMessages: true,
+              isWorking: true,
+              diffStats: { addedLines: 10, deletedLines: 2 },
+            }),
+          ],
+          after: 'lp-1',
+          hasAfter: true,
+          isLoadingMore: false,
+        },
+        'projectGroup:pg-1': {
+          layoutRevision: 12,
+          items: [
+            makeNavSession({
+              id: 'pg-row-1',
+              kind: 'github',
+              title: 'PG row',
+              groupKey: 'projectGroup:pg-1',
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+      },
+      childrenByParent: {
+        'lp-1': {
+          layoutRevision: 12,
+          items: [
+            makeNavSession({
+              id: 'lp-child-1',
+              kind: 'local',
+              title: 'Beta child',
+              groupKey: 'localProject:m1:proj-other',
+              openedBySessionId: 'lp-1',
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+      },
+    });
+
+    const projection = buildCanonicalSidebarProjection(nav);
+
+    expect(projection.hasAnyGroups).toBe(true);
+    expect(projection.hasUnread).toBe(true);
+    expect(projection.localProjectGroups.map((g) => g.label)).toEqual(['beta-repo']);
+    expect(projection.localProjectGroupsByKey['m1:proj-other']?.count).toBe(15);
+    expect(projection.localProjectHasMoreByKey).toEqual({ 'm1:proj-other': true });
+    expect(projection.localProjectGroupKeyByProjectKey).toEqual({
+      'm1:proj-other': 'localProject:m1:proj-other',
+    });
+    const localRows = projection.workspaceLocalProjectSessionsByKey.get('m1:proj-other') ?? [];
+    expect(localRows.map((r) => r.id)).toEqual(['lp-1', 'lp-child-1']);
+    expect(localRows[0]?.project).toEqual({
+      kind: 'local',
+      localProjectId: 'proj-other',
+      name: 'beta-repo',
+    });
+    expect(localRows[0]?.status).toBe('running');
+    expect(localRows[0]?.branchName).toBe('feat/nav');
+    expect(projection.workspaceProjectGroups).toEqual([
+      { projectId: 'projectGroup:pg-1', name: 'Multi Repo', collapsed: false },
+    ]);
+    expect(projection.workspaceRepoSessions.map((r) => r.sessionId)).toEqual(['pg-row-1']);
+    // Collapsed Later / Settled have no loaded roots yet, but counts are preserved.
+    expect(projection.statusTiers.later).toEqual([]);
+    expect(projection.statusTiers.settled).toEqual([]);
+    expect(projection.bucketCountByKey).toEqual({
+      later: { count: 4, countKind: 'exact' },
+      settled: { count: 23, countKind: 'atLeast' },
+    });
   });
 });

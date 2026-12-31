@@ -1,3 +1,4 @@
+import type { CanonicalNavigationTransport } from '../hooks/use-navigation-view';
 import type { AppServerInputReceipt } from '../lib/app-server-input-owner';
 import type { CanonicalHistoryTransport } from './canonical-next-history-reader';
 
@@ -67,6 +68,7 @@ export interface CanonicalWorkspaceInputTransport {
 export interface CanonicalWorkspaceTransportProvider {
   createHistoryTransport(workspaceId: string, sessionId: string): CanonicalHistoryTransport | null;
   createInputTransport?(workspaceId: string): CanonicalWorkspaceInputTransport | null;
+  createNavigationTransport?(workspaceId: string): CanonicalNavigationTransport | null;
   disposeWorkspace?(workspaceId: string): void;
 }
 

@@ -11,6 +11,8 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+const MAX_WATCHES_PER_CONNECTION: usize = 64;
+
 pub(super) struct Handle {
     commands: mpsc::Sender<Control>,
     cancel: CancellationToken,
@@ -108,6 +110,21 @@ pub(super) enum Control {
     Refresh(u32, Refresh, RefreshReply),
 }
 
+fn try_insert_watch(
+    watches: &mut HashMap<u32, Handle>,
+    id: u32,
+    handle: Handle,
+) -> Result<(), Error> {
+    if watches.contains_key(&id) {
+        return Err(Error::InvalidRequest);
+    }
+    if watches.len() >= MAX_WATCHES_PER_CONNECTION {
+        return Err(Error::Busy);
+    }
+    watches.insert(id, handle);
+    Ok(())
+}
+
 impl Host {
     pub(super) fn control(&self, id: WatchId, command: Control) -> Result<(), Error> {
         send_watch_control(&self.watches, id, command)
@@ -152,13 +169,7 @@ impl Host {
         {
             let mut watches = self.watches.lock();
             check_open()?;
-            if watches.contains_key(&id.0) {
-                return Err(Error::InvalidRequest);
-            }
-            if watches.len() >= 8 {
-                return Err(Error::Busy);
-            }
-            watches.insert(id.0, handle);
+            try_insert_watch(&mut watches, id.0, handle)?;
         }
         let slot = SlotGuard {
             host: Arc::clone(self),
@@ -833,5 +844,37 @@ mod tests {
             })))
         );
         assert_eq!(obs.poll(&auth), Err(Error::Closed));
+    }
+
+    #[test]
+    fn watch_cap_allows_64_simultaneous_watches_and_rejects_65th_with_busy() {
+        let mut watches = HashMap::new();
+        for id in 1..=MAX_WATCHES_PER_CONNECTION as u32 {
+            let (h, _rx, _cancel, _instance) = make_handle();
+            assert_eq!(try_insert_watch(&mut watches, id, h), Ok(()));
+        }
+        assert_eq!(watches.len(), 64);
+        assert!(watches.len() > 8);
+
+        let (dup, _rx, _cancel, _instance) = make_handle();
+        assert_eq!(
+            try_insert_watch(&mut watches, 1, dup),
+            Err(Error::InvalidRequest)
+        );
+
+        let (overflow, _rx, _cancel, _instance) = make_handle();
+        assert_eq!(
+            try_insert_watch(&mut watches, MAX_WATCHES_PER_CONNECTION as u32 + 1, overflow),
+            Err(Error::Busy)
+        );
+
+        // Removing one frees a slot for the 65th watch.
+        watches.remove(&1);
+        let (replacement, _rx, _cancel, _instance) = make_handle();
+        assert_eq!(
+            try_insert_watch(&mut watches, MAX_WATCHES_PER_CONNECTION as u32 + 1, replacement),
+            Ok(())
+        );
+        assert_eq!(watches.len(), 64);
     }
 }

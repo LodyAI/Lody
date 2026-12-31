@@ -15,6 +15,8 @@ import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 
 import { LoroSidebar, type LoroSidebarProps } from '../src/components/loro-sidebar';
+import { buildCanonicalSidebarProjection } from '../src/components/sidebar-navigation-model';
+import type { NavigationSidebarSource } from '../src/hooks/use-navigation-view';
 import {
   toStatusViewSession,
   type SidebarUpdatedItem,
@@ -2336,5 +2338,227 @@ describe('pinned row drag planning', () => {
       default: ['a', 'b'],
       maintenance: ['m2', 'm3', 'm1'],
     });
+  });
+});
+
+describe('LoroSidebar canonical navigation projection', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  beforeEach(async () => {
+    await initI18n('en');
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+  });
+
+  afterEach(() => {
+    if (root) {
+      flushSync(() => root?.unmount());
+    }
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    vi.restoreAllMocks();
+  });
+
+  it('renders bounded canonical pinned/status rows and triggers Show more when server hasAfter is true', () => {
+    const loadMoreRoots = vi.fn(async () => undefined);
+    const navSource: NavigationSidebarSource = {
+      layoutRevision: 3,
+      groups: {
+        layoutRevision: 3,
+        items: [
+          { key: 'pinned', kind: 'pinned', label: 'Pinned', count: 5, countKind: 'atLeast' },
+          { key: 'focus', kind: 'focus', label: 'Focus', count: 5, countKind: 'atLeast' },
+        ],
+        after: null,
+        hasAfter: false,
+        isLoadingMore: false,
+      },
+      rootsByGroup: {
+        pinned: {
+          layoutRevision: 3,
+          items: [
+            {
+              id: 'pin-1',
+              kind: 'chat',
+              title: 'Canonical Pinned Row',
+              groupKey: 'pinned',
+              latestMessageAt: 1_700_000_000_000,
+              hasChildren: false,
+              isPinned: true,
+            },
+          ],
+          after: 'pin-1',
+          hasAfter: true,
+          isLoadingMore: false,
+        },
+        focus: {
+          layoutRevision: 3,
+          items: [
+            {
+              id: 'focus-1',
+              kind: 'chat',
+              title: 'Canonical Focus Row',
+              groupKey: 'focus',
+              latestMessageAt: 1_700_000_000_100,
+              hasChildren: false,
+              canManage: true,
+            },
+          ],
+          after: 'focus-1',
+          hasAfter: true,
+          isLoadingMore: false,
+        },
+      },
+      childrenByParent: {},
+      expandedGroups: new Set(['pinned', 'focus']),
+      expandedParents: new Set(),
+      isInvalidated: false,
+      isLoading: false,
+      error: null,
+      setGroupExpanded: () => undefined,
+      toggleGroup: () => undefined,
+      setParentExpanded: () => undefined,
+      toggleParent: () => undefined,
+      loadMoreGroups: async () => undefined,
+      loadMoreRoots,
+      loadMoreChildren: async () => undefined,
+      locate: async () => null,
+      moveSession: async () => undefined,
+      moveSection: async () => undefined,
+    };
+
+    const projection = buildCanonicalSidebarProjection(navSource);
+    const onShowMorePinSection = (sectionKey: string) => {
+      const groupKey = projection.groupKeyByPinSectionKey[sectionKey];
+      if (groupKey) void loadMoreRoots(groupKey);
+    };
+    const onShowMoreUpdatedRows = (bucketKey: string) => {
+      const groupKey =
+        projection.groupKeyByBucket[bucketKey as keyof typeof projection.groupKeyByBucket];
+      if (groupKey) void loadMoreRoots(groupKey);
+    };
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    flushSync(() => {
+      root!.render(
+        <LoroSidebar
+          {...baseProps}
+          organizeMode="status"
+          pinnedItems={projection.pinnedItems}
+          pinnedSections={projection.pinnedSections}
+          pinnedHasMore={projection.pinnedHasMore}
+          pinnedRevealedRows={projection.pinnedRevealedRowsOverride}
+          onShowMorePinSection={onShowMorePinSection}
+          updatedItems={projection.updatedItems}
+          statusTiers={projection.statusTiers}
+          updatedHasMoreByBucket={projection.updatedHasMoreByBucket}
+          updatedRevealedRows={projection.updatedRevealedRowsOverride}
+          onShowMoreUpdatedRows={onShowMoreUpdatedRows}
+          hasUnreadItems={projection.hasUnread}
+        />
+      );
+    });
+
+    expect(container.textContent).toContain('Canonical Pinned Row');
+    expect(container.textContent).toContain('Canonical Focus Row');
+
+    const showMoreButtons = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[data-sidebar-updated-show-more]')
+    );
+    expect(showMoreButtons.length).toBe(2);
+    flushSync(() => {
+      showMoreButtons[0]!.click();
+      showMoreButtons[1]!.click();
+    });
+    expect(loadMoreRoots).toHaveBeenCalledWith('pinned');
+    expect(loadMoreRoots).toHaveBeenCalledWith('focus');
+  });
+
+  it('renders collapsed Later/Settled server counts (exact & atLeast) and never shows empty state in workspace mode', () => {
+    const navSource: NavigationSidebarSource = {
+      layoutRevision: 4,
+      groups: {
+        layoutRevision: 4,
+        items: [
+          {
+            key: 'later',
+            kind: 'later',
+            label: 'Later',
+            count: 4,
+            countKind: 'exact',
+            collapsedByDefault: true,
+          },
+          {
+            key: 'settled',
+            kind: 'settled',
+            label: 'Settled',
+            count: 12,
+            countKind: 'atLeast',
+            collapsedByDefault: true,
+          },
+        ],
+        after: null,
+        hasAfter: false,
+        isLoadingMore: false,
+      },
+      rootsByGroup: {},
+      childrenByParent: {},
+      expandedGroups: new Set(),
+      expandedParents: new Set(),
+      isInvalidated: false,
+      isLoading: false,
+      error: null,
+      setGroupExpanded: () => undefined,
+      toggleGroup: () => undefined,
+      setParentExpanded: () => undefined,
+      toggleParent: () => undefined,
+      loadMoreGroups: async () => undefined,
+      loadMoreRoots: async () => undefined,
+      loadMoreChildren: async () => undefined,
+      locate: async () => null,
+      moveSession: async () => undefined,
+      moveSection: async () => undefined,
+    };
+
+    const projection = buildCanonicalSidebarProjection(navSource);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    flushSync(() => {
+      root!.render(
+        <LoroSidebar
+          {...baseProps}
+          organizeMode="workspace"
+          pinnedItems={[]}
+          pinnedSections={[]}
+          updatedItems={projection.updatedItems}
+          statusTiers={projection.statusTiers}
+          updatedBucketsCollapsed={{ later: true, settled: true }}
+          updatedBucketCounts={projection.bucketCountByKey}
+          hasCanonicalSidebarContent={projection.hasAnyGroups}
+        />
+      );
+    });
+
+    expect(container.querySelector('[data-sidebar-empty-state]')).toBeNull();
+    expect(container.textContent).toContain('Later');
+    expect(container.textContent).toContain('4');
+    expect(container.textContent).toContain('Settled');
+    expect(container.textContent).toContain('12+');
   });
 });

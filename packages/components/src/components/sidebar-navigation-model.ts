@@ -1,6 +1,23 @@
 import type { SidebarNavItem } from '@/atoms/focus-layer';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
 import {
+  navSessionRowToSidebarUpdatedItem,
+  type NavigationSidebarSource,
+  type NavCountKind,
+  type NavGroupRow,
+  type NavSessionRow,
+  type NavSliceState,
+} from '@/hooks/use-navigation-view';
+import type {
+  LocalProjectId,
+  MachineId,
+  SessionId,
+  SessionMeta,
+  StatusViewRow,
+  StatusViewRowTier,
+} from '@lody/shared';
+import type { SidebarPinnedSection } from '@/components/sidebar-pinned-sections';
+import {
   buildGroups,
   getVisibleSessionGroupRows,
   MAX_VISIBLE_SESSIONS,
@@ -327,4 +344,509 @@ export function buildSidebarNavigationItems({
 
   emitUpdatedBuckets('status-tail');
   return items;
+}
+
+export type SidebarNavigationFromNavigationOptions = {
+  navigation: NavigationSidebarSource;
+  organizeMode: SidebarOrganizeMode;
+  collapsedBuckets?: Partial<Record<string, boolean>>;
+  collapsedParents?: Readonly<Record<string, boolean>>;
+  revealedRowsByGroup?: Record<string, number>;
+};
+
+/**
+ * Builds the flat keyboard-navigation list directly from a paged canonical
+ * `NavigationSidebarSource`.
+ *
+ * Invariants:
+ * - Visual-only placeholders (`placeholderForId != null`) are never emitted.
+ * - Children are emitted only for expanded parents whose `childrenByParent`
+ *   slice is already loaded at the active `layoutRevision`; this never calls
+ *   `buildOpenedBySessionTree` or scans unloaded sessions.
+ * - Emits `show-more` when `roots.hasAfter` is true.
+ */
+export function buildSidebarNavigationItemsFromNavigation({
+  navigation,
+  organizeMode: _organizeMode,
+  collapsedBuckets = {},
+  collapsedParents = {},
+  revealedRowsByGroup = {},
+}: SidebarNavigationFromNavigationOptions): SidebarNavItem[] {
+  const items: SidebarNavItem[] = [];
+  const groups = navigation.groups?.items;
+  if (!groups || navigation.isInvalidated) return items;
+
+  const activeLayout = navigation.layoutRevision;
+
+  const emitRow = (row: NavSessionRow, groupKey: string, visited: Set<string>) => {
+    if (row.placeholderForId != null) return;
+    if (visited.has(row.id)) return;
+    visited.add(row.id);
+
+    items.push({ kind: 'session', sessionId: row.id, groupKey });
+
+    if (!row.hasChildren) return;
+    const parentCollapsed =
+      collapsedParents[row.id] === true || !navigation.expandedParents.has(row.id);
+    if (parentCollapsed) return;
+
+    const childrenSlice = navigation.childrenByParent[row.id];
+    if (!childrenSlice) return;
+    if (activeLayout !== null && childrenSlice.layoutRevision !== activeLayout) return;
+
+    for (const child of childrenSlice.items) {
+      emitRow(child, groupKey, visited);
+    }
+  };
+
+  for (const group of groups) {
+    const explicitCollapse = collapsedBuckets[group.key];
+    const collapsed =
+      typeof explicitCollapse === 'boolean'
+        ? explicitCollapse
+        : !navigation.expandedGroups.has(group.key);
+
+    const groupKey =
+      group.kind === 'localProject' && group.machineId && group.localProjectId
+        ? getLocalProjectSessionGroupKey(group.machineId, group.localProjectId)
+        : group.key;
+
+    if (group.kind === 'localProject' && group.machineId && group.localProjectId) {
+      items.push({
+        kind: 'local-project',
+        machineId: group.machineId,
+        localProjectId: group.localProjectId,
+        collapsed,
+      });
+    } else {
+      items.push({
+        kind: 'group-header',
+        groupKey,
+        collapsed,
+      });
+    }
+
+    if (collapsed) continue;
+
+    const rootsSlice = navigation.rootsByGroup[group.key];
+    if (!rootsSlice) continue;
+    if (activeLayout !== null && rootsSlice.layoutRevision !== activeLayout) continue;
+
+    const visited = new Set<string>();
+    for (const row of rootsSlice.items) {
+      emitRow(row, groupKey, visited);
+    }
+
+    if (rootsSlice.hasAfter) {
+      items.push({ kind: 'show-more', groupKey });
+    }
+    if ((revealedRowsByGroup[groupKey] ?? 0) > 0) {
+      items.push({ kind: 'show-less', groupKey });
+    }
+  }
+
+  return items;
+}
+
+export interface CanonicalSidebarBucketCount {
+  readonly count: number;
+  readonly countKind: NavCountKind;
+}
+
+export interface CanonicalSidebarProjection {
+  readonly pinnedSections: SidebarPinnedSection[];
+  readonly pinnedItems: SidebarUpdatedItem[];
+  readonly pinnedHasMore: Readonly<Record<string, boolean>>;
+  readonly pinnedRevealedRowsOverride: Readonly<Record<string, number>>;
+  readonly updatedItems: SidebarUpdatedItem[];
+  readonly statusTiers: SidebarStatusTiers;
+  readonly updatedHasMoreByBucket: Partial<Record<SidebarUpdatedBucketKey, boolean>>;
+  readonly updatedRevealedRowsOverride: Partial<Record<SidebarUpdatedBucketKey, number>>;
+  readonly bucketCountByKey: Partial<Record<SidebarUpdatedBucketKey, CanonicalSidebarBucketCount>>;
+  readonly groupKeyByBucket: Partial<Record<SidebarUpdatedBucketKey, string>>;
+  readonly groupKeyByPinSectionKey: Readonly<Record<string, string>>;
+  readonly workspaceLocalProjectSessionsByKey: Map<string, SessionMeta[]>;
+  readonly localProjectGroups: readonly NavGroupRow[];
+  readonly localProjectGroupsByKey: Readonly<Record<string, NavGroupRow>>;
+  readonly localProjectHasMoreByKey: Readonly<Record<string, boolean>>;
+  readonly localProjectGroupKeyByProjectKey: Readonly<Record<string, string>>;
+  readonly workspaceRepos: SessionListRepoState[];
+  readonly workspaceProjectGroups: SessionListProjectGroupState[];
+  readonly workspaceRepoSessions: SessionListRow[];
+  readonly workspaceChatSessions: SessionListRow[];
+  readonly hasUnread: boolean;
+  readonly hasAnyGroups: boolean;
+}
+
+function navSessionRowToLocalProjectSessionMeta(
+  row: NavSessionRow,
+  group: NavGroupRow
+): SessionMeta {
+  const machineId = (row.machineId ?? group.machineId ?? '') as MachineId;
+  const localProjectId = (row.localProjectId ?? group.localProjectId ?? '') as LocalProjectId;
+  const pullRequests = row.pr?.url
+    ? [
+        {
+          url: row.pr.url,
+          number: row.pr.number ?? undefined,
+          status: row.pr.status ?? undefined,
+          ciState: row.pr.ciState ?? undefined,
+          readiness: row.pr.readiness ?? undefined,
+        },
+      ]
+    : undefined;
+  return {
+    id: row.id as SessionId,
+    title: row.title,
+    machineId,
+    project: {
+      kind: 'local',
+      localProjectId,
+      name: group.label,
+    },
+    branchName: row.branchName ?? '',
+    createdAt: row.latestMessageAt,
+    updatedAt: row.latestMessageAt,
+    lastMessageAt: row.latestMessageAt,
+    lastActivityAt: row.latestMessageAt,
+    status: row.isWorking ? 'running' : 'idle',
+    userId: row.owner?.id ?? '',
+    cliType: row.externalHistoryProvider?.cliType ?? '',
+    agentType: row.externalHistoryProvider?.agentType ?? '',
+    ...(row.historyBackend ? { historyBackend: row.historyBackend } : {}),
+    ...(row.openedBySessionId ? { openedBySessionId: row.openedBySessionId as SessionId } : {}),
+    ...(row.openerRootSessionId
+      ? { openerRootSessionId: row.openerRootSessionId as SessionId }
+      : {}),
+    ...(row.isPinned !== undefined ? { isPinned: row.isPinned } : {}),
+    ...(row.snoozedUntil !== undefined ? { snoozedUntil: row.snoozedUntil } : {}),
+    ...(row.settledAt !== undefined ? { settledAt: row.settledAt } : {}),
+    ...(row.focusRestoredAt !== undefined ? { focusRestoredAt: row.focusRestoredAt } : {}),
+    ...(row.lastReadAt !== undefined ? { lastReadAt: row.lastReadAt } : {}),
+    ...(row.hasUnreadMessages ? { unreadMessageAt: row.latestMessageAt } : {}),
+    ...(row.isWorktree !== undefined ? { isWorktree: row.isWorktree } : {}),
+    ...(row.externalHistoryProvider
+      ? { externalHistoryProvider: row.externalHistoryProvider }
+      : {}),
+    ...(pullRequests ? { pullRequests } : {}),
+    ...(row.diffStats
+      ? {
+          diff: {
+            addedLines: row.diffStats.addedLines,
+            deletedLines: row.diffStats.deletedLines,
+          },
+        }
+      : {}),
+  } as unknown as SessionMeta;
+}
+
+function navSessionRowToSessionListRow(row: NavSessionRow): SessionListRow {
+  return {
+    sessionId: row.id,
+    title: row.title,
+    repoFullName: row.repoFullName ?? undefined,
+    repoProvider: row.repoProvider ?? undefined,
+    branchName: row.branchName ?? '',
+    machineId: (row.machineId ?? undefined) as SessionListRow['machineId'],
+    machineName: row.machineName ?? null,
+    historyBackend: row.historyBackend,
+    openedBySessionId: row.openedBySessionId ?? null,
+    openerRootSessionId: row.openerRootSessionId ?? null,
+    openedByRowSessionId: row.openedByRowSessionId ?? null,
+    isPinned: row.isPinned ?? false,
+    followsParent: row.followsParent ?? false,
+    snoozedUntil: row.snoozedUntil ?? undefined,
+    settledAt: row.settledAt ?? undefined,
+    focusRestoredAt: row.focusRestoredAt ?? null,
+    lastReadAt: row.lastReadAt ?? null,
+    latestMessageAt: row.latestMessageAt,
+    addedLines: row.diffStats?.addedLines ?? 0,
+    deletedLines: row.diffStats?.deletedLines ?? 0,
+    isWorking: row.isWorking === true,
+    hasUnreadMessages: row.hasUnreadMessages === true,
+    isOffline: row.isOffline === true,
+    isWaitingPermission: row.isWaitingPermission === true,
+    hasFailedTurn: row.hasFailedTurn === true,
+    deliveryStalled: row.deliveryStalled === true,
+    isWorktree: row.isWorktree === true,
+    externalHistoryProvider: row.externalHistoryProvider ?? null,
+    prStatus: row.pr?.status ?? null,
+    prCiState: row.pr?.ciState ?? null,
+    prReadiness: row.pr?.readiness ?? null,
+    prNumber: row.pr?.number ?? null,
+    prUrl: row.pr?.url ?? null,
+    owner: row.owner ?? null,
+    sharing: row.sharing,
+  };
+}
+
+function navSessionRowToStatusViewRow(
+  row: NavSessionRow,
+  tier: StatusViewRowTier,
+  childrenByParent: Readonly<Record<string, NavSliceState<NavSessionRow>>>,
+  activeLayout: number | null,
+  visited: Set<string> = new Set()
+): StatusViewRow {
+  visited.add(row.id);
+  const childSlice = childrenByParent[row.id];
+  const children =
+    row.hasChildren &&
+    childSlice &&
+    (activeLayout === null || childSlice.layoutRevision === activeLayout)
+      ? childSlice.items
+          .filter((child) => child.placeholderForId == null && !visited.has(child.id))
+          .map((child) =>
+            navSessionRowToStatusViewRow(child, tier, childrenByParent, activeLayout, visited)
+          )
+      : [];
+  return {
+    id: row.id,
+    tier,
+    children,
+    activityAt: row.latestMessageAt,
+    unread: row.hasUnreadMessages === true,
+    snoozedUntil: row.snoozedUntil ?? null,
+    woken: row.woken === true,
+    idle: row.idle === true,
+    canManage: row.canManage ?? false,
+    canPrefer: row.canPrefer ?? false,
+    followsParent: row.followsParent === true,
+    placeholderParentId: row.placeholderParentRowId ?? null,
+  };
+}
+
+/**
+ * Projects a paged canonical `NavigationSidebarSource` directly onto the
+ * existing `LoroSidebar` / `SidebarPinnedSections` / `SidebarUpdatedSessionList`
+ * / `SessionList` props with zero `SessionMeta[]` materialization.
+ */
+export function buildCanonicalSidebarProjection(
+  navigation: NavigationSidebarSource
+): CanonicalSidebarProjection {
+  const activeLayout = navigation.layoutRevision;
+  const groups = navigation.isInvalidated ? [] : (navigation.groups?.items ?? []);
+
+  const pinnedSections: SidebarPinnedSection[] = [];
+  const pinnedItems: SidebarUpdatedItem[] = [];
+  const pinnedHasMore: Record<string, boolean> = {};
+  const pinnedRevealedRowsOverride: Record<string, number> = {};
+  const groupKeyByPinSectionKey: Record<string, string> = {};
+
+  const updatedItems: SidebarUpdatedItem[] = [];
+  const updatedById = new Map<string, SidebarUpdatedItem>();
+  const placeholderParents = new Map<string, SidebarUpdatedItem>();
+  const focusRows: StatusViewRow[] = [];
+  const laterRows: StatusViewRow[] = [];
+  const settledRows: StatusViewRow[] = [];
+  const updatedHasMoreByBucket: Partial<Record<SidebarUpdatedBucketKey, boolean>> = {};
+  const updatedRevealedRowsOverride: Partial<Record<SidebarUpdatedBucketKey, number>> = {};
+  const bucketCountByKey: Partial<Record<SidebarUpdatedBucketKey, CanonicalSidebarBucketCount>> =
+    {};
+  const groupKeyByBucket: Partial<Record<SidebarUpdatedBucketKey, string>> = {};
+
+  const workspaceLocalProjectSessionsByKey = new Map<string, SessionMeta[]>();
+  const localProjectGroups: NavGroupRow[] = [];
+  const localProjectGroupsByKey: Record<string, NavGroupRow> = {};
+  const localProjectHasMoreByKey: Record<string, boolean> = {};
+  const localProjectGroupKeyByProjectKey: Record<string, string> = {};
+
+  const workspaceRepos: SessionListRepoState[] = [];
+  const workspaceProjectGroups: SessionListProjectGroupState[] = [];
+  const workspaceRepoSessions: SessionListRow[] = [];
+  const workspaceChatSessions: SessionListRow[] = [];
+
+  let hasUnread = false;
+  let hasAnyGroups = false;
+
+  const getValidRootsSlice = (groupKey: string): NavSliceState<NavSessionRow> | null => {
+    const slice = navigation.rootsByGroup[groupKey];
+    if (!slice) return null;
+    if (activeLayout !== null && slice.layoutRevision !== activeLayout) return null;
+    return slice;
+  };
+
+  const collectItemsWithChildren = (
+    rows: readonly NavSessionRow[],
+    into: SidebarUpdatedItem[],
+    seen: Set<string>
+  ) => {
+    for (const row of rows) {
+      if (row.placeholderForId != null) {
+        placeholderParents.set(row.placeholderForId, navSessionRowToSidebarUpdatedItem(row));
+        continue;
+      }
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      if (row.hasUnreadMessages) hasUnread = true;
+      const mapped = navSessionRowToSidebarUpdatedItem(row);
+      into.push(mapped);
+      updatedById.set(row.id, mapped);
+
+      const childSlice = navigation.childrenByParent[row.id];
+      if (
+        row.hasChildren &&
+        childSlice &&
+        (activeLayout === null || childSlice.layoutRevision === activeLayout)
+      ) {
+        collectItemsWithChildren(childSlice.items, into, seen);
+      }
+    }
+  };
+
+  const seenUpdatedIds = new Set<string>();
+  const seenPinnedIds = new Set<string>();
+
+  for (const group of groups) {
+    if (group.count > 0) hasAnyGroups = true;
+    if (group.hasUnread) hasUnread = true;
+    const rootsSlice = getValidRootsSlice(group.key);
+    const rootRows = rootsSlice?.items ?? [];
+
+    if (group.kind === 'pinned' || group.kind === 'pinSection') {
+      const sectionId = group.kind === 'pinned' ? null : (group.pinSectionId ?? group.key);
+      const sectionKey = pinSectionKey(sectionId);
+      groupKeyByPinSectionKey[sectionKey] = group.key;
+      const sectionItems: SidebarUpdatedItem[] = [];
+      collectItemsWithChildren(rootRows, sectionItems, seenPinnedIds);
+      pinnedSections.push({ id: sectionId, name: group.label, items: sectionItems });
+      for (const item of sectionItems) pinnedItems.push(item);
+      if (rootsSlice?.hasAfter) pinnedHasMore[sectionKey] = true;
+      if (sectionItems.length > MAX_VISIBLE_SESSIONS) {
+        pinnedRevealedRowsOverride[sectionKey] = sectionItems.length;
+      }
+      continue;
+    }
+
+    if (
+      group.kind === 'focus' ||
+      group.kind === 'later' ||
+      group.kind === 'settled' ||
+      group.kind === 'recent'
+    ) {
+      const bucketKey: SidebarUpdatedBucketKey = group.kind === 'recent' ? 'all' : group.kind;
+      bucketCountByKey[bucketKey] = { count: group.count, countKind: group.countKind };
+      groupKeyByBucket[bucketKey] = group.key;
+      const bucketItems: SidebarUpdatedItem[] = [];
+      collectItemsWithChildren(rootRows, bucketItems, seenUpdatedIds);
+      for (const item of bucketItems) updatedItems.push(item);
+      if (rootsSlice?.hasAfter) updatedHasMoreByBucket[bucketKey] = true;
+      if (bucketItems.length > 0) {
+        updatedRevealedRowsOverride[bucketKey] = bucketItems.length;
+      }
+      if (group.kind === 'focus' || group.kind === 'later' || group.kind === 'settled') {
+        const tier: StatusViewRowTier = group.kind;
+        const targetRows =
+          group.kind === 'focus' ? focusRows : group.kind === 'later' ? laterRows : settledRows;
+        const visited = new Set<string>();
+        for (const row of rootRows) {
+          if (row.placeholderForId != null || visited.has(row.id)) continue;
+          targetRows.push(
+            navSessionRowToStatusViewRow(
+              row,
+              tier,
+              navigation.childrenByParent,
+              activeLayout,
+              visited
+            )
+          );
+        }
+      }
+      continue;
+    }
+
+    if (group.kind === 'localProject' && group.machineId && group.localProjectId) {
+      const projectKey = `${group.machineId}:${group.localProjectId}`;
+      localProjectGroups.push(group);
+      localProjectGroupsByKey[projectKey] = group;
+      localProjectGroupKeyByProjectKey[projectKey] = group.key;
+      if (rootsSlice?.hasAfter) localProjectHasMoreByKey[projectKey] = true;
+
+      const projectSessions: SessionMeta[] = [];
+      const seenLocalIds = new Set<string>();
+      const collectLocalRows = (rows: readonly NavSessionRow[]) => {
+        for (const row of rows) {
+          if (row.placeholderForId != null || seenLocalIds.has(row.id)) continue;
+          seenLocalIds.add(row.id);
+          if (row.hasUnreadMessages) hasUnread = true;
+          projectSessions.push(navSessionRowToLocalProjectSessionMeta(row, group));
+          const childSlice = navigation.childrenByParent[row.id];
+          if (
+            row.hasChildren &&
+            childSlice &&
+            (activeLayout === null || childSlice.layoutRevision === activeLayout)
+          ) {
+            collectLocalRows(childSlice.items);
+          }
+        }
+      };
+      collectLocalRows(rootRows);
+      workspaceLocalProjectSessionsByKey.set(projectKey, projectSessions);
+      continue;
+    }
+
+    if (group.kind === 'repo' && group.repoFullName) {
+      workspaceRepos.push({
+        repoFullName: group.repoFullName,
+        collapsed: !navigation.expandedGroups.has(group.key),
+      });
+      for (const row of rootRows) {
+        if (row.placeholderForId != null) continue;
+        if (row.hasUnreadMessages) hasUnread = true;
+        workspaceRepoSessions.push(navSessionRowToSessionListRow(row));
+      }
+      continue;
+    }
+
+    if (group.kind === 'projectGroup') {
+      workspaceProjectGroups.push({
+        projectId: group.key,
+        name: group.label,
+        collapsed: !navigation.expandedGroups.has(group.key),
+      });
+      for (const row of rootRows) {
+        if (row.placeholderForId != null) continue;
+        if (row.hasUnreadMessages) hasUnread = true;
+        workspaceRepoSessions.push(navSessionRowToSessionListRow(row));
+      }
+      continue;
+    }
+
+    if (group.kind === 'chats') {
+      for (const row of rootRows) {
+        if (row.placeholderForId != null) continue;
+        if (row.hasUnreadMessages) hasUnread = true;
+        workspaceChatSessions.push(navSessionRowToSessionListRow(row));
+      }
+    }
+  }
+
+  return {
+    pinnedSections,
+    pinnedItems,
+    pinnedHasMore,
+    pinnedRevealedRowsOverride,
+    updatedItems,
+    statusTiers: {
+      focus: focusRows,
+      later: laterRows,
+      settled: settledRows,
+      placeholderParents,
+    },
+    updatedHasMoreByBucket,
+    updatedRevealedRowsOverride,
+    bucketCountByKey,
+    groupKeyByBucket,
+    groupKeyByPinSectionKey,
+    workspaceLocalProjectSessionsByKey,
+    localProjectGroups,
+    localProjectGroupsByKey,
+    localProjectHasMoreByKey,
+    localProjectGroupKeyByProjectKey,
+    workspaceRepos,
+    workspaceProjectGroups,
+    workspaceRepoSessions,
+    workspaceChatSessions,
+    hasUnread,
+    hasAnyGroups,
+  };
 }

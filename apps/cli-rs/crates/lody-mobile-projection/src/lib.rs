@@ -49,6 +49,34 @@ pub mod navigation;
         clippy::mem_forget
     )
 )]
+pub mod navigation_cache;
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::panic,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::unreachable,
+        clippy::indexing_slicing,
+        clippy::panic_in_result_fn,
+        clippy::exit,
+        clippy::mem_forget
+    )
+)]
+pub mod next_cursors;
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::panic,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::unreachable,
+        clippy::indexing_slicing,
+        clippy::panic_in_result_fn,
+        clippy::exit,
+        clippy::mem_forget
+    )
+)]
 pub mod next_list;
 #[cfg_attr(
     not(test),

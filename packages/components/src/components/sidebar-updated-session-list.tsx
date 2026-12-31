@@ -400,15 +400,21 @@ type SidebarUpdatedBucket = {
  *   Later (when non-empty) and Settled sections at the end, in the layout's order.
  * - `status-tail`: those Later and Settled sections alone (the Workspace organize mode).
  */
+export type SidebarBucketCount = {
+  readonly count: number;
+  readonly countKind: 'exact' | 'atLeast';
+};
+
 export function buildSidebarUpdatedBuckets(
   items: SidebarUpdatedItem[],
   grouping: SidebarUpdatedGrouping,
   nowMs: number = Date.now(),
-  tiers?: SidebarStatusTiers
+  tiers?: SidebarStatusTiers,
+  bucketCounts?: Partial<Record<SidebarUpdatedBucketKey, SidebarBucketCount>>
 ): SidebarUpdatedBucket[] {
   // A pin section keeps its header while empty: it is still a drop target.
   if (grouping === 'manual') return [{ key: 'all', items: [...items] }];
-  if (!items.length && !tiers) return [];
+  if (!items.length && !tiers && !bucketCounts) return [];
   const byId = new Map(items.map((item) => [item.id, item]));
   const rowsOf = (rows: readonly StatusViewRow[]) =>
     flattenStatusViewRows(rows).flatMap((row) => {
@@ -436,8 +442,9 @@ export function buildSidebarUpdatedBuckets(
   };
   const laterRows = tiers ? rowsOf(tiers.later) : [];
   const settledRows = tiers ? settledRowsOf(tiers.settled) : [];
+  const showLaterBucket = laterRows.length > 0 || (bucketCounts?.later?.count ?? 0) > 0;
   const trailingBuckets: SidebarUpdatedBucket[] = [
-    ...(laterRows.length ? [{ key: 'later' as const, items: laterRows }] : []),
+    ...(showLaterBucket ? [{ key: 'later' as const, items: laterRows }] : []),
     { key: 'settled' as const, items: settledRows },
   ];
   if (grouping === 'status-tail') {
@@ -456,7 +463,7 @@ export function buildSidebarUpdatedBuckets(
   return STATUS_VIEW_TIERS.flatMap<SidebarUpdatedBucket>((key) => {
     const rows = key === 'settled' ? settledRowsOf(resolved[key]) : rowsOf(resolved[key]);
     // Keep Focus mounted even when empty so Later/Settled rows can be dragged back into it.
-    if (!rows.length && key === 'later') return [];
+    if (!rows.length && key === 'later' && (bucketCounts?.later?.count ?? 0) === 0) return [];
     return [{ key, items: rows }];
   });
 }
@@ -674,6 +681,10 @@ export type SidebarUpdatedSessionListProps = {
    * less" returns to the preview.
    */
   revealedRowsByBucket?: Partial<Record<SidebarUpdatedBucketKey, number>>;
+  /** Optional per-bucket server-side pagination flag (canonical `Query::Navigation` `hasAfter`). */
+  hasMoreByBucket?: Partial<Record<SidebarUpdatedBucketKey, boolean>>;
+  /** Optional server-projected bucket counts (shown even while a bucket is collapsed and unloaded). */
+  bucketCounts?: Partial<Record<SidebarUpdatedBucketKey, SidebarBucketCount>>;
   /** Top-level rows shown before "Show more"; defaults to {@link UPDATED_BUCKET_PREVIEW_MAX}. */
   previewMax?: number;
   onShowMore?: (key: SidebarUpdatedBucketKey) => void;
@@ -795,6 +806,8 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
   onToggleBucket,
   toggleBucketLabel,
   revealedRowsByBucket,
+  hasMoreByBucket,
+  bucketCounts,
   previewMax = UPDATED_BUCKET_PREVIEW_MAX,
   onShowMore,
   onShowLess,
@@ -913,8 +926,8 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
 
   const nowMs = now instanceof Date ? now.getTime() : Date.now();
   const buckets = useMemo(
-    () => buildSidebarUpdatedBuckets(items, grouping, nowMs, statusTiers),
-    [items, grouping, nowMs, statusTiers]
+    () => buildSidebarUpdatedBuckets(items, grouping, nowMs, statusTiers, bucketCounts),
+    [items, grouping, nowMs, statusTiers, bucketCounts]
   );
   const laterSnoozedUntilById = useMemo(() => {
     const map = new Map<string, number>();
@@ -1101,11 +1114,14 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
             collapsedActivity: null,
           };
           const showBucketCount = bucket.key === 'later' || bucket.key === 'settled';
+          const remoteCount = bucketCounts?.[bucket.key];
           const headerLabel = showBucketCount ? (
             <span {...stylex.props(themeStyles.row)}>
               <span>{bucketLabels[bucket.key]}</span>
               <span {...stylex.props(themeStyles.hint)}>
-                {withoutPlaceholderRows(bucket.items).length}
+                {remoteCount
+                  ? `${remoteCount.count}${remoteCount.countKind === 'atLeast' ? '+' : ''}`
+                  : withoutPlaceholderRows(bucket.items).length}
               </span>
             </span>
           ) : (
@@ -1114,10 +1130,13 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
           // Only a bucket that actually contains an opened Session enables the
           // tree wrapper. Unrelated top-level rows keep their flat geometry.
           const showTreeGutter = hasOpenedByTreeNesting(visibleNodes);
+          const remoteHasMore = canToggleFullBucket && hasMoreByBucket?.[bucket.key] === true;
           const bucketCanFold = canToggleFullBucket && updatedBucketCanFold(bucket.key);
           const hasMoreRows =
-            bucketCanFold && countUpdatedItemRoots(bucket.items) > previewMax + revealedRows;
-          const showMoreRow = bucketCanFold && overflows && hasMoreRows && !collapsed;
+            remoteHasMore ||
+            (bucketCanFold && countUpdatedItemRoots(bucket.items) > previewMax + revealedRows);
+          const showMoreRow =
+            (remoteHasMore || (bucketCanFold && overflows)) && hasMoreRows && !collapsed;
           const showLessRow = bucketCanFold && overflows && revealedRows > 0 && !collapsed;
           const showMoreLabel = t('sessions.showMore', 'Show more');
           const showLessLabel = t('sessions.showLess', 'Show less');
