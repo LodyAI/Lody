@@ -48,7 +48,7 @@ mod test_support;
 mod workflow;
 
 mod navigation_source;
-mod source;
+pub(crate) mod source;
 mod status;
 mod watch;
 
@@ -119,10 +119,10 @@ pub(crate) struct Connection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Owner {
-    ws: WorkspaceId,
-    user: UserId,
-    machine: MachineId,
+pub(crate) struct Owner {
+    pub(crate) ws: WorkspaceId,
+    pub(crate) user: UserId,
+    pub(crate) machine: MachineId,
 }
 
 impl Owner {
@@ -178,16 +178,16 @@ pub(crate) struct AttachedScope {
     pub(crate) user_id: UserId,
 }
 
-pub(super) struct Host {
+pub(crate) struct Host {
     connection_id: String,
     scope: ScopeId,
-    owner: Owner,
+    pub(crate) owner: Owner,
     explicit_workspace: bool,
     window: Arc<DesktopWindow>,
-    server: Arc<AppServerState>,
+    pub(crate) server: Arc<AppServerState>,
     canonical_sink: CanonicalNextSink,
-    meta: NextMeta,
-    cancel: CancellationToken,
+    pub(crate) meta: NextMeta,
+    pub(crate) cancel: CancellationToken,
     watches: Mutex<HashMap<u32, watch::Handle>>,
     cursors: Arc<Mutex<Cursors>>,
     documents: doc::Documents,
@@ -202,7 +202,7 @@ impl Connection {
     pub(crate) fn remove_watch(&self, id: u32) -> bool {
         self.current_host().is_some_and(|h| h.watches.lock().remove(&id).is_some())
     }
-    pub(super) fn current_host(&self) -> Option<Arc<Host>> {
+    pub(crate) fn current_host(&self) -> Option<Arc<Host>> {
         self.host.lock().clone()
     }
     fn require_host(&self) -> Result<Arc<Host>, Error> {
@@ -402,7 +402,7 @@ impl Host {
         self.revoke();
     }
 
-    async fn verify(&self) -> Result<(), Error> {
+    pub(crate) async fn verify(&self) -> Result<(), Error> {
         if self.cancel.is_cancelled() {
             return Err(Error::Closed);
         }

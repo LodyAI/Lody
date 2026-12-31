@@ -11,7 +11,7 @@ use lody_ports::data_plane::LocalQueueState;
 use serde_json::{Value, json};
 
 impl Host {
-    pub(super) fn caller(&self) -> VerifiedPrincipal {
+    pub(crate) fn caller(&self) -> VerifiedPrincipal {
         VerifiedPrincipal::LocalHost {
             caller_pid: None,
             account_id: Some(self.owner.user.clone()),

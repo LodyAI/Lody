@@ -10,15 +10,14 @@ use crate::diagnostics::{
 use crate::ports::{from_lody_client_reply, to_lody_client_command};
 use crate::queue::{OutboundMessageSpec, OutboundQueue};
 use crate::router::{AppServerState, ConnectionDirective, ServerPhase};
-#[cfg(feature = "desktop-next")]
-use crate::router_helpers::{
-    canonical_next_sink, next_error_data, next_key_json, normalize_attachment_stage_params,
-};
 use crate::router_helpers::{
     authorize_app_server_ui_command, elapsed_ms, extract_client_command_trace_meta,
     handle_forward_enqueue_err,
 };
-use lody_app_protocol::next::{CONTROL_BYTES, DesktopNextAction, check_size};
+#[cfg(feature = "desktop-next")]
+use crate::router_helpers::{
+    canonical_next_sink, next_error_data, next_key_json, normalize_attachment_stage_params,
+};
 #[cfg(feature = "desktop-next")]
 use lody_app_protocol::commands::{
     DraftClearParams, DraftSaveParams, InputAbandonParams, InputRetryParams,
@@ -32,15 +31,7 @@ use lody_app_protocol::next::{
     Watch as NextWatch, WatchCloseParams, WatchCloseResult, WatchId, WorkspaceAttachParams,
     WorkspaceAttachResult, WorkspaceDetachParams, WorkspaceDetachResult,
 };
-#[cfg(feature = "desktop-next")]
-use lody_app_protocol::{
-    METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE, METHOD_CALL_CANCEL, METHOD_DRAFT_CLEAR,
-    METHOD_DRAFT_SAVE, METHOD_INPUT_ABANDON, METHOD_INPUT_RETRY, METHOD_INPUT_SUBMIT,
-    METHOD_INTERACTION_RESPOND, METHOD_QUEUE_EDIT, METHOD_QUEUE_MOVE, METHOD_QUEUE_PROMOTE,
-    METHOD_QUEUE_WITHDRAW, METHOD_TURN_STOP, METHOD_VIEW_READ, METHOD_VIEW_WATCH,
-    METHOD_WATCH_CLOSE, METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH,
-    is_canonical_ui_control_method,
-};
+use lody_app_protocol::next::{CONTROL_BYTES, DesktopNextAction, check_size};
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientExecuteParams, ClientExecuteResult, ClientRole,
     DaemonDebugSnapshot, DaemonDebugSnapshotParams, DaemonStartParams, DaemonStopParams,
@@ -51,6 +42,24 @@ use lody_app_protocol::{
     RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams, ServerShutdownResult,
     UiMintTokenParams, UiMintTokenResult, WIRE_FLAG_CAS_REF, WireFrameKind, WirePriority,
     authorize_wire_frame, error_codes,
+};
+#[cfg(feature = "desktop-next")]
+use lody_app_protocol::{
+    METHOD_AGENT_DELETE, METHOD_AGENT_RENAME, METHOD_AGENT_SELECT_SESSION_MODEL,
+    METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE, METHOD_AUTOMATION_CANCEL,
+    METHOD_AUTOMATION_CONFIGURE, METHOD_CALL_CANCEL, METHOD_CATALOG_CREATE, METHOD_CATALOG_DELETE,
+    METHOD_CATALOG_UPDATE, METHOD_DRAFT_CLEAR, METHOD_DRAFT_SAVE, METHOD_INPUT_ABANDON,
+    METHOD_INPUT_RETRY, METHOD_INPUT_SUBMIT, METHOD_INTERACTION_RESPOND,
+    METHOD_NAVIGATION_MOVE_SECTION, METHOD_NAVIGATION_MOVE_SESSION, METHOD_PROJECT_ADD,
+    METHOD_PROJECT_ARCHIVE, METHOD_PROJECT_ENABLE, METHOD_PROJECT_REMOVE, METHOD_PROJECT_STOP,
+    METHOD_PROVIDER_AUTHENTICATE, METHOD_PROVIDER_INSTALL, METHOD_PROVIDER_PROBE,
+    METHOD_QUEUE_EDIT, METHOD_QUEUE_MOVE, METHOD_QUEUE_PROMOTE, METHOD_QUEUE_WITHDRAW,
+    METHOD_SCHEDULE_RUN, METHOD_SCHEDULE_SAVE, METHOD_SESSION_BATCH, METHOD_SESSION_CREATE,
+    METHOD_SESSION_CREATE_TAB, METHOD_SESSION_DELETE, METHOD_SESSION_NEW_CHILD,
+    METHOD_SESSION_RENAME, METHOD_SESSION_SET_ARCHIVED, METHOD_SESSION_SET_PINNED,
+    METHOD_SETTINGS_CHANGE, METHOD_TURN_STOP, METHOD_VIEW_READ, METHOD_VIEW_WATCH,
+    METHOD_WATCH_CLOSE, METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH,
+    is_canonical_ui_control_method,
 };
 use lody_client::desktop_workspace::{
     DESKTOP_WORKSPACE_NAMESPACE, DesktopEventSink, DesktopWindow,
@@ -1153,7 +1162,8 @@ impl ReadySessionContext {
         #[cfg(feature = "desktop-next")]
         match call.method {
             METHOD_WORKSPACE_ATTACH => {
-                let Ok(parsed) = self.parse_rpc_params::<WorkspaceAttachParams>(&call, params) else {
+                let Ok(parsed) = self.parse_rpc_params::<WorkspaceAttachParams>(&call, params)
+                else {
                     return;
                 };
                 let Some(window) = self.desktop_window() else {
@@ -1195,7 +1205,8 @@ impl ReadySessionContext {
                 return;
             }
             METHOD_WORKSPACE_DETACH => {
-                let Ok(parsed) = self.parse_rpc_params::<WorkspaceDetachParams>(&call, params) else {
+                let Ok(parsed) = self.parse_rpc_params::<WorkspaceDetachParams>(&call, params)
+                else {
                     return;
                 };
                 match self.subscriptions.next.detach_canonical(parsed.scope_id) {
@@ -1232,7 +1243,9 @@ impl ReadySessionContext {
                     Ok((snapshot, start_tx)) => {
                         self.send_next_ok(&call, WirePriority::P1, &snapshot);
                         if start_tx.send(()).is_err() {
-                            lody_telemetry::tracing::debug!("canonical watch closed before start gate");
+                            lody_telemetry::tracing::debug!(
+                                "canonical watch closed before start gate"
+                            );
                         }
                     }
                     Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
@@ -1333,7 +1346,12 @@ impl ReadySessionContext {
                     target: parsed.target.clone(),
                     input_id: parsed.input_id.clone(),
                 });
-                match self.subscriptions.next.input_abandon_canonical(parsed).await {
+                match self
+                    .subscriptions
+                    .next
+                    .input_abandon_canonical(parsed)
+                    .await
+                {
                     Ok(res) => self.send_next_ok(&call, WirePriority::P0, &res),
                     Err(err) => self.send_next_err(&call, err, key, WirePriority::P0),
                 }
@@ -1363,7 +1381,12 @@ impl ReadySessionContext {
                 let Ok(parsed) = self.parse_rpc_params::<QueuePromoteParams>(&call, params) else {
                     return;
                 };
-                match self.subscriptions.next.queue_promote_canonical(parsed).await {
+                match self
+                    .subscriptions
+                    .next
+                    .queue_promote_canonical(parsed)
+                    .await
+                {
                     Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
                     Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
                 }
@@ -1373,7 +1396,12 @@ impl ReadySessionContext {
                 let Ok(parsed) = self.parse_rpc_params::<QueueWithdrawParams>(&call, params) else {
                     return;
                 };
-                match self.subscriptions.next.queue_withdraw_canonical(parsed).await {
+                match self
+                    .subscriptions
+                    .next
+                    .queue_withdraw_canonical(parsed)
+                    .await
+                {
                     Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
                     Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
                 }
@@ -1434,15 +1462,19 @@ impl ReadySessionContext {
                         return;
                     }
                 };
-                match self.subscriptions.next.attachments_canonical(&ws, data).await {
+                match self
+                    .subscriptions
+                    .next
+                    .attachments_canonical(&ws, data)
+                    .await
+                {
                     Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
                     Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
                 }
                 return;
             }
             METHOD_ATTACHMENT_CANCEL => {
-                let Ok(parsed) =
-                    self.parse_rpc_params::<AttachmentCancelParams>(&call, params)
+                let Ok(parsed) = self.parse_rpc_params::<AttachmentCancelParams>(&call, params)
                 else {
                     return;
                 };
@@ -1468,6 +1500,54 @@ impl ReadySessionContext {
                         &AttachmentCancelResult { canceled },
                     ),
                     Err(err) => self.send_next_err(&call, err, None, WirePriority::P0),
+                }
+                return;
+            }
+            METHOD_SESSION_CREATE
+            | METHOD_SESSION_RENAME
+            | METHOD_SESSION_SET_ARCHIVED
+            | METHOD_SESSION_SET_PINNED
+            | METHOD_SESSION_DELETE
+            | METHOD_SESSION_BATCH
+            | METHOD_SESSION_CREATE_TAB
+            | METHOD_SESSION_NEW_CHILD
+            | METHOD_NAVIGATION_MOVE_SESSION
+            | METHOD_NAVIGATION_MOVE_SECTION
+            | METHOD_SETTINGS_CHANGE
+            | METHOD_SCHEDULE_SAVE
+            | METHOD_SCHEDULE_RUN
+            | METHOD_AUTOMATION_CONFIGURE
+            | METHOD_AUTOMATION_CANCEL
+            | METHOD_PROVIDER_INSTALL
+            | METHOD_PROVIDER_PROBE
+            | METHOD_PROVIDER_AUTHENTICATE
+            | METHOD_CATALOG_CREATE
+            | METHOD_CATALOG_UPDATE
+            | METHOD_CATALOG_DELETE
+            | METHOD_PROJECT_ADD
+            | METHOD_PROJECT_REMOVE
+            | METHOD_PROJECT_ARCHIVE
+            | METHOD_PROJECT_ENABLE
+            | METHOD_PROJECT_STOP
+            | METHOD_AGENT_RENAME
+            | METHOD_AGENT_DELETE
+            | METHOD_AGENT_SELECT_SESSION_MODEL => {
+                let priority = if call.method == METHOD_AUTOMATION_CANCEL {
+                    WirePriority::P0
+                } else {
+                    WirePriority::P1
+                };
+                match Box::pin(
+                    crate::router_helpers::workspace_commands::run_workspace_command(
+                        &self.subscriptions.next,
+                        call.method,
+                        params,
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => self.send_next_ok(&call, priority, &res),
+                    Err(err) => self.send_next_err(&call, err, None, priority),
                 }
                 return;
             }

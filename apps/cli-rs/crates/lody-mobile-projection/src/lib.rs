@@ -114,6 +114,7 @@ pub mod session_items;
     )
 )]
 pub mod status_rules;
+pub mod workspace_views;
 
 pub use s3_s4::*;
 pub use s5::*;

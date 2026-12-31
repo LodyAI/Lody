@@ -612,7 +612,7 @@ where
 
 impl Host {
     /// Handles read-only K5 local Bot list and status queries (`nextBots`).
-    pub(super) async fn bots(&self, data: Value) -> Result<Value, Error> {
+    pub(crate) async fn bots(&self, data: Value) -> Result<Value, Error> {
         let req: Request = serde_json::from_value(data).map_err(|_| Error::InvalidRequest)?;
         if !is_local_workspace_id(&self.owner.ws.0) {
             return Err(Error::Unauthorized);

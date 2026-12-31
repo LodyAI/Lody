@@ -1,29 +1,33 @@
-use crate::queue::{OutboundEnqueueError, OutboundQueue};
 #[cfg(feature = "desktop-next")]
 use crate::queue::OutboundMessageSpec;
+use crate::queue::{OutboundEnqueueError, OutboundQueue};
 use lody_app_protocol::next::DesktopNextAction;
 #[cfg(feature = "desktop-next")]
 use lody_app_protocol::next::{Error as NextError, Notice};
+use lody_app_protocol::{
+    ClientCommandDto, ClientRole, RequestId, authorize_ui_client_command, error_codes,
+};
 #[cfg(feature = "desktop-next")]
 use lody_app_protocol::{
     JSONRPC_VERSION, JsonRpcNotification, METHOD_SCOPE_INVALIDATED, METHOD_VIEW_CHANGED,
     WireFrameKind, WirePriority,
 };
-use lody_app_protocol::{
-    ClientCommandDto, ClientRole, RequestId, authorize_ui_client_command, error_codes,
-};
 use lody_ports::{PortError, PortErrorKind, PortResult};
 #[cfg(feature = "desktop-next")]
 use lody_ports::{UserId, WorkspaceId};
 use lody_telemetry::ErrorClass;
+use serde_json::Value;
 #[cfg(feature = "desktop-next")]
 use serde_json::json;
-use serde_json::Value;
 use std::sync::Arc;
 
 #[cfg(feature = "desktop-next")]
 #[path = "router_helpers_next.rs"]
 pub(crate) mod next_commands;
+
+#[cfg(feature = "desktop-next")]
+#[path = "router_helpers_workspace.rs"]
+pub(crate) mod workspace_commands;
 
 #[cfg(feature = "desktop-next")]
 pub(crate) type CanonicalNextSink = Arc<dyn Fn(Notice) + Send + Sync>;
@@ -32,12 +36,16 @@ pub(crate) type CanonicalNextSink = Arc<dyn Fn(Notice) + Send + Sync>;
 pub(crate) fn canonical_next_sink(outbound: Arc<OutboundQueue>) -> CanonicalNextSink {
     Arc::new(move |notice: Notice| {
         let (method, params, emergency) = match notice {
-            Notice::Changed(changed) => {
-                (METHOD_VIEW_CHANGED, serde_json::to_value(changed).ok(), false)
-            }
-            Notice::Invalidated(inv) => {
-                (METHOD_SCOPE_INVALIDATED, serde_json::to_value(inv).ok(), true)
-            }
+            Notice::Changed(changed) => (
+                METHOD_VIEW_CHANGED,
+                serde_json::to_value(changed).ok(),
+                false,
+            ),
+            Notice::Invalidated(inv) => (
+                METHOD_SCOPE_INVALIDATED,
+                serde_json::to_value(inv).ok(),
+                true,
+            ),
             Notice::Ack(_) => return,
         };
         let note = JsonRpcNotification::new(method, params);
@@ -94,10 +102,13 @@ pub(crate) fn resolve_workspace_user_id(
     {
         return Err(NextError::Unauthorized);
     }
-    let bytes = std::fs::read(dir.join("local-identity.json")).map_err(|_| NextError::Unauthorized)?;
+    let bytes =
+        std::fs::read(dir.join("local-identity.json")).map_err(|_| NextError::Unauthorized)?;
     let doc: Value = serde_json::from_slice(&bytes).map_err(|_| NextError::Unauthorized)?;
     let id = lody_ports::local_identity_user_id(&doc).ok_or(NextError::Unauthorized)?;
-    if let Some(owner_id) = entry.pointer("/accessSnapshot/ownerUserId").and_then(Value::as_str)
+    if let Some(owner_id) = entry
+        .pointer("/accessSnapshot/ownerUserId")
+        .and_then(Value::as_str)
         && owner_id != id
     {
         return Err(NextError::Unauthorized);
@@ -158,7 +169,13 @@ pub(crate) fn normalize_attachment_stage_params(
 pub(crate) fn merge_around_roost_pages(
     older: lody_client::desktop_workspace::NextRoostPage,
     newer: Option<lody_client::desktop_workspace::NextRoostPage>,
-) -> Result<(lody_client::desktop_workspace::NextRoostPage, Option<String>), NextError> {
+) -> Result<
+    (
+        lody_client::desktop_workspace::NextRoostPage,
+        Option<String>,
+    ),
+    NextError,
+> {
     let (mut entries, rev, more_older, mut partial) =
         (older.entries, older.revision, older.more, older.partial);
     let mut after_cont = None;
@@ -198,7 +215,9 @@ pub(crate) fn optional_anchor_key(
 }
 
 #[cfg(feature = "desktop-next")]
-pub(crate) fn loro_facts_request(limit: usize) -> lody_client::desktop_workspace::NextLoroHistoryRequest {
+pub(crate) fn loro_facts_request(
+    limit: usize,
+) -> lody_client::desktop_workspace::NextLoroHistoryRequest {
     lody_client::desktop_workspace::NextLoroHistoryRequest {
         start: None,
         end: None,

@@ -148,7 +148,7 @@ impl Host {
         sanitize_interaction_list(page, &sid.0, Some((&self.connection_id, self.scope)))
     }
 
-    pub(super) async fn list_interactions_canonical(&self, sid: &SessionId) -> Result<Vec<InteractionRow>, Error> {
+    pub(crate) async fn list_interactions_canonical(&self, sid: &SessionId) -> Result<Vec<InteractionRow>, Error> {
         if !valid_id(&sid.0) {
             return Err(Error::InvalidRequest);
         }

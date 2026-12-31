@@ -167,6 +167,36 @@ export const METHOD_VIEW_CHANGED = 'view/changed' as const;
 export const METHOD_VIEW_ACK = 'view/ack' as const;
 export const METHOD_SCOPE_INVALIDATED = 'scope/invalidated' as const;
 
+export const METHOD_SESSION_CREATE = 'session/create' as const;
+export const METHOD_SESSION_RENAME = 'session/rename' as const;
+export const METHOD_SESSION_SET_ARCHIVED = 'session/setArchived' as const;
+export const METHOD_SESSION_SET_PINNED = 'session/setPinned' as const;
+export const METHOD_SESSION_DELETE = 'session/delete' as const;
+export const METHOD_SESSION_BATCH = 'session/batch' as const;
+export const METHOD_SESSION_CREATE_TAB = 'session/createTab' as const;
+export const METHOD_SESSION_NEW_CHILD = 'session/newChild' as const;
+export const METHOD_NAVIGATION_MOVE_SESSION = 'navigation/moveSession' as const;
+export const METHOD_NAVIGATION_MOVE_SECTION = 'navigation/moveSection' as const;
+export const METHOD_SETTINGS_CHANGE = 'settings/change' as const;
+export const METHOD_SCHEDULE_SAVE = 'schedule/save' as const;
+export const METHOD_SCHEDULE_RUN = 'schedule/run' as const;
+export const METHOD_AUTOMATION_CONFIGURE = 'automation/configure' as const;
+export const METHOD_AUTOMATION_CANCEL = 'automation/cancel' as const;
+export const METHOD_PROVIDER_INSTALL = 'provider/install' as const;
+export const METHOD_PROVIDER_PROBE = 'provider/probe' as const;
+export const METHOD_PROVIDER_AUTHENTICATE = 'provider/authenticate' as const;
+export const METHOD_CATALOG_CREATE = 'catalog/create' as const;
+export const METHOD_CATALOG_UPDATE = 'catalog/update' as const;
+export const METHOD_CATALOG_DELETE = 'catalog/delete' as const;
+export const METHOD_PROJECT_ADD = 'project/add' as const;
+export const METHOD_PROJECT_REMOVE = 'project/remove' as const;
+export const METHOD_PROJECT_ARCHIVE = 'project/archive' as const;
+export const METHOD_PROJECT_ENABLE = 'project/enable' as const;
+export const METHOD_PROJECT_STOP = 'project/stop' as const;
+export const METHOD_AGENT_RENAME = 'agent/rename' as const;
+export const METHOD_AGENT_DELETE = 'agent/delete' as const;
+export const METHOD_AGENT_SELECT_SESSION_MODEL = 'agent/selectSessionModel' as const;
+
 export const CANONICAL_UI_REQUEST_METHODS: ReadonlySet<string> = new Set<string>([
   METHOD_WORKSPACE_ATTACH,
   METHOD_WORKSPACE_DETACH,
@@ -187,6 +217,35 @@ export const CANONICAL_UI_REQUEST_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_TURN_STOP,
   METHOD_ATTACHMENT_STAGE,
   METHOD_ATTACHMENT_CANCEL,
+  METHOD_SESSION_CREATE,
+  METHOD_SESSION_RENAME,
+  METHOD_SESSION_SET_ARCHIVED,
+  METHOD_SESSION_SET_PINNED,
+  METHOD_SESSION_DELETE,
+  METHOD_SESSION_BATCH,
+  METHOD_SESSION_CREATE_TAB,
+  METHOD_SESSION_NEW_CHILD,
+  METHOD_NAVIGATION_MOVE_SESSION,
+  METHOD_NAVIGATION_MOVE_SECTION,
+  METHOD_SETTINGS_CHANGE,
+  METHOD_SCHEDULE_SAVE,
+  METHOD_SCHEDULE_RUN,
+  METHOD_AUTOMATION_CONFIGURE,
+  METHOD_AUTOMATION_CANCEL,
+  METHOD_PROVIDER_INSTALL,
+  METHOD_PROVIDER_PROBE,
+  METHOD_PROVIDER_AUTHENTICATE,
+  METHOD_CATALOG_CREATE,
+  METHOD_CATALOG_UPDATE,
+  METHOD_CATALOG_DELETE,
+  METHOD_PROJECT_ADD,
+  METHOD_PROJECT_REMOVE,
+  METHOD_PROJECT_ARCHIVE,
+  METHOD_PROJECT_ENABLE,
+  METHOD_PROJECT_STOP,
+  METHOD_AGENT_RENAME,
+  METHOD_AGENT_DELETE,
+  METHOD_AGENT_SELECT_SESSION_MODEL,
 ]);
 
 export const CANONICAL_UI_CLIENT_NOTIFICATIONS: ReadonlySet<string> = new Set<string>([
@@ -205,6 +264,7 @@ export const CANONICAL_UI_CONTROL_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_TURN_STOP,
   METHOD_ATTACHMENT_CANCEL,
   METHOD_INPUT_ABANDON,
+  METHOD_AUTOMATION_CANCEL,
   METHOD_VIEW_ACK,
 ]);
 

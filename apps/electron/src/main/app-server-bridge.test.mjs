@@ -21,9 +21,17 @@ import {
   JSONRPC_ERROR_CODES,
   JSONRPC_VERSION,
   LOCAL_WORKSPACES_SCOPE,
+  METHOD_AGENT_DELETE,
+  METHOD_AGENT_RENAME,
+  METHOD_AGENT_SELECT_SESSION_MODEL,
   METHOD_ATTACHMENT_CANCEL,
   METHOD_ATTACHMENT_STAGE,
+  METHOD_AUTOMATION_CANCEL,
+  METHOD_AUTOMATION_CONFIGURE,
   METHOD_CALL_CANCEL,
+  METHOD_CATALOG_CREATE,
+  METHOD_CATALOG_DELETE,
+  METHOD_CATALOG_UPDATE,
   METHOD_CLIENT_EXECUTE,
   METHOD_DAEMON_START,
   METHOD_DAEMON_STOP,
@@ -36,11 +44,32 @@ import {
   METHOD_INPUT_RETRY,
   METHOD_INPUT_SUBMIT,
   METHOD_INTERACTION_RESPOND,
+  METHOD_NAVIGATION_MOVE_SECTION,
+  METHOD_NAVIGATION_MOVE_SESSION,
+  METHOD_PROJECT_ADD,
+  METHOD_PROJECT_ARCHIVE,
+  METHOD_PROJECT_ENABLE,
+  METHOD_PROJECT_REMOVE,
+  METHOD_PROJECT_STOP,
+  METHOD_PROVIDER_AUTHENTICATE,
+  METHOD_PROVIDER_INSTALL,
+  METHOD_PROVIDER_PROBE,
   METHOD_QUEUE_EDIT,
   METHOD_QUEUE_MOVE,
   METHOD_QUEUE_PROMOTE,
   METHOD_QUEUE_WITHDRAW,
+  METHOD_SCHEDULE_RUN,
+  METHOD_SCHEDULE_SAVE,
   METHOD_SCOPE_INVALIDATED,
+  METHOD_SESSION_BATCH,
+  METHOD_SESSION_CREATE,
+  METHOD_SESSION_CREATE_TAB,
+  METHOD_SESSION_DELETE,
+  METHOD_SESSION_NEW_CHILD,
+  METHOD_SESSION_RENAME,
+  METHOD_SESSION_SET_ARCHIVED,
+  METHOD_SESSION_SET_PINNED,
+  METHOD_SETTINGS_CHANGE,
   METHOD_TURN_STOP,
   METHOD_UI_MINT_TOKEN,
   METHOD_VIEW_ACK,
@@ -3512,19 +3541,48 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
   assert.equal(JSONRPC_ERROR_CODES.NOT_FOUND, -32008)
   assert.equal(JSONRPC_ERROR_CODES.CANCELLED, -32009)
   assert.deepEqual([...CANONICAL_UI_REQUEST_METHODS].sort(), [
+    'agent/delete',
+    'agent/rename',
+    'agent/selectSessionModel',
     'attachment/cancel',
     'attachment/stage',
+    'automation/cancel',
+    'automation/configure',
     'call/cancel',
+    'catalog/create',
+    'catalog/delete',
+    'catalog/update',
     'draft/clear',
     'draft/save',
     'input/abandon',
     'input/retry',
     'input/submit',
     'interaction/respond',
+    'navigation/moveSection',
+    'navigation/moveSession',
+    'project/add',
+    'project/archive',
+    'project/enable',
+    'project/remove',
+    'project/stop',
+    'provider/authenticate',
+    'provider/install',
+    'provider/probe',
     'queue/edit',
     'queue/move',
     'queue/promote',
     'queue/withdraw',
+    'schedule/run',
+    'schedule/save',
+    'session/batch',
+    'session/create',
+    'session/createTab',
+    'session/delete',
+    'session/newChild',
+    'session/rename',
+    'session/setArchived',
+    'session/setPinned',
+    'settings/change',
     'turn/stop',
     'view/read',
     'view/watch',
@@ -3539,6 +3597,7 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
   ])
   assert.deepEqual([...CANONICAL_UI_CONTROL_METHODS].sort(), [
     'attachment/cancel',
+    'automation/cancel',
     'call/cancel',
     'input/abandon',
     'turn/stop',
@@ -3916,6 +3975,65 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
         ).ok,
         false,
         `${method} should fail closed when auth context is omitted`
+      )
+    }
+
+    // All 29 Phase 3E workspace-scoped domain commands authorize strictly by params.workspaceId.
+    for (const method of [
+      METHOD_SESSION_CREATE,
+      METHOD_SESSION_RENAME,
+      METHOD_SESSION_SET_ARCHIVED,
+      METHOD_SESSION_SET_PINNED,
+      METHOD_SESSION_DELETE,
+      METHOD_SESSION_BATCH,
+      METHOD_SESSION_CREATE_TAB,
+      METHOD_SESSION_NEW_CHILD,
+      METHOD_NAVIGATION_MOVE_SESSION,
+      METHOD_NAVIGATION_MOVE_SECTION,
+      METHOD_SETTINGS_CHANGE,
+      METHOD_SCHEDULE_SAVE,
+      METHOD_SCHEDULE_RUN,
+      METHOD_AUTOMATION_CONFIGURE,
+      METHOD_AUTOMATION_CANCEL,
+      METHOD_PROVIDER_INSTALL,
+      METHOD_PROVIDER_PROBE,
+      METHOD_PROVIDER_AUTHENTICATE,
+      METHOD_CATALOG_CREATE,
+      METHOD_CATALOG_UPDATE,
+      METHOD_CATALOG_DELETE,
+      METHOD_PROJECT_ADD,
+      METHOD_PROJECT_REMOVE,
+      METHOD_PROJECT_ARCHIVE,
+      METHOD_PROJECT_ENABLE,
+      METHOD_PROJECT_STOP,
+      METHOD_AGENT_RENAME,
+      METHOD_AGENT_DELETE,
+      METHOD_AGENT_SELECT_SESSION_MODEL
+    ]) {
+      assert.equal(
+        authorizeUiClientRpc(method, { workspaceId: 'ws-a' }, wsScope, isNextBuild, false, ctx).ok,
+        true,
+        `${method} should allow authorized workspace`
+      )
+      assert.equal(
+        authorizeUiClientRpc(method, { workspaceId: 'ws-b' }, wsScope, isNextBuild, false, ctx).ok,
+        false,
+        `${method} should reject foreign workspace`
+      )
+      assert.equal(
+        authorizeUiClientRpc(method, {}, wsScope, isNextBuild, false, ctx).ok,
+        false,
+        `${method} should reject missing workspaceId`
+      )
+      assert.equal(
+        authorizeUiClientRpc(method, { workspaceId: '   ' }, wsScope, isNextBuild, false, ctx).ok,
+        false,
+        `${method} should reject blank workspaceId`
+      )
+      assert.equal(
+        authorizeUiClientRpc(method, null, wsScope, isNextBuild, false, ctx).ok,
+        false,
+        `${method} should reject non-object params`
       )
     }
 
