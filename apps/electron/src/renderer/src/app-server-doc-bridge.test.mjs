@@ -18,7 +18,8 @@ import {
   E2EE_BRIDGE_ALLOWED_METHODS,
   createAppServerIpcRouter,
   createCanonicalWorkspaceClientRegistry,
-  initRendererAppServerBridge
+  initRendererAppServerBridge,
+  isLocalCanonicalWorkspaceId
 } from './app-server-doc-bridge.ts'
 
 function createDeferred() {
@@ -1956,4 +1957,33 @@ void test('initRendererAppServerBridge exposes canonicalCloudTransport, routes w
     (err) => err && err.code === 'closed'
   )
   assert.equal(selectCalls.length, callsBeforePostDispose)
+})
+
+void test('createCanonicalWorkspaceClientRegistry honors supportsWorkspace gate for local vs cloud workspaces', () => {
+  const client = new AppServerBridgeClient()
+  const wasm = createMockCanonicalWasmModule()
+  const registry = createCanonicalWorkspaceClientRegistry({
+    client,
+    wasm,
+    supportsWorkspace: isLocalCanonicalWorkspaceId
+  })
+
+  assert.equal(isLocalCanonicalWorkspaceId('local'), true)
+  assert.equal(isLocalCanonicalWorkspaceId('lw_abc123'), true)
+  assert.equal(isLocalCanonicalWorkspaceId('jx7cloudorg'), false)
+
+  assert.ok(registry.provider.createHistoryTransport('lw_abc123', 'sess-1'))
+  assert.ok(registry.provider.createInputTransport('local'))
+  assert.ok(registry.provider.createNavigationTransport('lw_abc123'))
+  assert.ok(registry.provider.createWorkspaceDataTransport('lw_abc123'))
+  assert.ok(registry.provider.createWorkspaceCommandTransport('lw_abc123'))
+
+  assert.equal(registry.provider.createHistoryTransport('jx7cloudorg', 'sess-1'), null)
+  assert.equal(registry.provider.createInputTransport('jx7cloudorg'), null)
+  assert.equal(registry.provider.createNavigationTransport('jx7cloudorg'), null)
+  assert.equal(registry.provider.createWorkspaceDataTransport('jx7cloudorg'), null)
+  assert.equal(registry.provider.createWorkspaceCommandTransport('jx7cloudorg'), null)
+
+  registry.dispose()
+  client.close('test_done')
 })

@@ -724,6 +724,11 @@ function assertCanonicalWorkspaceMatch(
   }
 }
 
+export function isLocalCanonicalWorkspaceId(workspaceId: string): boolean {
+  const trimmed = workspaceId.trim()
+  return trimmed === 'local' || trimmed.startsWith('lw_')
+}
+
 /**
  * Maintains one lazily attached `CanonicalWorkspaceClient` per `workspaceId` so
  * sessions within a workspace share a single canonical scope and teardown stays
@@ -732,6 +737,7 @@ function assertCanonicalWorkspaceMatch(
 export function createCanonicalWorkspaceClientRegistry(options: {
   readonly client: CanonicalBridgeLike
   readonly wasm: CanonicalWasmModuleLike
+  readonly supportsWorkspace?: (workspaceId: string) => boolean
 }): CanonicalWorkspaceClientRegistry {
   interface WorkspaceEntry {
     readonly client: CanonicalWorkspaceClient
@@ -1214,16 +1220,21 @@ export function createCanonicalWorkspaceClientRegistry(options: {
     }
   })
 
+  const supportsWorkspace = options.supportsWorkspace ?? (() => true)
+  const canUseWorkspace = (workspaceId: string): boolean =>
+    !disposed && supportsWorkspace(workspaceId)
+
   const provider: CanonicalWorkspaceTransportProvider = {
     createHistoryTransport: (workspaceId, sessionId) =>
-      disposed ? null : createHistoryTransport(workspaceId, sessionId),
-    createInputTransport: (workspaceId) => (disposed ? null : createInputTransport(workspaceId)),
+      canUseWorkspace(workspaceId) ? createHistoryTransport(workspaceId, sessionId) : null,
+    createInputTransport: (workspaceId) =>
+      canUseWorkspace(workspaceId) ? createInputTransport(workspaceId) : null,
     createNavigationTransport: (workspaceId) =>
-      disposed ? null : createNavigationTransport(workspaceId),
+      canUseWorkspace(workspaceId) ? createNavigationTransport(workspaceId) : null,
     createWorkspaceDataTransport: (workspaceId) =>
-      disposed ? null : createWorkspaceDataTransport(workspaceId),
+      canUseWorkspace(workspaceId) ? createWorkspaceDataTransport(workspaceId) : null,
     createWorkspaceCommandTransport: (workspaceId) =>
-      disposed ? null : createWorkspaceCommandTransport(workspaceId),
+      canUseWorkspace(workspaceId) ? createWorkspaceCommandTransport(workspaceId) : null,
     disposeWorkspace: (workspaceId) => forgetWorkspace(workspaceId)
   }
 
@@ -1470,6 +1481,7 @@ export interface InitRendererAppServerBridgeOptions {
   }) => Promise<CanonicalWasmModuleLike | null>
   readonly enableCanonicalHistory?: boolean
   readonly requireCanonicalWasm?: boolean
+  readonly supportsWorkspace?: (workspaceId: string) => boolean
 }
 
 let activeRendererBridge: RendererAppServerSession | null = null
@@ -1556,7 +1568,8 @@ export async function initRendererAppServerBridge(
     canonicalWasm && options?.enableCanonicalHistory !== false
       ? createCanonicalWorkspaceClientRegistry({
           client,
-          wasm: canonicalWasm
+          wasm: canonicalWasm,
+          supportsWorkspace: options?.supportsWorkspace
         })
       : null
 

@@ -46,7 +46,7 @@ import { LocalE2eeRepairWizardHost } from './local-e2ee-repair-wizard'
 import { AppServerRecoveryBannerHost } from './app-server-recovery-banner'
 import { setCanonicalWorkspaceTransportProvider } from '@lody/components/providers/canonical-app-server-registry'
 import { setCanonicalCloudTransport } from '@lody/components/providers/canonical-cloud-registry'
-import { initRendererAppServerBridge } from './app-server-doc-bridge'
+import { initRendererAppServerBridge, isLocalCanonicalWorkspaceId } from './app-server-doc-bridge'
 import { loadCanonicalWasmModule } from './app-server-wasm-loader'
 import { markTodayWindowBoot } from '@lody/components/lib/today/today-window-boot-timeline'
 
@@ -285,7 +285,8 @@ try {
       .catch(() => null),
     initRendererAppServerBridge(undefined, {
       loadCanonicalWasm: loadCanonicalWasmModule,
-      requireCanonicalWasm
+      requireCanonicalWasm,
+      supportsWorkspace: isLocalCanonicalWorkspaceId
     }).catch((error) => {
       if (
         requireCanonicalWasm &&
