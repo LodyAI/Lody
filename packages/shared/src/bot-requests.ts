@@ -6,20 +6,34 @@ import {
   normalizeNonNegativeTimestamp,
   selectPrunableIds,
 } from './bot-normalize';
+import type { SessionInputBlock } from './ai';
 import type { BotId, SessionId } from './ids';
 
 const BOT_COLLAB_REQUEST_VERSION = 1 as const;
 const BOT_COLLAB_REQUEST_ID_MAX_CHARS = 128;
 const BOT_COLLAB_REQUEST_NAME_MAX_CHARS = 160;
+/** Longest text kept inline in `:br`; anything longer travels in full as a text attachment. */
 export const BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS = 8_000;
 export const BOT_COLLAB_REQUEST_REPLY_MAX_CHARS = 16_000;
+/** Opening shown inline when the full text travels as an attachment. */
+export const BOT_COLLAB_REQUEST_EXCERPT_CHARS = 2_000;
+/** Longest draft a client may read or send back through machine control. */
+export const BOT_COLLAB_REQUEST_DRAFT_MAX_CHARS = 60_000;
+/** Existing chat limits (8 images + 8 files) plus one full-text file. */
+export const BOT_COLLAB_REQUEST_ATTACHMENTS_MAX = 17;
 export const BOT_COLLAB_REQUEST_REASON_MAX_CHARS = 500;
 const BOT_COLLAB_REQUEST_ERROR_MAX_CHARS = 500;
 
-/** Max settled requests kept per target Bot in `{workspaceId}:br` so the collab Flock stays bounded. */
-export const BOT_COLLAB_REQUEST_RETENTION_LIMIT = 20;
-/** Max age for settled collaboration requests before automatic pruning (7 days). */
-export const BOT_COLLAB_REQUEST_SETTLED_TTL_MS = 7 * 24 * 60 * 60_000;
+/**
+ * Settled requests stay in `{workspaceId}:br` only long enough for both sides to
+ * save their own copy (`['collab', requestId]` in their Primary Bot's state Flock).
+ */
+export const BOT_COLLAB_REQUEST_RETENTION_LIMIT = 200;
+export const BOT_COLLAB_REQUEST_SETTLED_TTL_MS = 30 * 24 * 60 * 60_000;
+/** Settled requests each side keeps in its own Primary Bot state Flock. */
+export const BOT_COLLAB_HISTORY_LIMIT = 500;
+/** Earlier messages of the same two-person conversation handed to an approved run. */
+export const BOT_COLLAB_CONTEXT_MAX_MESSAGES = 6;
 
 export const BOT_COLLAB_REQUEST_KINDS = ['request', 'notify'] as const;
 
@@ -46,6 +60,120 @@ export const toRequesterVisibleCollabStatus = (
 ): Exclude<BotCollabRequestStatus, 'draft_ready'> =>
   status === 'draft_ready' ? 'running' : status;
 
+/** Why a run failed; `error` keeps the diagnostic text. */
+export const BOT_COLLAB_FAILURE_CODES = [
+  'cancelled',
+  'generation_failed',
+  'empty_reply',
+  'attachment_unavailable',
+] as const;
+export type BotCollabFailureCode = (typeof BOT_COLLAB_FAILURE_CODES)[number];
+
+/** Stable reasons an owner decision was refused, localized by clients. */
+export const BOT_COLLAB_ACTION_ERROR_CODES = [
+  'already_handled',
+  'withdrawn',
+  'not_found',
+  'not_owner',
+  'sync_failed',
+  'wrong_host',
+  'runtime_unavailable',
+  'attachment_unavailable',
+  'draft_unavailable',
+  'reply_too_long',
+  'machine_offline',
+  'machine_outdated',
+  'unconfirmed',
+] as const;
+export type BotCollabActionErrorCode = (typeof BOT_COLLAB_ACTION_ERROR_CODES)[number];
+
+const AttachmentTextSchema = z.string().trim().min(1).max(1_024);
+
+/**
+ * An attachment both people can read: bytes live in the relay store under the
+ * sender's Session. Machine-local and encrypted references are refused, because
+ * the other person's machine cannot open the first and an encrypted manifest
+ * carries a file key that may only live in protected conversation content.
+ */
+export const BotCollabAttachmentSchema = z.discriminatedUnion('type', [
+  z
+    .object({
+      type: z.literal('image'),
+      imageId: AttachmentTextSchema,
+      transport: z.literal('r2').optional(),
+      mimeType: AttachmentTextSchema,
+      fileName: z.string().max(1_024).optional(),
+      sizeBytes: z.number().int().positive(),
+      width: z.number().positive().optional(),
+      height: z.number().positive().optional(),
+      storageSessionId: AttachmentTextSchema.transform((value) => value as SessionId),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('file'),
+      fileId: AttachmentTextSchema,
+      fileName: AttachmentTextSchema,
+      mimeType: z.string().max(1_024),
+      sizeBytes: z.number().int().nonnegative(),
+      sha256: AttachmentTextSchema,
+      textPreview: z.boolean(),
+      transport: z.literal('r2'),
+      uploadedAt: z.number(),
+      storageSessionId: AttachmentTextSchema.transform((value) => value as SessionId),
+    })
+    .strict(),
+]);
+export type BotCollabAttachment = Readonly<z.infer<typeof BotCollabAttachmentSchema>>;
+export type BotCollabFileAttachment = Extract<BotCollabAttachment, { type: 'file' }>;
+
+/** Turns an uploaded input block into a shareable reference, or `null` when it is not shareable. */
+export const toBotCollabAttachment = (
+  block: SessionInputBlock,
+  ownerSessionId: SessionId
+): BotCollabAttachment | null => {
+  if (block.type !== 'image' && block.type !== 'file') return null;
+  if (block.transport === 'local' || block.encryption) return null;
+  const storageSessionId = block.storageSessionId ?? ownerSessionId;
+  const candidate =
+    block.type === 'image'
+      ? {
+          type: 'image',
+          imageId: block.imageId,
+          mimeType: block.mimeType,
+          ...(block.fileName ? { fileName: block.fileName } : {}),
+          sizeBytes: block.sizeBytes,
+          ...(block.width ? { width: block.width } : {}),
+          ...(block.height ? { height: block.height } : {}),
+          storageSessionId,
+        }
+      : {
+          type: 'file',
+          fileId: block.fileId,
+          fileName: block.fileName,
+          mimeType: block.mimeType,
+          sizeBytes: block.sizeBytes,
+          sha256: block.sha256,
+          textPreview: block.textPreview,
+          transport: 'r2',
+          uploadedAt: block.uploadedAt,
+          storageSessionId,
+        };
+  const parsed = BotCollabAttachmentSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
+};
+
+export const botCollabAttachmentId = (attachment: BotCollabAttachment): string =>
+  attachment.type === 'image' ? attachment.imageId : attachment.fileId;
+
+/** Opening of a text whose full version travels as an attachment. */
+export const excerptBotCollabText = (text: string): string => {
+  const points = Array.from(text.trim());
+  return points.length <= BOT_COLLAB_REQUEST_EXCERPT_CHARS
+    ? points.join('')
+    : `${points.slice(0, BOT_COLLAB_REQUEST_EXCERPT_CHARS).join('').trimEnd()}…`;
+};
+
 /**
  * Cross-member Bot collaboration request stored in the dedicated Bot Requests
  * Flock (`{workspaceId}:br`, key `['request', toBotId, requestId]`).
@@ -70,7 +198,10 @@ export type BotCollabRequestBase = {
   readonly fromUserName?: string;
   readonly fromSessionId: SessionId;
   readonly fromBotId?: BotId;
+  /** The message, or its opening when `promptFileId` names the attachment holding all of it. */
   readonly prompt: string;
+  readonly attachments?: readonly BotCollabAttachment[];
+  readonly promptFileId?: string;
   readonly reviewBeforeSend?: boolean;
   /**
    * When true, the requester's Primary Bot daemon automatically enqueues one
@@ -103,6 +234,8 @@ export type BotCollabRequestDoc = BotCollabRequestBase &
         readonly status: 'completed';
         /** Final owner-approved reply returned to the requester (optional for acknowledged notifications). */
         readonly replyText?: string;
+        /** Full reply when `replyText` is only its opening. */
+        readonly replyFile?: BotCollabFileAttachment;
         readonly completedAt: number;
         readonly decidedAt?: number;
         readonly executionSessionId?: SessionId;
@@ -117,6 +250,7 @@ export type BotCollabRequestDoc = BotCollabRequestBase &
     | {
         readonly status: 'failed';
         readonly error: string;
+        readonly errorCode?: BotCollabFailureCode;
         readonly completedAt: number;
         readonly decidedAt?: number;
         readonly executionSessionId?: SessionId;
@@ -143,6 +277,8 @@ export const pickBotCollabRequestBase = (req: BotCollabRequestDoc): BotCollabReq
   fromSessionId: req.fromSessionId,
   ...(req.fromBotId !== undefined ? { fromBotId: req.fromBotId } : {}),
   prompt: req.prompt,
+  ...(req.attachments ? { attachments: req.attachments } : {}),
+  ...(req.promptFileId ? { promptFileId: req.promptFileId } : {}),
   ...(req.reviewBeforeSend !== undefined ? { reviewBeforeSend: req.reviewBeforeSend } : {}),
   ...(req.wakeOnSettle !== undefined ? { wakeOnSettle: req.wakeOnSettle } : {}),
   createdAt: req.createdAt,
@@ -185,7 +321,8 @@ export const BotCollabRequestActionSchema = z.discriminatedUnion('kind', [
       kind: z.literal('send_draft'),
       toBotId: BotIdFieldSchema,
       requestId: z.string().trim().min(1).max(BOT_COLLAB_REQUEST_ID_MAX_CHARS),
-      replyText: z.string().trim().min(1).max(BOT_COLLAB_REQUEST_REPLY_MAX_CHARS),
+      /** Omitted when the owner sends the draft unchanged. */
+      replyText: z.string().trim().min(1).max(BOT_COLLAB_REQUEST_DRAFT_MAX_CHARS).optional(),
     })
     .strict(),
   z
@@ -210,7 +347,7 @@ export type BotCollabRequestAction = Readonly<z.infer<typeof BotCollabRequestAct
 
 const VALID_STATUSES = new Set<string>(BOT_COLLAB_REQUEST_STATUSES);
 
-const isTerminalBotCollabRequestStatus = (status: BotCollabRequestStatus): boolean =>
+export const isTerminalBotCollabRequestStatus = (status: BotCollabRequestStatus): boolean =>
   status === 'completed' || status === 'rejected' || status === 'failed' || status === 'cancelled';
 
 export const normalizeBotCollabRequestId = (raw: unknown): string | undefined => {
@@ -219,6 +356,8 @@ export const normalizeBotCollabRequestId = (raw: unknown): string | undefined =>
   if (!trimmed || trimmed.length > BOT_COLLAB_REQUEST_ID_MAX_CHARS) return undefined;
   return trimmed;
 };
+
+const trimmedText = (raw: unknown): string => (typeof raw === 'string' ? raw.trim() : '');
 
 export const normalizeBotCollabRequestDoc = (
   raw: unknown,
@@ -233,7 +372,24 @@ export const normalizeBotCollabRequestDoc = (
   const toBotName = normalizeBoundedText(raw.toBotName, BOT_COLLAB_REQUEST_NAME_MAX_CHARS);
   const fromUserId = normalizeBoundedText(raw.fromUserId, 200);
   const fromSessionId = normalizeBoundedText(raw.fromSessionId, 200);
-  const prompt = normalizeBoundedText(raw.prompt, BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS);
+  // Message text is never shortened here: senders move long text into an attachment.
+  const prompt = trimmedText(raw.prompt);
+  const attachments =
+    raw.attachments === undefined
+      ? []
+      : z
+          .array(BotCollabAttachmentSchema)
+          .max(BOT_COLLAB_REQUEST_ATTACHMENTS_MAX)
+          .safeParse(raw.attachments).data;
+  // A row whose attachments cannot be read is refused whole, never run without them.
+  if (!attachments) return undefined;
+  const promptFileId = normalizeBoundedText(raw.promptFileId, 1_024);
+  if (
+    promptFileId &&
+    !attachments.some((item) => item.type === 'file' && item.fileId === promptFileId)
+  ) {
+    return undefined;
+  }
   const status =
     typeof raw.status === 'string' && VALID_STATUSES.has(raw.status)
       ? (raw.status as BotCollabRequestStatus)
@@ -246,7 +402,7 @@ export const normalizeBotCollabRequestDoc = (
     !toBotName ||
     !fromUserId ||
     !fromSessionId ||
-    !prompt ||
+    (!prompt && attachments.length === 0) ||
     !status
   ) {
     return undefined;
@@ -256,12 +412,15 @@ export const normalizeBotCollabRequestDoc = (
   const fromUserName = normalizeBoundedText(raw.fromUserName, BOT_COLLAB_REQUEST_NAME_MAX_CHARS);
   const fromBotId = normalizeBoundedText(raw.fromBotId, 200);
   const executionSessionId = normalizeBoundedText(raw.executionSessionId, 200);
-  const replyText = normalizeBoundedText(raw.replyText, BOT_COLLAB_REQUEST_REPLY_MAX_CHARS);
+  const replyText = trimmedText(raw.replyText);
+  const parsedReplyFile = BotCollabAttachmentSchema.safeParse(raw.replyFile).data;
+  const replyFile = parsedReplyFile?.type === 'file' ? parsedReplyFile : undefined;
   const rejectionReason = normalizeBoundedText(
     raw.rejectionReason,
     BOT_COLLAB_REQUEST_REASON_MAX_CHARS
   );
   const error = normalizeBoundedText(raw.error, BOT_COLLAB_REQUEST_ERROR_MAX_CHARS);
+  const errorCode = BOT_COLLAB_FAILURE_CODES.find((code) => code === raw.errorCode);
   const createdAt = normalizeNonNegativeTimestamp(raw.createdAt, 0);
   const updatedAt = normalizeNonNegativeTimestamp(raw.updatedAt, createdAt);
   const decidedAt = normalizeNonNegativeTimestamp(raw.decidedAt);
@@ -281,6 +440,8 @@ export const normalizeBotCollabRequestDoc = (
     fromSessionId: fromSessionId as SessionId,
     ...(fromBotId ? { fromBotId: fromBotId as BotId } : {}),
     prompt,
+    ...(attachments.length > 0 ? { attachments } : {}),
+    ...(promptFileId ? { promptFileId } : {}),
     ...(raw.reviewBeforeSend === true ? { reviewBeforeSend: true } : {}),
     ...(raw.wakeOnSettle === true ? { wakeOnSettle: true } : {}),
     createdAt,
@@ -305,6 +466,7 @@ export const normalizeBotCollabRequestDoc = (
         ...base,
         status,
         ...(replyText ? { replyText } : {}),
+        ...(replyText && replyFile ? { replyFile } : {}),
         completedAt,
         ...(decidedAt !== undefined ? { decidedAt } : {}),
         ...(executionSessionId ? { executionSessionId: executionSessionId as SessionId } : {}),
@@ -324,6 +486,7 @@ export const normalizeBotCollabRequestDoc = (
         ...base,
         status,
         error,
+        ...(errorCode ? { errorCode } : {}),
         completedAt,
         ...(decidedAt !== undefined ? { decidedAt } : {}),
         ...(executionSessionId ? { executionSessionId: executionSessionId as SessionId } : {}),
@@ -372,6 +535,87 @@ export const selectPrunableCollabRequestIds = (
     'keep-newest'
   );
   return [...expiredIds, ...overLimitIds];
+};
+
+/** Live rows win; a saved copy fills in only what the shared table no longer has. */
+export const mergeBotCollabRequests = (
+  live: Iterable<BotCollabRequestDoc>,
+  saved: Iterable<BotCollabRequestDoc>
+): BotCollabRequestDoc[] => {
+  const byId = new Map<string, BotCollabRequestDoc>();
+  for (const row of saved) byId.set(row.id, row);
+  for (const row of live) byId.set(row.id, row);
+  return [...byId.values()];
+};
+
+/** Everything two people sent each other through their Primary Bots, oldest first. */
+export const selectBotCollabConversation = (
+  requests: Iterable<BotCollabRequestDoc>,
+  self: { readonly userId: string; readonly botId?: BotId },
+  other: { readonly userId: string; readonly botId?: BotId }
+): BotCollabRequestDoc[] => {
+  const goesTo = (
+    req: BotCollabRequestDoc,
+    from: { readonly userId: string },
+    to: { readonly userId: string; readonly botId?: BotId }
+  ): boolean =>
+    req.fromUserId === from.userId &&
+    req.toOwnerUserId === to.userId &&
+    (to.botId === undefined || req.toBotId === to.botId);
+  return [...requests]
+    .filter((req) => goesTo(req, self, other) || goesTo(req, other, self))
+    .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+};
+
+export type BotCollabContextMessage = {
+  readonly userId: string;
+  readonly name?: string;
+  /** Whether the person's assistant wrote it (after their approval). */
+  readonly byAssistant: boolean;
+  readonly text: string;
+  readonly at: number;
+};
+
+/**
+ * Earlier messages both people already see in this conversation, handed to the
+ * approved run so a follow-up makes sense. Drafts, declined, failed, withdrawn
+ * and unanswered requests are left out, as is anything from a private chat.
+ */
+export const listBotCollabContextMessages = (
+  requests: Iterable<BotCollabRequestDoc>,
+  request: BotCollabRequestDoc,
+  maxMessages: number = BOT_COLLAB_CONTEXT_MAX_MESSAGES
+): BotCollabContextMessage[] => {
+  const messages: BotCollabContextMessage[] = [];
+  const conversation = selectBotCollabConversation(
+    requests,
+    { userId: request.fromUserId, ...(request.fromBotId ? { botId: request.fromBotId } : {}) },
+    { userId: request.toOwnerUserId, botId: request.toBotId }
+  );
+  for (const row of conversation) {
+    if (row.id === request.id || row.createdAt > request.createdAt) continue;
+    const isNotify = resolveBotCollabRequestKind(row) === 'notify';
+    if (row.status !== 'completed' && !(isNotify && row.status === 'pending')) continue;
+    if (row.prompt) {
+      messages.push({
+        userId: row.fromUserId,
+        ...(row.fromUserName ? { name: row.fromUserName } : {}),
+        byAssistant: false,
+        text: row.prompt,
+        at: row.createdAt,
+      });
+    }
+    if (row.status === 'completed' && row.replyText) {
+      messages.push({
+        userId: row.toOwnerUserId,
+        ...(row.toOwnerName ? { name: row.toOwnerName } : {}),
+        byAssistant: !isNotify,
+        text: row.replyText,
+        at: row.completedAt,
+      });
+    }
+  }
+  return messages.sort((a, b) => a.at - b.at).slice(-Math.max(0, maxMessages));
 };
 
 export type BotCollabResultWakeStatus = 'completed' | 'rejected' | 'failed';

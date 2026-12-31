@@ -39,7 +39,13 @@ import {
   BotTriggerActionSchema,
   BotTriggerDocSchema,
 } from './bot-triggers';
-import { BOT_COLLAB_REQUEST_STATUSES, BotCollabRequestActionSchema } from './bot-requests';
+import {
+  BOT_COLLAB_ACTION_ERROR_CODES,
+  BOT_COLLAB_FAILURE_CODES,
+  BOT_COLLAB_REQUEST_STATUSES,
+  BotCollabAttachmentSchema,
+  BotCollabRequestActionSchema,
+} from './bot-requests';
 import { BotExternalRefSchema } from './bot-work-items';
 import { AgentRoleSnapshotSchema } from './message-author';
 import {
@@ -2752,6 +2758,20 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
     .strict(),
 ]);
 
+export const SessionBotRequestsResponseSchema = z
+  .object({
+    type: z.literal('session/bot-requests_response'),
+    sessionId: SessionIdSchema,
+    ok: z.boolean(),
+    error: z.string().optional(),
+    code: z.enum(BOT_COLLAB_ACTION_ERROR_CODES).optional(),
+    requestId: z.string().optional(),
+    status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
+    draftReplyText: z.string().optional(),
+    draftTruncated: z.boolean().optional(),
+  })
+  .strict();
+
 export const SessionBotTriggersResponseSchema = z
   .object({
     type: z.literal('session/bot-triggers_response'),
@@ -2885,17 +2905,7 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
     })
     .strict(),
   SessionBotTriggersResponseSchema,
-  z
-    .object({
-      type: z.literal('session/bot-requests_response'),
-      sessionId: SessionIdSchema,
-      ok: z.boolean(),
-      error: z.string().optional(),
-      requestId: z.string().optional(),
-      status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
-      draftReplyText: z.string().optional(),
-    })
-    .strict(),
+  SessionBotRequestsResponseSchema,
 ]);
 
 const LocalProjectNameSchema = z
@@ -4661,10 +4671,14 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
         fromUserId: SharedOptionalStringSchema,
         fromUserName: SharedOptionalStringSchema,
         prompt: SharedStringSchema,
+        attachments: z.array(BotCollabAttachmentSchema).optional(),
+        promptFileId: SharedOptionalStringSchema,
         status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
         replyText: SharedOptionalStringSchema,
+        replyFile: BotCollabAttachmentSchema.optional(),
         rejectionReason: SharedOptionalStringSchema,
         error: SharedOptionalStringSchema,
+        errorCode: z.enum(BOT_COLLAB_FAILURE_CODES).optional(),
         createdAt: z.number(),
       })
       .strict()

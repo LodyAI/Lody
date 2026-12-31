@@ -4,6 +4,8 @@ import {
   normalizeNonNegativeTimestamp,
 } from './bot-normalize';
 import {
+  BOT_COLLAB_HISTORY_LIMIT,
+  isTerminalBotCollabRequestStatus,
   normalizeBotCollabRequestDoc,
   normalizeBotCollabRequestId,
   type BotCollabRequestDoc,
@@ -27,7 +29,8 @@ import { BOT_AVATAR_REV_MAX_CHARS, BOT_AVATAR_URL_MAX_CHARS } from './workspace-
  * Separating these from `{workspaceId}:wf:workspace` keeps the always-synced
  * workspace catalog small (~8–20 KB) and quiet:
  * - `{workspaceId}:bot:{botKey}`: owner-private per-Bot operational state
- *   (WorkItems), opened only while viewing a Bot's task view or
+ *   (WorkItems, and the owner's own copy of settled collaboration requests),
+ *   opened only while viewing a Bot's task view or
  *   executing a turn/trigger/channel for that Bot.
  * - `{workspaceId}:br`: cross-member Bot collaboration requests, gated on Bot
  *   mode and isolated from MCP/Role/Project/Bot catalog churn.
@@ -196,9 +199,11 @@ const readExactRow = (
 // ---------------------------------------------------------------------------
 
 export type BotStateWorkItemKey = ['workItem', string];
+export type BotStateCollabKey = ['collab', string];
 
 export const botStateFlockKeys = {
   workItem: (workItemId: string): BotStateWorkItemKey => ['workItem', workItemId],
+  collab: (requestId: string): BotStateCollabKey => ['collab', requestId],
 } as const;
 
 const parseBotWorkItemRow = (
@@ -278,6 +283,80 @@ export const applyBotWorkItemFlockEvents = (
     if (!jsonEqual(current[workItemId], parsed.value)) {
       mutable()[workItemId] = parsed.value;
     }
+  }
+  return next ?? previous;
+};
+
+const parseBotCollabHistoryRow = (row: BotFlockScanRow): BotCollabRequestDoc | undefined => {
+  if (row.key.length !== 2 || row.key[0] !== 'collab') return undefined;
+  const id = normalizeBotCollabRequestId(row.key[1]);
+  if (!id) return undefined;
+  const doc = normalizeBotCollabRequestDoc(row.value, id);
+  return doc && doc.id === id && isTerminalBotCollabRequestStatus(doc.status) ? doc : undefined;
+};
+
+/** One person's own copy of the settled requests they sent or received. */
+export const readBotCollabHistoryFromBotFlock = (
+  flock: BotFlockReadable
+): Record<string, BotCollabRequestDoc> => {
+  const out: Record<string, BotCollabRequestDoc> = {};
+  for (const row of flock.scan({ prefix: ['collab'] })) {
+    const doc = parseBotCollabHistoryRow(row);
+    if (doc) out[doc.id] = doc;
+  }
+  return out;
+};
+
+/** Saves settled requests that are missing or changed, keeping the newest `limit`. */
+export const saveBotCollabHistoryToBotFlock = (
+  flock: BotFlockWritable<BotStateCollabKey>,
+  requests: Iterable<BotCollabRequestDoc>,
+  limit: number = BOT_COLLAB_HISTORY_LIMIT
+): boolean => {
+  const existing = readBotCollabHistoryFromBotFlock(flock);
+  const next: Record<string, BotCollabRequestDoc> = { ...existing };
+  for (const request of requests) {
+    const doc = normalizeBotCollabRequestDoc(request, request.id);
+    if (doc && isTerminalBotCollabRequestStatus(doc.status)) next[doc.id] = doc;
+  }
+  const kept = new Set(
+    Object.values(next)
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))
+      .slice(0, limit)
+      .map((doc) => doc.id)
+  );
+  let changed = false;
+  for (const doc of Object.values(next)) {
+    const key = botStateFlockKeys.collab(doc.id);
+    if (!kept.has(doc.id)) {
+      if (existing[doc.id]) {
+        flock.delete(key);
+        changed = true;
+      }
+    } else if (!existing[doc.id] || !jsonEqual(existing[doc.id], doc)) {
+      flock.set(key, doc);
+      changed = true;
+    }
+  }
+  if (changed) flock.commit();
+  return changed;
+};
+
+export const applyBotCollabHistoryFlockEvents = (
+  previous: Readonly<Record<string, BotCollabRequestDoc>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, BotCollabRequestDoc>> => {
+  let next: Record<string, BotCollabRequestDoc> | null = null;
+  for (const event of events) {
+    if (event.key.length !== 2 || event.key[0] !== 'collab') continue;
+    const id = normalizeBotCollabRequestId(event.key[1]);
+    if (!id) continue;
+    const doc = event.value === undefined ? undefined : parseBotCollabHistoryRow(event);
+    const current: Readonly<Record<string, BotCollabRequestDoc>> = next ?? previous;
+    if (doc ? jsonEqual(current[id], doc) : !current[id]) continue;
+    next ??= { ...previous };
+    if (doc) next[id] = doc;
+    else delete next[id];
   }
   return next ?? previous;
 };
