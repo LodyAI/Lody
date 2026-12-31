@@ -111,6 +111,7 @@ import { Logger } from '@/utils/logger';
 import { traceAsync } from '@/utils/trace-span';
 import type { CloudAccessSnapshot, CloudPort } from '@lody/platform';
 import {
+  DUPLICATE_MACHINE_ID_ISSUE_CODE,
   type AutoRegisteredBuiltinAgentType,
   MachineId,
   WorkspaceId,
@@ -1647,6 +1648,17 @@ export class LodyFleet {
             else this.runtimeStateReporter.clearIssue(code);
           },
           onStorageWriteFailure: () => this.runtimeStateReporter.reportStorageWriteFailure(),
+          onDuplicateMachineChange: (duplicate) => {
+            const code = `${DUPLICATE_MACHINE_ID_ISSUE_CODE}:${workspace.id}`;
+            if (duplicate)
+              this.runtimeStateReporter.upsertIssue({
+                code,
+                severity: 'warning',
+                recoverable: true,
+                message: `Another computer is running Lody with this machine's ID in ${workspaceLabel}. Both may run the same tasks; quit Lody on one of them.`,
+              });
+            else this.runtimeStateReporter.clearIssue(code);
+          },
           onInboxAvailabilityChange: (message) => {
             const code = `inbox_unavailable:${workspace.id}`;
             if (message)

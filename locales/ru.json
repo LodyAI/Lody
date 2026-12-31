@@ -8957,6 +8957,8 @@
   "settings.machines.openProjectSettings": "Открыть настройки проекта",
   "settings.machines.viewAgents": "Посмотреть в разделе «AI-провайдеры»",
   "settings.machines.viewAiProviders": "Показать AI-провайдеры",
+  "settings.machines.duplicateId": "На двух компьютерах Lody работает от имени этой машины и может выполнять одни и те же задачи. Закройте Lody на одном из них.",
+  "settings.machines.duplicateIdBadge": "Запущено дважды",
   "settings.machines.viewProjects": "Показать проекты",
   "settings.agent.setup.openMachineSettings": "Открыть настройки машины",
   "schedules.openMachineSettings": "Открыть настройки машины",

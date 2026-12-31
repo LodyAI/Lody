@@ -200,7 +200,7 @@ lody workspace import ./backup.lody-bundle --workspace my-team --dry-run
 
 | Команда | Использование и ключевые флаги |
 | --- | --- |
-| **`lody doctor`** | Диагностика среды выполнения или анализ/экспорт логов синхронизации: `lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
+| **`lody doctor`** | Диагностика среды выполнения или анализ/экспорт логов синхронизации: `lody doctor --daemon [--json]` / `lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
 | **`lody sync`** | Синхронизация данных рабочего пространства в локальный кэш: `lody sync [--workspace <id> \| --all-workspace] [--json \| --jsonl]` |
 | **`lody export`** | Экспорт читаемых стенограмм сессий и заметок Today в Markdown/файлы: `lody export [outputDir] [--workspace <id> \| --all-workspace] [--no-images] [--no-today] [--offline]` |
 | **`lody migrate`** | Импорт замороженного локального OSS-снимка в существующее облачное пространство *(только облачный CLI)*: `lody migrate --from-oss [--source ~/.lody-oss] --workspace <id> [--yes]` |

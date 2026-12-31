@@ -124,6 +124,7 @@ interface LodyOptions {
   ) => Promise<void>;
   onFatalAuthFailure?: (error: Error) => void;
   onStorageWriteFailure?: (error: Error) => void;
+  onDuplicateMachineChange?: (duplicate: boolean) => void;
   onInboxAvailabilityChange?: (message: string | undefined) => void;
   /** Drain this owner on confirmed member removal or device revocation.
    * `member-removed` ends the account's membership; `device-revoked` retires only
@@ -416,6 +417,7 @@ export class Lody {
           localMachineId: options.machineId,
           ownerHistoryRouter,
           onStorageWriteFailure: options.onStorageWriteFailure,
+          onDuplicateMachineChange: options.onDuplicateMachineChange,
         })
     ).catch(async (error) => {
       resolveRemovalOwner(null);

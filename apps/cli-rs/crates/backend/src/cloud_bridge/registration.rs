@@ -367,6 +367,7 @@ impl CloudRegistrationTracker {
                         last_error: None,
                         hint: None,
                         updated_at_ms: pres.and_then(|p| p.updated_at_ms).or(reg_updated_at_ms),
+                        duplicate_machine: false,
                     });
                 } else if let Some(p) = pres.filter(|p| p.consecutive_failures > 0) {
                     any_presence_degraded = true;
@@ -386,6 +387,7 @@ impl CloudRegistrationTracker {
                                 .to_string(),
                         ),
                         updated_at_ms: p.updated_at_ms.or(reg_updated_at_ms),
+                        duplicate_machine: false,
                     });
                 } else {
                     any_pending = true;
@@ -399,6 +401,7 @@ impl CloudRegistrationTracker {
                         last_error: None,
                         hint: None,
                         updated_at_ms: reg_updated_at_ms,
+                        duplicate_machine: false,
                     });
                 }
                 continue;
@@ -426,6 +429,7 @@ impl CloudRegistrationTracker {
                     last_error: rec.last_error.clone(),
                     hint: rec.hint.clone(),
                     updated_at_ms: rec.updated_at_ms,
+                    duplicate_machine: false,
                 });
             } else {
                 any_pending = true;
@@ -439,6 +443,7 @@ impl CloudRegistrationTracker {
                     last_error: None,
                     hint: None,
                     updated_at_ms: None,
+                    duplicate_machine: false,
                 });
             }
         }
@@ -477,6 +482,9 @@ impl CloudRegistrationTracker {
         }
         .to_string();
 
+        for workspace in &mut workspaces {
+            workspace.duplicate_machine = coord.has_duplicate_machine(&workspace.workspace_id);
+        }
         RemoteCloudDiagnostics {
             connection_state,
             backend_reachable,

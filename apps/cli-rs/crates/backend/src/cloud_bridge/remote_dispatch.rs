@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-const LODY_PRESENCE_TTL_MS: i128 = 90_000;
+pub(super) const LODY_PRESENCE_TTL_MS: i128 = 90_000;
 const LINK_READY_WAIT: Duration = Duration::from_secs(5);
 const REMOTE_DISPATCH_FLUSH_WAIT: Duration = Duration::from_secs(8);
 
@@ -30,7 +30,7 @@ impl Default for WorkspacePresenceState {
     }
 }
 
-fn loro_value_as_i128(val: &LoroValue) -> Option<i128> {
+pub(super) fn loro_value_as_i128(val: &LoroValue) -> Option<i128> {
     match val {
         LoroValue::I64(i) => Some(i128::from(*i)),
         LoroValue::Double(f) if f.is_finite() => Some(*f as i128),

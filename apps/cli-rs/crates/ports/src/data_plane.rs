@@ -2545,6 +2545,9 @@ pub struct RemoteWorkspaceDiagnostic {
     pub hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at_ms: Option<u64>,
+    /// Another running daemon publishes this machine's ID in the workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub duplicate_machine: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

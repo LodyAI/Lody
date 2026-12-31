@@ -8813,6 +8813,8 @@
   "settings.machines.openProjectSettings": "開啟專案設定",
   "settings.machines.viewAgents": "在「AI 提供方」中查看",
   "settings.machines.viewAiProviders": "檢視 AI 提供方",
+  "settings.machines.duplicateId": "有兩台電腦正以這台機器的身分執行 Lody，可能會重複執行同一任務。請結束其中一台上的 Lody。",
+  "settings.machines.duplicateIdBadge": "重複執行",
   "settings.machines.viewProjects": "檢視專案",
   "settings.agent.setup.openMachineSettings": "開啟機器設定",
   "schedules.openMachineSettings": "開啟機器設定",

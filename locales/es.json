@@ -8813,6 +8813,8 @@
   "settings.machines.openProjectSettings": "Abrir configuración del proyecto",
   "settings.machines.viewAgents": "Ver en Proveedores de IA",
   "settings.machines.viewAiProviders": "Ver Proveedores de IA",
+  "settings.machines.duplicateId": "Dos ordenadores ejecutan Lody como esta máquina y pueden realizar las mismas tareas. Cierra Lody en uno de ellos.",
+  "settings.machines.duplicateIdBadge": "En ejecución doble",
   "settings.machines.viewProjects": "Ver proyectos",
   "settings.agent.setup.openMachineSettings": "Abrir configuración de la máquina",
   "schedules.openMachineSettings": "Abrir configuración de la máquina",

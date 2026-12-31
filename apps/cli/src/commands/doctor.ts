@@ -3,6 +3,8 @@ import { PassThrough, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import fs from 'node:fs';
 import { Command } from 'commander';
+import type { CliRuntimeState } from '@lody/shared';
+import { fetchCliRuntimeState } from '@lody/cli-supervisor';
 import { nativeRepoDataDir } from '@lody/shared/node/native-repo';
 import { startProcessLegacy } from '@lody/shared/node/process';
 import { getCliPlatformKind } from '@/lib/cli-platform';
@@ -16,6 +18,7 @@ import {
 } from '@/lib/sync-log-analyzer';
 
 type DoctorCommandOptions = Pick<CommonCommandOptions, 'json' | 'debug'> & {
+  daemon?: boolean;
   syncLog?: boolean;
   date?: string;
   file?: string;
@@ -102,8 +105,20 @@ async function compressToZstdWithProcessFallback(
   ]);
 }
 
+export function formatDaemonDoctorReport(state: CliRuntimeState | null): string {
+  if (!state) return 'Lody is not running.';
+  return [
+    `Lody is running (PID ${state.pid}, phase ${state.phase}).`,
+    ...(state.machineId ? [`Machine ID: ${state.machineId}`] : []),
+    ...(state.issues.length === 0
+      ? ['No issues.']
+      : ['Issues:', ...state.issues.map((issue) => `  - [${issue.severity}] ${issue.message}`)]),
+  ].join('\n');
+}
+
 export const doctorCommand = new Command('doctor')
   .description('Diagnose local Lody sync logs and runtime health')
+  .option('--daemon', 'Show the running daemon and its current issues')
   .option('--sync-log', 'Analyze or export sync_trace_v1 logs')
   .option('--date <YYYY-MM-DD>', 'Target UTC/local log date (YYYY-MM-DD)')
   .option('--file <path>', 'Analyze or export a specific .jsonl or .jsonl.zst file')
@@ -114,13 +129,31 @@ export const doctorCommand = new Command('doctor')
   .option('--json', 'Print machine-readable JSON output')
   .option('-d, --debug', 'Enable debug output')
   .action(async (options: DoctorCommandOptions, command: Command) => {
+    if (options.daemon) {
+      await runOneShotCommand(
+        'doctor',
+        options,
+        async () => {
+          const state = await fetchCliRuntimeState();
+          if (options.json) {
+            printJson({ ok: true, running: state !== null, state });
+            return;
+          }
+          console.log(formatDaemonDoctorReport(state));
+        },
+        { localOnly: true }
+      );
+      return;
+    }
     if (!options.syncLog) {
       if (options.json) {
         await runOneShotCommand(
           'doctor',
           options,
           () => {
-            throw new Error('Pass --sync-log to inspect or export sync trace logs.');
+            throw new Error(
+              'Pass --daemon to inspect the running daemon, or --sync-log to inspect or export sync trace logs.'
+            );
           },
           { localOnly: true }
         );
