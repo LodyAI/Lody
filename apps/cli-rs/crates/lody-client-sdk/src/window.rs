@@ -660,7 +660,10 @@ mod tests {
             w.id
         );
         assert_eq!(
-            window.receive(Some(w.id), initial.as_bytes()).unwrap().revision,
+            window
+                .receive(Some(w.id), initial.as_bytes())
+                .unwrap()
+                .revision,
             Revision(1)
         );
 

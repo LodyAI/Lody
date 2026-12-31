@@ -4,14 +4,14 @@
 #[cfg(test)]
 use super::parse;
 use super::{Host, port};
-use crate::router_helpers::next_commands::{
-    ReplyInput, lookup_binding, sanitize_interaction_list, valid_interaction_id as valid_id,
-    validate_interaction_reply as validate_reply,
-};
 #[cfg(test)]
 use crate::router_helpers::next_commands::{
     MAX_INTERACTION_ID_BYTES as MAX_ID_BYTES, MAX_INTERACTION_LIST_ITEMS as MAX_LIST_ITEMS,
     MAX_INTERACTION_NOTES_BYTES as MAX_NOTES_BYTES,
+};
+use crate::router_helpers::next_commands::{
+    ReplyInput, lookup_binding, sanitize_interaction_list, valid_interaction_id as valid_id,
+    validate_interaction_reply as validate_reply,
 };
 use lody_app_protocol::commands::{
     InteractionAnswer, InteractionRespondOutcome, InteractionRespondParams,
@@ -37,7 +37,12 @@ struct Request {
 #[cfg(test)]
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
-#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
+#[serde(
+    tag = "op",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 enum Op {
     List {},
     Reply {
@@ -80,20 +85,45 @@ impl super::Connection {
             }
             InteractionAnswer::Cancel {} | InteractionAnswer::Decline {} => (true, None),
         };
-        let runtime = host.server.agent_subsystem.active_runtime().ok_or(Error::Busy)?;
-        let entry = match lookup_binding(&host.connection_id, host.scope, &sid.0, &params.request_id, &params.binding_token) {
+        let runtime = host
+            .server
+            .agent_subsystem
+            .active_runtime()
+            .ok_or(Error::Busy)?;
+        let entry = match lookup_binding(
+            &host.connection_id,
+            host.scope,
+            &sid.0,
+            &params.request_id,
+            &params.binding_token,
+        ) {
             Some(found) => found,
             None => {
-                let (caller, owner, session, rt) = (host.caller(), host.owner.clone(), sid.clone(), Arc::clone(&runtime));
+                let (caller, owner, session, rt) = (
+                    host.caller(),
+                    host.owner.clone(),
+                    sid.clone(),
+                    Arc::clone(&runtime),
+                );
                 let page = tokio::task::spawn_blocking(move || {
                     rt.local_roost_pending_permissions(&caller, &owner.machine, &owner.ws, &session)
                 })
                 .await
                 .map_err(|_| Error::Unconfirmed)?
                 .map_err(port)?;
-                drop(sanitize_interaction_list(page, &sid.0, Some((&host.connection_id, host.scope)))?);
-                lookup_binding(&host.connection_id, host.scope, &sid.0, &params.request_id, &params.binding_token)
-                    .ok_or(Error::Stale)?
+                drop(sanitize_interaction_list(
+                    page,
+                    &sid.0,
+                    Some((&host.connection_id, host.scope)),
+                )?);
+                lookup_binding(
+                    &host.connection_id,
+                    host.scope,
+                    &sid.0,
+                    &params.request_id,
+                    &params.binding_token,
+                )
+                .ok_or(Error::Stale)?
             }
         };
         let validated = validate_reply(ReplyInput {
@@ -109,7 +139,12 @@ impl super::Connection {
         let req_id_echo = validated.decision.request_id.clone();
         host.verify().await?;
         host.session(&sid)?;
-        if host.server.agent_subsystem.active_runtime().is_none_or(|c| !Arc::ptr_eq(&runtime, &c)) {
+        if host
+            .server
+            .agent_subsystem
+            .active_runtime()
+            .is_none_or(|c| !Arc::ptr_eq(&runtime, &c))
+        {
             return Err(Error::Busy);
         }
         let accepted = runtime
@@ -130,14 +165,22 @@ impl super::Connection {
         host.session(&sid)?;
         Ok(InteractionRespondResult {
             request_id: req_id_echo,
-            outcome: if accepted { InteractionRespondOutcome::Accepted } else { InteractionRespondOutcome::Stale },
+            outcome: if accepted {
+                InteractionRespondOutcome::Accepted
+            } else {
+                InteractionRespondOutcome::Stale
+            },
         })
     }
 }
 
 impl Host {
     async fn list_interactions_sanitized(&self, sid: &SessionId) -> Result<Value, Error> {
-        let runtime = self.server.agent_subsystem.active_runtime().ok_or(Error::Busy)?;
+        let runtime = self
+            .server
+            .agent_subsystem
+            .active_runtime()
+            .ok_or(Error::Busy)?;
         let caller = self.caller();
         let (owner, session, rt) = (self.owner.clone(), sid.clone(), Arc::clone(&runtime));
         let page = tokio::task::spawn_blocking(move || {
@@ -148,13 +191,21 @@ impl Host {
         .map_err(port)?;
         self.verify().await?;
         self.session(sid)?;
-        if self.server.agent_subsystem.active_runtime().is_none_or(|c| !Arc::ptr_eq(&runtime, &c)) {
+        if self
+            .server
+            .agent_subsystem
+            .active_runtime()
+            .is_none_or(|c| !Arc::ptr_eq(&runtime, &c))
+        {
             return Err(Error::Busy);
         }
         sanitize_interaction_list(page, &sid.0, Some((&self.connection_id, self.scope)))
     }
 
-    pub(crate) async fn list_interactions_canonical(&self, sid: &SessionId) -> Result<Vec<InteractionRow>, Error> {
+    pub(crate) async fn list_interactions_canonical(
+        &self,
+        sid: &SessionId,
+    ) -> Result<Vec<InteractionRow>, Error> {
         if !valid_id(&sid.0) {
             return Err(Error::InvalidRequest);
         }

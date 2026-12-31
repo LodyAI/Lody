@@ -482,10 +482,7 @@ pub struct NavLocateDetail {
 }
 
 fn validate_non_empty_bounded(value: &str, max_bytes: usize) -> Result<(), Error> {
-    if value.trim().is_empty()
-        || value.len() > max_bytes
-        || value.chars().any(char::is_control)
-    {
+    if value.trim().is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
         return Err(Error::InvalidRequest);
     }
     Ok(())

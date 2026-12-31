@@ -11,11 +11,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use lody_app_protocol::navigation::{
-    ArchiveSort, NAVIGATION_MAX_PAGE_LIMIT, NavCountKind, NavDiffStats,
-    NavExternalHistoryProvider, NavFoldedActivity, NavGitHostKind, NavGroupDetail, NavGroupKind,
-    NavHistoryBackend, NavLocateDetail, NavOwner, NavPrCiState, NavPrReadiness, NavPrStatus,
-    NavPrSummary, NavSessionDetail, NavSidebarItemKind, NavTabSummary, NavigationGroupBy,
-    NavigationList, NavigationScope,
+    ArchiveSort, NAVIGATION_MAX_PAGE_LIMIT, NavCountKind, NavDiffStats, NavExternalHistoryProvider,
+    NavFoldedActivity, NavGitHostKind, NavGroupDetail, NavGroupKind, NavHistoryBackend,
+    NavLocateDetail, NavOwner, NavPrCiState, NavPrReadiness, NavPrStatus, NavPrSummary,
+    NavSessionDetail, NavSidebarItemKind, NavTabSummary, NavigationGroupBy, NavigationList,
+    NavigationScope,
 };
 use lody_app_protocol::next::Error;
 use serde_json::{Map, Value};
@@ -169,12 +169,8 @@ impl NavSessionMeta {
     /// Call only after ownership / visibility checks.
     pub fn from_meta_map(id: &str, obj: &Map<String, Value>) -> Option<Self> {
         let machine_id = non_empty_str(obj, "machineId")?.to_string();
-        let title = non_empty_str(obj, "title")
-            .unwrap_or(id)
-            .to_string();
-        let status = status_str(obj.get("status"))
-            .unwrap_or("idle")
-            .to_string();
+        let title = non_empty_str(obj, "title").unwrap_or(id).to_string();
+        let status = status_str(obj.get("status")).unwrap_or("idle").to_string();
         let is_archived = archived(obj);
         let parent_conversation_id = match obj.get("parentConversationId") {
             None => None,
@@ -264,7 +260,8 @@ impl NavSessionMeta {
 
         let last_failed = non_empty_str(obj, "lastFailedUserMsgId");
         let last_seen_failed = non_empty_str(obj, "lastSeenFailedUserMsgId");
-        let has_failed_turn = !is_archived && last_failed.is_some() && last_failed != last_seen_failed;
+        let has_failed_turn =
+            !is_archived && last_failed.is_some() && last_failed != last_seen_failed;
 
         let delivery_stalled = obj
             .get("autoDelivery")
@@ -350,8 +347,7 @@ impl NavSessionMeta {
             status,
             archived: is_archived,
             is_tab_closed: obj.get("isTabClosed").and_then(Value::as_bool) == Some(true),
-            child_session_placement: non_empty_str(obj, "childSessionPlacement")
-                .map(str::to_owned),
+            child_session_placement: non_empty_str(obj, "childSessionPlacement").map(str::to_owned),
             parent_session_id: non_empty_str(obj, "parentSessionId").map(str::to_owned),
             parent_conversation_id,
             opened_by_session_id: non_empty_str(obj, "openedBySessionId").map(str::to_owned),
@@ -691,10 +687,7 @@ fn matches_scope_and_filters(
     matches_projects_filter(projects, session)
 }
 
-fn session_unread_flag(
-    session: &NavSessionMeta,
-    is_attached_logical: bool,
-) -> bool {
+fn session_unread_flag(session: &NavSessionMeta, is_attached_logical: bool) -> bool {
     if is_attached_logical {
         return false;
     }
@@ -709,7 +702,9 @@ fn session_unread_flag(
     session.last_read_at.is_none_or(|read| eff > read)
 }
 
-fn compute_folded_activity(children: &[NavCursorItem<NavSessionDetail>]) -> Option<NavFoldedActivity> {
+fn compute_folded_activity(
+    children: &[NavCursorItem<NavSessionDetail>],
+) -> Option<NavFoldedActivity> {
     if children.is_empty() {
         return None;
     }
@@ -729,11 +724,14 @@ fn compute_folded_activity(children: &[NavCursorItem<NavSessionDetail>]) -> Opti
             folded.unread = folded.unread.saturating_add(1);
         }
         if let Some(ts) = &row.tab_summary {
-            folded.waiting = folded.waiting.saturating_add(ts.waiting_permission_count.unwrap_or(0));
+            folded.waiting = folded
+                .waiting
+                .saturating_add(ts.waiting_permission_count.unwrap_or(0));
             folded.working = folded.working.saturating_add(ts.working_count.unwrap_or(0));
             folded.failed = folded.failed.saturating_add(ts.failed_count.unwrap_or(0));
-            folded.failed_turn =
-                folded.failed_turn.saturating_add(ts.failed_turn_count.unwrap_or(0));
+            folded.failed_turn = folded
+                .failed_turn
+                .saturating_add(ts.failed_turn_count.unwrap_or(0));
             folded.unread = folded.unread.saturating_add(ts.unread_count.unwrap_or(0));
         }
     }
@@ -940,14 +938,14 @@ fn build_tab_rollups<'a>(
 
 impl NavigationProjection {
     /// Builds a pure navigation projection for `list` at injected clock `input.now_ms`.
-    pub fn build(input: &NavigationProjectionInput<'_>, list: &NavigationList) -> Result<Self, Error> {
+    pub fn build(
+        input: &NavigationProjectionInput<'_>,
+        list: &NavigationList,
+    ) -> Result<Self, Error> {
         list.validate()?;
         let now_ms = input.now_ms as f64;
-        let by_id: HashMap<&str, &NavSessionMeta> = input
-            .sessions
-            .iter()
-            .map(|s| (s.id.as_str(), s))
-            .collect();
+        let by_id: HashMap<&str, &NavSessionMeta> =
+            input.sessions.iter().map(|s| (s.id.as_str(), s)).collect();
 
         match list {
             NavigationList::Archive {
@@ -1114,16 +1112,14 @@ impl NavigationProjection {
         let is_mine = input
             .current_user_id
             .is_some_and(|uid| meta.user_id.as_deref() == Some(uid));
-        let can_manage = input.can_manage_workspace
-            && (is_mine || meta.local_project_id.is_none());
-        let owner = (meta.user_id.is_some()
-            || meta.owner_name.is_some()
-            || meta.owner_image.is_some())
-        .then(|| NavOwner {
-            id: meta.user_id.clone(),
-            name: meta.owner_name.clone(),
-            image: meta.owner_image.clone(),
-        });
+        let can_manage = input.can_manage_workspace && (is_mine || meta.local_project_id.is_none());
+        let owner =
+            (meta.user_id.is_some() || meta.owner_name.is_some() || meta.owner_image.is_some())
+                .then(|| NavOwner {
+                    id: meta.user_id.clone(),
+                    name: meta.owner_name.clone(),
+                    image: meta.owner_image.clone(),
+                });
         NavSessionDetail {
             id: meta.id.clone(),
             kind: meta.item_kind(),
@@ -1255,14 +1251,7 @@ impl NavigationProjection {
             .iter()
             .filter(|s| s.parent_session_id.is_none() && s.archived)
             .filter(|s| {
-                matches_scope_and_filters(
-                    s,
-                    scope,
-                    None,
-                    None,
-                    None,
-                    input.current_user_id,
-                )
+                matches_scope_and_filters(s, scope, None, None, None, input.current_user_id)
             })
             .filter(|s| {
                 match_all_projects
@@ -1277,7 +1266,10 @@ impl NavigationProjection {
                         .is_some_and(|pid| pg == format!("localProject:{}:{pid}", s.machine_id))
             })
             .filter(|s| {
-                let mname = input.machines.get(&s.machine_id).and_then(|m| m.name.as_deref());
+                let mname = input
+                    .machines
+                    .get(&s.machine_id)
+                    .and_then(|m| m.name.as_deref());
                 matches_search(s, mname, &needle)
             })
             .collect();
@@ -1401,7 +1393,8 @@ impl NavigationProjection {
         now_ms: f64,
     ) -> Self {
         let needle = search.unwrap_or("").trim().to_lowercase();
-        let is_non_archived_root = |s: &NavSessionMeta| s.parent_session_id.is_none() && !s.archived;
+        let is_non_archived_root =
+            |s: &NavSessionMeta| s.parent_session_id.is_none() && !s.archived;
         let rollups = build_tab_rollups(input.sessions, by_id, is_non_archived_root);
 
         let filtered_metas: Vec<&NavSessionMeta> = input
@@ -1409,10 +1402,20 @@ impl NavigationProjection {
             .iter()
             .filter(|s| is_non_archived_root(s))
             .filter(|s| {
-                matches_scope_and_filters(s, scope, owners, machines, projects, input.current_user_id)
+                matches_scope_and_filters(
+                    s,
+                    scope,
+                    owners,
+                    machines,
+                    projects,
+                    input.current_user_id,
+                )
             })
             .filter(|s| {
-                let mname = input.machines.get(&s.machine_id).and_then(|m| m.name.as_deref());
+                let mname = input
+                    .machines
+                    .get(&s.machine_id)
+                    .and_then(|m| m.name.as_deref());
                 matches_search(s, mname, &needle)
             })
             .collect();
@@ -1431,8 +1434,7 @@ impl NavigationProjection {
             let root_live = is_working_status(&s.status, s.has_active_turn);
             let root_waiting = !root_live && is_waiting_status(&s.status, s.awaiting_user_since);
             let is_working = root_live || rollup.is_some_and(|r| r.has_live);
-            let is_waiting =
-                !is_working && (root_waiting || rollup.is_some_and(|r| r.has_waiting));
+            let is_waiting = !is_working && (root_waiting || rollup.is_some_and(|r| r.has_waiting));
             let own_base = s.own_activity_at();
             let activity_at = rollup.map_or(own_base, |r| own_base.max(r.max_activity)) as f64;
             let unread_message_at = match s.unread_message_at {
@@ -1466,8 +1468,7 @@ impl NavigationProjection {
                 opened_by_id: parent_id,
                 is_working,
                 is_waiting_permission: is_waiting,
-                can_manage: input.can_manage_workspace
-                    && (is_mine || s.local_project_id.is_none()),
+                can_manage: input.can_manage_workspace && (is_mine || s.local_project_id.is_none()),
                 can_prefer: input.can_prefer,
             });
         }
@@ -1495,9 +1496,7 @@ impl NavigationProjection {
             let meta = meta_by_id.get(s.id.as_str())?;
             let placement = placements.get(s.id.as_str())?;
             let rollup = rollups.get(&s.id);
-            let tab_summary = rollup
-                .filter(|r| r.summary.count > 0)
-                .map(|r| r.summary);
+            let tab_summary = rollup.filter(|r| r.summary.count > 0).map(|r| r.summary);
             let snoozed_until = if tier_is_later {
                 placement.owner.snoozed_until.map(|v| v as u64)
             } else {
@@ -1527,98 +1526,97 @@ impl NavigationProjection {
             ))
         };
 
-        let materialize_group_tree = |ordered: &[&StatusViewSessionInput],
-                                      group_key: &str,
-                                      label: &str,
-                                      tier_is_later: bool,
-                                      tier_is_focus: bool,
-                                      tier_is_pinned: bool,
-                                      roots_out: &mut Vec<NavCursorItem<NavSessionDetail>>,
-                                      children_out: &mut HashMap<
-            String,
-            Vec<NavCursorItem<NavSessionDetail>>,
-        >,
-                                      locate_out: &mut HashMap<String, NavLocateDetail>|
-         -> (u32, bool, bool) {
-            let pairs: Vec<(&str, Option<&str>)> = ordered
-                .iter()
-                .map(|s| (s.id.as_str(), s.opened_by_id.as_deref()))
-                .collect();
-            let parent_map = resolve_depth1_tree_parents(&pairs);
-            let mut kids_map: HashMap<&str, Vec<NavCursorItem<NavSessionDetail>>> = HashMap::new();
-            let mut real_count: u32 = 0;
-            let mut has_waiting = false;
-            let mut has_unread = false;
+        let materialize_group_tree =
+            |ordered: &[&StatusViewSessionInput],
+             group_key: &str,
+             label: &str,
+             tier_is_later: bool,
+             tier_is_focus: bool,
+             tier_is_pinned: bool,
+             roots_out: &mut Vec<NavCursorItem<NavSessionDetail>>,
+             children_out: &mut HashMap<String, Vec<NavCursorItem<NavSessionDetail>>>,
+             locate_out: &mut HashMap<String, NavLocateDetail>|
+             -> (u32, bool, bool) {
+                let pairs: Vec<(&str, Option<&str>)> = ordered
+                    .iter()
+                    .map(|s| (s.id.as_str(), s.opened_by_id.as_deref()))
+                    .collect();
+                let parent_map = resolve_depth1_tree_parents(&pairs);
+                let mut kids_map: HashMap<&str, Vec<NavCursorItem<NavSessionDetail>>> =
+                    HashMap::new();
+                let mut real_count: u32 = 0;
+                let mut has_waiting = false;
+                let mut has_unread = false;
 
-            for s in ordered {
-                let parent_id = parent_map.get(s.id.as_str()).copied().flatten();
-                let Some(row) = build_row_item(
-                    s,
-                    group_key,
-                    label,
-                    tier_is_later,
-                    tier_is_focus,
-                    tier_is_pinned,
-                    parent_id.map(str::to_owned),
-                    None,
-                ) else {
-                    continue;
-                };
-                real_count = real_count.saturating_add(1);
-                if row.is_waiting_permission == Some(true)
-                    || row
-                        .tab_summary
-                        .as_ref()
-                        .and_then(|t| t.waiting_permission_count)
-                        .unwrap_or(0)
-                        > 0
-                {
-                    has_waiting = true;
+                for s in ordered {
+                    let parent_id = parent_map.get(s.id.as_str()).copied().flatten();
+                    let Some(row) = build_row_item(
+                        s,
+                        group_key,
+                        label,
+                        tier_is_later,
+                        tier_is_focus,
+                        tier_is_pinned,
+                        parent_id.map(str::to_owned),
+                        None,
+                    ) else {
+                        continue;
+                    };
+                    real_count = real_count.saturating_add(1);
+                    if row.is_waiting_permission == Some(true)
+                        || row
+                            .tab_summary
+                            .as_ref()
+                            .and_then(|t| t.waiting_permission_count)
+                            .unwrap_or(0)
+                            > 0
+                    {
+                        has_waiting = true;
+                    }
+                    if row.has_unread_messages == Some(true)
+                        || row
+                            .tab_summary
+                            .as_ref()
+                            .and_then(|t| t.unread_count)
+                            .unwrap_or(0)
+                            > 0
+                    {
+                        has_unread = true;
+                    }
+                    locate_out.insert(
+                        row.id.clone(),
+                        NavLocateDetail {
+                            session_id: row.id.clone(),
+                            group_key: group_key.to_string(),
+                            parent_id: parent_id.map(str::to_owned),
+                            layout_revision: 1,
+                            is_placeholder: None,
+                        },
+                    );
+                    if let Some(pid) = parent_id {
+                        kids_map.entry(pid).or_default().push(NavCursorItem {
+                            cursor: format!("c:{pid}:{}", row.id),
+                            item: row,
+                        });
+                    } else {
+                        roots_out.push(NavCursorItem {
+                            cursor: format!("r:{}", row.id),
+                            item: row,
+                        });
+                    }
                 }
-                if row.has_unread_messages == Some(true)
-                    || row
-                        .tab_summary
-                        .as_ref()
-                        .and_then(|t| t.unread_count)
-                        .unwrap_or(0)
-                        > 0
-                {
-                    has_unread = true;
+                for root_entry in roots_out.iter_mut() {
+                    if let Some(kids) = kids_map.remove(root_entry.item.id.as_str()) {
+                        let count = u32::try_from(kids.len()).unwrap_or(u32::MAX);
+                        root_entry.item.has_children = count > 0;
+                        root_entry.item.child_count = Some(count);
+                        root_entry.item.child_count_kind = Some(NavCountKind::Exact);
+                        root_entry.item.folded_activity = compute_folded_activity(&kids);
+                        children_out.insert(root_entry.item.id.clone(), kids);
+                    }
                 }
-                locate_out.insert(
-                    row.id.clone(),
-                    NavLocateDetail {
-                        session_id: row.id.clone(),
-                        group_key: group_key.to_string(),
-                        parent_id: parent_id.map(str::to_owned),
-                        layout_revision: 1,
-                        is_placeholder: None,
-                    },
-                );
-                if let Some(pid) = parent_id {
-                    kids_map.entry(pid).or_default().push(NavCursorItem {
-                        cursor: format!("c:{pid}:{}", row.id),
-                        item: row,
-                    });
-                } else {
-                    roots_out.push(NavCursorItem {
-                        cursor: format!("r:{}", row.id),
-                        item: row,
-                    });
-                }
-            }
-            for root_entry in roots_out.iter_mut() {
-                if let Some(kids) = kids_map.remove(root_entry.item.id.as_str()) {
-                    let count = u32::try_from(kids.len()).unwrap_or(u32::MAX);
-                    root_entry.item.has_children = count > 0;
-                    root_entry.item.child_count = Some(count);
-                    root_entry.item.child_count_kind = Some(NavCountKind::Exact);
-                    root_entry.item.folded_activity = compute_folded_activity(&kids);
-                    children_out.insert(root_entry.item.id.clone(), kids);
-                }
-            }
-            (real_count, has_waiting, has_unread)
-        };
+                (real_count, has_waiting, has_unread)
+            };
 
         let materialize_settled_group = |settled_raw: &[&StatusViewSessionInput],
                                          roots_out: &mut Vec<NavCursorItem<NavSessionDetail>>,
@@ -1688,8 +1686,10 @@ impl NavigationProjection {
                 if let Some(ref pid) = ph_parent
                     && emitted_placeholders.insert(pid.clone())
                 {
-                    let (child_cnt, max_act) =
-                        placeholder_counts.get(pid.as_str()).copied().unwrap_or((0, 0));
+                    let (child_cnt, max_act) = placeholder_counts
+                        .get(pid.as_str())
+                        .copied()
+                        .unwrap_or((0, 0));
                     let parent_meta = by_id.get(pid.as_str()).copied();
                     let ph_row = Self::make_placeholder_detail(
                         pid,
@@ -1797,41 +1797,42 @@ impl NavigationProjection {
             (real_count, has_waiting, has_unread)
         };
 
-        let mut push_group = |key: String,
-                              kind: NavGroupKind,
-                              label: String,
-                              collapsed: bool,
-                              count: u32,
-                              has_waiting: bool,
-                              has_unread: bool,
-                              machine_id: Option<String>,
-                              local_project_id: Option<String>,
-                              repo_full_name: Option<String>,
-                              pin_section_id: Option<String>,
-                              order_key: Option<String>,
-                              can_manage: Option<bool>,
-                              roots: Vec<NavCursorItem<NavSessionDetail>>| {
-            groups.push(NavCursorItem {
-                cursor: format!("g:{key}"),
-                item: NavGroupDetail {
-                    key: key.clone(),
-                    kind,
-                    label,
-                    count,
-                    count_kind: NavCountKind::Exact,
-                    collapsed_by_default: Some(collapsed),
-                    machine_id,
-                    local_project_id,
-                    repo_full_name,
-                    pin_section_id,
-                    order_key,
-                    has_waiting_permission: Some(has_waiting),
-                    has_unread: Some(has_unread),
-                    can_manage,
-                },
-            });
-            roots_by_group.insert(key, roots);
-        };
+        let mut push_group =
+            |key: String,
+             kind: NavGroupKind,
+             label: String,
+             collapsed: bool,
+             count: u32,
+             has_waiting: bool,
+             has_unread: bool,
+             machine_id: Option<String>,
+             local_project_id: Option<String>,
+             repo_full_name: Option<String>,
+             pin_section_id: Option<String>,
+             order_key: Option<String>,
+             can_manage: Option<bool>,
+             roots: Vec<NavCursorItem<NavSessionDetail>>| {
+                groups.push(NavCursorItem {
+                    cursor: format!("g:{key}"),
+                    item: NavGroupDetail {
+                        key: key.clone(),
+                        kind,
+                        label,
+                        count,
+                        count_kind: NavCountKind::Exact,
+                        collapsed_by_default: Some(collapsed),
+                        machine_id,
+                        local_project_id,
+                        repo_full_name,
+                        pin_section_id,
+                        order_key,
+                        has_waiting_permission: Some(has_waiting),
+                        has_unread: Some(has_unread),
+                        can_manage,
+                    },
+                });
+                roots_by_group.insert(key, roots);
+            };
 
         match group_by {
             NavigationGroupBy::Status => {
@@ -2329,9 +2330,7 @@ impl NavigationProjection {
                 }
             }
             NavigationGroupBy::LocalTime => {
-                let now_date = zone
-                    .local_date(input.now_ms)
-                    .unwrap_or(NaiveDate::MIN);
+                let now_date = zone.local_date(input.now_ms).unwrap_or(NaiveDate::MIN);
                 let mut buckets: HashMap<String, (String, Vec<&StatusViewSessionInput>)> =
                     HashMap::new();
                 let mut later_raw = Vec::new();

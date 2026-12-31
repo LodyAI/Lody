@@ -278,14 +278,8 @@ async fn phase41_all_12_cloud_e2ee_methods_validate_and_fail_honestly_over_uds()
             METHOD_AUTH_START,
             json!({ "attemptId": "a1", "method": "browser", "password": "secret" }),
         ),
-        (
-            METHOD_AUTH_CANCEL,
-            json!({ "attemptId": "a\n1" }),
-        ),
-        (
-            METHOD_AUTH_SIGN_OUT,
-            json!({ "token": "secret" }),
-        ),
+        (METHOD_AUTH_CANCEL, json!({ "attemptId": "a\n1" })),
+        (METHOD_AUTH_SIGN_OUT, json!({ "token": "secret" })),
         (
             METHOD_WORKSPACE_CREATE,
             json!({ "requestId": "r1", "name": "Team", "slug": "Bad_Slug", "mode": "encrypted" }),
@@ -338,7 +332,11 @@ async fn phase41_all_12_cloud_e2ee_methods_validate_and_fail_honestly_over_uds()
 
     // 2. Local workspace select & reconnect work honestly against workspace catalog.
     let sel_ok = ui
-        .request(req_id(), METHOD_WORKSPACE_SELECT, json!({ "workspaceId": "lw_p41" }))
+        .request(
+            req_id(),
+            METHOD_WORKSPACE_SELECT,
+            json!({ "workspaceId": "lw_p41" }),
+        )
         .await;
     assert!(sel_ok.get("error").is_none(), "{sel_ok}");
     let sel_res: WorkspaceSelectResult =
@@ -348,12 +346,25 @@ async fn phase41_all_12_cloud_e2ee_methods_validate_and_fail_honestly_over_uds()
     assert!(!sel_res.encrypted);
 
     let sel_missing = ui
-        .request(req_id(), METHOD_WORKSPACE_SELECT, json!({ "workspaceId": "lw_missing" }))
+        .request(
+            req_id(),
+            METHOD_WORKSPACE_SELECT,
+            json!({ "workspaceId": "lw_missing" }),
+        )
         .await;
-    assert_rpc_err(&sel_missing, error_codes::UNAUTHORIZED, "unauthorized", "workspace/select missing");
+    assert_rpc_err(
+        &sel_missing,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "workspace/select missing",
+    );
 
     let rec_ok = ui
-        .request(req_id(), METHOD_WORKSPACE_RECONNECT, json!({ "workspaceId": "lw_p41" }))
+        .request(
+            req_id(),
+            METHOD_WORKSPACE_RECONNECT,
+            json!({ "workspaceId": "lw_p41" }),
+        )
         .await;
     assert!(rec_ok.get("error").is_none(), "{rec_ok}");
     let rec_res: WorkspaceReconnectResult =
@@ -361,17 +372,32 @@ async fn phase41_all_12_cloud_e2ee_methods_validate_and_fail_honestly_over_uds()
     assert_eq!(rec_res.result, ReconnectOutcome::NotApplicable);
 
     let rec_missing = ui
-        .request(req_id(), METHOD_WORKSPACE_RECONNECT, json!({ "workspaceId": "lw_missing" }))
+        .request(
+            req_id(),
+            METHOD_WORKSPACE_RECONNECT,
+            json!({ "workspaceId": "lw_missing" }),
+        )
         .await;
-    assert_rpc_err(&rec_missing, error_codes::UNAUTHORIZED, "unauthorized", "workspace/reconnect missing");
+    assert_rpc_err(
+        &rec_missing,
+        error_codes::UNAUTHORIZED,
+        "unauthorized",
+        "workspace/reconnect missing",
+    );
 
     // 3. Unbacked / unconnected cloud & E2EE operations fail honestly with Unsupported (-32005).
     for (method, params) in [
-        (METHOD_AUTH_START, json!({ "attemptId": "a1", "method": "browser" })),
+        (
+            METHOD_AUTH_START,
+            json!({ "attemptId": "a1", "method": "browser" }),
+        ),
         (METHOD_AUTH_CANCEL, json!({ "attemptId": "a1" })),
         (METHOD_AUTH_RETRY, json!({})),
         (METHOD_AUTH_SIGN_OUT, json!({ "scope": "currentAccount" })),
-        (METHOD_WORKSPACE_ATTACH, json!({ "workspaceId": "ws_cloud" })),
+        (
+            METHOD_WORKSPACE_ATTACH,
+            json!({ "workspaceId": "ws_cloud" }),
+        ),
         (
             METHOD_VIEW_WATCH,
             json!({
@@ -397,8 +423,14 @@ async fn phase41_all_12_cloud_e2ee_methods_validate_and_fail_honestly_over_uds()
                 "window": Window { at: Position::Head, rows: 10, bytes: MESSAGE_BYTES },
             }),
         ),
-        (METHOD_WORKSPACE_SELECT, json!({ "workspaceId": "ws_cloud" })),
-        (METHOD_WORKSPACE_RECONNECT, json!({ "workspaceId": "ws_cloud" })),
+        (
+            METHOD_WORKSPACE_SELECT,
+            json!({ "workspaceId": "ws_cloud" }),
+        ),
+        (
+            METHOD_WORKSPACE_RECONNECT,
+            json!({ "workspaceId": "ws_cloud" }),
+        ),
         (
             METHOD_WORKSPACE_CREATE,
             json!({ "requestId": "r1", "name": "Team", "slug": "team", "mode": "ordinary" }),
@@ -414,7 +446,10 @@ async fn phase41_all_12_cloud_e2ee_methods_validate_and_fail_honestly_over_uds()
             }),
         ),
         (METHOD_PAIRING_START, json!({ "attemptId": "p1" })),
-        (METHOD_PAIRING_START, json!({ "workspaceId": "ws_cloud", "attemptId": "p2" })),
+        (
+            METHOD_PAIRING_START,
+            json!({ "workspaceId": "ws_cloud", "attemptId": "p2" }),
+        ),
         (
             METHOD_ADMISSION_DECIDE,
             json!({

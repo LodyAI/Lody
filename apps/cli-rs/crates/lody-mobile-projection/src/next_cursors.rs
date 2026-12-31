@@ -155,9 +155,11 @@ impl Cursors {
         after_id: &str,
         make_token: impl FnOnce() -> String,
     ) -> String {
-        if let Some(existing) = self.children.iter().rev().find(|c| {
-            c.parent_id == parent_id && c.revision == revision && c.after_id == after_id
-        }) {
+        if let Some(existing) =
+            self.children.iter().rev().find(|c| {
+                c.parent_id == parent_id && c.revision == revision && c.after_id == after_id
+            })
+        {
             return existing.token.clone();
         }
         let token = make_token();

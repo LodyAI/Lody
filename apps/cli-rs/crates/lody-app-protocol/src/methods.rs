@@ -667,7 +667,9 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         direction: MethodDirection::ClientToServerRequest,
         allowed_roles: &[ClientRole::UiClient],
         params_type: "Read",
-        result_type: Some("Snapshot | RefreshResult | RangeResult | Receipt | TurnOrderResult | SessionFactsResult"),
+        result_type: Some(
+            "Snapshot | RefreshResult | RangeResult | Receipt | TurnOrderResult | SessionFactsResult",
+        ),
         summary: "Perform a bounded page, range, refresh, or point read without subscribing.",
     },
     MethodDescriptor {

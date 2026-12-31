@@ -250,8 +250,13 @@ async fn phase5_final_14_ext_methods_role_isolation_and_doc_roundtrip_over_uds()
         hub.suspend_storage().await.expect("suspend seed hub");
     }
 
-    let mut cfg =
-        AppServerAssemblyConfig::new(dir.clone(), "host-p52a".to_owned(), None, clock.clone(), ids);
+    let mut cfg = AppServerAssemblyConfig::new(
+        dir.clone(),
+        "host-p52a".to_owned(),
+        None,
+        clock.clone(),
+        ids,
+    );
     cfg.desktop_host_managed = true;
     cfg.daemon_config.desktop_host_managed = true;
     cfg.daemon_config.host_env = Some(env);
@@ -349,7 +354,10 @@ async fn phase5_final_14_ext_methods_role_isolation_and_doc_roundtrip_over_uds()
             }),
         )
         .await;
-    assert!(appended.get("error").is_none(), "doc/edit append failed: {appended}");
+    assert!(
+        appended.get("error").is_none(),
+        "doc/edit append failed: {appended}"
+    );
     let edit_res: DocEditResult =
         serde_json::from_value(appended["result"].clone()).expect("edit res");
     assert_eq!(edit_res.state, "saved");
@@ -362,9 +370,15 @@ async fn phase5_final_14_ext_methods_role_isolation_and_doc_roundtrip_over_uds()
             json!({ "workspaceId": ws.0, "handle": handle, "operationIds": [init_op] }),
         )
         .await;
-    assert!(after_append.get("error").is_none(), "doc/read 2 failed: {after_append}");
+    assert!(
+        after_append.get("error").is_none(),
+        "doc/read 2 failed: {after_append}"
+    );
     assert_eq!(after_append["result"]["items"][0]["text"], "hello world");
-    assert_eq!(after_append["result"]["appliedOperationIds"], json!([init_op]));
+    assert_eq!(
+        after_append["result"]["appliedOperationIds"],
+        json!([init_op])
+    );
     let v2 = after_append["result"]["version"].as_str().expect("v2");
     let op2 = after_append["result"]["operationId"].as_str().expect("op2");
 
@@ -381,7 +395,10 @@ async fn phase5_final_14_ext_methods_role_isolation_and_doc_roundtrip_over_uds()
             }),
         )
         .await;
-    assert!(todo.get("error").is_none(), "doc/edit setTodo failed: {todo}");
+    assert!(
+        todo.get("error").is_none(),
+        "doc/edit setTodo failed: {todo}"
+    );
     assert_eq!(todo["result"]["state"], "saved");
 
     let after_todo = ui
@@ -411,7 +428,12 @@ async fn phase5_final_14_ext_methods_role_isolation_and_doc_roundtrip_over_uds()
             json!({ "workspaceId": ws.0, "handle": handle }),
         )
         .await;
-    assert_rpc_err(&read_closed, error_codes::CONFLICT, "closed", "read closed doc");
+    assert_rpc_err(
+        &read_closed,
+        error_codes::CONFLICT,
+        "closed",
+        "read closed doc",
+    );
 
     // 3. `machine/ping`: local active machine succeeds, foreign machine returns honest unsupported.
     let ping_ok = ui
@@ -421,7 +443,10 @@ async fn phase5_final_14_ext_methods_role_isolation_and_doc_roundtrip_over_uds()
             json!({ "workspaceId": ws.0, "machineId": machine_id.0 }),
         )
         .await;
-    assert!(ping_ok.get("error").is_none(), "machine/ping failed: {ping_ok}");
+    assert!(
+        ping_ok.get("error").is_none(),
+        "machine/ping failed: {ping_ok}"
+    );
     let ping_res: MachinePingResult =
         serde_json::from_value(ping_ok["result"].clone()).expect("ping res");
     assert!(ping_res.reachable);
@@ -474,7 +499,10 @@ async fn phase5_final_14_ext_methods_role_isolation_and_doc_roundtrip_over_uds()
             }),
         )
         .await;
-    assert!(surf_clear.get("error").is_none(), "surface clear failed: {surf_clear}");
+    assert!(
+        surf_clear.get("error").is_none(),
+        "surface clear failed: {surf_clear}"
+    );
     assert_eq!(surf_clear["result"]["cleared"], true);
     assert_eq!(surf_clear["result"]["visibleCount"], 0);
 
@@ -557,19 +585,20 @@ async fn phase5_final_14_ext_methods_role_isolation_and_doc_roundtrip_over_uds()
         ),
     ] {
         let resp = ui.request(req_id(), method, bad).await;
-        assert_rpc_err(
-            &resp,
-            error_codes::INVALID_PARAMS,
-            "invalidRequest",
-            method,
-        );
+        assert_rpc_err(&resp, error_codes::INVALID_PARAMS, "invalidRequest", method);
     }
 
     ui.close().await;
 
     // 7. Trusted DesktopHost connection can invoke push/* and share/intake (validates & returns honest unsupported).
     let mut host = Pipe::connect(&socket).await;
-    handshake(&mut host, ClientRole::DesktopHost, "host-p52a", "canon-p52a-host").await;
+    handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-p52a",
+        "canon-p52a-host",
+    )
+    .await;
 
     let push_bad = host
         .request(

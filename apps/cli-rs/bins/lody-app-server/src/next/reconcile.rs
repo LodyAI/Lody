@@ -1,7 +1,7 @@
 //! Async `Host` entry points for durable pending-submission reconciliation.
 
-use super::pending::PendingScope;
 use super::Host;
+use super::pending::PendingScope;
 use lody_app_protocol::next::{Error, InputId, Receipt, SessionId};
 use std::sync::Arc;
 

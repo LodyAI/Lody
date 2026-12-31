@@ -326,7 +326,8 @@ pub(super) fn apply_allowlisted_run_config_override(
             }
             let mut clean = Vec::with_capacity(ids.len());
             for raw_id in ids {
-                let id = validate_run_config_str(raw_id, "mcpServerIds[]", MAX_RUN_CONFIG_ID_BYTES)?;
+                let id =
+                    validate_run_config_str(raw_id, "mcpServerIds[]", MAX_RUN_CONFIG_ID_BYTES)?;
                 if clean.iter().any(|prev: &Value| prev.as_str() == Some(id)) {
                     return Err(PortError::new(
                         PortErrorKind::InvalidInput,
@@ -1900,16 +1901,12 @@ mod tests {
                 .iter()
                 .any(|b| matches!(b, AcpPromptBlock::Image { data, .. } if data == "iVBORw0KGgo="))
         );
-        assert!(
-            delivered
-                .iter()
-                .any(|b| matches!(b, AcpPromptBlock::ResourceLink { name, .. } if name == "notes.txt"))
-        );
-        assert!(
-            delivered
-                .iter()
-                .any(|b| matches!(b, AcpPromptBlock::Text { text } if text.contains("check this image")))
-        );
+        assert!(delivered.iter().any(
+            |b| matches!(b, AcpPromptBlock::ResourceLink { name, .. } if name == "notes.txt")
+        ));
+        assert!(delivered.iter().any(
+            |b| matches!(b, AcpPromptBlock::Text { text } if text.contains("check this image"))
+        ));
 
         // 2) Attachment-only steer (empty text, non-empty blocks) also succeeds.
         assert!(
@@ -1933,11 +1930,9 @@ mod tests {
                 .iter()
                 .any(|b| matches!(b, AcpPromptBlock::Image { data, .. } if data == "iVBORw0KGgo="))
         );
-        assert!(
-            delivered
-                .iter()
-                .any(|b| matches!(b, AcpPromptBlock::ResourceLink { name, .. } if name == "notes.txt"))
-        );
+        assert!(delivered.iter().any(
+            |b| matches!(b, AcpPromptBlock::ResourceLink { name, .. } if name == "notes.txt")
+        ));
 
         // 3) Empty text AND empty blocks is still rejected as InvalidInput.
         let empty_err = offer()
@@ -1979,11 +1974,9 @@ mod tests {
                 .iter()
                 .any(|b| matches!(b, AcpPromptBlock::Image { data, .. } if data == "iVBORw0KGgo="))
         );
-        assert!(
-            promoted
-                .iter()
-                .any(|b| matches!(b, AcpPromptBlock::ResourceLink { name, .. } if name == "notes.txt"))
-        );
+        assert!(promoted.iter().any(
+            |b| matches!(b, AcpPromptBlock::ResourceLink { name, .. } if name == "notes.txt")
+        ));
         let mut active = runtime
             .loro_runner
             .as_ref()
@@ -2023,7 +2016,10 @@ mod tests {
             .expect("persisted attachment-only steer");
         assert_eq!(media_only["inputConfig"]["_lodyDeliveryKind"], "steer");
         assert_eq!(media_only["items"], json!([image, file]));
-        assert_eq!(media_only["inputConfig"]["inputBlocks"], json!([image, file]));
+        assert_eq!(
+            media_only["inputConfig"]["inputBlocks"],
+            json!([image, file])
+        );
 
         let promoted_row = history
             .iter()

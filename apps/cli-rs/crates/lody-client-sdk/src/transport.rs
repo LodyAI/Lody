@@ -136,7 +136,10 @@ impl Transport {
             return;
         };
         let snapshot: Vec<(u64, Listener)> = match map.try_borrow() {
-            Ok(listeners) => listeners.iter().map(|(&id, cb)| (id, Rc::clone(cb))).collect(),
+            Ok(listeners) => listeners
+                .iter()
+                .map(|(&id, cb)| (id, Rc::clone(cb)))
+                .collect(),
             Err(_) => return,
         };
         let state = self.state();

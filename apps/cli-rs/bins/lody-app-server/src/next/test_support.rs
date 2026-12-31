@@ -1,7 +1,9 @@
 //! Exercise the assembled runtime and real local store through two independent
 //! Next connections. All identities, dates and content belong to this fixture.
 
-use super::{AppServerState, Connection, DEADLINE, DesktopWindow, Error, MESSAGE_BYTES, check_size, wire};
+use super::{
+    AppServerState, Connection, DEADLINE, DesktopWindow, Error, MESSAGE_BYTES, check_size, wire,
+};
 use crate::{AppServerAssemblyConfig, build_assembled_server_state};
 use lody_app_protocol::DaemonStartParams;
 use lody_env::{HostEnv, keys};

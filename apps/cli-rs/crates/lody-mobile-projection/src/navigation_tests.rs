@@ -155,7 +155,10 @@ fn status_view_places_pins_followers_woken_idle_later_and_settled_placeholders()
 
     let groups = proj.page_groups(None, None, 20).expect("groups");
     let group_keys: Vec<&str> = groups.items.iter().map(|g| g.item.key.as_str()).collect();
-    assert_eq!(group_keys, vec!["pinSection:sec-a", "focus", "later", "settled"]);
+    assert_eq!(
+        group_keys,
+        vec!["pinSection:sec-a", "focus", "later", "settled"]
+    );
 
     // Pinned section keeps owner + follower nested.
     let sec = proj.group("pinSection:sec-a").expect("pin section");
@@ -180,12 +183,24 @@ fn status_view_places_pins_followers_woken_idle_later_and_settled_placeholders()
     let focus_roots = proj
         .page_roots("focus", proj.layout_revision, None, None, 10)
         .expect("focus roots");
-    let woken = focus_roots.items.iter().find(|r| r.item.id == "f-woken").unwrap();
+    let woken = focus_roots
+        .items
+        .iter()
+        .find(|r| r.item.id == "f-woken")
+        .unwrap();
     assert_eq!(woken.item.woken, Some(true));
     assert_eq!(woken.item.idle, Some(false));
-    let idle = focus_roots.items.iter().find(|r| r.item.id == "f-idle").unwrap();
+    let idle = focus_roots
+        .items
+        .iter()
+        .find(|r| r.item.id == "f-idle")
+        .unwrap();
     assert_eq!(idle.item.idle, Some(true));
-    let waiting = focus_roots.items.iter().find(|r| r.item.id == "l-wait").unwrap();
+    let waiting = focus_roots
+        .items
+        .iter()
+        .find(|r| r.item.id == "l-wait")
+        .unwrap();
     assert_eq!(waiting.item.is_waiting_permission, Some(true));
     assert_eq!(waiting.item.follows_parent, Some(true));
 
@@ -210,10 +225,16 @@ fn status_view_places_pins_followers_woken_idle_later_and_settled_placeholders()
         .expect("settled page 1");
     assert_eq!(p1.items.len(), 2);
     assert_eq!(p1.items[0].cursor, "p:l-parent");
-    assert_eq!(p1.items[0].item.placeholder_for_id.as_deref(), Some("l-parent"));
+    assert_eq!(
+        p1.items[0].item.placeholder_for_id.as_deref(),
+        Some("l-parent")
+    );
     assert_eq!(p1.items[0].item.child_count, Some(2));
     assert_eq!(p1.items[1].cursor, "s:l-parent:s-c1");
-    assert_eq!(p1.items[1].item.placeholder_parent_row_id.as_deref(), Some("l-parent"));
+    assert_eq!(
+        p1.items[1].item.placeholder_parent_row_id.as_deref(),
+        Some("l-parent")
+    );
     assert!(p1.has_after);
 
     let p2 = proj
@@ -319,7 +340,9 @@ fn recent_project_local_time_archive_and_filters_match_spec() {
         &active_list(NavigationGroupBy::Recent, "UTC"),
     )
     .expect("recent");
-    let rr = recent.page_roots("recent", recent.layout_revision, None, None, 10).unwrap();
+    let rr = recent
+        .page_roots("recent", recent.layout_revision, None, None, 10)
+        .unwrap();
     let rids: Vec<&str> = rr.items.iter().map(|r| r.item.id.as_str()).collect();
     assert_eq!(rids, vec!["r-1", "lp-1", "lp-owned", "lp-team", "c-1"]);
 
@@ -539,7 +562,9 @@ fn tab_folding_and_from_meta_map_rfc3339_timestamps() {
         &active_list(NavigationGroupBy::Status, "UTC"),
     )
     .unwrap();
-    let roots = proj.page_roots("focus", proj.layout_revision, None, None, 10).unwrap();
+    let roots = proj
+        .page_roots("focus", proj.layout_revision, None, None, 10)
+        .unwrap();
     assert_eq!(roots.items.len(), 1);
     let r = &roots.items[0].item;
     assert_eq!(r.id, "root");
@@ -597,6 +622,9 @@ fn ten_thousand_session_projection_pages_and_locates_accurately() {
     assert_eq!(second_page.items.len(), 128);
     assert_ne!(first_page.items[0].item.id, second_page.items[0].item.id);
 
-    let located = proj.locate("s-09990", Some(proj.layout_revision)).unwrap().unwrap();
+    let located = proj
+        .locate("s-09990", Some(proj.layout_revision))
+        .unwrap()
+        .unwrap();
     assert_eq!(located.group_key, "settled");
 }

@@ -11,12 +11,11 @@ use lody_app_protocol::{
     METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_PROPOSAL_DECIDE,
     METHOD_SESSION_ACKNOWLEDGE_FAILURE, METHOD_SESSION_EDIT_AND_RESEND, METHOD_SESSION_FORK,
     METHOD_SESSION_GOAL, METHOD_SESSION_MARK_READ, METHOD_SESSION_MARK_UNREAD,
-    METHOD_SESSION_RETRY_SYNC, METHOD_SESSION_SET_COLLABORATION_STOPPED,
-    METHOD_SESSION_SET_PARENT, METHOD_SESSION_SET_STATUS, METHOD_SESSION_SET_TAB_CLOSED,
-    METHOD_SESSION_SUGGEST_TITLE, METHOD_SESSION_TERMINATE, METHOD_SESSION_UNDO_STATUS,
-    METHOD_WORKSPACE_ATTACH, RequestId, WireFrame, WireFrameKind, WireFrameReassembler,
-    authorize_role_method, error_codes, is_canonical_ui_control_method, is_canonical_ui_method,
-    split_into_wire_chunks,
+    METHOD_SESSION_RETRY_SYNC, METHOD_SESSION_SET_COLLABORATION_STOPPED, METHOD_SESSION_SET_PARENT,
+    METHOD_SESSION_SET_STATUS, METHOD_SESSION_SET_TAB_CLOSED, METHOD_SESSION_SUGGEST_TITLE,
+    METHOD_SESSION_TERMINATE, METHOD_SESSION_UNDO_STATUS, METHOD_WORKSPACE_ATTACH, RequestId,
+    WireFrame, WireFrameKind, WireFrameReassembler, authorize_role_method, error_codes,
+    is_canonical_ui_control_method, is_canonical_ui_method, split_into_wire_chunks,
 };
 use lody_app_server::transport::start_uds_server;
 use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
@@ -503,7 +502,10 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
             }),
         )
         .await;
-    assert!(reparent.get("error").is_none(), "reparent failed: {reparent}");
+    assert!(
+        reparent.get("error").is_none(),
+        "reparent failed: {reparent}"
+    );
     assert_eq!(reparent["result"]["sessionId"], root_b);
     assert_eq!(reparent["result"]["parentConversationId"], root_a);
 
@@ -519,7 +521,12 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
             }),
         )
         .await;
-    assert_rpc_err(&cycle, error_codes::INVALID_PARAMS, "invalidRequest", "reparent cycle");
+    assert_rpc_err(
+        &cycle,
+        error_codes::INVALID_PARAMS,
+        "invalidRequest",
+        "reparent cycle",
+    );
 
     let detach = ui
         .request(
@@ -534,7 +541,10 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
         .await;
     assert!(detach.get("error").is_none(), "detach failed: {detach}");
     assert_eq!(detach["result"]["sessionId"], root_b);
-    assert!(detach["result"]["parentConversationId"].is_null(), "detach: {detach}");
+    assert!(
+        detach["result"]["parentConversationId"].is_null(),
+        "detach: {detach}"
+    );
 
     let tab_stale = ui
         .request(
@@ -548,7 +558,12 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
             }),
         )
         .await;
-    assert_rpc_err(&tab_stale, error_codes::CONFLICT, "stale", "tab stale parent");
+    assert_rpc_err(
+        &tab_stale,
+        error_codes::CONFLICT,
+        "stale",
+        "tab stale parent",
+    );
 
     let tab_close = ui
         .request(
@@ -601,8 +616,18 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
     let batch_res: SessionSetStatusResult =
         serde_json::from_value(batch_stale["result"].clone()).expect("batch res");
     assert_eq!(batch_res.items.len(), 2);
-    assert!(batch_res.items.iter().any(|i| i.session_id.0 == root_a && !i.ok));
-    assert!(batch_res.items.iter().any(|i| i.session_id.0 == root_b && i.ok));
+    assert!(
+        batch_res
+            .items
+            .iter()
+            .any(|i| i.session_id.0 == root_a && !i.ok)
+    );
+    assert!(
+        batch_res
+            .items
+            .iter()
+            .any(|i| i.session_id.0 == root_b && i.ok)
+    );
 
     // P0 control-lane terminate against idle session fails honestly with stale.
     let term = ui
@@ -675,7 +700,10 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
             }),
         )
         .await;
-    assert!(fork.get("error").is_some(), "fork missing turn must fail honestly: {fork}");
+    assert!(
+        fork.get("error").is_some(),
+        "fork missing turn must fail honestly: {fork}"
+    );
 
     let goal = ui
         .request(

@@ -376,7 +376,10 @@ fn project_history_page(
         session_id: ProtocolSessionId(read.session_id.clone()),
         projection: Projection::Messages,
     };
-    let authority = SingleShotAuthority { scope, query: query.clone() };
+    let authority = SingleShotAuthority {
+        scope,
+        query: query.clone(),
+    };
     let request = PageRequest {
         query,
         window: read.window,
@@ -1004,15 +1007,21 @@ mod tests {
         let entries = vec![
             NextPrimary {
                 key: "k3".into(),
-                entry: Some(json!({ "id": "m3", "role": "assistant", "items": [{ "type": "text", "text": &body }] })),
+                entry: Some(
+                    json!({ "id": "m3", "role": "assistant", "items": [{ "type": "text", "text": &body }] }),
+                ),
             },
             NextPrimary {
                 key: "k2".into(),
-                entry: Some(json!({ "id": "m2", "role": "user", "items": [{ "type": "text", "text": &body }] })),
+                entry: Some(
+                    json!({ "id": "m2", "role": "user", "items": [{ "type": "text", "text": &body }] }),
+                ),
             },
             NextPrimary {
                 key: "k1".into(),
-                entry: Some(json!({ "id": "m1", "role": "assistant", "items": [{ "type": "text", "text": &body }] })),
+                entry: Some(
+                    json!({ "id": "m1", "role": "assistant", "items": [{ "type": "text", "text": &body }] }),
+                ),
             },
         ];
         let roost = NextRoostPage {

@@ -7,7 +7,6 @@ use super::plan::{parse_validated, require_ws, to_value};
 use super::views::{map_flock_err, scan_room_prefixes};
 use crate::next::Host;
 use crate::next::source::{Frame, ListIndex, nav_row};
-use lody_mobile_projection::next_cursors::Anchor;
 use lody_app::local_roost;
 use lody_app_protocol::navigation::{NavigationList, NavigationPart};
 use lody_app_protocol::next::{Error as NextError, Position, WorkspaceId};
@@ -20,6 +19,7 @@ use lody_engine::LoroEngineHub;
 use lody_mobile_projection::catalog::PinSection;
 use lody_mobile_projection::navigation::{NavSessionMeta, NavigationMachineInfo};
 use lody_mobile_projection::navigation_cache::{parse_pin_section_rows, parse_pin_section_value};
+use lody_mobile_projection::next_cursors::Anchor;
 use lody_mobile_projection::next_list;
 use lody_mobile_projection::status_rules::{
     MovePlacementError, RawTier, compare_fractional_indices, compare_manual_order,
@@ -159,7 +159,10 @@ fn compute_nav_layout_revision(
     Ok(proj.layout_revision())
 }
 
-pub(super) async fn execute_move_section(host: &Arc<Host>, params: Value) -> Result<Value, NextError> {
+pub(super) async fn execute_move_section(
+    host: &Arc<Host>,
+    params: Value,
+) -> Result<Value, NextError> {
     let p: NavigationMoveSectionParams = parse_validated(params)?;
     p.validate()?;
     require_ws(&p.workspace_id, &host.owner.ws)?;
@@ -287,7 +290,9 @@ fn collect_target_group_order(
         let is_pinned = map.get("isPinned").and_then(Value::as_bool) == Some(true);
         let pin_sec = non_empty_meta_str(map, "pinSectionId");
         let in_target = match target {
-            MoveTargetGroup::Focus => !is_pinned && session_tier_from_meta(map, now_ms) == RawTier::Focus,
+            MoveTargetGroup::Focus => {
+                !is_pinned && session_tier_from_meta(map, now_ms) == RawTier::Focus
+            }
             MoveTargetGroup::Pinned { section_id } => is_pinned && pin_sec == section_id.as_deref(),
         };
         if !in_target {
@@ -311,24 +316,35 @@ fn collect_target_group_order(
     match target {
         MoveTargetGroup::Focus => {
             entries.sort_by(|a, b| {
-                compare_manual_order((a.order_key.as_deref(), &a.id), (b.order_key.as_deref(), &b.id))
+                compare_manual_order(
+                    (a.order_key.as_deref(), &a.id),
+                    (b.order_key.as_deref(), &b.id),
+                )
             });
         }
         MoveTargetGroup::Pinned { .. } => {
-            entries.sort_by(|a, b| match (a.order_key.as_deref(), b.order_key.as_deref()) {
-                (Some(lk), Some(rk)) => {
-                    compare_fractional_indices(lk, rk).then_with(|| a.id.cmp(&b.id))
-                }
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => b.recency.total_cmp(&a.recency).then_with(|| a.id.cmp(&b.id)),
-            });
+            entries.sort_by(
+                |a, b| match (a.order_key.as_deref(), b.order_key.as_deref()) {
+                    (Some(lk), Some(rk)) => {
+                        compare_fractional_indices(lk, rk).then_with(|| a.id.cmp(&b.id))
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => b
+                        .recency
+                        .total_cmp(&a.recency)
+                        .then_with(|| a.id.cmp(&b.id)),
+                },
+            );
         }
     }
     Ok(entries.into_iter().map(|e| (e.id, e.order_key)).collect())
 }
 
-pub(super) async fn execute_move_session(host: &Arc<Host>, params: Value) -> Result<Value, NextError> {
+pub(super) async fn execute_move_session(
+    host: &Arc<Host>,
+    params: Value,
+) -> Result<Value, NextError> {
     let p: NavigationMoveSessionParams = parse_validated(params)?;
     p.validate()?;
     require_ws(&p.workspace_id, &host.owner.ws)?;
@@ -347,7 +363,12 @@ pub(super) async fn execute_move_session(host: &Arc<Host>, params: Value) -> Res
         .session(&p.session_id.0)
         .map_err(crate::router_helpers::next_wire::port)?;
     let cur = cur_opt.ok_or(NextError::NotFound)?;
-    if !next_list::visible(&p.session_id.0, &cur, &host.owner.user.0, &host.owner.machine.0) {
+    if !next_list::visible(
+        &p.session_id.0,
+        &cur,
+        &host.owner.user.0,
+        &host.owner.machine.0,
+    ) {
         return Err(NextError::Unauthorized);
     }
     if local_roost::archived(&cur) || non_empty_meta_str(&cur, "parentSessionId").is_some() {
@@ -375,13 +396,8 @@ pub(super) async fn execute_move_session(host: &Arc<Host>, params: Value) -> Res
     }
 
     if let Some(expected) = p.expected_layout_revision {
-        let cur_rev = compute_nav_layout_revision(
-            &cache,
-            &host.meta,
-            &pin_sections,
-            now_ms,
-            &host.cancel,
-        )?;
+        let cur_rev =
+            compute_nav_layout_revision(&cache, &host.meta, &pin_sections, now_ms, &host.cancel)?;
         if cur_rev != expected {
             return Err(NextError::Stale);
         }
@@ -431,7 +447,10 @@ pub(super) async fn execute_move_session(host: &Arc<Host>, params: Value) -> Res
             async move {
                 let (_, fresh_opt) = meta_c.session(&sid_c)?;
                 let fresh = fresh_opt.ok_or_else(|| {
-                    lody_ports::PortError::new(lody_ports::PortErrorKind::NotFound, "missing session")
+                    lody_ports::PortError::new(
+                        lody_ports::PortErrorKind::NotFound,
+                        "missing session",
+                    )
                 })?;
                 if !next_list::visible(&sid_c, &fresh, &owner_u, &owner_m) {
                     return Err(lody_ports::PortError::new(
@@ -472,13 +491,8 @@ pub(super) async fn execute_move_session(host: &Arc<Host>, params: Value) -> Res
         .await
         .map_err(crate::router_helpers::next_wire::port)?;
 
-    let layout_revision = compute_nav_layout_revision(
-        &cache,
-        &host.meta,
-        &pin_sections,
-        now_ms,
-        &host.cancel,
-    )?;
+    let layout_revision =
+        compute_nav_layout_revision(&cache, &host.meta, &pin_sections, now_ms, &host.cancel)?;
     host.verify().await?;
     to_value(&NavigationMoveSessionResult {
         session_id: p.session_id,
@@ -575,7 +589,13 @@ pub(crate) async fn capture_navigation_frame(
         let rows: Vec<_> = frame
             .rows
             .into_iter()
-            .map(|r| nav_row(r.message, r.before.map(Anchor::Nav), r.after.map(Anchor::Nav)))
+            .map(|r| {
+                nav_row(
+                    r.message,
+                    r.before.map(Anchor::Nav),
+                    r.after.map(Anchor::Nav),
+                )
+            })
             .collect();
         lody_telemetry::tracing::debug!(
             part = part_kind,

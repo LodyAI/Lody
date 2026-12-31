@@ -577,8 +577,7 @@ fn position_anchor_round_trips_and_validates_bounds_and_replies() {
         page: sample_page(1, items, Some("b0"), Some("a1")),
     };
     assert_eq!(
-        snapshot(vec![sample_message("t0", "a"), sample_message("t1", "b")])
-            .validate(1, &window),
+        snapshot(vec![sample_message("t0", "a"), sample_message("t1", "b")]).validate(1, &window),
         Ok(())
     );
     for bad_items in [
@@ -779,16 +778,34 @@ fn catching_up_error_round_trips_as_camel_case() {
 fn canonical_error_codes_retryability_and_new_variants_round_trip() {
     assert_eq!(Error::Cancelled.to_jsonrpc_code(), error_codes::CANCELLED);
     assert_eq!(Error::NotFound.to_jsonrpc_code(), error_codes::NOT_FOUND);
-    assert_eq!(Error::Unauthorized.to_jsonrpc_code(), error_codes::UNAUTHORIZED);
+    assert_eq!(
+        Error::Unauthorized.to_jsonrpc_code(),
+        error_codes::UNAUTHORIZED
+    );
     assert_eq!(Error::Busy.to_jsonrpc_code(), error_codes::BUSY);
-    assert_eq!(Error::InvalidRequest.to_jsonrpc_code(), error_codes::INVALID_PARAMS);
-    assert_eq!(Error::BudgetTooSmall.to_jsonrpc_code(), error_codes::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        Error::InvalidRequest.to_jsonrpc_code(),
+        error_codes::INVALID_PARAMS
+    );
+    assert_eq!(
+        Error::BudgetTooSmall.to_jsonrpc_code(),
+        error_codes::PAYLOAD_TOO_LARGE
+    );
     assert_eq!(Error::Stale.to_jsonrpc_code(), error_codes::CONFLICT);
     assert_eq!(Error::Closed.to_jsonrpc_code(), error_codes::CONFLICT);
     assert_eq!(Error::Gap.to_jsonrpc_code(), error_codes::CONFLICT);
-    assert_eq!(Error::Unconfirmed.to_jsonrpc_code(), error_codes::UNAVAILABLE);
-    assert_eq!(Error::CatchingUp.to_jsonrpc_code(), error_codes::UNAVAILABLE);
-    assert_eq!(Error::Unsupported.to_jsonrpc_code(), error_codes::UNAVAILABLE);
+    assert_eq!(
+        Error::Unconfirmed.to_jsonrpc_code(),
+        error_codes::UNAVAILABLE
+    );
+    assert_eq!(
+        Error::CatchingUp.to_jsonrpc_code(),
+        error_codes::UNAVAILABLE
+    );
+    assert_eq!(
+        Error::Unsupported.to_jsonrpc_code(),
+        error_codes::UNAVAILABLE
+    );
 
     for err in [
         Error::Unauthorized,
@@ -806,10 +823,7 @@ fn canonical_error_codes_retryability_and_new_variants_round_trip() {
     ] {
         let encoded = encode(&err, MESSAGE_BYTES).unwrap();
         assert_eq!(decode::<Error>(&encoded, MESSAGE_BYTES).unwrap(), err);
-        assert_eq!(
-            encoded,
-            format!("\"{}\"", err.wire_code()).as_bytes()
-        );
+        assert_eq!(encoded, format!("\"{}\"", err.wire_code()).as_bytes());
         assert_eq!(
             err.is_retryable(),
             matches!(err, Error::Busy | Error::CatchingUp)
@@ -1297,10 +1311,7 @@ fn navigation_query_and_row_details_round_trip_and_validate_bounds() {
         Err(Error::InvalidRequest)
     );
     assert_eq!(
-        decode::<NavigationPart>(
-            br#"{"kind":"groups","extra":true}"#,
-            MESSAGE_BYTES,
-        ),
+        decode::<NavigationPart>(br#"{"kind":"groups","extra":true}"#, MESSAGE_BYTES,),
         Err(Error::InvalidRequest)
     );
 
@@ -1486,7 +1497,10 @@ fn submit_keeps_legacy_json_compat_and_validates_run_config_and_create_session()
     });
     assert_eq!(with_opts.validate(submit_caps()), Ok(()));
     let wire = serde_json::to_value(&with_opts).unwrap();
-    assert_eq!(serde_json::from_value::<Submit>(wire.clone()).unwrap(), with_opts);
+    assert_eq!(
+        serde_json::from_value::<Submit>(wire.clone()).unwrap(),
+        with_opts
+    );
 
     let mut forged = wire;
     forged["runConfig"]["agentRoleSnapshot"] = serde_json::json!({ "evil": true });

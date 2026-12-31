@@ -12,8 +12,8 @@ use lody_app_protocol::{
     METHOD_DRAFT_CLEAR, METHOD_DRAFT_SAVE, METHOD_INITIALIZE, METHOD_INITIALIZED,
     METHOD_INPUT_ABANDON, METHOD_INPUT_RETRY, METHOD_INPUT_SUBMIT, METHOD_INTERACTION_RESPOND,
     METHOD_QUEUE_EDIT, METHOD_QUEUE_MOVE, METHOD_QUEUE_PROMOTE, METHOD_QUEUE_WITHDRAW,
-    METHOD_WORKSPACE_ATTACH,
-    RequestId, WireFrame, WireFrameKind, WireFrameReassembler, error_codes, split_into_wire_chunks,
+    METHOD_WORKSPACE_ATTACH, RequestId, WireFrame, WireFrameKind, WireFrameReassembler,
+    error_codes, split_into_wire_chunks,
 };
 use lody_app_server::transport::start_uds_server;
 use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
@@ -56,9 +56,16 @@ impl Pipe {
         let payload = serde_json::to_vec(msg).expect("encode json");
         self.seq += 1;
         let seq = self.seq;
-        let chunks =
-            split_into_wire_chunks(WireFrameKind::RpcJson, 0, 1, self.ack, None, &payload, || seq)
-                .expect("chunk");
+        let chunks = split_into_wire_chunks(
+            WireFrameKind::RpcJson,
+            0,
+            1,
+            self.ack,
+            None,
+            &payload,
+            || seq,
+        )
+        .expect("chunk");
         for chunk in chunks {
             let bytes = chunk.encode().expect("encode frame");
             self.stream.write_all(&bytes).await.expect("write");
@@ -307,7 +314,11 @@ async fn phase3c_canonical_commands_roundtrip_over_uds_with_real_jsonrpc_errors(
     let state = Box::pin(build_assembled_server_state(cfg))
         .await
         .expect("assemble");
-    fs::write(dir.join("local-identity.json"), br#"{"userId":"local:owner"}"#).expect("identity");
+    fs::write(
+        dir.join("local-identity.json"),
+        br#"{"userId":"local:owner"}"#,
+    )
+    .expect("identity");
     fs::write(
         dir.join("workspace-catalog.json"),
         br#"{"workspaces":[{"workspaceId":"lw_p3c","role":"owner","state":"active","slug":"local"}]}"#,
@@ -509,7 +520,10 @@ async fn phase3c_canonical_commands_roundtrip_over_uds_with_real_jsonrpc_errors(
             }),
         )
         .await;
-    assert!(saved_resp.get("result").is_some(), "save failed: {saved_resp}");
+    assert!(
+        saved_resp.get("result").is_some(),
+        "save failed: {saved_resp}"
+    );
     let saved: QueueEditResult =
         serde_json::from_value(saved_resp["result"].clone()).expect("queue edit save");
     assert!(!saved.editing);

@@ -8,13 +8,13 @@ use lody_app_protocol::next::{
     WorkspaceDetachResult,
 };
 use lody_app_protocol::{
-    APP_PROTOCOL_VERSION, ClientRole, DaemonStartParams,
-    InitializeParams, InitializeResult, InitializedNotification, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE,
-    METHOD_CALL_CANCEL, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_INPUT_SUBMIT, METHOD_SCOPE_INVALIDATED, METHOD_SESSION_SET_ARCHIVED, METHOD_TURN_STOP,
-    METHOD_VIEW_ACK, METHOD_VIEW_CHANGED, METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE,
-    METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH, RequestId, WireFrame, WireFrameKind,
-    WireFrameReassembler, error_codes, split_into_wire_chunks,
+    APP_PROTOCOL_VERSION, ClientRole, DaemonStartParams, InitializeParams, InitializeResult,
+    InitializedNotification, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE, METHOD_CALL_CANCEL, METHOD_INITIALIZE,
+    METHOD_INITIALIZED, METHOD_INPUT_SUBMIT, METHOD_SCOPE_INVALIDATED, METHOD_SESSION_SET_ARCHIVED,
+    METHOD_TURN_STOP, METHOD_VIEW_ACK, METHOD_VIEW_CHANGED, METHOD_VIEW_READ, METHOD_VIEW_WATCH,
+    METHOD_WATCH_CLOSE, METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH, RequestId, WireFrame,
+    WireFrameKind, WireFrameReassembler, error_codes, split_into_wire_chunks,
 };
 use lody_app_server::transport::start_uds_server;
 use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
@@ -57,9 +57,16 @@ impl Pipe {
         let payload = serde_json::to_vec(msg).expect("encode json");
         self.seq += 1;
         let seq = self.seq;
-        let chunks =
-            split_into_wire_chunks(WireFrameKind::RpcJson, 0, 1, self.ack, None, &payload, || seq)
-                .expect("chunk");
+        let chunks = split_into_wire_chunks(
+            WireFrameKind::RpcJson,
+            0,
+            1,
+            self.ack,
+            None,
+            &payload,
+            || seq,
+        )
+        .expect("chunk");
         for chunk in chunks {
             let bytes = chunk.encode().expect("encode frame");
             self.stream.write_all(&bytes).await.expect("write");
@@ -226,13 +233,8 @@ async fn canonical_ui_methods_flow_without_next_ready_and_return_real_jsonrpc_er
         hub.suspend_storage().await.expect("suspend seed hub");
     }
 
-    let mut cfg = AppServerAssemblyConfig::new(
-        dir.clone(),
-        "host-canonical".to_owned(),
-        None,
-        clock,
-        ids,
-    );
+    let mut cfg =
+        AppServerAssemblyConfig::new(dir.clone(), "host-canonical".to_owned(), None, clock, ids);
     cfg.desktop_host_managed = true;
     cfg.daemon_config.desktop_host_managed = true;
     cfg.daemon_config.host_env = Some(env);
@@ -277,7 +279,13 @@ async fn canonical_ui_methods_flow_without_next_ready_and_return_real_jsonrpc_er
     assert!(
         matches!(
             bad_attach["error"]["code"].as_i64(),
-            Some(error_codes::UNAUTHORIZED | error_codes::FORBIDDEN | error_codes::NOT_FOUND | error_codes::CONFLICT | error_codes::UNAVAILABLE)
+            Some(
+                error_codes::UNAUTHORIZED
+                    | error_codes::FORBIDDEN
+                    | error_codes::NOT_FOUND
+                    | error_codes::CONFLICT
+                    | error_codes::UNAVAILABLE
+            )
         ),
         "{bad_attach}"
     );
@@ -304,7 +312,10 @@ async fn canonical_ui_methods_flow_without_next_ready_and_return_real_jsonrpc_er
             }),
         )
         .await;
-    assert_eq!(unattached_cancel["error"]["code"], error_codes::UNAUTHORIZED);
+    assert_eq!(
+        unattached_cancel["error"]["code"],
+        error_codes::UNAUTHORIZED
+    );
 
     // Attach succeeds and advertises canonical capabilities.
     let attach_msg = ui
@@ -390,7 +401,11 @@ async fn canonical_ui_methods_flow_without_next_ready_and_return_real_jsonrpc_er
 
     // call/cancel validates ID and returns CallCancelResult.
     let bad_cancel = ui
-        .request(RequestId::Number(12), METHOD_CALL_CANCEL, json!({ "id": 0 }))
+        .request(
+            RequestId::Number(12),
+            METHOD_CALL_CANCEL,
+            json!({ "id": 0 }),
+        )
         .await;
     assert_eq!(bad_cancel["error"]["code"], error_codes::INVALID_PARAMS);
 
@@ -570,7 +585,10 @@ async fn canonical_ui_methods_flow_without_next_ready_and_return_real_jsonrpc_er
             }),
         )
         .await;
-    assert_eq!(smuggled_action["error"]["code"], error_codes::INVALID_PARAMS);
+    assert_eq!(
+        smuggled_action["error"]["code"],
+        error_codes::INVALID_PARAMS
+    );
 
     // Unknown field or blank string on attachment/cancel returns INVALID_PARAMS.
     let bad_cancel_field = ui
@@ -585,7 +603,10 @@ async fn canonical_ui_methods_flow_without_next_ready_and_return_real_jsonrpc_er
             }),
         )
         .await;
-    assert_eq!(bad_cancel_field["error"]["code"], error_codes::INVALID_PARAMS);
+    assert_eq!(
+        bad_cancel_field["error"]["code"],
+        error_codes::INVALID_PARAMS
+    );
 
     let blank_cancel = ui
         .request(
@@ -827,7 +848,12 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
                 owned_paths.push(("m".into(), format!("{doc}\0{k}"), v.clone()));
             }
         };
-        push_session("s-pin", "Pinned root", base_ts + 9_000, &[("isPinned", json!(true))]);
+        push_session(
+            "s-pin",
+            "Pinned root",
+            base_ts + 9_000,
+            &[("isPinned", json!(true))],
+        );
         push_session(
             "s-parent",
             "Parent root",
@@ -895,7 +921,11 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
     let state = Box::pin(build_assembled_server_state(cfg))
         .await
         .expect("assemble");
-    fs::write(dir.join("local-identity.json"), br#"{"userId":"local:owner"}"#).expect("identity");
+    fs::write(
+        dir.join("local-identity.json"),
+        br#"{"userId":"local:owner"}"#,
+    )
+    .expect("identity");
     fs::write(
         dir.join("workspace-catalog.json"),
         br#"{"workspaces":[{"workspaceId":"lw_nav","role":"owner","state":"active","slug":"local"}]}"#,
@@ -1117,7 +1147,13 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
         )
         .await;
     assert!(children.get("error").is_none(), "{children}");
-    assert_eq!(children["result"]["page"]["items"].as_array().expect("children").len(), 1);
+    assert_eq!(
+        children["result"]["page"]["items"]
+            .as_array()
+            .expect("children")
+            .len(),
+        1
+    );
     assert_eq!(children["result"]["page"]["items"][0]["id"], "s-child");
 
     // Locate returns groupKey, parentId, and layoutRevision for nested child and bulk session.
@@ -1187,7 +1223,12 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
         )
         .await;
     assert!(locate_missing.get("error").is_none(), "{locate_missing}");
-    assert!(locate_missing["result"]["page"]["items"].as_array().expect("empty").is_empty());
+    assert!(
+        locate_missing["result"]["page"]["items"]
+            .as_array()
+            .expect("empty")
+            .is_empty()
+    );
 
     // Live structural Meta update via canonical session/setArchived (archive -> restore) bumps
     // layout_revision monotonically even across A -> B -> A and pushes view/changed.
@@ -1201,7 +1242,11 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
     )
     .expect("archive params");
     let archive_resp = ui
-        .request(RequestId::Number(28), METHOD_SESSION_SET_ARCHIVED, archive_req)
+        .request(
+            RequestId::Number(28),
+            METHOD_SESSION_SET_ARCHIVED,
+            archive_req,
+        )
         .await;
     assert!(archive_resp.get("error").is_none(), "{archive_resp}");
     assert_eq!(archive_resp["result"]["archived"], true, "{archive_resp}");
@@ -1220,9 +1265,18 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
 
     // Stale layout on roots, children, and locate fails with Error::Stale.
     for (req_id, part) in [
-        (30, json!({ "kind": "roots", "group": "focus", "layout": layout_rev })),
-        (31, json!({ "kind": "children", "parent": "s-parent", "layout": layout_rev })),
-        (32, json!({ "kind": "locate", "sessionId": "s-child", "layout": layout_rev })),
+        (
+            30,
+            json!({ "kind": "roots", "group": "focus", "layout": layout_rev }),
+        ),
+        (
+            31,
+            json!({ "kind": "children", "parent": "s-parent", "layout": layout_rev }),
+        ),
+        (
+            32,
+            json!({ "kind": "locate", "sessionId": "s-child", "layout": layout_rev }),
+        ),
     ] {
         let stale = ui
             .request(
@@ -1243,7 +1297,11 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
                 }),
             )
             .await;
-        assert_eq!(stale["error"]["code"], NextError::Stale.to_jsonrpc_code(), "{stale}");
+        assert_eq!(
+            stale["error"]["code"],
+            NextError::Stale.to_jsonrpc_code(),
+            "{stale}"
+        );
     }
 
     // Fresh layout_rev succeeds and bulk-0000 is no longer in the active list.
@@ -1262,7 +1320,10 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
             }),
         )
         .await;
-    assert!(located_archived.get("error").is_none(), "{located_archived}");
+    assert!(
+        located_archived.get("error").is_none(),
+        "{located_archived}"
+    );
     assert!(
         located_archived["result"]["page"]["items"]
             .as_array()
@@ -1286,7 +1347,11 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
     )
     .expect("restore params");
     let restore_resp = ui
-        .request(RequestId::Number(34), METHOD_SESSION_SET_ARCHIVED, restore_req)
+        .request(
+            RequestId::Number(34),
+            METHOD_SESSION_SET_ARCHIVED,
+            restore_req,
+        )
         .await;
     assert!(restore_resp.get("error").is_none(), "{restore_resp}");
     assert_eq!(restore_resp["result"]["archived"], false, "{restore_resp}");
@@ -1316,7 +1381,10 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
             }),
         )
         .await;
-    assert!(located_restored.get("error").is_none(), "{located_restored}");
+    assert!(
+        located_restored.get("error").is_none(),
+        "{located_restored}"
+    );
     assert_eq!(
         located_restored["result"]["page"]["items"][0]["detail"]["locate"]["layoutRevision"],
         rev3

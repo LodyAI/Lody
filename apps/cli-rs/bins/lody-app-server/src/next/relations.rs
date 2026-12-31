@@ -657,9 +657,11 @@ impl Host {
         let items = verify_live_children(&session_id.0, raw_items, &lookup)?;
         let next_cursor = if has_more {
             last_id.map(|id| {
-                self.cursors.lock().remember_child_with(&session_id.0, rev, &id, || {
-                    uuid::Uuid::new_v4().simple().to_string()
-                })
+                self.cursors
+                    .lock()
+                    .remember_child_with(&session_id.0, rev, &id, || {
+                        uuid::Uuid::new_v4().simple().to_string()
+                    })
             })
         } else {
             None

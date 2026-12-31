@@ -128,10 +128,7 @@ fn validate_id(value: &str, max_bytes: usize) -> Result<(), Error> {
 }
 
 fn validate_non_empty_text(value: &str, max_bytes: usize) -> Result<(), Error> {
-    if value.trim().is_empty()
-        || value.len() > max_bytes
-        || value.chars().any(char::is_control)
-    {
+    if value.trim().is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
         return Err(Error::InvalidRequest);
     }
     Ok(())
@@ -347,11 +344,8 @@ impl InteractionRow {
                 .get("options")
                 .and_then(Value::as_array)
                 .ok_or(Error::Unconfirmed)?;
-            let mut options = Vec::with_capacity(
-                raw_options
-                    .len()
-                    .min(WORKSPACE_CMD_MAX_INTERACTION_OPTIONS),
-            );
+            let mut options =
+                Vec::with_capacity(raw_options.len().min(WORKSPACE_CMD_MAX_INTERACTION_OPTIONS));
             for raw_opt in raw_options
                 .iter()
                 .take(WORKSPACE_CMD_MAX_INTERACTION_OPTIONS)
@@ -784,20 +778,14 @@ impl MachineFlockRow {
                             return Err(Error::InvalidRequest);
                         }
                     }
-                    validate_optional_label(
-                        option.current_value.as_deref(),
-                        MAX_ACP_SHORT_BYTES,
-                    )?;
+                    validate_optional_label(option.current_value.as_deref(), MAX_ACP_SHORT_BYTES)?;
                     if option.options.len() > MAX_ACP_CONFIG_OPTION_CHOICES {
                         return Err(Error::InvalidRequest);
                     }
                     for choice in &option.options {
                         validate_non_empty_text(&choice.value, MAX_ACP_SHORT_BYTES)?;
                         validate_non_empty_text(&choice.name, MAX_ACP_LABEL_BYTES)?;
-                        validate_optional_label(
-                            choice.description.as_deref(),
-                            MAX_ACP_DESC_BYTES,
-                        )?;
+                        validate_optional_label(choice.description.as_deref(), MAX_ACP_DESC_BYTES)?;
                     }
                 }
                 if available_commands.len() > MAX_ACP_COMMANDS {
@@ -1259,9 +1247,7 @@ impl NavigationMoveSessionParams {
                 return Err(Error::InvalidRequest);
             }
         }
-        if self.before_session_id.is_some()
-            && self.before_session_id == self.after_session_id
-        {
+        if self.before_session_id.is_some() && self.before_session_id == self.after_session_id {
             return Err(Error::InvalidRequest);
         }
         Ok(())
@@ -1308,9 +1294,7 @@ impl NavigationMoveSectionParams {
                 return Err(Error::InvalidRequest);
             }
         }
-        if self.before_section_id.is_some()
-            && self.before_section_id == self.after_section_id
-        {
+        if self.before_section_id.is_some() && self.before_section_id == self.after_section_id {
             return Err(Error::InvalidRequest);
         }
         Ok(())
@@ -1349,7 +1333,10 @@ impl SettingsChangeParams {
         validate_id(&self.workspace_id.0, WORKSPACE_CMD_MAX_ID_BYTES)?;
         validate_id(&self.scope, WORKSPACE_CMD_MAX_ID_BYTES)?;
         validate_optional_id(self.target_id.as_deref(), WORKSPACE_CMD_MAX_ID_BYTES)?;
-        validate_optional_id(self.expected_version.as_deref(), WORKSPACE_CMD_MAX_KEY_BYTES)?;
+        validate_optional_id(
+            self.expected_version.as_deref(),
+            WORKSPACE_CMD_MAX_KEY_BYTES,
+        )?;
         if self.changes.is_empty() {
             return Err(Error::InvalidRequest);
         }
@@ -1980,7 +1967,13 @@ mod tests {
         assert_eq!(rows[1].binding_token, "bt_bbb");
         assert_eq!(rows[1].deadline_ms, Some(900));
         let wire = serde_json::to_string(&rows).unwrap();
-        for forbidden in ["toolCallId", "userTurnId", "assistantId", "generation", "tc-secret"] {
+        for forbidden in [
+            "toolCallId",
+            "userTurnId",
+            "assistantId",
+            "generation",
+            "tc-secret",
+        ] {
             assert!(!wire.contains(forbidden), "leaked {forbidden}");
         }
     }

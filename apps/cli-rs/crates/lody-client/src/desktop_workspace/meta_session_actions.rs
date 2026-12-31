@@ -109,10 +109,7 @@ fn field_ops(
                         && lody_mobile_projection::status_rules::is_pin_order_key(s)
                 })
             {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "invalid orderKey",
-                ));
+                return Err(PortError::new(PortErrorKind::Forbidden, "invalid orderKey"));
             }
             if model_root.is_none()
                 && matches!(field.as_str(), "snoozedUntil" | "settledAt")
@@ -490,10 +487,8 @@ mod tests {
             ("settledAt", json!(0)),
             ("settledAt", json!((1u64 << 53) + 1)),
         ] {
-            let patches = BTreeMap::from([(
-                "one".to_owned(),
-                Map::from_iter([(field.to_owned(), bad)]),
-            )]);
+            let patches =
+                BTreeMap::from([("one".to_owned(), Map::from_iter([(field.to_owned(), bad)]))]);
             assert!(
                 field_ops(patches, None, None).is_err(),
                 "{field} must reject invalid value"

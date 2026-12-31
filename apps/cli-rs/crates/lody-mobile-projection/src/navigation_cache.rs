@@ -352,22 +352,40 @@ pub fn frame_from_projection(
     let is_tail = matches!(at, Position::Tail);
     let rows = match part {
         NavigationPart::Groups {} => {
-            let page = fetch_page(is_tail, before.as_deref(), after.as_deref(), limit, |b, a, l| {
-                proj.page_groups(b, a, l)
-            })?;
-            to_rows(page, reverse, |g| (g.key.clone(), RowDetail::NavGroup(Box::new(g))))?
+            let page = fetch_page(
+                is_tail,
+                before.as_deref(),
+                after.as_deref(),
+                limit,
+                |b, a, l| proj.page_groups(b, a, l),
+            )?;
+            to_rows(page, reverse, |g| {
+                (g.key.clone(), RowDetail::NavGroup(Box::new(g)))
+            })?
         }
         NavigationPart::Roots { group, layout } => {
-            let page = fetch_page(is_tail, before.as_deref(), after.as_deref(), limit, |b, a, l| {
-                proj.page_roots(group, *layout, b, a, l)
-            })?;
-            to_rows(page, reverse, |s| (s.id.clone(), RowDetail::NavSession(Box::new(s))))?
+            let page = fetch_page(
+                is_tail,
+                before.as_deref(),
+                after.as_deref(),
+                limit,
+                |b, a, l| proj.page_roots(group, *layout, b, a, l),
+            )?;
+            to_rows(page, reverse, |s| {
+                (s.id.clone(), RowDetail::NavSession(Box::new(s)))
+            })?
         }
         NavigationPart::Children { parent, layout } => {
-            let page = fetch_page(is_tail, before.as_deref(), after.as_deref(), limit, |b, a, l| {
-                proj.page_children(parent, *layout, b, a, l)
-            })?;
-            to_rows(page, reverse, |s| (s.id.clone(), RowDetail::NavSession(Box::new(s))))?
+            let page = fetch_page(
+                is_tail,
+                before.as_deref(),
+                after.as_deref(),
+                limit,
+                |b, a, l| proj.page_children(parent, *layout, b, a, l),
+            )?;
+            to_rows(page, reverse, |s| {
+                (s.id.clone(), RowDetail::NavSession(Box::new(s)))
+            })?
         }
         NavigationPart::Locate { session_id, layout } => match proj.locate(session_id, *layout)? {
             Some(loc) => {
@@ -387,7 +405,10 @@ pub fn frame_from_projection(
             None => Vec::new(),
         },
     };
-    Ok(NavFrame { revision: rev, rows })
+    Ok(NavFrame {
+        revision: rev,
+        rows,
+    })
 }
 
 fn fetch_page<T: Clone>(
@@ -405,7 +426,11 @@ fn fetch_page<T: Clone>(
     let mut cursor: Option<String> = None;
     let mut has_before = false;
     loop {
-        let page = fetch(None, cursor.as_deref(), usize::from(NAVIGATION_MAX_PAGE_LIMIT))?;
+        let page = fetch(
+            None,
+            cursor.as_deref(),
+            usize::from(NAVIGATION_MAX_PAGE_LIMIT),
+        )?;
         let next = page.after;
         let more = page.has_after;
         for item in page.items {

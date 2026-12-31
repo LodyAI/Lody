@@ -4,12 +4,12 @@
 use super::{Host, port};
 #[cfg(test)]
 use super::{parse, wire};
-use crate::router_helpers::next_commands::{
-    bind_wire_edit_token, build_canonical_queue_edit, map_edit_err, valid_queue_id as valid,
-};
 #[cfg(test)]
 use crate::router_helpers::next_commands::{
     MAX_EDIT_TEXT_BYTES, is_hex64, parse_wire_edit_token, stored_queue_token, valid_request_id,
+};
+use crate::router_helpers::next_commands::{
+    bind_wire_edit_token, build_canonical_queue_edit, map_edit_err, valid_queue_id as valid,
 };
 use lody_app_protocol::commands::{
     QueueEditParams, QueueEditResult, QueueMoveParams, QueueMoveResult, QueuePromoteParams,
@@ -20,9 +20,9 @@ use lody_app_protocol::next::ScopeId;
 use lody_app_protocol::next::{Error, InputId, SessionId, TurnId};
 #[cfg(test)]
 use lody_ports::PortErrorKind;
-use lody_ports::data_plane::{LocalDraftChange, LocalDraftEdit};
 #[cfg(test)]
 use lody_ports::data_plane::LocalDraftSaveContent;
+use lody_ports::data_plane::{LocalDraftChange, LocalDraftEdit};
 #[cfg(test)]
 use serde::Deserialize;
 use serde_json::Value;
@@ -45,10 +45,22 @@ struct Request {
     deny_unknown_fields
 )]
 enum Action {
-    List { after: Option<String> },
-    Withdraw { queue_item_id: String, input_id: InputId },
-    Move { queue_item_id: String, input_id: InputId, before_queue_item_id: Option<String> },
-    Send { queue_item_id: String, input_id: InputId },
+    List {
+        after: Option<String>,
+    },
+    Withdraw {
+        queue_item_id: String,
+        input_id: InputId,
+    },
+    Move {
+        queue_item_id: String,
+        input_id: InputId,
+        before_queue_item_id: Option<String>,
+    },
+    Send {
+        queue_item_id: String,
+        input_id: InputId,
+    },
     EditStart {
         queue_item_id: String,
         input_id: InputId,
@@ -62,7 +74,11 @@ enum Action {
         expected_version: String,
         text: String,
     },
-    EditCancel { queue_item_id: String, input_id: InputId, edit_token: String },
+    EditCancel {
+        queue_item_id: String,
+        input_id: InputId,
+        edit_token: String,
+    },
 }
 
 impl super::Connection {
@@ -83,7 +99,11 @@ impl super::Connection {
                 },
             )
             .await?;
-        Ok(QueueMoveResult { moved, queue_item_id: params.queue_item_id, input_id: params.input_id })
+        Ok(QueueMoveResult {
+            moved,
+            queue_item_id: params.queue_item_id,
+            input_id: params.input_id,
+        })
     }
 
     pub(crate) async fn queue_promote_canonical(
@@ -107,7 +127,9 @@ impl super::Connection {
             promoted,
             queue_item_id: params.queue_item_id,
             input_id: params.input_id,
-            interrupted_turn_id: promoted.then_some(params.interrupt_expected_turn_id).flatten(),
+            interrupted_turn_id: promoted
+                .then_some(params.interrupt_expected_turn_id)
+                .flatten(),
             queue_paused: false,
         })
     }
@@ -130,13 +152,20 @@ impl super::Connection {
         let outcome = if changed {
             QueueWithdrawOutcome::Withdrawn
         } else {
-            match host.turn(&params.target.session_id, &params.input_id.0).await {
+            match host
+                .turn(&params.target.session_id, &params.input_id.0)
+                .await
+            {
                 Ok(Some(_)) => QueueWithdrawOutcome::Started,
                 Ok(None) => QueueWithdrawOutcome::Missing,
                 Err(_) => QueueWithdrawOutcome::Unconfirmed,
             }
         };
-        Ok(QueueWithdrawResult { queue_item_id: params.queue_item_id, input_id: params.input_id, outcome })
+        Ok(QueueWithdrawResult {
+            queue_item_id: params.queue_item_id,
+            input_id: params.input_id,
+            outcome,
+        })
     }
 
     pub(crate) async fn queue_edit_canonical(
@@ -148,7 +177,9 @@ impl super::Connection {
         host.check_target(&params.target)?;
         let (sid, cid, input_id, nonce_out, edit) =
             build_canonical_queue_edit(&host.connection_id, host.scope, params)?;
-        let value = host.queue_edit_checked(&sid, cid, input_id, edit, nonce_out).await?;
+        let value = host
+            .queue_edit_checked(&sid, cid, input_id, edit, nonce_out)
+            .await?;
         serde_json::from_value(value).map_err(|_| Error::Unconfirmed)
     }
 }
@@ -161,7 +192,10 @@ impl Host {
         if !valid(&sid.0) || lody_app::local_roost::archived(&self.session(sid)?) {
             return Err(Error::InvalidRequest);
         }
-        self.server.agent_subsystem.active_runtime().ok_or(Error::Busy)
+        self.server
+            .agent_subsystem
+            .active_runtime()
+            .ok_or(Error::Busy)
     }
 
     async fn check_runtime_still_active(
@@ -193,7 +227,13 @@ impl Host {
         let submission = runtime.local_roost_submission(&self.owner.ws, sid).await;
         self.check_runtime_still_active(sid, &runtime).await?;
         let changed = submission
-            .change_queue(&self.caller(), &self.owner.machine, TurnId(input_id.0), cid, change)
+            .change_queue(
+                &self.caller(),
+                &self.owner.machine,
+                TurnId(input_id.0),
+                cid,
+                change,
+            )
             .await
             .map_err(port)?;
         self.verify().await?;
@@ -214,7 +254,13 @@ impl Host {
         let submission = runtime.local_roost_submission(&self.owner.ws, sid).await;
         self.check_runtime_still_active(sid, &runtime).await?;
         let mut value = submission
-            .edit_queue(&self.caller(), &self.owner.machine, TurnId(input_id.0), cid, edit)
+            .edit_queue(
+                &self.caller(),
+                &self.owner.machine,
+                TurnId(input_id.0),
+                cid,
+                edit,
+            )
             .await
             .map_err(|err| map_edit_err(err, is_start))?;
         if let Some(nonce) = nonce_out {
@@ -231,7 +277,10 @@ impl Host {
 
     #[cfg(test)]
     pub(super) async fn queue(&self, data: Value) -> Result<Value, Error> {
-        let Request { session_id: sid, action } = parse(data)?;
+        let Request {
+            session_id: sid,
+            action,
+        } = parse(data)?;
         let runtime = self.queue_runtime(&sid)?;
         let caller = self.caller();
         if let Action::List { after } = action {
@@ -247,40 +296,92 @@ impl Host {
                 .transpose()?;
             let (owner, session) = (self.owner.clone(), sid.clone());
             let mut page = tokio::task::spawn_blocking(move || {
-                runtime.local_roost_queue_page(&caller, &owner.machine, &owner.ws, &session, cursor.as_deref())
+                runtime.local_roost_queue_page(
+                    &caller,
+                    &owner.machine,
+                    &owner.ws,
+                    &session,
+                    cursor.as_deref(),
+                )
             })
             .await
             .map_err(|_| Error::Unconfirmed)?
-            .map_err(|err| if err.kind == PortErrorKind::Conflict { Error::Stale } else { port(err) })?;
+            .map_err(|err| {
+                if err.kind == PortErrorKind::Conflict {
+                    Error::Stale
+                } else {
+                    port(err)
+                }
+            })?;
             self.verify().await?;
             self.session(&sid)?;
             if let Some(cid) = page["next"].as_str() {
-                page["next"] = Value::String(serde_json::to_string(&(self.scope, &sid, cid)).map_err(|_| Error::Unconfirmed)?);
+                page["next"] = Value::String(
+                    serde_json::to_string(&(self.scope, &sid, cid))
+                        .map_err(|_| Error::Unconfirmed)?,
+                );
             }
             return wire(page);
         }
         let mut start_nonce = None;
         let (cid, input, change) = match action {
             Action::List { .. } => return Err(Error::InvalidRequest),
-            Action::Withdraw { queue_item_id, input_id } => (queue_item_id, input_id, Ok(LocalDraftChange::Withdraw)),
-            Action::Move { queue_item_id, input_id, before_queue_item_id: before } => {
-                if before.as_deref().is_some_and(|id| !valid(id) || id == queue_item_id) {
+            Action::Withdraw {
+                queue_item_id,
+                input_id,
+            } => (queue_item_id, input_id, Ok(LocalDraftChange::Withdraw)),
+            Action::Move {
+                queue_item_id,
+                input_id,
+                before_queue_item_id: before,
+            } => {
+                if before
+                    .as_deref()
+                    .is_some_and(|id| !valid(id) || id == queue_item_id)
+                {
                     return Err(Error::InvalidRequest);
                 }
-                (queue_item_id, input_id, Ok(LocalDraftChange::Move { before }))
+                (
+                    queue_item_id,
+                    input_id,
+                    Ok(LocalDraftChange::Move { before }),
+                )
             }
-            Action::Send { queue_item_id, input_id } => (queue_item_id, input_id, Ok(LocalDraftChange::Send)),
-            Action::EditStart { queue_item_id, input_id, request_id } => {
-                if request_id.as_deref().is_some_and(|id| !valid_request_id(id)) {
+            Action::Send {
+                queue_item_id,
+                input_id,
+            } => (queue_item_id, input_id, Ok(LocalDraftChange::Send)),
+            Action::EditStart {
+                queue_item_id,
+                input_id,
+                request_id,
+            } => {
+                if request_id
+                    .as_deref()
+                    .is_some_and(|id| !valid_request_id(id))
+                {
                     return Err(Error::InvalidRequest);
                 }
                 let allow_replay = request_id.is_some();
                 let nonce = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                 let edit_token = stored_queue_token(&self.connection_id, self.scope, &nonce);
                 start_nonce = Some(nonce);
-                (queue_item_id, input_id, Err(LocalDraftEdit::Start { edit_token, allow_replay }))
+                (
+                    queue_item_id,
+                    input_id,
+                    Err(LocalDraftEdit::Start {
+                        edit_token,
+                        allow_replay,
+                    }),
+                )
             }
-            Action::EditSave { queue_item_id, input_id, edit_token, expected_version, text } => {
+            Action::EditSave {
+                queue_item_id,
+                input_id,
+                edit_token,
+                expected_version,
+                text,
+            } => {
                 let (raw_token, expected_started_at) = parse_wire_edit_token(&edit_token)?;
                 if !is_hex64(&expected_version) || text.len() > MAX_EDIT_TEXT_BYTES {
                     return Err(Error::InvalidRequest);
@@ -292,11 +393,18 @@ impl Host {
                         edit_token: stored_queue_token(&self.connection_id, self.scope, &raw_token),
                         expected_started_at,
                         expected_version,
-                        content: LocalDraftSaveContent { text, ..Default::default() },
+                        content: LocalDraftSaveContent {
+                            text,
+                            ..Default::default()
+                        },
                     }),
                 )
             }
-            Action::EditCancel { queue_item_id, input_id, edit_token } => {
+            Action::EditCancel {
+                queue_item_id,
+                input_id,
+                edit_token,
+            } => {
                 let (raw_token, expected_started_at) = parse_wire_edit_token(&edit_token)?;
                 (
                     queue_item_id,
@@ -312,8 +420,14 @@ impl Host {
             return Err(Error::InvalidRequest);
         }
         let result = match change {
-            Ok(draft_change) => Value::Bool(self.queue_change_checked(&sid, cid, input, draft_change).await?),
-            Err(draft_edit) => self.queue_edit_checked(&sid, cid, input, draft_edit, start_nonce).await?,
+            Ok(draft_change) => Value::Bool(
+                self.queue_change_checked(&sid, cid, input, draft_change)
+                    .await?,
+            ),
+            Err(draft_edit) => {
+                self.queue_edit_checked(&sid, cid, input, draft_edit, start_nonce)
+                    .await?
+            }
         };
         wire(result)
     }
@@ -386,7 +500,10 @@ mod tests {
         assert_eq!(observed["text"], "before", "{unchanged}");
         assert_eq!(observed["editing"], true);
         assert!(observed.get("editToken").is_none());
-        assert_eq!(winner.request(Queue, cancel).await["value"]["editing"], false);
+        assert_eq!(
+            winner.request(Queue, cancel).await["value"]["editing"],
+            false
+        );
         let reacquired = other.request(Queue, start).await;
         let fresh = &reacquired["value"];
         assert_eq!(fresh["text"], "before", "{reacquired}");
@@ -422,10 +539,16 @@ mod tests {
         assert!(!is_hex64(&"A".repeat(64)));
         assert!(is_hex64(&valid_ver));
         let bound = bind_wire_edit_token("r1:abcdef", 1735600000000);
-        assert_eq!(parse_wire_edit_token(&bound), Ok(("r1:abcdef".to_owned(), 1735600000000)));
+        assert_eq!(
+            parse_wire_edit_token(&bound),
+            Ok(("r1:abcdef".to_owned(), 1735600000000))
+        );
         assert!(parse_wire_edit_token("tok-without-ts").is_err());
         assert!(parse_wire_edit_token("tok.notanumber").is_err());
-        assert_ne!(stored_queue_token("first", ScopeId(1), "same"), stored_queue_token("other", ScopeId(1), "same"));
+        assert_ne!(
+            stored_queue_token("first", ScopeId(1), "same"),
+            stored_queue_token("other", ScopeId(1), "same")
+        );
         assert!(valid_request_id("req-1"));
         assert!(!valid_request_id(" req-1"));
         assert!(!valid_request_id("req\n1"));

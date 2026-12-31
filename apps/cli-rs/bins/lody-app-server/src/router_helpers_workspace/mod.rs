@@ -19,14 +19,12 @@ mod views;
 mod tests;
 
 pub(crate) use execute::run_workspace_command;
-pub(crate) use navigation::capture_navigation_frame;
 #[cfg(test)]
 pub(crate) use execute::step_plan;
+pub(crate) use navigation::capture_navigation_frame;
 #[cfg(test)]
 pub(crate) use plan::plan_command;
-pub(crate) use views::{
-    capture_interactions_frame, capture_workspace_view_frame,
-};
+pub(crate) use views::{capture_interactions_frame, capture_workspace_view_frame};
 
 use lody_app_protocol::next::{Message, SessionId, WorkspaceId};
 use lody_app_protocol::workspace_commands::{

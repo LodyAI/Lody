@@ -98,10 +98,7 @@ fn validate_slug(value: &str) -> Result<(), Error> {
 }
 
 fn is_lower_hex_len(raw: &str, expected_len: usize) -> bool {
-    raw.len() == expected_len
-        && raw
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    raw.len() == expected_len && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn validate_hex_len(value: &str, expected_len: usize) -> Result<(), Error> {

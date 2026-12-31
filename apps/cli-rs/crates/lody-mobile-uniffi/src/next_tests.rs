@@ -393,8 +393,7 @@ fn all_canonical_phase_3d_3e_views_round_trip_as_structured_details_through_ffi(
         let reply = snapshot_reply(call.id, single_row_page(1, &row_id, 1, detail), None);
         let page = through_ffi(client.receive(call.id, reply).unwrap());
         assert_eq!(page.items.len(), 1);
-        let Some(MobileNextDetail::Structured { kind, json }) = page.items[0].detail.clone()
-        else {
+        let Some(MobileNextDetail::Structured { kind, json }) = page.items[0].detail.clone() else {
             panic!("expected MobileNextDetail::Structured for {expected_kind}");
         };
         assert_eq!(kind, expected_kind);
@@ -402,7 +401,9 @@ fn all_canonical_phase_3d_3e_views_round_trip_as_structured_details_through_ffi(
         assert_eq!(parsed, expected_json);
         if expected_kind == "interaction" {
             assert_eq!(
-                parsed.get("bindingToken").and_then(serde_json::Value::as_str),
+                parsed
+                    .get("bindingToken")
+                    .and_then(serde_json::Value::as_str),
                 Some("tok-opaque-mac-99")
             );
         }
@@ -541,8 +542,7 @@ fn watch_drives_replace_row_and_closed_notices_for_canonical_views() {
         panic!("expected Replace update after ReplaceRow");
     };
     assert_eq!(replaced.revision, 2);
-    let Some(MobileNextDetail::Structured { kind, json }) = replaced.items[0].detail.clone()
-    else {
+    let Some(MobileNextDetail::Structured { kind, json }) = replaced.items[0].detail.clone() else {
         panic!("expected Structured schedule detail");
     };
     assert_eq!(kind, "schedule");

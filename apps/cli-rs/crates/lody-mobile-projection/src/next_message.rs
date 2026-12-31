@@ -198,7 +198,10 @@ pub fn summarize_session_facts(
         }
         let items = entry_items_slice(entry);
         for item in items {
-            let item_type = item.get("type").or_else(|| item.get("kind")).and_then(Value::as_str);
+            let item_type = item
+                .get("type")
+                .or_else(|| item.get("kind"))
+                .and_then(Value::as_str);
             match item_type {
                 Some("goal") if latest_goal.is_none() => {
                     latest_goal = non_empty_trimmed(item.get("text").or_else(|| item.get("goal")))
@@ -237,8 +240,9 @@ pub fn summarize_session_facts(
             }
         }
         if latest_goal.is_none() {
-            latest_goal = non_empty_trimmed(entry.pointer("/goal/text").or_else(|| entry.get("goal")))
-                .map(ToOwned::to_owned);
+            latest_goal =
+                non_empty_trimmed(entry.pointer("/goal/text").or_else(|| entry.get("goal")))
+                    .map(ToOwned::to_owned);
         }
         if let Some(diffs) = entry
             .get("fileDiffs")
@@ -482,24 +486,21 @@ fn build_turn_summary(
     }
     let status = non_empty_trimmed(entry.get("status").or_else(|| entry.get("outcome")))
         .map(ToOwned::to_owned);
-    let finished = entry.get("finished").and_then(Value::as_bool).unwrap_or(
-        matches!(
+    let finished = entry
+        .get("finished")
+        .and_then(Value::as_bool)
+        .unwrap_or(matches!(
             status.as_deref(),
             Some("finished" | "completed" | "cancelled" | "failed" | "stopped")
-        ),
-    );
+        ));
     let usage = entry.get("usage");
     let input_cfg = entry.get("inputConfig");
     let sender = entry.get("sender");
     TurnSummaryDetail {
         role: role.to_owned(),
         user_turn_id: turn_id.map(ToOwned::to_owned),
-        acp_turn_id: non_empty_trimmed(
-            entry
-                .get("acpTurnId")
-                .or_else(|| entry.get("lodyTurnId")),
-        )
-        .map(ToOwned::to_owned),
+        acp_turn_id: non_empty_trimmed(entry.get("acpTurnId").or_else(|| entry.get("lodyTurnId")))
+            .map(ToOwned::to_owned),
         timestamp_ms: parse_timestamp_ms(
             entry.get("timestampMs").or_else(|| entry.get("timestamp")),
         ),
@@ -825,7 +826,11 @@ fn extract_safe_assets(entry: &Value) -> Value {
     Value::Array(items)
 }
 
-fn extract_safe_subagent_run(entry: &Value, session_id: &str, run_id: &str) -> Result<Value, Error> {
+fn extract_safe_subagent_run(
+    entry: &Value,
+    session_id: &str,
+    run_id: &str,
+) -> Result<Value, Error> {
     entry_items_slice(entry)
         .iter()
         .find(|item| {
@@ -864,7 +869,11 @@ pub fn around_anchor_status(has_target: bool, partial: bool) -> AnchorStatus {
 
 /// Raw byte length to request for a base64-encoded `AssetBytes` range read.
 pub fn range_asset_raw_len(range_bytes: u32) -> usize {
-    (usize::try_from(range_bytes).unwrap_or(1024).saturating_mul(3) / 4).clamp(1, 32 * 1024)
+    (usize::try_from(range_bytes)
+        .unwrap_or(1024)
+        .saturating_mul(3)
+        / 4)
+    .clamp(1, 32 * 1024)
 }
 
 /// Build the internal `assets` list payload for an `AssetBytes` range read.
@@ -878,7 +887,12 @@ pub fn range_asset_list_payload(req: &RangeRead) -> Value {
 }
 
 /// Build the internal `assets` chunk payload for an `AssetBytes` range read.
-pub fn range_asset_chunk_payload(req: &RangeRead, asset_id: &str, index: u64, offset: u64) -> Value {
+pub fn range_asset_chunk_payload(
+    req: &RangeRead,
+    asset_id: &str,
+    index: u64,
+    offset: u64,
+) -> Value {
     json!({
         "action": "chunk",
         "sessionId": req.query.session_id,
@@ -1037,8 +1051,7 @@ pub fn slice_entry_range(
             return Err(Error::BudgetTooSmall);
         }
     } else {
-        let text =
-            extract_field_text(entry, &req.query.id.0, req.query.version, &req.query.field)?;
+        let text = extract_field_text(entry, &req.query.id.0, req.query.version, &req.query.field)?;
         let start = usize::try_from(offset).map_err(|_| Error::InvalidRequest)?;
         if start > text.len() || !text.is_char_boundary(start) {
             return Err(Error::InvalidRequest);
@@ -1808,8 +1821,9 @@ mod tests {
         assert_eq!(detail.file_diff_add, 10);
         assert_eq!(detail.file_diff_del, 2);
 
-        let blocks = extract_field_text(&tool_only, "a-tool", rows[0].version, &FieldTarget::Blocks)
-            .expect("blocks");
+        let blocks =
+            extract_field_text(&tool_only, "a-tool", rows[0].version, &FieldTarget::Blocks)
+                .expect("blocks");
         assert!(blocks.contains("toolCall") && blocks.contains("thought"));
         let output = extract_field_text(
             &tool_only,
@@ -1822,8 +1836,13 @@ mod tests {
         )
         .expect("block output");
         assert_eq!(output, r#""ok""#);
-        let diffs = extract_field_text(&tool_only, "a-tool", rows[0].version, &FieldTarget::FileDiffs)
-            .expect("file diffs");
+        let diffs = extract_field_text(
+            &tool_only,
+            "a-tool",
+            rows[0].version,
+            &FieldTarget::FileDiffs,
+        )
+        .expect("file diffs");
         assert!(diffs.contains("src/lib.rs"));
 
         let facts = summarize_session_facts(
@@ -1875,7 +1894,8 @@ mod tests {
     }
 
     #[test]
-    fn extract_safe_blocks_preserves_display_metadata_without_leaking_host_paths_and_parses_rfc3339() {
+    fn extract_safe_blocks_preserves_display_metadata_without_leaking_host_paths_and_parses_rfc3339()
+     {
         let entry = json!({
             "id": "u-attach",
             "role": "user",
@@ -2114,7 +2134,10 @@ mod tests {
             }
             assert!(block_chunks < 32, "blocks chunking must terminate promptly");
         }
-        assert!(block_chunks >= 2, "bytes=256 must span multiple block slices");
+        assert!(
+            block_chunks >= 2,
+            "bytes=256 must span multiple block slices"
+        );
         let parsed: Vec<Value> = serde_json::from_str(&blocks_raw).expect("valid blocks json");
         assert!(parsed.iter().any(|item| item["id"] == "tc-escape-1"));
     }

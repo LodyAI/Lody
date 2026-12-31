@@ -17,7 +17,8 @@ impl Host {
             .map_err(port)?;
         // Only project the phase. The host reply also contains machine IDs,
         // other workspaces, and the number of turns running across them.
-        let agent = RuntimeAgentPhase::parse_wire(status.state.as_str()).ok_or(Error::Unconfirmed)?;
+        let agent =
+            RuntimeAgentPhase::parse_wire(status.state.as_str()).ok_or(Error::Unconfirmed)?;
         let (access, meta, permissions) = match self.verify().await {
             Ok(()) => {
                 if !status.enabled

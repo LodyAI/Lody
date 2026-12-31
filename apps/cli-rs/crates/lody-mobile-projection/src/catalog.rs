@@ -7,13 +7,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-pub use crate::status_rules::{
-    compare_fractional_indices, fractional_index_key_between, is_pin_order_key,
-};
 use crate::status_rules::{
     Placements, RawTier, StatusViewSessionInput, compare_manual_order, group_by_placeholder,
     placed_input, resolve_placements, sort_pinned_entries, sv_idle, sv_row_activity,
     sv_tier_change_at, sv_unread, sv_woken, with_followers,
+};
+pub use crate::status_rules::{
+    compare_fractional_indices, fractional_index_key_between, is_pin_order_key,
 };
 
 /// A single scanned Flock entry (`key` + optional `value`; `None` means deleted/absent).

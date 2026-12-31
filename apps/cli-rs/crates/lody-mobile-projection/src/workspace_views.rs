@@ -26,11 +26,10 @@ use lody_app_protocol::next::{
 };
 use lody_app_protocol::workspace_commands::{
     AcpCommandSummaryRow, AcpConfigOptionChoiceRow, AcpConfigOptionRow, AcpModelSummary,
-    AcpSessionModeSummary, MAX_ACP_COMMANDS, MAX_ACP_CONFIG_OPTION_CHOICES,
-    MAX_ACP_CONFIG_OPTIONS, MAX_ACP_DESC_BYTES, MAX_ACP_GOAL_ACTIONS, MAX_ACP_LABEL_BYTES,
-    MAX_ACP_MODES, MAX_ACP_MODELS, MAX_ACP_SHORT_BYTES, WORKSPACE_CMD_MAX_BOT_WORK_ITEMS,
-    WORKSPACE_CMD_MAX_GROUP_PROJECTS, WORKSPACE_CMD_MAX_ID_BYTES, WORKSPACE_CMD_MAX_LABEL_BYTES,
-    is_sensitive_acp_config_key,
+    AcpSessionModeSummary, MAX_ACP_COMMANDS, MAX_ACP_CONFIG_OPTION_CHOICES, MAX_ACP_CONFIG_OPTIONS,
+    MAX_ACP_DESC_BYTES, MAX_ACP_GOAL_ACTIONS, MAX_ACP_LABEL_BYTES, MAX_ACP_MODELS, MAX_ACP_MODES,
+    MAX_ACP_SHORT_BYTES, WORKSPACE_CMD_MAX_BOT_WORK_ITEMS, WORKSPACE_CMD_MAX_GROUP_PROJECTS,
+    WORKSPACE_CMD_MAX_ID_BYTES, WORKSPACE_CMD_MAX_LABEL_BYTES, is_sensitive_acp_config_key,
 };
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -568,7 +567,8 @@ fn push_choice_if_valid(
     };
     let name = clean_bounded_text(raw.get("name"), MAX_NAME_CHARS, MAX_ACP_LABEL_BYTES)
         .unwrap_or_else(|| value.clone());
-    let description = clean_bounded_text(raw.get("description"), MAX_DESC_CHARS, MAX_ACP_DESC_BYTES);
+    let description =
+        clean_bounded_text(raw.get("description"), MAX_DESC_CHARS, MAX_ACP_DESC_BYTES);
     let cost = value
         .len()
         .saturating_add(name.len())
@@ -599,7 +599,8 @@ fn project_acp_capability_row(
         .get("cacheVersion")
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
-    let provenance = clean_bounded_text(obj.get("provenance"), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES);
+    let provenance =
+        clean_bounded_text(obj.get("provenance"), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES);
     let source_version = clean_bounded_text(
         obj.get("sourceVersion"),
         MAX_NAME_CHARS,
@@ -624,7 +625,8 @@ fn project_acp_capability_row(
                 if out.len() >= MAX_ACP_GOAL_ACTIONS {
                     break;
                 }
-                let Some(action) = clean_bounded_text(Some(item), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)
+                let Some(action) =
+                    clean_bounded_text(Some(item), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)
                 else {
                     continue;
                 };
@@ -654,8 +656,11 @@ fn project_acp_capability_row(
             let name =
                 clean_bounded_text(mode_obj.get("name"), MAX_NAME_CHARS, MAX_ACP_LABEL_BYTES)
                     .unwrap_or_else(|| mode_id.clone());
-            let description =
-                clean_bounded_text(mode_obj.get("description"), MAX_DESC_CHARS, MAX_ACP_DESC_BYTES);
+            let description = clean_bounded_text(
+                mode_obj.get("description"),
+                MAX_DESC_CHARS,
+                MAX_ACP_DESC_BYTES,
+            );
             let cost = mode_id
                 .len()
                 .saturating_add(name.len())
@@ -723,25 +728,26 @@ fn project_acp_capability_row(
             let Some(opt_obj) = raw_opt.as_object() else {
                 continue;
             };
-            let Some(opt_id) =
-                clean_bounded_text(opt_obj.get("id"), MAX_NAME_CHARS, WORKSPACE_CMD_MAX_ID_BYTES)
-            else {
+            let Some(opt_id) = clean_bounded_text(
+                opt_obj.get("id"),
+                MAX_NAME_CHARS,
+                WORKSPACE_CMD_MAX_ID_BYTES,
+            ) else {
                 continue;
             };
             if is_sensitive_acp_config_key(&opt_id) {
                 continue;
             }
-            let category =
-                clean_bounded_text(opt_obj.get("category"), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES);
-            if category
-                .as_deref()
-                .is_some_and(is_sensitive_acp_config_key)
-            {
+            let category = clean_bounded_text(
+                opt_obj.get("category"),
+                MAX_SHORT_CHARS,
+                MAX_ACP_SHORT_BYTES,
+            );
+            if category.as_deref().is_some_and(is_sensitive_acp_config_key) {
                 continue;
             }
-            let name =
-                clean_bounded_text(opt_obj.get("name"), MAX_NAME_CHARS, MAX_ACP_LABEL_BYTES)
-                    .unwrap_or_else(|| opt_id.clone());
+            let name = clean_bounded_text(opt_obj.get("name"), MAX_NAME_CHARS, MAX_ACP_LABEL_BYTES)
+                .unwrap_or_else(|| opt_id.clone());
             let current_value = clean_scalar_text(
                 opt_obj.get("currentValue"),
                 MAX_SHORT_CHARS,
@@ -805,8 +811,11 @@ fn project_acp_capability_row(
             else {
                 continue;
             };
-            let description =
-                clean_bounded_text(cmd_obj.get("description"), MAX_DESC_CHARS, MAX_ACP_DESC_BYTES);
+            let description = clean_bounded_text(
+                cmd_obj.get("description"),
+                MAX_DESC_CHARS,
+                MAX_ACP_DESC_BYTES,
+            );
             let cost = name
                 .len()
                 .saturating_add(estimate_opt_bytes(description.as_deref()))
@@ -852,9 +861,21 @@ fn project_rate_limit_row(
 ) -> Option<MachineFlockRow> {
     let (id, agent_config_id, cli_type, limit_id) = match key.len() {
         3 => {
-            let cli = clean_bounded_text(key.get(1).map(|s| Value::String(s.clone())).as_ref(), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)?;
-            let lim = clean_bounded_text(key.get(2).map(|s| Value::String(s.clone())).as_ref(), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)?;
-            let row_id = format!("{}::{}", encode_key_component(&cli), encode_key_component(&lim));
+            let cli = clean_bounded_text(
+                key.get(1).map(|s| Value::String(s.clone())).as_ref(),
+                MAX_SHORT_CHARS,
+                MAX_ACP_SHORT_BYTES,
+            )?;
+            let lim = clean_bounded_text(
+                key.get(2).map(|s| Value::String(s.clone())).as_ref(),
+                MAX_SHORT_CHARS,
+                MAX_ACP_SHORT_BYTES,
+            )?;
+            let row_id = format!(
+                "{}::{}",
+                encode_key_component(&cli),
+                encode_key_component(&lim)
+            );
             if row_id.len() > WORKSPACE_CMD_MAX_ID_BYTES {
                 return None;
             }
@@ -862,8 +883,16 @@ fn project_rate_limit_row(
         }
         4 => {
             let cfg = key.get(1).and_then(|s| clean_id(s))?;
-            let cli = clean_bounded_text(key.get(2).map(|s| Value::String(s.clone())).as_ref(), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)?;
-            let lim = clean_bounded_text(key.get(3).map(|s| Value::String(s.clone())).as_ref(), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)?;
+            let cli = clean_bounded_text(
+                key.get(2).map(|s| Value::String(s.clone())).as_ref(),
+                MAX_SHORT_CHARS,
+                MAX_ACP_SHORT_BYTES,
+            )?;
+            let lim = clean_bounded_text(
+                key.get(3).map(|s| Value::String(s.clone())).as_ref(),
+                MAX_SHORT_CHARS,
+                MAX_ACP_SHORT_BYTES,
+            )?;
             let row_id = format!(
                 "provider::{}::{}::{}",
                 encode_key_component(&cfg),
@@ -924,7 +953,10 @@ fn project_rate_limit_row(
         .get("resetAtMs")
         .or_else(|| obj.get("resetsAtMs"))
         .and_then(Value::as_u64)
-        .or_else(|| obj.get("resetsAtEpochSeconds").and_then(epoch_seconds_to_ms))
+        .or_else(|| {
+            obj.get("resetsAtEpochSeconds")
+                .and_then(epoch_seconds_to_ms)
+        })
         .or(exhausted_reset_ms)
         .or(latest_reset_ms);
     let updated_at_ms = parse_u64(

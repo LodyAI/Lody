@@ -523,12 +523,7 @@ impl LoroSessionRunner {
                 }
 
                 let prompt_blocks = match self
-                    .resolve_steer_prompt_blocks(
-                        &resolved_ws,
-                        session_id,
-                        Some(&meta_info),
-                        &turn,
-                    )
+                    .resolve_steer_prompt_blocks(&resolved_ws, session_id, Some(&meta_info), &turn)
                     .await
                 {
                     Ok(blocks) => blocks,

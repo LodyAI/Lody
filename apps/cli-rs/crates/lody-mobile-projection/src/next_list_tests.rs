@@ -508,12 +508,11 @@ fn catalog_caches_narrows_and_advances_revisions_with_clipped_labels() -> Result
             .map(|(m, _, _)| m.id.0)
             .collect())
     };
-    let q = |catalog: &mut Catalog,
-             f: &SessionFilter|
-     -> Result<(u64, usize, Vec<String>), Error> {
-        let (v, n) = catalog.select(f.clone(), SessionSort::Updated, SessionGroup::None)?;
-        Ok((v.revision, n, ids(v)?))
-    };
+    let q =
+        |catalog: &mut Catalog, f: &SessionFilter| -> Result<(u64, usize, Vec<String>), Error> {
+            let (v, n) = catalog.select(f.clone(), SessionSort::Updated, SessionGroup::None)?;
+            Ok((v.revision, n, ids(v)?))
+        };
 
     let long_title = format!("{} tail-needle", "x".repeat(MAX_TITLE_BYTES + 20));
     let long_pid = "p".repeat(MAX_PROJECT_BYTES + 16);
@@ -626,8 +625,8 @@ fn catalog_caches_narrows_and_advances_revisions_with_clipped_labels() -> Result
 }
 
 #[test]
-fn pin_stays_within_groups_and_unread_respects_quiet_turns_and_read_receipts()
--> Result<(), Error> {
+fn pin_stays_within_groups_and_unread_respects_quiet_turns_and_read_receipts() -> Result<(), Error>
+{
     let flags = |msg: &Message| match msg.detail {
         Some(RowDetail::Session {
             is_pinned, unread, ..
@@ -802,8 +801,7 @@ fn badge_tracks_top_level_and_physical_children_without_double_counting() -> Res
     s2_wait_read.insert("lastReadAt".into(), json!(1_000));
     let mut quiet = session_meta("Quiet", Some("alpha"), "idle", 3_000, 100, false);
     quiet.insert("unreadMessageAt".into(), Value::Null);
-    let mut closed_top_unread =
-        session_meta("ClosedTop", Some("alpha"), "idle", 3_500, 100, false);
+    let mut closed_top_unread = session_meta("ClosedTop", Some("alpha"), "idle", 3_500, 100, false);
     closed_top_unread.remove("unreadMessageAt");
     closed_top_unread.insert("isTabClosed".into(), json!(true));
     let mut archived_wait = session_meta(
@@ -1039,8 +1037,7 @@ fn facet_index_bounds_narrow_scans_and_tracks_cross_page_mutations() -> Result<(
             .filter_map(|(id, m)| row(id, m, &expected_filter))
             .collect();
         expected.sort_by(|a, b| order(a, b, SessionSort::Updated, SessionGroup::None));
-        let (view, examined) =
-            catalog.select(filter, SessionSort::Updated, SessionGroup::None)?;
+        let (view, examined) = catalog.select(filter, SessionSort::Updated, SessionGroup::None)?;
         assert!(
             examined <= max_examined,
             "examined {examined} exceeded bound {max_examined}"
@@ -1406,8 +1403,7 @@ fn visible_history_allows_explicit_loro_as_read_only_and_keeps_visible_roost_onl
     let roost = base_meta();
     assert!(visible("s-1", &roost, "local:owner", "m-1"));
     assert!(visible_history("s-1", &roost, "local:owner", "m-1"));
-    let Some(RowDetail::Session { read_only, .. }) =
-        header("s-1", &roost).and_then(|m| m.detail)
+    let Some(RowDetail::Session { read_only, .. }) = header("s-1", &roost).and_then(|m| m.detail)
     else {
         panic!("expected roost session detail");
     };
@@ -1417,8 +1413,7 @@ fn visible_history_allows_explicit_loro_as_read_only_and_keeps_visible_roost_onl
     loro.insert("historyBackend".into(), json!("loro"));
     assert!(!visible("s-1", &loro, "local:owner", "m-1"));
     assert!(visible_history("s-1", &loro, "local:owner", "m-1"));
-    let Some(RowDetail::Session { read_only, .. }) =
-        header("s-1", &loro).and_then(|m| m.detail)
+    let Some(RowDetail::Session { read_only, .. }) = header("s-1", &loro).and_then(|m| m.detail)
     else {
         panic!("expected loro session detail");
     };
@@ -1779,7 +1774,9 @@ fn unread_parses_rfc3339_timestamps_suppresses_attached_logical_children_and_ret
     assert_eq!(catalog.badge(), (0, 0));
     assert_eq!(catalog.children_len(), 1);
     assert_eq!(
-        catalog.child("c-logic").map(|c| (c.kind, c.parent_id.as_str())),
+        catalog
+            .child("c-logic")
+            .map(|c| (c.kind, c.parent_id.as_str())),
         Some((ChildKind::Logical, "s-rfc"))
     );
     assert_eq!(catalog.iter_children().count(), 1);

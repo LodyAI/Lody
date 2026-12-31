@@ -7,7 +7,7 @@ use tokio::sync::broadcast;
 
 #[test]
 fn removed_next_actions_stay_off_control_lane_and_canonical_controls_use_it() {
-    use lody_app_protocol::next::Error as NextError;
+    use lody_app_protocol::next::{CONTROL_BYTES, Error as NextError};
 
     let mut params = json!({"command":{
         "domain":"extended","namespace":"desktopWorkspace",
@@ -787,7 +787,10 @@ fn canonical_ui_control_lane_and_arrival_registry_prevent_overtake() {
     assert!(subs.mark_watch_closed(10));
     assert!(open_tok.is_cancelled());
     let late_open = subs.register_open(10);
-    assert!(late_open.is_cancelled(), "closed tombstone must block late open");
+    assert!(
+        late_open.is_cancelled(),
+        "closed tombstone must block late open"
+    );
 
     let read_tok = subs.register_read(11);
     assert!(!read_tok.is_cancelled());

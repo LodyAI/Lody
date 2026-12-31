@@ -74,10 +74,7 @@ pub fn advance_receipt(current: Receipt, candidate: Receipt) -> Receipt {
     }
     match (current, candidate) {
         (Receipt::Unknown, _)
-        | (
-            Receipt::Accepted,
-            Receipt::SavedInOrder | Receipt::Taken | Receipt::Rejected,
-        )
+        | (Receipt::Accepted, Receipt::SavedInOrder | Receipt::Taken | Receipt::Rejected)
         | (Receipt::SavedInOrder, Receipt::Taken) => candidate,
         _ => current,
     }

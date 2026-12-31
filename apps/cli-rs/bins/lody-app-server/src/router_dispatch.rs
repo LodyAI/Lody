@@ -24,14 +24,14 @@ use lody_app_protocol::commands::{
     InteractionRespondParams, QueueEditParams, QueueMoveParams, QueuePromoteParams,
     QueueWithdrawParams,
 };
+use lody_app_protocol::next::DesktopNextAction;
 #[cfg(feature = "desktop-next")]
 use lody_app_protocol::next::{
-    AttachCapabilities, AttachmentCancelParams, AttachmentCancelResult, CallCancelParams,
-    CallCancelResult, Error as NextError, InputKey, Read as NextRead, StopTurn, Submit,
-    Watch as NextWatch, WatchCloseParams, WatchCloseResult, WatchId, WorkspaceAttachParams,
-    WorkspaceAttachResult, WorkspaceDetachParams, WorkspaceDetachResult,
+    AttachCapabilities, AttachmentCancelParams, AttachmentCancelResult, CONTROL_BYTES,
+    CallCancelParams, CallCancelResult, Error as NextError, InputKey, Read as NextRead, StopTurn,
+    Submit, Watch as NextWatch, WatchCloseParams, WatchCloseResult, WatchId, WorkspaceAttachParams,
+    WorkspaceAttachResult, WorkspaceDetachParams, WorkspaceDetachResult, check_size,
 };
-use lody_app_protocol::next::{CONTROL_BYTES, DesktopNextAction, check_size};
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientExecuteParams, ClientExecuteResult, ClientRole,
     DaemonDebugSnapshot, DaemonDebugSnapshotParams, DaemonStartParams, DaemonStopParams,
@@ -62,16 +62,15 @@ use lody_app_protocol::{
     METHOD_QUEUE_PROMOTE, METHOD_QUEUE_WITHDRAW, METHOD_SCHEDULE_RUN, METHOD_SCHEDULE_SAVE,
     METHOD_SESSION_ACKNOWLEDGE_FAILURE, METHOD_SESSION_BATCH, METHOD_SESSION_CREATE,
     METHOD_SESSION_CREATE_TAB, METHOD_SESSION_DELETE, METHOD_SESSION_EDIT_AND_RESEND,
-    METHOD_SESSION_FORK, METHOD_SESSION_GOAL, METHOD_SESSION_MARK_READ,
-    METHOD_SESSION_MARK_UNREAD, METHOD_SESSION_NEW_CHILD, METHOD_SESSION_RENAME,
-    METHOD_SESSION_RETRY_SYNC, METHOD_SESSION_SET_ARCHIVED,
-    METHOD_SESSION_SET_COLLABORATION_STOPPED, METHOD_SESSION_SET_PARENT, METHOD_SESSION_SET_PINNED,
-    METHOD_SESSION_SET_STATUS, METHOD_SESSION_SET_TAB_CLOSED, METHOD_SESSION_SUGGEST_TITLE,
-    METHOD_SESSION_TERMINATE, METHOD_SESSION_UNDO_STATUS, METHOD_SETTINGS_CHANGE,
-    METHOD_SHARE_INTAKE, METHOD_SHARE_PUBLISH, METHOD_SURFACE_UPDATE, METHOD_TURN_STOP,
-    METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE, METHOD_WORKSPACE_ATTACH,
-    METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DETACH, METHOD_WORKSPACE_RECONNECT,
-    METHOD_WORKSPACE_SELECT, is_canonical_ui_control_method,
+    METHOD_SESSION_FORK, METHOD_SESSION_GOAL, METHOD_SESSION_MARK_READ, METHOD_SESSION_MARK_UNREAD,
+    METHOD_SESSION_NEW_CHILD, METHOD_SESSION_RENAME, METHOD_SESSION_RETRY_SYNC,
+    METHOD_SESSION_SET_ARCHIVED, METHOD_SESSION_SET_COLLABORATION_STOPPED,
+    METHOD_SESSION_SET_PARENT, METHOD_SESSION_SET_PINNED, METHOD_SESSION_SET_STATUS,
+    METHOD_SESSION_SET_TAB_CLOSED, METHOD_SESSION_SUGGEST_TITLE, METHOD_SESSION_TERMINATE,
+    METHOD_SESSION_UNDO_STATUS, METHOD_SETTINGS_CHANGE, METHOD_SHARE_INTAKE, METHOD_SHARE_PUBLISH,
+    METHOD_SURFACE_UPDATE, METHOD_TURN_STOP, METHOD_VIEW_READ, METHOD_VIEW_WATCH,
+    METHOD_WATCH_CLOSE, METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DETACH,
+    METHOD_WORKSPACE_RECONNECT, METHOD_WORKSPACE_SELECT, is_canonical_ui_control_method,
 };
 use lody_client::desktop_workspace::{
     DESKTOP_WORKSPACE_NAMESPACE, DesktopEventSink, DesktopWindow,
@@ -202,7 +201,8 @@ pub(crate) struct ConnectionSubscriptions {
     #[cfg(feature = "desktop-next")]
     pub(crate) cloud_scopes: crate::router_helpers::cloud_attach::CloudScopeRegistry,
     #[cfg(feature = "desktop-next")]
-    pub(crate) surface: parking_lot::Mutex<crate::router_helpers::ext_commands::SurfaceVisibilityState>,
+    pub(crate) surface:
+        parking_lot::Mutex<crate::router_helpers::ext_commands::SurfaceVisibilityState>,
     #[cfg(feature = "desktop-next")]
     pub(crate) lifecycle_user: std::sync::OnceLock<Arc<()>>,
     desktop_window: std::sync::OnceLock<Option<Arc<DesktopWindow>>>,
@@ -1327,12 +1327,9 @@ impl ReadySessionContext {
                     return;
                 };
                 let read_cancel = next_cancel.unwrap_or_default();
-                if let Some(cloud_res) = crate::router_helpers::cloud_attach::try_read_cloud(
-                    self,
-                    &parsed,
-                    &read_cancel,
-                )
-                .await
+                if let Some(cloud_res) =
+                    crate::router_helpers::cloud_attach::try_read_cloud(self, &parsed, &read_cancel)
+                        .await
                 {
                     self.subscriptions.finish_read(num_id);
                     match cloud_res {
@@ -1677,11 +1674,13 @@ impl ReadySessionContext {
                 } else {
                     WirePriority::P1
                 };
-                match Box::pin(crate::router_helpers::session_commands::run_session_command(
-                    &self.subscriptions.next,
-                    call.method,
-                    params,
-                ))
+                match Box::pin(
+                    crate::router_helpers::session_commands::run_session_command(
+                        &self.subscriptions.next,
+                        call.method,
+                        params,
+                    ),
+                )
                 .await
                 {
                     Ok(res) => self.send_next_ok(&call, priority, &res),

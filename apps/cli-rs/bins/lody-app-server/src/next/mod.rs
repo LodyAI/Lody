@@ -88,8 +88,8 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use self::source::{Cursors, HistoryBackend};
 pub(crate) use self::source::ListRegistry;
+use self::source::{Cursors, HistoryBackend};
 use crate::router::AppServerState;
 use crate::router_helpers::next_wire::{parse, port, wire};
 use crate::router_helpers::{
@@ -181,7 +181,10 @@ impl Owner {
             };
         };
         validate_workspace_id(ws)?;
-        let machine = server.agent_subsystem.active_machine_id().ok_or(Error::Busy)?;
+        let machine = server
+            .agent_subsystem
+            .active_machine_id()
+            .ok_or(Error::Busy)?;
         let (dir, ws_cloned, machine_cloned) =
             (server.data_dir.clone(), ws.clone(), machine.clone());
         let user = tokio::task::spawn_blocking(move || {
@@ -189,7 +192,14 @@ impl Owner {
         })
         .await
         .map_err(|_| Error::Unconfirmed)??;
-        Ok((Self { ws: ws.clone(), user, machine: MachineId(machine) }, true))
+        Ok((
+            Self {
+                ws: ws.clone(),
+                user,
+                machine: MachineId(machine),
+            },
+            true,
+        ))
     }
 }
 
@@ -224,7 +234,8 @@ pub(crate) struct Host {
 
 impl Connection {
     pub(crate) fn remove_watch(&self, id: u32) -> bool {
-        self.current_host().is_some_and(|h| h.watches.lock().remove(&id).is_some())
+        self.current_host()
+            .is_some_and(|h| h.watches.lock().remove(&id).is_some())
     }
     pub(crate) fn current_host(&self) -> Option<Arc<Host>> {
         self.host.lock().clone()
@@ -264,7 +275,10 @@ impl Connection {
         }
         let (owner, explicit_workspace) =
             Owner::resolve_for_workspace(server, requested_ws, server.desktop_next_allowed).await?;
-        window.execute("available", json!({"workspaceId": owner.ws})).await.map_err(port)?;
+        window
+            .execute("available", json!({"workspaceId": owner.ws}))
+            .await
+            .map_err(port)?;
         let meta = window.next_meta(&owner.ws).await.map_err(port)?;
         let lists = server.next_lists.acquire(&owner, &meta);
         let host = Arc::new(Host {
@@ -288,7 +302,10 @@ impl Connection {
             provider_auth: provider::Auth::default(),
             list_index: Mutex::new(Some(Arc::clone(&lists))),
         });
-        if !lists.register(&host) { host.revoke(); return Err(Error::Unauthorized); }
+        if !lists.register(&host) {
+            host.revoke();
+            return Err(Error::Unauthorized);
+        }
         host.verify().await?;
         let mut slot = self.host.lock();
         if let Some(existing) = slot.as_ref() {
@@ -308,8 +325,21 @@ impl Connection {
         params: WorkspaceAttachParams,
     ) -> Result<AttachedScope, Error> {
         params.validate()?;
-        let h = self.attach_host(server, window, canonical_sink, connection_id, params.workspace_id.as_ref()).await?;
-        Ok(AttachedScope { scope_id: h.scope, workspace_id: h.owner.ws.clone(), machine_id: h.owner.machine.clone(), user_id: h.owner.user.clone() })
+        let h = self
+            .attach_host(
+                server,
+                window,
+                canonical_sink,
+                connection_id,
+                params.workspace_id.as_ref(),
+            )
+            .await?;
+        Ok(AttachedScope {
+            scope_id: h.scope,
+            workspace_id: h.owner.ws.clone(),
+            machine_id: h.owner.machine.clone(),
+            user_id: h.owner.user.clone(),
+        })
     }
     pub(crate) fn detach_canonical(&self, scope_id: ScopeId) -> Result<bool, Error> {
         let removed = {
@@ -320,22 +350,38 @@ impl Connection {
                 Some(_) => slot.take(),
             }
         };
-        if let Some(host) = removed { Self::teardown_host(host); }
+        if let Some(host) = removed {
+            Self::teardown_host(host);
+        }
         Ok(true)
     }
     pub(crate) fn ack_canonical(&self, ack: Ack) -> Result<(), Error> {
-        self.require_host()?.control(ack.watch_id, watch::Control::Ack(ack))
+        self.require_host()?
+            .control(ack.watch_id, watch::Control::Ack(ack))
     }
-    pub(crate) async fn watch_canonical(&self, id: WatchId, watch: Watch, cancel: CancellationToken) -> Result<(Snapshot, oneshot::Sender<()>), Error> {
+    pub(crate) async fn watch_canonical(
+        &self,
+        id: WatchId,
+        watch: Watch,
+        cancel: CancellationToken,
+    ) -> Result<(Snapshot, oneshot::Sender<()>), Error> {
         let host = self.require_host()?;
         host.start_canonical(id, watch, cancel).await
     }
-    pub(crate) async fn read_canonical(&self, id: u32, read: Read, read_cancel: CancellationToken) -> Result<(Value, Option<oneshot::Sender<()>>), Error> {
+    pub(crate) async fn read_canonical(
+        &self,
+        id: u32,
+        read: Read,
+        read_cancel: CancellationToken,
+    ) -> Result<(Value, Option<oneshot::Sender<()>>), Error> {
         let host = self.require_host()?;
         let run = async {
             host.verify().await?;
             match read {
-                Read::Refresh(req) => host.refresh_canonical(id, req).await.and_then(|(r, g)| Ok((wire(r)?, Some(g)))),
+                Read::Refresh(req) => host
+                    .refresh_canonical(id, req)
+                    .await
+                    .and_then(|(r, g)| Ok((wire(r)?, Some(g)))),
                 other => host.read_non_refresh(id, other).await.map(|v| (v, None)),
             }
         };
@@ -346,17 +392,35 @@ impl Connection {
             res = tokio::time::timeout(DEADLINE, run) => res.unwrap_or(Err(Error::Unconfirmed)),
         }
     }
-    pub(crate) async fn submit_canonical(&self, submit: Submit) -> Result<ScopedResult<InputKey, Receipt>, Error> {
+    pub(crate) async fn submit_canonical(
+        &self,
+        submit: Submit,
+    ) -> Result<ScopedResult<InputKey, Receipt>, Error> {
         let host = self.require_host()?;
         let (key, result) = host.exec_submit(submit).await?;
-        Ok(ScopedResult { scope_id: host.scope, key, result })
+        Ok(ScopedResult {
+            scope_id: host.scope,
+            key,
+            result,
+        })
     }
-    pub(crate) async fn stop_canonical(&self, stop: StopTurn) -> Result<ScopedResult<StopTurn, StopOutcome>, Error> {
+    pub(crate) async fn stop_canonical(
+        &self,
+        stop: StopTurn,
+    ) -> Result<ScopedResult<StopTurn, StopOutcome>, Error> {
         let host = self.require_host()?;
         let result = host.stop_turn(&stop).await?;
-        Ok(ScopedResult { scope_id: host.scope, key: stop, result })
+        Ok(ScopedResult {
+            scope_id: host.scope,
+            key: stop,
+            result,
+        })
     }
-    pub(crate) async fn attachments_canonical(&self, ws: &WorkspaceId, data: Value) -> Result<Value, Error> {
+    pub(crate) async fn attachments_canonical(
+        &self,
+        ws: &WorkspaceId,
+        data: Value,
+    ) -> Result<Value, Error> {
         let host = self.current_host().ok_or(Error::Unauthorized)?;
         if host.owner.ws != *ws {
             return Err(Error::Unauthorized);
@@ -367,8 +431,12 @@ impl Connection {
 }
 
 impl Host {
-    pub(crate) fn window(&self) -> &Arc<DesktopWindow> { &self.window }
-    pub(crate) fn list_index(&self) -> Option<Arc<source::ListIndex>> { self.list_index.lock().clone() }
+    pub(crate) fn window(&self) -> &Arc<DesktopWindow> {
+        &self.window
+    }
+    pub(crate) fn list_index(&self) -> Option<Arc<source::ListIndex>> {
+        self.list_index.lock().clone()
+    }
     pub(super) fn notify_canonical(&self, notice: Notice) {
         (self.canonical_sink)(notice);
     }
@@ -417,7 +485,10 @@ impl Host {
         .await
         .map(|(owner, _)| owner);
         if resolved.is_ok() && self.explicit_workspace {
-            self.window.execute("available", json!({"workspaceId": self.owner.ws})).await.map_err(port)?;
+            self.window
+                .execute("available", json!({"workspaceId": self.owner.ws}))
+                .await
+                .map_err(port)?;
         }
         if self.cancel.is_cancelled() {
             return Err(Error::Closed);
@@ -535,14 +606,25 @@ impl Host {
                 match query {
                     PointQuery::InputReceipt(key) => {
                         let result = Box::pin(self.input_receipt(&key)).await?;
-                        wire(ScopedResult { scope_id: self.scope, key, result })
+                        wire(ScopedResult {
+                            scope_id: self.scope,
+                            key,
+                            result,
+                        })
                     }
-                    PointQuery::TurnOrder { workspace_id, session_id, left, right } => {
-                        wire(Box::pin(self.turn_order(&workspace_id, &session_id, &left, &right)).await?)
-                    }
-                    PointQuery::SessionFacts { workspace_id, session_id } => {
-                        wire(Box::pin(self.session_facts(&workspace_id, &session_id)).await?)
-                    }
+                    PointQuery::TurnOrder {
+                        workspace_id,
+                        session_id,
+                        left,
+                        right,
+                    } => wire(
+                        Box::pin(self.turn_order(&workspace_id, &session_id, &left, &right))
+                            .await?,
+                    ),
+                    PointQuery::SessionFacts {
+                        workspace_id,
+                        session_id,
+                    } => wire(Box::pin(self.session_facts(&workspace_id, &session_id)).await?),
                 }
             }
             Read::Refresh(_) => Err(Error::InvalidRequest),
@@ -557,78 +639,157 @@ impl Host {
         limit: usize,
         projection: Projection,
     ) -> Result<source::Frame, Error> {
-        let Some(anchor_key) = optional_anchor_key(self.window.next_roost_anchor(ws, sid, target_id).await, port)? else {
+        let Some(anchor_key) = optional_anchor_key(
+            self.window.next_roost_anchor(ws, sid, target_id).await,
+            port,
+        )?
+        else {
             return Ok(source::empty_around_frame(false));
         };
         let older_cap = (limit / 2).saturating_add(1);
         let newer_cap = limit.saturating_sub(older_cap);
-        let older = self.window.next_roost_page(ws, sid, true, Some(&source::inclusive(&anchor_key, true)?), older_cap).await.map_err(port)?;
+        let older = self
+            .window
+            .next_roost_page(
+                ws,
+                sid,
+                true,
+                Some(&source::inclusive(&anchor_key, true)?),
+                older_cap,
+            )
+            .await
+            .map_err(port)?;
         let newer = if newer_cap > 0 {
-            Some(self.window.next_roost_page(ws, sid, false, Some(&anchor_key), newer_cap).await.map_err(port)?)
+            Some(
+                self.window
+                    .next_roost_page(ws, sid, false, Some(&anchor_key), newer_cap)
+                    .await
+                    .map_err(port)?,
+            )
         } else {
             None
         };
         let (merged, after_cont) = merge_around_roost_pages(older, newer)?;
         let mut frame = source::history_with_projection(merged, true, None, projection)?;
-        if let Some(key) = after_cont { source::set_frame_after(&mut frame, key); }
+        if let Some(key) = after_cont {
+            source::set_frame_after(&mut frame, key);
+        }
         Ok(frame)
     }
 
-    pub(super) async fn read_range(&self, id: u32, req: RangeRead) -> Result<Reply<RangeResult>, Error> {
+    pub(super) async fn read_range(
+        &self,
+        id: u32,
+        req: RangeRead,
+    ) -> Result<Reply<RangeResult>, Error> {
         req.validate(CAPS)?;
-        if req.query.workspace_id != self.owner.ws { return Err(Error::Unauthorized); }
-        let RangeStart::Offset(offset) = req.range.start else { return Err(Error::InvalidRequest); };
+        if req.query.workspace_id != self.owner.ws {
+            return Err(Error::Unauthorized);
+        }
+        let RangeStart::Offset(offset) = req.range.start else {
+            return Err(Error::InvalidRequest);
+        };
         if let FieldTarget::AssetBytes { asset_id } = &req.query.field {
             let list = self.assets(range_asset_list_payload(&req)).await?;
             let index = asset_index_from_list(&list, asset_id)?;
-            let chunk = self.assets(range_asset_chunk_payload(&req, asset_id, index, offset)).await?;
+            let chunk = self
+                .assets(range_asset_chunk_payload(&req, asset_id, index, offset))
+                .await?;
             let result = asset_chunk_to_range(self.scope, &req, offset, &chunk);
             result.validate(id, &req.range)?;
             return Ok(Reply { id, result });
         }
-        let (backend, entry) = self.read_blocks_entry(&req.query.session_id, &req.query.id.0, req.query.version).await?;
+        let (backend, entry) = self
+            .read_blocks_entry(&req.query.session_id, &req.query.id.0, req.query.version)
+            .await?;
         let entry = entry.ok_or(Error::Stale)?;
         struct Slice<'a>(&'a Value);
         impl LocalRange for Slice<'_> {
-            fn slice(&self, r: &RangeRead, s: ScopeId) -> Result<RangeResult, Error> { slice_entry_range(s, self.0, r) }
+            fn slice(&self, r: &RangeRead, s: ScopeId) -> Result<RangeResult, Error> {
+                slice_entry_range(s, self.0, r)
+            }
         }
         let reply = lody_app_service::read_range(self, &Slice(&entry), CAPS, id, &req)?;
         self.recheck_blocks_backend(&req.query.session_id, backend)?;
         Ok(reply)
     }
 
-    pub(super) async fn turn_order(&self, ws: &WorkspaceId, sid: &SessionId, left: &TurnId, right: &TurnId) -> Result<TurnOrderResult, Error> {
-        if ws != &self.owner.ws { return Err(Error::Unauthorized); }
+    pub(super) async fn turn_order(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        left: &TurnId,
+        right: &TurnId,
+    ) -> Result<TurnOrderResult, Error> {
+        if ws != &self.owner.ws {
+            return Err(Error::Unauthorized);
+        }
         let backend = source::history_backend(&self.view_session_header(sid)?.1)?;
         let res = if backend == HistoryBackend::Roost {
-            let lk = optional_anchor_key(self.window.next_roost_anchor(ws, sid, &left.0).await, port)?;
-            let rk = optional_anchor_key(self.window.next_roost_anchor(ws, sid, &right.0).await, port)?;
+            let lk =
+                optional_anchor_key(self.window.next_roost_anchor(ws, sid, &left.0).await, port)?;
+            let rk =
+                optional_anchor_key(self.window.next_roost_anchor(ws, sid, &right.0).await, port)?;
             compare_roost_keys(lk.as_deref(), rk.as_deref())
         } else {
-            TurnOrderResult { ordering: TurnOrdering::Unknown }
+            TurnOrderResult {
+                ordering: TurnOrdering::Unknown,
+            }
         };
         self.verify().await?;
         source::validate_history_backend(&self.view_session_header(sid)?.1, backend)?;
         Ok(res)
     }
 
-    pub(super) async fn session_facts(&self, ws: &WorkspaceId, sid: &SessionId) -> Result<SessionFactsResult, Error> {
+    pub(super) async fn session_facts(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+    ) -> Result<SessionFactsResult, Error> {
         const SCAN_LIMIT: usize = 128;
-        if ws != &self.owner.ws { return Err(Error::Unauthorized); }
+        if ws != &self.owner.ws {
+            return Err(Error::Unauthorized);
+        }
         let backend = source::history_backend(&self.view_session_header(sid)?.1)?;
         let (entries, newest_first, limited) = match backend {
             HistoryBackend::Roost => {
-                let p = self.window.next_roost_page(ws, sid, true, None, SCAN_LIMIT).await.map_err(port)?;
-                (p.entries.into_iter().filter_map(|r| r.entry).collect::<Vec<_>>(), true, p.more || p.partial)
+                let p = self
+                    .window
+                    .next_roost_page(ws, sid, true, None, SCAN_LIMIT)
+                    .await
+                    .map_err(port)?;
+                (
+                    p.entries
+                        .into_iter()
+                        .filter_map(|r| r.entry)
+                        .collect::<Vec<_>>(),
+                    true,
+                    p.more || p.partial,
+                )
             }
             HistoryBackend::Loro => {
-                let w = self.window.next_loro_history_window(ws, sid, loro_facts_request(SCAN_LIMIT)).await.map_err(port)?;
+                let w = self
+                    .window
+                    .next_loro_history_window(ws, sid, loro_facts_request(SCAN_LIMIT))
+                    .await
+                    .map_err(port)?;
                 (w.rows, false, w.start > 0 || w.truncated)
             }
         };
         self.verify().await?;
         source::validate_history_backend(&self.view_session_header(sid)?.1, backend)?;
-        Ok(summarize_session_facts(sid, &entries, newest_first, Sync::Local, if limited { Coverage::Limited } else { Coverage::Complete }, limited.then(|| "bounded_scan".to_owned())))
+        Ok(summarize_session_facts(
+            sid,
+            &entries,
+            newest_first,
+            Sync::Local,
+            if limited {
+                Coverage::Limited
+            } else {
+                Coverage::Complete
+            },
+            limited.then(|| "bounded_scan".to_owned()),
+        ))
     }
 
     pub(crate) async fn dispatch_session_domain(
@@ -639,7 +800,13 @@ impl Host {
         use crate::router_helpers::session_commands::SessionDomain;
         match domain {
             SessionDomain::CheckSession => {
-                let sid: SessionId = serde_json::from_value(payload.get("sessionId").cloned().ok_or(Error::InvalidRequest)?).map_err(|_| Error::InvalidRequest)?;
+                let sid: SessionId = serde_json::from_value(
+                    payload
+                        .get("sessionId")
+                        .cloned()
+                        .ok_or(Error::InvalidRequest)?,
+                )
+                .map_err(|_| Error::InvalidRequest)?;
                 self.session(&sid).map(|_| Value::Null)
             }
             SessionDomain::Rewrite => Box::pin(self.rewrite(payload)).await,
@@ -649,7 +816,9 @@ impl Host {
             SessionDomain::Manage => self.manage(payload).await,
         }
     }
-    pub(crate) async fn dispatch_doc(self: &Arc<Self>, payload: Value) -> Result<Value, Error> { self.doc(payload).await }
+    pub(crate) async fn dispatch_doc(self: &Arc<Self>, payload: Value) -> Result<Value, Error> {
+        self.doc(payload).await
+    }
 }
 
 impl Authority for Host {

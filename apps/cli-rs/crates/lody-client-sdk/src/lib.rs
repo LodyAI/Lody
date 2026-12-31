@@ -1254,16 +1254,11 @@ mod tests {
 
     #[test]
     fn connection_control_range_replace_row_closed_and_unchanged_refresh() -> Result<(), Error> {
-        use lody_app_protocol::next::{
-            FieldTarget, RangeQuery, RangeStart, RangeWindow,
-        };
+        use lody_app_protocol::next::{FieldTarget, RangeQuery, RangeStart, RangeWindow};
 
         let conn = Connection::new(CAPS);
-        let (mut view, call) = conn.observe_replace(
-            SCOPE,
-            WatchId(9),
-            make_watch(2, 1_024, 1_024, false),
-        )?;
+        let (mut view, call) =
+            conn.observe_replace(SCOPE, WatchId(9), make_watch(2, 1_024, 1_024, false))?;
         assert_eq!(
             match &call.request {
                 Request::Watch(w) => w.replace,

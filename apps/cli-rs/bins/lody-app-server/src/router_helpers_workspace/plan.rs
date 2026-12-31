@@ -2,19 +2,16 @@
 
 //! Validation and planning for canonical §3.5 workspace mutation commands.
 
-use super::{
-    CommandContext, CommandMeta, CommandPlan, MAX_MANAGE_BATCH_CHUNK, WorkspaceDomain,
-};
+use super::{CommandContext, CommandMeta, CommandPlan, MAX_MANAGE_BATCH_CHUNK, WorkspaceDomain};
 use lody_app_protocol::next::{Error as NextError, MachineId, SessionId, WorkspaceId};
 use lody_app_protocol::workspace_commands::{
     AgentDeleteParams, AgentRenameParams, AgentSelectSessionModelParams, AutomationCancelParams,
     AutomationConfigureParams, CatalogCreateParams, CatalogDeleteParams, CatalogEntityKind,
     CatalogUpdateParams, ProjectAddParams, ProjectArchiveParams, ProjectEnableParams,
     ProjectRemoveParams, ProjectStopParams, ProviderAuthenticateParams, ProviderInstallParams,
-    ProviderProbeParams, ScheduleRunParams, ScheduleSaveParams, SessionBatchOp,
-    SessionBatchParams, SessionCreateParams, SessionCreateTabParams, SessionDeleteParams,
-    SessionNewChildParams, SessionRenameParams, SessionSetArchivedParams, SessionSetPinnedParams,
-    SettingsChangeParams,
+    ProviderProbeParams, ScheduleRunParams, ScheduleSaveParams, SessionBatchOp, SessionBatchParams,
+    SessionCreateParams, SessionCreateTabParams, SessionDeleteParams, SessionNewChildParams,
+    SessionRenameParams, SessionSetArchivedParams, SessionSetPinnedParams, SettingsChangeParams,
 };
 use lody_app_protocol::{
     METHOD_AGENT_DELETE, METHOD_AGENT_RENAME, METHOD_AGENT_SELECT_SESSION_MODEL,

@@ -31,17 +31,16 @@ use lody_app_protocol::session_commands::{
     SessionForkParams, SessionForkResult, SessionForkWarningDto, SessionGoalParams,
     SessionGoalResult, SessionMarkReadParams, SessionMarkReadResult, SessionMarkUnreadParams,
     SessionMarkUnreadResult, SessionRetrySyncParams, SessionSetCollaborationStoppedParams,
-    SessionSetParentParams, SessionSetParentResult, SessionSetStatusParams,
-    SessionSetStatusResult, SessionSetTabClosedParams, SessionSetTabClosedResult,
-    SessionStatusItemOutcome, SessionStatusMutation, SessionSuggestTitleAction,
-    SessionSuggestTitleParams, SessionSuggestTitleResult, SessionTerminateParams,
-    SessionTerminateResult, SessionUndoStatusParams,
+    SessionSetParentParams, SessionSetParentResult, SessionSetStatusParams, SessionSetStatusResult,
+    SessionSetTabClosedParams, SessionSetTabClosedResult, SessionStatusItemOutcome,
+    SessionStatusMutation, SessionSuggestTitleAction, SessionSuggestTitleParams,
+    SessionSuggestTitleResult, SessionTerminateParams, SessionTerminateResult,
+    SessionUndoStatusParams,
 };
 use lody_app_protocol::{
     METHOD_PROPOSAL_DECIDE, METHOD_SESSION_ACKNOWLEDGE_FAILURE, METHOD_SESSION_EDIT_AND_RESEND,
-    METHOD_SESSION_FORK, METHOD_SESSION_GOAL, METHOD_SESSION_MARK_READ,
-    METHOD_SESSION_MARK_UNREAD, METHOD_SESSION_RETRY_SYNC,
-    METHOD_SESSION_SET_COLLABORATION_STOPPED, METHOD_SESSION_SET_PARENT,
+    METHOD_SESSION_FORK, METHOD_SESSION_GOAL, METHOD_SESSION_MARK_READ, METHOD_SESSION_MARK_UNREAD,
+    METHOD_SESSION_RETRY_SYNC, METHOD_SESSION_SET_COLLABORATION_STOPPED, METHOD_SESSION_SET_PARENT,
     METHOD_SESSION_SET_STATUS, METHOD_SESSION_SET_TAB_CLOSED, METHOD_SESSION_SUGGEST_TITLE,
     METHOD_SESSION_TERMINATE, METHOD_SESSION_UNDO_STATUS,
 };
@@ -83,9 +82,7 @@ fn map_fork_error_code(code: Option<&str>) -> NextError {
         Some("TARGET_SESSION_CONFLICT") => NextError::Stale,
         Some("MACHINE_ACCESS_DENIED") => NextError::Unauthorized,
         Some(
-            "SOURCE_PROJECT_NOT_WORKTREE_CAPABLE"
-            | "FORK_UNAVAILABLE"
-            | "SOURCE_TURN_NOT_FORKABLE",
+            "SOURCE_PROJECT_NOT_WORKTREE_CAPABLE" | "FORK_UNAVAILABLE" | "SOURCE_TURN_NOT_FORKABLE",
         ) => NextError::Unsupported,
         Some("SOURCE_SESSION_ARCHIVED" | "SOURCE_WORKTREE_DIRTY" | "SOURCE_HEAD_UNAVAILABLE") => {
             NextError::InvalidRequest

@@ -196,9 +196,7 @@ impl Host {
                 return Err(Error::InvalidRequest);
             }
         }
-        if (input.text.trim().is_empty()
-            && input.attachments.is_empty()
-            && input.quotes.is_empty())
+        if (input.text.trim().is_empty() && input.attachments.is_empty() && input.quotes.is_empty())
             || uuid::Uuid::parse_str(&input.input_id.0)
                 .ok()
                 .is_none_or(|id| id.to_string() != input.input_id.0)
@@ -251,7 +249,10 @@ impl Host {
         .await
         .map_err(|_| Error::Unconfirmed)??;
         loop {
-            let (rev, session) = self.meta.session(&input.target.session_id.0).map_err(port)?;
+            let (rev, session) = self
+                .meta
+                .session(&input.target.session_id.0)
+                .map_err(port)?;
             if session.is_some() {
                 break;
             }
@@ -403,7 +404,9 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::router_helpers::next_commands::{MAX_QUOTES, MAX_QUOTE_ID_BYTES, MAX_QUOTE_TEXT_BYTES};
+    use crate::router_helpers::next_commands::{
+        MAX_QUOTE_ID_BYTES, MAX_QUOTE_TEXT_BYTES, MAX_QUOTES,
+    };
 
     fn quote(id: &str, text: &str) -> Quote {
         Quote {

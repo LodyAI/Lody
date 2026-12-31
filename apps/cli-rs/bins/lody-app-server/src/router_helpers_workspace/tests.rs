@@ -115,8 +115,7 @@ fn plan_command_wires_session_create_tab_to_branch_domain() {
     assert_eq!(payload["sessionId"], "11111111-1111-4111-8111-111111111111");
     assert_eq!(payload["title"], "New Tab");
 
-    let StepAction::Done(out) = step_plan(&mut plan, Some(json!({})), &ctx).expect("step 1")
-    else {
+    let StepAction::Done(out) = step_plan(&mut plan, Some(json!({})), &ctx).expect("step 1") else {
         panic!("expected Done");
     };
     assert_eq!(out["parentSessionId"], "s-1");
@@ -149,7 +148,10 @@ fn parse_target_group_matches_electron_and_nav_group_keys() {
     );
     for bad in ["", "later", "settled", "pinned:", "pinned: bad", "other:x"] {
         assert!(
-            matches!(parse_target_group(Some(bad)), Err(NextError::InvalidRequest)),
+            matches!(
+                parse_target_group(Some(bad)),
+                Err(NextError::InvalidRequest)
+            ),
             "must reject {bad:?}"
         );
     }

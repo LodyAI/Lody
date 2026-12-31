@@ -85,7 +85,16 @@ pub(crate) fn build_canonical_queue_edit(
     connection_id: &str,
     scope: ScopeId,
     params: QueueEditParams,
-) -> Result<(SessionId, String, lody_app_protocol::next::InputId, Option<String>, LocalDraftEdit), Error> {
+) -> Result<
+    (
+        SessionId,
+        String,
+        lody_app_protocol::next::InputId,
+        Option<String>,
+        LocalDraftEdit,
+    ),
+    Error,
+> {
     let sid = params.target.session_id;
     let (nonce_out, edit) = match params.action {
         QueueEditAction::Start { request_id } => {
@@ -266,7 +275,11 @@ pub(crate) fn lookup_binding(
     request_id: &str,
     supplied_token: &str,
 ) -> Option<BindingEntry> {
-    let entry = binding_cache().lock().entries.get(supplied_token).cloned()?;
+    let entry = binding_cache()
+        .lock()
+        .entries
+        .get(supplied_token)
+        .cloned()?;
     let expected = compute_binding_token(
         &entry.connection_id,
         entry.scope_id,
@@ -289,7 +302,10 @@ pub(crate) fn lookup_binding(
 }
 
 pub(crate) fn valid_interaction_id(raw: &str) -> bool {
-    !raw.is_empty() && raw.len() <= MAX_INTERACTION_ID_BYTES && !raw.contains('\0') && raw.trim() == raw
+    !raw.is_empty()
+        && raw.len() <= MAX_INTERACTION_ID_BYTES
+        && !raw.contains('\0')
+        && raw.trim() == raw
 }
 
 pub(crate) fn sanitize_interaction_list(
@@ -519,13 +535,23 @@ pub(crate) const MAX_TOTAL_DRAFT_BYTES: usize = 512 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub(crate) enum DraftResponse {
-    Ok { revision: String, body: String },
+    Ok {
+        revision: String,
+        body: String,
+    },
     #[cfg(test)]
-    Saved { revision: String },
+    Saved {
+        revision: String,
+    },
     #[cfg(test)]
-    Cleared { revision: String },
+    Cleared {
+        revision: String,
+    },
     #[cfg(test)]
-    Conflict { revision: String, body: String },
+    Conflict {
+        revision: String,
+        body: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -934,12 +960,12 @@ pub(crate) fn derive_session_title(create: &CreateSessionParams, text: &str) -> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            match text.lines().map(str::trim).find(|s| !s.is_empty()) {
+        .unwrap_or_else(
+            || match text.lines().map(str::trim).find(|s| !s.is_empty()) {
                 Some(line) => line.chars().take(80).collect(),
                 None => "New session".to_owned(),
-            }
-        })
+            },
+        )
 }
 
 pub(crate) fn run_config_override_json(cfg: &TurnRunConfig) -> Result<Value, Error> {

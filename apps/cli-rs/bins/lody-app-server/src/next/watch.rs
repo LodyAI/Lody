@@ -352,10 +352,12 @@ impl Task<'_> {
         }
         let res = match self.reload().await {
             Ok(_) if self.host.cancel.is_cancelled() => Err(Error::Closed),
-            Ok(meta_rev) => op(&mut self.observation).inspect(|_| meta.reset(meta_rev)).map_err(|e| match e {
-                RefreshError::Failed(e) => e,
-                RefreshError::Invalidated(_) => Error::Unauthorized,
-            }),
+            Ok(meta_rev) => op(&mut self.observation)
+                .inspect(|_| meta.reset(meta_rev))
+                .map_err(|e| match e {
+                    RefreshError::Failed(e) => e,
+                    RefreshError::Invalidated(_) => Error::Unauthorized,
+                }),
             Err(e) => Err(e),
         };
         (!self.host.cancel.is_cancelled()).then_some(res)
@@ -871,7 +873,11 @@ mod tests {
 
         let (overflow, _rx, _cancel, _instance) = make_handle();
         assert_eq!(
-            try_insert_watch(&mut watches, MAX_WATCHES_PER_CONNECTION as u32 + 1, overflow),
+            try_insert_watch(
+                &mut watches,
+                MAX_WATCHES_PER_CONNECTION as u32 + 1,
+                overflow
+            ),
             Err(Error::Busy)
         );
 
@@ -879,7 +885,11 @@ mod tests {
         watches.remove(&1);
         let (replacement, _rx, _cancel, _instance) = make_handle();
         assert_eq!(
-            try_insert_watch(&mut watches, MAX_WATCHES_PER_CONNECTION as u32 + 1, replacement),
+            try_insert_watch(
+                &mut watches,
+                MAX_WATCHES_PER_CONNECTION as u32 + 1,
+                replacement
+            ),
             Ok(())
         );
         assert_eq!(watches.len(), 64);

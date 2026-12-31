@@ -2042,8 +2042,15 @@ async fn next_status_only_reports_the_attached_local_window_and_rechecks_ownersh
         runtime_query("lw_other"),
     )
     .await;
-    assert_eq!(foreign["error"]["code"], error_codes::UNAUTHORIZED, "{foreign}");
-    assert_eq!(foreign["error"]["data"]["code"], "unauthorized", "{foreign}");
+    assert_eq!(
+        foreign["error"]["code"],
+        error_codes::UNAUTHORIZED,
+        "{foreign}"
+    );
+    assert_eq!(
+        foreign["error"]["data"]["code"], "unauthorized",
+        "{foreign}"
+    );
     let forged = rpc(
         &mut ui,
         5,
@@ -2054,7 +2061,11 @@ async fn next_status_only_reports_the_attached_local_window_and_rechecks_ownersh
         }),
     )
     .await;
-    assert_eq!(forged["error"]["code"], error_codes::INVALID_PARAMS, "{forged}");
+    assert_eq!(
+        forged["error"]["code"],
+        error_codes::INVALID_PARAMS,
+        "{forged}"
+    );
     // The full host reply includes machine identity and aggregate turn counts.
     // Even a valid UiClient receives only this local projection.
     state.agent_subsystem.set_test_active_agent_turns(7);
@@ -2086,8 +2097,15 @@ async fn next_status_only_reports_the_attached_local_window_and_rechecks_ownersh
         runtime_query("lw_status"),
     )
     .await;
-    assert_eq!(revoked["error"]["code"], error_codes::UNAUTHORIZED, "{revoked}");
-    assert_eq!(revoked["error"]["data"]["code"], "unauthorized", "{revoked}");
+    assert_eq!(
+        revoked["error"]["code"],
+        error_codes::UNAUTHORIZED,
+        "{revoked}"
+    );
+    assert_eq!(
+        revoked["error"]["data"]["code"], "unauthorized",
+        "{revoked}"
+    );
     let after_revoke = rpc(
         &mut ui,
         8,
@@ -2095,7 +2113,10 @@ async fn next_status_only_reports_the_attached_local_window_and_rechecks_ownersh
         runtime_query("lw_status"),
     )
     .await;
-    assert_eq!(after_revoke["error"]["data"]["code"], "closed", "{after_revoke}");
+    assert_eq!(
+        after_revoke["error"]["data"]["code"], "closed",
+        "{after_revoke}"
+    );
     ui.send_close().await;
     server.shutdown().await;
     state.agent_subsystem.shutdown().await;

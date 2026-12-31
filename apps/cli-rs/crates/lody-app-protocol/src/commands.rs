@@ -773,7 +773,10 @@ mod tests {
         };
         assert_eq!(valid.validate(), Ok(()));
         let wire = serde_json::to_value(&valid).unwrap();
-        assert_eq!(serde_json::from_value::<TurnRunConfig>(wire).unwrap(), valid);
+        assert_eq!(
+            serde_json::from_value::<TurnRunConfig>(wire).unwrap(),
+            valid
+        );
 
         for forbidden_key in ["agentRoleSnapshot", "executablePath", "command", "cwd"] {
             let mut raw = serde_json::to_value(&valid).unwrap();
@@ -888,7 +891,10 @@ mod tests {
         };
         assert_eq!(interact.validate(), Ok(()));
         let mut missing_token = serde_json::to_value(&interact).unwrap();
-        missing_token.as_object_mut().unwrap().remove("bindingToken");
+        missing_token
+            .as_object_mut()
+            .unwrap()
+            .remove("bindingToken");
         assert!(serde_json::from_value::<InteractionRespondParams>(missing_token).is_err());
 
         let create = CreateSessionParams {

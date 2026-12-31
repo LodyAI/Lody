@@ -99,8 +99,8 @@ async fn verify_local_workspace_access(
 #[cfg(feature = "connected")]
 fn unwrap_cloud_reply(reply: Value) -> Result<Value, NextError> {
     if let Some(err_val) = reply.get("error") {
-        let parsed = serde_json::from_value::<NextError>(err_val.clone())
-            .unwrap_or(NextError::Unconfirmed);
+        let parsed =
+            serde_json::from_value::<NextError>(err_val.clone()).unwrap_or(NextError::Unconfirmed);
         return Err(parsed);
     }
     reply.get("value").cloned().ok_or(NextError::Unconfirmed)
@@ -487,8 +487,7 @@ pub(crate) async fn run_cloud_command(
                     json!({ "op": "reconnect", "workspaceId": p.workspace_id.0 }),
                 )
                 .await?;
-                let result =
-                    parse_reconnect_outcome(value.get("result").and_then(Value::as_str))?;
+                let result = parse_reconnect_outcome(value.get("result").and_then(Value::as_str))?;
                 let reason = value
                     .get("reason")
                     .and_then(Value::as_str)
@@ -705,7 +704,10 @@ mod tests {
             },
             &summary,
         );
-        assert_eq!(cmp.relationship, LedgerRelationship::OlderWithoutProvenPrefix);
+        assert_eq!(
+            cmp.relationship,
+            LedgerRelationship::OlderWithoutProvenPrefix
+        );
         assert_eq!(cmp.proven_prefix_position, Some(1));
 
         let mismatch = compare_against_summary(

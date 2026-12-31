@@ -265,8 +265,8 @@ fn read_workspace_id(read: &Read) -> Option<&WorkspaceId> {
 #[cfg(feature = "connected")]
 fn unwrap_cloud_reply(reply: Value) -> Result<Value, NextError> {
     if let Some(err_val) = reply.get("error") {
-        let parsed = serde_json::from_value::<NextError>(err_val.clone())
-            .unwrap_or(NextError::Unconfirmed);
+        let parsed =
+            serde_json::from_value::<NextError>(err_val.clone()).unwrap_or(NextError::Unconfirmed);
         return Err(parsed);
     }
     reply.get("value").cloned().ok_or(NextError::Unconfirmed)
@@ -329,7 +329,10 @@ fn extract_cloud_user_id(reply: &Value) -> Result<lody_ports::UserId, NextError>
 }
 
 #[cfg(any(feature = "connected", test))]
-fn parse_optional_cursor(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<String>, NextError> {
+fn parse_optional_cursor(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, NextError> {
     let value = obj.get(key).ok_or(NextError::Unconfirmed)?;
     match value {
         Value::Null => Ok(None),
@@ -430,7 +433,8 @@ pub(crate) fn project_cloud_history_page(
     if page_val.is_null() {
         return Err(NextError::Unconfirmed);
     }
-    let page: Page = serde_json::from_value(page_val.clone()).map_err(|_| NextError::Unconfirmed)?;
+    let page: Page =
+        serde_json::from_value(page_val.clone()).map_err(|_| NextError::Unconfirmed)?;
     validate_page(&page, window).map_err(|_| NextError::Unconfirmed)?;
     Ok((history_id, page))
 }
@@ -472,16 +476,13 @@ pub(crate) async fn try_attach_cloud(
         let Some(window) = ctx.desktop_window() else {
             return Some(Err(NextError::Unsupported));
         };
-        let status = match call_next_cloud(
-            ctx,
-            &window,
-            json!({ "op": "status", "workspaceId": ws.0 }),
-        )
-        .await
-        {
-            Ok(val) => val,
-            Err(err) => return Some(Err(err)),
-        };
+        let status =
+            match call_next_cloud(ctx, &window, json!({ "op": "status", "workspaceId": ws.0 }))
+                .await
+            {
+                Ok(val) => val,
+                Err(err) => return Some(Err(err)),
+            };
         let encrypted = status.get("reason").and_then(Value::as_str) == Some("encrypted");
         let open_op = if encrypted { "encryptedOpen" } else { "open" };
         let open_reply = match call_next_cloud(
@@ -513,11 +514,11 @@ pub(crate) async fn try_attach_cloud(
             close_cloud_scope_best_effort(ctx, &window, &cloud_scope_id).await;
             return Some(Err(NextError::Busy));
         };
-        let scope_id = match ctx
-            .subscriptions
-            .cloud_scopes
-            .register(ws.clone(), cloud_scope_id.clone(), encrypted)
-        {
+        let scope_id = match ctx.subscriptions.cloud_scopes.register(
+            ws.clone(),
+            cloud_scope_id.clone(),
+            encrypted,
+        ) {
             Ok(id) => id,
             Err(err) => {
                 close_cloud_scope_best_effort(ctx, &window, &cloud_scope_id).await;
@@ -558,7 +559,11 @@ pub(crate) fn try_watch_cloud(
     watch: &Watch,
 ) -> Option<Result<(), NextError>> {
     let ws = query_workspace_id(&watch.query);
-    if ctx.subscriptions.cloud_scopes.lookup_by_workspace(ws).is_some()
+    if ctx
+        .subscriptions
+        .cloud_scopes
+        .lookup_by_workspace(ws)
+        .is_some()
         || !names_local_workspace(&ws.0)
     {
         return Some(Err(NextError::Unsupported));
@@ -749,20 +754,31 @@ mod tests {
 
         // Ninth distinct cloud workspace fails closed with Busy.
         assert_eq!(
-            reg.register(WorkspaceId("ws_overflow".to_owned()), "c-9".to_owned(), false),
+            reg.register(
+                WorkspaceId("ws_overflow".to_owned()),
+                "c-9".to_owned(),
+                false
+            ),
             Err(NextError::Busy)
         );
 
         // Re-registering the same workspace with the same cloud scope ID reuses its ScopeId.
         let reused = reg
-            .register(WorkspaceId("ws_0".to_owned()), "cloud-scope-0".to_owned(), true)
+            .register(
+                WorkspaceId("ws_0".to_owned()),
+                "cloud-scope-0".to_owned(),
+                true,
+            )
             .expect("reuse");
         assert_eq!(reused, ids[0]);
 
         // Removing frees capacity and allocates a strictly higher ScopeId (never reuses retired IDs).
         let removed = reg.remove(ids[0]).expect("remove");
         assert_eq!(removed.workspace_id.0, "ws_0");
-        assert!(reg.lookup_by_workspace(&WorkspaceId("ws_0".to_owned())).is_none());
+        assert!(
+            reg.lookup_by_workspace(&WorkspaceId("ws_0".to_owned()))
+                .is_none()
+        );
         let next = reg
             .register(WorkspaceId("ws_new".to_owned()), "c-new".to_owned(), false)
             .expect("register after remove");
@@ -784,7 +800,11 @@ mod tests {
         assert_eq!(drained.len(), MAX_CLOUD_SCOPES);
         assert_eq!(reg.len(), 0);
         let after_clear = reg
-            .register(WorkspaceId("ws_after".to_owned()), "c-after".to_owned(), false)
+            .register(
+                WorkspaceId("ws_after".to_owned()),
+                "c-after".to_owned(),
+                false,
+            )
             .expect("register after clear");
         assert_eq!(after_clear.0, next.0 + 1);
     }
@@ -798,7 +818,11 @@ mod tests {
             .expect("u32::MAX succeeds");
         assert_eq!(last, ScopeId(u32::MAX));
         assert_eq!(
-            reg.register(WorkspaceId("ws_over".to_owned()), "c-over".to_owned(), false),
+            reg.register(
+                WorkspaceId("ws_over".to_owned()),
+                "c-over".to_owned(),
+                false
+            ),
             Err(NextError::Busy)
         );
     }
@@ -850,7 +874,7 @@ mod tests {
 
         // Malformed replies fail closed with NextError::Unconfirmed.
         for bad in [
-            json!({ "items": [] }), // missing cursors
+            json!({ "items": [] }),                                // missing cursors
             json!({ "previousCursor": null, "nextCursor": null }), // missing items
             json!({ "items": [{ "sessionId": "", "title": "x" }], "previousCursor": null, "nextCursor": null }),
             json!({ "items": [{ "sessionId": "s-1" }], "previousCursor": null, "nextCursor": null }),

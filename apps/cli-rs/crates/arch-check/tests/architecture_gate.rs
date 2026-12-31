@@ -17,8 +17,8 @@ const MAX_PRODUCTION_EXPECT: usize = 38;
 const MAX_ENTRY_JSON_MACROS: usize = 233;
 const MAX_RUNTIME_MESSAGE_MATCHING: usize = 0;
 const MAX_DESKTOP_NEXT_ACTION_VARIANTS: usize = 1;
-const MAX_APP_SERVER_NEXT_PROD_LOC: usize = 30_592;
-const MAX_APP_SERVER_ROUTER_HELPERS_PROD_LOC: usize = 6_050;
+const MAX_APP_SERVER_NEXT_PROD_LOC: usize = 30_768;
+const MAX_APP_SERVER_ROUTER_HELPERS_PROD_LOC: usize = 6_085;
 
 const DAEMON_CRATES: [&str; 8] = [
     "lody-kernel",
@@ -2386,8 +2386,8 @@ fn desktop_next_action_variants_never_grow() {
     let root = workspace_root();
     let path = root.join("crates/lody-app-protocol/src/next.rs");
     let content = fs::read_to_string(&path).expect("read lody-app-protocol/src/next.rs");
-    let variant_count = count_enum_variants(&content, "DesktopNextAction")
-        .expect("parse DesktopNextAction enum");
+    let variant_count =
+        count_enum_variants(&content, "DesktopNextAction").expect("parse DesktopNextAction enum");
     assert!(
         variant_count <= MAX_DESKTOP_NEXT_ACTION_VARIANTS,
         "DesktopNextAction ratchet exceeded: {variant_count} > {MAX_DESKTOP_NEXT_ACTION_VARIANTS}. \

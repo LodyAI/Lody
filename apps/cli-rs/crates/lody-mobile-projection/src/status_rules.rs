@@ -259,8 +259,7 @@ pub fn is_attached_conversation(
     match parent_conversation_id {
         Some(None) => false,
         Some(Some(id)) => {
-            !id.trim().is_empty()
-                || opened_by_session_id.is_some_and(|s| !s.trim().is_empty())
+            !id.trim().is_empty() || opened_by_session_id.is_some_and(|s| !s.trim().is_empty())
         }
         None => opened_by_session_id.is_some_and(|s| !s.trim().is_empty()),
     }
@@ -457,11 +456,7 @@ pub fn resolve_placements(sessions: &[StatusViewSessionInput], now_ms: f64) -> P
 
 /// An expired snooze still showing its quiet woken alarm mark (24h, not yet
 /// opened or manually placed); only a row that places itself has one.
-pub fn sv_woken(
-    session: &StatusViewSessionInput,
-    placement: &Placement<'_>,
-    now_ms: f64,
-) -> bool {
+pub fn sv_woken(session: &StatusViewSessionInput, placement: &Placement<'_>, now_ms: f64) -> bool {
     !placement.follows_parent
         && status_view_woken_at(
             session.snoozed_until,
@@ -485,10 +480,7 @@ pub fn placed_input(
     input
 }
 
-pub fn compare_manual_order(
-    left: (Option<&str>, &str),
-    right: (Option<&str>, &str),
-) -> Ordering {
+pub fn compare_manual_order(left: (Option<&str>, &str), right: (Option<&str>, &str)) -> Ordering {
     match (left.0, right.0) {
         (Some(l), Some(r)) => compare_fractional_indices(l, r).then_with(|| left.1.cmp(right.1)),
         (Some(_), None) => Ordering::Less,

@@ -769,9 +769,7 @@ impl SharePublishParams {
             SharePublishAction::Create if self.item_ids.is_empty() => {
                 return Err(Error::InvalidRequest);
             }
-            SharePublishAction::Update
-            | SharePublishAction::Reset
-            | SharePublishAction::Revoke
+            SharePublishAction::Update | SharePublishAction::Reset | SharePublishAction::Revoke
                 if self.share_id.is_none() =>
             {
                 return Err(Error::InvalidRequest);

@@ -847,7 +847,10 @@ impl SessionTerminateParams {
             &self.expected_agent_instance_id,
             SESSION_CMD_MAX_SESSION_ID_BYTES,
         )?;
-        validate_optional_id(self.expected_turn_id.as_deref(), SESSION_CMD_MAX_TURN_ID_BYTES)
+        validate_optional_id(
+            self.expected_turn_id.as_deref(),
+            SESSION_CMD_MAX_TURN_ID_BYTES,
+        )
     }
 }
 
@@ -866,8 +869,7 @@ mod tests {
     use serde_json::json;
 
     const VALID_UUID_V4: &str = "11111111-2222-4333-8444-555555555555";
-    const VALID_HEX64: &str =
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const VALID_HEX64: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
     fn fork_validates_uuid_v4_and_rejects_side_panel_new_worktree() {

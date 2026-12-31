@@ -24,7 +24,9 @@ pub mod plugin;
 pub mod plugin_tools;
 pub mod ticket;
 
-pub use history::{IndexedMessage, LocalRange, LocalRead, LocalWindow, read, read_range, slice_utf8_range};
+pub use history::{
+    IndexedMessage, LocalRange, LocalRead, LocalWindow, read, read_range, slice_utf8_range,
+};
 
 use alloc::{borrow::ToOwned, boxed::Box, collections::VecDeque};
 
@@ -428,7 +430,11 @@ impl<L: LocalWindow> Observation<L> {
             })
     }
 
-    fn refresh_snapshot(&mut self, authority: &impl Authority, req: Refresh) -> Result<Snapshot, Error> {
+    fn refresh_snapshot(
+        &mut self,
+        authority: &impl Authority,
+        req: Refresh,
+    ) -> Result<Snapshot, Error> {
         self.recheck(authority)?;
         if !self.dirty
             || req.watch_id != self.id

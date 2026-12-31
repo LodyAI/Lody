@@ -845,7 +845,16 @@ impl DesktopWindow {
                 Ok(Some(cur)) if cur == rev_before
             );
             let entry = if hot_ready && let Some(boundary) = inclusive.as_deref() {
-                match hot_page(self, &open.roost, true, Some(boundary), 1, rev_before, false).await
+                match hot_page(
+                    self,
+                    &open.roost,
+                    true,
+                    Some(boundary),
+                    1,
+                    rev_before,
+                    false,
+                )
+                .await
                 {
                     Ok(page) => page
                         .entries

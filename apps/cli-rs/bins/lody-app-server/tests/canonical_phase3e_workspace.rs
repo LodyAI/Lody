@@ -640,7 +640,10 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
         "auth-method-secret",
         "meta-secret-never-emit",
     ] {
-        assert!(!acp_wire.contains(forbidden), "acpCapability leaked {forbidden}");
+        assert!(
+            !acp_wire.contains(forbidden),
+            "acpCapability leaked {forbidden}"
+        );
     }
     match acp_page.items[0].detail.as_ref() {
         Some(RowDetail::MachineFlock(e)) => match e.as_ref() {
@@ -868,7 +871,10 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
             _ => None,
         })
         .collect();
-    assert_eq!(sec_keys_before, vec!["pinSection:sec-1", "pinSection:sec-2"]);
+    assert_eq!(
+        sec_keys_before,
+        vec!["pinSection:sec-1", "pinSection:sec-2"]
+    );
     let initial_layout_rev = u64::from(groups_before.revision.0);
 
     let moved_sec = ui

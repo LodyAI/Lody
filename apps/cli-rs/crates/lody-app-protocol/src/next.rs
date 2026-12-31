@@ -19,6 +19,7 @@ pub use crate::commands::{
     ConfigOptionValue, CreateSessionParams, CreateSessionSource, MemoryBinding,
     ProjectGroupMemberBranch, TurnRunConfig,
 };
+use crate::jsonrpc::error_codes;
 pub use crate::navigation::{
     ArchiveSort, NAVIGATION_DEFAULT_PAGE_LIMIT, NAVIGATION_MAX_FILTER_COUNT,
     NAVIGATION_MAX_ID_BYTES, NAVIGATION_MAX_KEY_BYTES, NAVIGATION_MAX_PAGE_LIMIT,
@@ -30,13 +31,12 @@ pub use crate::navigation::{
     NavigationPart, NavigationScope,
 };
 pub use crate::workspace_commands::{
-    BotKind, BotRow, BotSessionStatus, BotVisibility, BotWorkItemSummary,
-    InteractionOptionRow, InteractionRow, MAX_MACHINE_FLOCK_FAMILIES,
-    MAX_MACHINE_FLOCK_FAMILY_BYTES, MachineFlockRow, RuntimeAccessState, RuntimeAgentPhase,
-    RuntimeCloudState, RuntimeMetaState, RuntimePermissionState, RuntimeStateRow, ScheduleRow,
-    WorkspaceCatalogRow, validate_machine_flock_families,
+    BotKind, BotRow, BotSessionStatus, BotVisibility, BotWorkItemSummary, InteractionOptionRow,
+    InteractionRow, MAX_MACHINE_FLOCK_FAMILIES, MAX_MACHINE_FLOCK_FAMILY_BYTES, MachineFlockRow,
+    RuntimeAccessState, RuntimeAgentPhase, RuntimeCloudState, RuntimeMetaState,
+    RuntimePermissionState, RuntimeStateRow, ScheduleRow, WorkspaceCatalogRow,
+    validate_machine_flock_families,
 };
-use crate::jsonrpc::error_codes;
 pub use lody_ports::{MachineId, SessionId, TurnId, UserId, WorkspaceId};
 use serde::de::value::{Error as ValueError, StrDeserializer};
 use serde::{Deserialize, Serialize};
@@ -626,7 +626,10 @@ pub enum RowDetail {
     /// A visible position with no verified body at this revision.
     Unavailable {},
     /// Aggregate badge counts for authorized top-level sessions in one workspace.
-    Badge { unread: u32, waiting: u32 },
+    Badge {
+        unread: u32,
+        waiting: u32,
+    },
     Session {
         machine_id: String,
         project_id: Option<String>,
@@ -1484,7 +1487,10 @@ impl RangeRead {
             return Err(Error::InvalidRequest);
         }
         if !(1..=MESSAGE_BYTES).contains(&self.range.bytes)
-            || self.range.rows.is_some_and(|r| !(1..=MAX_ROWS).contains(&r))
+            || self
+                .range
+                .rows
+                .is_some_and(|r| !(1..=MAX_ROWS).contains(&r))
         {
             return Err(Error::InvalidRequest);
         }
