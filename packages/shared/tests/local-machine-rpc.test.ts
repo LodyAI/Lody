@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   LocalMachineRpcResponseSchema,
   LocalMachineRpcRequestSchema,
+  MachineBotTriggersSealedOperationSchema,
   SorbetHostSettingsSchema,
   SorbetHostSettingsUpdateSchema,
   SorbetRemoteControlOperationSchema,
@@ -260,6 +261,21 @@ it('accepts machine/bot-triggers requests and marks them ownerOnly in E2EE polic
     remoteControl: true,
     ownerOnly: true,
   });
+
+  // Ordinary remote Streams requires an operation-bound ownerProof inside the sealed envelope.
+  expect(MachineBotTriggersSealedOperationSchema.safeParse(request.params).success).toBe(false);
+  expect(
+    MachineBotTriggersSealedOperationSchema.safeParse({
+      ...request.params,
+      ownerProof: {
+        callerDeviceId: 'device-1',
+        authGeneration: '00000000-0000-4000-8000-000000000001',
+        grantToken: `rpc-identity-v1.eyJ0ZXN0IjoxfQ.${'A'.repeat(43)}`,
+        expiresAt: 1_800_000_000_000,
+        popSignature: 'B'.repeat(86),
+      },
+    }).success
+  ).toBe(true);
 });
 
 it.each(['ios-simulator', 'android-emulator'] as const)(

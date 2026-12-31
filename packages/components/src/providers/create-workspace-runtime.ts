@@ -109,6 +109,7 @@ import { createStreamsCrdt } from '@lody/shared/streams-crdt-factory';
 import { recordStreamsHttpFallback } from '@lody/shared/streams-transport-diagnostics';
 import type { PlatformSyncMode } from '@lody/platform';
 import {
+  createBotTriggersOwnerProofSigner,
   createLoroStreamsJsonStreamClient,
   LoroStreamsLiveModePolicy,
   LoroStreamsMachineRpcClient,
@@ -2947,6 +2948,50 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     });
   }
 
+  const signBotTriggersOwnerProof =
+    cloudPlaneEnabled &&
+    deps.content.mode === 'plaintext' &&
+    import.meta.env.VITE_CONVEX_SITE_URL?.startsWith('https://') &&
+    globalThis.crypto?.subtle &&
+    typeof globalThis.crypto.randomUUID === 'function'
+      ? createBotTriggersOwnerProofSigner({
+          workspaceId,
+          signal: egressAbort.signal,
+          getLoginToken: () => authToken,
+          issueIdentity: async (input, loginToken, signal) => {
+            const url = new URL(
+              '/api/rpc/identity',
+              buildLoroStreamsTokenEndpoint(import.meta.env.VITE_CONVEX_SITE_URL)
+            );
+            if (url.protocol !== 'https:' || signal.aborted) return null;
+            const response = await fetch(url, {
+              method: 'POST',
+              signal,
+              credentials: 'omit',
+              redirect: 'error',
+              cache: 'no-store',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: 'Bearer ' + loginToken,
+              },
+              body: JSON.stringify(input),
+            });
+            if (response.status !== 200) return null;
+            const result: unknown = await response.json();
+            if (
+              result &&
+              typeof result === 'object' &&
+              (('grantToken' in result && result.grantToken === loginToken) ||
+                ('authGeneration' in result && result.authGeneration === loginToken))
+            ) {
+              return null;
+            }
+            return result;
+          },
+          now: getServerNow,
+        })
+      : undefined;
+
   const {
     requestSessionAutomationControl,
     requestSessionInteractions,
@@ -3017,6 +3062,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   } = createWorkspaceMachineRpcFacade({
     waitForContentAdmission,
     getSessionToken: () => authToken,
+    ...(signBotTriggersOwnerProof ? { signBotTriggersOwnerProof } : {}),
     desktopSessionControl:
       !protectedContent && syncMode !== 'local' && isElectronRenderer()
         ? getIpcServices()?.sessionControl.remote

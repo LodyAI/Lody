@@ -48,8 +48,8 @@ import type {
   AgentConfigControlOperation,
   AgentConfigControlResult,
   AgentConfigRpcResult,
-  MachineBotTriggersOperation,
   MachineBotTriggersRemoteControlResponse,
+  MachineBotTriggersSealedOperation,
   MachineGitHostControlOperation,
   MachineGitHostControlResult,
   MachineGitHostRemoteControlResponse,
@@ -57,7 +57,7 @@ import type {
   SorbetRemoteControlResponse,
 } from '@lody/shared';
 import {
-  MachineBotTriggersOperationSchema,
+  MachineBotTriggersSealedOperationSchema,
   MachineGitHostControlOperationSchema,
 } from '@lody/shared';
 import { isE2eeReadQuery, type E2eeQueryInput, type E2eeQueryResult } from '@lody/shared/e2ee-rpc';
@@ -512,7 +512,12 @@ type RpcServerDeps = {
     operation: MachineGitHostControlOperation
   ) => Promise<MachineGitHostControlResult>;
   controlBotTriggers?: (
-    operation: MachineBotTriggersOperation
+    operation: MachineBotTriggersSealedOperation,
+    meta: {
+      readonly requestId: string;
+      readonly runtimeNonce: string;
+      readonly signal: AbortSignal;
+    }
   ) => Promise<SessionBotTriggersResponse>;
   /** Absent in an encrypted workspace, whose signed channel is the only remote route. */
   controlAgentConfig?: (
@@ -926,7 +931,15 @@ export class LoroStreamsMachineRpcServer {
           responseKey: Parameters<typeof encryptRpcSecret>[0];
         };
     parseOperation: (raw: unknown) => TOp;
-    execute: (operation: TOp) => Promise<TRes>;
+    execute: (
+      operation: TOp,
+      meta: {
+        readonly requestId: string;
+        readonly runtimeNonce: string;
+        readonly signal: AbortSignal;
+      }
+    ) => Promise<TRes>;
+    signal?: AbortSignal;
     requestEnvelopeSchema?: Parameters<RpcSecretRecipient['decrypt']>[2];
     responseEnvelopeSchema?: Parameters<typeof encryptRpcSecret>[3];
   }): Promise<SealedControlRpcResponseMap[M]> {
@@ -936,6 +949,7 @@ export class LoroStreamsMachineRpcServer {
       params,
       parseOperation,
       execute,
+      signal = this.stopController.signal,
       requestEnvelopeSchema,
       responseEnvelopeSchema,
     } = args;
@@ -999,7 +1013,11 @@ export class LoroStreamsMachineRpcServer {
       pending.recipient.dispose();
     }
     const operation = parseOperation(JSON.parse(plaintext));
-    const result = await execute(operation);
+    const result = await execute(operation, {
+      requestId: params.requestId,
+      runtimeNonce: params.runtimeNonce,
+      signal,
+    });
     const resultEnvelope = await encryptRpcSecret(
       params.responseKey,
       JSON.stringify({ result }),
@@ -1612,8 +1630,9 @@ export class LoroStreamsMachineRpcServer {
             method: 'machine/bot-triggers',
             label: 'Bot connectors',
             params: request.params,
-            parseOperation: (raw) => MachineBotTriggersOperationSchema.parse(raw),
+            parseOperation: (raw) => MachineBotTriggersSealedOperationSchema.parse(raw),
             execute: this.deps.controlBotTriggers,
+            signal,
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;

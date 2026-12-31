@@ -36,6 +36,7 @@ import type {
 } from '@lody/shared';
 import { LoroStreamsTokenAuthError } from '@lody/shared';
 import {
+  createBotTriggersOwnerProofSigner,
   createEncryptedCodeCollabV2RpcResponseMeasurer,
   decryptCodeCollabV2RpcPayload,
   encryptCodeCollabV2RpcPayload,
@@ -45,6 +46,7 @@ import {
   LoroStreamsMachineRpcServer,
   LoroStreamsMachineRpcClient,
   LoroStreamsRpcHandlerError,
+  verifyBotTriggersOwnerProof,
   type LoroJsonLiveBatchHandler,
   type LoroJsonStreamBatch,
   type LoroStreamsJsonStreamClient,
@@ -5147,18 +5149,114 @@ describe('rpc-secret (X-Wing) in ordinary workspaces', () => {
     }
   });
 
-  it('Bot triggers control seals secrets end-to-end and rejects replayed or nonce-tampered executions', async () => {
+  it('Bot triggers control seals secrets, verifies Ed25519 owner proofs, and rejects non-owners, tampering, and replay', async () => {
     const { sent, replies, serverStream, clientStream } = wire();
-    const receivedActions: Array<{ sessionId: string; kind: string }> = [];
+    const fixedNow = 1_750_000_000_000;
+    const ownerUserId = 'user-machine-owner';
+    const colleagueUserId = 'user-shared-member';
+    const issuedGrants = new Map<
+      string,
+      {
+        subjectUserId: string;
+        callerDeviceId: string;
+        authGeneration: string;
+        popPublicKey: string;
+        expiresAt: number;
+      }
+    >();
+    let allowAuthorize = true;
+
+    const makeIdentityIssuer =
+      (subjectUserId: string) =>
+      async (input: { workspaceId: string; callerDeviceId: string; popPublicKey: string }) => {
+        const authGeneration = crypto.randomUUID();
+        const expiresAt = fixedNow + 600_000;
+        const payload = Buffer.from(
+          JSON.stringify({
+            workspaceId: input.workspaceId,
+            subjectUserId,
+            callerDeviceId: input.callerDeviceId,
+            authGeneration,
+            popPublicKey: input.popPublicKey,
+            expiresAt,
+          }),
+          'utf8'
+        ).toString('base64url');
+        const grantToken = `rpc-identity-v1.${payload}.${'A'.repeat(43)}`;
+        issuedGrants.set(grantToken, {
+          subjectUserId,
+          callerDeviceId: input.callerDeviceId,
+          authGeneration,
+          popPublicKey: input.popPublicKey,
+          expiresAt,
+        });
+        return { callerDeviceId: input.callerDeviceId, authGeneration, grantToken, expiresAt };
+      };
+
+    const authorize = async (req: {
+      workspaceId: string;
+      machineId: string;
+      callerDeviceId: string;
+      authGeneration: string;
+      grantToken: string;
+    }) => {
+      if (!allowAuthorize) return null;
+      const grant = issuedGrants.get(req.grantToken);
+      if (
+        !grant ||
+        req.workspaceId !== workspaceId ||
+        req.machineId !== machineId ||
+        req.callerDeviceId !== grant.callerDeviceId ||
+        req.authGeneration !== grant.authGeneration
+      ) {
+        return null;
+      }
+      return {
+        allowed: true,
+        subjectUserId: grant.subjectUserId,
+        callerDeviceId: grant.callerDeviceId,
+        authGeneration: grant.authGeneration,
+        popPublicKey: grant.popPublicKey,
+        replyKey: Buffer.alloc(32, 7).toString('base64url'),
+        expiresAt: grant.expiresAt,
+      };
+    };
+
+    const receivedActions: Array<{ sessionId: string; kind: string; actor: string }> = [];
     const server = new LoroStreamsMachineRpcServer({
       logger: createSilentLogger(),
       workspaceId,
       machineId,
+      now: () => fixedNow,
       streamClient: serverStream,
       getMachineStatus: vi.fn(),
       refreshMachineAcpCapabilities: vi.fn(),
-      controlBotTriggers: async (operation) => {
-        receivedActions.push({ sessionId: operation.sessionId, kind: operation.action.kind });
+      controlBotTriggers: async (operation, meta) => {
+        const verified = await verifyBotTriggersOwnerProof({
+          workspaceId,
+          machineId,
+          expectedOwnerUserId: ownerUserId,
+          requestId: meta.requestId,
+          runtimeNonce: meta.runtimeNonce,
+          ownerSessionId: operation.sessionId,
+          operation,
+          authorize,
+          signal: meta.signal,
+          now: () => fixedNow,
+        });
+        if (!verified.ok) {
+          return {
+            type: 'session/bot-triggers_response',
+            sessionId: operation.sessionId,
+            ok: false,
+            error: verified.error,
+          };
+        }
+        receivedActions.push({
+          sessionId: operation.sessionId,
+          kind: operation.action.kind,
+          actor: verified.subjectUserId,
+        });
         return {
           type: 'session/bot-triggers_response',
           sessionId: operation.sessionId,
@@ -5170,11 +5268,31 @@ describe('rpc-secret (X-Wing) in ordinary workspaces', () => {
     const client = new LoroStreamsMachineRpcClient({
       workspaceId,
       machineId,
+      now: () => fixedNow,
       streamClient: clientStream,
     });
-    await server.start();
-    try {
-      const secretValue = 'feishu-super-secret-value-never-plaintext';
+    const abort = new AbortController();
+    const ownerSigner = createBotTriggersOwnerProofSigner({
+      workspaceId,
+      signal: abort.signal,
+      getLoginToken: () => 'login-owner',
+      issueIdentity: makeIdentityIssuer(ownerUserId),
+      now: () => fixedNow,
+    });
+    const colleagueSigner = createBotTriggersOwnerProofSigner({
+      workspaceId,
+      signal: abort.signal,
+      getLoginToken: () => 'login-colleague',
+      issueIdentity: makeIdentityIssuer(colleagueUserId),
+      now: () => fixedNow,
+    });
+
+    const executeRaw = async (
+      buildPayload: (ctx: {
+        requestId: string;
+        runtimeNonce: string;
+      }) => Promise<unknown>
+    ) => {
       const requestId = crypto.randomUUID();
       const prepared = await client.requestMachineBotTriggers({
         action: 'prepare',
@@ -5192,46 +5310,79 @@ describe('rpc-secret (X-Wing) in ordinary workspaces', () => {
         prepared.runtimeNonce,
       ]);
       const responseRecipient = await createRpcSecretRecipient();
-      const operationEnvelope = await encryptRpcSecret(
-        prepared.operationPublicKey,
-        JSON.stringify({
-          sessionId: 'bot-remote-1',
-          action: {
-            kind: 'connection_upsert',
-            payload: {
-              enabled: true,
-              config: {
-                pluginId: 'feishu',
-                settings: { domain: 'feishu', appId: 'cli_remote_001' },
-                channel: {
-                  enableDm: true,
-                  enableGroupAt: false,
-                  replyToMessage: true,
-                  accessPolicy: 'owner_only',
-                  allowedGroupIds: [],
-                },
-              },
-              secrets: { appSecret: secretValue },
-            },
-          },
-        }),
-        context
-      );
-      const executed = await client.requestMachineBotTriggers({
-        action: 'execute',
-        requestId,
-        runtimeNonce: prepared.runtimeNonce,
-        operationEnvelope,
-        responseKey: responseRecipient.publicKey,
-      });
-      if (executed?.success !== true || executed.action !== 'execute') {
-        throw new Error('not executed');
+      try {
+        const operationEnvelope = await encryptRpcSecret(
+          prepared.operationPublicKey,
+          JSON.stringify(
+            await buildPayload({ requestId, runtimeNonce: prepared.runtimeNonce })
+          ),
+          context
+        );
+        const executed = await client.requestMachineBotTriggers({
+          action: 'execute',
+          requestId,
+          runtimeNonce: prepared.runtimeNonce,
+          operationEnvelope,
+          responseKey: responseRecipient.publicKey,
+        });
+        if (executed?.success !== true || executed.action !== 'execute') {
+          return { executed, requestId, runtimeNonce: prepared.runtimeNonce, operationEnvelope };
+        }
+        const decrypted = JSON.parse(
+          await responseRecipient.decrypt(executed.resultEnvelope, context)
+        ) as { result: unknown };
+        return {
+          executed,
+          result: decrypted.result,
+          requestId,
+          runtimeNonce: prepared.runtimeNonce,
+          operationEnvelope,
+        };
+      } finally {
+        responseRecipient.dispose();
       }
-      const decrypted = JSON.parse(
-        await responseRecipient.decrypt(executed.resultEnvelope, context)
-      ) as { result: unknown };
-      responseRecipient.dispose();
-      expect(decrypted.result).toMatchObject({
+    };
+
+    await server.start();
+    try {
+      const secretValue = 'feishu-super-secret-value-never-plaintext';
+      const upsertOp = {
+        sessionId: 'bot-remote-1' as SessionId,
+        action: {
+          kind: 'connection_upsert' as const,
+          payload: {
+            enabled: true,
+            config: {
+              pluginId: 'feishu',
+              settings: { domain: 'feishu', appId: 'cli_remote_001' },
+              channel: {
+                enableDm: true,
+                enableGroupAt: false,
+                replyToMessage: true,
+                accessPolicy: 'owner_only' as const,
+                groupSessionScope: 'per_chat' as const,
+                allowedGroupIds: [],
+              },
+            },
+            secrets: { appSecret: secretValue },
+          },
+        },
+      };
+
+      // 1. Valid owner proof succeeds and keeps secrets + grant tokens sealed off the wire.
+      let ownerGrantToken = '';
+      const okCall = await executeRaw(async ({ requestId, runtimeNonce }) => {
+        const ownerProof = await ownerSigner({
+          workspaceId,
+          machineId,
+          requestId,
+          runtimeNonce,
+          operation: upsertOp,
+        });
+        ownerGrantToken = ownerProof!.grantToken;
+        return { ...upsertOp, ownerProof };
+      });
+      expect(okCall.result).toMatchObject({
         type: 'session/bot-triggers_response',
         sessionId: 'bot-remote-1',
         ok: true,
@@ -5240,20 +5391,81 @@ describe('rpc-secret (X-Wing) in ordinary workspaces', () => {
       const wireTranscript = JSON.stringify([sent, replies]);
       expect(wireTranscript).not.toContain(secretValue);
       expect(wireTranscript).not.toContain('conn_feishu_1');
+      expect(wireTranscript).not.toContain(ownerGrantToken);
 
-      // Single-use recipient: replaying the consumed execute envelope fails closed.
+      // 2. Shared-workspace non-owner proof is rejected without dispatching.
+      const colleagueCall = await executeRaw(async ({ requestId, runtimeNonce }) => ({
+        ...upsertOp,
+        ownerProof: await colleagueSigner({
+          workspaceId,
+          machineId,
+          requestId,
+          runtimeNonce,
+          operation: upsertOp,
+        }),
+      }));
+      expect(colleagueCall.result).toMatchObject({
+        type: 'session/bot-triggers_response',
+        ok: false,
+        error: expect.stringMatching(/Only the Bot owner/i),
+      });
+
+      // 3. Missing ownerProof is rejected at schema validation.
+      const missingProofCall = await executeRaw(async () => upsertOp);
+      expect(missingProofCall.executed).toMatchObject({
+        type: 'machine/bot-triggers_response',
+        success: false,
+      });
+
+      // 4. Operation tampering after signing (intentDigest mismatch) is rejected.
+      const tamperedIntentCall = await executeRaw(async ({ requestId, runtimeNonce }) => ({
+        ...upsertOp,
+        ownerProof: await ownerSigner({
+          workspaceId,
+          machineId,
+          requestId,
+          runtimeNonce,
+          operation: { sessionId: 'bot-remote-1' as SessionId, action: { kind: 'status' } },
+        }),
+      }));
+      expect(tamperedIntentCall.result).toMatchObject({
+        type: 'session/bot-triggers_response',
+        ok: false,
+        error: expect.stringMatching(/Only the Bot owner/i),
+      });
+
+      // 5. Backend online authorization refusal fails closed.
+      allowAuthorize = false;
+      const refusedAuthCall = await executeRaw(async ({ requestId, runtimeNonce }) => ({
+        ...upsertOp,
+        ownerProof: await ownerSigner({
+          workspaceId,
+          machineId,
+          requestId,
+          runtimeNonce,
+          operation: upsertOp,
+        }),
+      }));
+      allowAuthorize = true;
+      expect(refusedAuthCall.result).toMatchObject({
+        type: 'session/bot-triggers_response',
+        ok: false,
+        error: expect.stringMatching(/Only the Bot owner/i),
+      });
+
+      // 6. Single-use recipient: replaying the consumed execute envelope fails closed.
       const replayRecipient = await createRpcSecretRecipient();
       const replayed = await client.requestMachineBotTriggers({
         action: 'execute',
-        requestId,
-        runtimeNonce: prepared.runtimeNonce,
-        operationEnvelope,
+        requestId: okCall.requestId,
+        runtimeNonce: okCall.runtimeNonce,
+        operationEnvelope: okCall.operationEnvelope,
         responseKey: replayRecipient.publicKey,
       });
       replayRecipient.dispose();
       expect(replayed).toMatchObject({ type: 'machine/bot-triggers_response', success: false });
 
-      // Wrong runtimeNonce / AAD tamper on execute is refused without invoking handler.
+      // 7. Wrong runtimeNonce / AAD tamper on execute is refused without invoking handler.
       const tamperReqId = crypto.randomUUID();
       const tamperPrepared = await client.requestMachineBotTriggers({
         action: 'prepare',
@@ -5283,8 +5495,11 @@ describe('rpc-secret (X-Wing) in ordinary workspaces', () => {
       });
       tamperRespRecipient.dispose();
       expect(tampered).toMatchObject({ type: 'machine/bot-triggers_response', success: false });
-      expect(receivedActions).toEqual([{ sessionId: 'bot-remote-1', kind: 'connection_upsert' }]);
+      expect(receivedActions).toEqual([
+        { sessionId: 'bot-remote-1', kind: 'connection_upsert', actor: ownerUserId },
+      ]);
     } finally {
+      abort.abort();
       client.stop();
       server.stop();
     }

@@ -112,6 +112,7 @@ import {
 } from '@lody/shared/automations';
 import type { LocalFilePreviewResource } from '@lody/shared/local-file-preview';
 import type {
+  BotTriggersOwnerProofSigner,
   LoroStreamsMachineRpcClient,
   LocalProjectGitStateRpcResponse,
   LocalProjectListBranchesRpcResponse,
@@ -306,6 +307,8 @@ export type WorkspaceMachineRpcFacadeDeps = {
     ReturnType<typeof getIpcServices>
   >['sessionControl']['remote'];
   getSessionToken?: () => string | null;
+  /** Signs operation-bound owner proofs for ordinary remote Streams `machine/bot-triggers`. */
+  signBotTriggersOwnerProof?: BotTriggersOwnerProofSigner;
   /** Encrypted content: remote file work uses only `requestEncryptedFeature`, when the host has it. */
   protectedContent?: boolean;
   /** Verified ledger role for display gates; the receiving machine still authorizes every request. */
@@ -3354,7 +3357,9 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
   const executeSealedMachineRpc = async <M extends SealedControlRpcMethod, TResult>(args: {
     machineId: MachineId;
     method: M;
-    operation: unknown;
+    operation:
+      | unknown
+      | ((ctx: { readonly requestId: string; readonly runtimeNonce: string }) => Promise<unknown>);
     send: (
       client: LoroStreamsMachineRpcClient,
       params: SealedControlRpcParams
@@ -3380,6 +3385,10 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     if (prepared.action !== 'prepare' || prepared.machineId !== args.machineId) {
       throw new Error(`${args.label} remote request could not be prepared.`);
     }
+    const resolvedOperation =
+      typeof args.operation === 'function'
+        ? await args.operation({ requestId, runtimeNonce: prepared.runtimeNonce })
+        : args.operation;
     const responseRecipient = await createRpcSecretRecipient();
     try {
       const context = JSON.stringify([
@@ -3391,7 +3400,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       ]);
       const operationEnvelope = await encryptRpcSecret(
         prepared.operationPublicKey,
-        JSON.stringify(args.operation),
+        JSON.stringify(resolvedOperation),
         context,
         args.requestEnvelopeSchema
       );
@@ -3455,6 +3464,11 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       plane: 'local' | 'cloud'
     ) => { ok: true; useLocalRpc: boolean } | { ok: false; error: string };
     localFallback?: () => Promise<TResult>;
+    canSendSealed?: () => { ok: true } | { ok: false; error: string };
+    prepareSealedOperation?: (ctx: {
+      readonly requestId: string;
+      readonly runtimeNonce: string;
+    }) => Promise<unknown>;
     sendSealed: (
       client: LoroStreamsMachineRpcClient,
       params: SealedControlRpcParams
@@ -3500,10 +3514,14 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       if (deps.protectedContent) {
         return args.fail(workspaceFeatureUnavailableMessage('rpc'));
       }
+      if (args.canSendSealed) {
+        const allowed = args.canSendSealed();
+        if (!allowed.ok) return args.fail(allowed.error);
+      }
       return await executeSealedMachineRpc({
         machineId: args.machineId,
         method: args.method,
-        operation: args.params,
+        operation: args.prepareSealedOperation ?? args.params,
         send: args.sendSealed,
         parseResult: args.parseResult,
         label: args.label,
@@ -3616,6 +3634,30 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         return reply
           ? SessionBotTriggersResponseSchema.parse(reply)
           : fail('Bot connector control returned no response.');
+      },
+      canSendSealed: () =>
+        deps.signBotTriggersOwnerProof
+          ? { ok: true }
+          : { ok: false, error: 'Remote Bot connector authorization is unavailable.' },
+      prepareSealedOperation: async ({ requestId, runtimeNonce }) => {
+        const signer = deps.signBotTriggersOwnerProof;
+        if (!signer) {
+          throw new Error('Remote Bot connector authorization is unavailable.');
+        }
+        const ownerProof = await signer({
+          workspaceId,
+          machineId,
+          requestId,
+          runtimeNonce,
+          operation: parsedOperation,
+        });
+        if (!ownerProof) {
+          throw new Error('Only the Bot owner can manage connectors');
+        }
+        return {
+          ...parsedOperation,
+          ownerProof,
+        };
       },
       sendSealed: (client, params) => client.requestMachineBotTriggers(params),
       parseResult: (raw) => SessionBotTriggersResponseSchema.parse(raw),

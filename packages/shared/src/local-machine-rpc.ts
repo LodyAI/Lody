@@ -850,6 +850,31 @@ export const MachineBotTriggersOperationSchema = z
   .strict();
 export type MachineBotTriggersOperation = z.infer<typeof MachineBotTriggersOperationSchema>;
 
+/**
+ * Operation-bound owner proof required on ordinary (non-E2EE) Streams `machine/bot-triggers`.
+ * Travels exclusively inside the X-Wing `rpc-secret` v2 operation envelope.
+ */
+export const BotTriggersOwnerProofSchema = z
+  .object({
+    callerDeviceId: z.string().trim().min(1).max(128),
+    authGeneration: z.string().uuid(),
+    grantToken: z.string().min(1).max(8192),
+    expiresAt: z.number().int().positive().safe(),
+    popSignature: z
+      .string()
+      .length(86)
+      .regex(/^[A-Za-z0-9_-]+$/u),
+  })
+  .strict();
+export type BotTriggersOwnerProof = z.infer<typeof BotTriggersOwnerProofSchema>;
+
+export const MachineBotTriggersSealedOperationSchema = MachineBotTriggersOperationSchema.extend({
+  ownerProof: BotTriggersOwnerProofSchema,
+}).strict();
+export type MachineBotTriggersSealedOperation = z.infer<
+  typeof MachineBotTriggersSealedOperationSchema
+>;
+
 export const MachineBotTriggersRemoteControlResponseSchema = createSealedControlResponseSchema(
   'machine/bot-triggers_response',
   RpcSecretEnvelopeV2Schema

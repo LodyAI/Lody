@@ -1728,10 +1728,26 @@ describe('rpc-secret peer requirements in the facade', () => {
   });
 
   it('routes remote machine/bot-triggers end-to-end through real sealed LoroStreamsMachineRpcClient/Server without leaking secrets', async () => {
-    const { LoroStreamsMachineRpcClient, LoroStreamsMachineRpcServer } =
-      await import('@lody/loro-streams-rpc');
+    const {
+      createBotTriggersOwnerProofSigner,
+      LoroStreamsMachineRpcClient,
+      LoroStreamsMachineRpcServer,
+      verifyBotTriggersOwnerProof,
+    } = await import('@lody/loro-streams-rpc');
     const remoteSessionId = 'bot-remote-session' as import('@lody/shared').SessionId;
     const secretValue = 'discord-bot-secret-token-xyz';
+    const fixedNow = 1_750_000_000_000;
+    const ownerUserId = 'user-facade-owner';
+    const issuedGrants = new Map<
+      string,
+      {
+        subjectUserId: string;
+        callerDeviceId: string;
+        authGeneration: string;
+        popPublicKey: string;
+        expiresAt: number;
+      }
+    >();
 
     const createChannel = () => {
       const queued: Array<{ messages: unknown[]; nextOffset: string; upToDate: boolean }> = [];
@@ -1774,10 +1790,17 @@ describe('rpc-secret peer requirements in the facade', () => {
       };
     };
 
-    const runWithServer = async (controlBotTriggers?: (op: any) => Promise<any>) => {
+    const runWithServer = async (
+      controlBotTriggers?: (
+        op: import('@lody/shared').MachineBotTriggersSealedOperation,
+        meta: { requestId: string; runtimeNonce: string; signal: AbortSignal }
+      ) => Promise<import('@lody/shared').SessionBotTriggersResponse>,
+      signerSubjectUserId: string | null = ownerUserId
+    ) => {
       const reqCh = createChannel();
       const resCh = createChannel();
       const wireLog: unknown[] = [];
+      const abort = new AbortController();
       const makeStream = (
         inCh: ReturnType<typeof createChannel>,
         outCh: ReturnType<typeof createChannel>
@@ -1794,6 +1817,7 @@ describe('rpc-secret peer requirements in the facade', () => {
         logger: { warn: () => {} },
         workspaceId,
         machineId: remoteMachineId,
+        now: () => fixedNow,
         streamClient: makeStream(reqCh, resCh) as never,
         getMachineStatus: vi.fn(),
         refreshMachineAcpCapabilities: vi.fn(),
@@ -1802,10 +1826,50 @@ describe('rpc-secret peer requirements in the facade', () => {
       const client = new LoroStreamsMachineRpcClient({
         workspaceId,
         machineId: remoteMachineId,
+        now: () => fixedNow,
         streamClient: makeStream(resCh, reqCh) as never,
       });
+      const signBotTriggersOwnerProof =
+        signerSubjectUserId === null
+          ? undefined
+          : createBotTriggersOwnerProofSigner({
+              workspaceId,
+              signal: abort.signal,
+              getLoginToken: () => `login-${signerSubjectUserId}`,
+              now: () => fixedNow,
+              issueIdentity: async (input) => {
+                const authGeneration = crypto.randomUUID();
+                const expiresAt = fixedNow + 600_000;
+                const payload = Buffer.from(
+                  JSON.stringify({
+                    workspaceId: input.workspaceId,
+                    subjectUserId: signerSubjectUserId,
+                    callerDeviceId: input.callerDeviceId,
+                    authGeneration,
+                    popPublicKey: input.popPublicKey,
+                    expiresAt,
+                  }),
+                  'utf8'
+                ).toString('base64url');
+                const grantToken = `rpc-identity-v1.${payload}.${'A'.repeat(43)}`;
+                issuedGrants.set(grantToken, {
+                  subjectUserId: signerSubjectUserId,
+                  callerDeviceId: input.callerDeviceId,
+                  authGeneration,
+                  popPublicKey: input.popPublicKey,
+                  expiresAt,
+                });
+                return {
+                  callerDeviceId: input.callerDeviceId,
+                  authGeneration,
+                  grantToken,
+                  expiresAt,
+                };
+              },
+            });
       const facade = createWorkspaceMachineRpcFacade({
         workspaceId,
+        ...(signBotTriggersOwnerProof ? { signBotTriggersOwnerProof } : {}),
         getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
           botTriggersControl: 1,
           rpcSecretV2: 1,
@@ -1821,14 +1885,41 @@ describe('rpc-secret peer requirements in the facade', () => {
         facade,
         wireLog,
         stop: () => {
+          abort.abort();
           client.stop();
           server.stop();
         },
       };
     };
 
+    const authorize = async (req: { grantToken: string }) => {
+      const grant = issuedGrants.get(req.grantToken);
+      if (!grant) return null;
+      return { allowed: true, ...grant, replyKey: Buffer.alloc(32, 7).toString('base64url') };
+    };
+
     const received: unknown[] = [];
-    const live = await runWithServer(async (op) => {
+    const live = await runWithServer(async (op, meta) => {
+      const verified = await verifyBotTriggersOwnerProof({
+        workspaceId,
+        machineId: remoteMachineId,
+        expectedOwnerUserId: ownerUserId,
+        requestId: meta.requestId,
+        runtimeNonce: meta.runtimeNonce,
+        ownerSessionId: op.sessionId,
+        operation: op,
+        authorize,
+        signal: meta.signal,
+        now: () => fixedNow,
+      });
+      if (!verified.ok) {
+        return {
+          type: 'session/bot-triggers_response',
+          sessionId: op.sessionId,
+          ok: false,
+          error: verified.error,
+        };
+      }
       received.push(op);
       return {
         type: 'session/bot-triggers_response' as const,
@@ -1862,14 +1953,33 @@ describe('rpc-secret peer requirements in the facade', () => {
       });
       expect(res).toMatchObject({ ok: true, connectionId: 'conn_sealed_1' });
       expect(received).toHaveLength(1);
-      expect(JSON.stringify(live.wireLog)).not.toContain(secretValue);
-      expect(JSON.stringify(live.wireLog)).not.toContain('conn_sealed_1');
+      const wireTranscript = JSON.stringify(live.wireLog);
+      expect(wireTranscript).not.toContain(secretValue);
+      expect(wireTranscript).not.toContain('conn_sealed_1');
+      expect(wireTranscript).not.toContain('rpc-identity-v1.');
     } finally {
       live.stop();
     }
 
+    // Missing ordinary Streams owner-proof signer fails closed without sending any RPC.
+    const unsigned = await runWithServer(undefined, null);
+    try {
+      const refused = await unsigned.facade.requestMachineBotTriggers(remoteMachineId, {
+        sessionId: remoteSessionId,
+        action: { kind: 'status' },
+      });
+      expect(refused).toMatchObject({
+        type: 'session/bot-triggers_response',
+        ok: false,
+        error: expect.stringMatching(/authorization is unavailable/i),
+      });
+      expect(unsigned.wireLog).toHaveLength(0);
+    } finally {
+      unsigned.stop();
+    }
+
     // Encrypted-workspace daemon withholding ordinary controlBotTriggers surfaces a clear error.
-    const withheld = await runWithServer(undefined);
+    const withheld = await runWithServer(undefined, ownerUserId);
     try {
       const refused = await withheld.facade.requestMachineBotTriggers(remoteMachineId, {
         sessionId: remoteSessionId,

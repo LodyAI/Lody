@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  createBotTriggersOwnerProofSigner,
   createRpcSecretRecipient,
   encryptRpcSecret,
   LoroStreamsMachineRpcClient,
   LoroStreamsMachineRpcServer,
+  verifyBotTriggersOwnerProof,
+  type BotTriggersOwnerProofSigner,
   type LoroJsonLiveBatchHandler,
   type LoroJsonStreamBatch,
   type LoroStreamsJsonStreamClient,
@@ -1514,10 +1517,57 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
 
     const noopLogger = { warn: () => {}, info: () => {}, debug: () => {}, error: () => {} };
+    const fixedNow = 1_750_000_000_000;
+    const issuedGrants = new Map<
+      string,
+      {
+        subjectUserId: string;
+        callerDeviceId: string;
+        authGeneration: string;
+        popPublicKey: string;
+        expiresAt: number;
+      }
+    >();
+    const makeSigner = (subjectUserId: string, signal: AbortSignal) =>
+      createBotTriggersOwnerProofSigner({
+        workspaceId: h.workspaceId,
+        signal,
+        getLoginToken: () => `login-${subjectUserId}`,
+        now: () => fixedNow,
+        issueIdentity: async (input) => {
+          const authGeneration = randomUUID();
+          const expiresAt = fixedNow + 600_000;
+          const payload = Buffer.from(
+            JSON.stringify({
+              workspaceId: input.workspaceId,
+              subjectUserId,
+              callerDeviceId: input.callerDeviceId,
+              authGeneration,
+              popPublicKey: input.popPublicKey,
+              expiresAt,
+            }),
+            'utf8'
+          ).toString('base64url');
+          const grantToken = `rpc-identity-v1.${payload}.${'A'.repeat(43)}`;
+          issuedGrants.set(grantToken, {
+            subjectUserId,
+            callerDeviceId: input.callerDeviceId,
+            authGeneration,
+            popPublicKey: input.popPublicKey,
+            expiresAt,
+          });
+          return { callerDeviceId: input.callerDeviceId, authGeneration, grantToken, expiresAt };
+        },
+      });
+    const abort = new AbortController();
+    const ownerSigner = makeSigner(h.userId, abort.signal);
+    const colleagueSigner = makeSigner('user-shared-colleague', abort.signal);
+
     const server = new LoroStreamsMachineRpcServer({
       logger: noopLogger,
       workspaceId: h.workspaceId,
       machineId: h.machineId,
+      now: () => fixedNow,
       streamClient: makeStream(reqCh, resCh),
       getMachineStatus: async () => {
         throw new Error('unused');
@@ -1525,16 +1575,49 @@ describe('BotTriggerService & pluggable connectors', () => {
       refreshMachineAcpCapabilities: async () => {
         throw new Error('unused');
       },
-      controlBotTriggers: async (operation) =>
-        await dispatchBotTriggersAction(h.service, operation, { actorUserId: h.userId }),
+      controlBotTriggers: async (operation, meta) => {
+        const verified = await verifyBotTriggersOwnerProof({
+          workspaceId: h.workspaceId,
+          machineId: h.machineId,
+          expectedOwnerUserId: h.userId,
+          requestId: meta.requestId,
+          runtimeNonce: meta.runtimeNonce,
+          ownerSessionId: operation.sessionId,
+          operation,
+          authorize: async (req) => {
+            const grant = issuedGrants.get(req.grantToken);
+            if (!grant) return null;
+            return { allowed: true, ...grant, replyKey: Buffer.alloc(32, 7).toString('base64url') };
+          },
+          signal: meta.signal,
+          now: () => fixedNow,
+        });
+        if (!verified.ok) {
+          return {
+            type: 'session/bot-triggers_response',
+            sessionId: operation.sessionId,
+            ok: false,
+            error: verified.error,
+          };
+        }
+        return await dispatchBotTriggersAction(
+          h.service,
+          { sessionId: operation.sessionId, action: operation.action },
+          { actorUserId: verified.subjectUserId }
+        );
+      },
     });
     const client = new LoroStreamsMachineRpcClient({
       workspaceId: h.workspaceId,
       machineId: h.machineId,
+      now: () => fixedNow,
       streamClient: makeStream(resCh, reqCh),
     });
 
-    const callSealed = async (action: import('@lody/shared').BotTriggerAction) => {
+    const callSealed = async (
+      action: import('@lody/shared').BotTriggerAction,
+      signer: BotTriggersOwnerProofSigner = ownerSigner
+    ) => {
       const requestId = randomUUID();
       const prepared = await client.requestMachineBotTriggers({
         action: 'prepare',
@@ -1551,6 +1634,14 @@ describe('BotTriggerService & pluggable connectors', () => {
         requestId,
         prepared.runtimeNonce,
       ]);
+      const operation = { sessionId: h.coordinatorId, action };
+      const ownerProof = await signer({
+        workspaceId: h.workspaceId,
+        machineId: h.machineId,
+        requestId,
+        runtimeNonce: prepared.runtimeNonce,
+        operation,
+      });
       const recipient = await createRpcSecretRecipient();
       try {
         const executed = await client.requestMachineBotTriggers({
@@ -1559,7 +1650,7 @@ describe('BotTriggerService & pluggable connectors', () => {
           runtimeNonce: prepared.runtimeNonce,
           operationEnvelope: await encryptRpcSecret(
             prepared.operationPublicKey,
-            JSON.stringify({ sessionId: h.coordinatorId, action }),
+            JSON.stringify({ ...operation, ownerProof }),
             context
           ),
           responseKey: recipient.publicKey,
@@ -1579,6 +1670,23 @@ describe('BotTriggerService & pluggable connectors', () => {
 
     await server.start();
     try {
+      // A shared-workspace non-owner cannot configure or read connectors over ordinary Streams.
+      const nonOwnerRes = await callSealed(
+        {
+          kind: 'connection_upsert',
+          payload: makeFeishuConnectionPayload({
+            connectionId: 'conn_e2e_colleague',
+            appSecret: 'sec_colleague_blocked',
+          }),
+        },
+        colleagueSigner
+      );
+      expect(nonOwnerRes).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/Only the Bot owner/i),
+      });
+      expect(await h.secretStore.get('conn_e2e_colleague')).toBeNull();
+
       const connectRes = await callSealed({
         kind: 'connection_upsert',
         payload: makeFeishuConnectionPayload({
@@ -1631,6 +1739,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         error: expect.stringMatching(/another machine/i),
       });
     } finally {
+      abort.abort();
       client.stop();
       server.stop();
     }
