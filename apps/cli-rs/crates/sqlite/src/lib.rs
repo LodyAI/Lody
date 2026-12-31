@@ -26,9 +26,8 @@ pub use e2ee_realtime_journal::{
 pub use e2ee_wipe_fence::{E2eeWipeFenceStore, PendingWipeRecord, RemovedTombstone};
 pub use identity::{
     HardwareProbeFn, HardwareProbeResult, LocalMachineIdentityStore, MachineIdentityConfig,
-    compute_host_fingerprint_hash, derive_deterministic_machine_id, generate_random_uuid_v4,
-    hmac_sha256, normalize_hardware_id, parse_macos_platform_uuid, parse_windows_machine_guid,
-    resolve_linux_machine_id,
+    compute_host_fingerprint_hash, generate_random_uuid_v4, normalize_hardware_id,
+    parse_macos_platform_uuid, parse_windows_machine_guid, resolve_linux_machine_id,
 };
 pub use lease::FileStorageLease;
 use lody_ports::{

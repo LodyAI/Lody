@@ -8,7 +8,6 @@ import {
   acceptSharedAgentConfig,
   applyAgentConfigDraft,
   applyProviderSetupCancellationToFlock,
-  clearProviderRateLimitsFromFlock,
   deleteAgentConfigFromFlock,
   getMachineFlockAgentConfigs,
   getMachineFlockBuiltinAgentOptOuts,
@@ -114,6 +113,251 @@ const failure = (
 /** Flock reorders object keys, so equal rows need not serialize to equal text. */
 const sameJson = (left: unknown, right: unknown): boolean =>
   isDeepStrictEqual(JSON.parse(JSON.stringify(left)), JSON.parse(JSON.stringify(right)));
+
+function canonicalizeJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeJson);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) out[key] = canonicalizeJson(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+export type MachineAgentPublishPlan = {
+  readonly migrated: boolean;
+  readonly projectionDigest: string;
+  readonly deletes: readonly MachineFlockKey[];
+  readonly sets: readonly MachineFlockRow[];
+  readonly rateLimitDeletes: readonly MachineFlockKey[];
+  readonly families: readonly string[];
+  readonly hasDiff: boolean;
+};
+
+export type MachineAgentPublishBreakerState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
+
+export const MACHINE_AGENT_PUBLISH_COALESCE_MS = 1_000;
+export const MACHINE_AGENT_RECOVERY_WINDOW_MS = 10 * 60 * 1_000;
+export const MACHINE_AGENT_MAX_RECOVERIES_IN_WINDOW = 3;
+export const MACHINE_AGENT_OPEN_BACKOFF_INITIAL_MS = 5 * 60 * 1_000;
+export const MACHINE_AGENT_OPEN_BACKOFF_MAX_MS = 60 * 60 * 1_000;
+export const MACHINE_AGENT_HALF_OPEN_SETTLE_MS = 10 * 60 * 1_000;
+
+export type MachineAgentPublishBreakerLogger = {
+  warn(message: string): void;
+  info(message: string): void;
+};
+
+export class MachineAgentPublishBreaker {
+  private state: MachineAgentPublishBreakerState = 'CLOSED';
+  private lastPublishedProjectionDigest: string | null = null;
+  private recoveryTimestamps: number[] = [];
+  private openBackoffMs = MACHINE_AGENT_OPEN_BACKOFF_INITIAL_MS;
+  private halfOpenRecovered = false;
+  private coalesceTimer: ReturnType<typeof setTimeout> | null = null;
+  private probeTimer: ReturnType<typeof setTimeout> | null = null;
+  private settleTimer: ReturnType<typeof setTimeout> | null = null;
+  private cleanedUp = false;
+  private readonly now: () => number;
+
+  constructor(
+    private readonly options: {
+      readonly workspaceId: string;
+      readonly machineId: string;
+      readonly logger: MachineAgentPublishBreakerLogger;
+      readonly onScheduledCheck: () => void;
+      readonly now?: () => number;
+    }
+  ) {
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  get currentState(): MachineAgentPublishBreakerState {
+    return this.state;
+  }
+
+  /**
+   * Synchronously evaluates a precomputed publish plan and applies it if allowed.
+   * Callers MUST NOT `await` between `store.planPublish(shared)` and this call.
+   */
+  runPlan(
+    store: MachineAgentStore,
+    shared: MachineFlockWritableFlock,
+    plan: MachineAgentPublishPlan,
+    options: { readonly fromTimer?: boolean; readonly localMutation?: boolean } = {}
+  ): boolean {
+    if (this.cleanedUp || !plan.migrated) return false;
+
+    const nowMs = this.now();
+
+    if (!plan.hasDiff) {
+      this.lastPublishedProjectionDigest = plan.projectionDigest;
+      // Only close immediately on no-diff during the initial HALF_OPEN probe; once a
+      // HALF_OPEN recovery has been written, wait out the full 10m settle timer so our
+      // own local commit echo does not prematurely close the breaker.
+      if (this.state === 'HALF_OPEN' && !this.halfOpenRecovered) {
+        this.transitionHalfOpenToClosed('no-diff');
+      }
+      return false;
+    }
+
+    // One-time migration or local display projection change: write once immediately even when
+    // OPEN, without 1s coalesce, without resetting backoff, and without consuming recovery budget.
+    const localProjectionChanged =
+      options.localMutation === true ||
+      (this.lastPublishedProjectionDigest !== null &&
+        plan.projectionDigest !== this.lastPublishedProjectionDigest);
+    if (localProjectionChanged) {
+      this.clearCoalesceTimer();
+      const written = store.applyPublishPlan(shared, plan);
+      this.lastPublishedProjectionDigest = plan.projectionDigest;
+      return written;
+    }
+
+    // Otherwise the local projection is unchanged (including the first publish after startup),
+    // so overwriting shared rows is a "recovery" governed by the debounce + circuit breaker.
+    if (this.state === 'OPEN') {
+      return false;
+    }
+
+    if (this.state === 'HALF_OPEN') {
+      if (this.halfOpenRecovered) {
+        // Shared rows were altered again during the 10m settle window -> re-open with doubled backoff.
+        this.clearSettleTimer();
+        this.halfOpenRecovered = false;
+        this.openBackoffMs = Math.min(this.openBackoffMs * 2, MACHINE_AGENT_OPEN_BACKOFF_MAX_MS);
+        this.enterOpen(nowMs, plan.families);
+        return false;
+      }
+      // First recovery attempt after entering HALF_OPEN: perform one recovery and wait 10m to settle.
+      const written = store.applyPublishPlan(shared, plan);
+      this.lastPublishedProjectionDigest = plan.projectionDigest;
+      if (written) {
+        this.halfOpenRecovered = true;
+        this.armSettleTimer();
+      }
+      return written;
+    }
+
+    // CLOSED: coalesce bursts with a fixed 1s delay from the first event (subsequent events do not reset).
+    if (!options.fromTimer) {
+      if (!this.coalesceTimer) {
+        this.coalesceTimer = setTimeout(() => {
+          this.coalesceTimer = null;
+          if (!this.cleanedUp) this.options.onScheduledCheck();
+        }, MACHINE_AGENT_PUBLISH_COALESCE_MS);
+        this.coalesceTimer.unref?.();
+      }
+      return false;
+    }
+
+    this.pruneRecoveryWindow(nowMs);
+    if (this.recoveryTimestamps.length >= MACHINE_AGENT_MAX_RECOVERIES_IN_WINDOW) {
+      this.enterOpen(nowMs, plan.families);
+      return false;
+    }
+
+    const written = store.applyPublishPlan(shared, plan);
+    this.lastPublishedProjectionDigest = plan.projectionDigest;
+    if (written) {
+      this.recoveryTimestamps.push(nowMs);
+    }
+    return written;
+  }
+
+  /**
+   * Re-arms the probe timer when an async scheduled check fails before reaching `runPlan`
+   * (e.g., `openFlockDoc` threw while in `HALF_OPEN`), preventing the breaker from getting stuck.
+   */
+  rearmHalfOpenProbeOnError(): void {
+    if (this.cleanedUp || this.state !== 'HALF_OPEN' || this.halfOpenRecovered) return;
+    if (this.probeTimer) return;
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = null;
+      if (this.cleanedUp || this.state !== 'HALF_OPEN' || this.halfOpenRecovered) return;
+      this.options.onScheduledCheck();
+    }, this.openBackoffMs);
+    this.probeTimer.unref?.();
+  }
+
+  cleanUp(): void {
+    this.cleanedUp = true;
+    this.clearCoalesceTimer();
+    this.clearProbeTimer();
+    this.clearSettleTimer();
+  }
+
+  private pruneRecoveryWindow(nowMs: number): void {
+    const cutoff = nowMs - MACHINE_AGENT_RECOVERY_WINDOW_MS;
+    this.recoveryTimestamps = this.recoveryTimestamps.filter((ts) => ts > cutoff);
+  }
+
+  private enterOpen(nowMs: number, families: readonly string[]): void {
+    this.state = 'OPEN';
+    this.clearCoalesceTimer();
+    this.clearSettleTimer();
+    const backoffMs = this.openBackoffMs;
+    const nextProbeAt = new Date(nowMs + backoffMs).toISOString();
+    this.options.logger.warn(
+      `[${this.options.workspaceId}] Machine Agent republish circuit OPEN (machineId=${this.options.machineId} recoveries=${this.recoveryTimestamps.length} families=${families.join(',')} nextProbeAt=${nextProbeAt})`
+    );
+    this.clearProbeTimer();
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = null;
+      if (this.cleanedUp || this.state !== 'OPEN') return;
+      this.state = 'HALF_OPEN';
+      this.halfOpenRecovered = false;
+      this.options.onScheduledCheck();
+    }, backoffMs);
+    this.probeTimer.unref?.();
+  }
+
+  private armSettleTimer(): void {
+    this.clearSettleTimer();
+    this.settleTimer = setTimeout(() => {
+      this.settleTimer = null;
+      if (this.cleanedUp || this.state !== 'HALF_OPEN') return;
+      this.transitionHalfOpenToClosed('settled');
+    }, MACHINE_AGENT_HALF_OPEN_SETTLE_MS);
+    this.settleTimer.unref?.();
+  }
+
+  private transitionHalfOpenToClosed(reason: 'no-diff' | 'settled'): void {
+    this.clearSettleTimer();
+    this.clearProbeTimer();
+    this.state = 'CLOSED';
+    this.halfOpenRecovered = false;
+    this.recoveryTimestamps = [];
+    this.openBackoffMs = MACHINE_AGENT_OPEN_BACKOFF_INITIAL_MS;
+    this.options.logger.info(
+      `[${this.options.workspaceId}] Machine Agent republish circuit CLOSED (machineId=${this.options.machineId} reason=${reason})`
+    );
+  }
+
+  private clearCoalesceTimer(): void {
+    if (this.coalesceTimer) {
+      clearTimeout(this.coalesceTimer);
+      this.coalesceTimer = null;
+    }
+  }
+
+  private clearProbeTimer(): void {
+    if (this.probeTimer) {
+      clearTimeout(this.probeTimer);
+      this.probeTimer = null;
+    }
+  }
+
+  private clearSettleTimer(): void {
+    if (this.settleTimer) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = null;
+    }
+  }
+}
 
 const isPlainLocalAgent = (config: AgentConfigMeta, localAgentTypes: readonly string[]) =>
   config.cliType === 'builtin' &&
@@ -362,9 +606,19 @@ export class MachineAgentStore {
     }
   }
 
-  /** Make the shared document match this store. Returns whether it had to change. */
-  publish(shared: MachineFlockWritableFlock): boolean {
-    if (!this.state.migrated) return false;
+  /** Pure diff calculation between this store's display projection and the shared Machine Flock. */
+  planPublish(shared: MachineFlockWritableFlock): MachineAgentPublishPlan {
+    if (!this.state.migrated) {
+      return {
+        migrated: false,
+        projectionDigest: '',
+        deletes: [],
+        sets: [],
+        rateLimitDeletes: [],
+        families: [],
+        hasDiff: false,
+      };
+    }
     const desired = new Map<string, MachineFlockRow>();
     for (const row of Object.values(readMachineFlockRowsFromFlock(this.flock))) {
       const published = projectMachineAgentRow(row);
@@ -377,8 +631,21 @@ export class MachineAgentStore {
       const value = { ...(published.value as AgentConfigMeta), needsReview: true as const };
       desired.set(serializeMachineFlockKey(published.key), { key: published.key, value });
     }
-    const now = this.options.now();
-    let changed = false;
+
+    const canonicalProjection = [...desired.entries()]
+      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+      .map(([key, row]) => [key, canonicalizeJson(row.value)]);
+    const projectionDigest = createHash('sha256')
+      .update(
+        JSON.stringify({
+          rows: canonicalProjection,
+          deleted: [...this.state.deleted].sort(),
+        })
+      )
+      .digest('hex');
+
+    const deletes: MachineFlockKey[] = [];
+    const families = new Set<string>();
     for (const family of OWNED_SHARED_FAMILIES)
       for (const row of [...shared.scan({ prefix: [family] })]) {
         if (row.value === undefined) continue;
@@ -386,18 +653,53 @@ export class MachineAgentStore {
         const wanted = desired.get(id);
         if (wanted && sameJson(row.value, wanted.value)) desired.delete(id);
         else if (!wanted) {
-          shared.delete(row.key as unknown as MachineFlockKey, now);
-          changed = true;
+          deletes.push(row.key as unknown as MachineFlockKey);
+          families.add(family);
         }
       }
-    for (const row of desired.values()) {
-      shared.set(row.key, row.value, now);
-      changed = true;
+    const sets = [...desired.values()];
+    for (const row of sets) {
+      if (typeof row.key[0] === 'string') families.add(row.key[0]);
     }
-    if (changed) shared.commit();
-    for (const id of this.state.deleted)
-      changed = clearProviderRateLimitsFromFlock(shared, id as AgentConfigId, now) || changed;
-    return changed;
+
+    const rateLimitDeletes: MachineFlockKey[] = [];
+    if (this.state.deleted.length > 0) {
+      for (const id of this.state.deleted) {
+        for (const row of [...shared.scan({ prefix: ['rateLimit', id] })]) {
+          if (row.value !== undefined) {
+            rateLimitDeletes.push(row.key as unknown as MachineFlockKey);
+          }
+        }
+      }
+      if (rateLimitDeletes.length > 0) families.add('rateLimit');
+    }
+
+    return {
+      migrated: true,
+      projectionDigest,
+      deletes,
+      sets,
+      rateLimitDeletes,
+      families: [...families].sort(),
+      hasDiff: deletes.length > 0 || sets.length > 0 || rateLimitDeletes.length > 0,
+    };
+  }
+
+  /** Synchronously applies a precomputed publish plan in one Flock commit. */
+  applyPublishPlan(shared: MachineFlockWritableFlock, plan: MachineAgentPublishPlan): boolean {
+    if (!plan.migrated || !plan.hasDiff) return false;
+    const now = this.options.now();
+    for (const key of plan.deletes) shared.delete(key, now);
+    for (const row of plan.sets) shared.set(row.key, row.value, now);
+    for (const key of plan.rateLimitDeletes) shared.delete(key, now);
+    shared.commit();
+    return true;
+  }
+
+  /** Make the shared document match this store. Returns whether it had to change. */
+  publish(shared: MachineFlockWritableFlock): boolean {
+    const plan = this.planPublish(shared);
+    return this.applyPublishPlan(shared, plan);
   }
 
   private apply(
