@@ -272,12 +272,7 @@ export const settingsDialogOpenAtom = atom(
       settingsNavigationAtom,
       open
         ? { ...navigation, open }
-        : {
-            open,
-            location: { ...navigation.location, plugin: null },
-            past: [],
-            future: [],
-          }
+        : { ...closedSettings, location: { ...navigation.location, plugin: null } }
     );
   }
 );
