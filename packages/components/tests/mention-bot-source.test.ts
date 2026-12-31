@@ -11,8 +11,9 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import {
-  extractDirectColleagueBotRequest,
-  findLeadingColleagueBotMention,
+  readDirectColleagueMessage,
+  resolveColleagueMentionTarget,
+  resolveColleagueSendBlock,
 } from '../src/components/bot/bot-collab-request-send';
 import {
   buildBotMentionItems,
@@ -105,46 +106,56 @@ describe('Bot mention source and direct colleague request routing', () => {
     ]);
   });
 
-  it('extracts only leading @ColleaguePrimaryBot messages and leaves mid-sentence or specialist mentions untouched', () => {
-    const direct = expand('@Alice confirm the release window', itemsForBob);
-    expect(
-      extractDirectColleagueBotRequest({
-        inputBlocks: [{ type: 'text', text: direct.text, spans: direct.spans }],
-        bots: allBots,
-        currentUserId: 'user-bob-1',
-        workspaceId: wsId,
-      })
-    ).toMatchObject({ targetBot: alicePrimary, prompt: 'confirm the release window' });
-
-    const midSentence = expand(
-      'Draft notes first, then ask @Alice about release timing',
+  const read = (draft: string, hasAttachments = false) => {
+    const { text, spans } = expand(draft, itemsForBob);
+    return readDirectColleagueMessage({
+      inputBlocks: [{ type: 'text', text, spans }],
+      hasAttachments,
+      bots: allBots,
+      currentUserId: 'user-bob-1',
+      workspaceId: wsId,
+    });
+  };
+  const target = (draft: string) =>
+    resolveColleagueMentionTarget(
+      hydrateBotMentionsFromText(draft, itemsForBob).mentions,
       itemsForBob
     );
-    expect(
-      extractDirectColleagueBotRequest({
-        inputBlocks: [{ type: 'text', text: midSentence.text, spans: midSentence.spans }],
-        bots: allBots,
-        currentUserId: 'user-bob-1',
-        workspaceId: wsId,
-      })
-    ).toBeNull();
 
-    const specialist = expand('@Release-Bot check the build', itemsForBob);
-    expect(
-      extractDirectColleagueBotRequest({
-        inputBlocks: [{ type: 'text', text: specialist.text, spans: specialist.spans }],
-        bots: allBots,
-        currentUserId: 'user-bob-1',
-        workspaceId: wsId,
-      })
-    ).toBeNull();
-    expect(findLeadingColleagueBotMention('@Alice deploy at 4pm', itemsForBob)).toMatchObject({
-      value: alicePrimary.id,
-      isColleaguePrimary: true,
+  it('delivers the whole message wherever the colleague is mentioned', () => {
+    expect(read('@Alice confirm the release window')).toMatchObject({
+      kind: 'message',
+      message: { targetBot: alicePrimary, text: '@Alice confirm the release window' },
     });
-    expect(findLeadingColleagueBotMention('  @alice', itemsForBob)?.value).toBe(alicePrimary.id);
-    expect(findLeadingColleagueBotMention('ping @Alice later', itemsForBob)).toBeNull();
-    expect(findLeadingColleagueBotMention('@Release-Bot check build', itemsForBob)).toBeNull();
+    expect(read('Could @Alice check the release time')).toMatchObject({
+      kind: 'message',
+      message: { targetBot: alicePrimary, text: 'Could @Alice check the release time' },
+    });
+    expect(target('Could @Alice check the release time')).toMatchObject({
+      kind: 'single',
+      item: { value: alicePrimary.id },
+    });
+  });
+
+  it('keeps specialist and multi-Bot messages with the sender’s own assistant', () => {
+    expect(read('@Release-Bot check the build')).toBeNull();
+    expect(target('@Release-Bot check the build')).toBeNull();
+    expect(read('@Alice and @Release-Bot check the build')).toBeNull();
+    expect(target('@Alice and @Release-Bot check the build')).toEqual({ kind: 'multiple' });
+  });
+
+  it('needs text or an attachment beside the mention', () => {
+    expect(read('@Alice ')).toEqual({ kind: 'empty' });
+    expect(read('@Alice ', true)).toMatchObject({ kind: 'message' });
+  });
+
+  it('refuses in an encrypted workspace only what a request row cannot carry', () => {
+    const check = (text: string, hasAttachments: boolean, encrypted = true) =>
+      resolveColleagueSendBlock({ encrypted, text, hasAttachments });
+    expect(check('short', false)).toBeNull();
+    expect(check('short', true)).toBe('encrypted_attachments');
+    expect(check('x'.repeat(20_000), false)).toBe('encrypted_long_text');
+    expect(check('x'.repeat(20_000), true, false)).toBeNull();
   });
 
   it('offers own Primary Bot, own Specialist Bots, and shared Team Bots under direct scope without colleague Primary Bots', () => {

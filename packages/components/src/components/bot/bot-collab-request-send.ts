@@ -1,8 +1,14 @@
 import {
   BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS,
+  buildBotCollabNoticeMeta,
   buildHumanMessageAuthor,
   canReadWorkspaceBot,
+  excerptBotCollabText,
+  getServerNow,
+  pickBotCollabRequestBase,
+  toBotCollabAttachment,
   verifyWorkspaceBotOwnership,
+  type BotCollabAttachment,
   type BotCollabRequestDoc,
   type BotCollabRequestKind,
   type BotId,
@@ -12,8 +18,11 @@ import {
   type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
+import type { TFunction } from 'i18next';
 import { v4 as uuidv4 } from 'uuid';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
+import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
+import { prepareDraftAttachments } from '@/lib/session-attachment-preparation';
 import { writeWorkspaceBotCollabRequest } from '@/lib/workspace-catalog-write';
 
 type WorkspaceMemberDisplayLike = {
@@ -42,152 +51,326 @@ export function resolveWorkspaceMemberDisplayName(
   return emailLocal || undefined;
 }
 
-type DirectColleagueBotRequestMatch = {
+/** How a message that mentions one colleague is delivered from the user's own assistant. */
+export type ColleagueSendMode = BotCollabRequestKind | 'assistant';
+
+type DirectColleagueMessage = {
   readonly targetBot: WorkspaceBot;
-  readonly prompt: string;
+  /** What the colleague receives: the whole message, with the mention as readable text. */
+  readonly text: string;
   readonly originalText: string;
   readonly originalSpans: readonly MessageTextSpan[];
+  /** Attachments that were already uploaded when the message was sent. */
+  readonly attachmentBlocks: readonly SessionInputBlock[];
 };
 
 /**
- * Detects a direct `@ColleaguePrimaryBot <question>` message sent from the
- * user's own Primary Bot composer.
- *
- * Matches ONLY when:
- * - There are no attachments (so file-heavy multi-step prompts keep their normal agent path).
- * - The message consists of a single text block whose leading non-whitespace token is a
- *   single committed `kind: 'bot'` mention span targeting a colleague's active Primary Bot.
- * - There is non-empty question text after that `@mention`.
- *
- * Mid-sentence `@Colleague` mentions (e.g. "summarize today's notes, then ask @Alice ...")
- * return `null` so the user's own Bot handles them and calls `lody_bot_request` when ready.
+ * Reads a composed message that names exactly one Bot, a colleague's Primary Bot,
+ * anywhere in its text. Any other mention keeps the message with the user's own
+ * assistant. `empty` means there is nothing to deliver besides the mention.
  */
-export function extractDirectColleagueBotRequest(args: {
+export function readDirectColleagueMessage(args: {
   inputBlocks: readonly SessionInputBlock[];
   hasAttachments?: boolean;
   bots: readonly WorkspaceBot[];
   currentUserId: string | null | undefined;
   workspaceId: WorkspaceId | string | null | undefined;
-}): DirectColleagueBotRequestMatch | null {
+}): { kind: 'message'; message: DirectColleagueMessage } | { kind: 'empty' } | null {
   const { inputBlocks, hasAttachments, bots, currentUserId, workspaceId } = args;
-  if (hasAttachments || !currentUserId || !workspaceId) return null;
-  if (inputBlocks.length !== 1) return null;
-  const block = inputBlocks[0];
-  if (!block || block.type !== 'text') return null;
+  if (!currentUserId || !workspaceId) return null;
+  const textBlocks = inputBlocks.filter((block) => block.type === 'text');
+  const attachmentBlocks = inputBlocks.filter((block) => block.type !== 'text');
+  const block = textBlocks[0];
+  if (textBlocks.length !== 1 || !block) return null;
 
-  const text = block.text;
   const spans = block.spans ?? [];
   const botSpans = spans.filter((span) => span.kind === 'bot' && Boolean(span.target));
-  if (botSpans.length !== 1) return null;
-  const firstBotSpan = botSpans[0]!;
+  const mention = botSpans[0];
+  if (!mention || botSpans.length !== 1) return null;
 
-  // Must lead the message (only optional whitespace before the @mention).
-  if (text.slice(0, firstBotSpan.start).trim().length > 0) return null;
+  const targetBot = bots.find((bot) => bot.id === mention.target);
+  if (
+    !targetBot ||
+    targetBot.kind !== 'primary' ||
+    targetBot.ownerUserId === currentUserId ||
+    !canReadWorkspaceBot(targetBot, currentUserId) ||
+    !verifyWorkspaceBotOwnership(targetBot, workspaceId)
+  ) {
+    return null;
+  }
 
-  const targetBot = bots.find((bot) => bot.id === firstBotSpan.target);
-  if (!targetBot) return null;
-  if (targetBot.kind !== 'primary') return null;
-  if (targetBot.ownerUserId === currentUserId) return null;
-  if (!canReadWorkspaceBot(targetBot, currentUserId)) return null;
-  if (!verifyWorkspaceBotOwnership(targetBot, workspaceId)) return null;
-
-  const rawPrompt = text.slice(firstBotSpan.end).trim();
-  if (!rawPrompt) return null;
-  const prompt =
-    rawPrompt.length > BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS
-      ? rawPrompt.slice(0, BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS).trimEnd()
-      : rawPrompt;
-
+  const before = block.text.slice(0, mention.start);
+  const after = block.text.slice(mention.end);
+  if (!`${before}${after}`.trim() && attachmentBlocks.length === 0 && !hasAttachments) {
+    return { kind: 'empty' };
+  }
   return {
-    targetBot,
-    prompt,
-    originalText: text,
-    originalSpans: spans,
+    kind: 'message',
+    message: {
+      targetBot,
+      text: `${before}@${mention.label}${after}`.trim(),
+      originalText: block.text,
+      originalSpans: spans,
+      attachmentBlocks,
+    },
   };
 }
 
-/**
- * Matches a leading `@<slug>` token in raw composer draft text against mentionable
- * colleague Primary Bots so the composer can display the Notify / Request toggle
- * only when the user is addressing a colleague directly.
- */
-export function findLeadingColleagueBotMention<
-  T extends { readonly slug: string; readonly isColleaguePrimary: boolean },
->(text: string, items: readonly T[]): T | null {
-  const trimmed = text.trimStart();
-  if (!trimmed.startsWith('@') || items.length === 0) return null;
-  const end = trimmed.search(/\s/);
-  const token = (end === -1 ? trimmed.slice(1) : trimmed.slice(1, end)).toLowerCase();
-  if (!token) return null;
-  return items.find((item) => item.isColleaguePrimary && item.slug.toLowerCase() === token) ?? null;
+/** Which send choices the composer offers for the Bots its current text mentions. */
+export function resolveColleagueMentionTarget<
+  T extends { readonly value: string; readonly isColleaguePrimary: boolean },
+>(
+  mentions: readonly { readonly kind?: string; readonly value: string }[],
+  items: readonly T[]
+): { kind: 'single'; item: T } | { kind: 'multiple' } | null {
+  const mentioned = mentions.filter((mention) => mention.kind === 'bot');
+  const colleagues = mentioned.flatMap(
+    (mention) => items.find((item) => item.value === mention.value && item.isColleaguePrimary) ?? []
+  );
+  const first = colleagues[0];
+  if (!first) return null;
+  return mentioned.length === 1 ? { kind: 'single', item: first } : { kind: 'multiple' };
 }
 
+export type BotCollabSendErrorCode =
+  | 'encrypted_attachments'
+  | 'encrypted_long_text'
+  | 'unshareable';
+
+export class BotCollabSendError extends Error {
+  constructor(readonly code: BotCollabSendErrorCode) {
+    super(code);
+    this.name = 'BotCollabSendError';
+  }
+}
+
+export function formatBotCollabSendError(code: BotCollabSendErrorCode, t: TFunction): string {
+  switch (code) {
+    case 'encrypted_attachments':
+      return t(
+        'bot.collab.sendError.encryptedAttachments',
+        'Attachments can’t be sent to colleagues in an encrypted workspace yet'
+      );
+    case 'encrypted_long_text':
+      return t(
+        'bot.collab.sendError.encryptedLongText',
+        'Messages to colleagues are limited to {{max}} characters in an encrypted workspace',
+        { max: BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS }
+      );
+    case 'unshareable':
+      return t('bot.collab.sendError.unshareable', 'An attachment can’t be shared with colleagues');
+  }
+}
+
+/** Text beyond the inline limit travels in full as a file. */
+export const isLongColleagueMessage = (text: string): boolean =>
+  text.trim().length > BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS;
+
 /**
- * Deterministically submits a direct `@ColleaguePrimaryBot <text>` notification or request:
- * 1. Writes a `pending` `BotCollabRequestDoc` into Workspace Flock (zero wake on target Bot).
- * 2. Appends the requester's user turn + live `bot_collab_request` notice into `fromSessionId`
- *    so the requester tracks pending/approved/rejected state and reads the reply inline.
+ * Why this workspace cannot carry the message, or `null`. An encrypted file key may
+ * only live in protected conversation content, never in a request row.
  */
-export async function submitDirectColleagueBotRequest(args: {
+export function resolveColleagueSendBlock(args: {
+  encrypted: boolean;
+  text: string;
+  hasAttachments: boolean;
+}): BotCollabSendErrorCode | null {
+  if (!args.encrypted) return null;
+  if (args.hasAttachments) return 'encrypted_attachments';
+  return isLongColleagueMessage(args.text) ? 'encrypted_long_text' : null;
+}
+
+/** Uploads everything the request needs, or throws before any request exists. */
+async function prepareColleagueContent(args: {
   runtime: WorkspaceRuntime;
-  match: DirectColleagueBotRequestMatch;
-  kind?: BotCollabRequestKind;
   fromUserId: string;
-  fromUserName?: string;
   fromSessionId: SessionId;
-  fromBotId?: BotId;
-  toOwnerName?: string;
-}): Promise<BotCollabRequestDoc> {
-  const {
-    runtime,
-    match,
-    kind = 'notify',
-    fromUserId,
-    fromUserName,
-    fromSessionId,
-    fromBotId,
-    toOwnerName,
-  } = args;
+  text: string;
+  attachments: readonly SessionAttachmentDraft[];
+  attachmentBlocks: readonly SessionInputBlock[];
+  token: string | null;
+  signal: AbortSignal;
+  onAttachments?: (attachments: SessionAttachmentDraft[]) => void;
+}): Promise<Pick<BotCollabRequestDoc, 'prompt' | 'attachments' | 'promptFileId'>> {
+  const { runtime, fromSessionId } = args;
+  const text = args.text.trim();
+  const long = isLongColleagueMessage(text);
+  const blocked = resolveColleagueSendBlock({
+    encrypted: runtime.contentMode === 'e2ee',
+    text,
+    hasAttachments: args.attachments.length > 0 || args.attachmentBlocks.length > 0,
+  });
+  if (blocked) throw new BotCollabSendError(blocked);
+
+  const share = (block: SessionInputBlock): BotCollabAttachment => {
+    const shared = toBotCollabAttachment(block, fromSessionId);
+    if (!shared) throw new BotCollabSendError('unshareable');
+    return shared;
+  };
+  const attachments = args.attachmentBlocks.map(share);
+  const now = getServerNow();
+  const textDraft: SessionAttachmentDraft | null = long
+    ? {
+        id: uuidv4(),
+        kind: 'file',
+        source: new Blob([text], { type: 'text/markdown' }),
+        name: 'message.md',
+        mimeType: 'text/markdown',
+        lastModified: now,
+      }
+    : null;
+  const drafts = [
+    // A copy kept on this computer has to be sent again for the colleague to open it.
+    ...args.attachments.map((item) =>
+      item.ready && !toBotCollabAttachment(item.ready, fromSessionId)
+        ? { ...item, ready: undefined }
+        : item
+    ),
+    ...(textDraft ? [textDraft] : []),
+  ];
+
+  let promptFileId: string | undefined;
+  if (drafts.length > 0) {
+    const prepared = await prepareDraftAttachments({
+      content: { mode: 'plaintext' },
+      shareable: true,
+      resources: runtime.sendResources,
+      signal: args.signal,
+      token: () => args.token,
+      localMachineId: () => null,
+      record: {
+        workspaceId: runtime.workspaceId,
+        sessionId: fromSessionId,
+        attachments: drafts,
+        entry: {
+          id: `bot_collab:${uuidv4()}`,
+          role: 'user',
+          userId: args.fromUserId,
+          timestamp: new Date(now).toISOString(),
+          items: [],
+          finished: true,
+          fileDiff: [],
+          inputConfig: { inputBlocks: [] },
+        },
+      },
+      update: (next) => args.onAttachments?.(next.filter((item) => item.id !== textDraft?.id)),
+    });
+    for (const item of prepared.attachments) {
+      if (!item.ready) throw new BotCollabSendError('unshareable');
+      const shared = share(item.ready);
+      attachments.push(shared);
+      if (item.id === textDraft?.id && shared.type === 'file') promptFileId = shared.fileId;
+    }
+  }
+  return {
+    prompt: long ? excerptBotCollabText(text) : text,
+    ...(attachments.length > 0 ? { attachments } : {}),
+    ...(promptFileId ? { promptFileId } : {}),
+  };
+}
+
+type ColleagueSender = {
+  readonly fromUserId: string;
+  readonly fromUserName?: string;
+  /** The sender's own Primary Bot conversation, which also stores the uploads. */
+  readonly fromSessionId: SessionId;
+  readonly fromBotId?: BotId;
+};
+
+/**
+ * Sends one message to a colleague's assistant: a `pending` request the colleague has
+ * to act on. It never wakes the target Bot, and nothing is written until every upload
+ * succeeded.
+ */
+export async function sendColleagueRequest(
+  args: ColleagueSender & {
+    runtime: WorkspaceRuntime;
+    targetBot: WorkspaceBot;
+    toOwnerName?: string;
+    kind: BotCollabRequestKind;
+    text: string;
+    attachments?: readonly SessionAttachmentDraft[];
+    attachmentBlocks?: readonly SessionInputBlock[];
+    token: string | null;
+    onAttachments?: (attachments: SessionAttachmentDraft[]) => void;
+  }
+): Promise<BotCollabRequestDoc> {
+  const { runtime, targetBot, kind, fromUserName, toOwnerName, fromBotId } = args;
+  const content = await runtime.sendResources.run((signal) =>
+    prepareColleagueContent({
+      runtime,
+      fromUserId: args.fromUserId,
+      fromSessionId: args.fromSessionId,
+      text: args.text,
+      attachments: args.attachments ?? [],
+      attachmentBlocks: args.attachmentBlocks ?? [],
+      token: args.token,
+      signal,
+      onAttachments: args.onAttachments,
+    })
+  );
   const now = Date.now();
-  const requestId = `req_${uuidv4()}`;
   const doc: BotCollabRequestDoc = {
     v: 1,
-    id: requestId,
+    id: `req_${uuidv4()}`,
     ...(kind === 'notify' ? { kind: 'notify' as const } : {}),
-    toBotId: match.targetBot.id,
-    toOwnerUserId: match.targetBot.ownerUserId,
-    toBotName: match.targetBot.name,
+    toBotId: targetBot.id,
+    toOwnerUserId: targetBot.ownerUserId,
+    toBotName: targetBot.name,
     ...(toOwnerName ? { toOwnerName } : {}),
-    fromUserId,
+    fromUserId: args.fromUserId,
     ...(fromUserName ? { fromUserName } : {}),
-    fromSessionId,
+    fromSessionId: args.fromSessionId,
     ...(fromBotId ? { fromBotId } : {}),
-    prompt: match.prompt,
+    ...content,
     status: 'pending',
     createdAt: now,
     updatedAt: now,
   };
-
   await writeWorkspaceBotCollabRequest(runtime, doc);
+  return doc;
+}
 
-  const userTurnId = uuidv4();
-  const timestamp = new Date(now).toISOString();
-  await runtime.sendResources.withSessionStore(fromSessionId, async (store) => {
+/** Sends a failed request again under a new id, reusing what was already uploaded. */
+export async function resendColleagueRequest(
+  runtime: WorkspaceRuntime,
+  request: BotCollabRequestDoc
+): Promise<void> {
+  const now = Date.now();
+  const { reviewBeforeSend: _review, ...base } = pickBotCollabRequestBase(request);
+  await writeWorkspaceBotCollabRequest(runtime, {
+    ...base,
+    id: `req_${uuidv4()}`,
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  });
+}
+
+/** Shows a request sent by `@` mention in the sender's own assistant conversation. */
+export async function appendDirectRequestCard(args: {
+  runtime: WorkspaceRuntime;
+  request: BotCollabRequestDoc;
+  message: DirectColleagueMessage;
+}): Promise<void> {
+  const { runtime, request, message } = args;
+  const { fromUserId, fromUserName, createdAt } = request;
+  await runtime.sendResources.withSessionStore(request.fromSessionId, async (store) => {
     await store.sessionData.commands.applyHistoryAction({
       kind: 'upsert-turn',
       turn: {
-        id: userTurnId,
+        id: uuidv4(),
         role: 'user',
         userId: fromUserId,
         author: buildHumanMessageAuthor(fromUserId, fromUserName),
         status: 'handled',
-        timestamp,
+        timestamp: new Date(createdAt).toISOString(),
         fileDiff: [],
         items: [
           {
             type: 'text',
-            text: match.originalText,
-            ...(match.originalSpans.length > 0 ? { spans: [...match.originalSpans] } : {}),
+            text: message.originalText,
+            ...(message.originalSpans.length > 0 ? { spans: [...message.originalSpans] } : {}),
           },
         ],
       },
@@ -195,29 +378,18 @@ export async function submitDirectColleagueBotRequest(args: {
     await store.sessionData.commands.applyHistoryAction({
       kind: 'upsert-turn',
       turn: {
-        id: `bot_collab_request:${requestId}`,
+        id: `bot_collab_request:${request.id}`,
         role: 'assistant',
-        timestamp: new Date(now + 1).toISOString(),
+        timestamp: new Date(createdAt + 1).toISOString(),
         fileDiff: [],
         items: [
           {
             type: 'system_notice',
             name: 'bot_collab_request',
-            meta: {
-              requestId,
-              ...(kind === 'notify' ? { kind: 'notify' as const } : {}),
-              toBotId: doc.toBotId,
-              toBotName: doc.toBotName,
-              toOwnerUserId: doc.toOwnerUserId,
-              ...(toOwnerName ? { toOwnerName } : {}),
-              prompt: doc.prompt,
-              createdAt: now,
-            },
+            meta: buildBotCollabNoticeMeta(request, 'outgoing'),
           },
         ],
       },
     });
   });
-
-  return doc;
 }

@@ -1,5 +1,6 @@
 import {
   applyBotAvatarsFlockEvents,
+  applyBotCollabHistoryFlockEvents,
   applyBotRequestsFlockEvents,
   applyBotWorkItemFlockEvents,
   getBotAvatarsFlockDocId,
@@ -7,6 +8,7 @@ import {
   getBotStateFlockDocId,
   readAllBotRequestsByBotFromFlock,
   readBotAvatarsFromFlock,
+  readBotCollabHistoryFromBotFlock,
   readBotWorkItemsFromBotFlock,
   type BotAvatarRow,
   type BotCollabRequestDoc,
@@ -172,14 +174,30 @@ export const EMPTY_BOT_REQUESTS_BY_BOT: Readonly<
 > = Object.freeze({});
 export const EMPTY_BOT_AVATAR_ROWS: Readonly<Record<string, BotAvatarRow>> = Object.freeze({});
 
-const workItemsRooms = createKeyedSharedFlockRoomRegistry<Readonly<Record<string, BotWorkItemDoc>>>(
-  {
-    label: 'bot state flock',
-    empty: EMPTY_BOT_WORK_ITEMS,
-    read: readBotWorkItemsFromBotFlock,
-    applyEvents: applyBotWorkItemFlockEvents,
-  }
-);
+export const EMPTY_BOT_REQUESTS: Readonly<Record<string, BotCollabRequestDoc>> = Object.freeze({});
+
+/** Everything in one Bot's private state Flock, so each room is joined once. */
+type BotStateSnapshot = {
+  readonly workItems: Readonly<Record<string, BotWorkItemDoc>>;
+  /** The owner's own copy of settled requests they sent or received. */
+  readonly collabHistory: Readonly<Record<string, BotCollabRequestDoc>>;
+};
+
+const botStateRooms = createKeyedSharedFlockRoomRegistry<BotStateSnapshot>({
+  label: 'bot state flock',
+  empty: Object.freeze({ workItems: EMPTY_BOT_WORK_ITEMS, collabHistory: EMPTY_BOT_REQUESTS }),
+  read: (flock) => ({
+    workItems: readBotWorkItemsFromBotFlock(flock),
+    collabHistory: readBotCollabHistoryFromBotFlock(flock),
+  }),
+  applyEvents: (previous, events) => {
+    const workItems = applyBotWorkItemFlockEvents(previous.workItems, events);
+    const collabHistory = applyBotCollabHistoryFlockEvents(previous.collabHistory, events);
+    return workItems === previous.workItems && collabHistory === previous.collabHistory
+      ? previous
+      : { workItems, collabHistory };
+  },
+});
 
 const collabRequestsRooms = createKeyedSharedFlockRoomRegistry<
   Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>>
@@ -202,7 +220,10 @@ export function peekBotWorkItemsRoom(
   botId: BotId | null | undefined
 ): Readonly<Record<string, BotWorkItemDoc>> | null {
   if (!runtime || !botId) return null;
-  return workItemsRooms.peek(runtime, getBotStateFlockDocId(runtime.workspaceId, botId));
+  return (
+    botStateRooms.peek(runtime, getBotStateFlockDocId(runtime.workspaceId, botId))?.workItems ??
+    null
+  );
 }
 
 export function acquireBotWorkItemsRoom(
@@ -210,11 +231,43 @@ export function acquireBotWorkItemsRoom(
   botId: BotId,
   listener: (items: Readonly<Record<string, BotWorkItemDoc>>) => void
 ) {
-  return workItemsRooms.acquire(
+  let current: Readonly<Record<string, BotWorkItemDoc>> | null = null;
+  const lease = botStateRooms.acquire(
     runtime,
     getBotStateFlockDocId(runtime.workspaceId, botId),
-    listener
+    ({ workItems }) => {
+      if (current === workItems) return;
+      current = workItems;
+      listener(workItems);
+    }
   );
+  current = lease.snapshot.workItems;
+  return { snapshot: lease.snapshot.workItems, release: lease.release };
+}
+
+export function peekBotCollabHistoryRoom(
+  runtime: WorkspaceRuntime | null,
+  primaryBotId: BotId | null | undefined
+): Readonly<Record<string, BotCollabRequestDoc>> | null {
+  if (!runtime || !primaryBotId) return null;
+  return (
+    botStateRooms.peek(runtime, getBotStateFlockDocId(runtime.workspaceId, primaryBotId))
+      ?.collabHistory ?? null
+  );
+}
+
+/** One person's saved requests, read from their own Primary Bot's state. */
+export function acquireBotCollabHistoryRoom(
+  runtime: WorkspaceRuntime,
+  primaryBotId: BotId,
+  listener: (history: Readonly<Record<string, BotCollabRequestDoc>>) => void
+) {
+  const lease = botStateRooms.acquire(
+    runtime,
+    getBotStateFlockDocId(runtime.workspaceId, primaryBotId),
+    ({ collabHistory }) => listener(collabHistory)
+  );
+  return { snapshot: lease.snapshot.collabHistory, release: lease.release };
 }
 
 export function peekBotRequestsRoom(

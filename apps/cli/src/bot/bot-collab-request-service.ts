@@ -1057,6 +1057,7 @@ export class BotCollabRequestService {
       this.rememberPrivateDraft(existing.id, assistantText);
       await writeBotCollabRequestInRepo(this.deps.manager.repo, this.deps.workspaceId, toBotId, {
         ...pickBotCollabRequestBase(existing),
+        reviewBeforeSend: true,
         status: 'draft_ready',
         executionSessionId: input.sessionId,
         decidedAt: existing.decidedAt,

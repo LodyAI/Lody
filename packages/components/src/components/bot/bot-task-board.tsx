@@ -39,9 +39,9 @@ import {
   BotCollabStatusBadge,
   formatCollabOutcomeCopy,
   isOwnPrimaryBotSession,
-  sendBotCollabRequestAction,
   useBotCollabDismissed,
   useCancelBotCollabRequest,
+  useSendBotCollabAction,
   type RequesterVisibleCollabStatus,
 } from './bot-collab-shared';
 import { useRouter } from '@tanstack/react-router';
@@ -310,7 +310,9 @@ function useResolvedBotTaskTarget(coordinatorSessionId: string | null): Resolved
   const isSharedTeamThread = Boolean(
     bot && isSharedTeamBot(bot) && resolvedCoordinatorSessionId === bot.activeSessionId
   );
-  const useFlock = Boolean(bot && (canManageWorkspaceBot(bot, currentUserId) || isSharedTeamThread));
+  const useFlock = Boolean(
+    bot && (canManageWorkspaceBot(bot, currentUserId) || isSharedTeamThread)
+  );
   const flockWorkItems = useWorkspaceBotWorkItems(useFlock ? bot?.id : null);
   const { upsert: upsertBotWorkItem } = useWorkspaceBotWorkItemActions();
   const sessionScope = useMemo(
@@ -942,6 +944,7 @@ export function BotTaskBoard({
     [conversationVersion, conversationView]
   );
   const { cancelRequest, canCancel: canCancelCollab } = useCancelBotCollabRequest();
+  const sendBotAction = useSendBotCollabAction();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const target = useResolvedBotTaskTarget(coordinatorSessionId);
@@ -1031,16 +1034,11 @@ export function BotTaskBoard({
           resolveBotCollabRequestKind(request) === 'notify';
         if (isIncomingPendingNotify) {
           const targetBot = botsById.get(request.toBotId);
-          if (targetBot && workspaceId) {
-            const response = await sendBotCollabRequestAction({
-              bot: targetBot,
-              workspaceId,
-              action: {
-                kind: 'acknowledge',
-                toBotId: targetBot.id,
-                requestId: request.id,
-              },
-              t,
+          if (targetBot) {
+            const response = await sendBotAction(targetBot, {
+              kind: 'acknowledge',
+              toBotId: targetBot.id,
+              requestId: request.id,
             });
             if (!response) continue;
           }
@@ -1051,7 +1049,7 @@ export function BotTaskBoard({
         dismissCollabRequests(idsToDismiss);
       }
     },
-    [botsById, dismissCollabRequests, t, workspaceId]
+    [botsById, dismissCollabRequests, sendBotAction]
   );
 
   const handleOpen = useCallback(

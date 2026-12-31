@@ -831,7 +831,19 @@ const formatCollabRequestSummary = (req: BotCollabRequestDoc) => ({
   ...(req.fromUserName ? { fromUserName: req.fromUserName } : {}),
   status: toRequesterVisibleCollabStatus(req.status),
   prompt: req.prompt,
+  ...(req.attachments
+    ? {
+        attachments: req.attachments.map((item) => ({
+          fileName: item.fileName ?? item.type,
+          sizeBytes: item.sizeBytes,
+        })),
+      }
+    : {}),
   ...(req.status === 'completed' && req.replyText ? { replyText: req.replyText } : {}),
+  // The full file reaches the requesting conversation with the result.
+  ...(req.status === 'completed' && req.replyFile
+    ? { replyTextIsExcerpt: true, fullReplyFileName: req.replyFile.fileName }
+    : {}),
   ...((req.status === 'rejected' || req.status === 'cancelled') && req.rejectionReason
     ? { rejectionReason: req.rejectionReason }
     : {}),

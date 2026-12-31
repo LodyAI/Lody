@@ -17,13 +17,23 @@ Each member has exactly one personal Primary Bot per workspace and may create mu
 
 | Other members' perspective | Discover | Request via `@` | Chat directly |
 | --- | --- | --- | --- |
-| Personal Primary Bot | Yes, with owner identity | Yes, processing requires owner consent | No |
+| Personal Primary Bot | Yes, with owner identity | Yes, processing requires owner consent | Through requests, each confirmed by the owner |
 | Private Team Bot | No | No | No |
 | Shared Team Bot | Yes | Yes | Yes, including follow-ups |
 
-- **Personal Primary Bot**. A member asks via `@` in their own conversation. The owner sees the requester and the request and can accept or decline. In this POC each approval covers one request. The Bot cannot retrieve data or act for the owner before consent. The answer or rejection returns to the original conversation. The requester cannot enter the owner's private chat.
+- **Personal Primary Bot**. A member asks via `@` anywhere in a message to their own assistant, or in the conversation page they share with that colleague. The owner sees the requester and the request and can accept or decline. In this POC each approval covers one request. The Bot cannot retrieve data or act for the owner before consent. The answer or rejection returns to the requester, and both people see the same exchange from their own side. The requester cannot enter the owner's private chat.
 - **Private Team Bot**. Only the owner can see or use it. Other members cannot discover it through listings, search, mention suggestions or tools, or invoke it by link or ID.
 - **Shared Team Bot**. Members share a single conversation thread with the Bot without individual owner approvals for ordinary chat. Sharing does not grant settings management, conversation resets, or additional machine/resource permissions. Returning to private blocks new work from others even through old entry points.
+
+### The conversation with a colleague
+
+The page reads like a chat, but every message is one request waiting for a person. A waiting message says so and can be withdrawn; it never looks as if someone is typing. A follow-up may carry the earlier messages of this conversation to the approved run, and the owner sees how many before allowing it.
+
+- The sender chooses between notifying, asking for help and leaving the message to their own assistant, and sees who receives the text before sending.
+- Text arrives in full. Files and images can be opened before the owner decides, and a run never starts without one of them unnoticed.
+- The owner can decide from any computer or the Web. The run stays on the machine that hosts the Bot. While that machine is offline the request keeps waiting, and nothing is approved later on the owner's behalf.
+- A reply written by hand is signed by the person; a generated one by their assistant. The requester never learns that a private draft exists.
+- Both people keep the finished exchange after the shared copy expires.
 
 ## How one Bot works
 
@@ -38,7 +48,7 @@ Every entry point uses the same Bot memory without per-channel configuration. Co
 
 Demonstrate the following with two members in one workspace and one shareable sample document.
 
-1. **Request a personal assistant's help.** B can find A's Primary Bot but cannot open a direct chat. B sends two requests via `@`. A declines one and approves the other. B sees one rejection and one authorized answer without access to A's private chat.
+1. **Request a personal assistant's help.** B can find A's Primary Bot and open the shared conversation, but not A's private chat. B sends two requests via `@`. A declines one and approves the other. B sees one rejection and one authorized answer without access to A's private chat.
 2. **Toggle team sharing.** A creates a private Product Bot. B cannot discover or invoke it. After A shares it, B can ask and follow up directly. Once A withdraws sharing, B cannot send again even through an old link.
 3. **Continue work across entry points.** Mount one release decision on the same Bot. Both chat and a scheduled or connector-triggered task can use it. The user can keep chatting during the task and later ask for its progress and result without ever selecting a Session.
 
@@ -46,4 +56,4 @@ One trigger and a read-only sample memory suffice for this demonstration. Standi
 
 ## Current evidence
 
-[Identity and settings](../packages/shared/src/workspace-bot.ts) already distinguish Primary and Specialist Bot profiles. [Bot catalog lookup](../apps/cli/src/mcp/lody-mcp-server.ts) still filters by current user. The [trigger catalog](../packages/shared/src/bot-triggers.ts) includes schedules and GitHub. The acceptance scenarios are intended behavior and have not been exercised end to end. See the [design rationale](../.agents/notes/proposed/feature/2026-11-11-project-coordinator-mode.md).
+[Identity and settings](../packages/shared/src/workspace-bot.ts) already distinguish Primary and Specialist Bot profiles. The [colleague conversation](../packages/components/src/components/bot/colleague-bot-chat.tsx) and [request handling](../apps/cli/src/bot/bot-collab-request-service.ts) implement the request rules above; encrypted workspaces do not carry attachments or long text yet. The [trigger catalog](../packages/shared/src/bot-triggers.ts) includes schedules and GitHub. The acceptance scenarios have not been exercised end to end with two members. See the [design rationale](../.agents/notes/proposed/feature/2026-11-11-project-coordinator-mode.md).

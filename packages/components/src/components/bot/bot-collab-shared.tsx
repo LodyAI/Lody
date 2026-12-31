@@ -1,28 +1,31 @@
 import * as stylex from '@stylexjs/stylex';
 import {
   canManageWorkspaceBot,
+  type BotCollabActionErrorCode,
+  type BotCollabFailureCode,
   type BotCollabRequestAction,
   type BotCollabRequestDoc,
   type BotCollabRequestKind,
   type BotCollabRequestStatus,
-  type LocalSessionControlRequest,
-  type LocalSessionControlResponse,
   type SessionBotRequestsResponse,
   type WorkspaceBot,
-  type WorkspaceId,
 } from '@lody/shared';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import type { TFunction } from 'i18next';
-import { useAtomValue } from 'jotai';
-import { AlertCircle, Bell, CheckCircle2, Clock, Sparkles, XCircle } from 'lucide-react';
+import { atom, useAtomValue, useStore } from 'jotai';
+import { AlertCircle, Bell, Bot, CheckCircle2, Clock, Sparkles, XCircle } from 'lucide-react';
 import { useCallback, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
+import { localMachineIdAtom } from '@/atoms/local-probe';
+import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
+import { machineOnlineStatusAtomFamily } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
-import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
+import { acquireBotRequestsRoom } from '@/lib/bot-flock-rooms';
 import { toast } from '@/lib/toast';
 import { writeWorkspaceBotCollabRequest } from '@/lib/workspace-catalog-write';
+import type { ColleagueSendMode } from './bot-collab-request-send';
 import { botSurface } from './bot-surface';
 
 export type RequesterVisibleCollabStatus = Exclude<BotCollabRequestStatus, 'draft_ready'>;
@@ -204,18 +207,11 @@ const styles = stylex.create({
     gap: space[2],
     minWidth: 0,
   },
-  sendModeTarget: {
-    fontWeight: 600,
-    color: colors.label,
-    whiteSpace: 'nowrap',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-  },
   sendModeGroup: {
     display: 'inline-flex',
     alignItems: 'center',
+    flexWrap: 'wrap',
     gap: 4,
-    flexShrink: 0,
   },
   sendModePill: {
     display: 'inline-flex',
@@ -258,59 +254,187 @@ export function isOwnPrimaryBotSession(
   );
 }
 
-async function sendBotSessionControl<TResponseType extends LocalSessionControlResponse['type']>(
-  request: LocalSessionControlRequest,
-  responseType: TResponseType
-): Promise<
-  | { ok: true; response: Extract<LocalSessionControlResponse, { type: TResponseType }> }
-  | { ok: false; error?: string }
-> {
-  try {
-    const res = await sendLocalSessionControl(request);
-    if (!res.ok) return { ok: false, error: res.error };
-    const response = Array.isArray(res.responses)
-      ? res.responses.find(
-          (item): item is Extract<LocalSessionControlResponse, { type: TResponseType }> =>
-            item.type === responseType
-        )
-      : undefined;
-    if (!response) return { ok: false };
-    return { ok: true, response };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+/** Decisions on their way to the Bot's host, so every surface shows the same state. */
+const submittingBotCollabRequestsAtom = atom<ReadonlySet<string>>(new Set<string>());
+
+export function useIsBotCollabRequestSubmitting(requestId: string): boolean {
+  return useAtomValue(submittingBotCollabRequestsAtom).has(requestId);
+}
+
+export function formatBotCollabActionError(args: {
+  code: BotCollabActionErrorCode | undefined;
+  machineName: string;
+  t: TFunction;
+}): string | undefined {
+  const { code, machineName, t } = args;
+  switch (code) {
+    case 'already_handled':
+      return t('bot.collab.actionError.alreadyHandled', 'Already handled on another device.');
+    case 'withdrawn':
+      return t('bot.collab.actionError.withdrawn', 'The sender withdrew this message.');
+    case 'not_found':
+      return t('bot.collab.actionError.notFound', 'This message no longer exists.');
+    case 'not_owner':
+      return t('bot.collab.actionError.notOwner', 'Only the assistant’s owner can do this.');
+    case 'sync_failed':
+      return t(
+        'bot.collab.actionError.syncFailed',
+        '{{name}} has not received this message yet. Try again shortly.',
+        { name: machineName }
+      );
+    case 'wrong_host':
+      return t(
+        'bot.collab.actionError.wrongHost',
+        'This assistant has moved to another computer. Refresh and try again.'
+      );
+    case 'runtime_unavailable':
+      return t(
+        'bot.collab.actionError.runtimeUnavailable',
+        'This assistant cannot run on {{name}}. Check its settings.',
+        { name: machineName }
+      );
+    case 'attachment_unavailable':
+      return t(
+        'bot.collab.actionError.attachmentUnavailable',
+        'An attachment cannot be opened. Ask the sender to send it again.'
+      );
+    case 'draft_unavailable':
+      return t(
+        'bot.collab.actionError.draftUnavailable',
+        'The draft is no longer available on {{name}}.',
+        { name: machineName }
+      );
+    case 'reply_too_long':
+      return t(
+        'bot.collab.actionError.replyTooLong',
+        'The reply is too long to send. Shorten it and try again.'
+      );
+    case 'machine_offline':
+      return t(
+        'bot.collab.actionError.machineOffline',
+        '{{name}} is offline. Try again when it is back online.',
+        { name: machineName }
+      );
+    case 'machine_outdated':
+      return t('bot.collab.actionError.machineOutdated', 'Update Lody on {{name}} first.', {
+        name: machineName,
+      });
+    case 'unconfirmed':
+      return t(
+        'bot.collab.actionError.unconfirmed',
+        '{{name}} did not confirm this. The message is unchanged, so you can try again.',
+        { name: machineName }
+      );
+    case undefined:
+      return undefined;
   }
 }
 
-export async function sendBotCollabRequestAction(args: {
-  bot: Pick<WorkspaceBot, 'machineId' | 'activeSessionId'>;
-  workspaceId: WorkspaceId;
-  action: BotCollabRequestAction;
-  t: TFunction;
-}): Promise<SessionBotRequestsResponse | null> {
-  const { bot, workspaceId, action, t } = args;
-  const result = await sendBotSessionControl(
-    {
-      type: 'session/bot-requests',
-      machineId: bot.machineId,
-      workspaceId,
-      sessionId: bot.activeSessionId,
-      action,
+const CONFIRMATION_WAIT_MS = 20_000;
+
+/** Whether the request leaves `fromStatus` in the synced table before the wait ends. */
+export function waitForBotCollabRequestChange(
+  runtime: WorkspaceRuntime,
+  request: { readonly toBotId: string; readonly requestId: string },
+  fromStatus: BotCollabRequestStatus,
+  waitMs: number = CONFIRMATION_WAIT_MS
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    let release: () => void = () => {};
+    let done = false;
+    const finish = (changed: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      release();
+      resolve(changed);
+    };
+    const timer = setTimeout(() => finish(false), waitMs);
+    const check = (rows: ReturnType<typeof acquireBotRequestsRoom>['snapshot']) => {
+      const status = rows[request.toBotId]?.[request.requestId]?.status;
+      if (status && status !== fromStatus) finish(true);
+    };
+    const lease = acquireBotRequestsRoom(runtime, check);
+    release = lease.release;
+    if (done) release();
+    else check(lease.snapshot);
+  });
+}
+
+/**
+ * Sends the owner's decision to the computer that hosts the Bot, from any device.
+ * Resolves `null` after telling the user why it was not applied; the request's own
+ * state is then unchanged, or already shows what another device decided.
+ */
+export function useSendBotCollabAction(): (
+  bot: Pick<WorkspaceBot, 'machineId' | 'activeSessionId'>,
+  action: BotCollabRequestAction
+) => Promise<SessionBotRequestsResponse | null> {
+  const { t } = useTranslation();
+  const store = useStore();
+  return useCallback(
+    async (bot, action) => {
+      const runtime = store.get(activeWorkspaceRuntimeAtom);
+      const machineName =
+        store.get(getMachineMetaByIdAtomFamily(bot.machineId))?.name?.trim() || bot.machineId;
+      const fail = (code: BotCollabActionErrorCode | undefined, detail?: string): null => {
+        const description =
+          formatBotCollabActionError({ code, machineName, t }) ?? (detail || undefined);
+        if (code === 'already_handled' || code === 'withdrawn') {
+          toast.info(description ?? '');
+        } else {
+          toast.error(t('bot.collab.actionFailed', 'Action failed'), { description });
+        }
+        return null;
+      };
+      if (!runtime?.requestMachineBotRequests) return fail(undefined);
+      if (
+        bot.machineId !== store.get(localMachineIdAtom) &&
+        store.get(machineOnlineStatusAtomFamily(bot.machineId)) === 'offline'
+      ) {
+        return fail('machine_offline');
+      }
+
+      const { requestId, toBotId } = action;
+      const isDecision = action.kind !== 'read_draft';
+      if (isDecision) {
+        const submitting = store.get(submittingBotCollabRequestsAtom);
+        if (submitting.has(requestId)) return null;
+        store.set(submittingBotCollabRequestsAtom, new Set(submitting).add(requestId));
+      }
+      const fromStatus: BotCollabRequestStatus =
+        action.kind === 'send_draft' || action.kind === 'cancel_draft' ? 'draft_ready' : 'pending';
+      try {
+        const reply = await runtime.requestMachineBotRequests(bot.machineId, {
+          sessionId: bot.activeSessionId,
+          action,
+        });
+        if (reply.ok) {
+          // The answer can arrive before the synced row; hold the state until the row shows it.
+          if (isDecision) {
+            await waitForBotCollabRequestChange(runtime, { toBotId, requestId }, fromStatus, 5_000);
+          }
+          return reply;
+        }
+        if (reply.code === 'unconfirmed' && isDecision) {
+          toast.info(t('bot.collab.confirming', 'Not sure this went through yet. Checking…'));
+          if (await waitForBotCollabRequestChange(runtime, { toBotId, requestId }, fromStatus)) {
+            return null;
+          }
+        }
+        return fail(reply.code, reply.error);
+      } catch (error) {
+        return fail(undefined, error instanceof Error ? error.message : String(error));
+      } finally {
+        if (isDecision) {
+          const next = new Set(store.get(submittingBotCollabRequestsAtom));
+          next.delete(requestId);
+          store.set(submittingBotCollabRequestsAtom, next);
+        }
+      }
     },
-    'session/bot-requests_response'
+    [store, t]
   );
-  if (!result.ok) {
-    toast.error(t('bot.collab.actionFailed', 'Action failed'), {
-      description: result.error,
-    });
-    return null;
-  }
-  if (!result.response.ok) {
-    toast.error(t('bot.collab.actionFailed', 'Action failed'), {
-      description: result.response.error,
-    });
-    return null;
-  }
-  return result.response;
 }
 
 export async function cancelBotCollabRequest(
@@ -371,51 +495,82 @@ export function useCancelBotCollabRequest(): {
 
 export function BotCollabSendModeBanner({
   targetName,
-  kind,
+  mode,
+  modes = ['notify', 'request', 'assistant'],
+  willAttachText = false,
   onChange,
 }: {
   targetName: string;
-  kind: BotCollabRequestKind;
-  onChange: (next: BotCollabRequestKind) => void;
+  mode: ColleagueSendMode;
+  modes?: readonly ColleagueSendMode[];
+  /** The text is long enough to travel as a file. */
+  willAttachText?: boolean;
+  onChange: (next: ColleagueSendMode) => void;
 }) {
   const { t } = useTranslation();
-  const isNotify = kind === 'notify';
+  const options: Record<ColleagueSendMode, { label: string; icon: typeof Bell }> = {
+    notify: { label: t('bot.collab.sendModeNotify', 'Notify'), icon: Bell },
+    request: { label: t('bot.collab.sendModeRequest', 'Request help'), icon: Sparkles },
+    assistant: {
+      label: t('bot.collab.sendModeAssistant', 'Let my assistant handle it'),
+      icon: Bot,
+    },
+  };
   return (
-    <div {...stylex.props(styles.sendModeBanner)} data-bot-collab-send-mode={kind}>
+    <div {...stylex.props(styles.sendModeBanner)} data-bot-collab-send-mode={mode}>
       <div {...stylex.props(styles.sendModeLeft)}>
-        <span {...stylex.props(styles.sendModeTarget)}>
-          {t('bot.collab.sendModeTo', 'To {{name}}', { name: targetName })}
-        </span>
         <span>
-          {isNotify
-            ? t('bot.collab.sendModeNotifyHint', 'Notice only')
-            : t('bot.collab.sendModeRequestHint', 'Needs approval')}
+          {mode === 'assistant'
+            ? t('bot.collab.sendModeAssistantHint', 'Only your assistant receives this')
+            : willAttachText
+              ? t(
+                  'bot.collab.sendModeFileHint',
+                  '{{name}} receives the full text as an attachment',
+                  {
+                    name: targetName,
+                  }
+                )
+              : t('bot.collab.sendModeWholeHint', '{{name}} receives this whole message', {
+                  name: targetName,
+                })}
         </span>
       </div>
-      <div {...stylex.props(styles.sendModeGroup)} role="group">
-        <button
-          type="button"
-          aria-pressed={isNotify}
-          data-bot-collab-mode="notify"
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => onChange('notify')}
-          {...stylex.props(styles.sendModePill, isNotify && styles.sendModePillActive)}
-        >
-          <Bell size={11} aria-hidden="true" />
-          {t('bot.collab.sendModeNotify', 'Notify')}
-        </button>
-        <button
-          type="button"
-          aria-pressed={!isNotify}
-          data-bot-collab-mode="request"
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => onChange('request')}
-          {...stylex.props(styles.sendModePill, !isNotify && styles.sendModePillActive)}
-        >
-          <Sparkles size={11} aria-hidden="true" />
-          {t('bot.collab.sendModeRequest', 'Request help')}
-        </button>
+      <div
+        {...stylex.props(styles.sendModeGroup)}
+        role="group"
+        aria-label={t('bot.collab.sendModeTo', 'To {{name}}', { name: targetName })}
+      >
+        {modes.map((option) => {
+          const { label, icon: Icon } = options[option];
+          return (
+            <button
+              key={option}
+              type="button"
+              aria-pressed={mode === option}
+              data-bot-collab-mode={option}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => onChange(option)}
+              {...stylex.props(styles.sendModePill, mode === option && styles.sendModePillActive)}
+            >
+              <Icon size={11} aria-hidden="true" />
+              {label}
+            </button>
+          );
+        })}
       </div>
+    </div>
+  );
+}
+
+/** Shown when a message names several people, which only the user's own assistant can handle. */
+export function BotCollabMultipleTargetsHint() {
+  const { t } = useTranslation();
+  return (
+    <div {...stylex.props(styles.sendModeBanner)} data-bot-collab-send-mode="multiple">
+      {t(
+        'bot.collab.sendModeMultiple',
+        'You can message one colleague at a time. Your assistant will handle this.'
+      )}
     </div>
   );
 }
@@ -486,6 +641,24 @@ export function BotCollabStatusBadge({
   }
 }
 
+function formatBotCollabFailure(
+  code: BotCollabFailureCode | undefined,
+  t: TFunction
+): string | undefined {
+  switch (code) {
+    case 'cancelled':
+      return t('bot.collab.failure.cancelled', 'The reply was stopped before it finished.');
+    case 'generation_failed':
+      return t('bot.collab.failure.generationFailed', 'The assistant ran into an error.');
+    case 'empty_reply':
+      return t('bot.collab.failure.emptyReply', 'The assistant finished without a reply.');
+    case 'attachment_unavailable':
+      return t('bot.collab.failure.attachmentUnavailable', 'An attachment could not be opened.');
+    case undefined:
+      return undefined;
+  }
+}
+
 export function formatCollabOutcomeCopy(args: {
   status: RequesterVisibleCollabStatus;
   kind?: BotCollabRequestKind;
@@ -494,6 +667,7 @@ export function formatCollabOutcomeCopy(args: {
   replyText?: string | null;
   rejectionReason?: string | null;
   errorText?: string | null;
+  errorCode?: BotCollabFailureCode;
   includeDefaults?: boolean;
   t: TFunction;
 }): string | null {
@@ -505,6 +679,7 @@ export function formatCollabOutcomeCopy(args: {
     replyText,
     rejectionReason,
     errorText,
+    errorCode,
     includeDefaults = true,
     t,
   } = args;
@@ -533,6 +708,7 @@ export function formatCollabOutcomeCopy(args: {
   }
   if (status === 'failed') {
     return (
+      formatBotCollabFailure(errorCode, t) ||
       errorText ||
       (includeDefaults
         ? t('bot.collab.failedDefault', 'The request could not be completed.')

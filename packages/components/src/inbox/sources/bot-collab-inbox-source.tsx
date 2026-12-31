@@ -19,8 +19,8 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { resolveWorkspaceMemberDisplayName } from '@/components/bot/bot-collab-request-send';
 import {
   cancelBotCollabRequest,
-  sendBotCollabRequestAction,
   useBotCollabDismissed,
+  useSendBotCollabAction,
 } from '@/components/bot/bot-collab-shared';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
@@ -131,12 +131,12 @@ export function BotCollabInboxSource() {
     [pathname]
   );
 
+  const sendBotAction = useSendBotCollabAction();
   const sendCollabAction = useCallback(
     async (bot: WorkspaceBot, action: BotCollabRequestAction) => {
-      if (!workspaceId) return;
-      await sendBotCollabRequestAction({ bot, workspaceId, action, t });
+      await sendBotAction(bot, action);
     },
-    [t, workspaceId]
+    [sendBotAction]
   );
 
   const cancelOutgoingRequest = useCallback(
@@ -315,7 +315,6 @@ export function BotCollabInboxSource() {
                       <Suspense fallback={null}>
                         <LazyCollabIncomingDetailView
                           bot={ownedBot}
-                          workspaceId={workspaceId}
                           request={req}
                           requesterName={senderLabel}
                         />

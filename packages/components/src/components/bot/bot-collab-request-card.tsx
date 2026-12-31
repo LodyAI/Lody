@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  BOT_COLLAB_REQUEST_SETTLED_TTL_MS,
   findPrimaryWorkspaceBot,
   resolveBotCollabRequestKind,
   toRequesterVisibleCollabStatus,
@@ -15,11 +16,13 @@ import {
   resolveBotAvatarUrl,
   useWorkspaceBotById,
   useWorkspaceBotCollabRequest,
+  useWorkspaceBotCollabRequests,
   useWorkspaceBotsCatalog,
 } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
+import { BotCollabAttachments } from './bot-collab-attachments';
 import {
   BotCollabStatusBadge,
   formatCollabOutcomeCopy,
@@ -126,7 +129,7 @@ interface BotCollabRequestCardProps {
  * Live requester-side card rendered inline in a conversation whenever a user
  * `@`-mentions a colleague's Primary Bot or a Bot calls `lody_bot_request`.
  *
- * Subscribes reactively to Workspace Flock (`['botRequest', toBotId, requestId]`)
+ * Follows the request row, then the saved copy once that row is pruned,
  * so pending -> approved/working -> completed/rejected updates appear live
  * without ever exposing the target owner's private chat or unapproved drafts.
  */
@@ -167,6 +170,13 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
 
   const requestKind = resolveBotCollabRequestKind(liveRequest ?? meta);
   const isNotify = requestKind === 'notify';
+  const requests = useWorkspaceBotCollabRequests(meta.toBotId);
+  // Another request to the same Bot proves the table is loaded, so a missing row expired.
+  const expired =
+    !liveRequest &&
+    !meta.status &&
+    (Object.keys(requests).length > 0 ||
+      Date.now() - meta.createdAt > BOT_COLLAB_REQUEST_SETTLED_TTL_MS);
   const visibleStatus = toRequesterVisibleCollabStatus(
     liveRequest?.status ?? meta.status ?? 'pending'
   );
@@ -178,6 +188,10 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
       : undefined) ?? meta.rejectionReason;
   const errorText =
     (liveRequest?.status === 'failed' ? liveRequest.error : undefined) ?? meta.error;
+  const replyFile =
+    (liveRequest?.status === 'completed' ? liveRequest.replyFile : undefined) ?? meta.replyFile;
+  const errorCode =
+    (liveRequest?.status === 'failed' ? liveRequest.errorCode : undefined) ?? meta.errorCode;
   const outcomeCopy =
     visibleStatus === 'rejected' || visibleStatus === 'failed' || visibleStatus === 'cancelled'
       ? formatCollabOutcomeCopy({
@@ -187,6 +201,7 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
           targetName,
           rejectionReason,
           errorText,
+          errorCode,
           t,
         })
       : null;
@@ -231,17 +246,31 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
           </span>
         </div>
 
-        <BotCollabStatusBadge
-          status={visibleStatus}
-          kind={requestKind}
-          hasReply={Boolean(replyText)}
-          isIncoming={isIncoming}
-        />
+        {expired ? null : (
+          <BotCollabStatusBadge
+            status={visibleStatus}
+            kind={requestKind}
+            hasReply={Boolean(replyText)}
+            isIncoming={isIncoming}
+          />
+        )}
       </div>
 
-      {isIncoming ? <div {...stylex.props(styles.promptSnippet)}>{meta.prompt}</div> : null}
+      {(isIncoming || expired || visibleStatus === 'pending' || visibleStatus === 'running') &&
+      meta.prompt ? (
+        <div {...stylex.props(styles.promptSnippet)}>{meta.prompt}</div>
+      ) : null}
+      <BotCollabAttachments
+        requestId={meta.requestId}
+        attachments={liveRequest?.attachments ?? meta.attachments}
+        fullTextFileId={liveRequest?.promptFileId ?? meta.promptFileId}
+      />
 
-      {visibleStatus === 'completed' ? (
+      {expired ? (
+        <div {...stylex.props(styles.statusNote)}>
+          {t('bot.collab.recordExpired', 'This record is no longer available.')}
+        </div>
+      ) : visibleStatus === 'completed' ? (
         replyText ? (
           <div {...stylex.props(styles.replySection)}>
             {isIncoming ? (
@@ -252,6 +281,9 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
             <div {...stylex.props(styles.replyBody)}>
               <MarkdownRenderer text={replyText} />
             </div>
+            {replyFile ? (
+              <BotCollabAttachments requestId={meta.requestId} attachments={[replyFile]} />
+            ) : null}
           </div>
         ) : isIncoming && isNotify ? (
           <div {...stylex.props(styles.statusNote)}>
@@ -262,7 +294,6 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
         <div {...stylex.props(styles.statusNote)}>{outcomeCopy}</div>
       ) : !isIncoming ? (
         <>
-          <div {...stylex.props(styles.promptSnippet)}>{meta.prompt}</div>
           <div {...stylex.props(styles.footerRow)}>
             <span {...stylex.props(styles.statusNote)}>
               {visibleStatus === 'pending'

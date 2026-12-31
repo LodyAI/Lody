@@ -2,6 +2,7 @@ import {
   canAccessBotSessionForUser,
   canDirectChatWorkspaceBot,
   isSharedTeamBot,
+  listColleaguePrimaryWorkspaceBots,
   resolveBotChildSessionScopeForUser,
   type BotCollabRequestDoc,
   type SessionMeta,
@@ -57,11 +58,14 @@ interface WorkspaceBotsState {
   specialistBots: WorkspaceBot[];
   specialistBotItems: SidebarSpecialistBotItem[];
   sharedBotItems: SidebarSpecialistBotItem[];
+  /** Colleagues' Primary Bots, named after the person. */
+  colleagueBotItems: SidebarSpecialistBotItem[];
   /** The desktop Bot list; null while `hostedSessions` is not given. */
   navigation: {
     primary: BotNavigationItem | null;
     personal: BotNavigationItem[];
     team: BotNavigationItem[];
+    colleagues: BotNavigationItem[];
   } | null;
 }
 
@@ -92,6 +96,7 @@ export function useWorkspaceBots({
 }): WorkspaceBotsState {
   const botRequestsByBotId = useAllWorkspaceBotCollabRequests(enabled);
   const {
+    allBots,
     primaryBot: catalogPrimaryBot,
     specialistBots: catalogSpecialistBots,
     sharedBots: catalogSharedBots,
@@ -239,6 +244,49 @@ export function useWorkspaceBots({
     unreadTrackers,
   ]);
 
+  const colleagueBotItems = useMemo(
+    () =>
+      enabled
+        ? listColleaguePrimaryWorkspaceBots(allBots, currentUserId).map(
+            (bot): SidebarSpecialistBotItem => ({
+              id: bot.id,
+              name: memberNameByUserId.get(bot.ownerUserId) ?? bot.name,
+              description: bot.description,
+              avatarUrl: resolveBotAvatarUrl(bot, avatarsByBotId),
+              canManage: false,
+            })
+          )
+        : [],
+    [allBots, avatarsByBotId, currentUserId, enabled, memberNameByUserId]
+  );
+
+  /** The latest text exchanged with each colleague, by their Bot id. */
+  const colleaguePreviews = useMemo(() => {
+    const byBot = new Map<string, NonNullable<BotNavigationItem['preview']>>();
+    if (!currentUserId || !hostedSessions) return byBot;
+    const botIdByOwner = new Map(
+      listColleaguePrimaryWorkspaceBots(allBots, currentUserId).map((bot) => [
+        bot.ownerUserId,
+        bot.id,
+      ])
+    );
+    for (const rows of Object.values(botRequestsByBotId)) {
+      for (const request of Object.values(rows)) {
+        const outgoing = request.fromUserId === currentUserId;
+        if (!outgoing && request.toOwnerUserId !== currentUserId) continue;
+        const botId = botIdByOwner.get(outgoing ? request.toOwnerUserId : request.fromUserId);
+        if (!botId) continue;
+        const replied = request.status === 'completed' && Boolean(request.replyText);
+        const at =
+          request.status === 'completed' && replied ? request.completedAt : request.createdAt;
+        const text = request.status === 'completed' && replied ? request.replyText : request.prompt;
+        const latest = byBot.get(botId);
+        if (!latest || at > latest.at) byBot.set(botId, { at, text: text ?? '' });
+      }
+    }
+    return byBot;
+  }, [allBots, botRequestsByBotId, currentUserId, hostedSessions]);
+
   const conversationsByBotId = useMemo(() => {
     const byBot = new Map<string, BotNavigationItem['conversations']>();
     if (!enabled || !hostedSessions) return byBot;
@@ -324,10 +372,16 @@ export function useWorkspaceBots({
         : null,
       personal: specialistBotItems.filter((item) => !item.isPublic).map(toItem),
       team: [...specialistBotItems.filter((item) => item.isPublic), ...sharedBotItems].map(toItem),
+      colleagues: colleagueBotItems.map((item) => ({
+        ...toItem(item),
+        preview: colleaguePreviews.get(item.id),
+      })),
     };
   }, [
     avatarsByBotId,
     botsById,
+    colleagueBotItems,
+    colleaguePreviews,
     conversationsByBotId,
     currentUserId,
     sessionsById,
@@ -346,5 +400,6 @@ export function useWorkspaceBots({
     specialistBots,
     specialistBotItems,
     sharedBotItems,
+    colleagueBotItems,
   };
 }

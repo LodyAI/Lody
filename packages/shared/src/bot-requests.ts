@@ -631,7 +631,7 @@ export const listBotCollabContextMessages = (
       messages.push({
         userId: row.fromUserId,
         ...(row.fromUserName ? { name: row.fromUserName } : {}),
-        byAssistant: false,
+        byAssistant: row.wakeOnSettle === true,
         text: row.prompt,
         at: row.createdAt,
       });

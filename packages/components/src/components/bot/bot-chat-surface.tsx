@@ -8,8 +8,6 @@ import {
   resolveActiveAssistantTurnId,
   resolveSessionConversationConfig,
   toBotProfile,
-  type BotCollabRequestKind,
-  type BotId,
   type BotReplyRef,
   type GenuiConnectorSetupRequest,
   type MessageQueueItem,
@@ -49,7 +47,7 @@ import { browserOnlineAtom } from '@/atoms/control-connection';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
-import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { activeWorkspaceRuntimeAtom, authTokenAtom } from '@/atoms/runtime';
 import {
   ConversationLoadFailed,
   ConversationSkeleton,
@@ -133,15 +131,27 @@ import { BotConversationEmptyState } from './bot-conversation-empty-state';
 import { BotMessageStream, type BotMessageStreamHandle } from './bot-message-stream';
 import { usePendingBotDecisions } from './use-pending-bot-decisions';
 import { useRegisterActiveBotInboxDecisions } from '../../inbox';
-import { useBotMentionItems } from '@/components/mentions/mention-bot-source';
+import {
+  hydrateBotMentionsFromText,
+  useBotMentionItems,
+} from '@/components/mentions/mention-bot-source';
 import { BotComposerReplyBanner } from './bot-reply-ui';
 import { BotCollabApprovalBanner } from './bot-collab-approval-banner';
-import { BotCollabSendModeBanner, isOwnPrimaryBotSession } from './bot-collab-shared';
 import {
-  extractDirectColleagueBotRequest,
-  findLeadingColleagueBotMention,
+  BotCollabMultipleTargetsHint,
+  BotCollabSendModeBanner,
+  isOwnPrimaryBotSession,
+} from './bot-collab-shared';
+import {
+  appendDirectRequestCard,
+  BotCollabSendError,
+  formatBotCollabSendError,
+  isLongColleagueMessage,
+  readDirectColleagueMessage,
+  resolveColleagueMentionTarget,
   resolveWorkspaceMemberDisplayName,
-  submitDirectColleagueBotRequest,
+  sendColleagueRequest,
+  type ColleagueSendMode,
 } from './bot-collab-request-send';
 import { buildBotThreadDirectoryIndex, type BotThreadDirectoryIndex } from './bot-thread-model';
 import { useBotRunConfig } from './bot-run-config';
@@ -151,6 +161,7 @@ const NOOP_CAPTURE_RUN_CONFIG = () => undefined;
 
 const DISPATCHING_TIMEOUT_MS = 3000;
 const TITLE_SYNCING_INDICATOR_DELAY_MS = 400;
+const MULTIPLE_COLLEAGUES = 'multiple';
 
 export interface BotThreadHostState {
   conversationView: ConversationView | null;
@@ -297,20 +308,23 @@ export const BotChatSurface = memo(
     const inputAreaRef = useRef<SessionChatInputAreaHandle>(null);
     const directDispatchInFlightRef = useRef(false);
     const [inputActionState, setInputActionState] = useState<'ready' | 'dispatching'>('ready');
-    const [leadingColleagueBotId, setLeadingColleagueBotId] = useState<BotId | null>(null);
-    const leadingColleagueBotIdRef = useRef<BotId | null>(null);
-    const [directCollabKind, setDirectCollabKind] = useState<BotCollabRequestKind>('notify');
-    const directCollabKindRef = useRef<BotCollabRequestKind>('notify');
-    directCollabKindRef.current = directCollabKind;
+    // `null` sends to the user's own assistant only; 'multiple' does too, with a hint.
+    const [colleagueTargetId, setColleagueTargetId] = useState<string | null>(null);
+    const colleagueTargetIdRef = useRef<string | null>(null);
+    const [composerTextIsLong, setComposerTextIsLong] = useState(false);
+    const [colleagueSendMode, setColleagueSendMode] = useState<ColleagueSendMode>('notify');
+    const colleagueSendModeRef = useRef<ColleagueSendMode>('notify');
+    colleagueSendModeRef.current = colleagueSendMode;
+    const authToken = useAtomValue(authTokenAtom);
     const [connectorSetupRequest, setConnectorSetupRequest] =
       useState<GenuiConnectorSetupRequest | null>(null);
 
     useEffect(() => {
       directDispatchInFlightRef.current = false;
       setInputActionState('ready');
-      leadingColleagueBotIdRef.current = null;
-      setLeadingColleagueBotId(null);
-      setDirectCollabKind('notify');
+      colleagueTargetIdRef.current = null;
+      setColleagueTargetId(null);
+      setColleagueSendMode('notify');
       setConnectorSetupRequest(null);
     }, [session.id]);
 
@@ -789,12 +803,19 @@ export const BotChatSurface = memo(
     });
     const handleComposerInputChange = useCallback(
       (value: string) => {
-        const matched = findLeadingColleagueBotMention(value, botMentionItems);
-        const nextId = matched?.value ?? null;
-        if (leadingColleagueBotIdRef.current === nextId) return;
-        leadingColleagueBotIdRef.current = nextId;
-        setLeadingColleagueBotId(nextId);
-        setDirectCollabKind('notify');
+        setComposerTextIsLong(isLongColleagueMessage(value));
+        const target = value.includes('@')
+          ? resolveColleagueMentionTarget(
+              hydrateBotMentionsFromText(value, botMentionItems).mentions,
+              botMentionItems
+            )
+          : null;
+        const nextId =
+          target?.kind === 'single' ? target.item.value : target ? MULTIPLE_COLLEAGUES : null;
+        if (colleagueTargetIdRef.current === nextId) return;
+        colleagueTargetIdRef.current = nextId;
+        setColleagueTargetId(nextId);
+        setColleagueSendMode('notify');
       },
       [botMentionItems]
     );
@@ -805,45 +826,76 @@ export const BotChatSurface = memo(
         _agentRole: unknown,
         options?: SessionSendMessageOptions
       ): Promise<boolean> => {
-        const directCollabMatch = isOwnPrimaryBot
-          ? extractDirectColleagueBotRequest({
-              inputBlocks,
-              hasAttachments: Boolean(options?.attachments?.length),
-              bots: workspaceBots,
-              currentUserId: pendingSenderUserId,
-              workspaceId,
-            })
-          : null;
-        if (directCollabMatch && runtime && pendingSenderUserId) {
+        const mode = colleagueSendModeRef.current;
+        const direct =
+          isOwnPrimaryBot && mode !== 'assistant'
+            ? readDirectColleagueMessage({
+                inputBlocks,
+                hasAttachments: Boolean(options?.attachments?.length),
+                bots: workspaceBots,
+                currentUserId: pendingSenderUserId,
+                workspaceId,
+              })
+            : null;
+        if (direct?.kind === 'empty') {
+          toast.error(t('bot.collab.sendEmpty', 'Add a message to send'));
+          return false;
+        }
+        if (direct && mode !== 'assistant') {
+          if (!runtime || !pendingSenderUserId) {
+            toast.error(t('bot.collab.sendFailed', 'Failed to send request'));
+            return false;
+          }
+          const { message } = direct;
           try {
-            const toOwnerName = resolveWorkspaceMemberDisplayName(
-              workspaceMembers,
-              directCollabMatch.targetBot.ownerUserId
-            );
-            const fromUserName =
-              pendingSender?.name?.trim() ||
-              resolveWorkspaceMemberDisplayName(workspaceMembers, pendingSenderUserId) ||
-              ownDisplayName(currentUser, pendingSenderUserId) ||
-              undefined;
-            await submitDirectColleagueBotRequest({
+            const request = await sendColleagueRequest({
               runtime,
-              match: directCollabMatch,
-              kind: directCollabKindRef.current,
+              targetBot: message.targetBot,
+              toOwnerName: resolveWorkspaceMemberDisplayName(
+                workspaceMembers,
+                message.targetBot.ownerUserId
+              ),
+              kind: mode,
+              text: message.text,
+              attachments: options?.attachments,
+              attachmentBlocks: message.attachmentBlocks,
+              token: authToken,
               fromUserId: pendingSenderUserId,
-              fromUserName,
+              fromUserName:
+                pendingSender?.name?.trim() ||
+                resolveWorkspaceMemberDisplayName(workspaceMembers, pendingSenderUserId) ||
+                ownDisplayName(currentUser, pendingSenderUserId) ||
+                undefined,
               fromSessionId: session.id,
               fromBotId: bot?.id,
-              toOwnerName,
             });
-            leadingColleagueBotIdRef.current = null;
-            setLeadingColleagueBotId(null);
-            setDirectCollabKind('notify');
+            colleagueTargetIdRef.current = null;
+            setColleagueTargetId(null);
+            setColleagueSendMode('notify');
+            // The request is out. Failing here would invite a duplicate send.
+            await appendDirectRequestCard({ runtime, request, message }).catch(() => {
+              toast.info(
+                t(
+                  'bot.collab.sentWithoutCard',
+                  'Sent. Open the conversation with this colleague to see it.'
+                )
+              );
+            });
             return true;
           } catch (error) {
-            toast.error(
-              t('bot.collab.sendFailed', 'Failed to send request'),
-              error instanceof Error ? { description: error.message } : undefined
-            );
+            toast.error(t('bot.collab.sendFailed', 'Failed to send request'), {
+              description:
+                error instanceof BotCollabSendError
+                  ? formatBotCollabSendError(error.code, t)
+                  : getErrorMessage(error),
+            });
+            return false;
+          }
+        }
+        if (isOwnPrimaryBot && !direct && colleagueTargetIdRef.current) {
+          // The bar promised this colleague; never reroute the text without saying so.
+          if (mode !== 'assistant' && colleagueTargetIdRef.current !== MULTIPLE_COLLEAGUES) {
+            toast.error(t('bot.collab.targetUnavailable', 'This colleague can’t be reached now'));
             return false;
           }
         }
@@ -870,6 +922,7 @@ export const BotChatSurface = memo(
         );
       },
       [
+        authToken,
         bot?.id,
         currentUser,
         dispatchInputBlocks,
@@ -970,18 +1023,21 @@ export const BotChatSurface = memo(
         ? t('bot.runConfig.ownerOnly', 'Only the Bot owner can change model settings')
         : undefined;
 
-    const leadingColleagueItem =
-      isOwnPrimaryBot && leadingColleagueBotId
+    const colleagueItem =
+      isOwnPrimaryBot && colleagueTargetId
         ? (botMentionItems.find(
-            (item) => item.isColleaguePrimary && item.value === leadingColleagueBotId
+            (item) => item.isColleaguePrimary && item.value === colleagueTargetId
           ) ?? null)
         : null;
-    const collabSendModeBannerNode = leadingColleagueItem ? (
+    const collabSendModeBannerNode = colleagueItem ? (
       <BotCollabSendModeBanner
-        targetName={leadingColleagueItem.ownerName || leadingColleagueItem.label}
-        kind={directCollabKind}
-        onChange={setDirectCollabKind}
+        targetName={colleagueItem.ownerName || colleagueItem.label}
+        mode={colleagueSendMode}
+        willAttachText={composerTextIsLong}
+        onChange={setColleagueSendMode}
       />
+    ) : isOwnPrimaryBot && colleagueTargetId === MULTIPLE_COLLEAGUES ? (
+      <BotCollabMultipleTargetsHint />
     ) : null;
     const replyBannerNode =
       replyDraft && onClearReplyDraft ? (

@@ -1,12 +1,12 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  BOT_COLLAB_REQUEST_REASON_MAX_CHARS,
   canManageWorkspaceBot,
+  listBotCollabContextMessages,
   resolveBotCollabRequestKind,
   type BotCollabRequestAction,
   type BotCollabRequestDoc,
-  type SessionBotRequestsResponse,
   type WorkspaceBot,
-  type WorkspaceId,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
@@ -19,11 +19,15 @@ import { Bell, Check, Eye, Reply, Send, ShieldAlert, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { currentWorkspaceIdAtom } from '@/atoms';
-import { useWorkspaceBotCollabRequests } from '@/hooks/use-workspace-bots-catalog';
+import {
+  useBotCollabRequestsWithHistory,
+  useWorkspaceBotCollabRequests,
+} from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
-import { sendBotCollabRequestAction } from './bot-collab-shared';
+import { BotCollabAttachments } from './bot-collab-attachments';
+import { useIsBotCollabRequestSubmitting, useSendBotCollabAction } from './bot-collab-shared';
 import { botSurface } from './bot-surface';
 
 const styles = stylex.create({
@@ -50,6 +54,7 @@ const styles = stylex.create({
     backgroundColor: colors.raisedBackground,
     boxShadow: shadow.card,
   },
+  cardEmbedded: { width: '100%', maxWidth: 520 },
   header: {
     display: 'flex',
     alignItems: 'center',
@@ -125,31 +130,40 @@ interface BotCollabApprovalBannerProps {
   readonly bot: WorkspaceBot | null | undefined;
 }
 
+/** How many earlier messages of this conversation an approved run would receive. */
+function useBotCollabContextCount(request: BotCollabRequestDoc): number {
+  const requests = useBotCollabRequestsWithHistory();
+  return useMemo(() => listBotCollabContextMessages(requests, request).length, [request, requests]);
+}
+
 export function BotCollabIncomingRequestCard({
   bot,
-  workspaceId,
   request,
   requesterName,
+  embedded = false,
 }: {
   bot: WorkspaceBot;
-  workspaceId: WorkspaceId;
   request: BotCollabRequestDoc;
   requesterName: string;
+  /** Under the message itself, so the card leaves out the title and the quoted text. */
+  embedded?: boolean;
 }) {
   const { t } = useTranslation();
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const submitting = useIsBotCollabRequestSubmitting(request.id);
+  const contextCount = useBotCollabContextCount(request);
+  const sendBotAction = useSendBotCollabAction();
   const [showRejectNote, setShowRejectNote] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
   const [showReplyInput, setShowReplyInput] = useState(false);
   const [replyText, setReplyText] = useState('');
   const [draftText, setDraftText] = useState('');
   const [draftLoaded, setDraftLoaded] = useState(false);
+  const [draftTruncated, setDraftTruncated] = useState(false);
   const [draftError, setDraftError] = useState<string | null>(null);
 
   const sendAction = useCallback(
-    (action: BotCollabRequestAction): Promise<SessionBotRequestsResponse | null> =>
-      sendBotCollabRequestAction({ bot, workspaceId, action, t }),
-    [bot, t, workspaceId]
+    (action: BotCollabRequestAction) => sendBotAction(bot, action),
+    [bot, sendBotAction]
   );
 
   const fetchDraft = useCallback(async () => {
@@ -161,6 +175,7 @@ export function BotCollabIncomingRequestCard({
     });
     if (reply?.draftReplyText !== undefined) {
       setDraftText(reply.draftReplyText);
+      setDraftTruncated(reply.draftTruncated === true);
       setDraftLoaded(true);
     } else {
       setDraftError(t('bot.collab.draftLoadFailed', 'Could not load the draft. Please try again.'));
@@ -173,18 +188,8 @@ export function BotCollabIncomingRequestCard({
     }
   }, [draftError, draftLoaded, fetchDraft, request.status]);
 
-  const runBusyAction = async (key: string, action: BotCollabRequestAction) => {
-    if (busyAction) return;
-    setBusyAction(key);
-    try {
-      await sendAction(action);
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
   const handleApprove = (reviewBeforeSend: boolean) =>
-    runBusyAction(reviewBeforeSend ? 'draft' : 'approve', {
+    sendAction({
       kind: 'approve',
       toBotId: bot.id,
       requestId: request.id,
@@ -192,7 +197,7 @@ export function BotCollabIncomingRequestCard({
     });
 
   const handleAcknowledge = (directReply?: string) =>
-    runBusyAction('acknowledge', {
+    sendAction({
       kind: 'acknowledge',
       toBotId: bot.id,
       requestId: request.id,
@@ -200,7 +205,7 @@ export function BotCollabIncomingRequestCard({
     });
 
   const handleReject = () =>
-    runBusyAction('reject', {
+    sendAction({
       kind: 'reject',
       toBotId: bot.id,
       requestId: request.id,
@@ -210,16 +215,17 @@ export function BotCollabIncomingRequestCard({
   const handleSendDraft = () => {
     const replyText = draftText.trim();
     if (!replyText) return;
-    return runBusyAction('send_draft', {
+    return sendAction({
       kind: 'send_draft',
       toBotId: bot.id,
       requestId: request.id,
-      replyText,
+      // Only its opening is shown, so the host sends the draft it holds, unchanged.
+      ...(draftTruncated ? {} : { replyText }),
     });
   };
 
   const handleCancelDraft = () =>
-    runBusyAction('cancel_draft', {
+    sendAction({
       kind: 'cancel_draft',
       toBotId: bot.id,
       requestId: request.id,
@@ -238,45 +244,63 @@ export function BotCollabIncomingRequestCard({
       data-request-status={request.status}
       {...stylex.props(
         styles.card,
+        embedded && styles.cardEmbedded,
         useAccentTone ? botSurface.borderAccent : botSurface.borderWarning
       )}
     >
-      <div {...stylex.props(styles.header)}>
-        <div {...stylex.props(styles.titleGroup)}>
-          <span
-            {...stylex.props(
-              styles.badgeIcon,
-              useAccentTone ? botSurface.toneAccent : botSurface.toneWarning
-            )}
-            aria-hidden="true"
-          >
-            {isNotify ? (
-              <Bell size={13} />
-            ) : isDraftReady ? (
-              <Eye size={13} />
-            ) : (
-              <ShieldAlert size={13} />
-            )}
-          </span>
-          <span {...stylex.props(styles.headerTitle)}>
-            {isNotify
-              ? t('bot.collab.incomingNotifyTitle', 'Message from {{name}}', {
-                  name: requesterName,
-                })
-              : request.status === 'draft_ready'
-                ? t('bot.collab.draftReadyTitle', 'Review reply draft for {{name}}', {
-                    name: requesterName,
-                  })
-                : t('bot.collab.incomingTitle', 'Request from {{name}}', {
-                    name: requesterName,
-                  })}
-          </span>
+      {embedded ? null : (
+        <>
+          <div {...stylex.props(styles.header)}>
+            <div {...stylex.props(styles.titleGroup)}>
+              <span
+                {...stylex.props(
+                  styles.badgeIcon,
+                  useAccentTone ? botSurface.toneAccent : botSurface.toneWarning
+                )}
+                aria-hidden="true"
+              >
+                {isNotify ? (
+                  <Bell size={13} />
+                ) : isDraftReady ? (
+                  <Eye size={13} />
+                ) : (
+                  <ShieldAlert size={13} />
+                )}
+              </span>
+              <span {...stylex.props(styles.headerTitle)}>
+                {isNotify
+                  ? t('bot.collab.incomingNotifyTitle', 'Message from {{name}}', {
+                      name: requesterName,
+                    })
+                  : request.status === 'draft_ready'
+                    ? t('bot.collab.draftReadyTitle', 'Review reply draft for {{name}}', {
+                        name: requesterName,
+                      })
+                    : t('bot.collab.incomingTitle', 'Request from {{name}}', {
+                        name: requesterName,
+                      })}
+              </span>
+            </div>
+          </div>
+          {request.prompt ? (
+            <div {...stylex.props(styles.quoteBox)} data-text-selectable="">
+              {request.prompt}
+            </div>
+          ) : null}
+          <BotCollabAttachments
+            requestId={request.id}
+            attachments={request.attachments}
+            fullTextFileId={request.promptFileId}
+          />
+        </>
+      )}
+
+      {submitting ? (
+        <div {...stylex.props(styles.runningRow)} role="status">
+          <Spinner size="small" />
+          <span>{t('bot.collab.submitting', 'Submitting…')}</span>
         </div>
-      </div>
-
-      <div {...stylex.props(styles.quoteBox)}>{request.prompt}</div>
-
-      {request.status === 'pending' && isNotify ? (
+      ) : request.status === 'pending' && isNotify ? (
         <>
           {showReplyInput ? (
             <Input
@@ -285,7 +309,7 @@ export function BotCollabIncomingRequestCard({
               value={replyText}
               onChange={(e) => setReplyText(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && replyText.trim() && busyAction === null) {
+                if (e.key === 'Enter' && replyText.trim()) {
                   e.preventDefault();
                   void handleAcknowledge(replyText);
                 }
@@ -300,7 +324,6 @@ export function BotCollabIncomingRequestCard({
                 <Button
                   size="small"
                   variant="ghost"
-                  disabled={busyAction !== null}
                   onClick={() => {
                     setShowReplyInput(false);
                     setReplyText('');
@@ -311,7 +334,7 @@ export function BotCollabIncomingRequestCard({
                 <Button
                   size="small"
                   variant="primary"
-                  disabled={busyAction !== null || !replyText.trim()}
+                  disabled={!replyText.trim()}
                   onClick={() => void handleAcknowledge(replyText)}
                 >
                   <Send size={13} aria-hidden="true" />
@@ -320,21 +343,11 @@ export function BotCollabIncomingRequestCard({
               </>
             ) : (
               <>
-                <Button
-                  size="small"
-                  variant="ghost"
-                  disabled={busyAction !== null}
-                  onClick={() => setShowReplyInput(true)}
-                >
+                <Button size="small" variant="ghost" onClick={() => setShowReplyInput(true)}>
                   <Reply size={13} aria-hidden="true" />
                   {t('bot.collab.replyAction', 'Reply')}
                 </Button>
-                <Button
-                  size="small"
-                  variant="primary"
-                  disabled={busyAction !== null}
-                  onClick={() => void handleAcknowledge()}
-                >
+                <Button size="small" variant="primary" onClick={() => void handleAcknowledge()}>
                   <Check size={13} aria-hidden="true" />
                   {t('bot.collab.acknowledgeAction', 'Got it')}
                 </Button>
@@ -344,6 +357,15 @@ export function BotCollabIncomingRequestCard({
         </>
       ) : request.status === 'pending' ? (
         <>
+          <div {...stylex.props(styles.privacyHint)}>
+            {contextCount > 0
+              ? t(
+                  'bot.collab.approveContextHint',
+                  'Allow sends the reply directly. Includes the last {{count}} messages between you.',
+                  { count: contextCount }
+                )
+              : t('bot.collab.approveHint', 'Allow sends the reply directly.')}
+          </div>
           {showRejectNote ? (
             <Input
               type="text"
@@ -354,44 +376,24 @@ export function BotCollabIncomingRequestCard({
                 'bot.collab.rejectReasonPlaceholder',
                 'Optional reason for declining…'
               )}
-              maxLength={300}
+              maxLength={BOT_COLLAB_REQUEST_REASON_MAX_CHARS}
             />
           ) : null}
           <div {...stylex.props(styles.actions)}>
             {!showRejectNote ? (
-              <Button
-                size="small"
-                variant="ghost"
-                disabled={busyAction !== null}
-                onClick={() => setShowRejectNote(true)}
-              >
+              <Button size="small" variant="ghost" onClick={() => setShowRejectNote(true)}>
                 {t('bot.collab.declineWithNote', 'Decline with note')}
               </Button>
             ) : null}
-            <Button
-              size="small"
-              variant="ghost"
-              disabled={busyAction !== null}
-              onClick={() => void handleReject()}
-            >
+            <Button size="small" variant="ghost" onClick={() => void handleReject()}>
               <X size={13} aria-hidden="true" />
               {t('bot.collab.declineAction', 'Decline')}
             </Button>
-            <Button
-              size="small"
-              variant="secondary"
-              disabled={busyAction !== null}
-              onClick={() => void handleApprove(true)}
-            >
+            <Button size="small" variant="secondary" onClick={() => void handleApprove(true)}>
               <Eye size={13} aria-hidden="true" />
               {t('bot.collab.draftFirstAction', 'Draft first')}
             </Button>
-            <Button
-              size="small"
-              variant="primary"
-              disabled={busyAction !== null}
-              onClick={() => void handleApprove(false)}
-            >
+            <Button size="small" variant="primary" onClick={() => void handleApprove(false)}>
               <Check size={13} aria-hidden="true" />
               {t('bot.collab.approveAndReplyAction', 'Allow')}
             </Button>
@@ -420,28 +422,29 @@ export function BotCollabIncomingRequestCard({
             <>
               <Textarea
                 value={draftText}
+                readOnly={draftTruncated}
                 onChange={(e) => setDraftText(e.target.value)}
                 aria-label={t('bot.collab.draftEditorLabel', 'Reply draft to send')}
                 resize="vertical"
                 xstyle={styles.draftTextarea}
               />
               <div {...stylex.props(styles.privacyHint)}>
-                {t('bot.collab.draftPrivacyHint', 'Only you can see this until you send it.')}
+                {draftTruncated
+                  ? t(
+                      'bot.collab.draftTruncatedHint',
+                      'This draft is too long to edit here. Sending delivers all of it.'
+                    )
+                  : t('bot.collab.draftPrivacyHint', 'Only you can see this until you send it.')}
               </div>
               <div {...stylex.props(styles.actions)}>
-                <Button
-                  size="small"
-                  variant="ghost"
-                  disabled={busyAction !== null}
-                  onClick={() => void handleCancelDraft()}
-                >
+                <Button size="small" variant="ghost" onClick={() => void handleCancelDraft()}>
                   <X size={13} aria-hidden="true" />
                   {t('bot.collab.discardDraftAction', 'Discard & decline')}
                 </Button>
                 <Button
                   size="small"
                   variant="primary"
-                  disabled={busyAction !== null || !draftText.trim()}
+                  disabled={!draftText.trim()}
                   onClick={() => void handleSendDraft()}
                 >
                   <Send size={13} aria-hidden="true" />
@@ -464,7 +467,7 @@ export function BotCollabIncomingRequestCard({
  * nothing when no incoming requests are active.
  */
 export function BotCollabApprovalBanner({ bot }: BotCollabApprovalBannerProps) {
-  const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const currentUserId = useWorkspaceLocalAccountId();
   const { members } = useWorkspaceMembers();
   const requestsMap = useWorkspaceBotCollabRequests(bot?.id);
@@ -497,7 +500,6 @@ export function BotCollabApprovalBanner({ bot }: BotCollabApprovalBannerProps) {
           <BotCollabIncomingRequestCard
             key={req.id}
             bot={bot}
-            workspaceId={workspaceId}
             request={req}
             requesterName={requesterName}
           />
