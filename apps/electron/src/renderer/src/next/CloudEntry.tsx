@@ -140,6 +140,8 @@ const COPY = {
     receivingEncryptedKeys: 'Receiving…',
     keysStillPending: 'Keys are still pending; no automatic retry.',
     newConversation: 'New',
+    newWindow: 'New window',
+    windowFailed: 'Could not open a new window.',
     closeCreate: 'Hide',
     pendingCreateHint: 'Pending creation receipt — open sessions to verify, do not resend.',
     historyUnavailable: 'History unavailable in this view',
@@ -226,6 +228,8 @@ const COPY = {
     receivingEncryptedKeys: '收钥中…',
     keysStillPending: '密钥仍待同步，未自动重试。',
     newConversation: '新建',
+    newWindow: '新窗口',
+    windowFailed: '无法打开新窗口。',
     closeCreate: '收起',
     pendingCreateHint: '存在待查证的创建票据，请打开会话核实回执，勿重发。',
     historyUnavailable: '当前视图暂不支持读取历史',
@@ -449,6 +453,7 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
   const [wsBusy, setWsBusy] = useState(false)
 
   const [scopeId, setScopeId] = useState<string | null>(null)
+  const [openingWindow, setOpeningWindow] = useState<string | null>(null)
   const [scopeEncrypted, setScopeEncrypted] = useState(false)
   const [historyAvailable, setHistoryAvailable] = useState(true)
   const sessionPageRef = useRef<BoundedListPage<CloudSessionItem>>(emptyBoundedListPage())
@@ -1925,6 +1930,19 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
   }, [clearScopeState, closeActiveHistoryBestEffort, closeActiveScopeBestEffort])
 
   const selectedWorkspace = workspaces.find((item) => item.workspaceId === selectedId) ?? null
+  // The host creates a second product window, not another daemon. Cloud
+  // windows start at their own directory and never inherit a read grant.
+  const openWindow = async (workspace: string, scope: string) => {
+    if (!window.ipc || scopeIdRef.current !== scope || openingWindow === scope) return
+    setOpeningWindow(scope)
+    try {
+      await window.ipc.invoke('app.openWindow', { workspace })
+    } catch {
+      if (scopeIdRef.current === scope) setError(text.windowFailed)
+    } finally {
+      setOpeningWindow((active) => (active === scope ? null : active))
+    }
+  }
   const loadDirectoryPage = (opts: Parameters<typeof requestDirectoryPage>[0]) =>
     requestDirectoryPage(opts, {
       workspaceId: selectedId,
@@ -2273,16 +2291,33 @@ export function CloudEntry({ connect = connectCloud, locale }: CloudEntryProps) 
                       !scopeEncrypted &&
                       wsStatus?.access === 'authorized' &&
                       wsStatus.actions.open ? (
-                        <button
-                          type="button"
-                          className="nxc-btn"
-                          data-testid="next-cloud-create-toggle"
-                          onClick={() => setShowCreate((open) => !open)}
-                        >
-                          {showCreate || pendingCreateRef.current.has(selectedWorkspace.workspaceId)
-                            ? text.closeCreate
-                            : text.newConversation}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            className="nxc-btn"
+                            data-testid="next-cloud-create-toggle"
+                            onClick={() => setShowCreate((open) => !open)}
+                          >
+                            {showCreate ||
+                            pendingCreateRef.current.has(selectedWorkspace.workspaceId)
+                              ? text.closeCreate
+                              : text.newConversation}
+                          </button>
+                          {window.ipc &&
+                          /^[a-zA-Z0-9_-]{1,128}$/.test(selectedWorkspace.workspaceId) ? (
+                            <button
+                              type="button"
+                              className="nxc-btn"
+                              data-testid="next-cloud-new-window"
+                              disabled={openingWindow === scopeId}
+                              onClick={() =>
+                                void openWindow(selectedWorkspace.workspaceId, scopeId)
+                              }
+                            >
+                              {text.newWindow}
+                            </button>
+                          ) : null}
+                        </>
                       ) : null}
                       {scopeId ? (
                         <button type="button" className="nxc-btn" onClick={handleCloseSessions}>

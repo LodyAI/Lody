@@ -277,18 +277,19 @@ export async function verifyNextCloudSend(
 export async function verifyNextCloudStop(
   page: Page,
   fixture: Pick<NextCloudFixture, 'box' | 'observe'>,
-  sent: NextCloudHistorySeed
+  sent: NextCloudHistorySeed,
+  controller: Page = page
 ) {
   const barrier = join(fixture.box.root, 'cloud-stop-' + sent.sessionId)
   const prompt = `[MARK:cloud-stopped-${sent.sessionId}] [SCRIPTED:HOLD:${barrier}]`
   await submitOnce(page, sent, prompt)
   await expect.poll(() => existsSync(join(barrier, 'entered')), wait).toBe(true)
-  const stop = page.getByTestId('next-cloud-stop')
+  const stop = controller.getByTestId('next-cloud-stop')
   await expect(stop)
     .toBeEnabled(wait)
     .catch(async (cause) => {
       // Keep only UI flags. Even this synthetic page may contain signed-in data.
-      const flags = await page
+      const flags = await controller
         .evaluate(() => {
           const find = (id: string) => document.querySelector(`[data-testid="next-cloud-${id}"]`)
           return {
@@ -309,6 +310,88 @@ export async function verifyNextCloudStop(
   expect(existsSync(join(barrier, 'release'))).toBe(false)
   await expect(stop).toHaveCount(0)
   return stopped
+}
+
+/** Two independent renderer ports on one verified host. Each reads its own
+ * directory and opens the workspace through the product controls. */
+export async function verifyNextCloudWindows(
+  app: ElectronApplication,
+  first: Page,
+  fixture: NextCloudFixture,
+  seed: NextCloudHistorySeed
+) {
+  const history = await openHistory(first, seed)
+  const initial = await history.getAttribute('data-history-id')
+  const draft = first.getByTestId('next-cloud-composer-input')
+  const privateText = 'First window only'
+  await draft.fill(privateText)
+  await history.getByRole('button', { name: 'Older', exact: true }).click()
+  await expectMessages(first, seed.messages.slice(0, -pageSize))
+  const [second] = await Promise.all([
+    app.waitForEvent('window', wait),
+    first.getByTestId('next-cloud-new-window').click()
+  ])
+  const openSecond = async () => {
+    await expect(second.getByTestId('next-cloud-status')).toHaveAttribute(
+      'data-account',
+      'verified',
+      wait
+    )
+    const workspace = second.locator(
+      `[data-testid="next-cloud-workspace"][data-workspace-id="${seed.workspaceId}"]`
+    )
+    // Never force a fresh login-wide catalog just to attach another reader.
+    await expect(workspace).toBeVisible(wait)
+    await expect(workspace).not.toHaveAttribute('aria-current', 'true')
+    await workspace.click()
+    await second.getByRole('button', { name: 'Verify access' }).click()
+    await second.getByRole('button', { name: 'View sessions' }).click()
+    const other = await openHistory(second, seed)
+    await expect(other).not.toHaveAttribute('data-history-id', initial!)
+    await expect(second.getByTestId('next-cloud-composer-input')).toHaveValue('')
+    await expect(history).toHaveAttribute('data-history-id', initial!)
+    await expectMessages(first, seed.messages.slice(0, -pageSize))
+    await expect(draft).toHaveValue(privateText)
+    return other.getAttribute('data-history-id')
+  }
+
+  const previous = await openSecond()
+  await second.reload()
+  expect(await openSecond()).not.toBe(previous)
+  await history.getByRole('button', { name: 'Newer', exact: true }).click()
+  await expectMessages(first, seed.messages.slice(-pageSize))
+
+  const sent = await verifyNextCloudSend(second, fixture, seed, app)
+  await expectMessages(first, sent.messages.slice(-pageSize))
+  await expect(draft).toHaveValue(privateText)
+  await expect(first.getByTestId('next-cloud-receipt-check')).toHaveCount(0)
+  // Stop the remote turn from the observing window. Its draft must not be sent.
+  const stopped = await verifyNextCloudStop(second, fixture, sent, first)
+  await expectMessages(first, stopped.messages.slice(-pageSize))
+  await expect(draft).toHaveValue(privateText)
+
+  await history.getByRole('button', { name: 'Close history' }).click()
+  await expect(history).toHaveCount(0)
+  const created = await verifyNextCloudCreate(second, fixture, stopped)
+  const newRow = first.locator(
+    `[data-testid="next-cloud-session"][data-session-id="${created.sessionId}"]`
+  )
+  await expect(newRow).toBeVisible(wait)
+  await openHistory(first, stopped)
+  await expect(draft).toHaveValue(privateText)
+  await expectMessages(second, created.messages)
+  await fixture.revoke()
+  for (const page of [first, second]) {
+    await expect(page.getByTestId('next-cloud-status')).toHaveAttribute(
+      'data-link',
+      'revoked',
+      wait
+    )
+    for (const id of ['workspace', 'session', 'history', 'message', 'composer', 'new-window']) {
+      await expect(page.getByTestId('next-cloud-' + id)).toHaveCount(0)
+    }
+  }
+  return second
 }
 
 /** Create a new ordinary cloud session through CloudCreate, drop only the

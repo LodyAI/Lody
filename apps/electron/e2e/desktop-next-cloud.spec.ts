@@ -19,6 +19,7 @@ import {
   verifyNextCloudHistory,
   verifyNextCloudSend,
   verifyNextCloudStop,
+  verifyNextCloudWindows,
   verifyNextCloudCreate,
   verifyNextCloudRevocation
 } from './next-cloud-history'
@@ -505,6 +506,28 @@ test('desktop next cloud: T2 seeded session history paging and live ownership re
     const created = await verifyNextCloudCreate(next.page, ctx, stopped)
     await verifyNextCloudRevocation(next.page, ctx, created)
     await assertNoSecretLeak(next.page, secrets, next.consoleLines)
+    expect(next.pageErrors).toEqual([])
+    expect(next.reactErrors).toEqual([])
+  } finally {
+    try {
+      await closeLaunched(next, ctx.assertProcessGone)
+    } finally {
+      await ctx.close()
+    }
+  }
+})
+
+test('desktop next cloud: T2 two windows page independently, observe creation and stop the same remote turn', async () => {
+  await assertCloudBuildStamp()
+  const ctx = await createSelfhostEnv(true)
+  let next: LaunchedDesktop | undefined
+  try {
+    const seed = await seedNextCloudHistory(ctx)
+    next = await signInAndOpenNextSessions(ctx)
+    const second = await verifyNextCloudWindows(next.app, next.page, ctx, seed)
+    for (const page of [next.page, second]) {
+      await assertNoSecretLeak(page, [ctx.readyInfo.testAccount.password], next.consoleLines)
+    }
     expect(next.pageErrors).toEqual([])
     expect(next.reactErrors).toEqual([])
   } finally {
