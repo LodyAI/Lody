@@ -43,7 +43,9 @@ const mocks = vi.hoisted(() => {
     recoverySection: undefined as (() => null) | undefined,
     authClient: {
       organization: {
-        listInvitations: async () => ({ data: [] }),
+        listInvitations: async (): Promise<{ data: Array<{ id: string; status: string }> }> => ({
+          data: [],
+        }),
         delete: vi.fn(),
       },
       deleteUser: vi.fn(),
@@ -67,6 +69,10 @@ const mocks = vi.hoisted(() => {
     recoveryCallbacks: [] as Array<(() => void) | undefined>,
     linkedAccountsSnapshots: [] as unknown[],
     cliApiKeysSnapshots: [] as unknown[],
+    workspaceSnapshots: [] as unknown[],
+    invitationSnapshots: [] as number[],
+    inviteSnapshots: [] as boolean[],
+    organizationOverride: {} as Record<string, unknown>,
     listWebCliApiKeys: vi.fn<
       (args: {
         authBaseUrl?: string;
@@ -95,7 +101,10 @@ vi.mock('../src/hooks/useStableSession', () => ({
   useStableSession: () => mocks.session,
 }));
 vi.mock('../src/hooks/useOrganization', () => ({
-  useOrganization: () => mocks.organizations[mocks.contentMode],
+  useOrganization: () => ({
+    ...mocks.organizations[mocks.contentMode],
+    ...mocks.organizationOverride,
+  }),
 }));
 vi.mock('../src/components/settings/e2ee/recovery-host', () => ({
   useE2eeRecoverySection: () => mocks.recoverySection,
@@ -108,7 +117,21 @@ vi.mock('../src/components/settings/account-setting-pure', async (importOriginal
     onDeleteAccount: () => Promise<void>;
     linkedAccounts?: unknown;
     cliApiKeys?: unknown;
+    loading?: boolean;
+    organization: { name: string };
+    role: string;
+    hasAdminPermission: boolean;
+    initialInviteOpen?: boolean;
+    pendingInvitations: unknown[];
   }) => {
+    mocks.invitationSnapshots.push(props.pendingInvitations.length);
+    mocks.workspaceSnapshots.push({
+      loading: props.loading,
+      name: props.organization.name,
+      role: props.role,
+      hasAdminPermission: props.hasAdminPermission,
+    });
+    mocks.inviteSnapshots.push(Boolean(props.initialInviteOpen && props.hasAdminPermission));
     mocks.guards.push(props.deleteBillingGuard ?? null);
     mocks.recoveryCallbacks.push(props.onOpenRecovery);
     mocks.linkedAccountsSnapshots.push(props.linkedAccounts);
@@ -123,10 +146,17 @@ vi.mock('../src/components/settings/account-setting-pure', async (importOriginal
 
 import {
   currentWorkspaceSlugAtom,
+  settingsActionIntentAtom,
   settingsActiveTabAtom,
   settingsDialogOpenAtom,
   settingsEncryptionSectionAtom,
 } from '../src/atoms';
+import {
+  recordBootRequestResult,
+  resetBootRequestFailuresForTests,
+} from '../src/lib/boot-request-failures';
+import { WorkspaceRouteTargetProvider } from '../src/providers/workspace-route-target';
+import { AccountSettingsPreload } from '../src/components/settings/account-settings-preload';
 import { AccountSettingsComponent } from '../src/components/settings/account-setting';
 import { deriveWorkspaceDeleteBillingGuard } from '../src/components/settings/account-setting-pure';
 
@@ -192,6 +222,11 @@ describe('account settings', () => {
     mocks.recoveryCallbacks.length = 0;
     mocks.linkedAccountsSnapshots.length = 0;
     mocks.cliApiKeysSnapshots.length = 0;
+    mocks.workspaceSnapshots.length = 0;
+    mocks.invitationSnapshots.length = 0;
+    resetBootRequestFailuresForTests();
+    mocks.inviteSnapshots.length = 0;
+    mocks.organizationOverride = {};
     mocks.router.navigate.mockClear();
     mocks.recoverySection = undefined;
     mocks.contentMode = 'e2ee';
@@ -327,6 +362,157 @@ describe('account settings', () => {
     expect(store.get(settingsDialogOpenAtom)).toBe(true);
     expect(store.get(settingsActiveTabAtom)).toBe('encryption');
     expect(store.get(settingsEncryptionSectionAtom)).toBe('recovery');
+  });
+
+  it('withholds the workspace until its list answers, then keeps it through a mutation', async () => {
+    mocks.contentMode = 'plaintext';
+    root = createRoot(document.createElement('div'));
+    const render = () =>
+      act(async () =>
+        root!.render(
+          <PlatformContext.Provider value={stubCloudPlatform}>
+            <AccountSettingsComponent surface="workspace" />
+          </PlatformContext.Provider>
+        )
+      );
+
+    // The active workspace may still be the previous one here.
+    mocks.organizationOverride = { loading: true, organizationsLoading: true };
+    await render();
+    expect(mocks.workspaceSnapshots.at(-1)).toMatchObject({
+      loading: true,
+      name: '',
+      hasAdminPermission: false,
+    });
+
+    // Leaving or deleting reports `loading` too, with the workspace already known.
+    mocks.organizationOverride = { loading: true, organizationsLoading: false };
+    await render();
+    expect(mocks.workspaceSnapshots.at(-1)).toEqual({
+      loading: false,
+      name: 'Paid',
+      role: 'owner',
+      hasAdminPermission: true,
+    });
+  });
+
+  it('withholds the previous workspace while the route is already on the next one', async () => {
+    mocks.contentMode = 'plaintext';
+    const container = document.createElement('div');
+    root = createRoot(container);
+    const renderActive = (active: { id: string; name: string; slug: string }) => {
+      mocks.organizationOverride = { activeOrganization: { ...active, members: [] } };
+      return act(async () =>
+        root!.render(
+          <PlatformContext.Provider value={stubCloudPlatform}>
+            <WorkspaceRouteTargetProvider slug="next">
+              <AccountSettingsComponent surface="workspace" />
+            </WorkspaceRouteTargetProvider>
+          </PlatformContext.Provider>
+        )
+      );
+    };
+
+    await renderActive({ id: 'workspace-1', name: 'Previous', slug: 'previous' });
+    expect(mocks.workspaceSnapshots.at(-1)).toMatchObject({
+      loading: true,
+      name: '',
+      hasAdminPermission: false,
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => recordBootRequestResult('switch_organization', new Error('offline')));
+    expect(container.querySelector('[role="alert"] button')).not.toBeNull();
+
+    await renderActive({ id: 'workspace-2', name: 'Next', slug: 'next' });
+    expect(mocks.workspaceSnapshots.at(-1)).toMatchObject({
+      loading: false,
+      name: 'Next',
+      hasAdminPermission: true,
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('drops invitations that arrive after the route left their workspace', async () => {
+    mocks.contentMode = 'plaintext';
+    mocks.organizationOverride = {
+      activeOrganization: { id: 'workspace-1', name: 'Previous', slug: 'previous', members: [] },
+    };
+    const invitations = Promise.withResolvers<{ data: Array<{ id: string; status: string }> }>();
+    vi.spyOn(mocks.authClient.organization, 'listInvitations').mockReturnValue(invitations.promise);
+    root = createRoot(document.createElement('div'));
+    const open = (slug: string) =>
+      act(async () =>
+        root!.render(
+          <PlatformContext.Provider value={stubCloudPlatform}>
+            <WorkspaceRouteTargetProvider slug={slug}>
+              <AccountSettingsComponent surface="members" />
+            </WorkspaceRouteTargetProvider>
+          </PlatformContext.Provider>
+        )
+      );
+
+    await open('previous');
+    await open('next');
+    await act(async () => invitations.resolve({ data: [{ id: 'invite-1', status: 'pending' }] }));
+    expect(mocks.invitationSnapshots.at(-1)).toBe(0);
+  });
+
+  it('keeps an invite request until the active workspace has been selected', async () => {
+    mocks.contentMode = 'plaintext';
+    const store = createStore();
+    store.set(settingsActionIntentAtom, {
+      id: 1,
+      action: { tab: 'people', kind: 'invite-member' },
+    });
+    const container = document.createElement('div');
+    root = createRoot(container);
+    const render = () =>
+      act(async () =>
+        root!.render(
+          <Provider store={store}>
+            <PlatformContext.Provider value={stubCloudPlatform}>
+              <AccountSettingsComponent surface="members" />
+            </PlatformContext.Provider>
+          </Provider>
+        )
+      );
+
+    mocks.organizationOverride = { activeOrganization: null, activeOrganizationLoading: true };
+    await render();
+    expect(container.textContent).not.toContain('settings.account.noOrganization');
+    expect(mocks.workspaceSnapshots.at(-1)).toMatchObject({ loading: true });
+
+    mocks.organizationOverride = {};
+    await render();
+    expect(mocks.inviteSnapshots).toContain(true);
+    expect(store.get(settingsActionIntentAtom)).toBeNull();
+  });
+
+  it('opens the account page with the values the workspace preload fetched', async () => {
+    const listAccounts = vi.fn(async () => ({
+      data: [{ id: 'acc-1', providerId: 'github', accountId: 'gh-owner' }],
+    }));
+    mocks.authClient.listAccounts = listAccounts;
+    const queryClient = createLodyQueryClient();
+    root = createRoot(document.createElement('div'));
+    const render = (open: boolean) =>
+      act(async () =>
+        root!.render(
+          <QueryClientProvider client={queryClient}>
+            <PlatformContext.Provider value={stubCloudPlatform}>
+              <AccountSettingsPreload />
+              {open ? <AccountSettingsComponent surface="account" /> : null}
+            </PlatformContext.Provider>
+          </QueryClientProvider>
+        )
+      );
+
+    await render(false);
+    expect(listAccounts).toHaveBeenCalledTimes(1);
+
+    await render(true);
+    expect(mocks.linkedAccountsSnapshots[0]).toMatchObject([{ id: 'acc-1' }]);
+    expect(listAccounts).toHaveBeenCalledTimes(1);
   });
 
   it('caches linked accounts across remounts and scopes them by userId', async () => {
