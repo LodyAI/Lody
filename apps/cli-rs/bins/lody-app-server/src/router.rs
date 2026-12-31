@@ -31,6 +31,12 @@ use lody_app_protocol::{
     RequestId, RunnerInvocationScope, ServerHandshakeInfo, ServerShutdownParams, WireFrameKind,
     WirePriority, authorize_role_method, error_codes,
 };
+#[cfg(feature = "desktop-next")]
+use lody_app_protocol::{
+    METHOD_CALL_CANCEL, METHOD_VIEW_ACK, METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE,
+};
+#[cfg(feature = "desktop-next")]
+use lody_app_protocol::next::{Ack, CONTROL_BYTES, CallCancelParams, WatchCloseParams, check_size};
 use lody_ports::{ClockPort, PortError, PortErrorKind};
 use lody_runtime::{TaskScope, TaskSpawner};
 use lody_telemetry::ErrorClass;
@@ -956,6 +962,17 @@ impl ConnectionSession {
         if !self.handshake.is_ready() {
             return ConnectionDirective::CloseSilently;
         }
+        #[cfg(feature = "desktop-next")]
+        if note.method == METHOD_VIEW_ACK
+            && let Some(role) = self.handshake.bound_role()
+            && authorize_role_method(role, &note.method).is_ok()
+            && check_size(&note, CONTROL_BYTES).is_ok()
+            && let Some(params) = note.params
+            && let Ok(ack) = serde_json::from_value::<Ack>(params)
+            && let Err(err) = self.subscriptions.next.ack_canonical(ack)
+        {
+            lody_telemetry::tracing::debug!(reason = ?err, "canonical view/ack ignored");
+        }
         ConnectionDirective::Continue
     }
 
@@ -1375,6 +1392,48 @@ impl ConnectionSession {
             let Some(ctx) = self.ready_ctx.as_ref().map(Arc::clone) else {
                 return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
             };
+            #[cfg(feature = "desktop-next")]
+            let (next_cancel, cancel_accepted) = if role == ClientRole::UiClient {
+                match method.as_str() {
+                    METHOD_VIEW_READ | METHOD_VIEW_WATCH | METHOD_WATCH_CLOSE | METHOD_CALL_CANCEL => {
+                        let numeric_id = match &req.id {
+                            RequestId::Number(n) => u32::try_from(*n).ok().filter(|&v| v > 0),
+                            RequestId::String(_) => None,
+                        };
+                        let Some(id) = numeric_id else {
+                            self.send_response(JsonRpcResponse::err(
+                                req.id,
+                                error_codes::INVALID_PARAMS,
+                                "canonical UI call requires numeric request id in 1..=u32::MAX",
+                                Some(json!({ "code": "invalidRequest", "retryable": false })),
+                            ));
+                            return DispatchOutcome::Done(ConnectionDirective::Continue);
+                        };
+                        match method.as_str() {
+                            METHOD_VIEW_READ => (Some(ctx.subscriptions.register_read(id)), None),
+                            METHOD_VIEW_WATCH => (Some(ctx.subscriptions.register_open(id)), None),
+                            METHOD_WATCH_CLOSE => {
+                                let closed = serde_json::from_value::<WatchCloseParams>(params_val.clone())
+                                    .ok()
+                                    .filter(|p| p.validate().is_ok())
+                                    .map(|p| ctx.subscriptions.mark_watch_closed(p.watch_id.0));
+                                (None, closed)
+                            }
+                            METHOD_CALL_CANCEL => {
+                                let accepted = serde_json::from_value::<CallCancelParams>(params_val.clone())
+                                    .ok()
+                                    .filter(|p| p.validate().is_ok())
+                                    .map(|p| ctx.subscriptions.mark_read_cancelled(p.id));
+                                (None, accepted)
+                            }
+                            _ => (None, None),
+                        }
+                    }
+                    _ => (None, None),
+                }
+            } else {
+                (None, None)
+            };
             let lane = if is_control_lane_request(&method, &params_val) {
                 DispatchLane::Control
             } else {
@@ -1389,6 +1448,10 @@ impl ConnectionSession {
                 params: params_val,
                 workspace_id,
                 req_start_ms,
+                #[cfg(feature = "desktop-next")]
+                next_cancel,
+                #[cfg(feature = "desktop-next")]
+                cancel_accepted,
             }))
         }
     }

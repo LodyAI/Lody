@@ -15,7 +15,8 @@
 //! Typed Lody Next calls. Only the opt-in local Desktop adapter carries them over its UI channel.
 
 pub use crate::ClientRole;
-pub use lody_ports::{MachineId, SessionId, TurnId, WorkspaceId};
+use crate::jsonrpc::error_codes;
+pub use lody_ports::{MachineId, SessionId, TurnId, UserId, WorkspaceId};
 use serde::de::value::{Error as ValueError, StrDeserializer};
 use serde::{Deserialize, Serialize};
 
@@ -222,6 +223,90 @@ pub enum Receipt {
     Abandoned,
 }
 
+/// Request to bind a `UiClient` connection to an authorized workspace scope.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceAttachParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+/// Capabilities negotiated for a single attached workspace scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttachCapabilities {
+    pub page_replace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_delta: Option<u8>,
+    pub turn_stop: bool,
+    pub input_submit: bool,
+    pub input_receipt: bool,
+    pub range_read: bool,
+    pub replace_watch: bool,
+}
+
+/// Authorized attachment returned by `workspace/attach`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceAttachResult {
+    pub scope_id: ScopeId,
+    pub workspace_id: WorkspaceId,
+    pub machine_id: MachineId,
+    pub user_id: UserId,
+    pub capabilities: AttachCapabilities,
+}
+
+/// Parameters for `workspace/detach`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceDetachParams {
+    pub scope_id: ScopeId,
+}
+
+/// Result of `workspace/detach`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceDetachResult {
+    pub detached: bool,
+}
+
+/// Parameters for `watch/close`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WatchCloseParams {
+    pub watch_id: WatchId,
+}
+
+/// Result of `watch/close`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WatchCloseResult {
+    pub closed: bool,
+}
+
+/// Parameters for `call/cancel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CallCancelParams {
+    pub id: u32,
+}
+
+/// Result of `call/cancel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CallCancelResult {
+    pub accepted: bool,
+}
+
+/// Scoped command result envelope carried inside canonical JSON-RPC `result`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScopedResult<K, T> {
+    pub scope_id: ScopeId,
+    pub key: K,
+    pub result: T,
+}
+
 /// Machine-readable reasons local to the failing call or observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -236,6 +321,48 @@ pub enum Error {
     Stale,
     Closed,
     Gap,
+    Cancelled,
+    NotFound,
+}
+
+impl Error {
+    /// Standard JSON-RPC 2.0 / Lody app-server error code (`i64` matching `jsonrpc::error_codes`).
+    pub const fn to_jsonrpc_code(self) -> i64 {
+        match self {
+            Self::Unauthorized => error_codes::UNAUTHORIZED,
+            Self::Unconfirmed | Self::Unsupported | Self::CatchingUp => error_codes::UNAVAILABLE,
+            Self::InvalidRequest => error_codes::INVALID_PARAMS,
+            Self::BudgetTooSmall => error_codes::PAYLOAD_TOO_LARGE,
+            Self::Busy => error_codes::BUSY,
+            Self::Stale | Self::Closed | Self::Gap => error_codes::CONFLICT,
+            Self::Cancelled => error_codes::CANCELLED,
+            Self::NotFound => error_codes::NOT_FOUND,
+        }
+    }
+
+    /// Stable camelCase wire code shared across Rust, TS, Wasm, and mobile bindings.
+    pub const fn wire_code(self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::Unconfirmed => "unconfirmed",
+            Self::InvalidRequest => "invalidRequest",
+            Self::Unsupported => "unsupported",
+            Self::BudgetTooSmall => "budgetTooSmall",
+            Self::Busy => "busy",
+            Self::CatchingUp => "catchingUp",
+            Self::Stale => "stale",
+            Self::Closed => "closed",
+            Self::Gap => "gap",
+            Self::Cancelled => "cancelled",
+            Self::NotFound => "notFound",
+        }
+    }
+
+    /// Only transient pre-execution rejections may retry automatically.
+    /// `Unconfirmed` is intentionally non-retryable per Protocol §4.4.
+    pub const fn is_retryable(self) -> bool {
+        matches!(self, Self::Busy | Self::CatchingUp)
+    }
 }
 
 /// Intersection supplied by the trusted connection. These facts must never
@@ -319,12 +446,15 @@ pub enum Query {
 #[serde(rename_all = "camelCase")]
 pub enum Projection {
     Messages,
+    Turns,
 }
 
 /// Positions in the authorized *visible* order. Pages always display oldest first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Position {
+    /// Include the first visible row. Seek forward from the beginning.
+    Head,
     /// Include the last local message. Seek from the end without a count.
     Tail,
     /// Take the closest older messages, excluding the boundary.
@@ -333,6 +463,8 @@ pub enum Position {
     After(String),
     /// One-shot `Query::History` seek ending at the specified message ID.
     Anchor(TurnId),
+    /// Seek around the specified message ID in `Query::History`.
+    Around(TurnId),
 }
 
 /// Limits apply even when an adapter returns more rows or bytes.
@@ -383,6 +515,80 @@ pub struct Watch {
     pub query: Query,
     pub window: Window,
     pub push: Option<Push>,
+    /// Existing watch to atomically replace while preserving query and limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<WatchId>,
+}
+
+/// Bounded scalar metadata for one turn row without unbounded bodies or blocks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnSummaryDetail {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finished: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read: bool,
+    #[serde(default)]
+    pub item_count: u32,
+    #[serde(default)]
+    pub plan_count: u32,
+    #[serde(default)]
+    pub tool_call_count: u32,
+    #[serde(default)]
+    pub thought_count: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_pending_permission: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_proposed_plan: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_goal: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_subagent_task: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub file_diff_count: u32,
+    #[serde(default)]
+    pub file_diff_add: u64,
+    #[serde(default)]
+    pub file_diff_del: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_config_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_role_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// Optional structured metadata attached to a session row or history message.
@@ -425,6 +631,7 @@ pub enum RowDetail {
         turn_id: Option<String>,
         truncated: bool,
     },
+    Turn(Box<TurnSummaryDetail>),
 }
 
 /// A1 only appends to complete text bodies starting at byte zero.
@@ -437,11 +644,12 @@ pub struct Message {
     pub detail: Option<RowDetail>,
 }
 
-/// The backing index pins the snapshot for these rows and cursors.
+/// The backing index pins the snapshot for these rows and cursors, or exposes a live source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Consistency {
     Snapshot,
+    Live,
 }
 
 /// What the local index has established about this query.
@@ -450,6 +658,24 @@ pub enum Consistency {
 pub enum Coverage {
     Complete,
     Partial,
+    Limited,
+}
+
+/// Explicit outcome for anchor-based seeks (`Anchor` and `Around`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum AnchorStatus {
+    Hit,
+    Missing {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        neighbor: Option<TurnId>,
+    },
+    Unavailable,
 }
 
 /// Remote progress is independent of local coverage.
@@ -464,6 +690,7 @@ pub enum Sync {
 
 /// Cursors come from the authorized local adapter at this revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PageInfo {
     /// Explicit null proves the older edge. A missing edge is a malformed page.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -474,6 +701,12 @@ pub struct PageInfo {
     pub consistency: Consistency,
     pub coverage: Coverage,
     pub sync: Sync,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<AnchorStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_detail: Option<String>,
 }
 
 /// Bounded projection at one read point.
@@ -492,6 +725,111 @@ pub struct Snapshot {
     pub scope_id: ScopeId,
     pub push: Option<Push>,
     pub page: Page,
+}
+
+/// Refresh reply returning either a lightweight `unchanged` confirmation or a full snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum RefreshResult {
+    Unchanged {
+        scope_id: ScopeId,
+        revision: Revision,
+    },
+    Snapshot(Snapshot),
+}
+
+/// Sub-field targeted when reading structured block details via `Read::Range`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BlockSubField {
+    Text,
+    Input,
+    Output,
+    Raw,
+    Diff,
+}
+
+/// Closed set of large fields readable as bounded ranges per Views §2.2.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum FieldTarget {
+    Body,
+    Blocks,
+    BlockDetail {
+        item_index: u32,
+        sub_field: BlockSubField,
+    },
+    FileDiffs,
+    Plan,
+    Assets,
+    AssetBytes {
+        asset_id: String,
+    },
+    SubagentRun {
+        session_id: SessionId,
+        run_id: String,
+    },
+    UserInput,
+}
+
+/// Version-pinned identity of a large field targeted by `Read::Range`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RangeQuery {
+    pub workspace_id: WorkspaceId,
+    pub session_id: SessionId,
+    pub id: TurnId,
+    pub version: Revision,
+    pub field: FieldTarget,
+}
+
+/// Continuation start for a bounded range slice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum RangeStart {
+    Offset(u64),
+    Cursor(String),
+}
+
+/// Byte and optional row limits for a single range read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RangeWindow {
+    pub start: RangeStart,
+    pub bytes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+}
+
+/// One-shot bounded slice request carried by `view/read`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RangeRead {
+    pub query: RangeQuery,
+    pub range: RangeWindow,
+}
+
+/// Contiguous slice returned for a version-pinned `RangeRead`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RangeResult {
+    pub scope_id: ScopeId,
+    pub id: TurnId,
+    pub version: Revision,
+    pub start: u64,
+    pub data: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub next: Option<RangeStart>,
 }
 
 /// Only a complete visible message body is appendable in v1.
@@ -528,15 +866,33 @@ pub struct Patch {
     pub meta: Meta,
 }
 
-/// A change can advance a known page, replace it when both sides opted in
-/// and budgets allow, or require a single fresh read. Prefer `Patch`; fall
-/// back to `Dirty` when over budget or for stale observations.
+/// A change can advance a known page, replace one row, replace the whole
+/// window when opted in and budgets allow, request a fresh read, or close.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum Change {
-    Patch { revision: Revision, patch: Patch },
-    Replace { base: Revision, page: Page },
+    Patch {
+        revision: Revision,
+        patch: Patch,
+    },
+    Replace {
+        base: Revision,
+        page: Page,
+    },
+    ReplaceRow {
+        base: Revision,
+        revision: Revision,
+        id: TurnId,
+        item: Box<Message>,
+        info: PageInfo,
+    },
     Dirty,
+    Closed,
 }
 
 /// Sequence numbers are contiguous per watch, starting at one after the snapshot.
@@ -567,11 +923,71 @@ pub struct Refresh {
     pub if_revision: Revision,
 }
 
+/// Result of comparing two turns in authoritative session order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TurnOrdering {
+    Before,
+    Equal,
+    After,
+    Unknown,
+}
+
+/// Typed result for `PointQuery::TurnOrder`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnOrderResult {
+    pub ordering: TurnOrdering,
+}
+
+/// Typed summary result for `PointQuery::SessionFacts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionFactsResult {
+    pub session_id: SessionId,
+    pub turn_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_id: Option<TurnId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_user_turn_id: Option<TurnId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<TurnId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_proposed_plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_permission_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scheduled_task_refs: Vec<String>,
+    #[serde(default)]
+    pub edited_file_count: u32,
+    pub sync: Sync,
+    pub coverage: Coverage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_reason: Option<String>,
+}
+
 /// A single authorized result with no pagination, subscription or resubmission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum PointQuery {
     InputReceipt(InputKey),
+    TurnOrder {
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+        left: TurnId,
+        right: TurnId,
+    },
+    SessionFacts {
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+    },
 }
 
 /// A point query has no page window or refresh position.
@@ -586,6 +1002,7 @@ pub struct PointRead {
 #[serde(untagged)]
 pub enum Read {
     Page(PageRequest),
+    Range(RangeRead),
     Refresh(Refresh),
     Point(PointRead),
 }
@@ -597,7 +1014,7 @@ pub struct Invalidation {
     pub scope_id: ScopeId,
 }
 
-/// Typed request payloads on the isolated experimental connection.
+/// Typed request payloads on the canonical `UiClient` wire protocol.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", deny_unknown_fields)]
 pub enum Request {
@@ -605,6 +1022,10 @@ pub enum Request {
     Watch(Watch),
     #[serde(rename = "view/read")]
     Read(Read),
+    #[serde(rename = "watch/close")]
+    WatchClose(WatchCloseParams),
+    #[serde(rename = "call/cancel")]
+    CallCancel(CallCancelParams),
     #[serde(rename = "input/submit")]
     Submit(Submit),
     #[serde(rename = "turn/stop")]
@@ -614,6 +1035,7 @@ pub enum Request {
 /// Ordered notifications on the same experimental connection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
+#[allow(clippy::large_enum_variant)]
 pub enum Notice {
     #[serde(rename = "view/changed")]
     Changed(Changed),
@@ -671,6 +1093,188 @@ fn valid_id(id: &str) -> Result<(), Error> {
     Ok(())
 }
 
+fn valid_anchor_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_ANCHOR_ID_BYTES && id.trim() == id && !id.contains('\0')
+}
+
+impl WorkspaceAttachParams {
+    pub fn validate(&self) -> Result<(), Error> {
+        if let Some(id) = &self.workspace_id {
+            valid_id(&id.0)?;
+        }
+        Ok(())
+    }
+}
+
+impl WatchCloseParams {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.watch_id.0 == 0 {
+            return Err(Error::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
+impl CallCancelParams {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.id == 0 {
+            return Err(Error::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
+impl PointQuery {
+    pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
+        match self {
+            Self::InputReceipt(key) => key.validate(caps),
+            Self::TurnOrder {
+                workspace_id,
+                session_id,
+                left,
+                right,
+            } => {
+                if caps.role != ClientRole::UiClient {
+                    return Err(Error::Unauthorized);
+                }
+                if !caps.history {
+                    return Err(Error::Unsupported);
+                }
+                valid_id(&workspace_id.0)?;
+                valid_id(&session_id.0)?;
+                if !valid_anchor_id(&left.0) || !valid_anchor_id(&right.0) {
+                    return Err(Error::InvalidRequest);
+                }
+                Ok(())
+            }
+            Self::SessionFacts {
+                workspace_id,
+                session_id,
+            } => {
+                if caps.role != ClientRole::UiClient {
+                    return Err(Error::Unauthorized);
+                }
+                if !caps.history {
+                    return Err(Error::Unsupported);
+                }
+                valid_id(&workspace_id.0)?;
+                valid_id(&session_id.0)
+            }
+        }
+    }
+}
+
+impl RangeRead {
+    pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
+        if caps.role != ClientRole::UiClient {
+            return Err(Error::Unauthorized);
+        }
+        if !caps.history {
+            return Err(Error::Unsupported);
+        }
+        valid_id(&self.query.workspace_id.0)?;
+        valid_id(&self.query.session_id.0)?;
+        if !valid_anchor_id(&self.query.id.0) {
+            return Err(Error::InvalidRequest);
+        }
+        match &self.query.field {
+            FieldTarget::AssetBytes { asset_id } => valid_id(asset_id)?,
+            FieldTarget::SubagentRun { session_id, run_id } => {
+                valid_id(&session_id.0)?;
+                valid_id(run_id)?;
+            }
+            FieldTarget::Body
+            | FieldTarget::Blocks
+            | FieldTarget::BlockDetail { .. }
+            | FieldTarget::FileDiffs
+            | FieldTarget::Plan
+            | FieldTarget::Assets
+            | FieldTarget::UserInput => {}
+        }
+        if let RangeStart::Cursor(cursor) = &self.range.start
+            && (!valid_anchor_id(cursor) || cursor.chars().any(char::is_control))
+        {
+            return Err(Error::InvalidRequest);
+        }
+        if !(1..=MESSAGE_BYTES).contains(&self.range.bytes)
+            || self.range.rows.is_some_and(|r| !(1..=MAX_ROWS).contains(&r))
+        {
+            return Err(Error::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
+impl RangeResult {
+    /// Validate slice progression, cursor validity, and envelope budget.
+    pub fn validate(&self, id: u32, window: &RangeWindow) -> Result<(), Error> {
+        self.validated_len(id, window).map(|_| ())
+    }
+
+    pub fn validated_len(&self, id: u32, window: &RangeWindow) -> Result<u32, Error> {
+        if self.id.0.is_empty() || self.data.len() > window.bytes as usize {
+            return Err(Error::BudgetTooSmall);
+        }
+        match &self.next {
+            Some(RangeStart::Offset(next)) if *next <= self.start => return Err(Error::Gap),
+            Some(RangeStart::Cursor(cursor)) if cursor.trim().is_empty() => {
+                return Err(Error::Gap);
+            }
+            _ => {}
+        }
+        encoded_len(&Reply { id, result: self }, window.bytes)
+    }
+}
+
+impl Request {
+    /// Validate request envelope and role/capability gates before dispatch.
+    pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
+        match self {
+            Self::Watch(watch) => watch.validate(caps),
+            Self::Read(Read::Page(page)) => page.validate(caps),
+            Self::Read(Read::Range(range)) => range.validate(caps),
+            Self::Read(Read::Refresh(refresh)) => {
+                if caps.role != ClientRole::UiClient {
+                    return Err(Error::Unauthorized);
+                }
+                if refresh.watch_id.0 == 0 || refresh.seen_seq == 0 {
+                    return Err(Error::InvalidRequest);
+                }
+                Ok(())
+            }
+            Self::Read(Read::Point(point)) => point.query.validate(caps),
+            Self::WatchClose(params) => {
+                if caps.role != ClientRole::UiClient {
+                    return Err(Error::Unauthorized);
+                }
+                params.validate()?;
+                check_size(
+                    &Call {
+                        id: u32::MAX,
+                        request: Self::WatchClose(*params),
+                    },
+                    CONTROL_BYTES,
+                )
+            }
+            Self::CallCancel(params) => {
+                if caps.role != ClientRole::UiClient {
+                    return Err(Error::Unauthorized);
+                }
+                params.validate()?;
+                check_size(
+                    &Call {
+                        id: u32::MAX,
+                        request: Self::CallCancel(*params),
+                    },
+                    CONTROL_BYTES,
+                )
+            }
+            Self::Submit(submit) => submit.validate(caps),
+            Self::StopTurn(stop) => stop.validate(caps),
+        }
+    }
+}
+
 impl InputKey {
     /// Reading an input receipt never implies permission to send or retry it.
     pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
@@ -724,9 +1328,6 @@ impl Submit {
             quote_bytes_left = quote_bytes_left
                 .checked_sub(quote.text.len())
                 .ok_or(Error::InvalidRequest)?;
-        }
-        if !self.attachments.is_empty() && matches!(self.mode, SendMode::Steer { .. }) {
-            return Err(Error::Unsupported);
         }
         let mut remaining = lody_ports::SESSION_FILE_MAX_SIZE_BYTES;
         for part in &self.attachments {
@@ -800,14 +1401,10 @@ impl Query {
             }
         };
         let invalid_position = match &window.at {
-            Position::Tail => false,
+            Position::Head | Position::Tail => false,
             Position::Before(s) | Position::After(s) => s.trim().is_empty(),
-            Position::Anchor(TurnId(s)) => {
-                !matches!(self, Query::History { .. })
-                    || s.is_empty()
-                    || s.len() > MAX_ANCHOR_ID_BYTES
-                    || s.trim() != s
-                    || s.contains('\0')
+            Position::Anchor(TurnId(s)) | Position::Around(TurnId(s)) => {
+                !matches!(self, Query::History { .. }) || !valid_anchor_id(s)
             }
         };
         if invalid_query
@@ -832,7 +1429,10 @@ impl Watch {
     /// Validate wire limits before reserving storage or reading local data.
     pub fn validate(&self, caps: Capabilities) -> Result<(), Error> {
         self.query.validate_window(&self.window, caps)?;
-        if self.window.at != Position::Tail
+        if !matches!(
+            self.window.at,
+            Position::Tail | Position::Head | Position::Around(_)
+        ) || self.replace == Some(WatchId(0))
             || self
                 .push
                 .is_some_and(|v| v.frames == 0 || !(1..=MESSAGE_BYTES).contains(&v.bytes))
@@ -852,11 +1452,30 @@ pub fn validate_page(page: &Page, window: &Window) -> Result<(), Error> {
     if before.into_iter().chain(after).any(|s| s.trim().is_empty()) {
         return Err(Error::Gap);
     }
+    if let Some(AnchorStatus::Missing {
+        neighbor: Some(neighbor),
+    }) = &page.info.anchor
+        && neighbor.0.trim().is_empty()
+    {
+        return Err(Error::Gap);
+    }
+    let anchor_unresolved = matches!(
+        page.info.anchor,
+        Some(AnchorStatus::Missing { .. } | AnchorStatus::Unavailable)
+    );
     match &window.at {
+        Position::Head if before.is_some() => return Err(Error::Gap),
         Position::Tail if after.is_some() => return Err(Error::Gap),
         Position::Before(token) if before == Some(token) => return Err(Error::Gap),
         Position::After(token) if after == Some(token) => return Err(Error::Gap),
-        Position::Anchor(target) if page.items.last().map(|m| &m.id) != Some(target) => {
+        Position::Anchor(target)
+            if !anchor_unresolved && page.items.last().map(|m| &m.id) != Some(target) =>
+        {
+            return Err(Error::Stale);
+        }
+        Position::Around(target)
+            if !anchor_unresolved && !page.items.iter().any(|m| &m.id == target) =>
+        {
             return Err(Error::Stale);
         }
         _ => {}
@@ -972,6 +1591,9 @@ mod tests {
                 consistency: Consistency::Snapshot,
                 coverage: Coverage::Complete,
                 sync: Sync::Local,
+                coverage_reason: None,
+                anchor: None,
+                sync_detail: None,
             },
         }
     }
@@ -1087,7 +1709,7 @@ mod tests {
         request.mode = SendMode::Steer {
             expected_turn_id: TurnId("active".into()),
         };
-        assert_eq!(request.validate(submit_caps()), Err(Error::Unsupported));
+        assert_eq!(request.validate(submit_caps()), Ok(()));
         request.mode = SendMode::Send {};
         request.attachments[0].size_bytes = lody_ports::SESSION_FILE_MAX_SIZE_BYTES;
         request.attachments.push(Attachment {
@@ -1453,6 +2075,7 @@ mod tests {
                 query: history.clone(),
                 window: window.clone(),
                 push: None,
+                replace: None,
             }
             .validate(caps),
             Err(Error::InvalidRequest)
@@ -1465,6 +2088,7 @@ mod tests {
                     ..window.clone()
                 },
                 push: None,
+                replace: None,
             }
             .validate(caps),
             Err(Error::InvalidRequest)
@@ -1621,6 +2245,7 @@ mod tests {
                 query: query.clone(),
                 window: valid_window,
                 push: None,
+                replace: None,
             }
             .validate(caps),
             Ok(())
@@ -1671,6 +2296,361 @@ mod tests {
         assert_eq!(
             decode::<Error>(&encoded, MESSAGE_BYTES).unwrap(),
             Error::CatchingUp
+        );
+    }
+
+    #[test]
+    fn canonical_error_codes_retryability_and_new_variants_round_trip() {
+        assert_eq!(Error::Cancelled.to_jsonrpc_code(), error_codes::CANCELLED);
+        assert_eq!(Error::NotFound.to_jsonrpc_code(), error_codes::NOT_FOUND);
+        assert_eq!(Error::Unauthorized.to_jsonrpc_code(), error_codes::UNAUTHORIZED);
+        assert_eq!(Error::Busy.to_jsonrpc_code(), error_codes::BUSY);
+        assert_eq!(Error::InvalidRequest.to_jsonrpc_code(), error_codes::INVALID_PARAMS);
+        assert_eq!(Error::BudgetTooSmall.to_jsonrpc_code(), error_codes::PAYLOAD_TOO_LARGE);
+        assert_eq!(Error::Stale.to_jsonrpc_code(), error_codes::CONFLICT);
+        assert_eq!(Error::Closed.to_jsonrpc_code(), error_codes::CONFLICT);
+        assert_eq!(Error::Gap.to_jsonrpc_code(), error_codes::CONFLICT);
+        assert_eq!(Error::Unconfirmed.to_jsonrpc_code(), error_codes::UNAVAILABLE);
+        assert_eq!(Error::CatchingUp.to_jsonrpc_code(), error_codes::UNAVAILABLE);
+        assert_eq!(Error::Unsupported.to_jsonrpc_code(), error_codes::UNAVAILABLE);
+
+        for err in [
+            Error::Unauthorized,
+            Error::Unconfirmed,
+            Error::InvalidRequest,
+            Error::Unsupported,
+            Error::BudgetTooSmall,
+            Error::Busy,
+            Error::CatchingUp,
+            Error::Stale,
+            Error::Closed,
+            Error::Gap,
+            Error::Cancelled,
+            Error::NotFound,
+        ] {
+            let encoded = encode(&err, MESSAGE_BYTES).unwrap();
+            assert_eq!(decode::<Error>(&encoded, MESSAGE_BYTES).unwrap(), err);
+            assert_eq!(
+                encoded,
+                format!("\"{}\"", err.wire_code()).as_bytes()
+            );
+            assert_eq!(
+                err.is_retryable(),
+                matches!(err, Error::Busy | Error::CatchingUp)
+            );
+        }
+        assert!(!Error::Unconfirmed.is_retryable());
+    }
+
+    #[test]
+    fn canonical_attach_control_range_refresh_and_turn_detail_round_trip() {
+        let caps = submit_caps();
+
+        // Workspace attach / detach / scoped result
+        let attach = WorkspaceAttachResult {
+            scope_id: ScopeId(3),
+            workspace_id: WorkspaceId("ws-1".into()),
+            machine_id: MachineId("m-1".into()),
+            user_id: UserId("u-1".into()),
+            capabilities: AttachCapabilities {
+                page_replace: true,
+                view_delta: Some(1),
+                turn_stop: true,
+                input_submit: true,
+                input_receipt: true,
+                range_read: true,
+                replace_watch: true,
+            },
+        };
+        let encoded = encode(&attach, MESSAGE_BYTES).unwrap();
+        assert_eq!(
+            decode::<WorkspaceAttachResult>(&encoded, MESSAGE_BYTES).unwrap(),
+            attach
+        );
+        let scoped = ScopedResult {
+            scope_id: ScopeId(3),
+            key: StopTurn {
+                target: Target {
+                    workspace_id: WorkspaceId("ws-1".into()),
+                    session_id: SessionId("s-1".into()),
+                    machine_id: MachineId("m-1".into()),
+                },
+                expected_turn_id: TurnId("t-1".into()),
+            },
+            result: StopOutcome::Applied,
+        };
+        assert_eq!(
+            decode::<ScopedResult<StopTurn, StopOutcome>>(
+                &encode(&scoped, MESSAGE_BYTES).unwrap(),
+                MESSAGE_BYTES
+            )
+            .unwrap(),
+            scoped
+        );
+
+        // Control requests reject zero IDs and fit CONTROL_BYTES.
+        let close_call = Call {
+            id: 11,
+            request: Request::WatchClose(WatchCloseParams {
+                watch_id: WatchId(4),
+            }),
+        };
+        assert_eq!(close_call.request.validate(caps), Ok(()));
+        assert_eq!(
+            decode::<Call>(&encode(&close_call, CONTROL_BYTES).unwrap(), CONTROL_BYTES).unwrap(),
+            close_call
+        );
+        assert_eq!(
+            Request::WatchClose(WatchCloseParams {
+                watch_id: WatchId(0),
+            })
+            .validate(caps),
+            Err(Error::InvalidRequest)
+        );
+        let cancel_call = Call {
+            id: 12,
+            request: Request::CallCancel(CallCancelParams { id: 9 }),
+        };
+        assert_eq!(cancel_call.request.validate(caps), Ok(()));
+        assert_eq!(
+            decode::<Call>(&encode(&cancel_call, CONTROL_BYTES).unwrap(), CONTROL_BYTES).unwrap(),
+            cancel_call
+        );
+        assert_eq!(
+            Request::CallCancel(CallCancelParams { id: 0 }).validate(caps),
+            Err(Error::InvalidRequest)
+        );
+
+        // Range read and validation
+        let range = RangeRead {
+            query: RangeQuery {
+                workspace_id: WorkspaceId("ws-1".into()),
+                session_id: SessionId("s-1".into()),
+                id: TurnId("t-1".into()),
+                version: Revision(2),
+                field: FieldTarget::BlockDetail {
+                    item_index: 1,
+                    sub_field: BlockSubField::Output,
+                },
+            },
+            range: RangeWindow {
+                start: RangeStart::Offset(0),
+                bytes: 256,
+                rows: Some(16),
+            },
+        };
+        let read_call = Call {
+            id: 13,
+            request: Request::Read(Read::Range(range.clone())),
+        };
+        assert_eq!(read_call.request.validate(caps), Ok(()));
+        assert_eq!(
+            decode::<Call>(&encode(&read_call, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap(),
+            read_call
+        );
+        let mut bad_range = range.clone();
+        bad_range.range.bytes = 0;
+        assert_eq!(bad_range.validate(caps), Err(Error::InvalidRequest));
+        let ok_res = RangeResult {
+            scope_id: ScopeId(3),
+            id: TurnId("t-1".into()),
+            version: Revision(2),
+            start: 0,
+            data: "hi".into(),
+            next: Some(RangeStart::Offset(2)),
+        };
+        assert_eq!(ok_res.validate(13, &range.range), Ok(()));
+        let stalled_res = RangeResult {
+            next: Some(RangeStart::Offset(0)),
+            ..ok_res
+        };
+        assert_eq!(stalled_res.validate(13, &range.range), Err(Error::Gap));
+
+        // Position::Head, Around, Watch.replace, AnchorStatus
+        let history = Query::History {
+            workspace_id: WorkspaceId("ws-1".into()),
+            session_id: SessionId("s-1".into()),
+            projection: Projection::Turns,
+        };
+        assert_eq!(
+            Watch {
+                query: history.clone(),
+                window: Window {
+                    at: Position::Head,
+                    rows: 4,
+                    bytes: 4096,
+                },
+                push: None,
+                replace: Some(WatchId(2)),
+            }
+            .validate(caps),
+            Ok(())
+        );
+        assert_eq!(
+            Watch {
+                query: history.clone(),
+                window: Window {
+                    at: Position::Around(TurnId("t-2".into())),
+                    rows: 4,
+                    bytes: 4096,
+                },
+                push: None,
+                replace: Some(WatchId(0)),
+            }
+            .validate(caps),
+            Err(Error::InvalidRequest)
+        );
+        let mut missing_page = sample_page(1, vec![], None, None);
+        missing_page.info.anchor = Some(AnchorStatus::Missing {
+            neighbor: Some(TurnId("t-1".into())),
+        });
+        assert_eq!(
+            validate_page(
+                &missing_page,
+                &Window {
+                    at: Position::Around(TurnId("t-2".into())),
+                    rows: 4,
+                    bytes: 4096,
+                }
+            ),
+            Ok(())
+        );
+        let head_bad = sample_page(1, vec![sample_message("t1", "a")], Some("b"), None);
+        assert_eq!(
+            validate_page(
+                &head_bad,
+                &Window {
+                    at: Position::Head,
+                    rows: 4,
+                    bytes: 4096,
+                }
+            ),
+            Err(Error::Gap)
+        );
+        assert_eq!(
+            PageRequest {
+                query: Query::Badge {
+                    workspace_id: WorkspaceId("ws-1".into()),
+                },
+                window: Window {
+                    at: Position::Head,
+                    rows: 1,
+                    bytes: 4096,
+                },
+            }
+            .validate(caps),
+            Err(Error::InvalidRequest)
+        );
+
+        // RefreshResult round-trips both Unchanged and Snapshot cleanly.
+        let unchanged = RefreshResult::Unchanged {
+            scope_id: ScopeId(3),
+            revision: Revision(9),
+        };
+        assert_eq!(
+            decode::<RefreshResult>(&encode(&unchanged, CONTROL_BYTES).unwrap(), CONTROL_BYTES)
+                .unwrap(),
+            unchanged
+        );
+        let snap = RefreshResult::Snapshot(Snapshot {
+            scope_id: ScopeId(3),
+            push: None,
+            page: sample_page(9, vec![sample_message("t1", "ok")], None, None),
+        });
+        assert_eq!(
+            decode::<RefreshResult>(&encode(&snap, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap(),
+            snap
+        );
+
+        // Change::Closed and Change::ReplaceRow
+        let closed = Notice::Changed(Changed {
+            watch_id: WatchId(4),
+            seq: 2,
+            change: Change::Closed,
+        });
+        assert_eq!(
+            decode::<Notice>(&encode(&closed, CONTROL_BYTES).unwrap(), CONTROL_BYTES).unwrap(),
+            closed
+        );
+        let row_page = sample_page(2, vec![sample_message("t1", "new")], None, None);
+        let replace_row = Notice::Changed(Changed {
+            watch_id: WatchId(4),
+            seq: 3,
+            change: Change::ReplaceRow {
+                base: Revision(1),
+                revision: Revision(2),
+                id: TurnId("t1".into()),
+                item: Box::new(sample_message("t1", "new")),
+                info: row_page.info,
+            },
+        });
+        assert_eq!(
+            decode::<Notice>(&encode(&replace_row, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap(),
+            replace_row
+        );
+
+        // TurnSummaryDetail + PointQuery variants
+        let detail = RowDetail::Turn(Box::new(TurnSummaryDetail {
+            role: "assistant".into(),
+            user_turn_id: Some("u1".into()),
+            finished: true,
+            item_count: 3,
+            file_diff_count: 1,
+            file_diff_add: 10,
+            file_diff_del: 2,
+            ..TurnSummaryDetail::default()
+        }));
+        assert_eq!(
+            decode::<RowDetail>(&encode(&detail, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap(),
+            detail
+        );
+        let order = PointQuery::TurnOrder {
+            workspace_id: WorkspaceId("ws-1".into()),
+            session_id: SessionId("s-1".into()),
+            left: TurnId("t1".into()),
+            right: TurnId("t2".into()),
+        };
+        assert_eq!(order.validate(caps), Ok(()));
+        assert_eq!(
+            decode::<PointQuery>(&encode(&order, CONTROL_BYTES).unwrap(), CONTROL_BYTES).unwrap(),
+            order
+        );
+        let facts = PointQuery::SessionFacts {
+            workspace_id: WorkspaceId("ws-1".into()),
+            session_id: SessionId("s-1".into()),
+        };
+        assert_eq!(facts.validate(caps), Ok(()));
+        assert_eq!(
+            decode::<PointQuery>(&encode(&facts, CONTROL_BYTES).unwrap(), CONTROL_BYTES).unwrap(),
+            facts
+        );
+        let facts_res = SessionFactsResult {
+            session_id: SessionId("s-1".into()),
+            turn_count: 42,
+            last_turn_id: Some(TurnId("t42".into())),
+            last_user_turn_id: None,
+            active_turn_id: None,
+            latest_goal: Some("ship phase 1b".into()),
+            latest_proposed_plan: None,
+            pending_permission_ids: vec!["perm-1".into()],
+            scheduled_task_refs: vec![],
+            edited_file_count: 3,
+            sync: Sync::Local,
+            coverage: Coverage::Limited,
+            coverage_reason: Some("window".into()),
+        };
+        assert_eq!(
+            decode::<SessionFactsResult>(&encode(&facts_res, CONTROL_BYTES).unwrap(), CONTROL_BYTES)
+                .unwrap(),
+            facts_res
+        );
+        let order_res = TurnOrderResult {
+            ordering: TurnOrdering::Before,
+        };
+        assert_eq!(
+            decode::<TurnOrderResult>(&encode(&order_res, CONTROL_BYTES).unwrap(), CONTROL_BYTES)
+                .unwrap(),
+            order_res
         );
     }
 }

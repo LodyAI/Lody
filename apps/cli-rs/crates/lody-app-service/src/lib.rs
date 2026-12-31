@@ -24,14 +24,14 @@ pub mod plugin;
 pub mod plugin_tools;
 pub mod ticket;
 
-pub use history::{IndexedMessage, LocalRead, LocalWindow, read};
+pub use history::{IndexedMessage, LocalRange, LocalRead, LocalWindow, read, read_range, slice_utf8_range};
 
-use alloc::{borrow::ToOwned, collections::VecDeque};
+use alloc::{borrow::ToOwned, boxed::Box, collections::VecDeque};
 
 use lody_app_protocol::next::{
     Ack, AppendText, CONTROL_BYTES, Capabilities, Change, Changed, Error, Field, Invalidation,
-    Meta, Notice, Page, Patch, Push, Query, Refresh, Reply, Revision, ScopeId, Snapshot, Watch,
-    WatchId, check_size,
+    Message, Meta, Notice, Page, PageInfo, Patch, Push, Query, Refresh, RefreshResult, Reply,
+    Revision, ScopeId, Snapshot, TurnId, Watch, WatchId, Window, check_size,
 };
 
 /// Verified facts supplied by the trusted connection host, never by the renderer.
@@ -229,6 +229,28 @@ impl<L: LocalWindow> Observation<L> {
                         return Ok(Some(frame));
                     }
                 }
+                if let Some((id, item, info)) = replace_row(&self.current.page, &replacement.page) {
+                    let revision = replacement.page.revision;
+                    let base = self.current.page.revision;
+                    let frame = Notice::Changed(Changed {
+                        watch_id: self.id,
+                        seq: next_seq,
+                        change: Change::ReplaceRow {
+                            base,
+                            revision,
+                            id,
+                            item: Box::new(item),
+                            info,
+                        },
+                    });
+                    if check_size(&frame, push.bytes).is_ok() {
+                        self.current = replacement;
+                        self.outstanding.push_back((next_seq, revision));
+                        self.pending = false;
+                        self.seq = next_seq;
+                        return Ok(Some(frame));
+                    }
+                }
                 if self.watch.push.is_some_and(|p| p.replace)
                     && push.replace
                     && replacement.page.revision != self.current.page.revision
@@ -285,6 +307,91 @@ impl<L: LocalWindow> Observation<L> {
         true
     }
 
+    /// Emit a terminal `Change::Closed` control frame and release the lease.
+    pub fn terminate(&mut self) -> Result<Changed, Error> {
+        if self.lease.is_none() {
+            return Err(Error::Closed);
+        }
+        let seq = self.seq.checked_add(1).ok_or(Error::Closed)?;
+        let frame = Changed {
+            watch_id: self.id,
+            seq,
+            change: Change::Closed,
+        };
+        check_size(&Notice::Changed(frame.clone()), CONTROL_BYTES)?;
+        self.close();
+        self.seq = seq;
+        Ok(frame)
+    }
+
+    /// Atomically replace this watch's window while preserving its query and
+    /// push settings. Definite failures under a valid grant preserve the old
+    /// watch and its outstanding state.
+    pub fn replace_window<S: LocalHistory<Lease = L>>(
+        &mut self,
+        authority: &impl Authority,
+        source: &S,
+        caps: Capabilities,
+        new_id: WatchId,
+        new_window: Window,
+    ) -> Result<Reply<Snapshot>, Error> {
+        if self.lease.is_none() {
+            return Err(Error::Closed);
+        }
+        if new_id.0 == 0 || new_id == self.id {
+            return Err(Error::InvalidRequest);
+        }
+        let candidate = Watch {
+            query: self.watch.query.clone(),
+            window: new_window.clone(),
+            push: self.watch.push,
+            replace: Some(self.id),
+        };
+        candidate.validate(caps)?;
+        let scope_id = match authority.check(&candidate.query) {
+            Access::Allowed(scope) if scope == self.current.scope_id => scope,
+            Access::Unconfirmed => return Err(Error::Unconfirmed),
+            _ => {
+                self.invalidate();
+                return Err(Error::Unauthorized);
+            }
+        };
+        let new_lease = source.subscribe(&candidate)?;
+        let page = match (LocalRead {
+            scope_id,
+            query: &candidate.query,
+            window: &candidate.window,
+            push: self.current.push,
+        }
+        .load(&new_lease, authority))
+        {
+            Ok(page) => page,
+            Err(Error::Unauthorized) => {
+                self.invalidate();
+                return Err(Error::Unauthorized);
+            }
+            Err(err) => return Err(err),
+        };
+        let snapshot = Snapshot {
+            scope_id,
+            push: self.current.push,
+            page,
+        };
+        snapshot.validate(new_id.0, &new_window)?;
+        self.id = new_id;
+        self.watch = candidate;
+        self.current = snapshot.clone();
+        self.lease = Some(new_lease);
+        self.seq = 0;
+        self.outstanding.clear();
+        self.pending = false;
+        self.dirty = false;
+        Ok(Reply {
+            id: new_id.0,
+            result: snapshot,
+        })
+    }
+
     /// Reread the same window for a matching hint only. An unsuccessful read
     /// leaves the hint outstanding. Invalidated grants can never reopen it.
     pub fn refresh(
@@ -300,12 +407,22 @@ impl<L: LocalWindow> Observation<L> {
             })
     }
 
-    fn refresh_authorized(
+    /// Refresh returning `RefreshResult::Unchanged` when the entire page
+    /// (`revision`, `items`, `info`) matches the previous baseline.
+    pub fn refresh_result(
         &mut self,
         authority: &impl Authority,
         id: u32,
         req: Refresh,
-    ) -> Result<Reply<Snapshot>, Error> {
+    ) -> Result<Reply<RefreshResult>, RefreshError> {
+        self.refresh_result_authorized(authority, id, req)
+            .map_err(|reason| match reason {
+                Error::Unauthorized => RefreshError::Invalidated(self.invalidate()),
+                other => RefreshError::Failed(other),
+            })
+    }
+
+    fn refresh_snapshot(&mut self, authority: &impl Authority, req: Refresh) -> Result<Snapshot, Error> {
         self.recheck(authority)?;
         if !self.dirty
             || req.watch_id != self.id
@@ -315,11 +432,20 @@ impl<L: LocalWindow> Observation<L> {
             return Err(Error::Stale);
         }
         let page = self.read_checked(authority)?;
-        let result = Snapshot {
+        Ok(Snapshot {
             scope_id: self.current.scope_id,
             push: self.current.push,
             page,
-        };
+        })
+    }
+
+    fn refresh_authorized(
+        &mut self,
+        authority: &impl Authority,
+        id: u32,
+        req: Refresh,
+    ) -> Result<Reply<Snapshot>, Error> {
+        let result = self.refresh_snapshot(authority, req)?;
         result.validate(id, &self.watch.window)?;
         self.current = result.clone();
         self.outstanding.clear();
@@ -327,6 +453,61 @@ impl<L: LocalWindow> Observation<L> {
         self.dirty = false;
         Ok(Reply { id, result })
     }
+
+    fn refresh_result_authorized(
+        &mut self,
+        authority: &impl Authority,
+        id: u32,
+        req: Refresh,
+    ) -> Result<Reply<RefreshResult>, Error> {
+        let next = self.refresh_snapshot(authority, req)?;
+        if next.page == self.current.page {
+            let reply = Reply {
+                id,
+                result: RefreshResult::Unchanged {
+                    scope_id: self.current.scope_id,
+                    revision: self.current.page.revision,
+                },
+            };
+            check_size(&reply, self.watch.window.bytes)?;
+            self.outstanding.clear();
+            self.pending = false;
+            self.dirty = false;
+            return Ok(reply);
+        }
+        next.validate(id, &self.watch.window)?;
+        let reply = Reply {
+            id,
+            result: RefreshResult::Snapshot(next.clone()),
+        };
+        check_size(&reply, self.watch.window.bytes)?;
+        self.current = next;
+        self.outstanding.clear();
+        self.pending = false;
+        self.dirty = false;
+        Ok(reply)
+    }
+}
+
+/// Detect a single modified row with identical ordering and IDs.
+fn replace_row(before: &Page, after: &Page) -> Option<(TurnId, Message, PageInfo)> {
+    if before.revision == after.revision || before.items.len() != after.items.len() {
+        return None;
+    }
+    let mut changed: Option<&Message> = None;
+    for (old, new) in before.items.iter().zip(after.items.iter()) {
+        if old.id != new.id {
+            return None;
+        }
+        if old != new {
+            if changed.is_some() || old.version == new.version {
+                return None;
+            }
+            changed = Some(new);
+        }
+    }
+    let item = changed?;
+    Some((item.id.clone(), item.clone(), after.info.clone()))
 }
 
 /// The fast path is intentionally narrow. Reordering, rewrites and other

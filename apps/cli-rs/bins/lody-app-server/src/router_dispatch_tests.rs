@@ -563,6 +563,10 @@ async fn daemon_stop_propagates_drain_timeout_ms_and_dispatch_preserves_p0_and_e
             },
             json!({}),
             DispatchLane::Business,
+            #[cfg(feature = "desktop-next")]
+            None,
+            #[cfg(feature = "desktop-next")]
+            None,
         )
         .await;
     let (QueuedOutboundAction::Wire(unknown_frame), _, _) =
@@ -684,4 +688,50 @@ fn client_execute_trace_metadata_and_slow_rpc_diagnostics_capture_op_and_workspa
     assert_eq!(events[1].event, "rpc_error");
     assert_eq!(events[1].workspace_id.as_deref(), Some("ws-e2ee-2"));
     assert!(events[1].summary.contains("e2ee.desktop_open"));
+}
+
+#[cfg(feature = "desktop-next")]
+#[test]
+fn canonical_ui_control_lane_and_arrival_registry_prevent_overtake() {
+    for method in [
+        METHOD_WORKSPACE_DETACH,
+        METHOD_WATCH_CLOSE,
+        METHOD_CALL_CANCEL,
+        METHOD_TURN_STOP,
+        lody_app_protocol::METHOD_VIEW_ACK,
+    ] {
+        assert!(
+            is_control_lane_request(method, &json!({})),
+            "{method} must use control lane"
+        );
+        assert!(
+            !is_control_lane_request(method, &json!({"pad": "x".repeat(CONTROL_BYTES as usize)})),
+            "{method} over CONTROL_BYTES must not use control lane"
+        );
+    }
+    for method in [
+        METHOD_WORKSPACE_ATTACH,
+        METHOD_VIEW_WATCH,
+        METHOD_VIEW_READ,
+        METHOD_INPUT_SUBMIT,
+    ] {
+        assert!(
+            !is_control_lane_request(method, &json!({})),
+            "{method} must stay on business lane"
+        );
+    }
+
+    let subs = ConnectionSubscriptions::new();
+    let open_tok = subs.register_open(10);
+    assert!(!open_tok.is_cancelled());
+    assert!(subs.mark_watch_closed(10));
+    assert!(open_tok.is_cancelled());
+    let late_open = subs.register_open(10);
+    assert!(late_open.is_cancelled(), "closed tombstone must block late open");
+
+    let read_tok = subs.register_read(11);
+    assert!(!read_tok.is_cancelled());
+    assert!(subs.mark_read_cancelled(11));
+    assert!(read_tok.is_cancelled());
+    assert!(!subs.mark_read_cancelled(11));
 }

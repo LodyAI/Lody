@@ -10,11 +10,25 @@ use crate::diagnostics::{
 use crate::ports::{from_lody_client_reply, to_lody_client_command};
 use crate::queue::{OutboundMessageSpec, OutboundQueue};
 use crate::router::{AppServerState, ConnectionDirective, ServerPhase};
+#[cfg(feature = "desktop-next")]
+use crate::router_helpers::{canonical_next_sink, next_error_data, next_key_json};
 use crate::router_helpers::{
     authorize_app_server_ui_command, elapsed_ms, extract_client_command_trace_meta,
     handle_forward_enqueue_err,
 };
 use lody_app_protocol::next::{CONTROL_BYTES, DesktopNextAction, check_size};
+#[cfg(feature = "desktop-next")]
+use lody_app_protocol::next::{
+    AttachCapabilities, CallCancelParams, CallCancelResult, Error as NextError, Read as NextRead,
+    StopTurn, Submit, Watch as NextWatch, WatchCloseParams, WatchCloseResult, WatchId,
+    WorkspaceAttachParams, WorkspaceAttachResult, WorkspaceDetachParams, WorkspaceDetachResult,
+};
+#[cfg(feature = "desktop-next")]
+use lody_app_protocol::{
+    METHOD_CALL_CANCEL, METHOD_INPUT_SUBMIT, METHOD_TURN_STOP, METHOD_VIEW_READ, METHOD_VIEW_WATCH,
+    METHOD_WATCH_CLOSE, METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH,
+    is_canonical_ui_control_method,
+};
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientExecuteParams, ClientExecuteResult, ClientRole,
     DaemonDebugSnapshot, DaemonDebugSnapshotParams, DaemonStartParams, DaemonStopParams,
@@ -94,6 +108,10 @@ pub(crate) fn is_control_lane_request(method: &str, params: &Value) -> bool {
     match method {
         #[cfg(feature = "desktop-next")]
         method if lody_app_protocol::is_next_host_method(method) => true,
+        #[cfg(feature = "desktop-next")]
+        method if is_canonical_ui_control_method(method) => {
+            check_size(params, CONTROL_BYTES).is_ok()
+        }
         METHOD_SERVER_SHUTDOWN | METHOD_DAEMON_STOP | METHOD_AGENT_SUBSYSTEM_DISABLE => true,
         METHOD_CLIENT_EXECUTE => {
             let Some(cmd) = params.get("command").and_then(Value::as_object) else {
@@ -141,10 +159,24 @@ pub(crate) fn is_control_lane_request(method: &str, params: &Value) -> bool {
     }
 }
 
+#[cfg(feature = "desktop-next")]
+#[derive(Default)]
+struct ArrivalState {
+    pending_reads: std::collections::HashMap<u32, CancellationToken>,
+    pending_opens: std::collections::HashMap<u32, CancellationToken>,
+    closed_opens: std::collections::HashSet<u32>,
+    closed_order: std::collections::VecDeque<u32>,
+}
+
+#[cfg(feature = "desktop-next")]
+const MAX_ARRIVAL_ENTRIES: usize = 256;
+
 /// Thread-safe per-connection desktop window registry serialized against teardown races.
 pub(crate) struct ConnectionSubscriptions {
     #[cfg(feature = "desktop-next")]
-    next: crate::next::Connection,
+    pub(crate) next: crate::next::Connection,
+    #[cfg(feature = "desktop-next")]
+    arrivals: parking_lot::Mutex<ArrivalState>,
     #[cfg(feature = "desktop-next")]
     pub(crate) lifecycle_user: std::sync::OnceLock<Arc<()>>,
     desktop_window: std::sync::OnceLock<Option<Arc<DesktopWindow>>>,
@@ -157,10 +189,82 @@ impl ConnectionSubscriptions {
             #[cfg(feature = "desktop-next")]
             next: crate::next::Connection::default(),
             #[cfg(feature = "desktop-next")]
+            arrivals: parking_lot::Mutex::default(),
+            #[cfg(feature = "desktop-next")]
             lifecycle_user: std::sync::OnceLock::new(),
             desktop_window: std::sync::OnceLock::new(),
             closed: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(feature = "desktop-next")]
+    pub(crate) fn register_read(&self, id: u32) -> CancellationToken {
+        let token = CancellationToken::new();
+        let mut st = self.arrivals.lock();
+        if self.is_closed() || st.pending_reads.len() >= MAX_ARRIVAL_ENTRIES {
+            token.cancel();
+            return token;
+        }
+        st.pending_reads.insert(id, token.clone());
+        token
+    }
+
+    #[cfg(feature = "desktop-next")]
+    pub(crate) fn finish_read(&self, id: u32) {
+        self.arrivals.lock().pending_reads.remove(&id);
+    }
+
+    #[cfg(feature = "desktop-next")]
+    pub(crate) fn register_open(&self, id: u32) -> CancellationToken {
+        let token = CancellationToken::new();
+        let mut st = self.arrivals.lock();
+        if self.is_closed()
+            || st.closed_opens.contains(&id)
+            || st.pending_opens.len() >= MAX_ARRIVAL_ENTRIES
+        {
+            token.cancel();
+            return token;
+        }
+        st.pending_opens.insert(id, token.clone());
+        token
+    }
+
+    #[cfg(feature = "desktop-next")]
+    pub(crate) fn finish_open(&self, id: u32) {
+        self.arrivals.lock().pending_opens.remove(&id);
+    }
+
+    #[cfg(feature = "desktop-next")]
+    pub(crate) fn mark_read_cancelled(&self, id: u32) -> bool {
+        self.arrivals
+            .lock()
+            .pending_reads
+            .remove(&id)
+            .is_some_and(|tok| {
+                tok.cancel();
+                true
+            })
+    }
+
+    #[cfg(feature = "desktop-next")]
+    pub(crate) fn mark_watch_closed(&self, id: u32) -> bool {
+        let mut accepted = false;
+        {
+            let mut st = self.arrivals.lock();
+            if let Some(tok) = st.pending_opens.remove(&id) {
+                tok.cancel();
+                accepted = true;
+            }
+            if st.closed_opens.insert(id) {
+                if st.closed_order.len() >= MAX_ARRIVAL_ENTRIES
+                    && let Some(evicted) = st.closed_order.pop_front()
+                {
+                    st.closed_opens.remove(&evicted);
+                }
+                st.closed_order.push_back(id);
+            }
+        }
+        accepted | self.next.remove_watch(id)
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -189,6 +293,18 @@ impl ConnectionSubscriptions {
     /// Closes any opened desktop window and prevents new ones from opening.
     pub(crate) fn abort_all(&self) {
         self.closed.store(true, Ordering::Release);
+        #[cfg(feature = "desktop-next")]
+        {
+            let mut st = self.arrivals.lock();
+            for (_, tok) in st.pending_reads.drain() {
+                tok.cancel();
+            }
+            for (_, tok) in st.pending_opens.drain() {
+                tok.cancel();
+            }
+            st.closed_opens.clear();
+            st.closed_order.clear();
+        }
         #[cfg(feature = "desktop-next")]
         self.next.close();
         if let Some(Some(window)) = self.desktop_window.get() {
@@ -271,6 +387,10 @@ pub(crate) enum PendingRequestWork {
         params: Value,
         workspace_id: Option<String>,
         req_start_ms: i64,
+        #[cfg(feature = "desktop-next")]
+        next_cancel: Option<CancellationToken>,
+        #[cfg(feature = "desktop-next")]
+        cancel_accepted: Option<bool>,
     },
     Binary {
         ctx: Arc<ReadySessionContext>,
@@ -302,8 +422,20 @@ impl PendingRequestWork {
                 method,
                 workspace_id,
                 req_start_ms,
+                #[cfg(feature = "desktop-next")]
+                next_cancel,
                 ..
             } => {
+                #[cfg(feature = "desktop-next")]
+                if let (Some(_), RequestId::Number(n)) = (next_cancel, &id)
+                    && let Ok(num) = u32::try_from(*n)
+                {
+                    if method == METHOD_VIEW_READ {
+                        ctx.subscriptions.finish_read(num);
+                    } else if method == METHOD_VIEW_WATCH {
+                        ctx.subscriptions.finish_open(num);
+                    }
+                }
                 let message = format!(
                     "connection in-flight request limit exceeded (max={max_in_flight}); retry shortly"
                 );
@@ -383,6 +515,10 @@ impl PendingRequestWork {
                 workspace_id,
                 req_start_ms,
                 lane,
+                #[cfg(feature = "desktop-next")]
+                next_cancel,
+                #[cfg(feature = "desktop-next")]
+                cancel_accepted,
             } => {
                 if method == METHOD_DAEMON_DEBUG_SNAPSHOT {
                     ctx.dispatch_debug_snapshot(id, &req_id_str, params, req_start_ms)
@@ -412,6 +548,10 @@ impl PendingRequestWork {
                             },
                             params,
                             lane,
+                            #[cfg(feature = "desktop-next")]
+                            next_cancel,
+                            #[cfg(feature = "desktop-next")]
+                            cancel_accepted,
                         )
                         .await;
                     }
@@ -953,7 +1093,222 @@ impl ReadySessionContext {
         Ok(turns)
     }
 
-    async fn dispatch_ui_client(&self, call: RpcCall<'_>, params: Value, lane: DispatchLane) {
+    #[cfg(feature = "desktop-next")]
+    fn send_next_err(
+        &self,
+        call: &RpcCall<'_>,
+        err: NextError,
+        key: Option<Value>,
+        priority: WirePriority,
+    ) {
+        let code = err.to_jsonrpc_code();
+        self.record_rpc_error(
+            Some(self.role),
+            call.req_id_str,
+            call.method,
+            call.workspace_id,
+            call.start_ms,
+            code,
+            err.wire_code(),
+        );
+        self.send_response_with_priority(
+            priority,
+            JsonRpcResponse::err(
+                call.id.clone(),
+                code,
+                err.wire_code(),
+                Some(next_error_data(err, key)),
+            ),
+        );
+    }
+
+    async fn dispatch_ui_client(
+        &self,
+        call: RpcCall<'_>,
+        params: Value,
+        lane: DispatchLane,
+        #[cfg(feature = "desktop-next")] next_cancel: Option<CancellationToken>,
+        #[cfg(feature = "desktop-next")] cancel_accepted: Option<bool>,
+    ) {
+        #[cfg(feature = "desktop-next")]
+        match call.method {
+            METHOD_WORKSPACE_ATTACH => {
+                let Ok(parsed) = self.parse_rpc_params::<WorkspaceAttachParams>(&call, params) else {
+                    return;
+                };
+                let Some(window) = self.desktop_window() else {
+                    self.send_next_err(&call, NextError::Unsupported, None, WirePriority::P1);
+                    return;
+                };
+                match self
+                    .subscriptions
+                    .next
+                    .attach_canonical(
+                        &self.server,
+                        window,
+                        self.desktop_event_sink(),
+                        canonical_next_sink(Arc::clone(&self.outbound)),
+                        &self.connection_id,
+                        parsed,
+                    )
+                    .await
+                {
+                    Ok(attached) => {
+                        let res = WorkspaceAttachResult {
+                            scope_id: attached.scope_id,
+                            workspace_id: attached.workspace_id,
+                            machine_id: attached.machine_id,
+                            user_id: attached.user_id,
+                            capabilities: AttachCapabilities {
+                                page_replace: true,
+                                view_delta: Some(1),
+                                turn_stop: true,
+                                input_submit: true,
+                                input_receipt: true,
+                                range_read: true,
+                                replace_watch: true,
+                            },
+                        };
+                        self.send_ok_with_priority(WirePriority::P1, call.id, &res);
+                    }
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_WORKSPACE_DETACH => {
+                let Ok(parsed) = self.parse_rpc_params::<WorkspaceDetachParams>(&call, params) else {
+                    return;
+                };
+                match self.subscriptions.next.detach_canonical(parsed.scope_id) {
+                    Ok(detached) => self.send_ok_with_priority(
+                        WirePriority::P0,
+                        call.id,
+                        &WorkspaceDetachResult { detached },
+                    ),
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P0),
+                }
+                return;
+            }
+            METHOD_VIEW_WATCH => {
+                let RequestId::Number(raw_id) = call.id else {
+                    self.send_next_err(&call, NextError::InvalidRequest, None, WirePriority::P1);
+                    return;
+                };
+                let Ok(num_id) = u32::try_from(raw_id) else {
+                    self.send_next_err(&call, NextError::InvalidRequest, None, WirePriority::P1);
+                    return;
+                };
+                let Ok(parsed) = self.parse_rpc_params::<NextWatch>(&call, params) else {
+                    self.subscriptions.finish_open(num_id);
+                    return;
+                };
+                let open_cancel = next_cancel.unwrap_or_default();
+                let result = self
+                    .subscriptions
+                    .next
+                    .watch_canonical(WatchId(num_id), parsed, open_cancel)
+                    .await;
+                self.subscriptions.finish_open(num_id);
+                match result {
+                    Ok((snapshot, start_tx)) => {
+                        self.send_ok_with_priority(WirePriority::P1, call.id, &snapshot);
+                        if start_tx.send(()).is_err() {
+                            lody_telemetry::tracing::debug!("canonical watch closed before start gate");
+                        }
+                    }
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_VIEW_READ => {
+                let RequestId::Number(raw_id) = call.id else {
+                    self.send_next_err(&call, NextError::InvalidRequest, None, WirePriority::P1);
+                    return;
+                };
+                let Ok(num_id) = u32::try_from(raw_id) else {
+                    self.send_next_err(&call, NextError::InvalidRequest, None, WirePriority::P1);
+                    return;
+                };
+                let Ok(parsed) = self.parse_rpc_params::<NextRead>(&call, params) else {
+                    self.subscriptions.finish_read(num_id);
+                    return;
+                };
+                let read_cancel = next_cancel.unwrap_or_default();
+                let result = self
+                    .subscriptions
+                    .next
+                    .read_canonical(num_id, parsed, read_cancel)
+                    .await;
+                self.subscriptions.finish_read(num_id);
+                match result {
+                    Ok((val, gate)) => {
+                        self.send_ok_with_priority(WirePriority::P1, call.id, &val);
+                        if let Some(tx) = gate
+                            && tx.send(()).is_err()
+                        {
+                            lody_telemetry::tracing::debug!("canonical refresh closed before gate");
+                        }
+                    }
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_WATCH_CLOSE => {
+                let Ok(parsed) = self.parse_rpc_params::<WatchCloseParams>(&call, params) else {
+                    return;
+                };
+                if let Err(err) = parsed.validate() {
+                    self.send_next_err(&call, err, None, WirePriority::P0);
+                    return;
+                }
+                self.send_ok_with_priority(
+                    WirePriority::P0,
+                    call.id,
+                    &WatchCloseResult { closed: true },
+                );
+                return;
+            }
+            METHOD_CALL_CANCEL => {
+                let Ok(parsed) = self.parse_rpc_params::<CallCancelParams>(&call, params) else {
+                    return;
+                };
+                if let Err(err) = parsed.validate() {
+                    self.send_next_err(&call, err, None, WirePriority::P0);
+                    return;
+                }
+                self.send_ok_with_priority(
+                    WirePriority::P0,
+                    call.id,
+                    &CallCancelResult {
+                        accepted: cancel_accepted.unwrap_or(false),
+                    },
+                );
+                return;
+            }
+            METHOD_INPUT_SUBMIT => {
+                let Ok(parsed) = self.parse_rpc_params::<Submit>(&call, params) else {
+                    return;
+                };
+                let key = next_key_json(&parsed.key());
+                match self.subscriptions.next.submit_canonical(parsed).await {
+                    Ok(res) => self.send_ok_with_priority(WirePriority::P1, call.id, &res),
+                    Err(err) => self.send_next_err(&call, err, key, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_TURN_STOP => {
+                let Ok(parsed) = self.parse_rpc_params::<StopTurn>(&call, params) else {
+                    return;
+                };
+                let key = next_key_json(&parsed);
+                match self.subscriptions.next.stop_canonical(parsed).await {
+                    Ok(res) => self.send_ok_with_priority(WirePriority::P0, call.id, &res),
+                    Err(err) => self.send_next_err(&call, err, key, WirePriority::P0),
+                }
+                return;
+            }
+            _ => {}
+        }
         match call.method {
             METHOD_CLIENT_EXECUTE => {
                 let ok_priority = match lane {
@@ -1125,6 +1480,9 @@ impl ReadySessionContext {
                     "next requires an isolated local Desktop UiClient",
                 ));
             }
+            self.subscriptions
+                .next
+                .set_canonical_sink(canonical_next_sink(Arc::clone(&self.outbound)));
             let data = self
                 .subscriptions
                 .next

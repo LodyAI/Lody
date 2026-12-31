@@ -1,12 +1,270 @@
 use crate::queue::{OutboundEnqueueError, OutboundQueue};
+#[cfg(feature = "desktop-next")]
+use crate::queue::OutboundMessageSpec;
 use lody_app_protocol::next::DesktopNextAction;
+#[cfg(feature = "desktop-next")]
+use lody_app_protocol::next::{Error as NextError, Notice};
+#[cfg(feature = "desktop-next")]
+use lody_app_protocol::{
+    JSONRPC_VERSION, JsonRpcNotification, METHOD_SCOPE_INVALIDATED, METHOD_VIEW_CHANGED,
+    WireFrameKind, WirePriority,
+};
 use lody_app_protocol::{
     ClientCommandDto, ClientRole, RequestId, authorize_ui_client_command, error_codes,
 };
 use lody_ports::{PortError, PortErrorKind, PortResult};
+#[cfg(feature = "desktop-next")]
+use lody_ports::{UserId, WorkspaceId};
 use lody_telemetry::ErrorClass;
+#[cfg(feature = "desktop-next")]
+use serde_json::json;
 use serde_json::Value;
 use std::sync::Arc;
+
+#[cfg(feature = "desktop-next")]
+pub(crate) type CanonicalNextSink = Arc<dyn Fn(Notice) + Send + Sync>;
+
+#[cfg(feature = "desktop-next")]
+pub(crate) fn canonical_next_sink(outbound: Arc<OutboundQueue>) -> CanonicalNextSink {
+    Arc::new(move |notice: Notice| {
+        let (method, params, emergency) = match notice {
+            Notice::Changed(changed) => {
+                (METHOD_VIEW_CHANGED, serde_json::to_value(changed).ok(), false)
+            }
+            Notice::Invalidated(inv) => {
+                (METHOD_SCOPE_INVALIDATED, serde_json::to_value(inv).ok(), true)
+            }
+            Notice::Ack(_) => return,
+        };
+        let note = JsonRpcNotification::new(method, params);
+        if emergency {
+            outbound.enqueue_p0_notification(&note);
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec(&json!({
+            "jsonrpc": JSONRPC_VERSION,
+            "method": note.method,
+            "params": note.params,
+        })) {
+            drop(outbound.try_enqueue_message(OutboundMessageSpec {
+                priority: WirePriority::P1,
+                kind: WireFrameKind::RpcJson,
+                base_flags: 0,
+                stream_id: None,
+                header: None,
+                payload: &bytes,
+                record_in_replay: true,
+                cas_lease: None,
+            }));
+        }
+    })
+}
+
+#[cfg(feature = "desktop-next")]
+pub(crate) fn resolve_workspace_user_id(
+    dir: &std::path::Path,
+    machine: &str,
+    ws: &WorkspaceId,
+) -> Result<UserId, NextError> {
+    if let Some((default_ws, user)) = lody_entry::default_session_scope(dir, machine)
+        && &default_ws == ws
+    {
+        return Ok(user);
+    }
+    let catalog_bytes =
+        std::fs::read(dir.join("workspace-catalog.json")).map_err(|_| NextError::Unauthorized)?;
+    let catalog: Value =
+        serde_json::from_slice(&catalog_bytes).map_err(|_| NextError::Unauthorized)?;
+    let entry = catalog
+        .get("workspaces")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r.get("workspaceId").and_then(Value::as_str) == Some(ws.0.as_str()))
+        })
+        .ok_or(NextError::Unauthorized)?;
+    if entry
+        .get("state")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s != "active")
+    {
+        return Err(NextError::Unauthorized);
+    }
+    let bytes = std::fs::read(dir.join("local-identity.json")).map_err(|_| NextError::Unauthorized)?;
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| NextError::Unauthorized)?;
+    let id = lody_ports::local_identity_user_id(&doc).ok_or(NextError::Unauthorized)?;
+    if let Some(owner_id) = entry.pointer("/accessSnapshot/ownerUserId").and_then(Value::as_str)
+        && owner_id != id
+    {
+        return Err(NextError::Unauthorized);
+    }
+    Ok(UserId(id.to_owned()))
+}
+
+#[cfg(feature = "desktop-next")]
+pub(crate) fn next_error_data(err: NextError, key: Option<Value>) -> Value {
+    let mut data = serde_json::Map::new();
+    data.insert("code".to_owned(), Value::String(err.wire_code().to_owned()));
+    data.insert("retryable".to_owned(), Value::Bool(err.is_retryable()));
+    if let Some(k) = key {
+        data.insert("key".to_owned(), k);
+    }
+    Value::Object(data)
+}
+
+#[cfg(feature = "desktop-next")]
+pub(crate) fn validate_workspace_id(ws: &WorkspaceId) -> Result<(), NextError> {
+    if ws.0.trim().is_empty() || ws.0.len() > 256 || ws.0.chars().any(char::is_control) {
+        return Err(NextError::InvalidRequest);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "desktop-next")]
+pub(crate) fn merge_around_roost_pages(
+    older: lody_client::desktop_workspace::NextRoostPage,
+    newer: Option<lody_client::desktop_workspace::NextRoostPage>,
+) -> Result<(lody_client::desktop_workspace::NextRoostPage, Option<String>), NextError> {
+    let (mut entries, rev, more_older, mut partial) =
+        (older.entries, older.revision, older.more, older.partial);
+    let mut after_cont = None;
+    if let Some(newer) = newer {
+        if newer.revision != rev {
+            return Err(NextError::Stale);
+        }
+        partial |= newer.partial;
+        if newer.more {
+            after_cont = newer.continuation;
+        }
+        entries.splice(0..0, newer.entries.into_iter().rev());
+    }
+    Ok((
+        lody_client::desktop_workspace::NextRoostPage {
+            scanned: entries.len(),
+            entries,
+            more: more_older,
+            continuation: older.continuation,
+            partial,
+            revision: rev,
+        },
+        after_cont,
+    ))
+}
+
+#[cfg(feature = "desktop-next")]
+pub(crate) fn optional_anchor_key(
+    res: PortResult<String>,
+    map_err: fn(PortError) -> NextError,
+) -> Result<Option<String>, NextError> {
+    match res {
+        Ok(k) => Ok(Some(k)),
+        Err(e) if e.kind == PortErrorKind::NotFound => Ok(None),
+        Err(e) => Err(map_err(e)),
+    }
+}
+
+#[cfg(feature = "desktop-next")]
+pub(crate) fn loro_facts_request(limit: usize) -> lody_client::desktop_workspace::NextLoroHistoryRequest {
+    lody_client::desktop_workspace::NextLoroHistoryRequest {
+        start: None,
+        end: None,
+        limit: limit as u64,
+        expected_room_tx_id: None,
+    }
+}
+
+#[cfg(feature = "desktop-next")]
+pub(crate) fn next_key_json<T: serde::Serialize>(value: &T) -> Option<Value> {
+    serde_json::to_value(value).ok()
+}
+
+#[cfg(feature = "desktop-next")]
+pub(crate) mod next_wire {
+    use lody_app_protocol::next::{
+        Error, InputId, MESSAGE_BYTES, Revision, SessionId, TurnId, WatchId, check_size,
+    };
+    use lody_ports::{PortError, PortErrorKind, WorkspaceId};
+    use serde::{Deserialize, Serialize, de::DeserializeOwned};
+    use serde_json::Value;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    pub(crate) struct Control {
+        #[serde(rename = "workspaceId")]
+        pub(crate) _workspace_id: WorkspaceId,
+        pub(crate) watch_id: WatchId,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    pub(crate) struct Envelope<T> {
+        #[serde(rename = "workspaceId")]
+        pub(crate) _workspace_id: WorkspaceId,
+        pub(crate) data: T,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    pub(crate) struct Stop {
+        pub(crate) session_id: SessionId,
+        pub(crate) turn_id: TurnId,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    pub(crate) struct Choices {
+        pub(crate) kind: String,
+        pub(crate) after: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    pub(crate) struct NewSession {
+        pub(crate) session_id: SessionId,
+        pub(crate) title: String,
+        pub(crate) project_id: String,
+        pub(crate) agent_config_id: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    pub(crate) struct Lookup {
+        pub(crate) session_id: SessionId,
+        pub(crate) input_id: InputId,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    pub(crate) struct Chunk {
+        pub(crate) session_id: SessionId,
+        pub(crate) id: String,
+        pub(crate) offset: u32,
+        pub(crate) version: Revision,
+    }
+
+    pub(crate) fn parse<T: DeserializeOwned>(v: Value) -> Result<T, Error> {
+        serde_json::from_value(v).map_err(|_| Error::InvalidRequest)
+    }
+
+    pub(crate) fn data<T: DeserializeOwned>(v: Value) -> Result<T, Error> {
+        Ok(parse::<Envelope<T>>(v)?.data)
+    }
+
+    pub(crate) fn wire(v: impl Serialize) -> Result<Value, Error> {
+        check_size(&v, MESSAGE_BYTES)?;
+        serde_json::to_value(v).map_err(|_| Error::InvalidRequest)
+    }
+
+    pub(crate) fn port(e: PortError) -> Error {
+        lody_telemetry::tracing::debug!(kind=?e.kind,"Next local storage operation failed");
+        match e.kind {
+            PortErrorKind::Forbidden => Error::Unauthorized,
+            PortErrorKind::InvalidInput => Error::InvalidRequest,
+            PortErrorKind::Unavailable | PortErrorKind::Conflict => Error::Busy,
+            _ => Error::Unconfirmed,
+        }
+    }
+}
 
 pub(crate) fn authorize_app_server_ui_command(
     command: &ClientCommandDto,

@@ -66,9 +66,32 @@ fn scenario() -> Result<Vec<Value>, Error> {
     }
     result.push(json!({"ack":ack}));
 
-    // A rewrite, unlike a suffix append, must refresh the same window.
+    // A single-row rewrite emits ReplaceRow when viewDelta is active.
     let refreshed = page(6, "已更正");
     store.set(refreshed.clone())?;
+    server.changed();
+    let Some(Notice::Changed(rewrite)) = server.poll(&store)? else {
+        return Err(Error::Gap);
+    };
+    if !matches!(
+        &rewrite.change,
+        Change::ReplaceRow {
+            base: Revision(5),
+            revision: Revision(6),
+            ..
+        }
+    ) || view.change(rewrite)? != Update::Applied
+        || view.page() != Some(&refreshed)
+    {
+        return Err(Error::Gap);
+    }
+    let ack = view.acknowledge().ok_or(Error::Gap)?;
+    if !server.acknowledge(ack) {
+        return Err(Error::Gap);
+    }
+    // An oversized rewrite still falls back to Dirty and refreshes the window.
+    let oversized_refreshed = page(7, &"大".repeat(400));
+    store.set(oversized_refreshed.clone())?;
     server.changed();
     let Some(Notice::Changed(hint)) = server.poll(&store)? else {
         return Err(Error::Gap);
@@ -87,7 +110,7 @@ fn scenario() -> Result<Vec<Value>, Error> {
         return Err(Error::Gap);
     };
     if view.read_failed(call.id, reason)? != Retry::AwaitAccess(SCOPE)
-        || view.page() != Some(&page(5, "好的。"))
+        || view.page() != Some(&refreshed)
         || view.retry_refresh(call.id) != Err(Error::Stale)
     {
         return Err(Error::Gap);
@@ -102,7 +125,7 @@ fn scenario() -> Result<Vec<Value>, Error> {
         return Err(Error::Gap);
     };
     view.receive(decode(&encode(&answer, MESSAGE_BYTES)?, MESSAGE_BYTES)?)?;
-    if view.page() != Some(&refreshed) {
+    if view.page() != Some(&oversized_refreshed) {
         return Err(Error::Gap);
     }
     result.push(json!({"refresh":query,"page":view.page()}));
@@ -139,7 +162,7 @@ fn scenario() -> Result<Vec<Value>, Error> {
     }
     result.push(json!({"inputId":delivery.lookup().input_id,"receipt":delivery.receipt()}));
 
-    store.set(page(7, "更新"))?;
+    store.set(page(8, &"再".repeat(400)))?;
     server.changed();
     let Some(Notice::Changed(hint)) = server.poll(&store)? else {
         return Err(Error::Gap);
@@ -203,6 +226,9 @@ fn multi_page(revision: u32, items: Vec<(&str, u32, &str)>) -> Page {
             consistency: Consistency::Snapshot,
             coverage: Coverage::Complete,
             sync: Sync::CatchingUp,
+            coverage_reason: None,
+            anchor: None,
+            sync_detail: None,
         },
     }
 }
@@ -230,7 +256,7 @@ fn replace_trace() -> Result<Value, Error> {
         return Err(Error::Gap);
     }
 
-    // 1. Non-tail rewrite uses Change::Replace when both sides negotiate replace.
+    // 1. Non-tail single-row edit uses Change::ReplaceRow.
     let edited = multi_page(11, vec![("m1", 11, "首条已更正"), ("m2", 10, "末条")]);
     store.set(edited.clone())?;
     server.changed();
@@ -241,10 +267,12 @@ fn replace_trace() -> Result<Value, Error> {
     if edit_update.seq != 1
         || !matches!(
             &edit_update.change,
-            Change::Replace {
+            Change::ReplaceRow {
                 base: Revision(10),
-                page,
-            } if page == &edited
+                revision: Revision(11),
+                id: TurnId(id),
+                ..
+            } if id == "m1"
         )
         || view.change(edit_update)? != Update::Applied
         || view.page() != Some(&edited)
@@ -350,7 +378,7 @@ fn replace_trace() -> Result<Value, Error> {
         return Err(Error::Gap);
     }
 
-    // 5. Without negotiating replace, a non-tail rewrite falls back to Dirty.
+    // 5. Without negotiating replace, adding a row falls back to Dirty.
     let fallback_store = Fixture::new();
     fallback_store.set(initial.clone())?;
     let fallback_conn = Connection::new(CAPS);
@@ -376,7 +404,7 @@ fn replace_trace() -> Result<Value, Error> {
         return Err(Error::InvalidRequest);
     }
     fallback_view.receive(decoded_fallback)?;
-    fallback_store.set(edited)?;
+    fallback_store.set(appended)?;
     fallback_server.changed();
     let fallback_frame = fallback_server.poll(&fallback_store)?.ok_or(Error::Gap)?;
     let Notice::Changed(fallback_update) =

@@ -31,7 +31,9 @@ pub(super) async fn server(home: &Path) -> Arc<AppServerState> {
     cfg.daemon_config.desktop_host_managed = true;
     cfg.daemon_config.host_env = Some(env);
     cfg.daemon_config.enable_local_ipc = false;
-    let state = build_assembled_server_state(cfg).await.expect("assemble");
+    let state = Box::pin(build_assembled_server_state(cfg))
+        .await
+        .expect("assemble");
     fs::write(
         dir.join("local-identity.json"),
         br#"{"userId":"local:owner"}"#,

@@ -1,9 +1,10 @@
-//! One bounded local read, shared by one-shot pages, watches and refreshes.
+//! One bounded local read, shared by one-shot pages, watches, refreshes, and ranges.
 
 use alloc::{string::String, vec::Vec};
 use lody_app_protocol::next::{
-    Capabilities, Error, Message, Page, PageInfo, PageRequest, Position, Push, Query, Reply,
-    Revision, ScopeId, Snapshot, Window, encoded_len,
+    Capabilities, Error, MESSAGE_BYTES, Message, Page, PageInfo, PageRequest, Position, Projection,
+    Push, Query, RangeRead, RangeResult, RangeStart, Reply, Revision, ScopeId, Snapshot, TurnId,
+    Window, encoded_len,
 };
 
 use crate::{Authority, authorize};
@@ -12,6 +13,11 @@ use crate::{Authority, authorize};
 /// its registration until drop. Neither path waits for the cloud or a count.
 pub trait LocalWindow {
     fn snapshot(&self, read: &LocalRead<'_>) -> Result<Page, Error>;
+}
+
+/// Version-pinned bounded slice reader for large message fields.
+pub trait LocalRange {
+    fn slice(&self, read: &RangeRead, scope_id: ScopeId) -> Result<RangeResult, Error>;
 }
 
 /// A cursor is exclusive and names a boundary in the visible order, including
@@ -33,11 +39,12 @@ pub struct LocalRead<'a> {
 }
 
 impl LocalRead<'_> {
-    /// Seek backward for Tail/Before and forward for After. The iterator
-    /// starts at the nearest qualifying row. The adapter bounds work on raw
-    /// candidates separately and can return a partial page with a continuation.
+    /// Seek backward for Tail/Before/Anchor/Around and forward for Head/After.
+    /// Adapters handling `Around` center around the target ID directly. The
+    /// adapter bounds work on raw candidates separately and can return a
+    /// partial page with a continuation.
     pub fn reverse(&self) -> bool {
-        !matches!(self.window.at, Position::After(_))
+        !matches!(self.window.at, Position::Head | Position::After(_))
     }
 
     /// Consume at most the requested number of already projected rows. Keep
@@ -159,5 +166,76 @@ pub fn read(
         page,
     };
     result.validate(id, &request.window)?;
+    Ok(Reply { id, result })
+}
+
+/// Slice a UTF-8 string on char boundaries within `max_bytes` raw bytes and
+/// `MESSAGE_BYTES` envelope limits, never panicking or indexing unchecked.
+pub fn slice_utf8_range(
+    scope_id: ScopeId,
+    id: TurnId,
+    version: Revision,
+    full: &str,
+    start_offset: u64,
+    max_bytes: u32,
+) -> Result<RangeResult, Error> {
+    if !(1..=MESSAGE_BYTES).contains(&max_bytes) {
+        return Err(Error::InvalidRequest);
+    }
+    let start = usize::try_from(start_offset).map_err(|_| Error::InvalidRequest)?;
+    if start > full.len() || !full.is_char_boundary(start) {
+        return Err(Error::InvalidRequest);
+    }
+    let rest = full.get(start..).ok_or(Error::InvalidRequest)?;
+    let mut end = rest.len().min(max_bytes as usize);
+    while end > 0 && !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == 0 && !rest.is_empty() {
+        return Err(Error::BudgetTooSmall);
+    }
+    let data = String::from(rest.get(..end).ok_or(Error::InvalidRequest)?);
+    let next_offset = start.checked_add(end).ok_or(Error::InvalidRequest)?;
+    let next = (next_offset < full.len())
+        .then(|| u64::try_from(next_offset).ok())
+        .flatten()
+        .map(RangeStart::Offset);
+    Ok(RangeResult {
+        scope_id,
+        id,
+        version,
+        start: start_offset,
+        data,
+        next,
+    })
+}
+
+/// Fetch one authorized, version-pinned bounded field slice.
+pub fn read_range(
+    authority: &impl Authority,
+    source: &impl LocalRange,
+    caps: Capabilities,
+    id: u32,
+    request: &RangeRead,
+) -> Result<Reply<RangeResult>, Error> {
+    request.validate(caps)?;
+    let auth_query = Query::History {
+        workspace_id: request.query.workspace_id.clone(),
+        session_id: request.query.session_id.clone(),
+        projection: Projection::Messages,
+    };
+    let scope_id = authorize(authority.check(&auth_query))?;
+    let result = source.slice(request, scope_id);
+    if authorize(authority.check(&auth_query))? != scope_id {
+        return Err(Error::Unauthorized);
+    }
+    let result = result?;
+    if result.scope_id != scope_id {
+        return Err(Error::Unauthorized);
+    }
+    if result.id != request.query.id || result.version != request.query.version {
+        return Err(Error::Stale);
+    }
+    result.validate(id, &request.range)?;
     Ok(Reply { id, result })
 }

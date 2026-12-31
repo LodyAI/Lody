@@ -31,9 +31,10 @@ use core::marker::PhantomData;
 #[cfg(feature = "atomic-ids")]
 use core::sync::atomic::{AtomicU32, Ordering};
 use lody_app_protocol::next::{
-    Ack, CONTROL_BYTES, Call, Capabilities, Change, Changed, CommandReply, Error, InputKey,
-    Invalidation, MESSAGE_BYTES, Notice, Page, PageRequest, Patch, PointQuery, PointRead, Read,
-    Receipt, Refresh, Reply, Request, ScopeId, Snapshot, StopOutcome, StopTurn, Submit, Watch,
+    Ack, CONTROL_BYTES, Call, CallCancelParams, Capabilities, Change, Changed, CommandReply, Error,
+    InputKey, Invalidation, MESSAGE_BYTES, Notice, Page, PageRequest, Patch, PointQuery, PointRead,
+    RangeRead, RangeResult, RangeWindow, Read, Receipt, Refresh, RefreshResult, Reply, Request,
+    Revision, ScopeId, Snapshot, StopOutcome, StopTurn, Submit, TurnId, Watch, WatchCloseParams,
     WatchId, Window, check_size, encoded_len, validate_page,
 };
 
@@ -165,6 +166,100 @@ impl Connection {
         let call = self.request(Request::StopTurn(request.clone()))?;
         check_size(&call, CONTROL_BYTES)?;
         Ok((PendingStop::new(scope, call.id, request), call))
+    }
+
+    /// Issue a control-lane `watch/close` request for the given watch ID.
+    pub fn watch_close(&self, watch_id: WatchId) -> Result<Call, Error> {
+        let req = Request::WatchClose(WatchCloseParams { watch_id });
+        req.validate(self.caps)?;
+        let call = self.request(req)?;
+        check_size(&call, CONTROL_BYTES)?;
+        Ok(call)
+    }
+
+    /// Issue a control-lane `call/cancel` request for a pending read ID.
+    pub fn call_cancel(&self, id: u32) -> Result<Call, Error> {
+        let req = Request::CallCancel(CallCancelParams { id });
+        req.validate(self.caps)?;
+        let call = self.request(req)?;
+        check_size(&call, CONTROL_BYTES)?;
+        Ok(call)
+    }
+
+    /// Issue a one-shot version-pinned `Read::Range` slice request.
+    pub fn read_range(
+        &self,
+        scope: ScopeId,
+        request: RangeRead,
+    ) -> Result<(PendingRange, Call), Error> {
+        request.validate(self.caps)?;
+        let expected_id = request.query.id.clone();
+        let expected_version = request.query.version;
+        let window = request.range.clone();
+        let call = self.request(Request::Read(Read::Range(request)))?;
+        Ok((
+            PendingRange {
+                scope,
+                id: call.id,
+                expected_id,
+                expected_version,
+                window,
+                revoked: false,
+            },
+            call,
+        ))
+    }
+
+    /// Atomically move an existing watch to a new window while preserving its query.
+    pub fn observe_replace(
+        &self,
+        scope: ScopeId,
+        old_watch_id: WatchId,
+        mut watch: Watch,
+    ) -> Result<(View, Call), Error> {
+        if old_watch_id.0 == 0 {
+            return Err(Error::InvalidRequest);
+        }
+        watch.replace = Some(old_watch_id);
+        self.observe(scope, watch)
+    }
+}
+
+/// One-shot pending `Read::Range` request bound to scope, ID, version, and window.
+pub struct PendingRange {
+    scope: ScopeId,
+    id: u32,
+    expected_id: TurnId,
+    expected_version: Revision,
+    window: RangeWindow,
+    revoked: bool,
+}
+
+impl PendingRange {
+    /// Immediately poison this in-flight range read when its scope is invalidated.
+    pub fn invalidate(&mut self, event: Invalidation) {
+        if event.scope_id == self.scope {
+            self.revoked = true;
+        }
+    }
+
+    /// Verify correlation, scope, version pin, progression, and budget.
+    pub fn receive(self, reply: Reply<RangeResult>) -> Result<RangeResult, Error> {
+        if self.revoked {
+            return Err(Error::Closed);
+        }
+        if reply.id != self.id {
+            return Err(Error::Stale);
+        }
+        let result = reply.result;
+        if result.scope_id != self.scope {
+            return Err(Error::Unauthorized);
+        }
+        if result.id != self.expected_id || result.version != self.expected_version {
+            return Err(Error::Stale);
+        }
+        result.validate(self.id, &self.window)?;
+        Ok(result)
     }
 }
 
@@ -302,6 +397,7 @@ pub enum Update {
     Applied,
     Refresh,
     Duplicate,
+    Closed,
 }
 
 /// Read retries are scoped to the failed request. A timer alone cannot prove access.
@@ -378,6 +474,42 @@ impl View {
         Ok(())
     }
 
+    /// Validate a refresh reply carrying either `Unchanged` or a full `Snapshot`.
+    /// Returns `Ok(true)` when the baseline page changed and `Ok(false)` for `Unchanged`.
+    pub fn receive_refresh(&mut self, reply: Reply<RefreshResult>) -> Result<bool, Error> {
+        match reply.result {
+            RefreshResult::Snapshot(snapshot) => {
+                self.receive(Reply {
+                    id: reply.id,
+                    result: snapshot,
+                })?;
+                Ok(true)
+            }
+            RefreshResult::Unchanged { scope_id, revision } => {
+                let (id, seq) = match self.state {
+                    State::Refreshing { id, seq } => (id, seq),
+                    State::Closed | State::Revoked => return Err(Error::Closed),
+                    _ => return Err(Error::Stale),
+                };
+                if reply.id != id {
+                    return Err(Error::Stale);
+                }
+                if scope_id != self.scope {
+                    self.revoke();
+                    return Err(Error::Unauthorized);
+                }
+                if self.baseline.as_ref().map(|b| b.page.revision) != Some(revision) {
+                    self.close();
+                    return Err(Error::Stale);
+                }
+                self.applied = seq;
+                self.acknowledged = seq;
+                self.state = State::Live;
+                Ok(false)
+            }
+        }
+    }
+
     /// Only contiguous changes can move the visible baseline. Any mismatch
     /// retires this subscription so no partial application can be acknowledged.
     pub fn change(&mut self, frame: Changed) -> Result<Update, Error> {
@@ -400,14 +532,29 @@ impl View {
     }
 
     fn apply(&mut self, frame: Changed) -> Result<Update, Error> {
+        if matches!(frame.change, Change::Closed) {
+            let expected_base = match self.state {
+                State::Dirty(seq)
+                | State::Refreshing { seq, .. }
+                | State::Backoff { seq, .. }
+                | State::Verifying { seq, .. } => seq,
+                _ => self.applied,
+            };
+            if expected_base.checked_add(1) != Some(frame.seq) {
+                return Err(Error::Gap);
+            }
+            check_size(&Notice::Changed(frame), CONTROL_BYTES)?;
+            self.close();
+            return Ok(Update::Closed);
+        }
         if self.state != State::Live || self.applied.checked_add(1) != Some(frame.seq) {
             return Err(Error::Gap);
         }
         let current = self.baseline.as_mut().ok_or(Error::Gap)?;
         let seq = frame.seq;
         let limit = match &frame.change {
-            Change::Dirty => CONTROL_BYTES,
-            Change::Patch { .. } | Change::Replace { .. } => {
+            Change::Dirty | Change::Closed => CONTROL_BYTES,
+            Change::Patch { .. } | Change::Replace { .. } | Change::ReplaceRow { .. } => {
                 let push = current.push.ok_or(Error::Unsupported)?;
                 if seq.saturating_sub(self.acknowledged) > u32::from(push.frames) {
                     return Err(Error::Gap);
@@ -426,6 +573,10 @@ impl View {
             return Err(Error::InvalidRequest);
         };
         match frame.change {
+            Change::Closed => {
+                self.close();
+                Ok(Update::Closed)
+            }
             Change::Dirty => {
                 self.retries = 0;
                 self.state = State::Dirty(seq);
@@ -474,6 +625,35 @@ impl View {
                 current.page.info = meta.info;
                 current.page.revision = revision;
                 validate_page(&current.page, &self.watch.window)?;
+                self.baseline_bytes = next_bytes;
+                self.applied = seq;
+                Ok(Update::Applied)
+            }
+            Change::ReplaceRow {
+                base,
+                revision,
+                id,
+                item,
+                info,
+            } => {
+                if base != current.page.revision || revision == base || item.id != id {
+                    return Err(Error::Gap);
+                }
+                let mut replacement = current.clone();
+                let row = replacement
+                    .page
+                    .items
+                    .iter_mut()
+                    .find(|m| m.id == id)
+                    .ok_or(Error::Gap)?;
+                if row.version == item.version {
+                    return Err(Error::Gap);
+                }
+                *row = *item;
+                replacement.page.info = info;
+                replacement.page.revision = revision;
+                let next_bytes = replacement.validated_len(self.id.0, &self.watch.window)?;
+                *current = replacement;
                 self.baseline_bytes = next_bytes;
                 self.applied = seq;
                 Ok(Update::Applied)
@@ -786,6 +966,7 @@ mod tests {
                 bytes: push_bytes,
                 replace,
             }),
+            replace: None,
         }
     }
 
@@ -807,6 +988,9 @@ mod tests {
                 consistency: Consistency::Snapshot,
                 coverage: Coverage::Complete,
                 sync: Sync::Local,
+                coverage_reason: None,
+                anchor: None,
+                sync_detail: None,
             },
         }
     }
@@ -1063,6 +1247,146 @@ mod tests {
         assert_eq!(tight.change(overflow), Err(Error::BudgetTooSmall));
         assert!(tight.page().is_none());
         assert_eq!(tight.baseline_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn connection_control_range_replace_row_closed_and_unchanged_refresh() -> Result<(), Error> {
+        use lody_app_protocol::next::{
+            FieldTarget, RangeQuery, RangeStart, RangeWindow,
+        };
+
+        let conn = Connection::new(CAPS);
+        let (mut view, call) = conn.observe_replace(
+            SCOPE,
+            WatchId(9),
+            make_watch(2, 1_024, 1_024, false),
+        )?;
+        assert_eq!(
+            match &call.request {
+                Request::Watch(w) => w.replace,
+                _ => None,
+            },
+            Some(WatchId(9))
+        );
+        view.receive(Reply {
+            id: call.id,
+            result: Snapshot {
+                scope_id: SCOPE,
+                push: Some(Push {
+                    frames: 2,
+                    bytes: 1_024,
+                    replace: false,
+                }),
+                page: make_page(1, &[("m1", "a"), ("m2", "b")]),
+            },
+        })?;
+
+        // Single-row ReplaceRow works without push.replace opt-in.
+        let updated_row = Message {
+            id: TurnId("m1".into()),
+            version: Revision(2),
+            body: "edited".into(),
+            detail: None,
+        };
+        let row_change = Changed {
+            watch_id: view.id(),
+            seq: 1,
+            change: Change::ReplaceRow {
+                base: Revision(1),
+                revision: Revision(2),
+                id: TurnId("m1".into()),
+                item: alloc::boxed::Box::new(updated_row.clone()),
+                info: view.page().unwrap().info.clone(),
+            },
+        };
+        assert_eq!(view.change(row_change)?, Update::Applied);
+        assert_eq!(view.page().unwrap().items[0], updated_row);
+        assert_eq!(
+            view.acknowledge(),
+            Some(Ack {
+                watch_id: view.id(),
+                seen_seq: 1,
+                revision: Revision(2),
+            })
+        );
+
+        // Dirty -> Refresh -> Unchanged leaves page intact and returns false.
+        assert_eq!(
+            view.change(Changed {
+                watch_id: view.id(),
+                seq: 2,
+                change: Change::Dirty,
+            })?,
+            Update::Refresh
+        );
+        let refresh = view.refresh()?;
+        assert!(!view.receive_refresh(Reply {
+            id: refresh.id,
+            result: RefreshResult::Unchanged {
+                scope_id: SCOPE,
+                revision: Revision(2),
+            },
+        })?);
+        assert_eq!(view.page().unwrap().revision, Revision(2));
+
+        // Change::Closed after Dirty supersedes the hint and closes the view.
+        assert_eq!(
+            view.change(Changed {
+                watch_id: view.id(),
+                seq: 3,
+                change: Change::Dirty,
+            })?,
+            Update::Refresh
+        );
+        assert_eq!(
+            view.change(Changed {
+                watch_id: view.id(),
+                seq: 4,
+                change: Change::Closed,
+            })?,
+            Update::Closed
+        );
+        assert!(view.page().is_none());
+
+        // Control calls validate IDs and fit CONTROL_BYTES.
+        let close_call = conn.watch_close(WatchId(4))?;
+        assert!(matches!(close_call.request, Request::WatchClose(_)));
+        assert_eq!(conn.watch_close(WatchId(0)), Err(Error::InvalidRequest));
+        let cancel_call = conn.call_cancel(7)?;
+        assert!(matches!(cancel_call.request, Request::CallCancel(_)));
+        assert_eq!(conn.call_cancel(0), Err(Error::InvalidRequest));
+
+        // PendingRange verifies scope, ID, and version pin.
+        let (pending, range_call) = conn.read_range(
+            SCOPE,
+            RangeRead {
+                query: RangeQuery {
+                    workspace_id: WorkspaceId("lw_test".into()),
+                    session_id: SessionId("s1".into()),
+                    id: TurnId("m1".into()),
+                    version: Revision(2),
+                    field: FieldTarget::Body,
+                },
+                range: RangeWindow {
+                    start: RangeStart::Offset(0),
+                    bytes: 256,
+                    rows: None,
+                },
+            },
+        )?;
+        let res = pending.receive(Reply {
+            id: range_call.id,
+            result: RangeResult {
+                scope_id: SCOPE,
+                id: TurnId("m1".into()),
+                version: Revision(2),
+                start: 0,
+                data: "edited".into(),
+                next: None,
+            },
+        })?;
+        assert_eq!(res.data, "edited");
         Ok(())
     }
 }

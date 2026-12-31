@@ -305,7 +305,14 @@ fn transient_refresh_contention_keeps_one_hint_and_exhaustion_is_local() -> Resu
     let c = Connection::new(CAPS);
     let store = Fixture::new();
     let (mut view, mut server) = attach(&c, &store, watch())?;
-    store.set(page(7, "改"))?;
+    let mut dirty_page = page(7, "改");
+    dirty_page.items.push(Message {
+        id: TurnId("a8".into()),
+        version: Revision(7),
+        body: "新行".into(),
+        detail: None,
+    });
+    store.set(dirty_page.clone())?;
     assert_eq!(view.change(next(&mut server, &store)?)?, Update::Refresh);
     let first = view.refresh()?;
     let Request::Read(Read::Refresh(original)) = first.request else {
@@ -328,7 +335,7 @@ fn transient_refresh_contention_keeps_one_hint_and_exhaustion_is_local() -> Resu
             .refresh(&store, retry.id, original)
             .expect("lock released"),
     )?;
-    assert_eq!(view.page(), Some(&page(7, "改")));
+    assert_eq!(view.page(), Some(&dirty_page));
 
     store.set(page(8, "另一行"))?;
     assert_eq!(view.change(next(&mut server, &store)?)?, Update::Refresh);
@@ -371,7 +378,14 @@ fn refresh_requires_fresh_evidence_and_never_rearms_from_a_late_timer() -> Resul
     let store = Fixture::new();
     let client = Connection::new(CAPS);
     let (mut view, mut server) = attach(&client, &store, watch())?;
-    store.set(page(4, "重写"))?;
+    let mut dirty = page(4, "重写");
+    dirty.items.push(Message {
+        id: TurnId("a8".into()),
+        version: Revision(4),
+        body: "追加".into(),
+        detail: None,
+    });
+    store.set(dirty)?;
     view.change(next(&mut server, &store)?)?;
     let call = view.refresh()?;
     let Request::Read(Read::Refresh(params)) = call.request else {
@@ -426,7 +440,14 @@ fn denial_at_the_refresh_cut_clears_peers_even_if_the_local_read_is_busy() -> Re
     let client = Connection::new(CAPS);
     let (mut view, mut server) = attach(&client, &store, watch())?;
     let (mut peer, _) = attach(&client, &store, watch())?;
-    store.set(page(4, "变更"))?;
+    let mut dirty = page(4, "变更");
+    dirty.items.push(Message {
+        id: TurnId("a8".into()),
+        version: Revision(4),
+        body: "追加".into(),
+        detail: None,
+    });
+    store.set(dirty)?;
     view.change(next(&mut server, &store)?)?;
     let call = view.refresh()?;
     let Request::Read(Read::Refresh(params)) = call.request else {
@@ -987,21 +1008,21 @@ fn detail_change_forces_refresh_instead_of_append_patch() -> Result<(), Error> {
     assert_eq!(view.change(patch)?, Update::Applied);
     assert_eq!(view.page(), Some(&appended));
 
-    // Changing detail on the same suffix append must fall back to Dirty + refresh.
+    // Changing detail on the same suffix append emits ReplaceRow rather than append Patch.
     let updated = with_detail(5, "好的。", true);
     store.set(updated.clone())?;
-    let hint = next(&mut server, &store)?;
-    assert_eq!(hint.change, Change::Dirty);
-    assert_eq!(view.change(hint)?, Update::Refresh);
-    let call = view.refresh()?;
-    let Request::Read(Read::Refresh(req)) = call.request else {
-        return Err(Error::Gap);
-    };
-    view.receive(
-        server
-            .refresh(&store, call.id, req)
-            .map_err(|_| Error::Gap)?,
-    )?;
+    let row_update = next(&mut server, &store)?;
+    assert_eq!(
+        row_update.change,
+        Change::ReplaceRow {
+            base: Revision(4),
+            revision: Revision(5),
+            id: TurnId("a7".into()),
+            item: Box::new(updated.items[0].clone()),
+            info: updated.info.clone(),
+        }
+    );
+    assert_eq!(view.change(row_update)?, Update::Applied);
     assert_eq!(view.page(), Some(&updated));
     Ok(())
 }
@@ -1034,7 +1055,7 @@ fn replace_negotiates_prefers_patch_and_falls_back_when_disabled_or_no_push() ->
     let ack = view.acknowledge().ok_or(Error::Gap)?;
     assert!(server.acknowledge(ack));
 
-    // Non-append rewrite emits Replace with matching base and round-trips wire JSON.
+    // Non-append single-row rewrite emits ReplaceRow with matching base and round-trips wire JSON.
     let rewritten = page(5, "整页重写");
     store.set(rewritten.clone())?;
     let replace_frame = next(&mut server, &store)?;
@@ -1048,25 +1069,66 @@ fn replace_negotiates_prefers_patch_and_falls_back_when_disabled_or_no_push() ->
     assert_eq!(decoded, replace_frame);
     assert_eq!(
         replace_frame.change,
-        Change::Replace {
+        Change::ReplaceRow {
             base: Revision(4),
-            page: rewritten.clone(),
+            revision: Revision(5),
+            id: TurnId("a7".into()),
+            item: Box::new(rewritten.items[0].clone()),
+            info: rewritten.info.clone(),
         }
     );
     assert_eq!(view.change(replace_frame)?, Update::Applied);
     assert_eq!(view.page(), Some(&rewritten));
     assert!(server.acknowledge(view.acknowledge().ok_or(Error::Gap)?));
 
-    // Same-revision mutation must not emit Replace; fall back to Dirty.
-    store.set(page(5, "同版本变动"))?;
+    // Whole-window change (new row added) emits Replace when opted in.
+    let mut expanded = rewritten.clone();
+    expanded.revision = Revision(6);
+    expanded.items.push(Message {
+        id: TurnId("a8".into()),
+        version: Revision(6),
+        body: "新增".into(),
+        detail: None,
+    });
+    store.set(expanded.clone())?;
+    let whole_replace = next(&mut server, &store)?;
+    assert_eq!(
+        whole_replace.change,
+        Change::Replace {
+            base: Revision(5),
+            page: expanded.clone(),
+        }
+    );
+    assert_eq!(view.change(whole_replace)?, Update::Applied);
+    assert_eq!(view.page(), Some(&expanded));
+    assert!(server.acknowledge(view.acknowledge().ok_or(Error::Gap)?));
+
+    // Same-revision mutation must not emit ReplaceRow or Replace; fall back to Dirty.
+    store.set(page(6, "同版本变动"))?;
     let same_rev = next(&mut server, &store)?;
     assert_eq!(same_rev.change, Change::Dirty);
 
-    // Explicit replace: false falls back to Dirty.
+    // Explicit replace: false still allows single-row ReplaceRow, while
+    // whole-window membership changes fall back to Dirty.
     store.set(page(6, "基线"))?;
     let (mut legacy_view, mut legacy_server) =
         attach(&client, &store, replace_watch(2, 1024, false))?;
-    store.set(page(7, "改写"))?;
+    let single_edit = page(7, "改写");
+    store.set(single_edit.clone())?;
+    let single_notice = next(&mut legacy_server, &store)?;
+    assert!(matches!(single_notice.change, Change::ReplaceRow { .. }));
+    assert_eq!(legacy_view.change(single_notice)?, Update::Applied);
+    assert!(legacy_server.acknowledge(legacy_view.acknowledge().ok_or(Error::Gap)?));
+
+    let mut legacy_added = single_edit;
+    legacy_added.revision = Revision(8);
+    legacy_added.items.push(Message {
+        id: TurnId("a8".into()),
+        version: Revision(8),
+        body: "新增".into(),
+        detail: None,
+    });
+    store.set(legacy_added)?;
     let legacy_hint = next(&mut legacy_server, &store)?;
     assert_eq!(legacy_hint.change, Change::Dirty);
     assert_eq!(legacy_view.change(legacy_hint)?, Update::Refresh);
@@ -1100,18 +1162,18 @@ fn replace_respects_credit_bytes_failure_recovery_and_revocation() -> Result<(),
     let client = Connection::new(CAPS);
     let (mut view, mut server) = attach(&client, &store, replace_watch(2, 512, true))?;
 
-    // Fill in-flight frame budget with two Replace frames.
+    // Fill in-flight frame budget with two ReplaceRow frames.
     for (rev, text) in [(4, "甲"), (5, "乙")] {
         store.set(page(rev, text))?;
         let frame = next(&mut server, &store)?;
-        assert!(matches!(frame.change, Change::Replace { .. }));
+        assert!(matches!(frame.change, Change::ReplaceRow { .. }));
         assert_eq!(view.change(frame)?, Update::Applied);
     }
     store.set(page(6, "丙"))?;
     server.changed();
     assert_eq!(server.poll(&store)?, None);
 
-    // Wrong revision ack is ignored; valid ack frees credit and coalesces latest Replace.
+    // Wrong revision ack is ignored; valid ack frees credit and coalesces latest ReplaceRow.
     let ack = view.acknowledge().ok_or(Error::Gap)?;
     assert!(!server.acknowledge(Ack {
         revision: Revision(99),
@@ -1123,9 +1185,12 @@ fn replace_respects_credit_bytes_failure_recovery_and_revocation() -> Result<(),
     };
     assert_eq!(
         coalesced.change,
-        Change::Replace {
+        Change::ReplaceRow {
             base: Revision(5),
-            page: page(6, "丙"),
+            revision: Revision(6),
+            id: TurnId("a7".into()),
+            item: Box::new(page(6, "丙").items[0].clone()),
+            info: page(6, "丙").info,
         }
     );
     assert_eq!(view.change(coalesced)?, Update::Applied);
@@ -1236,5 +1301,125 @@ fn anchor_read_locates_target_last_stays_reversible_and_rejects_stale() -> Resul
         },
     };
     assert_eq!(pending.receive(mismatched), Err(Error::Stale));
+    Ok(())
+}
+
+#[test]
+fn terminate_refresh_unchanged_replace_window_and_range_reads_behave_per_spec() -> Result<(), Error>
+{
+    use lody_app_service::{LocalRange, read_range, slice_utf8_range};
+
+    let store = Fixture::new();
+    let db = messages(5);
+    store.set(db.clone())?;
+    let client = Connection::new(CAPS);
+    let (mut view, mut server) = attach(&client, &store, watch())?;
+
+    // refresh_result returns Unchanged when page is identical to baseline.
+    let big = page(9, &"字".repeat(400));
+    store.set(big.clone())?;
+    let hint = next(&mut server, &store)?;
+    assert_eq!(hint.change, Change::Dirty);
+    assert_eq!(view.change(hint)?, Update::Refresh);
+    let call = view.refresh()?;
+    let Request::Read(Read::Refresh(req)) = call.request else {
+        return Err(Error::Gap);
+    };
+    store.set(db.clone())?;
+    let unchanged = server
+        .refresh_result(&store, call.id, req)
+        .map_err(|_| Error::Gap)?;
+    assert!(matches!(
+        unchanged.result,
+        RefreshResult::Unchanged {
+            scope_id: SCOPE,
+            revision: Revision(1),
+        }
+    ));
+    assert!(!view.receive_refresh(unchanged)?);
+    assert_eq!(view.page(), Some(&db));
+
+    // replace_window preserves old watch on definite failure, then atomically swaps to Head.
+    assert_eq!(
+        server.replace_window(
+            &store,
+            &store,
+            CAPS,
+            WatchId(99),
+            Window {
+                at: Position::Before("bad".into()),
+                rows: 2,
+                bytes: 4096,
+            },
+        ),
+        Err(Error::InvalidRequest)
+    );
+    let moved = server.replace_window(
+        &store,
+        &store,
+        CAPS,
+        WatchId(99),
+        Window {
+            at: Position::Head,
+            rows: 2,
+            bytes: 4096,
+        },
+    )?;
+    assert_eq!(moved.id, 99);
+    assert_eq!(moved.result.page.items, db.items[0..2]);
+    assert!(moved.result.page.info.before.is_none());
+
+    // terminate emits Change::Closed within CONTROL_BYTES and closes the lease.
+    let closed = server.terminate()?;
+    assert_eq!(closed.watch_id, WatchId(99));
+    assert_eq!(closed.change, Change::Closed);
+    assert_eq!(server.terminate(), Err(Error::Closed));
+    assert_eq!(Rc::strong_count(&store.local), 1);
+
+    // slice_utf8_range + read_range split multi-byte UTF-8 on char boundaries and guard scope/version.
+    struct StringRange(&'static str);
+    impl LocalRange for StringRange {
+        fn slice(&self, read: &RangeRead, scope_id: ScopeId) -> Result<RangeResult, Error> {
+            let RangeStart::Offset(offset) = read.range.start else {
+                return Err(Error::InvalidRequest);
+            };
+            slice_utf8_range(
+                scope_id,
+                read.query.id.clone(),
+                read.query.version,
+                self.0,
+                offset,
+                read.range.bytes,
+            )
+        }
+    }
+    let req = RangeRead {
+        query: RangeQuery {
+            workspace_id: WorkspaceId("lw_fixture".into()),
+            session_id: SessionId("s1".into()),
+            id: TurnId("m1".into()),
+            version: Revision(1),
+            field: FieldTarget::Body,
+        },
+        range: RangeWindow {
+            start: RangeStart::Offset(0),
+            bytes: 200,
+            rows: None,
+        },
+    };
+    let (pending, range_call) = client.read_range(SCOPE, req.clone())?;
+    let reply = read_range(&store, &StringRange("你好世界"), CAPS, range_call.id, &req)?;
+    let res = pending.receive(reply)?;
+    assert_eq!(res.data, "你好世界");
+    assert_eq!(res.next, None);
+
+    let tiny = slice_utf8_range(SCOPE, TurnId("m1".into()), Revision(1), "你好", 0, 2);
+    assert_eq!(tiny, Err(Error::BudgetTooSmall));
+    let part1 = slice_utf8_range(SCOPE, TurnId("m1".into()), Revision(1), "你好", 0, 4)?;
+    assert_eq!(part1.data, "你");
+    assert_eq!(part1.next, Some(RangeStart::Offset(3)));
+    let part2 = slice_utf8_range(SCOPE, TurnId("m1".into()), Revision(1), "你好", 3, 4)?;
+    assert_eq!(part2.data, "好");
+    assert_eq!(part2.next, None);
     Ok(())
 }

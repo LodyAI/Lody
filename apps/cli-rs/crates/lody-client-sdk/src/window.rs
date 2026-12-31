@@ -1,12 +1,16 @@
 //! Pure, per-attachment state shared by the browser and native bindings.
 //! A fresh host connection owns a fresh handle. The handle never opens a
 //! transport or keeps a second copy of a submitted body.
-use crate::{Connection, PendingRead, PendingReceipt, PendingStop, Update, View};
+use crate::{
+    Connection, Disconnected, DraftAction, PendingRange, PendingRead, PendingReceipt, PendingStop,
+    Retention, Update, View,
+};
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use lody_app_protocol::next::{
     Ack, CONTROL_BYTES, Call, Capabilities, Change, Changed, ClientRole, Error, InputKey,
-    MESSAGE_BYTES, Notice, Page, PageInfo, PageRequest, Query, Receipt, Reply, Revision, ScopeId,
-    Snapshot, StopOutcome, StopTurn, Submit, TurnId, Watch, WatchId, decode,
+    MESSAGE_BYTES, Notice, Page, PageInfo, PageRequest, Query, RangeRead, RangeResult, Receipt,
+    RefreshResult, Reply, Revision, ScopeId, Snapshot, StopOutcome, StopTurn, Submit, TurnId,
+    Watch, WatchId, decode,
 };
 
 /// Outstanding subscriptions in one window, including initial reads.
@@ -17,6 +21,7 @@ pub const MAX_PENDING: usize = 32;
 enum Pending {
     Watch(WatchId),
     Read(PendingRead),
+    Range(PendingRange),
     Receipt(PendingReceipt),
     Stop(PendingStop),
 }
@@ -32,6 +37,7 @@ pub enum Completion {
 pub enum Effect {
     Duplicate,
     Invalidated(bool),
+    Closed(WatchId),
     Applied { ack: Ack, wake: bool },
     Refresh { watch_id: WatchId, call: Call },
 }
@@ -71,6 +77,8 @@ pub struct WindowClient {
     watches: BTreeMap<u32, View>,
     pending: BTreeMap<u32, Pending>,
     unread: BTreeMap<u32, Unread>,
+    disconnected: Vec<Disconnected>,
+    retention: Option<(Option<u64>, DraftAction)>,
     revoked: bool,
 }
 
@@ -85,6 +93,8 @@ impl WindowClient {
             watches: BTreeMap::new(),
             pending: BTreeMap::new(),
             unread: BTreeMap::new(),
+            disconnected: Vec::new(),
+            retention: None,
             revoked: caps.role != ClientRole::UiClient,
         }
     }
@@ -177,6 +187,92 @@ impl WindowClient {
         Ok(call)
     }
 
+    /// Issue a control-lane `watch/close` call and release local watch state.
+    pub fn close_call(&mut self, watch_id: u32) -> Result<Call, Error> {
+        self.reserve(true)?;
+        let call = self.connection.watch_close(WatchId(watch_id))?;
+        self.close(watch_id);
+        Ok(call)
+    }
+
+    /// Issue a control-lane `call/cancel` call without settling the pending read.
+    pub fn cancel_call(&mut self, id: u32) -> Result<Call, Error> {
+        self.reserve(true)?;
+        self.connection.call_cancel(id)
+    }
+
+    /// Issue a one-shot version-pinned `Read::Range` slice request.
+    pub fn read_range(&mut self, input: &[u8]) -> Result<Call, Error> {
+        self.reserve(false)?;
+        let request: RangeRead = decode(input, MESSAGE_BYTES)?;
+        let (pending, call) = self.connection.read_range(self.scope, request)?;
+        self.pending.insert(call.id, Pending::Range(pending));
+        Ok(call)
+    }
+
+    /// Validate and return a `Reply<RangeResult>` matching its pending request.
+    pub fn receive_range(
+        &mut self,
+        expected: Option<u32>,
+        bytes: &[u8],
+    ) -> Result<RangeResult, Error> {
+        self.open()?;
+        let reply: Reply<RangeResult> = decode(bytes, MESSAGE_BYTES)?;
+        if expected.is_some_and(|id| id != reply.id) {
+            return Err(Error::Stale);
+        }
+        let Some(entry) = self.pending.remove(&reply.id) else {
+            return Err(Error::Stale);
+        };
+        match entry {
+            Pending::Range(range) => range.receive(reply),
+            other => {
+                self.pending.insert(reply.id, other);
+                Err(Error::Stale)
+            }
+        }
+    }
+
+    /// Validate a `Reply<RefreshResult>`. Returns `Ok(None)` when unchanged or
+    /// `Ok(Some(page))` when a new snapshot replaced the baseline.
+    pub fn receive_refresh(
+        &mut self,
+        expected: Option<u32>,
+        bytes: &[u8],
+    ) -> Result<Option<Page>, Error> {
+        self.open()?;
+        let reply: Reply<RefreshResult> = decode(bytes, MESSAGE_BYTES)?;
+        if expected.is_some_and(|id| id != reply.id) {
+            return Err(Error::Stale);
+        }
+        let Some(entry) = self.pending.remove(&reply.id) else {
+            return Err(Error::Stale);
+        };
+        match entry {
+            Pending::Watch(watch) => {
+                let view = self.watches.get_mut(&watch.0).ok_or(Error::Stale)?;
+                match view.receive_refresh(reply) {
+                    Ok(false) => {
+                        self.unread.remove(&watch.0);
+                        Ok(None)
+                    }
+                    Ok(true) => {
+                        self.unread.remove(&watch.0);
+                        view.page().cloned().map(Some).ok_or(Error::Closed)
+                    }
+                    Err(error) => {
+                        self.close(watch.0);
+                        Err(error)
+                    }
+                }
+            }
+            other => {
+                self.pending.insert(reply.id, other);
+                Err(Error::Stale)
+            }
+        }
+    }
+
     /// Only the caller's original transport ID may consume a pending command.
     pub fn finish(&mut self, id: u32, bytes: &[u8]) -> Result<Completion, Error> {
         self.open()?;
@@ -207,7 +303,7 @@ impl WindowClient {
             return Err(Error::Stale);
         };
         match entry {
-            other @ (Pending::Receipt(_) | Pending::Stop(_)) => {
+            other @ (Pending::Receipt(_) | Pending::Stop(_) | Pending::Range(_)) => {
                 self.pending.insert(reply.id, other);
                 Err(Error::Stale)
             }
@@ -261,6 +357,10 @@ impl WindowClient {
         };
         match view.change(frame)? {
             Update::Duplicate => Ok(Effect::Duplicate),
+            Update::Closed => {
+                self.close(id);
+                Ok(Effect::Closed(watch_id))
+            }
             Update::Applied => {
                 // Remember only the earliest offset per changed row. A slow
                 // consumer holds at most one signal and one bounded baseline.
@@ -364,12 +464,75 @@ impl WindowClient {
             .retain(|_, entry| !matches!(entry, Pending::Watch(w) if w.0 == watch));
     }
 
+    /// Transition every watch into disconnected retention mode and seal this handle.
+    pub fn disconnect(&mut self, retention: Retention) -> DraftAction {
+        let mut disconnected = Vec::new();
+        let watches = core::mem::take(&mut self.watches);
+        for (_, mut view) in watches {
+            disconnected.push(view.disconnect(retention));
+        }
+        self.pending.clear();
+        self.unread.clear();
+        let (deadline, action) = match retention {
+            _ if self.revoked => (None, DraftAction::Clear),
+            Retention::LocalFolder => (None, DraftAction::Keep),
+            Retention::LocalCloud {
+                confirmed_ms,
+                expires_ms,
+            } => (
+                Some(expires_ms.min(confirmed_ms.saturating_add(300_000))),
+                DraftAction::Keep,
+            ),
+            Retention::RemoteOrUnverified => (None, DraftAction::Clear),
+        };
+        self.revoked = true;
+        self.disconnected = disconnected;
+        self.retention = Some((deadline, action));
+        action
+    }
+
+    /// Evaluate offline retention expiry using the monotonic host clock.
+    pub fn expire(&mut self, now_ms: u64) -> DraftAction {
+        let Some((deadline, action)) = self.retention else {
+            return if self.revoked {
+                DraftAction::Clear
+            } else {
+                DraftAction::Keep
+            };
+        };
+        let mut next_action = action;
+        let mut next_deadline = deadline;
+        if deadline.is_some_and(|at| now_ms >= at) {
+            next_deadline = None;
+            if next_action == DraftAction::Keep {
+                next_action = DraftAction::Mask;
+            }
+        }
+        for entry in &mut self.disconnected {
+            let (_, view_action) = entry.display(now_ms);
+            match view_action {
+                DraftAction::Clear => next_action = DraftAction::Clear,
+                DraftAction::Mask if next_action == DraftAction::Keep => {
+                    next_action = DraftAction::Mask;
+                }
+                _ => {}
+            }
+        }
+        if next_action != DraftAction::Keep {
+            self.disconnected.clear();
+        }
+        self.retention = Some((next_deadline, next_action));
+        next_action
+    }
+
     /// Revoke and discard every page, notification and pending result.
     pub fn release(&mut self) {
         self.revoked = true;
         self.watches.clear();
         self.pending.clear();
         self.unread.clear();
+        self.disconnected.clear();
+        self.retention = Some((None, DraftAction::Clear));
     }
 }
 
@@ -382,6 +545,7 @@ impl Drop for WindowClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lody_app_protocol::next::Request;
 
     #[test]
     fn exhausted_window_never_reissues_a_canceled_or_closed_id() {
@@ -469,5 +633,107 @@ mod tests {
         window.release();
         assert_eq!(window.watch_if(badge, reject_badge), Err(Error::Closed));
         assert_eq!(window.read_if(badge, reject_badge), Err(Error::Closed));
+    }
+
+    #[test]
+    fn window_handles_control_range_refresh_closed_and_retention_expiry() {
+        let caps = Capabilities {
+            role: ClientRole::UiClient,
+            history: true,
+            submit: false,
+            input_receipt: false,
+            turn_stop: false,
+            view_delta: Some(1),
+        };
+        let mut window = WindowClient::new(ScopeId(7), caps);
+        let watch_req = br#"{
+            "query":{"kind":"history","workspaceId":"lw_test","sessionId":"s1","projection":"messages"},
+            "window":{"at":"tail","rows":2,"bytes":1024},
+            "push":{"frames":2,"bytes":1024}
+        }"#;
+        let w = window.watch(watch_req).unwrap();
+        let initial = alloc::format!(
+            r#"{{"id":{},"result":{{"scopeId":7,"push":{{"frames":2,"bytes":1024}},"page":{{"revision":1,"items":[{{"id":"m1","version":1,"body":"hi"}}],"before":null,"after":null,"consistency":"snapshot","coverage":"complete","sync":"local"}}}}}}"#,
+            w.id
+        );
+        assert_eq!(
+            window.receive(Some(w.id), initial.as_bytes()).unwrap().revision,
+            Revision(1)
+        );
+
+        let replace_row = alloc::format!(
+            r#"{{"method":"view/changed","params":{{"watchId":{},"seq":1,"state":"replaceRow","base":1,"revision":2,"id":"m1","item":{{"id":"m1","version":2,"body":"updated"}},"info":{{"before":null,"after":null,"consistency":"snapshot","coverage":"complete","sync":"local"}}}}}}"#,
+            w.id
+        );
+        assert!(matches!(
+            window.notice(replace_row.as_bytes()).unwrap(),
+            Effect::Applied { wake: true, .. }
+        ));
+        assert!(matches!(
+            window.take(w.id).unwrap(),
+            Some(Delivery::Replace(page)) if page.items[0].body == "updated"
+        ));
+
+        let dirty = alloc::format!(
+            r#"{{"method":"view/changed","params":{{"watchId":{},"seq":2,"state":"dirty"}}}}"#,
+            w.id
+        );
+        let Effect::Refresh { call: refresh, .. } = window.notice(dirty.as_bytes()).unwrap() else {
+            panic!("expected refresh");
+        };
+        let unchanged = alloc::format!(
+            r#"{{"id":{},"result":{{"state":"unchanged","scopeId":7,"revision":2}}}}"#,
+            refresh.id
+        );
+        assert_eq!(
+            window
+                .receive_refresh(Some(refresh.id), unchanged.as_bytes())
+                .unwrap(),
+            None
+        );
+
+        let range_req = br#"{
+            "query":{"workspaceId":"lw_test","sessionId":"s1","id":"m1","version":2,"field":{"kind":"body"}},
+            "range":{"start":{"offset":0},"bytes":256}
+        }"#;
+        let range_call = window.read_range(range_req).unwrap();
+        let cancel = window.cancel_call(range_call.id).unwrap();
+        assert!(matches!(cancel.request, Request::CallCancel(_)));
+        let range_reply = alloc::format!(
+            r#"{{"id":{},"result":{{"scopeId":7,"id":"m1","version":2,"start":0,"data":"updated","next":null}}}}"#,
+            range_call.id
+        );
+        assert_eq!(
+            window
+                .receive_range(Some(range_call.id), range_reply.as_bytes())
+                .unwrap()
+                .data,
+            "updated"
+        );
+
+        let closed = alloc::format!(
+            r#"{{"method":"view/changed","params":{{"watchId":{},"seq":3,"state":"closed"}}}}"#,
+            w.id
+        );
+        assert!(matches!(
+            window.notice(closed.as_bytes()).unwrap(),
+            Effect::Closed(id) if id == WatchId(w.id)
+        ));
+
+        let w2 = window.watch(watch_req).unwrap();
+        let close_call = window.close_call(w2.id).unwrap();
+        assert!(matches!(close_call.request, Request::WatchClose(_)));
+
+        assert_eq!(
+            window.disconnect(Retention::LocalCloud {
+                confirmed_ms: 100,
+                expires_ms: 500_000,
+            }),
+            DraftAction::Keep
+        );
+        assert_eq!(window.expire(300_099), DraftAction::Keep);
+        assert_eq!(window.expire(300_100), DraftAction::Mask);
+        window.release();
+        assert_eq!(window.expire(300_101), DraftAction::Clear);
     }
 }

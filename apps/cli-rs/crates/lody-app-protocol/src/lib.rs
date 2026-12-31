@@ -41,19 +41,21 @@ pub use methods::{
     HostPersonalPairingResult, HostPreemptedNotification, HostRecoveryFileDialogParams,
     HostRecoveryFileDialogResult, HostTakeProjectDirectoryParams, HostTakeProjectDirectoryResult,
     METHOD_AGENT_RESTART, METHOD_AGENT_START, METHOD_AGENT_STATUS, METHOD_AGENT_STOP,
-    METHOD_CATALOG, METHOD_CLIENT_EXECUTE, METHOD_DAEMON_DEBUG_SNAPSHOT, METHOD_DAEMON_START,
-    METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP, METHOD_DESKTOP_WORKSPACE_EVENT,
+    METHOD_CALL_CANCEL, METHOD_CATALOG, METHOD_CLIENT_EXECUTE, METHOD_DAEMON_DEBUG_SNAPSHOT,
+    METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP, METHOD_DESKTOP_WORKSPACE_EVENT,
     METHOD_E2EE_APPROVE_DEVICE, METHOD_E2EE_EXPORT_PRIVATE_KEY, METHOD_E2EE_PAIR_DEVICE,
     METHOD_E2EE_READ_KEK, METHOD_E2EE_READ_MACHINE_CREDENTIALS, METHOD_E2EE_RECOVER_VAULT,
     METHOD_E2EE_UNWRAP_KEK, METHOD_E2EE_WRAP_KEK, METHOD_FILE_RESOLVE_LOCAL,
     METHOD_HOST_AUTH_TOKEN, METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP,
     METHOD_HOST_NEXT_PERSONAL_PAIRING, METHOD_HOST_PASSKEY_ASSERT, METHOD_HOST_PREEMPTED,
-    METHOD_HOST_RECOVERY_FILE_DIALOG, METHOD_HOST_TAKE_PROJECT_DIRECTORY, METHOD_MACHINE_RPC,
-    METHOD_MCP_CALL_TOOL, METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS,
+    METHOD_HOST_RECOVERY_FILE_DIALOG, METHOD_HOST_TAKE_PROJECT_DIRECTORY, METHOD_INPUT_SUBMIT,
+    METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL, METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS,
     METHOD_PREVIEW_ENDPOINT_REPORT, METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS,
     METHOD_RUNNER_MINT_TOKEN, METHOD_RUNTIME_NETWORK_CHANGED, METHOD_RUNTIME_RESUME,
-    METHOD_RUNTIME_SUSPEND, METHOD_RUNTIME_TRIM_MEMORY, METHOD_SERVER_SHUTDOWN,
-    METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams, MachineRpcResult,
+    METHOD_RUNTIME_SUSPEND, METHOD_RUNTIME_TRIM_MEMORY, METHOD_SCOPE_INVALIDATED,
+    METHOD_SERVER_SHUTDOWN, METHOD_SESSION_CALL_TOOL, METHOD_TURN_STOP, METHOD_UI_MINT_TOKEN,
+    METHOD_VIEW_ACK, METHOD_VIEW_CHANGED, METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE,
+    METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH, MachineRpcParams, MachineRpcResult,
     McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
     McpToolDescriptor, MethodDescriptor, MethodDirection, NEXT_HOST_CAPABILITY,
     PreviewEndpointInfo, PreviewEndpointReportParams, PreviewEndpointReportResult,
@@ -64,7 +66,8 @@ pub use methods::{
     UI_CLIENT_ALLOWED_E2EE_ACTIONS, UiMintTokenParams, UiMintTokenResult,
     authorize_agent_runner_machine_rpc, authorize_e2ee_action, authorize_role_method,
     authorize_ui_client_command, authorize_wire_frame, is_app_server_ui_forbidden_method,
-    is_e2ee_action_allowed_for_role, is_handshake_method, is_next_host_method,
+    is_canonical_ui_control_method, is_canonical_ui_method, is_e2ee_action_allowed_for_role,
+    is_handshake_method, is_next_host_method,
 };
 
 #[cfg(test)]
@@ -419,6 +422,51 @@ mod tests {
         assert_eq!(error_codes::UNAUTHORIZED, -32006);
         assert_eq!(error_codes::PAYLOAD_TOO_LARGE, -32007);
         assert_eq!(error_codes::NOT_FOUND, -32008);
+        assert_eq!(error_codes::CANCELLED, -32009);
+    }
+
+    #[test]
+    fn canonical_ui_methods_are_cataloged_permitted_and_role_isolated() {
+        let all = [
+            METHOD_WORKSPACE_ATTACH,
+            METHOD_WORKSPACE_DETACH,
+            METHOD_VIEW_WATCH,
+            METHOD_VIEW_READ,
+            METHOD_WATCH_CLOSE,
+            METHOD_CALL_CANCEL,
+            METHOD_INPUT_SUBMIT,
+            METHOD_TURN_STOP,
+            METHOD_VIEW_CHANGED,
+            METHOD_VIEW_ACK,
+            METHOD_SCOPE_INVALIDATED,
+        ];
+        let control = [
+            METHOD_WORKSPACE_DETACH,
+            METHOD_WATCH_CLOSE,
+            METHOD_CALL_CANCEL,
+            METHOD_TURN_STOP,
+            METHOD_VIEW_ACK,
+        ];
+        let s2c = [METHOD_VIEW_CHANGED, METHOD_SCOPE_INVALIDATED];
+        for method in all {
+            assert!(is_canonical_ui_method(method), "{method}");
+            assert!(!is_app_server_ui_forbidden_method(method), "{method}");
+            assert_eq!(
+                is_canonical_ui_control_method(method),
+                control.contains(&method),
+                "{method}"
+            );
+            assert!(
+                METHOD_CATALOG.iter().any(|d| d.method == method),
+                "missing catalog entry for {method}"
+            );
+            let ui_res = authorize_role_method(ClientRole::UiClient, method);
+            assert_eq!(ui_res.is_ok(), !s2c.contains(&method), "{method}");
+            assert!(authorize_role_method(ClientRole::DesktopHost, method).is_err());
+            assert!(authorize_role_method(ClientRole::AgentRunner, method).is_err());
+        }
+        assert!(!is_canonical_ui_method(METHOD_CLIENT_EXECUTE));
+        assert!(!is_canonical_ui_control_method(METHOD_VIEW_READ));
     }
 
     #[test]

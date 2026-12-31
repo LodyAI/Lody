@@ -31,6 +31,7 @@ pub fn watch() -> Watch {
             bytes: 1024,
             replace: false,
         }),
+        replace: None,
     }
 }
 
@@ -49,6 +50,9 @@ pub fn page(version: u32, text: &str) -> Page {
             consistency: Consistency::Snapshot,
             coverage: Coverage::Complete,
             sync: Sync::CatchingUp,
+            coverage_reason: None,
+            anchor: None,
+            sync_detail: None,
         },
     }
 }
@@ -156,6 +160,7 @@ fn project(read: &LocalRead<'_>, db: &Page) -> Result<Page, Error> {
             .ok_or(Error::Stale)
     };
     let index = match &read.window.at {
+        Position::Head => (!db.items.is_empty()).then_some(0),
         Position::Tail => db.items.len().checked_sub(1),
         Position::Before(token) => boundary(token, "b")?.checked_sub(1),
         Position::After(token) => boundary(token, "a")?.checked_add(1),
@@ -165,6 +170,19 @@ fn project(read: &LocalRead<'_>, db: &Page) -> Result<Page, Error> {
                 .position(|m| &m.id == target)
                 .ok_or(Error::Stale)?,
         ),
+        Position::Around(target) => {
+            let found = db
+                .items
+                .iter()
+                .position(|m| &m.id == target)
+                .ok_or(Error::Stale)?;
+            let after = usize::from(read.window.rows) / 2;
+            Some(
+                found
+                    .saturating_add(after)
+                    .min(db.items.len().saturating_sub(1)),
+            )
+        }
     };
     let indices = std::iter::successors(index, |i| {
         if read.reverse() {

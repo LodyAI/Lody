@@ -1693,6 +1693,7 @@ mod mobile_next {
                 bytes: 1_024,
                 replace: true,
             }),
+            replace: None,
         }
     }
 
@@ -1715,6 +1716,9 @@ mod mobile_next {
                 consistency: wire::Consistency::Snapshot,
                 coverage: wire::Coverage::Partial,
                 sync: wire::Sync::CatchingUp,
+                coverage_reason: None,
+                anchor: None,
+                sync_detail: None,
             },
         }
     }
@@ -2057,6 +2061,7 @@ mod mobile_next {
                 bytes: 1_024,
                 replace: true,
             }),
+            replace: None,
         });
         let badge_read = frame(&wire::PageRequest {
             query: badge_query,

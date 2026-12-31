@@ -52,7 +52,7 @@ async fn abandoned_receipt_cannot_be_confirmed_by_the_next_identical_write() {
     let before = ui.read(&handle).await;
     let abandoned = append(&handle, &before, "same text");
     let lease_id = handle.as_str().expect("handle");
-    let host = ui.connection.host.get().expect("attached");
+    let host = ui.connection.current_host().expect("attached");
     let lease = host.documents.get(lease_id).expect("active lease");
     let document = Arc::downgrade(&lease.document);
 

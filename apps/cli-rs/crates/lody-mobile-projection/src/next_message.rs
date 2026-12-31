@@ -1,11 +1,15 @@
 //! Projects stored Lody Roost entries and legacy compact records into bounded Next messages.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::js_text::js_trim;
 use crate::roost_history::entry_business_id;
-use lody_app_protocol::next::{Error, Message, Revision, RowDetail, TurnId};
-use serde_json::Value;
+use lody_app_protocol::next::{
+    AnchorStatus, BlockSubField, Coverage, Error, FieldTarget, Message, RangeRead, RangeResult,
+    RangeStart, Revision, RowDetail, ScopeId, SessionFactsResult, SessionId, Sync, TurnId,
+    TurnOrderResult, TurnOrdering, TurnSummaryDetail,
+};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// Maximum JSON-escaped length of a projected message body preview or streamed chunk.
@@ -64,12 +68,222 @@ impl BodyStream {
 }
 
 pub fn project(entry: &Value) -> Vec<Message> {
-    project_at(entry, None, 0)
+    project_at_mode(entry, None, 0, MAX_BODY_ESCAPED_BYTES - 2, false)
+}
+
+/// Project every visible or non-text turn (including tool-only, thought-only,
+/// permission-only, and plan-only assistant turns) into `RowDetail::Turn`.
+pub fn project_turns(entry: &Value) -> Vec<Message> {
+    project_at_mode(entry, None, 0, MAX_BODY_ESCAPED_BYTES - 2, true)
+}
+
+/// Stream one bounded UTF-8 body slice directly without buffering the full body.
+pub fn body_chunk_for_range(
+    entry: &Value,
+    id: &str,
+    version: Revision,
+    offset: u64,
+    max_bytes: u32,
+) -> Result<(String, Option<RangeStart>), Error> {
+    let skip = usize::try_from(offset).map_err(|_| Error::InvalidRequest)?;
+    let budget = usize::try_from(max_bytes).map_err(|_| Error::InvalidRequest)?;
+    if budget == 0 {
+        return Err(Error::InvalidRequest);
+    }
+    let Some(row) = project_at_mode(entry, Some(id), skip, budget, true).pop() else {
+        return Err(Error::InvalidRequest);
+    };
+    if row.version != version {
+        return Err(Error::Stale);
+    }
+    let truncated = matches!(
+        row.detail.as_ref(),
+        Some(RowDetail::Turn(summary)) if summary.truncated
+    ) || matches!(
+        row.detail,
+        Some(RowDetail::Message {
+            truncated: true,
+            ..
+        })
+    );
+    if truncated && row.body.is_empty() {
+        return Err(Error::BudgetTooSmall);
+    }
+    let next = if truncated {
+        let next_off = offset
+            .checked_add(u64::try_from(row.body.len()).map_err(|_| Error::InvalidRequest)?)
+            .ok_or(Error::InvalidRequest)?;
+        Some(RangeStart::Offset(next_off))
+    } else {
+        None
+    };
+    Ok((row.body, next))
+}
+
+/// Build safe, allowlisted UTF-8 JSON/text for non-body `FieldTarget` variants.
+pub fn extract_field_text(
+    entry: &Value,
+    id: &str,
+    version: Revision,
+    field: &FieldTarget,
+) -> Result<String, Error> {
+    let Some(row) = project_turns(entry).into_iter().find(|r| r.id.0 == id) else {
+        return Err(Error::NotFound);
+    };
+    if row.version != version {
+        return Err(Error::Stale);
+    }
+    let value = match field {
+        FieldTarget::Blocks => extract_safe_blocks(entry),
+        FieldTarget::BlockDetail {
+            item_index,
+            sub_field,
+        } => extract_block_detail(entry, *item_index as usize, *sub_field)?,
+        FieldTarget::FileDiffs => extract_safe_file_diffs(entry),
+        FieldTarget::Plan => extract_safe_plan(entry),
+        FieldTarget::Assets => extract_safe_assets(entry),
+        FieldTarget::SubagentRun { session_id, run_id } => {
+            extract_safe_subagent_run(entry, &session_id.0, run_id)?
+        }
+        FieldTarget::UserInput => extract_safe_user_input(entry),
+        FieldTarget::Body | FieldTarget::AssetBytes { .. } => {
+            return Err(Error::InvalidRequest);
+        }
+    };
+    serde_json::to_string(&value).map_err(|_| Error::InvalidRequest)
+}
+
+/// Summarize bounded session facts across a slice of Roost/Loro turn entries.
+pub fn summarize_session_facts(
+    session_id: &SessionId,
+    entries: &[Value],
+    newest_first: bool,
+    sync: Sync,
+    coverage: Coverage,
+    coverage_reason: Option<String>,
+) -> SessionFactsResult {
+    const MAX_FACT_REFS: usize = 64;
+    let iter: Box<dyn Iterator<Item = &Value>> = if newest_first {
+        Box::new(entries.iter())
+    } else {
+        Box::new(entries.iter().rev())
+    };
+    let mut turn_count = 0u64;
+    let mut last_turn_id = None;
+    let mut last_user_turn_id = None;
+    let mut active_turn_id = None;
+    let mut latest_goal = None;
+    let mut latest_proposed_plan = None;
+    let mut pending_permission_ids = Vec::new();
+    let mut scheduled_task_refs = Vec::new();
+    let mut seen_perms = BTreeSet::new();
+    let mut seen_tasks = BTreeSet::new();
+    let mut edited_paths = BTreeSet::new();
+    let mut unkeyed_diffs = 0u32;
+
+    for entry in iter {
+        for row in project_turns(entry) {
+            turn_count = turn_count.saturating_add(1);
+            if last_turn_id.is_none() {
+                last_turn_id = Some(row.id.clone());
+            }
+            if let Some(RowDetail::Turn(summary)) = row.detail.as_ref() {
+                if last_user_turn_id.is_none() && summary.role == "user" {
+                    last_user_turn_id = Some(row.id.clone());
+                }
+                if active_turn_id.is_none() && summary.role == "assistant" && !summary.finished {
+                    active_turn_id = Some(row.id.clone());
+                }
+            }
+        }
+        let items = entry_items_slice(entry);
+        for item in items {
+            let item_type = item.get("type").or_else(|| item.get("kind")).and_then(Value::as_str);
+            match item_type {
+                Some("goal") if latest_goal.is_none() => {
+                    latest_goal = non_empty_trimmed(item.get("text").or_else(|| item.get("goal")))
+                        .map(ToOwned::to_owned);
+                }
+                Some("proposed_plan") if latest_proposed_plan.is_none() => {
+                    latest_proposed_plan = non_empty_trimmed(
+                        item.get("text")
+                            .or_else(|| item.get("plan"))
+                            .or_else(|| item.get("summary")),
+                    )
+                    .map(ToOwned::to_owned);
+                }
+                Some("permission_request" | "permission") => {
+                    if is_pending_permission(item)
+                        && let Some(pid) =
+                            non_empty_trimmed(item.get("id").or_else(|| item.get("requestId")))
+                        && pending_permission_ids.len() < MAX_FACT_REFS
+                        && seen_perms.insert(pid.to_owned())
+                    {
+                        pending_permission_ids.push(pid.to_owned());
+                    }
+                }
+                Some("schedule" | "scheduled_task") => {
+                    if let Some(tid) = non_empty_trimmed(
+                        item.get("scheduleId")
+                            .or_else(|| item.get("taskId"))
+                            .or_else(|| item.get("id")),
+                    ) && scheduled_task_refs.len() < MAX_FACT_REFS
+                        && seen_tasks.insert(tid.to_owned())
+                    {
+                        scheduled_task_refs.push(tid.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if latest_goal.is_none() {
+            latest_goal = non_empty_trimmed(entry.pointer("/goal/text").or_else(|| entry.get("goal")))
+                .map(ToOwned::to_owned);
+        }
+        if let Some(diffs) = entry
+            .get("fileDiffs")
+            .or_else(|| entry.get("diffs"))
+            .and_then(Value::as_array)
+        {
+            for diff in diffs {
+                if let Some(path) = non_empty_trimmed(diff.get("path")) {
+                    edited_paths.insert(path.to_owned());
+                } else {
+                    unkeyed_diffs = unkeyed_diffs.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    let edited_file_count = u32::try_from(edited_paths.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(unkeyed_diffs);
+    SessionFactsResult {
+        session_id: session_id.clone(),
+        turn_count,
+        last_turn_id,
+        last_user_turn_id,
+        active_turn_id,
+        latest_goal,
+        latest_proposed_plan,
+        pending_permission_ids,
+        scheduled_task_refs,
+        edited_file_count,
+        sync,
+        coverage,
+        coverage_reason,
+    }
 }
 
 /// Project both sides of an old compact turn or just the requested side.
-/// A hidden-only entry has no visible message.
-fn project_at(entry: &Value, only: Option<&str>, offset: u32) -> Vec<Message> {
+/// A hidden-only entry has no visible message unless `turns_mode` is set.
+fn project_at_mode(
+    entry: &Value,
+    only: Option<&str>,
+    offset: usize,
+    remaining_bytes: usize,
+    turns_mode: bool,
+) -> Vec<Message> {
     let Some(id) = entry_business_id(entry) else {
         return Vec::new();
     };
@@ -86,9 +300,9 @@ fn project_at(entry: &Value, only: Option<&str>, offset: u32) -> Vec<Message> {
         let mut sink = BodyStream {
             hasher,
             has_any: false,
-            skip: Some(offset as usize),
+            skip: Some(offset),
             window: String::new(),
-            remaining: MAX_BODY_ESCAPED_BYTES - 2,
+            remaining: remaining_bytes,
             truncated: false,
         };
         match (legacy, role) {
@@ -100,21 +314,33 @@ fn project_at(entry: &Value, only: Option<&str>, offset: u32) -> Vec<Message> {
             (true, _) => stream_legacy_assistant_body(entry, &mut sink),
             (false, _) => stream_standard_body(entry, role, &mut sink),
         }
-        if !sink.has_any || sink.skip != Some(0) {
+        let skip_ok = sink.skip == Some(0) || (!sink.has_any && offset == 0);
+        if (!turns_mode && !sink.has_any) || !skip_ok {
             return;
         }
         let digest = sink.hasher.finalize();
         let mut head = [0u8; 4];
         head.copy_from_slice(digest.get(..4).unwrap_or(&[0; 4]));
+        let detail = if turns_mode {
+            RowDetail::Turn(Box::new(build_turn_summary(
+                entry,
+                role,
+                turn,
+                legacy,
+                sink.truncated,
+            )))
+        } else {
+            RowDetail::Message {
+                role: role.to_owned(),
+                turn_id: turn.map(ToOwned::to_owned),
+                truncated: sink.truncated,
+            }
+        };
         out.push(Message {
             id: TurnId(id.to_owned()),
             version: Revision(u32::from_le_bytes(head)),
             body: sink.window,
-            detail: Some(RowDetail::Message {
-                role: role.to_owned(),
-                turn_id: turn.map(ToOwned::to_owned),
-                truncated: sink.truncated,
-            }),
+            detail: Some(detail),
         });
     };
     match entry.get("role").and_then(Value::as_str) {
@@ -137,9 +363,15 @@ pub fn body_chunk(
     offset: u32,
     version: Revision,
 ) -> Result<(String, bool), Error> {
-    let row = project_at(entry, Some(id), offset)
-        .pop()
-        .ok_or(Error::InvalidRequest)?;
+    let row = project_at_mode(
+        entry,
+        Some(id),
+        offset as usize,
+        MAX_BODY_ESCAPED_BYTES - 2,
+        false,
+    )
+    .pop()
+    .ok_or(Error::InvalidRequest)?;
     if row.version != version {
         return Err(Error::Stale);
     }
@@ -153,6 +385,506 @@ pub fn body_chunk(
             })
         ),
     ))
+}
+
+fn entry_items_slice(entry: &Value) -> &[Value] {
+    entry
+        .get("items")
+        .or_else(|| entry.get("assistantBlocks"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn is_pending_permission(item: &Value) -> bool {
+    let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+    matches!(status, "" | "pending" | "waiting")
+        || item.get("pending").and_then(Value::as_bool) == Some(true)
+}
+
+fn build_turn_summary(
+    entry: &Value,
+    role: &str,
+    turn_id: Option<&str>,
+    legacy: bool,
+    truncated: bool,
+) -> TurnSummaryDetail {
+    let items = if legacy && role == "user" {
+        &[][..]
+    } else {
+        entry_items_slice(entry)
+    };
+    let mut tool_call_count = 0u32;
+    let mut thought_count = 0u32;
+    let mut plan_count = entry
+        .get("plan")
+        .and_then(Value::as_array)
+        .map_or(0u32, |a| u32::try_from(a.len()).unwrap_or(u32::MAX));
+    let mut has_pending_permission = false;
+    let mut has_proposed_plan = entry.get("proposedPlan").is_some_and(|v| !v.is_null());
+    let mut has_goal = entry.get("goal").is_some_and(|v| !v.is_null());
+    let mut has_subagent_task = false;
+    for item in items {
+        match item
+            .get("type")
+            .or_else(|| item.get("kind"))
+            .and_then(Value::as_str)
+        {
+            Some("tool_call") => tool_call_count = tool_call_count.saturating_add(1),
+            Some("thought") => thought_count = thought_count.saturating_add(1),
+            Some("plan") => plan_count = plan_count.saturating_add(1),
+            Some("proposed_plan") => has_proposed_plan = true,
+            Some("goal") => has_goal = true,
+            Some("subagent_task" | "subagent_run") => has_subagent_task = true,
+            Some("permission_request" | "permission") if is_pending_permission(item) => {
+                has_pending_permission = true;
+            }
+            _ => {}
+        }
+    }
+    let diffs = entry
+        .get("fileDiffs")
+        .or_else(|| entry.get("diffs"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut file_diff_add = 0u64;
+    let mut file_diff_del = 0u64;
+    for diff in diffs {
+        file_diff_add = file_diff_add.saturating_add(
+            diff.get("additions")
+                .or_else(|| diff.get("add"))
+                .or_else(|| diff.get("added"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        file_diff_del = file_diff_del.saturating_add(
+            diff.get("deletions")
+                .or_else(|| diff.get("del"))
+                .or_else(|| diff.get("deleted"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+    }
+    let status = non_empty_trimmed(entry.get("status").or_else(|| entry.get("outcome")))
+        .map(ToOwned::to_owned);
+    let finished = entry.get("finished").and_then(Value::as_bool).unwrap_or(
+        matches!(
+            status.as_deref(),
+            Some("finished" | "completed" | "cancelled" | "failed" | "stopped")
+        ),
+    );
+    let usage = entry.get("usage");
+    let input_cfg = entry.get("inputConfig");
+    let sender = entry.get("sender");
+    TurnSummaryDetail {
+        role: role.to_owned(),
+        user_turn_id: turn_id.map(ToOwned::to_owned),
+        acp_turn_id: non_empty_trimmed(
+            entry
+                .get("acpTurnId")
+                .or_else(|| entry.get("lodyTurnId")),
+        )
+        .map(ToOwned::to_owned),
+        timestamp_ms: entry
+            .get("timestampMs")
+            .or_else(|| entry.get("timestamp"))
+            .and_then(Value::as_u64),
+        started_at_ms: entry
+            .get("startedAtMs")
+            .or_else(|| entry.get("startedAt"))
+            .and_then(Value::as_u64),
+        ended_at_ms: entry
+            .get("endedAtMs")
+            .or_else(|| entry.get("endedAt"))
+            .and_then(Value::as_u64),
+        permission_wait_ms: entry.get("permissionWaitMs").and_then(Value::as_u64),
+        status,
+        cancellation_reason: non_empty_trimmed(entry.get("cancellationReason"))
+            .map(ToOwned::to_owned),
+        finished,
+        read: entry
+            .get("read")
+            .or_else(|| entry.get("isRead"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        item_count: u32::try_from(items.len()).unwrap_or(u32::MAX),
+        plan_count,
+        tool_call_count,
+        thought_count,
+        has_pending_permission,
+        has_proposed_plan,
+        has_goal,
+        has_subagent_task,
+        user_id: non_empty_trimmed(
+            entry
+                .get("userId")
+                .or_else(|| sender.and_then(|s| s.get("userId"))),
+        )
+        .map(ToOwned::to_owned),
+        author_name: non_empty_trimmed(
+            entry
+                .get("authorName")
+                .or_else(|| sender.and_then(|s| s.get("name"))),
+        )
+        .map(ToOwned::to_owned),
+        model_id: non_empty_trimmed(
+            entry
+                .get("modelId")
+                .or_else(|| usage.and_then(|u| u.get("modelId")))
+                .or_else(|| input_cfg.and_then(|c| c.get("modelId"))),
+        )
+        .map(ToOwned::to_owned),
+        model_name: non_empty_trimmed(
+            entry
+                .get("modelName")
+                .or_else(|| usage.and_then(|u| u.get("modelName"))),
+        )
+        .map(ToOwned::to_owned),
+        input_tokens: entry
+            .get("inputTokens")
+            .or_else(|| usage.and_then(|u| u.get("inputTokens")))
+            .and_then(Value::as_u64),
+        output_tokens: entry
+            .get("outputTokens")
+            .or_else(|| usage.and_then(|u| u.get("outputTokens")))
+            .and_then(Value::as_u64),
+        file_diff_count: u32::try_from(diffs.len()).unwrap_or(u32::MAX),
+        file_diff_add,
+        file_diff_del,
+        agent_config_id: non_empty_trimmed(
+            entry
+                .get("agentConfigId")
+                .or_else(|| input_cfg.and_then(|c| c.get("agentConfigId"))),
+        )
+        .map(ToOwned::to_owned),
+        agent_role_id: non_empty_trimmed(
+            entry
+                .get("agentRoleId")
+                .or_else(|| input_cfg.and_then(|c| c.get("agentRoleId"))),
+        )
+        .map(ToOwned::to_owned),
+        mode_id: non_empty_trimmed(
+            entry
+                .get("modeId")
+                .or_else(|| input_cfg.and_then(|c| c.get("modeId"))),
+        )
+        .map(ToOwned::to_owned),
+        delivery_kind: non_empty_trimmed(entry.get("deliveryKind")).map(ToOwned::to_owned),
+        truncated,
+    }
+}
+
+fn extract_safe_blocks(entry: &Value) -> Value {
+    let items: Vec<Value> = entry_items_slice(entry)
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let kind = item
+                .get("type")
+                .or_else(|| item.get("kind"))
+                .and_then(Value::as_str)?;
+            Some(match kind {
+                "text" | "markdown" => json!({
+                    "index": index,
+                    "kind": "markdown",
+                    "text": item.get("text").and_then(Value::as_str).unwrap_or(""),
+                }),
+                "thought" => json!({
+                    "index": index,
+                    "kind": "thought",
+                    "text": item.get("text").and_then(Value::as_str).unwrap_or(""),
+                }),
+                "tool_call" => json!({
+                    "index": index,
+                    "kind": "toolCall",
+                    "id": item.get("id").or_else(|| item.get("toolCallId")).and_then(Value::as_str),
+                    "title": item.get("title").or_else(|| item.get("name")).and_then(Value::as_str),
+                    "status": item.get("status").and_then(Value::as_str),
+                }),
+                "permission_request" | "permission" => json!({
+                    "index": index,
+                    "kind": "permission",
+                    "id": item.get("id").or_else(|| item.get("requestId")).and_then(Value::as_str),
+                    "status": item.get("status").and_then(Value::as_str),
+                    "title": item.get("title").and_then(Value::as_str),
+                }),
+                "image" | "file" | "local_attachment" => json!({
+                    "index": index,
+                    "kind": "media",
+                    "mediaKind": kind,
+                    "name": item.get("fileName").or_else(|| item.get("name")).and_then(Value::as_str),
+                }),
+                other => json!({
+                    "index": index,
+                    "kind": other,
+                }),
+            })
+        })
+        .collect();
+    Value::Array(items)
+}
+
+fn extract_block_detail(
+    entry: &Value,
+    item_index: usize,
+    sub_field: BlockSubField,
+) -> Result<Value, Error> {
+    let item = entry_items_slice(entry)
+        .get(item_index)
+        .ok_or(Error::NotFound)?;
+    let val = match sub_field {
+        BlockSubField::Text => item.get("text").cloned().unwrap_or(Value::Null),
+        BlockSubField::Input => item
+            .get("rawInput")
+            .or_else(|| item.get("input"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        BlockSubField::Output => item
+            .get("rawOutput")
+            .or_else(|| item.get("output"))
+            .or_else(|| item.get("content"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        BlockSubField::Diff => item
+            .get("diff")
+            .or_else(|| item.get("fileDiffs"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        BlockSubField::Raw => json!({
+            "kind": item.get("type").or_else(|| item.get("kind")),
+            "id": item.get("id").or_else(|| item.get("toolCallId")),
+            "title": item.get("title").or_else(|| item.get("name")),
+            "status": item.get("status"),
+            "text": item.get("text"),
+        }),
+    };
+    Ok(val)
+}
+
+fn extract_safe_file_diffs(entry: &Value) -> Value {
+    let diffs = entry
+        .get("fileDiffs")
+        .or_else(|| entry.get("diffs"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    Value::Array(
+        diffs
+            .iter()
+            .map(|d| {
+                json!({
+                    "path": d.get("path"),
+                    "status": d.get("status"),
+                    "additions": d.get("additions").or_else(|| d.get("add")).or_else(|| d.get("added")),
+                    "deletions": d.get("deletions").or_else(|| d.get("del")).or_else(|| d.get("deleted")),
+                    "patch": d.get("patch").or_else(|| d.get("diff")),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn extract_safe_plan(entry: &Value) -> Value {
+    json!({
+        "plan": entry.get("plan").cloned().unwrap_or(Value::Null),
+        "proposedPlan": entry.get("proposedPlan").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn extract_safe_assets(entry: &Value) -> Value {
+    let items: Vec<Value> = entry_items_slice(entry)
+        .iter()
+        .filter_map(|item| {
+            let kind = item.get("type").and_then(Value::as_str)?;
+            if !matches!(kind, "image" | "image_group" | "file" | "local_attachment") {
+                return None;
+            }
+            Some(json!({
+                "kind": kind,
+                "name": item.get("fileName").or_else(|| item.get("name")),
+                "mimeType": item.get("mimeType"),
+                "sizeBytes": item.get("sizeBytes"),
+            }))
+        })
+        .collect();
+    Value::Array(items)
+}
+
+fn extract_safe_subagent_run(entry: &Value, session_id: &str, run_id: &str) -> Result<Value, Error> {
+    entry_items_slice(entry)
+        .iter()
+        .find(|item| {
+            let item_run = item
+                .get("runId")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str);
+            let item_sid = item
+                .get("sessionId")
+                .or_else(|| item.get("childSessionId"))
+                .and_then(Value::as_str);
+            item_run == Some(run_id) && (item_sid.is_none() || item_sid == Some(session_id))
+        })
+        .map(|item| {
+            json!({
+                "sessionId": item.get("sessionId").or_else(|| item.get("childSessionId")),
+                "runId": item.get("runId").or_else(|| item.get("id")),
+                "status": item.get("status"),
+                "title": item.get("title"),
+                "summary": item.get("summary").or_else(|| item.get("text")),
+            })
+        })
+        .ok_or(Error::NotFound)
+}
+
+/// Classify `Position::Around` anchor resolution for one projected page.
+pub fn around_anchor_status(has_target: bool, partial: bool) -> AnchorStatus {
+    if has_target {
+        AnchorStatus::Hit
+    } else if partial {
+        AnchorStatus::Unavailable
+    } else {
+        AnchorStatus::Missing { neighbor: None }
+    }
+}
+
+/// Raw byte length to request for a base64-encoded `AssetBytes` range read.
+pub fn range_asset_raw_len(range_bytes: u32) -> usize {
+    (usize::try_from(range_bytes).unwrap_or(1024).saturating_mul(3) / 4).clamp(1, 32 * 1024)
+}
+
+/// Build the internal `assets` list payload for an `AssetBytes` range read.
+pub fn range_asset_list_payload(req: &RangeRead) -> Value {
+    json!({
+        "action": "list",
+        "sessionId": req.query.session_id,
+        "id": req.query.id.0,
+        "version": req.query.version,
+    })
+}
+
+/// Build the internal `assets` chunk payload for an `AssetBytes` range read.
+pub fn range_asset_chunk_payload(req: &RangeRead, asset_id: &str, index: u64, offset: u64) -> Value {
+    json!({
+        "action": "chunk",
+        "sessionId": req.query.session_id,
+        "id": req.query.id.0,
+        "version": req.query.version,
+        "assetId": asset_id,
+        "index": index,
+        "offset": offset,
+        "length": range_asset_raw_len(req.range.bytes),
+    })
+}
+
+/// Compare two authoritative Roost hex keys without duplicating ordering logic.
+pub fn compare_roost_keys(left: Option<&str>, right: Option<&str>) -> TurnOrderResult {
+    let ordering = match (left, right) {
+        (Some(l), Some(r)) => match l.cmp(r) {
+            std::cmp::Ordering::Less => TurnOrdering::Before,
+            std::cmp::Ordering::Equal => TurnOrdering::Equal,
+            std::cmp::Ordering::Greater => TurnOrdering::After,
+        },
+        _ => TurnOrdering::Unknown,
+    };
+    TurnOrderResult { ordering }
+}
+
+/// Locate an asset index by opaque `assetId` in an `AssetListResponse` JSON value.
+pub fn asset_index_from_list(list: &Value, asset_id: &str) -> Result<u64, Error> {
+    list["items"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find_map(|item| {
+                (item["assetId"].as_str() == Some(asset_id))
+                    .then(|| item["index"].as_u64())
+                    .flatten()
+            })
+        })
+        .ok_or(Error::NotFound)
+}
+
+/// Convert an `AssetChunkResponse` JSON value into a canonical `RangeResult`.
+pub fn asset_chunk_to_range(
+    scope_id: ScopeId,
+    req: &RangeRead,
+    offset: u64,
+    chunk: &Value,
+) -> RangeResult {
+    let step = chunk["length"].as_u64().unwrap_or(0);
+    RangeResult {
+        scope_id,
+        id: req.query.id.clone(),
+        version: req.query.version,
+        start: offset,
+        data: chunk["base64"].as_str().unwrap_or("").to_owned(),
+        next: chunk["more"]
+            .as_bool()
+            .unwrap_or(false)
+            .then_some(RangeStart::Offset(offset.saturating_add(step))),
+    }
+}
+
+/// Slice a non-asset field from one authorized turn entry on UTF-8 boundaries.
+pub fn slice_entry_range(
+    scope_id: ScopeId,
+    entry: &Value,
+    req: &RangeRead,
+) -> Result<RangeResult, Error> {
+    let RangeStart::Offset(offset) = req.range.start else {
+        return Err(Error::InvalidRequest);
+    };
+    let max_bytes = req.range.bytes.saturating_sub(128).max(1);
+    if req.query.field == FieldTarget::Body {
+        let (data, next) =
+            body_chunk_for_range(entry, &req.query.id.0, req.query.version, offset, max_bytes)?;
+        return Ok(RangeResult {
+            scope_id,
+            id: req.query.id.clone(),
+            version: req.query.version,
+            start: offset,
+            data,
+            next,
+        });
+    }
+    let text = extract_field_text(entry, &req.query.id.0, req.query.version, &req.query.field)?;
+    let start = usize::try_from(offset).map_err(|_| Error::InvalidRequest)?;
+    if start > text.len() || !text.is_char_boundary(start) {
+        return Err(Error::InvalidRequest);
+    }
+    let rest = text.get(start..).ok_or(Error::InvalidRequest)?;
+    let mut end = rest.len().min(max_bytes as usize);
+    while end > 0 && !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == 0 && !rest.is_empty() {
+        return Err(Error::BudgetTooSmall);
+    }
+    let data = rest.get(..end).ok_or(Error::InvalidRequest)?.to_owned();
+    let next_off = start.checked_add(end).ok_or(Error::InvalidRequest)?;
+    let next = (next_off < text.len())
+        .then(|| u64::try_from(next_off).ok())
+        .flatten()
+        .map(RangeStart::Offset);
+    Ok(RangeResult {
+        scope_id,
+        id: req.query.id.clone(),
+        version: req.query.version,
+        start: offset,
+        data,
+        next,
+    })
+}
+
+fn extract_safe_user_input(entry: &Value) -> Value {
+    json!({
+        "prompt": entry
+            .pointer("/inputConfig/prompt")
+            .or_else(|| entry.get("userPrompt"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "quotes": entry.get("quotes").cloned().unwrap_or(Value::Null),
+    })
 }
 
 fn stream_standard_body(entry: &Value, role: &str, sink: &mut BodyStream) {
@@ -827,5 +1559,117 @@ mod tests {
         let bom_msgs = project(&bom_padded_id);
         assert_eq!(bom_msgs.len(), 1);
         assert_eq!(bom_msgs[0].id, TurnId("turn-2".to_string()));
+    }
+
+    #[test]
+    fn project_turns_keeps_non_text_assistant_turns_and_populates_scalars() {
+        let tool_only = json!({
+            "id": "a-tool",
+            "role": "assistant",
+            "userTurnId": "u-1",
+            "acpTurnId": "acp-9",
+            "startedAtMs": 1000,
+            "endedAtMs": 2500,
+            "permissionWaitMs": 300,
+            "status": "finished",
+            "modelId": "m-fast",
+            "usage": { "inputTokens": 120, "outputTokens": 45 },
+            "fileDiffs": [
+                { "path": "src/lib.rs", "additions": 10, "deletions": 2, "patch": "@@ -1 +1 @@" }
+            ],
+            "items": [
+                { "type": "thought", "text": "checking" },
+                { "type": "tool_call", "id": "tc-1", "title": "Read file", "rawInput": { "p": "a" }, "rawOutput": "ok" },
+                { "type": "permission_request", "id": "perm-1", "status": "pending" },
+                { "type": "proposed_plan", "text": "step 1" }
+            ]
+        });
+        assert!(project(&tool_only).is_empty());
+        let rows = project_turns(&tool_only);
+        assert_eq!(rows.len(), 1);
+        let Some(RowDetail::Turn(detail)) = rows[0].detail.as_ref() else {
+            panic!("expected Turn detail");
+        };
+        assert_eq!(detail.role, "assistant");
+        assert_eq!(detail.user_turn_id.as_deref(), Some("u-1"));
+        assert_eq!(detail.acp_turn_id.as_deref(), Some("acp-9"));
+        assert_eq!(detail.started_at_ms, Some(1000));
+        assert_eq!(detail.ended_at_ms, Some(2500));
+        assert_eq!(detail.permission_wait_ms, Some(300));
+        assert!(detail.finished);
+        assert_eq!(detail.tool_call_count, 1);
+        assert_eq!(detail.thought_count, 1);
+        assert!(detail.has_pending_permission);
+        assert!(detail.has_proposed_plan);
+        assert_eq!(detail.input_tokens, Some(120));
+        assert_eq!(detail.output_tokens, Some(45));
+        assert_eq!(detail.file_diff_count, 1);
+        assert_eq!(detail.file_diff_add, 10);
+        assert_eq!(detail.file_diff_del, 2);
+
+        let blocks = extract_field_text(&tool_only, "a-tool", rows[0].version, &FieldTarget::Blocks)
+            .expect("blocks");
+        assert!(blocks.contains("toolCall") && blocks.contains("thought"));
+        let output = extract_field_text(
+            &tool_only,
+            "a-tool",
+            rows[0].version,
+            &FieldTarget::BlockDetail {
+                item_index: 1,
+                sub_field: BlockSubField::Output,
+            },
+        )
+        .expect("block output");
+        assert_eq!(output, r#""ok""#);
+        let diffs = extract_field_text(&tool_only, "a-tool", rows[0].version, &FieldTarget::FileDiffs)
+            .expect("file diffs");
+        assert!(diffs.contains("src/lib.rs"));
+
+        let facts = summarize_session_facts(
+            &SessionId("s-1".into()),
+            &[
+                json!({
+                    "id": "u-1",
+                    "role": "user",
+                    "items": [{ "type": "text", "text": "go" }]
+                }),
+                tool_only,
+            ],
+            false,
+            Sync::Local,
+            Coverage::Complete,
+            None,
+        );
+        assert_eq!(facts.turn_count, 2);
+        assert_eq!(facts.last_turn_id, Some(TurnId("a-tool".into())));
+        assert_eq!(facts.last_user_turn_id, Some(TurnId("u-1".into())));
+        assert_eq!(facts.active_turn_id, None);
+        assert_eq!(facts.latest_proposed_plan.as_deref(), Some("step 1"));
+        assert_eq!(facts.pending_permission_ids, vec!["perm-1".to_string()]);
+        assert_eq!(facts.edited_file_count, 1);
+    }
+
+    #[test]
+    fn body_chunk_for_range_streams_multibyte_utf8_and_rejects_tiny_budget() {
+        let entry = json!({
+            "id": "u-utf8",
+            "role": "user",
+            "items": [{ "type": "text", "text": "你好世界" }]
+        });
+        let ver = project(&entry)[0].version;
+        assert_eq!(
+            body_chunk_for_range(&entry, "u-utf8", ver, 0, 2),
+            Err(Error::BudgetTooSmall)
+        );
+        let (first, next) = body_chunk_for_range(&entry, "u-utf8", ver, 0, 4).expect("chunk 1");
+        assert_eq!(first, "你");
+        assert_eq!(next, Some(RangeStart::Offset(3)));
+        let (second, next2) = body_chunk_for_range(&entry, "u-utf8", ver, 3, 20).expect("chunk 2");
+        assert_eq!(second, "好世界");
+        assert_eq!(next2, None);
+        assert_eq!(
+            body_chunk_for_range(&entry, "u-utf8", Revision(ver.0.wrapping_add(1)), 0, 20),
+            Err(Error::Stale)
+        );
     }
 }

@@ -30,6 +30,8 @@ pub mod error_codes {
     pub const PAYLOAD_TOO_LARGE: i64 = -32007;
     /// Requested resource (workspace, session, file, endpoint, etc.) was not found.
     pub const NOT_FOUND: i64 = -32008;
+    /// Pending read or wait was explicitly cancelled by the caller.
+    pub const CANCELLED: i64 = -32009;
 }
 
 /// JSON-RPC 2.0 request correlation identifier.

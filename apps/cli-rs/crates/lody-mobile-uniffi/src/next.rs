@@ -45,8 +45,8 @@ impl From<Error> for MobileNextError {
             Error::Unsupported => Self::Unsupported,
             Error::BudgetTooSmall => Self::BudgetTooSmall,
             Error::Busy | Error::CatchingUp => Self::Busy,
-            Error::Stale => Self::Stale,
-            Error::Closed => Self::Closed,
+            Error::Stale | Error::NotFound => Self::Stale,
+            Error::Closed | Error::Cancelled => Self::Closed,
             Error::Gap => Self::Gap,
         }
     }
@@ -149,13 +149,15 @@ pub struct MobileNextPageInfo {
 
 impl From<PageInfo> for MobileNextPageInfo {
     fn from(info: PageInfo) -> Self {
-        let Consistency::Snapshot = info.consistency;
+        match info.consistency {
+            Consistency::Snapshot | Consistency::Live => {}
+        }
         Self {
             before: info.before,
             after: info.after,
             coverage: match info.coverage {
                 Coverage::Complete => MobileNextCoverage::Complete,
-                Coverage::Partial => MobileNextCoverage::Partial,
+                Coverage::Partial | Coverage::Limited => MobileNextCoverage::Partial,
             },
             sync: match info.sync {
                 PageSync::Local => MobileNextSync::Local,
@@ -232,6 +234,11 @@ impl From<RowDetail> for MobileNextDetail {
                 role,
                 turn_id,
                 truncated,
+            },
+            RowDetail::Turn(summary) => Self::Message {
+                role: summary.role,
+                turn_id: summary.user_turn_id,
+                truncated: summary.truncated,
             },
         }
     }
@@ -400,7 +407,7 @@ impl MobileNextClient {
     pub fn notice(&self, frame: Vec<u8>) -> Result<MobileNextNotice, MobileNextError> {
         Ok(match self.locked()?.notice(&frame)? {
             Effect::Duplicate | Effect::Invalidated(false) => MobileNextNotice::Ignored,
-            Effect::Invalidated(true) => MobileNextNotice::Invalidated,
+            Effect::Invalidated(true) | Effect::Closed(_) => MobileNextNotice::Invalidated,
             Effect::Applied { ack, wake } => MobileNextNotice::Applied {
                 watch_id: ack.watch_id.0,
                 ack: encode(&Notice::Ack(ack), CONTROL_BYTES)?,

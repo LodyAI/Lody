@@ -56,6 +56,47 @@ pub fn is_next_host_method(method: &str) -> bool {
 /// `UiClient` methods and notifications.
 pub const METHOD_CLIENT_EXECUTE: &str = "client/execute";
 pub const METHOD_DESKTOP_WORKSPACE_EVENT: &str = "desktop-workspace/event";
+pub const METHOD_WORKSPACE_ATTACH: &str = "workspace/attach";
+pub const METHOD_WORKSPACE_DETACH: &str = "workspace/detach";
+pub const METHOD_VIEW_WATCH: &str = "view/watch";
+pub const METHOD_VIEW_READ: &str = "view/read";
+pub const METHOD_WATCH_CLOSE: &str = "watch/close";
+pub const METHOD_CALL_CANCEL: &str = "call/cancel";
+pub const METHOD_INPUT_SUBMIT: &str = "input/submit";
+pub const METHOD_TURN_STOP: &str = "turn/stop";
+pub const METHOD_VIEW_CHANGED: &str = "view/changed";
+pub const METHOD_VIEW_ACK: &str = "view/ack";
+pub const METHOD_SCOPE_INVALIDATED: &str = "scope/invalidated";
+
+/// Returns `true` when `method` is one of the 11 canonical `UiClient` wire methods.
+pub fn is_canonical_ui_method(method: &str) -> bool {
+    matches!(
+        method,
+        METHOD_WORKSPACE_ATTACH
+            | METHOD_WORKSPACE_DETACH
+            | METHOD_VIEW_WATCH
+            | METHOD_VIEW_READ
+            | METHOD_WATCH_CLOSE
+            | METHOD_CALL_CANCEL
+            | METHOD_INPUT_SUBMIT
+            | METHOD_TURN_STOP
+            | METHOD_VIEW_CHANGED
+            | METHOD_VIEW_ACK
+            | METHOD_SCOPE_INVALIDATED
+    )
+}
+
+/// Returns `true` when `method` uses the reserved control lane on a `UiClient` connection.
+pub fn is_canonical_ui_control_method(method: &str) -> bool {
+    matches!(
+        method,
+        METHOD_WORKSPACE_DETACH
+            | METHOD_WATCH_CLOSE
+            | METHOD_CALL_CANCEL
+            | METHOD_TURN_STOP
+            | METHOD_VIEW_ACK
+    )
+}
 
 /// `AgentRunner` methods.
 pub const METHOD_MACHINE_RPC: &str = "machine/rpc";
@@ -420,6 +461,94 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "DesktopWorkspaceEventDto",
         result_type: None,
         summary: "Server->UiClient push for an observation or E2EE status change.",
+    },
+    MethodDescriptor {
+        method: METHOD_WORKSPACE_ATTACH,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "WorkspaceAttachParams",
+        result_type: Some("WorkspaceAttachResult"),
+        summary: "Attach a UiClient connection to an authorized workspace scope.",
+    },
+    MethodDescriptor {
+        method: METHOD_WORKSPACE_DETACH,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "WorkspaceDetachParams",
+        result_type: Some("WorkspaceDetachResult"),
+        summary: "Detach a single workspace scope without affecting other attachments.",
+    },
+    MethodDescriptor {
+        method: METHOD_VIEW_WATCH,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "Watch",
+        result_type: Some("Snapshot"),
+        summary: "Open or replace a bounded view subscription at one read cut.",
+    },
+    MethodDescriptor {
+        method: METHOD_VIEW_READ,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "Read",
+        result_type: Some("Snapshot | RefreshResult | RangeResult | Receipt | TurnOrderResult | SessionFactsResult"),
+        summary: "Perform a bounded page, range, refresh, or point read without subscribing.",
+    },
+    MethodDescriptor {
+        method: METHOD_WATCH_CLOSE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "WatchCloseParams",
+        result_type: Some("WatchCloseResult"),
+        summary: "Release a single view watch on this connection.",
+    },
+    MethodDescriptor {
+        method: METHOD_CALL_CANCEL,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "CallCancelParams",
+        result_type: Some("CallCancelResult"),
+        summary: "Request cancellation of a pending view/read on this connection.",
+    },
+    MethodDescriptor {
+        method: METHOD_INPUT_SUBMIT,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "Submit",
+        result_type: Some("ScopedResult<InputKey, Receipt>"),
+        summary: "Submit frozen user input under its business identity.",
+    },
+    MethodDescriptor {
+        method: METHOD_TURN_STOP,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "StopTurn",
+        result_type: Some("ScopedResult<StopTurn, StopOutcome>"),
+        summary: "Request cancellation of the observed active turn.",
+    },
+    MethodDescriptor {
+        method: METHOD_VIEW_CHANGED,
+        direction: MethodDirection::ServerToClientNotification,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "Changed",
+        result_type: None,
+        summary: "Server->UiClient delta, dirty invalidation, or watch termination notice.",
+    },
+    MethodDescriptor {
+        method: METHOD_VIEW_ACK,
+        direction: MethodDirection::ClientToServerNotification,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "Ack",
+        result_type: None,
+        summary: "UiClient->Server cumulative acknowledgement of applied view deltas.",
+    },
+    MethodDescriptor {
+        method: METHOD_SCOPE_INVALIDATED,
+        direction: MethodDirection::ServerToClientNotification,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "Invalidation",
+        result_type: None,
+        summary: "Server->UiClient priority control notice clearing an invalidated scope.",
     },
 ];
 

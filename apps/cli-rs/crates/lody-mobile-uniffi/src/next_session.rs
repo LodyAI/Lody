@@ -552,6 +552,9 @@ impl MobileNextSession {
                     consistency: Consistency::Snapshot,
                     coverage: Coverage::Complete,
                     sync: PageSync::Local,
+                    coverage_reason: None,
+                    anchor: None,
+                    sync_detail: None,
                 },
             },
         };

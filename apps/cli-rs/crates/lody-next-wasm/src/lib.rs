@@ -16,12 +16,15 @@
 //! Browser Wasm bridge over `lody-client-sdk` for the experimental T1 path.
 
 use lody_app_protocol::next::{
-    Call, Capabilities, ClientRole, Error, MESSAGE_BYTES, Notice, Page, PageInfo, Revision,
-    ScopeId, encode,
+    CONTROL_BYTES, Call, Capabilities, ClientRole, Error, MESSAGE_BYTES, Notice, Page, PageInfo,
+    Revision, ScopeId, decode, encode,
 };
-use lody_client_sdk::transport::{DisconnectReason, Phase, Transport};
+use lody_client_sdk::transport::{
+    DisconnectReason, NetworkHint, Phase, Transport, TransportState, TransportSubscription,
+};
 use lody_client_sdk::window::{Completion, Delivery, Effect, WindowClient};
-use serde::Serialize;
+use lody_client_sdk::{DraftAction, Retention};
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
 
 #[derive(Serialize)]
@@ -57,6 +60,8 @@ struct NoticeOutcome<'a> {
     refresh: Option<Call>,
     #[serde(skip_serializing_if = "Option::is_none")]
     invalidated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed: Option<bool>,
 }
 
 impl NoticeOutcome<'_> {
@@ -68,7 +73,48 @@ impl NoticeOutcome<'_> {
             ack: None,
             refresh: None,
             invalidated: None,
+            closed: None,
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum RetentionInput {
+    LocalFolder,
+    LocalCloud {
+        confirmed_ms: u64,
+        expires_ms: u64,
+    },
+    RemoteOrUnverified,
+}
+
+impl From<RetentionInput> for Retention {
+    fn from(value: RetentionInput) -> Self {
+        match value {
+            RetentionInput::LocalFolder => Self::LocalFolder,
+            RetentionInput::LocalCloud {
+                confirmed_ms,
+                expires_ms,
+            } => Self::LocalCloud {
+                confirmed_ms,
+                expires_ms,
+            },
+            RetentionInput::RemoteOrUnverified => Self::RemoteOrUnverified,
+        }
+    }
+}
+
+fn draft_action_name(action: DraftAction) -> &'static str {
+    match action {
+        DraftAction::Keep => "keep",
+        DraftAction::Mask => "mask",
+        DraftAction::Clear => "clear",
     }
 }
 
@@ -99,6 +145,38 @@ impl Client {
         encode_json(&self.0.stop(json.as_bytes())?)
     }
 
+    fn watch_close(&mut self, watch_id: u32) -> Result<String, Error> {
+        encode_json(&self.0.close_call(watch_id)?)
+    }
+
+    fn call_cancel(&mut self, id: u32) -> Result<String, Error> {
+        encode_json(&self.0.cancel_call(id)?)
+    }
+
+    fn read_range(&mut self, json: &str) -> Result<String, Error> {
+        encode_json(&self.0.read_range(json.as_bytes())?)
+    }
+
+    fn receive_range(&mut self, json: &str) -> Result<String, Error> {
+        encode_json(&self.0.receive_range(None, json.as_bytes())?)
+    }
+
+    fn receive_refresh(&mut self, json: &str) -> Result<String, Error> {
+        match self.0.receive_refresh(None, json.as_bytes())? {
+            Some(page) => encode_json(&page),
+            None => Ok("null".to_string()),
+        }
+    }
+
+    fn disconnect(&mut self, retention_json: &str) -> Result<&'static str, Error> {
+        let retention: RetentionInput = decode(retention_json.as_bytes(), CONTROL_BYTES)?;
+        Ok(draft_action_name(self.0.disconnect(retention.into())))
+    }
+
+    fn check_retention(&mut self, now_ms: u64) -> &'static str {
+        draft_action_name(self.0.expire(now_ms))
+    }
+
     fn finish(&mut self, id: u32, json: &str) -> Result<String, Error> {
         match self.0.finish(id, json.as_bytes())? {
             Completion::Receipt(receipt) => encode_json(&receipt),
@@ -118,6 +196,12 @@ impl Client {
                 Effect::Duplicate => None,
                 Effect::Invalidated(matched) => {
                     outcome.invalidated = Some(matched);
+                    None
+                }
+                Effect::Closed(id) => {
+                    watch_id = Some(id.0);
+                    outcome.watch_id = Some(id.0);
+                    outcome.closed = Some(true);
                     None
                 }
                 Effect::Refresh { watch_id: id, call } => {
@@ -183,18 +267,7 @@ fn encode_json(value: &impl Serialize) -> Result<String, Error> {
 }
 
 fn error_code(err: Error) -> &'static str {
-    match err {
-        Error::Unauthorized => "unauthorized",
-        Error::Unconfirmed => "unconfirmed",
-        Error::InvalidRequest => "invalidRequest",
-        Error::Unsupported => "unsupported",
-        Error::BudgetTooSmall => "budgetTooSmall",
-        Error::Busy => "busy",
-        Error::CatchingUp => "catchingUp",
-        Error::Stale => "stale",
-        Error::Closed => "closed",
-        Error::Gap => "gap",
-    }
+    err.wire_code()
 }
 
 fn to_js(err: Error) -> JsValue {
@@ -247,6 +320,37 @@ impl NextClient {
         self.0.stop(json).map_err(to_js)
     }
 
+    pub fn watch_close(&mut self, watch_id: u32) -> Result<String, JsValue> {
+        self.0.watch_close(watch_id).map_err(to_js)
+    }
+
+    pub fn call_cancel(&mut self, id: u32) -> Result<String, JsValue> {
+        self.0.call_cancel(id).map_err(to_js)
+    }
+
+    pub fn read_range(&mut self, json: &str) -> Result<String, JsValue> {
+        self.0.read_range(json).map_err(to_js)
+    }
+
+    pub fn receive_range(&mut self, json: &str) -> Result<String, JsValue> {
+        self.0.receive_range(json).map_err(to_js)
+    }
+
+    pub fn receive_refresh(&mut self, json: &str) -> Result<String, JsValue> {
+        self.0.receive_refresh(json).map_err(to_js)
+    }
+
+    pub fn disconnect(&mut self, retention_json: &str) -> Result<String, JsValue> {
+        self.0
+            .disconnect(retention_json)
+            .map(str::to_string)
+            .map_err(to_js)
+    }
+
+    pub fn check_retention(&mut self, now_ms: u64) -> String {
+        self.0.check_retention(now_ms).to_string()
+    }
+
     pub fn finish(&mut self, id: u32, json: &str) -> Result<String, JsValue> {
         self.0.finish(id, json).map_err(to_js)
     }
@@ -269,10 +373,12 @@ impl NextClient {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct TransportSnapshot {
     generation: u32,
     phase: &'static str,
     reason: Option<&'static str>,
+    network_hint: &'static str,
 }
 
 fn phase_name(phase: Phase) -> &'static str {
@@ -291,12 +397,63 @@ fn reason_name(reason: DisconnectReason) -> &'static str {
     }
 }
 
+fn network_hint_name(hint: NetworkHint) -> &'static str {
+    match hint {
+        NetworkHint::Online => "online",
+        NetworkHint::Offline => "offline",
+        NetworkHint::Unknown => "unknown",
+    }
+}
+
+fn parse_network_hint(hint: &str) -> Result<NetworkHint, Error> {
+    match hint {
+        "online" => Ok(NetworkHint::Online),
+        "offline" => Ok(NetworkHint::Offline),
+        "unknown" => Ok(NetworkHint::Unknown),
+        _ => Err(Error::InvalidRequest),
+    }
+}
+
 fn parse_reason(reason: &str) -> Result<DisconnectReason, Error> {
     match reason {
         "lost" => Ok(DisconnectReason::Lost),
         "revoked" => Ok(DisconnectReason::Revoked),
         "failed" => Ok(DisconnectReason::Failed),
         _ => Err(Error::InvalidRequest),
+    }
+}
+
+fn snapshot_json(state: TransportState) -> Result<String, Error> {
+    encode_json(&TransportSnapshot {
+        generation: state.generation,
+        phase: phase_name(state.phase),
+        reason: state.reason.map(reason_name),
+        network_hint: network_hint_name(state.network_hint),
+    })
+}
+
+#[wasm_bindgen]
+extern "C" {
+    pub type TransportCallback;
+
+    #[wasm_bindgen(catch, method, js_name = call)]
+    fn invoke(
+        this: &TransportCallback,
+        this_arg: &JsValue,
+        state_json: &str,
+    ) -> Result<JsValue, JsValue>;
+}
+
+/// Idempotent unsubscribe handle returned by `NextTransport.watch`.
+#[wasm_bindgen]
+pub struct NextTransportWatch(Option<TransportSubscription>);
+
+#[wasm_bindgen]
+impl NextTransportWatch {
+    pub fn close(&mut self) {
+        if let Some(mut sub) = self.0.take() {
+            sub.close();
+        }
     }
 }
 
@@ -318,13 +475,27 @@ impl NextTransport {
     }
 
     pub fn state(&self) -> Result<String, JsValue> {
-        let state = self.0.state();
-        encode_json(&TransportSnapshot {
-            generation: state.generation,
-            phase: phase_name(state.phase),
-            reason: state.reason.map(reason_name),
-        })
-        .map_err(to_js)
+        snapshot_json(self.0.state()).map_err(to_js)
+    }
+
+    pub fn set_network_hint(&mut self, hint: &str) -> Result<bool, JsValue> {
+        let hint = parse_network_hint(hint).map_err(to_js)?;
+        Ok(self.0.set_network_hint(hint))
+    }
+
+    pub fn watch(&mut self, callback: TransportCallback) -> NextTransportWatch {
+        #[cfg(target_arch = "wasm32")]
+        let sub = self.0.watch(move |state| {
+            if let Ok(json) = snapshot_json(state) {
+                drop(callback.invoke(&JsValue::UNDEFINED, &json));
+            }
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let sub = {
+            drop(callback);
+            self.0.watch(|_| {})
+        };
+        NextTransportWatch(Some(sub))
     }
 
     pub fn reconnect(&mut self) -> Option<u32> {
@@ -383,6 +554,7 @@ mod tests {
                 bytes: 1_024,
                 replace: false,
             }),
+            replace: None,
         })
         .unwrap()
     }
@@ -402,6 +574,9 @@ mod tests {
                 consistency: Consistency::Snapshot,
                 coverage: Coverage::Complete,
                 sync: Sync::Local,
+                coverage_reason: None,
+                anchor: None,
+                sync_detail: None,
             },
         }
     }
@@ -794,6 +969,7 @@ mod tests {
             query: query("s1"),
             window: Window::tail(24, 32_768),
             push,
+            replace: None,
         })
         .unwrap();
         let call: Call = serde_json::from_str(&client.watch(&watch).unwrap()).unwrap();
@@ -836,20 +1012,23 @@ mod tests {
     #[test]
     fn transport_serializes_state_coalesces_reconnect_and_rejects_bad_reason() {
         let mut transport = Transport::new();
-        let initial = encode_json(&TransportSnapshot {
-            generation: transport.state().generation,
-            phase: phase_name(transport.state().phase),
-            reason: transport.state().reason.map(reason_name),
-        })
-        .unwrap();
+        let initial = snapshot_json(transport.state()).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&initial).unwrap(),
-            serde_json::json!({"generation": 0, "phase": "disconnected", "reason": null})
+            serde_json::json!({
+                "generation": 0,
+                "phase": "disconnected",
+                "reason": null,
+                "networkHint": "unknown"
+            })
         );
         assert!(!transport.disconnect(0, parse_reason("lost").unwrap()));
         for bad in ["", "Lost", " lost", "other"] {
             assert_eq!(parse_reason(bad), Err(Error::InvalidRequest));
+            assert_eq!(parse_network_hint(bad), Err(Error::InvalidRequest));
         }
+        assert!(transport.set_network_hint(parse_network_hint("online").unwrap()));
+        assert!(!transport.set_network_hint(NetworkHint::Online));
 
         let g1 = transport.reconnect().unwrap();
         assert_eq!(transport.reconnect(), None);
@@ -863,16 +1042,104 @@ mod tests {
         assert_ne!(g1, g2);
         assert!(!transport.disconnect(g1, DisconnectReason::Revoked));
         assert!(transport.is_current(g2));
-        let encoded = encode_json(&TransportSnapshot {
-            generation: transport.state().generation,
-            phase: phase_name(transport.state().phase),
-            reason: transport.state().reason.map(reason_name),
-        })
-        .unwrap();
+        let encoded = snapshot_json(transport.state()).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&encoded).unwrap(),
-            serde_json::json!({"generation": g2, "phase": "connecting", "reason": null})
+            serde_json::json!({
+                "generation": g2,
+                "phase": "connecting",
+                "reason": null,
+                "networkHint": "online"
+            })
         );
         assert_eq!(error_code(Error::CatchingUp), "catchingUp");
+        assert_eq!(error_code(Error::Cancelled), "cancelled");
+        assert_eq!(error_code(Error::NotFound), "notFound");
+    }
+
+    #[test]
+    fn wasm_client_handles_control_range_refresh_closed_and_retention() {
+        let mut client = Client::new(SCOPE, CAPS);
+        let call: Call = serde_json::from_str(&client.watch(&watch_json("s1")).unwrap()).unwrap();
+        let push = Some(Push {
+            frames: 2,
+            bytes: 1_024,
+            replace: false,
+        });
+        client
+            .receive(&snapshot_reply(call.id, SCOPE, push, 1, "one"))
+            .unwrap();
+
+        let dirty = serde_json::to_string(&Notice::Changed(Changed {
+            watch_id: WatchId(call.id),
+            seq: 1,
+            change: Change::Dirty,
+        }))
+        .unwrap();
+        let outcome: serde_json::Value =
+            serde_json::from_str(&client.notice(&dirty).unwrap()).unwrap();
+        let refresh: Call = serde_json::from_value(outcome["refresh"].clone()).unwrap();
+        let unchanged = serde_json::json!({
+            "id": refresh.id,
+            "result": { "state": "unchanged", "scopeId": SCOPE, "revision": 1 }
+        })
+        .to_string();
+        assert_eq!(client.receive_refresh(&unchanged).unwrap(), "null");
+
+        let range_req = serde_json::json!({
+            "query": {
+                "workspaceId": "lw_test",
+                "sessionId": "s1",
+                "id": "m1",
+                "version": 1,
+                "field": { "kind": "body" }
+            },
+            "range": { "start": { "offset": 0 }, "bytes": 128 }
+        })
+        .to_string();
+        let range_call: Call =
+            serde_json::from_str(&client.read_range(&range_req).unwrap()).unwrap();
+        let cancel: Call =
+            serde_json::from_str(&client.call_cancel(range_call.id).unwrap()).unwrap();
+        assert!(matches!(cancel.request, Request::CallCancel(_)));
+        let range_reply = serde_json::json!({
+            "id": range_call.id,
+            "result": {
+                "scopeId": SCOPE,
+                "id": "m1",
+                "version": 1,
+                "start": 0,
+                "data": "one",
+                "next": null
+            }
+        })
+        .to_string();
+        let range_res: serde_json::Value =
+            serde_json::from_str(&client.receive_range(&range_reply).unwrap()).unwrap();
+        assert_eq!(range_res["data"], "one");
+
+        let closed = serde_json::to_string(&Notice::Changed(Changed {
+            watch_id: WatchId(call.id),
+            seq: 2,
+            change: Change::Closed,
+        }))
+        .unwrap();
+        let closed_outcome: serde_json::Value =
+            serde_json::from_str(&client.notice(&closed).unwrap()).unwrap();
+        assert_eq!(closed_outcome["watchId"], call.id);
+        assert_eq!(closed_outcome["closed"], true);
+
+        let w2: Call = serde_json::from_str(&client.watch(&watch_json("s2")).unwrap()).unwrap();
+        let close_call: Call = serde_json::from_str(&client.watch_close(w2.id).unwrap()).unwrap();
+        assert!(matches!(close_call.request, Request::WatchClose(_)));
+
+        assert_eq!(
+            client
+                .disconnect(r#"{"kind":"localCloud","confirmedMs":10,"expiresMs":500000}"#)
+                .unwrap(),
+            "keep"
+        );
+        assert_eq!(client.check_retention(300_009), "keep");
+        assert_eq!(client.check_retention(300_010), "mask");
     }
 }

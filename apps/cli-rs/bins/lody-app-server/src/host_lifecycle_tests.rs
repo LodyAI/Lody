@@ -37,7 +37,9 @@ pub(crate) async fn server(dir: &tempfile::TempDir) -> Arc<AppServerState> {
         })
         .unwrap(),
     );
-    build_assembled_server_state(config).await.unwrap()
+    Box::pin(build_assembled_server_state(config))
+        .await
+        .unwrap()
 }
 
 pub(crate) struct Peer {

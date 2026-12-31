@@ -103,14 +103,15 @@ impl Drop for SlotGuard {
     }
 }
 
+pub(super) enum RefreshReply {
+    Legacy(oneshot::Sender<Result<Reply<Snapshot>, Error>>),
+    Canonical(oneshot::Sender<Result<(RefreshResult, oneshot::Sender<()>), Error>>),
+}
+
 pub(super) enum Control {
     Ready,
     Ack(Ack),
-    Refresh(
-        u32,
-        Refresh,
-        oneshot::Sender<Result<Reply<Snapshot>, Error>>,
-    ),
+    Refresh(u32, Refresh, RefreshReply),
 }
 
 impl Host {
@@ -120,8 +121,18 @@ impl Host {
 
     pub(super) async fn refresh(&self, id: u32, req: Refresh) -> Result<Value, Error> {
         let (tx, rx) = oneshot::channel();
-        self.control(req.watch_id, Control::Refresh(id, req, tx))?;
+        self.control(req.watch_id, Control::Refresh(id, req, RefreshReply::Legacy(tx)))?;
         wire(rx.await.map_err(|_| Error::Closed)??)
+    }
+
+    pub(super) async fn refresh_canonical(
+        &self,
+        id: u32,
+        req: Refresh,
+    ) -> Result<(RefreshResult, oneshot::Sender<()>), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.control(req.watch_id, Control::Refresh(id, req, RefreshReply::Canonical(tx)))?;
+        rx.await.map_err(|_| Error::Closed)?
     }
 
     pub(super) async fn start(
@@ -129,16 +140,44 @@ impl Host {
         id: WatchId,
         request: Watch,
     ) -> Result<Value, Error> {
+        let (snapshot, _) = self.start_inner(id, request, false, None).await?;
+        wire(Reply { id: id.0, result: snapshot })
+    }
+
+    pub(super) async fn start_canonical(
+        self: &Arc<Self>,
+        id: WatchId,
+        request: Watch,
+        open_cancel: CancellationToken,
+    ) -> Result<(Snapshot, oneshot::Sender<()>), Error> {
+        let (snapshot, start_tx) = self.start_inner(id, request, true, Some(open_cancel)).await?;
+        Ok((snapshot, start_tx.ok_or(Error::Closed)?))
+    }
+
+    async fn start_inner(
+        self: &Arc<Self>,
+        id: WatchId,
+        request: Watch,
+        canonical: bool,
+        open_cancel: Option<CancellationToken>,
+    ) -> Result<(Snapshot, Option<oneshot::Sender<()>>), Error> {
         request.validate(CAPS)?;
-        // Scrolled pages are one-shot reads. Only the live edge consumes push credit.
-        if request.window.at != Position::Tail || request.push.is_some_and(|p| p.frames != 1) {
+        if !canonical && (request.window.at != Position::Tail || request.push.is_some_and(|p| p.frames != 1)) {
             return Err(Error::InvalidRequest);
         }
         if self.check(&request.query) != Access::Allowed(self.scope) {
             return Err(Error::Unauthorized);
         }
-        // Reserve the watch slot before awaiting storage registration or capture
-        // so concurrent calls cannot bypass the per-connection watch limit.
+        let check_open = || {
+            if self.cancel.is_cancelled()
+                || open_cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+            {
+                Err(Error::Closed)
+            } else {
+                Ok(())
+            }
+        };
+        check_open()?;
         let cancel = self.cancel.child_token();
         let instance = Arc::new(());
         let (commands, rx) = mpsc::channel(4);
@@ -149,9 +188,7 @@ impl Host {
         };
         {
             let mut watches = self.watches.lock();
-            if cancel.is_cancelled() {
-                return Err(Error::Closed);
-            }
+            check_open()?;
             if watches.contains_key(&id.0) {
                 return Err(Error::InvalidRequest);
             }
@@ -200,16 +237,23 @@ impl Host {
         let source = self
             .capture_with_backend(&request.query, &request.window, history_backend_kind)
             .await?;
-        if cancel.is_cancelled() || self.cancel.is_cancelled() {
-            return Err(Error::Closed);
-        }
+        check_open()?;
         check_watch_access(self, &request.query, history_backend_kind)?;
         let (observation, reply) =
             lody_app_service::open(self.as_ref(), &source, CAPS, id, request.clone())?;
-        let result = wire(reply)?;
-        if cancel.is_cancelled() || self.cancel.is_cancelled() {
-            return Err(Error::Closed);
+        check_open()?;
+        if canonical
+            && let Some(old_id) = request.replace
+            && old_id != id
+        {
+            self.watches.lock().remove(&old_id.0);
         }
+        let (start_tx, start_rx) = if canonical {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let host = Arc::clone(self);
         drop(tokio::spawn(async move {
             let _slot = slot;
@@ -220,29 +264,36 @@ impl Host {
                 observation,
                 source,
                 commands: rx,
+                canonical,
             };
             let outcome = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                result = task.run(revision, events) => result,
+                result = task.run(revision, events, start_rx) => result,
             };
             // A dropped source belongs to this view, not the entire connection.
             if let Err(e) = outcome
                 && !cancel.is_cancelled()
             {
                 lody_telemetry::tracing::warn!(reason = ?e, watch = id.0, "Desktop Next observation ended");
-                (host.sink)(lody_client::desktop_workspace::DesktopEvent {
-                    channel: lody_client::desktop_workspace::DesktopChannel::Next,
-                    payload: json!({
-                        "workspaceId": host.owner.ws,
-                        "scopeId": host.scope,
-                        "watchId": id,
-                        "error": e,
-                    }),
-                });
+                if canonical {
+                    if let Ok(closed) = task.observation.terminate() {
+                        host.notify_canonical(Notice::Changed(closed));
+                    }
+                } else {
+                    (host.sink)(lody_client::desktop_workspace::DesktopEvent {
+                        channel: lody_client::desktop_workspace::DesktopChannel::Next,
+                        payload: json!({
+                            "workspaceId": host.owner.ws,
+                            "scopeId": host.scope,
+                            "watchId": id,
+                            "error": e,
+                        }),
+                    });
+                }
             }
         }));
-        Ok(result)
+        Ok((reply.result, start_tx))
     }
 }
 
@@ -253,6 +304,7 @@ struct Task<'a> {
     observation: Observation<Source>,
     source: Source,
     commands: mpsc::Receiver<Control>,
+    canonical: bool,
 }
 
 /// Tracks the last checked Meta revision and coalesces one deferred refresh
@@ -336,24 +388,50 @@ impl Task<'_> {
         Ok(meta_rev)
     }
 
+    async fn reload_refresh<T>(
+        &mut self,
+        meta: &mut MetaGate,
+        op: impl FnOnce(&mut Observation<Source>) -> Result<T, RefreshError>,
+    ) -> Option<Result<T, Error>> {
+        if self.host.cancel.is_cancelled() {
+            return None;
+        }
+        let res = match self.reload().await {
+            Ok(_) if self.host.cancel.is_cancelled() => Err(Error::Closed),
+            Ok(meta_rev) => op(&mut self.observation).inspect(|_| meta.reset(meta_rev)).map_err(|e| match e {
+                RefreshError::Failed(e) => e,
+                RefreshError::Invalidated(_) => Error::Unauthorized,
+            }),
+            Err(e) => Err(e),
+        };
+        (!self.host.cancel.is_cancelled()).then_some(res)
+    }
+
     async fn run(
         &mut self,
         revision: u64,
         mut events: Option<watch::Receiver<()>>,
+        start_rx: Option<oneshot::Receiver<()>>,
     ) -> Result<(), Error> {
-        // Ready arrives after the peer has consumed the initial/refresh reply.
-        // A patch unlocks only after the SDK applies and acknowledges it.
-        let mut ready = false;
+        let mut ready = if let Some(rx) = start_rx {
+            if rx.await.is_err() {
+                return Ok(());
+            }
+            true
+        } else {
+            false
+        };
         let mut meta = MetaGate::new(revision);
         let mut verify = tokio::time::interval(Duration::from_secs(5));
         verify.reset();
         verify.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let target = match &self.request.query {
             Query::Session { session_id, .. } | Query::History { session_id, .. } => {
-                Some(session_id.0.as_str())
+                Some(session_id.0.clone())
             }
             Query::Sessions { .. } | Query::Badge { .. } => None,
         };
+        let target_ref = target.as_deref();
         loop {
             let refresh_view = tokio::select! {
                 biased;
@@ -370,36 +448,29 @@ impl Task<'_> {
                         ready = true;
                         meta.flush()
                     }
-                    Some(Control::Refresh(id, req, reply)) => {
-                        if self.host.cancel.is_cancelled() {
-                            drop(reply.send(Err(Error::Closed)));
-                            return Ok(());
+                    Some(Control::Refresh(id, req, reply)) => match reply {
+                        RefreshReply::Legacy(tx) => {
+                            let Some(res) = self.reload_refresh(&mut meta, |o| o.refresh(self.host, id, req)).await else {
+                                drop(tx.send(Err(Error::Closed)));
+                                return Ok(());
+                            };
+                            let err = res.as_ref().err().copied();
+                            if !refresh_outcome(tx.send(res).is_err(), err)? { return Ok(()); }
+                            ready = false;
+                            false
                         }
-                        let result = match self.reload().await {
-                            Ok(_) if self.host.cancel.is_cancelled() => Err(Error::Closed),
-                            Ok(meta_rev) => self
-                                .observation
-                                .refresh(self.host, id, req)
-                                .inspect(|_| meta.reset(meta_rev))
-                                .map_err(|e| match e {
-                                    RefreshError::Failed(e) => e,
-                                    RefreshError::Invalidated(_) => Error::Unauthorized,
-                                }),
-                            Err(e) => Err(e),
-                        };
-                        if self.host.cancel.is_cancelled() {
-                            drop(reply.send(Err(Error::Closed)));
-                            return Ok(());
+                        RefreshReply::Canonical(tx) => {
+                            let (gate_tx, gate_rx) = oneshot::channel();
+                            let Some(res) = self.reload_refresh(&mut meta, |o| o.refresh_result(self.host, id, req).map(|r| (r.result, gate_tx))).await else {
+                                drop(tx.send(Err(Error::Closed)));
+                                return Ok(());
+                            };
+                            let err = res.as_ref().err().copied();
+                            if !refresh_outcome(tx.send(res).is_err(), err)? || gate_rx.await.is_err() { return Ok(()); }
+                            ready = true;
+                            meta.flush()
                         }
-                        let err = result.as_ref().err().copied();
-                        let keep_going = refresh_outcome(reply.send(result).is_err(), err)?;
-                        if !keep_going {
-                            return Ok(());
-                        }
-                        // Require a fresh Ready after the peer consumes the refresh reply.
-                        ready = false;
-                        false
-                    }
+                    },
                 },
                 _ = verify.tick() => {
                     self.ensure_access()?;
@@ -417,7 +488,7 @@ impl Task<'_> {
                         |since| {
                             self.host
                                 .meta
-                                .session_changed_since(since, target)
+                                .session_changed_since(since, target_ref)
                                 .map_err(port)
                         },
                     )
@@ -451,8 +522,12 @@ impl Task<'_> {
                 if self.host.cancel.is_cancelled() {
                     return Ok(());
                 }
-                self.host.notify(notice);
-                ready = false;
+                if self.canonical {
+                    self.host.notify_canonical(notice);
+                } else {
+                    self.host.notify(notice);
+                    ready = false;
+                }
             }
         }
     }
@@ -749,6 +824,7 @@ mod tests {
                 bytes: MESSAGE_BYTES,
                 replace: true,
             }),
+            replace: None,
         };
         let (mut obs, reply) =
             lody_app_service::open(&auth, &source, CAPS, WatchId(5), watch).expect("open badge");
@@ -772,22 +848,27 @@ mod tests {
         obs.changed();
         assert_eq!(obs.poll(&auth), Ok(None));
 
-        // Changed counts with a newer revision emit a single Replace frame.
+        // Changed counts with a newer revision emit a single ReplaceRow frame.
         source.replace(crate::next::source::badge_source_for_test(11, 0, 3));
         obs.changed();
         let Some(Notice::Changed(changed)) = obs.poll(&auth).expect("poll replace") else {
-            panic!("expected Change::Replace notice");
+            panic!("expected Change::ReplaceRow notice");
         };
         assert_eq!(changed.watch_id, WatchId(5));
         assert_eq!(changed.seq, 1);
-        let Change::Replace { base, page } = changed.change else {
-            panic!("expected Replace");
+        let Change::ReplaceRow {
+            base,
+            revision,
+            item,
+            ..
+        } = changed.change
+        else {
+            panic!("expected ReplaceRow");
         };
         assert_eq!(base, Revision(10));
-        assert_eq!(page.revision, Revision(11));
-        assert_eq!(page.items.len(), 1);
+        assert_eq!(revision, Revision(11));
         assert_eq!(
-            page.items[0].detail,
+            item.detail,
             Some(RowDetail::Badge {
                 unread: 0,
                 waiting: 3

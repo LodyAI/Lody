@@ -7,6 +7,7 @@ pub(super) mod cloud_projection;
 use super::{Host, Owner, list, message, port};
 use lody_app_protocol::next::*;
 use lody_app_service::{Access, Authority, IndexedMessage, LocalHistory, LocalRead, LocalWindow};
+use lody_mobile_projection::next_message::{around_anchor_status, project_turns};
 use lody_client::desktop_workspace::{
     MAX_NEXT_LORO_WINDOW_ROWS, NextLoroHistoryRequest, NextLoroHistoryWindow, NextMeta,
     NextRoostPage,
@@ -59,7 +60,7 @@ const MAX_CHILD_CURSORS: usize = 64;
 const MAX_LORO_BODY_HINTS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Anchor {
+pub(super) enum Anchor {
     List(String),
     History { key: String, include_sibling: bool },
     Loro(u64),
@@ -129,7 +130,9 @@ impl Cursors {
     }
     fn seek(&self, query: &Query, at: &Position) -> Result<Option<(u64, Anchor)>, Error> {
         let (token, older) = match at {
-            Position::Tail | Position::Anchor(_) => return Ok(None),
+            Position::Head | Position::Tail | Position::Anchor(_) | Position::Around(_) => {
+                return Ok(None);
+            }
             Position::Before(s) => (s, true),
             Position::After(s) => (s, false),
         };
@@ -545,19 +548,19 @@ impl ListIndex {
     }
 }
 
-struct Row {
+pub(super) struct Row {
     message: Message,
     before: Option<Anchor>,
-    after: Option<Anchor>,
+    pub(super) after: Option<Anchor>,
     loro_idx: Option<u64>,
 }
 
 pub(super) struct Frame {
-    revision: u64,
-    rows: Vec<Row>,
-    partial: bool,
+    pub(super) revision: u64,
+    pub(super) rows: Vec<Row>,
+    pub(super) partial: bool,
     // Raw candidates can all be invisible. Still expose a progressing seek.
-    continuation: Option<Anchor>,
+    pub(super) continuation: Option<Anchor>,
 }
 
 /// One frame slot per watch. An asynchronous read fills it before each
@@ -608,6 +611,10 @@ impl LocalWindow for Source {
             });
             token
         };
+        let anchor = matches!(&read.window.at, Position::Around(_)).then(|| {
+            let hit = matches!(&read.window.at, Position::Around(t) if rows.iter().any(|r| &r.message.id == t));
+            around_anchor_status(hit, partial)
+        });
         let mut info = PageInfo {
             before: None,
             after: None,
@@ -618,6 +625,9 @@ impl LocalWindow for Source {
                 Coverage::Complete
             },
             sync: Sync::Local,
+            coverage_reason: None,
+            anchor,
+            sync_detail: None,
         };
         if let Some(anchor) = continuation {
             if read.reverse() {
@@ -708,7 +718,7 @@ impl Host {
             Access::Unconfirmed => return Err(Error::Unconfirmed),
         }
         let seek = self.cursors.lock().seek(query, &window.at)?;
-        let reverse = !matches!(window.at, Position::After(_));
+        let reverse = !matches!(window.at, Position::Head | Position::After(_));
         let limit = usize::from(window.rows);
         let frame = match query {
             Query::Badge { .. } => {
@@ -726,7 +736,7 @@ impl Host {
                 .map_err(|_| Error::Busy)??
             }
             Query::Session { session_id, .. } => {
-                if matches!(window.at, Position::Anchor(_)) {
+                if window.at != Position::Tail {
                     return Err(Error::InvalidRequest);
                 }
                 let (revision, meta) = self.view_session_header(session_id)?;
@@ -761,8 +771,9 @@ impl Host {
             Query::History {
                 workspace_id,
                 session_id,
-                ..
+                projection,
             } => {
+                let projection = *projection;
                 read_history_with_backend_guard(
                     expected_backend,
                     || {
@@ -775,17 +786,26 @@ impl Host {
                                 if matches!(window.at, Position::Anchor(_)) {
                                     return Err(Error::InvalidRequest);
                                 }
-                                fetch_loro_history_frame(reverse, seek.as_ref(), limit, |req| {
-                                    self.window.next_loro_history_window(
-                                        workspace_id,
-                                        session_id,
-                                        req,
-                                    )
-                                })
+                                if matches!(window.at, Position::Around(_)) {
+                                    return Ok(empty_around_frame(true));
+                                }
+                                fetch_loro_history_frame_with(
+                                    reverse,
+                                    seek.as_ref(),
+                                    limit,
+                                    projection,
+                                    |req| {
+                                        self.window.next_loro_history_window(
+                                            workspace_id,
+                                            session_id,
+                                            req,
+                                        )
+                                    },
+                                )
                                 .await
                             }
-                            HistoryBackend::Roost => {
-                                if let Position::Anchor(target_id) = &window.at {
+                            HistoryBackend::Roost => match &window.at {
+                                Position::Anchor(target_id) => {
                                     self.locate_history_frame(
                                         workspace_id,
                                         session_id,
@@ -793,7 +813,18 @@ impl Host {
                                         limit,
                                     )
                                     .await
-                                } else {
+                                }
+                                Position::Around(target_id) => {
+                                    Box::pin(self.around_history_frame(
+                                        workspace_id,
+                                        session_id,
+                                        &target_id.0,
+                                        limit,
+                                        projection,
+                                    ))
+                                    .await
+                                }
+                                _ => {
                                     let boundary = history_boundary(seek.as_ref(), reverse)?;
                                     let raw = self
                                         .window
@@ -806,17 +837,9 @@ impl Host {
                                         )
                                         .await
                                         .map_err(|e| history_page_error(boundary.is_some(), e))?;
-                                    lody_telemetry::tracing::debug!(
-                                        tail = seek.is_none(),
-                                        scanned = raw.scanned,
-                                        read = raw.entries.len(),
-                                        partial = raw.partial,
-                                        limit,
-                                        "Next history seek"
-                                    );
-                                    history(raw, reverse, seek.as_ref())
+                                    history_with_projection(raw, reverse, seek.as_ref(), projection)
                                 }
-                            }
+                            },
                         }
                     },
                 )
@@ -863,7 +886,7 @@ pub(super) fn anchored_history_frame(
             include_sibling: false,
         },
     );
-    let mut frame = history(raw, true, Some(&seek))?;
+    let mut frame = history_with_projection(raw, true, Some(&seek), Projection::Messages)?;
     let Some(idx) = frame
         .rows
         .iter()
@@ -952,7 +975,7 @@ pub(super) fn replay_history_cursor(
         partial: false,
         revision,
     };
-    let frame = history(raw, reverse, seek.as_ref())?;
+    let frame = history_with_projection(raw, reverse, seek.as_ref(), Projection::Messages)?;
     let src = Source {
         frame: Arc::new(Mutex::new(Some(frame))),
         cursors: Arc::clone(cursors),
@@ -1043,13 +1066,21 @@ fn loro_seek(seek: Option<&(u64, Anchor)>) -> Result<Option<(u64, u64)>, Error> 
     }
 }
 
-fn project_loro_row(entry: &serde_json::Value) -> Option<Message> {
+fn project_loro_row_with(entry: &serde_json::Value, projection: Projection) -> Option<Message> {
     let role = entry.get("role").and_then(serde_json::Value::as_str)?;
     if !matches!(role, "user" | "assistant" | "system") {
         return None;
     }
-    let mut projected = message::project(entry);
+    let mut projected = match projection {
+        Projection::Messages => message::project(entry),
+        Projection::Turns => project_turns(entry),
+    };
     (projected.len() == 1).then(|| projected.pop()).flatten()
+}
+
+#[cfg(test)]
+fn project_loro_row(entry: &serde_json::Value) -> Option<Message> {
+    project_loro_row_with(entry, Projection::Messages)
 }
 
 fn loro_unavailable_frame(
@@ -1086,10 +1117,20 @@ fn loro_unavailable_frame(
     }
 }
 
+#[cfg(test)]
 fn loro_frame(
     window: &NextLoroHistoryWindow,
     reverse: bool,
     seek: Option<&(u64, Anchor)>,
+) -> Result<Frame, Error> {
+    loro_frame_with_projection(window, reverse, seek, Projection::Messages)
+}
+
+fn loro_frame_with_projection(
+    window: &NextLoroHistoryWindow,
+    reverse: bool,
+    seek: Option<&(u64, Anchor)>,
+    projection: Projection,
 ) -> Result<Frame, Error> {
     let bounded = loro_seek(seek)?;
     if bounded.is_some_and(|(rev, _)| rev != window.room_tx_id) {
@@ -1105,7 +1146,7 @@ fn loro_frame(
         Box::new(pairs.into_iter())
     };
     for (idx, entry) in iter {
-        let Some(message) = project_loro_row(entry) else {
+        let Some(message) = project_loro_row_with(entry, projection) else {
             continue;
         };
         rows.push(Row {
@@ -1202,7 +1243,7 @@ fn extract_loro_entry(
     let [entry] = window.rows.as_slice() else {
         return Err(Error::Stale);
     };
-    let projected = project_loro_row(entry).ok_or(Error::Stale)?;
+    let projected = project_loro_row_with(entry, Projection::Messages).ok_or(Error::Stale)?;
     if projected.id.0 != id || projected.version != version {
         return Err(Error::Stale);
     }
@@ -1282,10 +1323,43 @@ impl Host {
     }
 }
 
+pub(super) fn empty_around_frame(partial: bool) -> Frame {
+    Frame {
+        revision: 0,
+        rows: Vec::new(),
+        partial,
+        continuation: None,
+    }
+}
+
+pub(super) fn set_frame_after(frame: &mut Frame, key: String) {
+    if let Some(first) = frame.rows.first_mut() {
+        first.after = Some(Anchor::History {
+            key,
+            include_sibling: false,
+        });
+    }
+}
+
+#[cfg(test)]
 async fn fetch_loro_history_frame<F, Fut>(
     reverse: bool,
     seek: Option<&(u64, Anchor)>,
     limit: usize,
+    fetch: F,
+) -> Result<Frame, Error>
+where
+    F: FnMut(NextLoroHistoryRequest) -> Fut,
+    Fut: std::future::Future<Output = lody_ports::PortResult<NextLoroHistoryWindow>>,
+{
+    fetch_loro_history_frame_with(reverse, seek, limit, Projection::Messages, fetch).await
+}
+
+async fn fetch_loro_history_frame_with<F, Fut>(
+    reverse: bool,
+    seek: Option<&(u64, Anchor)>,
+    limit: usize,
+    projection: Projection,
     mut fetch: F,
 ) -> Result<Frame, Error>
 where
@@ -1352,7 +1426,7 @@ where
                         has_boundary,
                     ));
                 }
-                return loro_frame(&window, reverse, seek);
+                return loro_frame_with_projection(&window, reverse, seek, projection);
             }
             Err(e) if is_loro_budget_exceeded(&e) => {
                 if req_limit > 1 {
@@ -1418,10 +1492,20 @@ fn history_boundary(seek: Option<&(u64, Anchor)>, reverse: bool) -> Result<Optio
     }
 }
 
-fn history(
+#[cfg(feature = "connected")]
+pub(super) fn history(
     raw: NextRoostPage,
     reverse: bool,
     seek: Option<&(u64, Anchor)>,
+) -> Result<Frame, Error> {
+    history_with_projection(raw, reverse, seek, Projection::Messages)
+}
+
+pub(super) fn history_with_projection(
+    raw: NextRoostPage,
+    reverse: bool,
+    seek: Option<&(u64, Anchor)>,
+    projection: Projection,
 ) -> Result<Frame, Error> {
     if seek.is_some_and(|(v, _)| *v != raw.revision) {
         return Err(Error::Stale);
@@ -1465,7 +1549,10 @@ fn history(
                         detail: Some(RowDetail::Unavailable {}),
                     }];
                 };
-                let mut logical = message::project(value);
+                let mut logical = match projection {
+                    Projection::Messages => message::project(value),
+                    Projection::Turns => project_turns(value),
+                };
                 if reverse {
                     logical.reverse();
                 }
@@ -1623,7 +1710,7 @@ mod tests {
             usize::from(window.rows),
             rev,
         );
-        let frame = history(raw, reverse, seek.as_ref())?;
+        let frame = history_with_projection(raw, reverse, seek.as_ref(), Projection::Messages)?;
         let src = Source {
             frame: Arc::new(Mutex::new(Some(frame))),
             cursors: Arc::clone(cursors),

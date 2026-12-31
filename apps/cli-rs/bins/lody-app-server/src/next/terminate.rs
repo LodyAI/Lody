@@ -246,7 +246,7 @@ mod tests {
         );
         // Revocation invalidates the Host even while the connection is still
         // alive. A delayed job cannot use its old local principal to act.
-        let host = window.connection.host.get().unwrap();
+        let host = window.connection.current_host().unwrap();
         let runtime = state.agent_subsystem.active_runtime().unwrap();
         let denied = runtime
             .terminate_local_session_instance(
