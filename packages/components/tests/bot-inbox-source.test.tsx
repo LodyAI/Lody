@@ -138,4 +138,23 @@ describe('projectBotInboxCards', () => {
     expect(openBot).toHaveBeenCalledWith(bot.id);
     expect(unsnooze).toHaveBeenCalledWith(snoozed);
   });
+
+  it('uses shared bot-collab dedupeKey for collab_request cards', () => {
+    const collab = card('collab_request_req-42', {
+      kind: 'approval',
+      subjectRef: 'collab_request:req-42',
+    });
+    const items = projectBotInboxCards({
+      cards: { [collab.id]: collab },
+      bots: [bot],
+      avatarsByBotId: {},
+      currentRouteTarget: null,
+      workspaceSlug: 'ws',
+      translate: (_key, fallback) => fallback,
+      openBot: vi.fn(),
+      openDetail: () => undefined,
+      dismiss: vi.fn(),
+    });
+    expect(items[0]?.dedupeKey).toBe('bot-collab:req-42');
+  });
 });

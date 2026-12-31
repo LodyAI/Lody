@@ -44,12 +44,15 @@ export function projectBotInboxCards(args: {
         ? args.translate('inbox.bot.onHoldBadge', 'On hold')
         : args.translate('inbox.bot.snoozedBadge', 'Snoozed')
       : undefined;
+    const collabRequestId = card.subjectRef?.startsWith('collab_request:')
+      ? card.subjectRef.slice('collab_request:'.length).trim()
+      : '';
     out.push({
       id: `bot-inbox:${card.id}`,
       sourceId: 'bot:inbox',
       category: 'bot',
       urgency: lowNotice ? 'notice' : 'action',
-      dedupeKey: `bot-inbox:${card.id}`,
+      dedupeKey: collabRequestId ? `bot-collab:${collabRequestId}` : `bot-inbox:${card.id}`,
       priority: isSnoozed ? card.priority - 500 : card.priority + (card.isBlocking ? 1000 : 0),
       eyebrow: isSnoozed
         ? (bot?.name ?? card.botId)

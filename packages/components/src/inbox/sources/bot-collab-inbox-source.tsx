@@ -175,10 +175,12 @@ export function BotCollabInboxSource() {
       const targetBot = allBotsById.get(toBotId);
 
       for (const row of Object.values(reqMap)) {
-        // 1. Incoming requests waiting on this owner's decision or draft confirmation.
+        // 1. Incoming `pending` requests live exclusively in the per-user Bot Inbox store
+        // (`BotInboxSource`). Only `draft_ready` stays here because private draft review
+        // reads the owner-local draft without syncing draft text into Flock.
         if (ownedBot && row.toOwnerUserId === currentUserId) {
           const req = row;
-          if (req.status === 'pending' || req.status === 'draft_ready') {
+          if (req.status === 'draft_ready') {
             const senderLabel = collabSenderName(members, req);
             const decide = async (decision: BotCollabDecision) => {
               await sendBotAction(ownedBot, req.id, decision);
@@ -194,65 +196,20 @@ export function BotCollabInboxSource() {
             };
 
             const itemId = `bot-collab:${req.id}:${req.status}`;
-            const isNotify = resolveBotCollabRequestKind(req) === 'notify';
-            const actions: InboxAction[] =
-              req.status === 'pending' && isNotify
-                ? [
-                    {
-                      id: 'acknowledge',
-                      label: t('bot.collab.acknowledgeAction', 'Got it'),
-                      tone: 'primary',
-                      onExecute: () => decide({ kind: 'acknowledge' }),
-                    },
-                    {
-                      id: 'reply',
-                      label: t('bot.collab.replyAction', 'Reply'),
-                      tone: 'ghost',
-                      onExecute: () => focusItem(itemId),
-                    },
-                  ]
-                : req.status === 'pending'
-                  ? [
-                      {
-                        id: 'approve',
-                        label: t('bot.collab.approveAndReplyAction', 'Allow'),
-                        tone: 'primary',
-                        onExecute: () => decide({ kind: 'approve', reviewBeforeSend: false }),
-                      },
-                      {
-                        id: 'draft',
-                        label: t('bot.collab.draftFirstAction', 'Draft first'),
-                        tone: 'secondary',
-                        onExecute: () => decide({ kind: 'approve', reviewBeforeSend: true }),
-                      },
-                      {
-                        id: 'decline',
-                        label: t('bot.collab.declineAction', 'Decline'),
-                        tone: 'ghost',
-                        onExecute: () => decide({ kind: 'reject' }),
-                      },
-                    ]
-                  : [
-                      {
-                        id: 'review-draft',
-                        label: t('inbox.collab.reviewDraft', 'Review draft'),
-                        tone: 'primary',
-                        onExecute: () => focusItem(itemId),
-                      },
-                      {
-                        id: 'discard-draft',
-                        label: t('bot.collab.discardDraftAction', 'Discard & decline'),
-                        tone: 'ghost',
-                        onExecute: () => decide({ kind: 'cancel_draft' }),
-                      },
-                    ];
-
-            const statusEyebrow =
-              req.status === 'draft_ready'
-                ? t('inbox.collab.draftReadyEyebrow', 'Draft ready')
-                : isNotify
-                  ? t('bot.collab.notifyEyebrow', 'Notice')
-                  : t('bot.collab.toastEyebrow', 'Request');
+            const actions: InboxAction[] = [
+              {
+                id: 'review-draft',
+                label: t('inbox.collab.reviewDraft', 'Review draft'),
+                tone: 'primary',
+                onExecute: () => focusItem(itemId),
+              },
+              {
+                id: 'discard-draft',
+                label: t('bot.collab.discardDraftAction', 'Discard & decline'),
+                tone: 'ghost',
+                onExecute: () => decide({ kind: 'cancel_draft' }),
+              },
+            ];
 
             const ownedBotAvatar = resolveBotAvatarUrl(ownedBot, avatarsByBotId);
             out.push({
@@ -260,7 +217,9 @@ export function BotCollabInboxSource() {
               sourceId: 'bot:collab',
               category: 'collab',
               urgency: 'action',
-              eyebrow: `${ownedBot.name} · ${statusEyebrow}`,
+              dedupeKey: `bot-collab:${req.id}`,
+              priority: 1500,
+              eyebrow: `${ownedBot.name} · ${t('inbox.collab.draftReadyEyebrow', 'Draft ready')}`,
               title: `${senderLabel}: ${req.prompt}`,
               timestamp: req.updatedAt || req.createdAt,
               visual: {
