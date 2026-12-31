@@ -47,28 +47,16 @@ impl ActiveTurnConfig {
         }
     }
 
-    pub(crate) fn merge_steer(&self, turn: &LoroPendingUserTurn) -> Self {
-        let mut merged_options = self.config_option_values.clone();
-        for (k, v) in &turn.config_option_values {
-            merged_options.insert(k.clone(), v.clone());
-        }
-        Self {
-            model_id: non_empty_trimmed_owned(turn.model_id.as_deref())
-                .or_else(|| self.model_id.clone()),
-            mode_id: non_empty_trimmed_owned(turn.mode_id.as_deref())
-                .or_else(|| self.mode_id.clone()),
-            config_option_values: merged_options,
-            agent_config_id: non_empty_trimmed_owned(turn.agent_config_id.as_deref())
-                .or_else(|| self.agent_config_id.clone()),
-            cli_type: non_empty_trimmed_owned(turn.cli_type.as_deref())
-                .or_else(|| self.cli_type.clone()),
-            agent_type: non_empty_trimmed_owned(turn.agent_type.as_deref())
-                .or_else(|| self.agent_type.clone()),
-            mcp_server_ids: if turn.mcp_server_ids.is_empty() {
-                self.mcp_server_ids.clone()
-            } else {
-                turn.mcp_server_ids.iter().cloned().collect()
-            },
+    pub(super) fn merge_steer(&mut self, turn: &LoroPendingUserTurn) {
+        let next = Self::from_turn(turn);
+        self.model_id = next.model_id.or(self.model_id.take());
+        self.mode_id = next.mode_id.or(self.mode_id.take());
+        self.agent_config_id = next.agent_config_id.or(self.agent_config_id.take());
+        self.cli_type = next.cli_type.or(self.cli_type.take());
+        self.agent_type = next.agent_type.or(self.agent_type.take());
+        self.config_option_values.extend(next.config_option_values);
+        if !next.mcp_server_ids.is_empty() {
+            self.mcp_server_ids = next.mcp_server_ids;
         }
     }
 }
@@ -217,25 +205,6 @@ impl LoroSessionRunner {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn record_applied_steer_config(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-        turn: &LoroPendingUserTurn,
-    ) {
-        if let Some((_, slot)) = self
-            .existing_targets(workspace_id, session_id)
-            .into_iter()
-            .next()
-        {
-            let mut guard = slot.lock();
-            guard.active_turn_config = Some(match guard.active_turn_config.as_ref() {
-                Some(prev) => prev.merge_steer(turn),
-                None => ActiveTurnConfig::from_turn(turn),
-            });
-        }
     }
 }
 
