@@ -855,7 +855,7 @@ test('desktop navigation keeps the rail and a borderless rounded frame when the 
     const frame = page.locator('[data-workspace-columns]');
     const pane = frame.locator('[data-workspace-card]');
     await expect(rail).toBeVisible({ timeout: 60_000 });
-    await expect(rail).toHaveCSS('width', '60px');
+    await expect(rail).toHaveCSS('width', '66px');
     await expect(rail.getByRole('separator')).toHaveCount(0);
     const bot = rail.locator('[data-navigation-rail-item="bot"]');
     await expect(bot).toHaveCSS('width', '36px');
@@ -887,10 +887,10 @@ test('desktop navigation keeps the rail and a borderless rounded frame when the 
     for (const light of await lights.all()) {
       const button = (await light.boundingBox())!;
       expect(button.y - list!.y).toBe(10);
-      expect(button.x - lastEdge).toBe(lastEdge === list!.x ? 6 : 3);
+      expect(button.x - lastEdge).toBe(lastEdge === list!.x ? 8 : 4);
       lastEdge = button.x + button.width;
     }
-    expect(edge!.x - lastEdge).toBe(6);
+    expect(edge!.x - lastEdge).toBe(8);
     const toolbar = frame.locator('[data-rail-toolbar]');
     for (const [index, name] of ['Back', 'Forward', 'Toggle Sidebar'].entries()) {
       const control = toolbar.getByRole('button', { name, exact: true });

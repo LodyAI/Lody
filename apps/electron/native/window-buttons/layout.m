@@ -65,7 +65,7 @@ static void moveToX(NSButton *button, CGFloat x) {
 - (void)align {
   if (_aligning || !_close || !_minimize || !_zoom) return;
   _aligning = YES;
-  const CGFloat gap = 3;
+  const CGFloat gap = 4;
   moveToX(_minimize, NSMaxX(_close.frame) + gap);
   moveToX(_zoom, NSMaxX(_minimize.frame) + gap);
   _aligning = NO;

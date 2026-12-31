@@ -15,8 +15,8 @@ this page is the full text of the rules summarised there.
   `reserveMacTrafficLightInset`, the landing expand button, and the
   root drag strip) are gated on `!useElectronFullscreen()` — the main process
   pushes `app.fullscreen` and the lights auto-hide in native fullscreen.
-  With the 60px rail visible, three 14pt native buttons have 3pt gaps and
-  6pt side insets. The buttons start 10pt below the window top and centre at y=17.
+  With the 66px rail visible, three 14pt native buttons have 4pt gaps and
+  8pt side insets. The buttons start 10pt below the window top and centre at y=17.
   The first navigation action starts at y=40. The secondary list, conversation
   and panel controls centre at y=22 in a 34px row below the 5px frame inset.
   Bot and Session use `useDesktopConversationHeaderStyle` for this borderless row.

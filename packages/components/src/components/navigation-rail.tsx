@@ -15,7 +15,7 @@ import { sidebar } from './sidebar.tokens.stylex';
 const DARK_SCOPE =
   ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
 
-export const NAVIGATION_RAIL_WIDTH = 60;
+export const NAVIGATION_RAIL_WIDTH = 66;
 
 /**
  * Shared chrome plane for the left navigation rail: quietly deeper than

@@ -1040,7 +1040,7 @@ function WithNavigationRail({ collapsed, ...args }: LoroSidebarProps & { collaps
         ) : null}
         {collapsed ? <CollapsedPage /> : <WorkspaceCard>{null}</WorkspaceCard>}
       </WorkspaceColumns>
-      {[6, 23, 40].map((left) => (
+      {[8, 26, 44].map((left) => (
         <span
           key={left}
           data-story-window-button=""

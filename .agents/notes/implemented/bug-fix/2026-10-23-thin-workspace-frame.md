@@ -13,7 +13,7 @@ The former 8px gutter made the workspace look like a floating card. The boot she
 
 `WORKSPACE_FRAME_CSS` defines `--lody-frame-gutter` for both the boot shell and `WorkspaceCard`. The default radius matches `radius.large`. The standard card has a shadow and an `::after` highlight. With the rail visible, `WorkspaceColumns` clips the panes together and their fills define the boundaries. See [startup frame and handoff](../../../docs/components-package.md#startup-frame-and-handoff).
 
-Standard window buttons start at (16, 16). In the 60px rail the first button starts at (6, 10) and the buttons centre at y=17. The 34px headers in the list, conversation and side panel centre at y=22.
+Standard window buttons start at (16, 16). In the 66px rail the first button starts at (8, 10) and the buttons centre at y=17. The 34px headers in the list, conversation and side panel centre at y=22.
 
 Moving the native buttons only while the sidebar was collapsed was rejected because window controls would jump during a layout action and renderer state would have to cross into Electron main. Keeping the 8px gutter while lifting page controls to y=23 left only 1px between a 28px button and the canvas edge. Extracting every page header into a new window-level slot could also align the coordinates, but it would broaden a visual correction into a cross-page ownership migration without improving the approved thin-rim composition.
 

@@ -77,10 +77,10 @@ export function applyResolvedWindowTheme(
   }
 }
 
-// Three 14pt buttons, two 3pt gaps and 6pt side insets fill the 60pt rail.
+// Three 14pt buttons, two 4pt gaps and 8pt side insets fill the 66pt rail.
 // Keep window controls above the content header, independent of the list state.
 export function getMacWindowButtonPosition(withRail: boolean) {
-  return withRail ? { x: 6, y: 10 } : { x: 16, y: 16 }
+  return withRail ? { x: 8, y: 10 } : { x: 16, y: 16 }
 }
 
 export function getBaseWindowChromeOptions(theme: ResolvedWindowTheme, platform: NodeJS.Platform) {
