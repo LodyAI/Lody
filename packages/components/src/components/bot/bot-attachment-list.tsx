@@ -74,19 +74,24 @@ function AttachmentIcon({ attachment }: { attachment: BotInboxAttachment }) {
 
 /**
  * Shared compact renderer for Bot card/question/Inbox attachment references.
- * Session refs (`image:`/`file:`) stay non-navigating chips until a payload
- * lookup resolves them; safe http(s) links navigate through the supplied
- * external-link handler or the native browser fallback.
+ * Safe http(s) links open via `onOpenLink` or native browser fallback.
+ * Session refs (`image:`/`file:`) become clickable when `onOpenAttachment` is
+ * supplied (and optionally constrained by `resolvableRefs`); otherwise they
+ * render as quiet non-navigating chips rather than raw machine paths.
  */
 export function BotAttachmentList({
   attachments,
   sessionId,
   onOpenLink,
+  onOpenAttachment,
+  resolvableRefs,
   xstyle,
 }: {
   attachments: readonly BotInboxAttachment[];
   sessionId: SessionId;
   onOpenLink?: (href: string, label?: string) => boolean;
+  onOpenAttachment?: (attachment: BotInboxAttachment) => boolean;
+  resolvableRefs?: ReadonlySet<string>;
   xstyle?: stylex.StyleXStyles;
 }) {
   if (attachments.length === 0) return null;
@@ -98,13 +103,17 @@ export function BotAttachmentList({
     >
       {attachments.map((attachment) => {
         const href = isSafeHttpUrl(attachment.ref) ? attachment.ref : null;
+        const canOpenRef =
+          !href &&
+          Boolean(onOpenAttachment) &&
+          (!resolvableRefs || resolvableRefs.has(attachment.ref));
         const content = (
           <>
             <AttachmentIcon attachment={attachment} />
             <span {...stylex.props(styles.label)}>{attachment.label}</span>
           </>
         );
-        if (!href) {
+        if (!href && !canOpenRef) {
           return (
             <span
               key={attachment.ref}
@@ -121,11 +130,15 @@ export function BotAttachmentList({
             key={attachment.ref}
             type="button"
             data-bot-attachment=""
-            data-bot-attachment-ref={href}
+            data-bot-attachment-ref={href ?? attachment.ref}
             title={attachment.label}
             onClick={() => {
-              if (onOpenLink?.(href, attachment.label)) return;
-              void openExternalUrl(href);
+              if (href) {
+                if (onOpenLink?.(href, attachment.label)) return;
+                void openExternalUrl(href);
+                return;
+              }
+              onOpenAttachment?.(attachment);
             }}
             {...stylex.props(styles.item, styles.clickable)}
           >

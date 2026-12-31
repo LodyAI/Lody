@@ -62,6 +62,31 @@ describe('BotAttachmentList', () => {
     expect(container!.textContent).not.toContain('file:file-1');
   });
 
+  it('opens resolvable session refs through onOpenAttachment', async () => {
+    const onOpenAttachment = vi.fn(() => true);
+    const attachments: BotInboxAttachment[] = [
+      { label: 'Screenshot', ref: 'image:img-1', kind: 'image' },
+      { label: 'Missing file', ref: 'file:file-missing', kind: 'file' },
+    ];
+    await act(async () => {
+      root!.render(
+        <BotAttachmentList
+          attachments={attachments}
+          sessionId={sessionId}
+          resolvableRefs={new Set(['image:img-1'])}
+          onOpenAttachment={onOpenAttachment}
+        />
+      );
+    });
+    const items = container!.querySelectorAll('[data-bot-attachment]');
+    expect(items[0]?.tagName).toBe('BUTTON');
+    expect(items[1]?.tagName).toBe('SPAN');
+    await act(async () => {
+      (items[0] as HTMLButtonElement).click();
+    });
+    expect(onOpenAttachment).toHaveBeenCalledWith(attachments[0]);
+  });
+
   it('renders nothing for an empty attachment list', async () => {
     await act(async () => {
       root!.render(<BotAttachmentList attachments={[]} sessionId={sessionId} />);
