@@ -122,23 +122,32 @@ void test('AppServerBridgeClient preserves explicit u32 IDs, rejects duplicates/
     )
   }
 
-  // Next auto-ID advances past explicit ID 7.
+  // Auto-IDs allocate from the upper u32 half (>= 0x8000_0000) so concurrent
+  // low SDK IDs (1, 2, 3, ...) never collide with auto-allocated RPCs.
   const pAuto = client.request(METHOD_VIEW_READ, { query: { kind: 'badge', workspaceId: 'ws-a' } })
-  assert.equal(posted[1].id, 8)
+  assert.equal(posted[1].id, 0x8000_0000)
+  const pSdkLow = client.request(
+    METHOD_VIEW_WATCH,
+    { query: { kind: 'badge', workspaceId: 'ws-a' } },
+    { id: 1 }
+  )
+  assert.equal(posted[2].id, 1)
 
   // Reaching 0xffff_ffff advances nextRpcId past u32 max; subsequent auto-ID fails closed without wrapping.
   const pMax = client.request(METHOD_VIEW_READ, {}, { id: 0xffff_ffff })
-  assert.equal(posted[2].id, 0xffff_ffff)
+  assert.equal(posted[3].id, 0xffff_ffff)
   await assert.rejects(
     client.request(METHOD_VIEW_READ, {}),
     (err) => err instanceof BridgeRpcClientError && err.code === JSONRPC_ERROR_CODES.INVALID_REQUEST
   )
 
   pair.port2.postMessage({ type: 'rpc-response', id: 7, result: { ok: 7 } })
-  pair.port2.postMessage({ type: 'rpc-response', id: 8, result: { ok: 8 } })
+  pair.port2.postMessage({ type: 'rpc-response', id: 0x8000_0000, result: { ok: 'auto' } })
+  pair.port2.postMessage({ type: 'rpc-response', id: 1, result: { ok: 1 } })
   pair.port2.postMessage({ type: 'rpc-response', id: 0xffff_ffff, result: { ok: 'max' } })
   assert.deepEqual(await p1, { ok: 7 })
-  assert.deepEqual(await pAuto, { ok: 8 })
+  assert.deepEqual(await pAuto, { ok: 'auto' })
+  assert.deepEqual(await pSdkLow, { ok: 1 })
   assert.deepEqual(await pMax, { ok: 'max' })
   client.close('test_done')
 })
@@ -239,7 +248,7 @@ void test('AppServerBridgeClient control calls bypass full data credit backlog w
     totalConsumedBytes: APP_SERVER_PORT_WINDOW_BYTES,
     bytes: APP_SERVER_PORT_WINDOW_BYTES
   })
-  pair.port2.postMessage({ type: 'rpc-response', id: 1, result: { ok: true } })
+  pair.port2.postMessage({ type: 'rpc-response', id: posted[0].id, result: { ok: true } })
   pair.port2.postMessage({ type: 'rpc-response', id: 11, result: { stopped: true } })
   pair.port2.postMessage({ type: 'rpc-response', id: 12, result: { ok: true } })
   await Promise.all([big, stop, customControl])

@@ -16,8 +16,8 @@ const MAX_PRODUCTION_UNWRAP: usize = 0;
 const MAX_PRODUCTION_EXPECT: usize = 38;
 const MAX_ENTRY_JSON_MACROS: usize = 233;
 const MAX_RUNTIME_MESSAGE_MATCHING: usize = 0;
-const MAX_DESKTOP_NEXT_ACTION_VARIANTS: usize = 43;
-const MAX_APP_SERVER_NEXT_PROD_LOC: usize = 32_592;
+const MAX_DESKTOP_NEXT_ACTION_VARIANTS: usize = 36;
+const MAX_APP_SERVER_NEXT_PROD_LOC: usize = 31_382;
 
 const DAEMON_CRATES: [&str; 8] = [
     "lody-kernel",

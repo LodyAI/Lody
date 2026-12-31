@@ -239,7 +239,7 @@ export async function verifyAttachments(page: Page, tmpRoot: string): Promise<vo
               }
               this.onmessage = patchedOnMessage
             }
-          } else if (cmd?.action === 'nextCall' && data?.method === 'input/submit') {
+          } else if (packet?.method === 'input/submit') {
             submits += 1
           }
           return send.apply(this, args)

@@ -218,7 +218,10 @@ export class AppServerBridgeClient {
 
   private port: RendererMessagePortLike | null = null
   private closed = false
-  private nextRpcId = 1
+  // Reserve the lower half of the u32 request ID space [1, 0x7fff_ffff] for
+  // explicit caller/SDK IDs (e.g. lody-client-sdk WatchId/RequestId starting at 1)
+  // so auto-allocated bridge requests never collide with concurrent SDK calls.
+  private nextRpcId = 0x8000_0000
   private readonly outboundCredit: CreditChannel<
     Exclude<AppServerPortClientMessage, { type: 'credit' }>
   >

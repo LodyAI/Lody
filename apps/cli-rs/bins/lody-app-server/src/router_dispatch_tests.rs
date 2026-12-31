@@ -6,42 +6,44 @@ use std::collections::{HashMap, HashSet};
 use tokio::sync::broadcast;
 
 #[test]
-fn only_bounded_next_stop_uses_the_control_lane_and_legacy_cancel_is_unchanged() {
-    use lody_app_protocol::next::{Call, MachineId, Request, SessionId, StopTurn, Target, TurnId};
+fn removed_next_actions_stay_off_control_lane_and_canonical_controls_use_it() {
+    use lody_app_protocol::next::Error as NextError;
 
-    let stop = Call {
-        id: 41,
-        request: Request::StopTurn(StopTurn {
-            target: Target {
-                workspace_id: WorkspaceId("lw_local".into()),
-                machine_id: MachineId("machine".into()),
-                session_id: SessionId("session".into()),
-            },
-            expected_turn_id: TurnId("observed".into()),
-        }),
-    };
     let mut params = json!({"command":{
         "domain":"extended","namespace":"desktopWorkspace",
         "schema_version":1,"action":"nextCall",
-        "payload":{"workspaceId":"lw_local","data":stop},
+        "payload":{"workspaceId":"lw_local","data":{}},
     }});
     let control = |params: &Value| is_control_lane_request(METHOD_CLIENT_EXECUTE, params);
     let enabled = cfg!(feature = "desktop-next");
-    assert_eq!(control(&params), enabled);
-    params["command"]["schema_version"] = json!(2);
-    assert!(!control(&params));
-    params["command"]["schema_version"] = json!(1);
-    params["command"]["payload"]["data"]["method"] = json!("input/submit");
-    assert!(!control(&params));
-    params["command"]["action"] = json!("nextFakeStop");
-    assert!(!control(&params));
-    params["command"]["action"] = json!("nextStop");
-    params["command"]["payload"]["data"] = json!({"sessionId":"session","turnId":"observed"});
-    assert_eq!(control(&params), enabled);
-    params["command"]["payload"]["data"]["turnId"] = json!("x".repeat(CONTROL_BYTES as usize));
-    assert!(!control(&params));
+    for removed in [
+        "nextAttach",
+        "nextCall",
+        "nextReady",
+        "nextAck",
+        "nextClose",
+        "nextStop",
+        "nextLookup",
+        "nextFakeStop",
+    ] {
+        params["command"]["action"] = json!(removed);
+        assert_eq!(
+            DesktopNextAction::classify(removed, 1),
+            Err(NextError::Unsupported),
+            "{removed} must be rejected"
+        );
+        assert!(!control(&params), "{removed} must not use control lane");
+    }
     params["command"]["action"] = json!("cancelConversationSearch");
     assert!(control(&params));
+
+    for method in ["turn/stop", "watch/close", "call/cancel"] {
+        assert_eq!(is_control_lane_request(method, &json!({})), enabled);
+        assert!(!is_control_lane_request(
+            method,
+            &json!({"pad": "x".repeat(CONTROL_BYTES as usize)})
+        ));
+    }
 }
 
 #[tokio::test]

@@ -105,7 +105,7 @@ export function applyPageAppend(current: Page | undefined, append: PageAppend): 
 
 /**
  * Only reset a live watch's failure budget after a confirmed incremental frame
- * (`nextReady` after `refresh`, or `nextAck` after `page`/`append`) advances
+ * (applied `refresh` snapshot or `view/ack` after `page`/`append`) advances
  * the page revision. Never reset on initial open or unconfirmed frames.
  */
 export function hasStableWatchProgress(

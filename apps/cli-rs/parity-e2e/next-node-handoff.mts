@@ -286,15 +286,39 @@ async function runNextPhase(
       return dataField.value as T;
     };
 
+    const canonical = async <T,>(
+      method: string,
+      params: unknown,
+      options: { id?: number; priority?: 'p0' | 'p1' } = {}
+    ): Promise<T> => {
+      try {
+        return await ui!.request<T>(method, params, options);
+      } catch (error) {
+        if (error instanceof AppServerRpcError) {
+          const code =
+            typeof error.data === 'object' &&
+            error.data !== null &&
+            typeof (error.data as { code?: unknown }).code === 'string'
+              ? (error.data as { code: string }).code
+              : error.message;
+          throw new Error(code, { cause: error });
+        }
+        throw error;
+      }
+    };
+    let nextWatchCloseId = 100;
+    const closeWatch = (watchId: number) =>
+      canonical('watch/close', { watchId }, { id: nextWatchCloseId++, priority: 'p0' });
+
     currentStage = 'phase2-next-attach';
     const access = await waitFor(async () => {
       try {
-        return await invokeNext<{
+        return await canonical<{
           workspaceId: string;
           machineId: string;
           userId: string;
           scopeId: number;
-        }>('nextAttach', {});
+        }>('workspace/attach', {});
       } catch (error) {
         // Mirror the desktop: only a busy workspace can retry its read-only attach.
         if (error instanceof Error && error.message === 'busy') return undefined;
@@ -306,34 +330,25 @@ async function runNextPhase(
     assert.equal(access.userId, expected.userId);
 
     const readPage = async (id: number, query: Json, at: unknown = 'tail', rows = 20) =>
-      invokeNext<{
-        result: {
-          page: {
-            items: Array<{
-              id: string;
-              version: number;
-              body: string;
-              detail?: {
-                role?: string;
-                truncated?: boolean;
-                kind?: string;
-                projectId?: string | null;
-                projectName?: string | null;
-                readOnly?: boolean;
-              };
-            }>;
-            before: string | null;
-            after: string | null;
-          };
+      canonical<{
+        page: {
+          items: Array<{
+            id: string;
+            version: number;
+            body: string;
+            detail?: {
+              role?: string;
+              truncated?: boolean;
+              kind?: string;
+              projectId?: string | null;
+              projectName?: string | null;
+              readOnly?: boolean;
+            };
+          }>;
+          before: string | null;
+          after: string | null;
         };
-      }>('nextCall', {
-        workspaceId: access.workspaceId,
-        data: {
-          id,
-          method: 'view/read',
-          params: { query, window: { at, rows, bytes: 65_536 } },
-        },
-      });
+      }>('view/read', { query, window: { at, rows, bytes: 65_536 } }, { id });
 
     // Verify Node-created session AND Node `{ type: 'local', id, name, path }` project in Next.
     currentStage = 'phase2-next-first-screen';
@@ -344,7 +359,7 @@ async function runNextPhase(
       sort: 'updated',
       group: 'none',
     });
-    const sessionRow = sessionsPage.result.page.items.find((row) => row.id === expected.sessionId);
+    const sessionRow = sessionsPage.page.items.find((row) => row.id === expected.sessionId);
     assert.ok(sessionRow, 'Node-created session must appear in Next first-screen list');
     assert.equal(sessionRow.detail?.kind, 'session');
     assert.equal(sessionRow.detail?.projectId, expected.projectId);
@@ -357,13 +372,13 @@ async function runNextPhase(
       projection: 'messages',
     });
     assert.deepEqual(
-      initialHistory.result.page.items.map((row) => row.body),
+      initialHistory.page.items.map((row) => row.body),
       expected.nodeTexts
     );
 
     // Verify explicit legacy `historyBackend=loro` row is visible read-only, pages cleanly, and rejects writes.
     currentStage = 'phase2-loro-preview';
-    const loroRow = sessionsPage.result.page.items.find((row) => row.id === expected.loroSessionId);
+    const loroRow = sessionsPage.page.items.find((row) => row.id === expected.loroSessionId);
     assert.ok(loroRow, 'legacy loro session must appear in Next first-screen list');
     assert.equal(loroRow.detail?.kind, 'session');
     assert.equal(loroRow.detail?.readOnly, true);
@@ -374,68 +389,61 @@ async function runNextPhase(
       sessionId: expected.loroSessionId,
       projection: 'messages',
     };
-    const loroTail = (await readPage(20, loroQuery, 'tail', 2)).result.page;
+    const loroTail = (await readPage(20, loroQuery, 'tail', 2)).page;
     assert.deepEqual(
       loroTail.items.map((row) => row.body),
       expected.loroTexts.slice(2, 4)
     );
     assert.ok(typeof loroTail.before === 'string' && loroTail.before.length > 0);
-    const loroOlder = (await readPage(21, loroQuery, { before: loroTail.before }, 2)).result.page;
+    const loroOlder = (await readPage(21, loroQuery, { before: loroTail.before }, 2)).page;
     assert.deepEqual(
       loroOlder.items.map((row) => row.body),
       expected.loroTexts.slice(0, 2)
     );
     assert.ok(typeof loroOlder.after === 'string' && loroOlder.after.length > 0);
     assert.equal(new Set([...loroOlder.items, ...loroTail.items].map((row) => row.id)).size, 4);
-    const loroForward = (await readPage(22, loroQuery, { after: loroOlder.after }, 2)).result.page;
+    const loroForward = (await readPage(22, loroQuery, { after: loroOlder.after }, 2)).page;
     assert.deepEqual(
       loroForward.items.map((row) => row.body),
       expected.loroTexts.slice(2, 4)
     );
     const watchLoro = (id: number, query: Json = loroQuery, rows = 2) =>
-      invokeNext<{ result: { page: { items: Array<{ body: string }> } } }>('nextCall', {
-        workspaceId: access.workspaceId,
-        data: {
-          id,
-          method: 'view/watch',
-          params: {
-            query,
-            window: { at: 'tail', rows, bytes: 65_536 },
-            push: { frames: 1, bytes: 65_536 },
-          },
+      canonical<{ page: { items: Array<{ body: string }> } }>(
+        'view/watch',
+        {
+          query,
+          window: { at: 'tail', rows, bytes: 65_536 },
+          push: { frames: 1, bytes: 65_536 },
         },
-      });
+        { id }
+      );
     const loroWatchId = 23;
     const loroWatch = await watchLoro(loroWatchId);
     assert.deepEqual(
-      loroWatch.result.page.items.map((row) => row.body),
+      loroWatch.page.items.map((row) => row.body),
       expected.loroTexts.slice(2, 4)
     );
-    await invokeNext('nextReady', { workspaceId: access.workspaceId, watchId: loroWatchId });
-    await invokeNext('nextClose', { workspaceId: access.workspaceId, watchId: loroWatchId });
+    await closeWatch(loroWatchId);
     await assert.rejects(
-      invokeNext('nextCall', {
-        workspaceId: access.workspaceId,
-        data: {
-          id: 24,
-          method: 'input/submit',
-          params: {
-            target: {
-              workspaceId: access.workspaceId,
-              sessionId: expected.loroSessionId,
-              machineId: access.machineId,
-            },
-            inputId: randomUUID(),
-            text: `blocked loro write ${randomUUID().slice(0, 8)}`,
-            mode: 'send',
+      canonical(
+        'input/submit',
+        {
+          target: {
+            workspaceId: access.workspaceId,
+            sessionId: expected.loroSessionId,
+            machineId: access.machineId,
           },
+          inputId: randomUUID(),
+          text: `blocked loro write ${randomUUID().slice(0, 8)}`,
+          mode: 'send',
         },
-      }),
+        { id: 24 }
+      ),
       { message: 'unauthorized' },
       'input/submit on read-only legacy loro session must be rejected'
     );
     assert.deepEqual(
-      (await readPage(25, loroQuery, 'tail', 2)).result.page.items.map((row) => row.body),
+      (await readPage(25, loroQuery, 'tail', 2)).page.items.map((row) => row.body),
       expected.loroTexts.slice(2, 4)
     );
 
@@ -514,9 +522,9 @@ async function runNextPhase(
     // Resolve both sides of another real Loro conversation by their delivered row and byte offset.
     currentStage = 'phase2-loro-long';
     const longQuery = { ...loroQuery, sessionId: expected.longSessionId };
-    const tail = (await readPage(30, longQuery, 'tail', 1)).result.page;
+    const tail = (await readPage(30, longQuery, 'tail', 1)).page;
     assert.ok(tail.before);
-    const older = (await readPage(31, longQuery, { before: tail.before }, 1)).result.page;
+    const older = (await readPage(31, longQuery, { before: tail.before }, 1)).page;
     for (const [index, page] of [older, tail].entries()) {
       const original = expected.longTurns[index]!;
       const full = plainText(original);
@@ -553,41 +561,30 @@ async function runNextPhase(
     }
 
     // An ordinary, separately authenticated window temporarily withdraws one
-    // row's explicit history backend. Both Next views are still waiting for Ready.
+    // row's explicit history backend while both canonical Next views are open.
     currentStage = 'phase2-loro-row-watch';
     const targetWatch = 40;
     const siblingWatch = 41;
     const { workspaceId } = access;
     const target = await watchLoro(targetWatch);
     const sibling = await watchLoro(siblingWatch, longQuery, 1);
-    assert.deepEqual(target.result.page.items.map((row) => row.body), expected.loroTexts.slice(2));
-    assert.deepEqual(sibling.result.page.items, tail.items);
-    const ready = (watchId: number) => invokeNext('nextReady', { workspaceId, watchId });
+    assert.deepEqual(target.page.items.map((row) => row.body), expected.loroTexts.slice(2));
+    assert.deepEqual(sibling.page.items, tail.items);
     const lost = Promise.withResolvers<void>();
-    const errors: Array<{ watchId?: number; error: string }> = [];
+    const errors: Array<{ watchId?: number; state?: string; error?: string }> = [];
     const stopEvents = ui.onNotification(({ method, params }) => {
-      if (method !== 'desktop-workspace/event') return;
-      const event = params as {
-        channel?: string;
-        payload?: {
-          workspaceId: string;
-          scopeId: number;
-          watchId?: number;
-          error?: string;
-          notice?: { method: string };
-        };
-      };
-      const p = event.payload;
-      if (
-        event.channel !== 'next' ||
-        p?.workspaceId !== workspaceId ||
-        p.scopeId !== access.scopeId
-      ) return;
-      if (p.notice?.method === 'scope/invalidated') {
-        errors.push({ error: 'workspace invalidated' });
-        lost.resolve();
-      } else if (p.error) {
-        errors.push({ watchId: p.watchId, error: p.error });
+      if (method === 'scope/invalidated') {
+        const p = params as { scopeId?: number } | undefined;
+        if (p?.scopeId === access.scopeId) {
+          errors.push({ error: 'workspace invalidated' });
+          lost.resolve();
+        }
+        return;
+      }
+      if (method !== 'view/changed') return;
+      const p = params as { watchId?: number; state?: string } | undefined;
+      if (p?.state === 'closed' && p.watchId !== undefined) {
+        errors.push({ watchId: p.watchId, state: 'closed' });
         if (p.watchId === targetWatch) lost.resolve();
       }
     });
@@ -609,28 +606,24 @@ async function runNextPhase(
       await commit(false);
       try {
         currentStage = 'phase2-loro-row-watch-loss';
-        await awaitExitWithin(lost.promise, 15_000, 'Loro view did not close before Ready');
-        assert.deepEqual(errors, [{ watchId: targetWatch, error: 'unauthorized' }]);
+        await awaitExitWithin(lost.promise, 15_000, 'Loro view did not close');
+        assert.deepEqual(errors, [{ watchId: targetWatch, state: 'closed' }]);
         await assert.rejects(
           callBlocks(expected.loroSessionId, loroAssistant.id, loroAssistant.version),
           { message: 'unauthorized' }
         );
         await assert.rejects(readPage(42, loroQuery, 'tail', 2), { message: 'unauthorized' });
-        await assert.rejects(ready(targetWatch), { message: 'closed' });
         currentStage = 'phase2-loro-row-sibling';
-        await ready(siblingWatch);
-        assert.deepEqual((await readPage(43, longQuery, 'tail', 1)).result.page.items, tail.items);
+        assert.deepEqual((await readPage(43, longQuery, 'tail', 1)).page.items, tail.items);
       } finally {
         await commit(true);
       }
       currentStage = 'phase2-loro-row-restored';
-      await assert.rejects(ready(targetWatch), { message: 'closed' });
       const fresh = await watchLoro(44);
-      assert.deepEqual(fresh.result.page.items, target.result.page.items);
-      await ready(44);
-      assert.deepEqual(errors, [{ watchId: targetWatch, error: 'unauthorized' }]);
+      assert.deepEqual(fresh.page.items, target.page.items);
+      assert.deepEqual(errors, [{ watchId: targetWatch, state: 'closed' }]);
       for (const watchId of [siblingWatch, 44]) {
-        await invokeNext('nextClose', { workspaceId, watchId });
+        await closeWatch(watchId);
       }
     } finally {
       stopEvents();
@@ -641,23 +634,20 @@ async function runNextPhase(
     currentStage = 'phase2-next-submit';
     const prompt = `written by Next ${randomUUID().slice(0, 8)}`;
     const inputId = randomUUID();
-    const submitRes = await invokeNext<{ result: string }>('nextCall', {
-      workspaceId: access.workspaceId,
-      data: {
-        id: 3,
-        method: 'input/submit',
-        params: {
-          target: {
-            workspaceId: access.workspaceId,
-            sessionId: expected.sessionId,
-            machineId: access.machineId,
-          },
-          inputId,
-          text: prompt,
-          mode: 'send',
+    const submitRes = await canonical<{ result: string }>(
+      'input/submit',
+      {
+        target: {
+          workspaceId: access.workspaceId,
+          sessionId: expected.sessionId,
+          machineId: access.machineId,
         },
+        inputId,
+        text: prompt,
+        mode: 'send',
       },
-    });
+      { id: 3 }
+    );
     assert.ok(
       ['accepted', 'savedInOrder', 'taken'].includes(submitRes.result),
       `unexpected receipt: ${submitRes.result}`
@@ -671,7 +661,7 @@ async function runNextPhase(
         sessionId: expected.sessionId,
         projection: 'messages',
       });
-      const bodies = page.result.page.items.map((row) => row.body);
+      const bodies = page.page.items.map((row) => row.body);
       if (bodies.length !== expected.nodeTexts.length + 2) return undefined;
       if (bodies.at(-2) !== prompt) return undefined;
       const assistant = bodies.at(-1)!;

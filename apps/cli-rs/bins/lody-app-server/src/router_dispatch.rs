@@ -131,22 +131,11 @@ pub(crate) fn is_control_lane_request(method: &str, params: &Value) -> bool {
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
                 .unwrap_or_default();
-            // Scheduling only. The normal dispatcher still authorizes and decodes
-            // the entire request before the service can touch an active turn.
+            // Scheduling only. Any remaining or removed `next*` action stays off
+            // the legacy control lane; canonical `turn/stop`, `watch/close`, and
+            // `call/cancel` use `is_canonical_ui_control_method` above.
             match DesktopNextAction::classify(action, version) {
-                Ok(Some(next)) => {
-                    let Some(payload) = cmd.get("payload") else {
-                        return false;
-                    };
-                    let stop = next == DesktopNextAction::Stop
-                        || (next == DesktopNextAction::Call
-                            && payload.pointer("/data/method").and_then(Value::as_str)
-                                == Some("turn/stop"));
-                    return cfg!(feature = "desktop-next")
-                        && stop
-                        && check_size(params, CONTROL_BYTES).is_ok();
-                }
-                Err(_) => return false,
+                Ok(Some(_)) | Err(_) => return false,
                 Ok(None) => {}
             }
             let action = action.trim().to_ascii_lowercase();
@@ -1168,7 +1157,6 @@ impl ReadySessionContext {
                     .attach_canonical(
                         &self.server,
                         window,
-                        self.desktop_event_sink(),
                         canonical_next_sink(Arc::clone(&self.outbound)),
                         &self.connection_id,
                         parsed,
@@ -1543,21 +1531,7 @@ impl ReadySessionContext {
                     "next requires an isolated local Desktop UiClient",
                 ));
             }
-            self.subscriptions
-                .next
-                .set_canonical_sink(canonical_next_sink(Arc::clone(&self.outbound)));
-            let data = self
-                .subscriptions
-                .next
-                .dispatch(
-                    &self.server,
-                    window,
-                    self.desktop_event_sink(),
-                    next,
-                    payload,
-                    &self.connection_id,
-                )
-                .await;
+            let data = self.subscriptions.next.dispatch(next, payload).await;
             return Ok(ClientReply::Json {
                 schema_version: 1,
                 data,

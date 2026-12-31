@@ -1,5 +1,18 @@
-import { METHOD_CLIENT_EXECUTE } from '@lody/shared/app-server-wire'
-import { AppServerBridgeClient, BridgePortClosedError } from '../app-server-bridge-client'
+import {
+  JSONRPC_ERROR_CODES,
+  METHOD_CLIENT_EXECUTE,
+  METHOD_SCOPE_INVALIDATED,
+  METHOD_TURN_STOP,
+  METHOD_VIEW_ACK,
+  METHOD_VIEW_CHANGED,
+  METHOD_WATCH_CLOSE,
+  METHOD_WORKSPACE_ATTACH
+} from '@lody/shared/app-server-wire'
+import {
+  AppServerBridgeClient,
+  BridgePortClosedError,
+  BridgeRpcClientError
+} from '../app-server-bridge-client'
 import initialize, { NextClient, NextTransport } from './generated/lody_next_wasm.js'
 import moduleUrl from './generated/lody_next_wasm_bg.wasm?url&inline'
 import type { SessionGroup, SessionSort, SessionRowDetail, MessageRowDetail } from './helpers'
@@ -73,27 +86,35 @@ export type Page = {
   coverage: 'partial' | 'complete'
 }
 type Position = 'tail' | { anchor: string } | { before: string } | { after: string }
-type Call = { id: number }
+type Call = { id: number; method: string; params: unknown }
+type Notice = { method: string; params?: Record<string, unknown> }
 type View = {
   page: (page: Page) => void
   error: (error: Error) => void
   progressed?: () => void
   last?: Page
-}
-type Notice = { params?: { watchId?: number } }
-type Incoming = {
-  scopeId: number
-  workspaceId?: string
-  notice?: Notice
-  watchId?: number
-  error?: string
+  ready?: boolean
+  buffered?: Notice[]
 }
 type Applied = {
   page?: Page
   append?: PageAppend
-  ack?: unknown
+  ack?: { method: string; params: unknown }
   refresh?: Call
   invalidated?: boolean
+  closed?: boolean
+}
+type RawAttachResult = {
+  scopeId: number
+  workspaceId: string
+  machineId: string
+  userId: string
+  capabilities?: {
+    pageReplace?: boolean
+    inputSubmit?: boolean
+    turnStop?: boolean
+    inputReceipt?: boolean
+  }
 }
 type Access = {
   scopeId: number
@@ -106,6 +127,7 @@ type Access = {
   inputReceipt?: boolean
 }
 const budget = 65536
+const MAX_BUFFERED_NOTICES_PER_WATCH = 128
 
 // The file:// renderer can load no code from the network. Vite includes the
 // bytes in this build only. Initialization is shared inside one window.
@@ -123,7 +145,44 @@ function wasm() {
   return loading
 }
 
+function mapRpcErrorCode(error: BridgeRpcClientError): string | undefined {
+  if (typeof error.data === 'object' && error.data !== null && !Array.isArray(error.data)) {
+    const dataCode = (error.data as { code?: unknown }).code
+    if (typeof dataCode === 'string' && dataCode.length > 0) {
+      return dataCode
+    }
+  }
+  switch (error.code) {
+    case JSONRPC_ERROR_CODES.UNAUTHORIZED:
+    case JSONRPC_ERROR_CODES.FORBIDDEN:
+      return 'unauthorized'
+    case JSONRPC_ERROR_CODES.BUSY:
+      return 'busy'
+    case JSONRPC_ERROR_CODES.CONFLICT:
+      return 'stale'
+    case JSONRPC_ERROR_CODES.UNAVAILABLE:
+      return 'unconfirmed'
+    case JSONRPC_ERROR_CODES.PAYLOAD_TOO_LARGE:
+      return 'budgetTooSmall'
+    case JSONRPC_ERROR_CODES.NOT_FOUND:
+      return 'gap'
+    case JSONRPC_ERROR_CODES.CANCELLED:
+      return 'cancelled'
+    case JSONRPC_ERROR_CODES.INVALID_REQUEST:
+    case JSONRPC_ERROR_CODES.INVALID_PARAMS:
+      return 'invalidRequest'
+    case JSONRPC_ERROR_CODES.METHOD_NOT_FOUND:
+      return 'unsupported'
+    default:
+      return undefined
+  }
+}
+
 function asError(reason: unknown): Error {
+  if (reason instanceof BridgeRpcClientError) {
+    const mapped = mapRpcErrorCode(reason)
+    if (mapped) return new Error(mapped, { cause: reason })
+  }
   return reason instanceof Error ? reason : new Error(String(reason))
 }
 
@@ -268,6 +327,22 @@ export async function connect(
       }
     })
   }
+  async function canonicalRequest<T>(
+    method: string,
+    params: unknown,
+    options?: { id?: number; control?: boolean }
+  ): Promise<T> {
+    if (closed) throw new Error('closed')
+    let result: T
+    try {
+      result = await bridge.request<T>(method, params, options)
+    } catch (error) {
+      if (error instanceof BridgePortClosedError) disconnect()
+      throw asError(error)
+    }
+    if (closed) throw new Error('closed')
+    return result
+  }
   async function invoke<T>(action: string, payload: unknown) {
     if (closed) throw new Error('closed')
     let result: { reply: { data: { value: T; error?: string } } }
@@ -341,7 +416,18 @@ export async function connect(
       if (delay) await waitOrCancel(delay)
       if (closed) throw new Error('closed')
       try {
-        grant = await invoke<Access>('nextAttach', {})
+        const raw = await canonicalRequest<RawAttachResult>(METHOD_WORKSPACE_ATTACH, {})
+        const caps = raw.capabilities
+        grant = {
+          scopeId: raw.scopeId,
+          workspaceId: raw.workspaceId,
+          machineId: raw.machineId,
+          userId: raw.userId,
+          pageReplace: caps?.pageReplace,
+          inputSubmit: caps?.inputSubmit,
+          turnStop: caps?.turnStop,
+          inputReceipt: caps?.inputReceipt
+        }
         break
       } catch (error) {
         const code = asError(error).message
@@ -382,7 +468,11 @@ export async function connect(
   const target = (sessionId: string) => ({ workspaceId, machineId, sessionId })
   async function command(request: Call): Promise<string> {
     try {
-      const reply = await call<unknown>('nextCall', request)
+      const raw = await canonicalRequest<Record<string, unknown>>(request.method, request.params, {
+        id: request.id,
+        control: request.method === METHOD_TURN_STOP
+      })
+      const reply = { id: request.id, ...raw }
       return JSON.parse(current().finish(request.id, JSON.stringify(reply))) as string
     } catch (error) {
       failCall(request.id)
@@ -390,13 +480,16 @@ export async function connect(
     }
   }
   function close(id: number) {
-    if (!views.delete(id)) return
+    const view = views.get(id)
+    if (!view) return
+    views.delete(id)
+    view.buffered = undefined
     if (sdk && !closed) {
       sdk.close(id)
     }
     if (!closed)
       void closeWatchWithRetry(
-        () => invoke('nextClose', { workspaceId, watchId: id }),
+        () => canonicalRequest(METHOD_WATCH_CLOSE, { watchId: id }, { control: true }),
         closeAbort.signal,
         (error) => error instanceof BridgePortClosedError,
         () => disconnect(),
@@ -405,10 +498,25 @@ export async function connect(
   }
   async function receive(request: Call): Promise<Page> {
     try {
-      const reply = await call<{ id: number }>('nextCall', request)
+      const raw = await canonicalRequest<unknown>(request.method, request.params, {
+        id: request.id
+      })
       if (closed || !sdk) throw new Error('closed')
-      if (reply.id !== request.id) throw new Error('stale')
-      return JSON.parse(current().receive(JSON.stringify(reply))) as Page
+      return JSON.parse(current().receive(JSON.stringify({ id: request.id, result: raw }))) as Page
+    } catch (error) {
+      failCall(request.id)
+      throw asError(error)
+    }
+  }
+  async function receiveRefresh(request: Call): Promise<Page | null> {
+    try {
+      const raw = await canonicalRequest<unknown>(request.method, request.params, {
+        id: request.id
+      })
+      if (closed || !sdk) throw new Error('closed')
+      return JSON.parse(
+        current().receive_refresh(JSON.stringify({ id: request.id, result: raw }))
+      ) as Page | null
     } catch (error) {
       failCall(request.id)
       throw asError(error)
@@ -429,29 +537,66 @@ export async function connect(
     view.last = page
     view.page(page)
     if (closed || cancelled?.() || views.get(id) !== view) return
-    await invoke('nextReady', { workspaceId, watchId: id })
+    while (
+      !closed &&
+      !cancelled?.() &&
+      views.get(id) === view &&
+      view.buffered &&
+      view.buffered.length > 0
+    ) {
+      const queued = view.buffered.shift()
+      if (queued) await change(queued, true)
+    }
+    if (!closed && !cancelled?.() && views.get(id) === view) {
+      view.ready = true
+      view.buffered = undefined
+    }
   }
-  async function change(event: Incoming) {
-    if (closed || event.scopeId !== access.scopeId) return
-    if (event.workspaceId !== undefined && event.workspaceId !== access.workspaceId) return
-    const id = event.watchId ?? event.notice?.params?.watchId
+  async function change(notice: Notice, bypassBuffer = false) {
+    if (closed) return
+    const id =
+      notice.method === METHOD_VIEW_CHANGED && typeof notice.params?.watchId === 'number'
+        ? notice.params.watchId
+        : undefined
     const view = id === undefined ? undefined : views.get(id)
-    if (id !== undefined && !view && !event.notice) return
+    if (notice.method === METHOD_VIEW_CHANGED) {
+      if (id === undefined || !view) return
+      if (!bypassBuffer && !view.ready) {
+        const buffer = view.buffered ?? (view.buffered = [])
+        if (buffer.length >= MAX_BUFFERED_NOTICES_PER_WATCH) {
+          close(id)
+          view.error(new Error('gap'))
+          return
+        }
+        buffer.push(notice)
+        return
+      }
+    }
     try {
-      if (event.error) throw new Error(event.error)
-      const applied = JSON.parse(current().notice(JSON.stringify(event.notice))) as Applied
+      const applied = JSON.parse(current().notice(JSON.stringify(notice))) as Applied
       if (applied.invalidated) {
         disconnect('revoked')
         return
       }
       if (id === undefined || !view || closed || views.get(id) !== view) return
+      if (applied.closed) {
+        views.delete(id)
+        view.buffered = undefined
+        if (sdk && !closed) sdk.close(id)
+        view.error(new Error('closed'))
+        return
+      }
       const prevRevision = view.last?.revision
       let refreshed = false
       let deliveredDelta = false
       if (applied.refresh) {
-        await publish(id, applied.refresh)
+        const refreshedPage = await receiveRefresh(applied.refresh)
         if (closed || views.get(id) !== view) return
-        refreshed = true
+        if (refreshedPage !== null) {
+          view.last = refreshedPage
+          view.page(refreshedPage)
+          refreshed = true
+        }
       }
       if (applied.page !== undefined && applied.append !== undefined) {
         throw new Error('gap')
@@ -468,8 +613,8 @@ export async function connect(
       }
       if (closed || views.get(id) !== view) return
       let confirmed = refreshed && !deliveredDelta
-      if (applied.ack) {
-        await call('nextAck', applied.ack)
+      if (applied.ack && applied.ack.method === METHOD_VIEW_ACK) {
+        bridge.notify(METHOD_VIEW_ACK, applied.ack.params, { control: true })
         if (closed || views.get(id) !== view) return
         confirmed = true
       }
@@ -491,9 +636,9 @@ export async function connect(
     }
   }
   bridge.onNotification(({ method, params }) => {
-    if (method !== 'desktop-workspace/event') return
-    const event = params as { channel?: string; payload?: Incoming }
-    if (event.channel === 'next' && event.payload) void change(event.payload).catch(disconnect)
+    if (method === METHOD_VIEW_CHANGED || method === METHOD_SCOPE_INVALIDATED) {
+      void change({ method, params } as Notice).catch(disconnect)
+    }
   })
   return {
     workspaceId,
@@ -647,7 +792,7 @@ export async function connect(
       call<string>('nextNew', { title, projectId, agentConfigId, sessionId }),
     // A view owns its pending open, retry timer and server lease. Reopening a
     // read never replays an input. A cancelled open is released after its
-    // reply, so nextClose cannot race ahead of the server registering the id.
+    // reply, so watch/close cannot race ahead of the server registering the id.
     watch(query: Query, rows: number, page: View['page'], error: View['error']) {
       let stopped = false
       let release: (() => void) | undefined
@@ -694,7 +839,9 @@ export async function connect(
           error: failed,
           progressed: () => {
             if (!stopped && !closed && !ended) retries = 0
-          }
+          },
+          ready: false,
+          buffered: []
         })
         const bindRelease = () => {
           if (stopped || closed || ended) close(id)

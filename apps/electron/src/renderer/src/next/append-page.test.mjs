@@ -100,7 +100,7 @@ void test('hasStableWatchProgress resets retries only on confirmed revision adva
   // Initial open (no prior revision) must never reset retry budget.
   assert.equal(hasStableWatchProgress(undefined, 10, true), false)
   assert.equal(hasStableWatchProgress(undefined, 10, false), false)
-  // Unconfirmed frames (missing or failed nextAck/nextReady) must never reset.
+  // Unconfirmed frames (missing or failed view/ack / refresh) must never reset.
   assert.equal(hasStableWatchProgress(10, 11, false), false)
   assert.equal(hasStableWatchProgress(10, undefined, true), false)
   // Same-revision refresh/replace is not incremental progress.

@@ -148,7 +148,7 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-/** Retries idempotent `nextClose` on `busy`/`unconfirmed` without kicking the window. */
+/** Retries idempotent `watch/close` on `busy`/`unconfirmed` without kicking the window. */
 export async function closeWatchWithRetry(
   send: () => Promise<unknown>,
   signal: AbortSignal,

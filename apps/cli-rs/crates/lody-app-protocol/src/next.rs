@@ -33,14 +33,7 @@ const MAX_ANCHOR_ID_BYTES: usize = 512;
 /// Host-specific operations do not become methods of the portable SDK.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum DesktopNextAction {
-    Attach,
     Cloud,
-    Call,
-    Ready,
-    Ack,
-    Close,
-    Stop,
-    Lookup,
     Status,
     Blocks,
     Body,
@@ -2204,6 +2197,21 @@ mod tests {
             Err(Error::Unsupported)
         );
         assert_eq!(DesktopNextAction::classify("rewrite", 1), Ok(None));
+        for removed in [
+            "nextAttach",
+            "nextCall",
+            "nextReady",
+            "nextAck",
+            "nextClose",
+            "nextStop",
+            "nextLookup",
+        ] {
+            assert_eq!(
+                DesktopNextAction::classify(removed, 1),
+                Err(Error::Unsupported),
+                "{removed} must fail closed"
+            );
+        }
     }
 
     #[test]

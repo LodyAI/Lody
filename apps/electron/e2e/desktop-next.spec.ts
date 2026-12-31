@@ -2031,7 +2031,7 @@ async function runDesktop(
         ...args: Parameters<typeof send>
       ) {
         const packet = args[0]
-        if (packet?.params?.command?.payload?.data?.method === 'input/submit') {
+        if (packet?.method === 'input/submit') {
           MessagePort.prototype.postMessage = send
           const receive = this.onmessage
           this.onmessage = (event) => {

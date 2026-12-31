@@ -44,7 +44,6 @@ import {
 } from './next-seed-helpers.mts';
 
 const CAP = 'desktop-next-host-v1';
-const METHOD_CLIENT_EXECUTE = 'client/execute';
 const SESSION_ID = 'legacy-upgrade-session';
 const AGENT_CONFIG_ID = 'cfg-legacy-downgrade-acp';
 const BASE_TIME_MS = Date.UTC(2026, 0, 2, 0, 0, 0);
@@ -304,28 +303,34 @@ async function runNextPhase(
       requestTimeoutMs: 30_000,
     });
 
-    const invokeNext = async <T,>(action: string, payload: unknown): Promise<T> => {
-      const reply = await ui!.request<{ reply: { data: { value?: T; error?: string } } }>(
-        METHOD_CLIENT_EXECUTE,
-        {
-          command: {
-            domain: 'extended',
-            namespace: 'desktopWorkspace',
-            schema_version: 1,
-            action,
-            payload,
-          },
+    const canonical = async <T,>(
+      method: string,
+      params: unknown,
+      options: { id?: number; priority?: 'p0' | 'p1' } = {}
+    ): Promise<T> => {
+      try {
+        return await ui!.request<T>(method, params, options);
+      } catch (error) {
+        if (error instanceof AppServerRpcError) {
+          const code =
+            typeof error.data === 'object' &&
+            error.data !== null &&
+            typeof (error.data as { code?: unknown }).code === 'string'
+              ? (error.data as { code: string }).code
+              : error.message;
+          throw new Error(code, { cause: error });
         }
-      );
-      const dataField = reply.reply.data;
-      assert.equal(dataField.error, undefined, `next ${action} failed: ${dataField.error}`);
-      return dataField.value as T;
+        throw error;
+      }
     };
 
     setStage('phase2-next-attach');
     const access = await waitFor(async () => {
       try {
-        return await invokeNext<{ workspaceId: string; machineId: string; userId: string }>('nextAttach', {});
+        return await canonical<{ workspaceId: string; machineId: string; userId: string }>(
+          'workspace/attach',
+          {}
+        );
       } catch {
         return undefined;
       }
@@ -335,14 +340,11 @@ async function runNextPhase(
     assert.equal(access.userId, expectedScope.userId);
 
     const readPage = async (id: number, query: Json) =>
-      invokeNext<{ result: { page: { items: Array<{ id: string; body: string }> } } }>('nextCall', {
-        workspaceId: access.workspaceId,
-        data: {
-          id,
-          method: 'view/read',
-          params: { query, window: { at: 'tail', rows: 20, bytes: 65_536 } },
-        },
-      });
+      canonical<{ page: { items: Array<{ id: string; body: string }> } }>(
+        'view/read',
+        { query, window: { at: 'tail', rows: 20, bytes: 65_536 } },
+        { id }
+      );
 
     // First-screen visibility: legacy session and all legacy messages appear cleanly.
     setStage('phase2-next-first-screen');
@@ -354,7 +356,7 @@ async function runNextPhase(
       group: 'none',
     });
     assert.ok(
-      sessionsPage.result.page.items.some((row) => row.id === SESSION_ID),
+      sessionsPage.page.items.some((row) => row.id === SESSION_ID),
       'legacy session must be visible in Next first-screen list'
     );
 
@@ -364,7 +366,7 @@ async function runNextPhase(
       sessionId: SESSION_ID,
       projection: 'messages',
     });
-    const initialBodies = initialHistory.result.page.items.map((row) => row.body);
+    const initialBodies = initialHistory.page.items.map((row) => row.body);
     assert.deepEqual(initialBodies, expectedLegacyTexts);
 
     // Real operation through Next: submit one turn, confirm receipt, wait for Echo.
@@ -373,23 +375,20 @@ async function runNextPhase(
     const prompt = `[MARK:${marker}]`;
     const reply = `Echo: ${prompt}`;
     const inputId = randomUUID();
-    const submitRes = await invokeNext<{ result: string }>('nextCall', {
-      workspaceId: access.workspaceId,
-      data: {
-        id: 3,
-        method: 'input/submit',
-        params: {
-          target: {
-            workspaceId: access.workspaceId,
-            sessionId: SESSION_ID,
-            machineId: access.machineId,
-          },
-          inputId,
-          text: prompt,
-          mode: 'send',
+    const submitRes = await canonical<{ result: string }>(
+      'input/submit',
+      {
+        target: {
+          workspaceId: access.workspaceId,
+          sessionId: SESSION_ID,
+          machineId: access.machineId,
         },
+        inputId,
+        text: prompt,
+        mode: 'send',
       },
-    });
+      { id: 3 }
+    );
     assert.ok(['accepted', 'savedInOrder', 'taken'].includes(submitRes.result), `unexpected receipt: ${submitRes.result}`);
 
     await waitFor(async () => {
@@ -399,7 +398,7 @@ async function runNextPhase(
         sessionId: SESSION_ID,
         projection: 'messages',
       });
-      const bodies = page.result.page.items.map((row) => row.body);
+      const bodies = page.page.items.map((row) => row.body);
       return bodies.includes(prompt) && bodies.includes(reply) ? bodies : undefined;
     }, 30_000);
 

@@ -292,6 +292,16 @@ const U32_ID_REQUIRED_METHODS = new Set<string>([
 // duplicating per-action allowlists; rejects whitespace/case/punctuation tricks.
 const NEXT_ACTION_PATTERN = /^next[A-Z][A-Za-z0-9]*$/
 
+const REMOVED_NEXT_ACTIONS = new Set<string>([
+  'nextAttach',
+  'nextCall',
+  'nextReady',
+  'nextAck',
+  'nextClose',
+  'nextStop',
+  'nextLookup'
+])
+
 // Explicit positive allowlist of zero-key desktop E2EE actions permitted for `UiClient`
 // via `client/execute`. Must match `lody-app-protocol/contracts/ui-allowed-e2ee-actions.json`
 // (`UI_CLIENT_ALLOWED_E2EE_ACTIONS`); unknown, key-custody, and key-exporting actions fail closed.
@@ -536,7 +546,10 @@ export function authorizeUiClientRpc(
         return { ok: false, message: 'workspace/attach workspaceId must be a non-empty string' }
       }
       workspaceId = ws
-    } else if (scope.workspaceIds.includes(LOCAL_WORKSPACES_SCOPE)) {
+    } else if (
+      scope.workspaceIds.includes(LOCAL_WORKSPACES_SCOPE) ||
+      scope.workspaceIds.some((id) => id.startsWith('lw_'))
+    ) {
       allowEmptyWorkspaceScope = true
     } else {
       return { ok: false, message: 'workspace/attach requires workspaceId outside local scope' }
@@ -665,6 +678,12 @@ export function authorizeUiClientRpc(
             message: 'Local Next UiClient is forbidden from invoking nextCloud'
           }
         }
+        if (REMOVED_NEXT_ACTIONS.has(cmd.action)) {
+          return {
+            ok: false,
+            message: `Next UiClient action '${cmd.action}' is removed; use canonical top-level RPC`
+          }
+        }
         if (!NEXT_ACTION_PATTERN.test(cmd.action)) {
           return {
             ok: false,
@@ -720,7 +739,6 @@ export function authorizeUiClientRpc(
       }
     } else if (
       isNextBuild &&
-      cmd.action !== 'nextAttach' &&
       (!resolvedWorkspace.workspaceId || resolvedWorkspace.workspaceId.trim().length === 0)
     ) {
       return {
@@ -1464,6 +1482,7 @@ class WindowBridgeConnection {
             !isValidU32Id(scopeId) ||
             !resWorkspaceId ||
             !isWorkspaceAuthorizedForScope(this.scope, resWorkspaceId) ||
+            (pending.workspaceId === undefined && !resWorkspaceId.startsWith('lw_')) ||
             (pending.workspaceId !== undefined && pending.workspaceId !== resWorkspaceId)
           ) {
             this.postToWindowWithBackpressure({

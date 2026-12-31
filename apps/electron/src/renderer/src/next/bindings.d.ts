@@ -19,6 +19,7 @@ declare module '*/generated/lody_next_wasm.js' {
     stop(input: string): string
     finish(id: number, reply: string): string
     receive(reply: string): string
+    receive_refresh(reply: string): string
     notice(event: string): string
     close(id: number): void
     fail(id: number): void

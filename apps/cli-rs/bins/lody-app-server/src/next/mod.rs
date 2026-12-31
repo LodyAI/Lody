@@ -53,9 +53,7 @@ mod watch;
 
 use lody_app_protocol::next::*;
 use lody_app_service::{Access, Authority, LocalRange};
-use lody_client::desktop_workspace::{
-    DesktopChannel, DesktopEvent, DesktopEventSink, DesktopWindow, NextMeta,
-};
+use lody_client::desktop_workspace::{DesktopWindow, NextMeta};
 use lody_mobile_projection::next_message::{
     asset_chunk_to_range, asset_index_from_list, compare_roost_keys, range_asset_chunk_payload,
     range_asset_list_payload, slice_entry_range, summarize_session_facts,
@@ -63,23 +61,14 @@ use lody_mobile_projection::next_message::{
 use lody_ports::UserId;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use self::source::{Cursors, HistoryBackend};
 pub(crate) use self::source::ListRegistry;
 use crate::router::AppServerState;
-use crate::router_helpers::next_wire::{
-    Choices, Chunk, Control, Lookup, NewSession, Stop, data, parse, port, wire,
-};
+use crate::router_helpers::next_wire::{Choices, Chunk, NewSession, data, parse, port, wire};
 use crate::router_helpers::{
     CanonicalNextSink, loro_facts_request, merge_around_roost_pages, optional_anchor_key,
     resolve_workspace_user_id, validate_workspace_id,
@@ -123,7 +112,6 @@ pub(crate) fn isolated_local_dir(env: &lody_env::HostEnv, dir: &std::path::Path)
 #[derive(Default)]
 pub(crate) struct Connection {
     host: Mutex<Option<Arc<Host>>>,
-    canonical_sink: Mutex<Option<CanonicalNextSink>>,
     cancel: CancellationToken,
     #[cfg(feature = "connected")]
     cloud: cloud::Window,
@@ -194,10 +182,8 @@ pub(super) struct Host {
     scope: ScopeId,
     owner: Owner,
     explicit_workspace: bool,
-    canonical: AtomicBool,
     window: Arc<DesktopWindow>,
     server: Arc<AppServerState>,
-    sink: DesktopEventSink,
     canonical_sink: CanonicalNextSink,
     meta: NextMeta,
     cancel: CancellationToken,
@@ -217,9 +203,6 @@ impl Connection {
     }
     pub(super) fn current_host(&self) -> Option<Arc<Host>> {
         self.host.lock().clone()
-    }
-    pub(crate) fn set_canonical_sink(&self, sink: CanonicalNextSink) {
-        *self.canonical_sink.lock() = Some(sink);
     }
     fn require_host(&self) -> Result<Arc<Host>, Error> {
         self.current_host().ok_or(Error::Closed)
@@ -243,17 +226,14 @@ impl Connection {
         &self,
         server: &Arc<AppServerState>,
         window: Arc<DesktopWindow>,
-        sink: DesktopEventSink,
         canonical_sink: CanonicalNextSink,
         connection_id: &str,
         requested_ws: Option<&WorkspaceId>,
-        canonical: bool,
     ) -> Result<Arc<Host>, Error> {
         if let Some(existing) = self.current_host() {
             if requested_ws.is_some_and(|ws| ws != &existing.owner.ws) {
                 return Err(Error::InvalidRequest);
             }
-            if canonical { existing.canonical.store(true, Ordering::Release); }
             existing.verify().await?;
             return Ok(existing);
         }
@@ -267,10 +247,8 @@ impl Connection {
             scope: ScopeId(uuid::Uuid::new_v4().as_fields().0),
             owner,
             explicit_workspace,
-            canonical: AtomicBool::new(canonical),
             window,
             server: server.clone(),
-            sink,
             canonical_sink,
             meta,
             cancel: self.cancel.child_token(),
@@ -288,7 +266,6 @@ impl Connection {
         let mut slot = self.host.lock();
         if let Some(existing) = slot.as_ref() {
             lists.unregister(&host);
-            if canonical { existing.canonical.store(true, Ordering::Release); }
             return Ok(Arc::clone(existing));
         }
         *slot = Some(Arc::clone(&host));
@@ -299,13 +276,12 @@ impl Connection {
         &self,
         server: &Arc<AppServerState>,
         window: Arc<DesktopWindow>,
-        sink: DesktopEventSink,
         canonical_sink: CanonicalNextSink,
         connection_id: &str,
         params: WorkspaceAttachParams,
     ) -> Result<AttachedScope, Error> {
         params.validate()?;
-        let h = self.attach_host(server, window, sink, canonical_sink, connection_id, params.workspace_id.as_ref(), true).await?;
+        let h = self.attach_host(server, window, canonical_sink, connection_id, params.workspace_id.as_ref()).await?;
         Ok(AttachedScope { scope_id: h.scope, workspace_id: h.owner.ws.clone(), machine_id: h.owner.machine.clone(), user_id: h.owner.user.clone() })
     }
     pub(crate) fn detach_canonical(&self, scope_id: ScopeId) -> Result<bool, Error> {
@@ -325,17 +301,15 @@ impl Connection {
     }
     pub(crate) async fn watch_canonical(&self, id: WatchId, watch: Watch, cancel: CancellationToken) -> Result<(Snapshot, oneshot::Sender<()>), Error> {
         let host = self.require_host()?;
-        host.canonical.store(true, Ordering::Release);
         host.start_canonical(id, watch, cancel).await
     }
     pub(crate) async fn read_canonical(&self, id: u32, read: Read, read_cancel: CancellationToken) -> Result<(Value, Option<oneshot::Sender<()>>), Error> {
         let host = self.require_host()?;
-        host.canonical.store(true, Ordering::Release);
         let run = async {
             host.verify().await?;
             match read {
                 Read::Refresh(req) => host.refresh_canonical(id, req).await.and_then(|(r, g)| Ok((wire(r)?, Some(g)))),
-                other => host.read_non_refresh(id, other, true).await.map(|v| (v, None)),
+                other => host.read_non_refresh(id, other).await.map(|v| (v, None)),
             }
         };
         tokio::select! {
@@ -357,59 +331,20 @@ impl Connection {
     }
     pub(crate) async fn attachments_canonical(&self, ws: &WorkspaceId, data: Value) -> Result<Value, Error> {
         let host = self.current_host().ok_or(Error::Unauthorized)?;
-        if host.owner.ws != *ws || !host.canonical.load(Ordering::Acquire) {
+        if host.owner.ws != *ws {
             return Err(Error::Unauthorized);
         }
         host.verify().await?;
         host.attachments(data).await
     }
-    pub(crate) async fn dispatch(
-        &self,
-        server: &Arc<AppServerState>,
-        window: Arc<DesktopWindow>,
-        sink: DesktopEventSink,
-        action: DesktopNextAction,
-        payload: Value,
-        connection_id: &str,
-    ) -> Value {
+    pub(crate) async fn dispatch(&self, action: DesktopNextAction, payload: Value) -> Value {
         let run = async {
-            if action == DesktopNextAction::Attach {
-                if !payload.as_object().is_some_and(|v| v.is_empty()) {
-                    return Err(Error::InvalidRequest);
-                }
-                let canonical_sink = self
-                    .canonical_sink
-                    .lock()
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(|_| {}));
-                let host = Box::pin(self.attach_host(
-                    server,
-                    window,
-                    sink,
-                    canonical_sink,
-                    connection_id,
-                    None,
-                    false,
-                ))
-                .await?;
-                return Ok(json!({
-                    "scopeId":host.scope, "workspaceId":host.owner.ws,
-                    "machineId":host.owner.machine, "userId":host.owner.user,
-                    "pageReplace":true, "turnStop":CAPS.turn_stop, "inputSubmit":CAPS.submit,
-                    "inputReceipt":CAPS.input_receipt,
-                }));
-            }
             let host = self.require_host()?;
             if payload.get("workspaceId").and_then(Value::as_str) != Some(host.owner.ws.0.as_str())
             {
                 return Err(Error::Unauthorized);
             }
             check_size(&payload, MESSAGE_BYTES + 1024)?;
-            if action == DesktopNextAction::Close {
-                let ctl: Control = parse(payload)?;
-                host.watches.lock().remove(&ctl.watch_id.0);
-                return Ok(Value::Null);
-            }
             if host.cancel.is_cancelled() {
                 return Err(Error::Closed);
             }
@@ -432,15 +367,6 @@ impl Connection {
 }
 
 impl Host {
-    fn notify(&self, notice: Notice) {
-        (self.sink)(DesktopEvent {
-            channel: DesktopChannel::Next,
-            payload: json!({
-                "workspaceId":self.owner.ws,"scopeId":self.scope,"notice":notice,
-            }),
-        });
-    }
-
     pub(super) fn notify_canonical(&self, notice: Notice) {
         (self.canonical_sink)(notice);
     }
@@ -463,11 +389,7 @@ impl Host {
             let notice = Notice::Invalidated(Invalidation {
                 scope_id: self.scope,
             });
-            if self.canonical.load(Ordering::Acquire) {
-                self.notify_canonical(notice);
-            } else {
-                self.notify(notice);
-            }
+            self.notify_canonical(notice);
         }
     }
 
@@ -592,28 +514,24 @@ impl Host {
         Ok((key, self.send(req).await?))
     }
 
-    async fn read_non_refresh(self: &Arc<Self>, id: u32, read: Read, unwrap_result: bool) -> Result<Value, Error> {
+    async fn read_non_refresh(self: &Arc<Self>, id: u32, read: Read) -> Result<Value, Error> {
         match read {
             Read::Page(req) => {
                 req.validate(CAPS)?;
                 let snapshot = Box::pin(self.capture(&req.query, &req.window)).await?;
                 let reply = lody_app_service::read(self.as_ref(), &snapshot, CAPS, id, &req)?;
-                if unwrap_result { wire(reply.result) } else { wire(reply) }
+                wire(reply.result)
             }
             Read::Range(req) => {
                 let reply = Box::pin(self.read_range(id, req)).await?;
-                if unwrap_result { wire(reply.result) } else { wire(reply) }
+                wire(reply.result)
             }
             Read::Point(PointRead { query }) => {
                 query.validate(CAPS)?;
                 match query {
                     PointQuery::InputReceipt(key) => {
                         let result = Box::pin(self.input_receipt(&key)).await?;
-                        if unwrap_result {
-                            wire(ScopedResult { scope_id: self.scope, key, result })
-                        } else {
-                            wire(CommandReply { id, scope_id: self.scope, key, result })
-                        }
+                        wire(ScopedResult { scope_id: self.scope, key, result })
                     }
                     PointQuery::TurnOrder { workspace_id, session_id, left, right } => {
                         wire(Box::pin(self.turn_order(&workspace_id, &session_id, &left, &right)).await?)
@@ -634,42 +552,6 @@ impl Host {
     ) -> Result<Value, Error> {
         use DesktopNextAction as Action;
         match action {
-            Action::Ready => {
-                self.control(parse::<Control>(payload)?.watch_id, watch::Control::Ready)?;
-                Ok(Value::Null)
-            }
-            Action::Ack => {
-                let Notice::Ack(ack) = data(payload)? else {
-                    return Err(Error::InvalidRequest);
-                };
-                self.control(ack.watch_id, watch::Control::Ack(ack))?;
-                Ok(Value::Null)
-            }
-            Action::Call => {
-                let call: Call = data(payload)?;
-                check_size(&call, MESSAGE_BYTES)?;
-                self.verify().await?;
-                match call.request {
-                    Request::Watch(w) => Box::pin(self.start(WatchId(call.id), w)).await,
-                    Request::Read(Read::Refresh(req)) => Box::pin(self.refresh(call.id, req)).await,
-                    Request::Read(read) => Box::pin(self.read_non_refresh(call.id, read, false)).await,
-                    Request::WatchClose(p) => {
-                        p.validate()?;
-                        wire(WatchCloseResult { closed: self.watches.lock().remove(&p.watch_id.0).is_some() })
-                    }
-                    Request::CallCancel(_) => Err(Error::Unsupported),
-                    Request::Submit(req) => {
-                        let (key, result) = Box::pin(self.exec_submit(req)).await?;
-                        wire(CommandReply { id: call.id, scope_id: self.scope, key, result })
-                    }
-                    Request::StopTurn(key) => wire(CommandReply {
-                        id: call.id,
-                        scope_id: self.scope,
-                        result: Box::pin(self.stop_turn(&key)).await?,
-                        key,
-                    }),
-                }
-            }
             Action::Status => self.status(payload).await,
             Action::Blocks => self.blocks(payload).await,
             Action::Choices | Action::New => {
@@ -735,24 +617,6 @@ impl Host {
                     wire(result)
                 }
             }
-            Action::Stop => {
-                let req: Stop = data(payload)?;
-                self.verify().await?;
-                let key = StopTurn {
-                    target: self.target(req.session_id),
-                    expected_turn_id: req.turn_id,
-                };
-                wire(self.stop_turn(&key).await? == StopOutcome::Applied)
-            }
-            Action::Lookup => {
-                let req: Lookup = data(payload)?;
-                self.verify().await?;
-                let key = InputKey {
-                    target: self.target(req.session_id),
-                    input_id: req.input_id,
-                };
-                wire(self.input_receipt(&key).await?)
-            }
             Action::Body => {
                 let req: Chunk = data(payload)?;
                 self.verify().await?;
@@ -761,7 +625,7 @@ impl Host {
                     .await?;
         wire(json!({"text":text,"more":more}))
             }
-            Action::Cloud | Action::Attach | Action::Close => Err(Error::InvalidRequest),
+            Action::Cloud => Err(Error::InvalidRequest),
             other => {
                 let request: Value = data(payload)?;
                 self.verify().await?;

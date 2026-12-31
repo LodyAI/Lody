@@ -861,6 +861,7 @@ export class AppServerPipeConnection {
     method: string,
     params?: unknown,
     options: {
+      id?: JsonRpcRequestId;
       timeoutMs?: number;
       signal?: AbortSignal;
       schema?: z.ZodType<TResult>;
@@ -883,7 +884,13 @@ export class AppServerPipeConnection {
           });
     }
 
-    const id = `c:${this.nextRequestId++}`;
+    const id: JsonRpcRequestId = options.id ?? `c:${this.nextRequestId++}`;
+    if (this.pendingRequests.has(id)) {
+      throw new AppServerRpcError({
+        rpcCode: JSONRPC_ERROR_CODES.INVALID_REQUEST,
+        message: `Duplicate in-flight app-server request id "${String(id)}"`,
+      });
+    }
     const timeoutMs = options.timeoutMs ?? this.defaultRequestTimeoutMs;
     const opController = new AbortController();
 

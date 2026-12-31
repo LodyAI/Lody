@@ -2921,7 +2921,7 @@ void test('non-JSON payloads (BigInt and cyclic objects) fail locally in AppServ
   assert.equal(appServer.receivedRpcs.filter((r) => r.method === METHOD_CLIENT_EXECUTE).length, 1)
 })
 
-void test('next build restricts UiClient to closed next* actions and next events while preserving handshake and nextAttach', async (t) => {
+void test('next build restricts UiClient to canonical RPCs and remaining next* actions while rejecting removed legacy next RPCs', async (t) => {
   const localScope = {
     accountId: 'acc-1',
     workspaceIds: [LOCAL_WORKSPACES_SCOPE],
@@ -2940,18 +2940,40 @@ void test('next build restricts UiClient to closed next* actions and next events
     }
   })
 
-  // nextAttach is allowed without workspaceId for a non-empty scope, denied for an empty scope.
-  assert.deepEqual(
-    authorizeUiClientRpc(METHOD_CLIENT_EXECUTE, nextCmd('nextAttach'), localScope, true),
-    { ok: true, workspaceId: undefined }
-  )
-  assert.equal(
-    authorizeUiClientRpc(METHOD_CLIENT_EXECUTE, nextCmd('nextAttach'), emptyScope, true).ok,
-    false
-  )
+  // Removed legacy next RPC wrappers are rejected even with a valid local workspaceId.
+  for (const action of [
+    'nextAttach',
+    'nextCall',
+    'nextReady',
+    'nextAck',
+    'nextClose',
+    'nextStop',
+    'nextLookup'
+  ]) {
+    assert.equal(
+      authorizeUiClientRpc(METHOD_CLIENT_EXECUTE, nextCmd(action), localScope, true).ok,
+      false,
+      `expected ${action} without workspaceId to be rejected`
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        nextCmd(action, { workspaceId: 'lw_1' }),
+        localScope,
+        true
+      ).ok,
+      false,
+      `expected removed legacy action ${action} to be rejected`
+    )
+    assert.equal(
+      authorizeUiClientRpc(METHOD_CLIENT_EXECUTE, nextCmd(action), emptyScope, true).ok,
+      false,
+      `expected ${action} with empty scope to be rejected`
+    )
+  }
 
-  // Closed next* prefix permits dispatched next actions without a per-action allowlist.
-  for (const action of ['nextCall', 'nextManage', 'nextDrafts', 'nextBlocks', 'nextClose']) {
+  // Remaining next* actions stay allowed under local scope with payload.workspaceId.
+  for (const action of ['nextManage', 'nextDrafts', 'nextBlocks']) {
     assert.deepEqual(
       authorizeUiClientRpc(
         METHOD_CLIENT_EXECUTE,
@@ -2977,6 +2999,13 @@ void test('next build restricts UiClient to closed next* actions and next events
       `expected ${action} outside scope to be rejected`
     )
   }
+
+  // Canonical workspace/attach allows omitted workspaceId for local scope and rejects empty scope.
+  assert.deepEqual(authorizeUiClientRpc(METHOD_WORKSPACE_ATTACH, {}, localScope, true), {
+    ok: true,
+    workspaceId: undefined
+  })
+  assert.equal(authorizeUiClientRpc(METHOD_WORKSPACE_ATTACH, {}, emptyScope, true).ok, false)
 
   // Reject legacy desktopWorkspace, malformed next names, e2ee, other domains, and non-execute methods.
   for (const action of [
@@ -3096,8 +3125,48 @@ void test('next build restricts UiClient to closed next* actions and next events
     )
   }
 
-  // End-to-end runtime check: handshake still succeeds, only next* RPCs and next events pass.
-  const server = makeFakeUdsServer()
+  // End-to-end runtime check: handshake succeeds, canonical top-level RPCs + remaining next* actions pass,
+  // and removed legacy next RPCs are rejected.
+  const server = makeFakeUdsServer({
+    onRpc(parsed, sendRpcResponse) {
+      if (parsed.method === METHOD_WORKSPACE_ATTACH) {
+        sendRpcResponse(parsed.id, {
+          scopeId: 7,
+          workspaceId: 'lw_1',
+          machineId: 'm1',
+          userId: 'u1',
+          capabilities: {
+            pageReplace: true,
+            viewDelta: 1,
+            turnStop: true,
+            inputSubmit: true,
+            inputReceipt: true
+          }
+        })
+        return true
+      }
+      if (parsed.method === METHOD_VIEW_WATCH || parsed.method === METHOD_VIEW_READ) {
+        sendRpcResponse(parsed.id, {
+          scopeId: 7,
+          page: {
+            revision: 1,
+            items: [],
+            before: null,
+            after: null,
+            consistency: 'snapshot',
+            coverage: 'complete',
+            sync: 'local'
+          }
+        })
+        return true
+      }
+      if (parsed.method === METHOD_WATCH_CLOSE) {
+        sendRpcResponse(parsed.id, { closed: true })
+        return true
+      }
+      return false
+    }
+  })
   await server.start()
   t.after(() => server.close())
 
@@ -3134,13 +3203,58 @@ void test('next build restricts UiClient to closed next* actions and next events
   const sock = server.getSockets()[0]
   assert.ok(sock)
 
-  const attachReply = await client.request(METHOD_CLIENT_EXECUTE, nextCmd('nextAttach'))
-  assert.equal(attachReply.echoMethod, METHOD_CLIENT_EXECUTE)
-  const callReply = await client.request(
-    METHOD_CLIENT_EXECUTE,
-    nextCmd('nextCall', { workspaceId: 'lw_1', data: {} })
+  // Canonical workspace/attach with omitted workspaceId succeeds and records the attached scope.
+  const attachReply = await client.request(METHOD_WORKSPACE_ATTACH, {}, { id: 1 })
+  assert.equal(attachReply.scopeId, 7)
+  assert.equal(attachReply.workspaceId, 'lw_1')
+
+  const watchReply = await client.request(
+    METHOD_VIEW_WATCH,
+    {
+      query: { kind: 'history', workspaceId: 'lw_1', sessionId: 's1', projection: 'messages' },
+      window: { at: 'tail', rows: 20, bytes: 65536 },
+      push: { frames: 1, bytes: 65536, replace: true }
+    },
+    { id: 2 }
   )
-  assert.equal(callReply.echoMethod, METHOD_CLIENT_EXECUTE)
+  assert.equal(watchReply.scopeId, 7)
+
+  const readReply = await client.request(
+    METHOD_VIEW_READ,
+    {
+      query: { kind: 'history', workspaceId: 'lw_1', sessionId: 's1', projection: 'messages' },
+      window: { at: 'tail', rows: 20, bytes: 65536 }
+    },
+    { id: 3 }
+  )
+  assert.equal(readReply.scopeId, 7)
+
+  // Canonical view/ack notification and remaining next* actions work on the attached workspace.
+  client.notify(METHOD_VIEW_ACK, { watchId: 2, seenSeq: 1, revision: 1 }, { control: true })
+
+  for (const action of ['nextManage', 'nextDrafts', 'nextBlocks']) {
+    const reply = await client.request(
+      METHOD_CLIENT_EXECUTE,
+      nextCmd(action, { workspaceId: 'lw_1', data: {} })
+    )
+    assert.equal(reply.echoMethod, METHOD_CLIENT_EXECUTE)
+  }
+
+  for (const removed of [
+    'nextAttach',
+    'nextCall',
+    'nextReady',
+    'nextAck',
+    'nextClose',
+    'nextStop',
+    'nextLookup'
+  ]) {
+    await assert.rejects(
+      client.request(METHOD_CLIENT_EXECUTE, nextCmd(removed, { workspaceId: 'lw_1', data: {} })),
+      (err) => err.code === -32002,
+      `expected runtime rejection for removed action ${removed}`
+    )
+  }
 
   await assert.rejects(
     client.request(METHOD_CLIENT_EXECUTE, nextCmd('available', { workspaceId: 'lw_1' })),
@@ -3163,20 +3277,30 @@ void test('next build restricts UiClient to closed next* actions and next events
     server.receivedRpcs
       .filter((r) => r.method === METHOD_CLIENT_EXECUTE)
       .map((r) => r.params.command.action),
-    ['nextAttach', 'nextCall']
+    ['nextManage', 'nextDrafts', 'nextBlocks']
   )
 
+  // Canonical inbound view/changed (active watch) and scope/invalidated (attached scope) pass;
+  // unknown watch/scope and non-next desktop-workspace/event notifications are dropped.
   server.sendNotification(sock, METHOD_DESKTOP_WORKSPACE_EVENT, {
     channel: 'e2ee',
     payload: { workspaceId: 'lw_1', secret: 'denied' }
   })
-  server.sendNotification(sock, METHOD_DESKTOP_WORKSPACE_EVENT, {
-    channel: 'next',
-    payload: { workspaceId: 'ws-cloud', scopeId: 1 }
+  server.sendNotification(sock, METHOD_VIEW_CHANGED, {
+    watchId: 999,
+    seq: 1,
+    state: 'dirty'
   })
-  server.sendNotification(sock, METHOD_DESKTOP_WORKSPACE_EVENT, {
-    channel: 'next',
-    payload: { workspaceId: 'lw_1', scopeId: 1, notice: { method: 'view/changed' } }
+  server.sendNotification(sock, METHOD_SCOPE_INVALIDATED, {
+    scopeId: 999
+  })
+  server.sendNotification(sock, METHOD_VIEW_CHANGED, {
+    watchId: 2,
+    seq: 1,
+    state: 'dirty'
+  })
+  server.sendNotification(sock, METHOD_SCOPE_INVALIDATED, {
+    scopeId: 7
   })
 
   const waitUntil = async (pred) => {
@@ -3185,14 +3309,15 @@ void test('next build restricts UiClient to closed next* actions and next events
       await new Promise((r) => setImmediate(r))
     }
   }
-  await waitUntil(() => notes.length >= 1)
+  await waitUntil(() => notes.length >= 2)
   assert.deepEqual(notes, [
     {
-      method: METHOD_DESKTOP_WORKSPACE_EVENT,
-      params: {
-        channel: 'next',
-        payload: { workspaceId: 'lw_1', scopeId: 1, notice: { method: 'view/changed' } }
-      }
+      method: METHOD_VIEW_CHANGED,
+      params: { watchId: 2, seq: 1, state: 'dirty' }
+    },
+    {
+      method: METHOD_SCOPE_INVALIDATED,
+      params: { scopeId: 7 }
     }
   ])
 })
@@ -3421,9 +3546,15 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
   const ctx = { attachedScopes, activeWatches, pendingRpcIds, messageKind: 'request' }
 
   for (const isNextBuild of [false, true]) {
-    // workspace/attach allows omitting workspaceId only for local isolated scope.
+    // workspace/attach allows omitting workspaceId for local:* or explicit lw_* local scope,
+    // and rejects omitting workspaceId for cloud-only scopes.
+    const explicitLocalScope = { ...localScope, workspaceIds: ['lw_explicit'] }
     assert.equal(
       authorizeUiClientRpc(METHOD_WORKSPACE_ATTACH, {}, localScope, isNextBuild).ok,
+      true
+    )
+    assert.equal(
+      authorizeUiClientRpc(METHOD_WORKSPACE_ATTACH, {}, explicitLocalScope, isNextBuild).ok,
       true
     )
     assert.equal(authorizeUiClientRpc(METHOD_WORKSPACE_ATTACH, {}, wsScope, isNextBuild).ok, false)

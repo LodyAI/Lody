@@ -80,10 +80,8 @@ pub(super) fn seed_session(state: &AppServerState, sid: &str) -> WorkspaceId {
 }
 
 pub(super) struct Window {
-    state: Arc<AppServerState>,
     pub(super) connection: Connection,
     pub(super) window: Arc<DesktopWindow>,
-    id: &'static str,
 }
 
 impl Window {
@@ -95,35 +93,23 @@ impl Window {
             .open_desktop_window(Arc::new(|_| {}))
             .expect("window");
         let connection = Connection::default();
-        let reply = connection
-            .dispatch(
+        let attached = connection
+            .attach_canonical(
                 state,
                 window.clone(),
                 Arc::new(|_| {}),
-                DesktopNextAction::Attach,
-                json!({}),
                 id,
+                lody_app_protocol::next::WorkspaceAttachParams::default(),
             )
-            .await;
-        assert_eq!(reply["value"]["workspaceId"], "lw_docs", "{reply}");
-        Self {
-            state: state.clone(),
-            connection,
-            window,
-            id,
-        }
+            .await
+            .expect("attach");
+        assert_eq!(attached.workspace_id.0, "lw_docs");
+        Self { connection, window }
     }
 
     pub(super) async fn request(&self, action: DesktopNextAction, data: Value) -> Value {
         self.connection
-            .dispatch(
-                &self.state,
-                self.window.clone(),
-                Arc::new(|_| {}),
-                action,
-                json!({ "workspaceId": "lw_docs", "data": data }),
-                self.id,
-            )
+            .dispatch(action, json!({ "workspaceId": "lw_docs", "data": data }))
             .await
     }
 }
