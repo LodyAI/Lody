@@ -11,7 +11,6 @@ import { E2eeSwitchLabel } from './e2ee-switch-label';
 
 const styles = stylex.create({
   copy: { display: 'block', textWrap: 'balance' },
-  primary: { marginBlockStart: space[2] },
   pageAction: {
     minHeight: {
       default: control.large,
@@ -150,7 +149,7 @@ export function E2eeRecoveryStep({
         action && (
           <E2eeNamedButton
             size={dialog ? 'medium' : 'large'}
-            xstyle={!dialog && [styles.primary, styles.pageAction]}
+            xstyle={!dialog && styles.pageAction}
             data-testid="e2ee-recovery-setup-continue"
             disabled={busy}
             focusableWhenDisabled

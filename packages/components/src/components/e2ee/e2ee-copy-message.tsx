@@ -22,7 +22,7 @@ const styles = stylex.create({
     color: colors.label,
     fontSize: type.bodySize,
     lineHeight: type.bodyLeading,
-    textWrap: 'balance',
+    textWrap: 'pretty',
   },
 });
 

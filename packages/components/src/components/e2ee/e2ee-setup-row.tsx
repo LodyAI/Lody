@@ -48,7 +48,7 @@ const styles = stylex.create({
     gap: '2px',
     minWidth: 0,
   },
-  compactCopy: { flexBasis: '8rem', textWrap: 'pretty' },
+  compactCopy: { flexBasis: '8rem' },
   title: {
     margin: 0,
     fontSize: type.bodySize,

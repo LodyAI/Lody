@@ -15,6 +15,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[2],
     paddingBlock: space[2],
+    lineHeight: type.bodyLeading,
     color: colors.label,
   },
   name: { flexGrow: 1, minWidth: 0, overflowWrap: 'anywhere' },

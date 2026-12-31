@@ -9,6 +9,7 @@ import { useMayInvite } from '@/hooks/use-may-invite';
 
 import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import { WorkspaceAvatar } from '@/components/workspace-avatar';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeRadius, themeSpace } from '../../style/theme-scale.stylex';
 import { sheetSurface } from './sheet-surface';
@@ -143,11 +144,15 @@ const styles = stylex.create({
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
   },
-  rowDetail: { display: 'block', fontSize: '0.8rem', color: themeColors.mutedForeground },
+  rowDetail: {
+    display: 'block',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: themeColors.mutedForeground },
   /** What a tap does, on a workspace that is not open on this phone yet. */
   open: {
     flexShrink: 0,
-    fontSize: '0.9rem',
+    fontSize: text.bodySize,
     fontWeight: themeFontWeight.medium,
     color: themeColors.mutedForeground,
   },

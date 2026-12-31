@@ -10,7 +10,7 @@ import { duration, ease, space, text } from '@lody/ui/tokens/scales.stylex';
 export const HomeSetupRows = createContext<'remaining' | 'all' | null>(null);
 
 const styles = stylex.create({
-  root: { color: colors.label },
+  root: { color: colors.label, textWrap: 'pretty' },
   home: { paddingInline: space[3] },
   header: {
     display: 'flex',

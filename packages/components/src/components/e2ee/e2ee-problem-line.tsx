@@ -12,6 +12,7 @@ const styles = stylex.create({
     lineHeight: type.subheadlineLeading,
     color: colors.destructive,
     overflowWrap: 'anywhere',
+    textWrap: 'pretty',
     animationName: appear,
     animationDuration: duration.regular,
     animationTimingFunction: ease.standard,

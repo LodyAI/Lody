@@ -17,6 +17,7 @@ const styles = stylex.create({
     backgroundColor: colors.elevatedBackground,
     boxShadow: shadow.card,
     color: colors.label,
+    textWrap: 'pretty',
   },
   home: { padding: space[3] },
   actions: {

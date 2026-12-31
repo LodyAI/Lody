@@ -103,6 +103,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[2],
     paddingBlock: space[1],
+    lineHeight: type.bodyLeading,
     color: colors.label,
   },
   choice: {

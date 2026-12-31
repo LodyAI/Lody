@@ -84,7 +84,11 @@ const styles = stylex.create({
   instruction: { display: 'grid', gap: space[1] },
   call: { margin: 0, fontSize: 'inherit', lineHeight: 'inherit', fontWeight: 500 },
   // Directly above the answers: they are the answer to its question.
-  match: { display: 'grid', gap: space[3], overflowWrap: 'anywhere' },
+  match: {
+    display: 'grid',
+    gap: { default: space[4], [SIDEWAYS]: space[3] },
+    overflowWrap: 'anywhere',
+  },
   // A phone on its side has no height for all of it and for who is asking.
   roomy: { minWidth: { default: null, [SIDEWAYS]: '40rem' } },
   required: {

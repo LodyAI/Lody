@@ -11,7 +11,7 @@ const styles = stylex.create({
     display: 'grid',
     gridTemplateColumns: 'minmax(0, 1fr)',
     alignContent: 'space-around',
-    gap: space[3],
+    gap: space[4],
     fontSize: type.bodySize,
     lineHeight: type.bodyLeading,
     color: colors.label,
