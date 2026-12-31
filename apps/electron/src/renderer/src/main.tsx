@@ -275,14 +275,26 @@ try {
       console.warn('[Lody] Workspace layout preload failed', error)
     })
   }
+  const requireCanonicalWasm =
+    typeof __LODY_REQUIRE_CANONICAL_WASM__ === 'boolean' && __LODY_REQUIRE_CANONICAL_WASM__
   const [, devbar, appServerSession] = await Promise.all([
     initI18n(bootLanguage),
     getIpcServices()
       ?.app.getDevbarConfig()
       .catch(() => null),
     initRendererAppServerBridge(undefined, {
-      loadCanonicalWasm: loadCanonicalWasmModule
-    }).catch(() => null)
+      loadCanonicalWasm: loadCanonicalWasmModule,
+      requireCanonicalWasm
+    }).catch((error) => {
+      if (
+        requireCanonicalWasm &&
+        error instanceof Error &&
+        error.message.includes('canonical_wasm_bundle_missing')
+      ) {
+        throw error
+      }
+      return null
+    })
   ])
   if (appServerSession) {
     if (appServerSession.canonicalProvider) {

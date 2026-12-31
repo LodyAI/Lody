@@ -29,6 +29,11 @@ const electronWorkspaceDeps = Object.keys(
   ).dependencies ?? {}
 ).filter((dep) => dep.startsWith('@lody/'))
 
+function isTruthyFlag(value: string | undefined): boolean {
+  const normalized = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  return normalized === '1' || normalized === 'true' || normalized === 'yes'
+}
+
 function getGitCommitHash(): string {
   try {
     return execSync('git rev-parse HEAD').toString().trim().slice(0, 8)
@@ -114,11 +119,24 @@ function buildViteEnvDefine(env: Record<string, string>): Record<string, string>
 export default defineConfig((context) => {
   const platform = process.env.VITE_LODY_PLATFORM?.trim() || 'local'
   const lodyNext = process.env.LODY_NEXT?.trim() === '1'
+  const requireCanonicalWasmDefine = {
+    __LODY_REQUIRE_CANONICAL_WASM__: JSON.stringify(
+      isTruthyFlag(process.env.LODY_REQUIRE_CANONICAL_WASM)
+    )
+  }
   if (!['local', 'cloud'].includes(platform))
     throw new Error(`Unsupported VITE_LODY_PLATFORM: ${platform}`)
   if (platform === 'cloud') {
     const cloud = cloudConfig(context)
-    if (!lodyNext) return cloud
+    if (!lodyNext) {
+      return {
+        ...cloud,
+        renderer: {
+          ...cloud.renderer,
+          define: { ...cloud.renderer?.define, ...requireCanonicalWasmDefine }
+        }
+      }
+    }
     const nextDefines = {
       __LODY_NEXT_BUILD__: JSON.stringify(true),
       __LODY_NEXT_CLOUD_BUILD__: JSON.stringify(true)
@@ -135,6 +153,7 @@ export default defineConfig((context) => {
       },
       renderer: {
         ...cloud.renderer,
+        define: { ...cloud.renderer?.define, ...requireCanonicalWasmDefine },
         build: {
           ...cloud.renderer?.build,
           rollupOptions: {
@@ -169,7 +188,8 @@ export default defineConfig((context) => {
     __LODY_ELECTRON_RENDERER__: 'true',
     __BUILD_DATE__: JSON.stringify(new Date().toISOString()),
     __GIT_COMMIT__: JSON.stringify(getGitCommitHash()),
-    __APP_VERSION__: JSON.stringify(getAppVersion())
+    __APP_VERSION__: JSON.stringify(getAppVersion()),
+    ...requireCanonicalWasmDefine
   }
 
   return {

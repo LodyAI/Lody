@@ -6,6 +6,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const defaultRepoRoot = path.resolve(__dirname, '../../..')
 export const CANONICAL_WASM_FILES = Object.freeze(['lody_next_wasm.js', 'lody_next_wasm_bg.wasm'])
+export const CANONICAL_WASM_SOURCE_CRATES = Object.freeze([
+  'lody-app-protocol',
+  'lody-app-service',
+  'lody-client-sdk',
+  'lody-next-wasm',
+  'ports'
+])
 
 const USAGE =
   'Usage: node scripts/build-next-wasm.mjs [--force] [--release] [--require] [--out-dir <dir>]'
@@ -41,6 +48,82 @@ export function hasCanonicalWasmBundle(outDir, fsImpl = fs) {
   return CANONICAL_WASM_FILES.every((name) => isNonEmptyFile(path.join(outDir, name), fsImpl))
 }
 
+function statFileMtimeMs(filePath, fsImpl) {
+  try {
+    const stat = fsImpl.statSync(filePath)
+    return stat.isFile() ? stat.mtimeMs : null
+  } catch {
+    return null
+  }
+}
+
+function newestRsMtimeMsInDir(dirPath, fsImpl) {
+  let entries
+  try {
+    entries = fsImpl.readdirSync(dirPath, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  let newest = null
+  for (const entry of entries) {
+    const entryPath = path.join(dirPath, entry.name)
+    let mtime = null
+    if (entry.isDirectory()) {
+      mtime = newestRsMtimeMsInDir(entryPath, fsImpl)
+    } else if (entry.isFile() && entry.name.endsWith('.rs')) {
+      mtime = statFileMtimeMs(entryPath, fsImpl)
+    }
+    if (mtime !== null && (newest === null || mtime > newest)) {
+      newest = mtime
+    }
+  }
+  return newest
+}
+
+/**
+ * Returns true when the canonical Wasm bundle under `outDir` is missing, empty,
+ * or older than any tracked Rust workspace manifest or source file.
+ * When none of the tracked source paths exist under `repoRoot` (for example in
+ * synthetic temp-dir tests), returns false so an existing bundle is reused.
+ */
+export function isCanonicalWasmStale(
+  repoRoot = defaultRepoRoot,
+  outDir = defaultCanonicalWasmOutDir(repoRoot),
+  fsImpl = fs
+) {
+  let oldestBundleMtimeMs = Infinity
+  for (const name of CANONICAL_WASM_FILES) {
+    try {
+      const stat = fsImpl.statSync(path.join(outDir, name))
+      if (!stat.isFile() || stat.size <= 0) return true
+      if (stat.mtimeMs < oldestBundleMtimeMs) oldestBundleMtimeMs = stat.mtimeMs
+    } catch {
+      return true
+    }
+  }
+
+  const cliRsDir = path.join(repoRoot, 'apps', 'cli-rs')
+  let newestSourceMtimeMs = null
+  const record = (mtime) => {
+    if (mtime !== null && (newestSourceMtimeMs === null || mtime > newestSourceMtimeMs)) {
+      newestSourceMtimeMs = mtime
+    }
+  }
+
+  record(statFileMtimeMs(path.join(cliRsDir, 'Cargo.toml'), fsImpl))
+  record(statFileMtimeMs(path.join(cliRsDir, 'Cargo.lock'), fsImpl))
+  for (const crate of CANONICAL_WASM_SOURCE_CRATES) {
+    const crateDir = path.join(cliRsDir, 'crates', crate)
+    record(statFileMtimeMs(path.join(crateDir, 'Cargo.toml'), fsImpl))
+    record(newestRsMtimeMsInDir(path.join(crateDir, 'src'), fsImpl))
+  }
+
+  if (newestSourceMtimeMs === null) {
+    return false
+  }
+  return newestSourceMtimeMs > oldestBundleMtimeMs
+}
+
 function formatSpawnFailure(step, result) {
   if (result.error) return `${step}: ${result.error.message}`
   const detail = (result.stderr ?? '').trim() || (result.stdout ?? '').trim()
@@ -50,7 +133,8 @@ function formatSpawnFailure(step, result) {
 
 /**
  * Ensures the generated `lody-next-wasm` web bundle exists under `outDir`.
- * Reuses an existing non-empty bundle unless `force` is true.
+ * Reuses an existing non-empty, up-to-date bundle unless `force` is true or
+ * tracked Rust sources are newer than the bundle.
  * Throws an actionable error when the build fails or outputs remain missing.
  */
 export function ensureCanonicalNextWasm({
@@ -68,7 +152,11 @@ export function ensureCanonicalNextWasm({
   const isRequired = required ?? isTruthyFlag(env.LODY_REQUIRE_CANONICAL_WASM)
   const prefix = isRequired ? '[next-wasm] (required) ' : '[next-wasm] '
 
-  if (!force && hasCanonicalWasmBundle(outDir, fsImpl)) {
+  if (
+    !force &&
+    hasCanonicalWasmBundle(outDir, fsImpl) &&
+    !isCanonicalWasmStale(repoRoot, outDir, fsImpl)
+  ) {
     return { built: false, present: true, outDir }
   }
 
@@ -140,7 +228,9 @@ export function parseBuildNextWasmArgs(argv) {
   }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
-    if (arg === '--force') {
+    if (arg === '--') {
+      continue
+    } else if (arg === '--force') {
       options.force = true
     } else if (arg === '--release') {
       options.release = true

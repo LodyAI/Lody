@@ -1,10 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import {
-  defaultCanonicalWasmOutDir,
-  ensureCanonicalNextWasm,
-  hasCanonicalWasmBundle
-} from './build-next-wasm.mjs'
+import { ensureCanonicalNextWasm } from './build-next-wasm.mjs'
 
 const electronDir = fileURLToPath(new URL('../', import.meta.url))
 const electronViteEntry = fileURLToPath(
@@ -38,7 +34,7 @@ function run(entry, args) {
 
 const shouldBuildWasm = process.env.LODY_BUILD_CANONICAL_WASM === '1'
 const requireWasm = process.env.LODY_REQUIRE_CANONICAL_WASM === '1'
-if (shouldBuildWasm || (requireWasm && !hasCanonicalWasmBundle(defaultCanonicalWasmOutDir()))) {
+if (shouldBuildWasm || requireWasm) {
   ensureCanonicalNextWasm({
     require: requireWasm,
     stdio: 'inherit'
