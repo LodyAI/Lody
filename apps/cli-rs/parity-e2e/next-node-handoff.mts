@@ -279,13 +279,6 @@ async function runNextPhase(
       return reply.reply.data;
     };
 
-    const invokeNext = async <T,>(action: string, payload: unknown): Promise<T> => {
-      const dataField = await desktop<{ value?: T; error?: string }>(ui!, action, payload);
-      if (dataField.error !== undefined) throw new Error(dataField.error);
-      assert.ok('value' in dataField, `missing ${action} response`);
-      return dataField.value as T;
-    };
-
     const canonical = async <T,>(
       method: string,
       params: unknown,
@@ -307,6 +300,7 @@ async function runNextPhase(
       }
     };
     let nextWatchCloseId = 100;
+    let nextRangeId = 200;
     const closeWatch = (watchId: number) =>
       canonical('watch/close', { watchId }, { id: nextWatchCloseId++, priority: 'p0' });
 
@@ -447,70 +441,91 @@ async function runNextPhase(
       expected.loroTexts.slice(2, 4)
     );
 
-    // Read structured tool blocks from a normal-length Loro assistant row via `nextBlocks`.
+    const readRange = (
+      sessionId: string,
+      id: string,
+      version: number,
+      field: { kind: 'blocks' } | { kind: 'body' },
+      offset: number,
+      bytes: number
+    ) =>
+      canonical<{
+        scopeId: number;
+        id: string;
+        version: number;
+        start: number;
+        data: string;
+        next: { offset: number } | null;
+      }>(
+        'view/read',
+        {
+          query: {
+            workspaceId: access.workspaceId,
+            sessionId,
+            id,
+            version,
+            field,
+          },
+          range: {
+            start: { offset },
+            bytes,
+          },
+        },
+        { id: nextRangeId++ }
+      );
+
+    // Read structured tool blocks from a normal-length Loro assistant row via canonical `view/read` range.
     currentStage = 'phase2-loro-blocks';
     const loroAssistant = loroTail.items[1]!;
     assert.equal(loroAssistant.detail?.role, 'assistant');
     assert.notEqual(loroAssistant.detail?.truncated, true);
-    const callBlocks = (
-      sessionId: string,
-      id: string,
-      version: number,
-      extra: Json = {}
-    ) =>
-      invokeNext<{
-        id: string;
-        version: number;
-        items: Array<{
-          kind: string;
-          text?: string;
-          truncated?: boolean;
-          id?: string;
-          title?: string;
-          status?: string;
-          toolKind?: string;
-          toolName?: string;
-        }>;
-        nextCursor?: string;
-      }>('nextBlocks', {
-        workspaceId: access.workspaceId,
-        data: { sessionId, id, version, ...extra },
-      });
+    const callBlocks = (sessionId: string, id: string, version: number, offset = 0, bytes = 256) =>
+      readRange(sessionId, id, version, { kind: 'blocks' }, offset, bytes);
     await assert.rejects(
       callBlocks(expected.loroSessionId, loroAssistant.id, (loroAssistant.version + 1) >>> 0),
       { message: 'stale' },
-      'nextBlocks with wrong version must be rejected'
+      'blocks range read with wrong version must be rejected'
     );
     await assert.rejects(
       callBlocks(expected.longSessionId, loroAssistant.id, loroAssistant.version),
       { message: 'stale' },
-      'nextBlocks across sessions must be rejected'
+      'blocks range read across sessions must be rejected'
     );
-    const loroBlocks: Array<{
+    let blocksJson = '';
+    let blocksOffset: number | undefined = 0;
+    let blocksSlices = 0;
+    for (let pageIndex = 0; pageIndex < 32; pageIndex += 1) {
+      const slice = await callBlocks(
+        expected.loroSessionId,
+        loroAssistant.id,
+        loroAssistant.version,
+        blocksOffset
+      );
+      assert.equal(slice.scopeId, access.scopeId);
+      assert.equal(slice.id, loroAssistant.id);
+      assert.equal(slice.version, loroAssistant.version);
+      assert.equal(slice.start, blocksOffset);
+      assert.ok(slice.data.length > 0, 'blocks range slice must not be empty');
+      blocksJson += slice.data;
+      blocksSlices += 1;
+      if (slice.next === null) {
+        blocksOffset = undefined;
+        break;
+      }
+      assert.equal(slice.next.offset, Buffer.byteLength(blocksJson));
+      blocksOffset = slice.next.offset;
+    }
+    assert.equal(blocksOffset, undefined, 'blocks range pagination exceeded bounded loop');
+    assert.ok(blocksSlices >= 2, `expected multi-chunk blocks range read, got ${blocksSlices}`);
+    const loroBlocks = JSON.parse(blocksJson) as Array<{
       kind: string;
       text?: string;
       id?: string;
       title?: string;
       status?: string;
       toolKind?: string;
-    }> = [];
-    let blocksCursor: string | undefined;
-    for (let pageIndex = 0; pageIndex < 16; pageIndex += 1) {
-      const page = await callBlocks(expected.loroSessionId, loroAssistant.id, loroAssistant.version, {
-        limit: 1,
-        ...(blocksCursor ? { cursor: blocksCursor } : {}),
-      });
-      assert.equal(page.id, loroAssistant.id);
-      assert.equal(page.version, loroAssistant.version);
-      assert.ok(page.items.length > 0, 'nextBlocks page must not be empty');
-      loroBlocks.push(...page.items);
-      if (!page.nextCursor) {
-        blocksCursor = undefined;
-        break;
-      }
-      blocksCursor = page.nextCursor;
-    }
-    assert.equal(blocksCursor, undefined, 'nextBlocks pagination exceeded bounded loop');
+    }>;
+    assert.ok(Array.isArray(loroBlocks), 'blocks range payload must be a JSON array');
     const loroToolBlock = loroBlocks.find((item) => item.kind === 'toolCall');
     assert.ok(loroToolBlock, 'Loro assistant row must expose a toolCall block');
     assert.equal(loroToolBlock.title, 'Inspect workspace');
@@ -535,10 +550,7 @@ async function runNextPhase(
       assert.equal(row.detail?.truncated, true);
       assert.ok(row.body.length > 0 && row.body.length < full.length && full.startsWith(row.body));
       const body = (offset: number, version = row.version, sessionId = expected.longSessionId) =>
-        invokeNext<{ text: string; more: boolean }>('nextBody', {
-          workspaceId: access.workspaceId,
-          data: { sessionId, id: row.id, version, offset },
-        });
+        readRange(sessionId, row.id, version, { kind: 'body' }, offset, 16_384);
       const offset = Buffer.byteLength(row.body);
       await assert.rejects(body(offset, (row.version + 1) >>> 0), { message: 'stale' });
       await assert.rejects(body(offset, row.version, expected.loroSessionId), { message: 'stale' });
@@ -548,15 +560,24 @@ async function runNextPhase(
         message: 'invalidRequest',
       });
       let text = row.body;
-      // The escaped fixture exceeds two 32 KiB chunks. Follow the host's actual boundaries.
-      for (let part = 0; part < 4; part++) {
-        const chunk = await body(Buffer.byteLength(text));
-        assert.ok(chunk.text.length > 0);
-        text += chunk.text;
+      let bodyChunks = 0;
+      // Follow the host's actual byte boundaries until the full body is reconstructed.
+      for (let part = 0; part < 8; part++) {
+        const chunkOffset = Buffer.byteLength(text);
+        const chunk = await body(chunkOffset);
+        assert.equal(chunk.scopeId, access.scopeId);
+        assert.equal(chunk.id, row.id);
+        assert.equal(chunk.version, row.version);
+        assert.equal(chunk.start, chunkOffset);
+        assert.ok(chunk.data.length > 0);
+        text += chunk.data;
+        bodyChunks += 1;
         assert.ok(full.startsWith(text));
-        assert.equal(chunk.more, text.length < full.length);
-        if (!chunk.more) break;
+        assert.equal(chunk.next !== null, text.length < full.length);
+        if (chunk.next === null) break;
+        assert.equal(chunk.next.offset, Buffer.byteLength(text));
       }
+      assert.ok(bodyChunks >= 2, `expected multi-chunk body range read, got ${bodyChunks}`);
       assert.equal(text, full);
     }
 
@@ -568,7 +589,10 @@ async function runNextPhase(
     const { workspaceId } = access;
     const target = await watchLoro(targetWatch);
     const sibling = await watchLoro(siblingWatch, longQuery, 1);
-    assert.deepEqual(target.page.items.map((row) => row.body), expected.loroTexts.slice(2));
+    assert.deepEqual(
+      target.page.items.map((row) => row.body),
+      expected.loroTexts.slice(2)
+    );
     assert.deepEqual(sibling.page.items, tail.items);
     const lost = Promise.withResolvers<void>();
     const errors: Array<{ watchId?: number; state?: string; error?: string }> = [];
@@ -598,7 +622,9 @@ async function runNextPhase(
           command: {
             kind: 'upsert-doc',
             docId: 'session-' + expected.loroSessionId,
-            ...(restore ? { patch: { historyBackend: 'loro' } } : { patch: {}, clear: ['historyBackend'] }),
+            ...(restore
+              ? { patch: { historyBackend: 'loro' } }
+              : { patch: {}, clear: ['historyBackend'] }),
           },
         });
         assert.equal(receipt.outcome, 'committed');

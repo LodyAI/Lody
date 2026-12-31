@@ -6,7 +6,7 @@ use crate::js_text::js_trim;
 use crate::roost_history::entry_business_id;
 use lody_app_protocol::next::{
     AnchorStatus, BlockSubField, Coverage, Error, FieldTarget, Message, RangeRead, RangeResult,
-    RangeStart, Revision, RowDetail, ScopeId, SessionFactsResult, SessionId, Sync, TurnId,
+    RangeStart, Reply, Revision, RowDetail, ScopeId, SessionFactsResult, SessionId, Sync, TurnId,
     TurnOrderResult, TurnOrdering, TurnSummaryDetail,
 };
 use serde_json::{Value, json};
@@ -939,7 +939,48 @@ pub fn asset_chunk_to_range(
     }
 }
 
-/// Slice a non-asset field from one authorized turn entry on UTF-8 boundaries.
+fn range_envelope_overhead(
+    scope_id: ScopeId,
+    req: &RangeRead,
+    offset: u64,
+    with_next: bool,
+) -> Result<u32, Error> {
+    let probe = RangeResult {
+        scope_id,
+        id: req.query.id.clone(),
+        version: req.query.version,
+        start: offset,
+        data: String::new(),
+        next: with_next.then_some(RangeStart::Offset(u64::MAX)),
+    };
+    let encoded = serde_json::to_vec(&Reply {
+        id: u32::MAX,
+        result: &probe,
+    })
+    .map_err(|_| Error::InvalidRequest)?;
+    u32::try_from(encoded.len()).map_err(|_| Error::BudgetTooSmall)
+}
+
+fn fit_utf8_prefix_for_json_budget(text: &str, max_json_bytes: usize) -> (usize, bool) {
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let ch_len = json_escaped_char_len(ch);
+        let Some(next_used) = used.checked_add(ch_len) else {
+            return (end, true);
+        };
+        if next_used > max_json_bytes {
+            return (end, true);
+        }
+        used = next_used;
+        end = idx + ch.len_utf8();
+    }
+    (end, false)
+}
+
+/// Slice a non-asset field from one authorized turn entry on UTF-8 boundaries,
+/// reserving exact JSON-RPC `RangeResult` envelope overhead and counting
+/// JSON-escaped bytes so the returned slice always fits `req.range.bytes`.
 pub fn slice_entry_range(
     scope_id: ScopeId,
     entry: &Value,
@@ -948,46 +989,92 @@ pub fn slice_entry_range(
     let RangeStart::Offset(offset) = req.range.start else {
         return Err(Error::InvalidRequest);
     };
-    let max_bytes = req.range.bytes.saturating_sub(128).max(1);
-    if req.query.field == FieldTarget::Body {
-        let (data, next) =
-            body_chunk_for_range(entry, &req.query.id.0, req.query.version, offset, max_bytes)?;
-        return Ok(RangeResult {
+    let overhead_with_next = range_envelope_overhead(scope_id, req, offset, true)?;
+    let overhead_without_next = range_envelope_overhead(scope_id, req, offset, false)?;
+    if req.range.bytes < overhead_without_next {
+        return Err(Error::BudgetTooSmall);
+    }
+    let budget_with_next = req.range.bytes.saturating_sub(overhead_with_next);
+    let budget_without_next = req.range.bytes.saturating_sub(overhead_without_next);
+
+    let result = if req.query.field == FieldTarget::Body {
+        if budget_with_next > 0 {
+            let (data, next) = body_chunk_for_range(
+                entry,
+                &req.query.id.0,
+                req.query.version,
+                offset,
+                budget_with_next,
+            )?;
+            RangeResult {
+                scope_id,
+                id: req.query.id.clone(),
+                version: req.query.version,
+                start: offset,
+                data,
+                next,
+            }
+        } else if budget_without_next > 0 {
+            let (data, next) = body_chunk_for_range(
+                entry,
+                &req.query.id.0,
+                req.query.version,
+                offset,
+                budget_without_next,
+            )?;
+            if next.is_some() {
+                return Err(Error::BudgetTooSmall);
+            }
+            RangeResult {
+                scope_id,
+                id: req.query.id.clone(),
+                version: req.query.version,
+                start: offset,
+                data,
+                next: None,
+            }
+        } else {
+            return Err(Error::BudgetTooSmall);
+        }
+    } else {
+        let text =
+            extract_field_text(entry, &req.query.id.0, req.query.version, &req.query.field)?;
+        let start = usize::try_from(offset).map_err(|_| Error::InvalidRequest)?;
+        if start > text.len() || !text.is_char_boundary(start) {
+            return Err(Error::InvalidRequest);
+        }
+        let rest = text.get(start..).ok_or(Error::InvalidRequest)?;
+        let (all_end, exceeds_final_budget) =
+            fit_utf8_prefix_for_json_budget(rest, budget_without_next as usize);
+        let (end, truncated) = if !exceeds_final_budget {
+            (all_end, false)
+        } else {
+            let (chunk_end, _) = fit_utf8_prefix_for_json_budget(rest, budget_with_next as usize);
+            if chunk_end == 0 && !rest.is_empty() {
+                return Err(Error::BudgetTooSmall);
+            }
+            (chunk_end, true)
+        };
+        let data = rest.get(..end).ok_or(Error::InvalidRequest)?.to_owned();
+        let next = if truncated {
+            let next_off = start.checked_add(end).ok_or(Error::InvalidRequest)?;
+            Some(RangeStart::Offset(
+                u64::try_from(next_off).map_err(|_| Error::InvalidRequest)?,
+            ))
+        } else {
+            None
+        };
+        RangeResult {
             scope_id,
             id: req.query.id.clone(),
             version: req.query.version,
             start: offset,
             data,
             next,
-        });
-    }
-    let text = extract_field_text(entry, &req.query.id.0, req.query.version, &req.query.field)?;
-    let start = usize::try_from(offset).map_err(|_| Error::InvalidRequest)?;
-    if start > text.len() || !text.is_char_boundary(start) {
-        return Err(Error::InvalidRequest);
-    }
-    let rest = text.get(start..).ok_or(Error::InvalidRequest)?;
-    let mut end = rest.len().min(max_bytes as usize);
-    while end > 0 && !rest.is_char_boundary(end) {
-        end -= 1;
-    }
-    if end == 0 && !rest.is_empty() {
-        return Err(Error::BudgetTooSmall);
-    }
-    let data = rest.get(..end).ok_or(Error::InvalidRequest)?.to_owned();
-    let next_off = start.checked_add(end).ok_or(Error::InvalidRequest)?;
-    let next = (next_off < text.len())
-        .then(|| u64::try_from(next_off).ok())
-        .flatten()
-        .map(RangeStart::Offset);
-    Ok(RangeResult {
-        scope_id,
-        id: req.query.id.clone(),
-        version: req.query.version,
-        start: offset,
-        data,
-        next,
-    })
+        }
+    };
+    result.validated_len(u32::MAX, &req.range)?;
+    Ok(result)
 }
 
 fn extract_safe_user_input(entry: &Value) -> Value {
@@ -1908,5 +1995,127 @@ mod tests {
         assert_eq!(blocks[2]["machineId"], "m-1");
         assert_eq!(blocks[2]["uploadedAt"], 1735689600000u64);
         assert_eq!(blocks[2]["textPreview"], false);
+    }
+
+    #[test]
+    fn slice_entry_range_respects_envelope_and_json_escaping_across_multichunk_body_and_blocks() {
+        use lody_app_protocol::next::{RangeQuery, RangeWindow, WorkspaceId};
+
+        let uuid_id = "11111111-2222-4333-8444-555555555555";
+        let full_body = format!(
+            "prefix-{}🧭-\"quoted\"\\path\n{}",
+            "a".repeat(20_000),
+            "b".repeat(20_000)
+        );
+        let entry = json!({
+            "id": uuid_id,
+            "role": "assistant",
+            "items": [
+                { "type": "text", "text": full_body },
+                {
+                    "type": "tool_call",
+                    "toolCallId": "tc-escape-1",
+                    "title": "Inspect \"quoted\" workspace",
+                    "kind": "read",
+                    "status": "completed"
+                }
+            ]
+        });
+        let ver = project_turns(&entry)[0].version;
+
+        // Multi-chunk Body with UUID id at bytes = 16_384 and 32_768 must always satisfy validated_len.
+        for window_bytes in [16_384u32, 32_768u32] {
+            let mut assembled = String::new();
+            let mut offset = 0u64;
+            let mut chunks = 0usize;
+            loop {
+                let req = RangeRead {
+                    query: RangeQuery {
+                        workspace_id: WorkspaceId("lw_range".to_owned()),
+                        session_id: SessionId("s-range".to_owned()),
+                        id: TurnId(uuid_id.to_owned()),
+                        version: ver,
+                        field: FieldTarget::Body,
+                    },
+                    range: RangeWindow {
+                        start: RangeStart::Offset(offset),
+                        rows: None,
+                        bytes: window_bytes,
+                    },
+                };
+                let slice = slice_entry_range(ScopeId(7), &entry, &req).expect("body chunk");
+                assert!(slice.validated_len(u32::MAX, &req.range).is_ok());
+                assert!(!slice.data.is_empty());
+                assembled.push_str(&slice.data);
+                chunks += 1;
+                match slice.next {
+                    Some(RangeStart::Offset(next)) => {
+                        assert_eq!(next, assembled.len() as u64);
+                        offset = next;
+                    }
+                    Some(RangeStart::Cursor(_)) => panic!("unexpected cursor"),
+                    None => break,
+                }
+                assert!(chunks < 8, "body chunking must terminate promptly");
+            }
+            assert!(
+                chunks >= 2,
+                "window_bytes={window_bytes} should exercise multi-chunk body streaming"
+            );
+            assert_eq!(assembled, full_body);
+        }
+
+        // Quote-heavy Blocks JSON at tight bytes = 256 must stream cleanly without BudgetTooSmall.
+        let blocks_entry = json!({
+            "id": uuid_id,
+            "role": "assistant",
+            "items": [
+                { "type": "text", "text": "Inspect \"quoted\" \\path\nline2" },
+                {
+                    "type": "tool_call",
+                    "toolCallId": "tc-escape-1",
+                    "title": "Inspect \"quoted\" workspace",
+                    "kind": "read",
+                    "status": "completed"
+                }
+            ]
+        });
+        let blocks_ver = project_turns(&blocks_entry)[0].version;
+        let mut blocks_raw = String::new();
+        let mut offset = 0u64;
+        let mut block_chunks = 0usize;
+        loop {
+            let req = RangeRead {
+                query: RangeQuery {
+                    workspace_id: WorkspaceId("lw_range".to_owned()),
+                    session_id: SessionId("s-range".to_owned()),
+                    id: TurnId(uuid_id.to_owned()),
+                    version: blocks_ver,
+                    field: FieldTarget::Blocks,
+                },
+                range: RangeWindow {
+                    start: RangeStart::Offset(offset),
+                    rows: None,
+                    bytes: 256,
+                },
+            };
+            let slice = slice_entry_range(ScopeId(7), &blocks_entry, &req).expect("blocks chunk");
+            assert!(slice.validated_len(u32::MAX, &req.range).is_ok());
+            assert!(!slice.data.is_empty());
+            blocks_raw.push_str(&slice.data);
+            block_chunks += 1;
+            match slice.next {
+                Some(RangeStart::Offset(next)) => {
+                    assert_eq!(next, blocks_raw.len() as u64);
+                    offset = next;
+                }
+                Some(RangeStart::Cursor(_)) => panic!("unexpected cursor"),
+                None => break,
+            }
+            assert!(block_chunks < 32, "blocks chunking must terminate promptly");
+        }
+        assert!(block_chunks >= 2, "bytes=256 must span multiple block slices");
+        let parsed: Vec<Value> = serde_json::from_str(&blocks_raw).expect("valid blocks json");
+        assert!(parsed.iter().any(|item| item["id"] == "tc-escape-1"));
     }
 }
