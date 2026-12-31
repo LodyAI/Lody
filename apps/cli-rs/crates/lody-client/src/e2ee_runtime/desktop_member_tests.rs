@@ -2,7 +2,7 @@
 //! `parity-e2e/mobile-selfhost-server.mts`.
 
 use super::*;
-use crate::e2ee_runtime::ops::decode_v2_member_key_package;
+use crate::e2ee_runtime::ops::{decode_v2_member_key_package, derive_invite_safety_number};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
@@ -15,6 +15,9 @@ pub(super) struct MemberRelay {
     after_submit: Option<Box<dyn FnOnce() + Send>>,
     failing_mailbox_puts: u32,
     cancel_pending_retires: u32,
+    /// Keeps the next signed admission and answers as if the network had failed.
+    pub(super) withhold_next_admission: bool,
+    member_limit_reached: bool,
     /// Holds the next admission append until released: `(entered, release)`.
     pub(super) admission_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     pub(super) machines: machine_tests::MachineRelay,
@@ -151,6 +154,10 @@ impl MemberRelay {
                     .iter()
                     .filter(|r| r["workspaceId"] == workspace_id && r["state"] == "pending")
                     .cloned()
+                    .map(|mut item| {
+                        item["memberLimitReached"] = json!(self.member_limit_reached);
+                        item
+                    })
                     .collect();
                 Ok(json!({
                     "invitations": invitations,
@@ -190,6 +197,7 @@ impl MemberRelay {
 const OWNER: &str = "0123456789abcdefghjkmnpqrstvwxyz";
 const BOB: &str = "1123456789abcdefghjkmnpqrstvwxyz";
 const CAROL: &str = "2123456789abcdefghjkmnpqrstvwxyz";
+const DAVE: &str = "3123456789abcdefghjkmnpqrstvwxyz";
 
 struct Person {
     engine: Arc<LoroE2eeRuntimeEngine>,
@@ -273,11 +281,26 @@ impl Team {
         request["requestId"].as_str().unwrap().to_string()
     }
 
-    async fn approve(&self, request_id: &str) -> Value {
+    /// The key package the owner reviews for `request_id` in the pending list.
+    async fn listed_package(&self, request_id: &str) -> String {
+        let listed = self
+            .ok(&self.owner, "desktop_member_join_requests", json!({}))
+            .await;
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["requestId"] == request_id)
+            .and_then(|item| item["keyPackageHex"].as_str())
+            .unwrap()
+            .to_string()
+    }
+
+    async fn approve(&self, request_id: &str, key_package_hex: &str) -> Value {
         self.ok(
             &self.owner,
             "desktop_approve_member_join",
-            json!({ "requestId": request_id, "mode": "explicit" }),
+            json!({ "requestId": request_id, "mode": "explicit", "keyPackageHex": key_package_hex }),
         )
         .await
     }
@@ -285,7 +308,7 @@ impl Team {
     /// Full join; returns the membership id.
     async fn join(&self, who: &Person) -> String {
         let id = self.request_join(who).await;
-        self.approve(&id).await;
+        self.approve(&id, &self.listed_package(&id).await).await;
         let claim = self
             .ok(who, "desktop_claim_member_join", json!({ "requestId": id }))
             .await;
@@ -408,6 +431,40 @@ async fn desktop_member_invite_join_approve_and_new_member_decrypts() {
     assert_eq!(listed["items"][0]["requestId"], id.as_str());
     assert_eq!(listed["items"][0]["accountId"], BOB);
     assert_eq!(listed["items"][0]["requestMac"].as_str().unwrap().len(), 64);
+    let package = listed["items"][0]["keyPackageHex"].as_str().unwrap();
+    // Both people compare this number before the owner allows the request.
+    assert_eq!(
+        pending["safetyNumber"],
+        derive_invite_safety_number(package).as_str()
+    );
+
+    // A package other than the reviewed one is refused before anything is recorded.
+    let carol = team.person(CAROL);
+    let carol_id = team.request_join(&carol).await;
+    let other = team.listed_package(&carol_id).await;
+    let Err(error) = team
+        .run(
+            &team.owner,
+            "desktop_approve_member_join",
+            json!({ "requestId": id, "mode": "explicit", "keyPackageHex": other }),
+        )
+        .await
+    else {
+        panic!("approving another package must be refused");
+    };
+    assert_eq!(error.message, "e2ee_conflict");
+    let deliveries = team
+        .ok(&team.owner, "desktop_member_key_deliveries", json!({}))
+        .await;
+    assert_eq!(deliveries["items"], json!([]));
+    assert_eq!(
+        team.ok(&team.owner, "desktop_member_join_requests", json!({}))
+            .await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     let waiting = team
         .ok(
@@ -418,13 +475,13 @@ async fn desktop_member_invite_join_approve_and_new_member_decrypts() {
         .await;
     assert_eq!(waiting, json!({ "ready": false, "state": "pending" }));
 
-    let approved = team.approve(&id).await;
+    let approved = team.approve(&id, package).await;
     assert_eq!(
         approved,
         json!({ "admitted": true, "keyPending": true, "keyDelivery": "delivered" })
     );
     // A repeated click reconciles with the ledger instead of signing a second admission.
-    assert_eq!(team.approve(&id).await["admitted"], true);
+    assert_eq!(team.approve(&id, package).await["admitted"], true);
 
     let ready = team
         .ok(
@@ -443,6 +500,15 @@ async fn desktop_member_invite_join_approve_and_new_member_decrypts() {
     );
     let reply = team.seal(&bob, "reply").await;
     assert_eq!(team.read(&team.owner, &reply).await.unwrap(), "reply");
+}
+
+/// The TypeScript clients show the same digits for the same package.
+#[test]
+fn member_join_safety_number_matches_the_shared_vector() {
+    assert_eq!(
+        derive_invite_safety_number(r#"{"version":2,"evidenceHex":"00"}"#),
+        "94841 64122 34751 73346 90101 44082"
+    );
 }
 
 #[tokio::test]
@@ -474,7 +540,9 @@ async fn desktop_member_prepare_keeps_the_signing_account_across_submit_and_retr
     assert_eq!(retry["accountId"], BOB);
     assert_eq!(retry["requestId"], original);
     assert_eq!(retry["state"], "pending");
-    team.approve(original.as_str().unwrap()).await;
+    let original = original.as_str().unwrap();
+    team.approve(original, &team.listed_package(original).await)
+        .await;
     let committed = prepare().await.unwrap();
     assert_eq!(committed["accountId"], BOB);
     assert_eq!(committed["requestId"], original);
@@ -584,6 +652,59 @@ async fn desktop_member_requests_end_by_reject_revoke_and_cancel() {
         .ok(&team.owner, "desktop_member_join_requests", json!({}))
         .await;
     assert_eq!(listed["items"], json!([]));
+}
+
+#[tokio::test]
+async fn desktop_member_refusal_waits_until_a_signed_admission_cannot_commit() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let carol = team.person(CAROL);
+    let id = team.request_join(&bob).await;
+    let package = team.listed_package(&id).await;
+    let refuse = json!({ "requestId": id });
+
+    team.cloud.members.lock().withhold_next_admission = true;
+    team.run(
+        &team.owner,
+        "desktop_approve_member_join",
+        json!({ "requestId": id, "mode": "explicit", "keyPackageHex": package }),
+    )
+    .await
+    .expect_err("the relay withheld the admission");
+    let refused = team
+        .ok(&team.owner, "desktop_reject_member_join", refuse.clone())
+        .await;
+    assert_eq!(refused, json!({ "state": "allowed" }));
+
+    // A full workspace admits nobody, so its owner could not press Allow again.
+    let dave = team.person(DAVE);
+    let dave_id = team.request_join(&dave).await;
+    let dave_package = team.listed_package(&dave_id).await;
+    team.cloud.members.lock().withhold_next_admission = true;
+    team.cloud.members.lock().member_limit_reached = true;
+    team.run(
+        &team.owner,
+        "desktop_approve_member_join",
+        json!({ "requestId": dave_id, "mode": "explicit", "keyPackageHex": dave_package }),
+    )
+    .await
+    .expect_err("the relay turned the admission down");
+    let refused = team
+        .ok(
+            &team.owner,
+            "desktop_reject_member_join",
+            json!({ "requestId": dave_id }),
+        )
+        .await;
+    assert_eq!(refused, json!({ "state": "rejected" }));
+    team.cloud.members.lock().member_limit_reached = false;
+
+    // Carol's admission takes the place in the ledger that Bob's was signed for.
+    team.join(&carol).await;
+    let refused = team
+        .ok(&team.owner, "desktop_reject_member_join", refuse)
+        .await;
+    assert_eq!(refused, json!({ "state": "rejected" }));
 }
 
 #[tokio::test]
@@ -870,8 +991,9 @@ async fn desktop_member_key_delivery_survives_a_dropped_network_and_a_restart() 
     let carol = team.person(CAROL);
 
     let id = team.request_join(&bob).await;
+    let package = team.listed_package(&id).await;
     team.cloud.members.lock().failing_mailbox_puts = 1;
-    let approved = team.approve(&id).await;
+    let approved = team.approve(&id, &package).await;
     assert_eq!(approved["admitted"], true);
     assert_eq!(approved["keyDelivery"], "failed");
     let claim = team
@@ -901,8 +1023,9 @@ async fn desktop_member_key_delivery_survives_a_dropped_network_and_a_restart() 
 
     // The owner quits before delivery succeeds; the next list after reopening delivers.
     let id = team.request_join(&carol).await;
+    let package = team.listed_package(&id).await;
     team.cloud.members.lock().failing_mailbox_puts = 1;
-    assert_eq!(team.approve(&id).await["keyDelivery"], "failed");
+    assert_eq!(team.approve(&id, &package).await["keyDelivery"], "failed");
     let (reopened, _backend, task) = build_device_engine_at(
         &team.owner.dir,
         Arc::clone(&team.owner.kek),
@@ -951,10 +1074,11 @@ async fn desktop_member_key_delivery_survives_a_lost_reply() {
     let team = Team::new().await;
     let bob = team.person(BOB);
     let id = team.request_join(&bob).await;
+    let package = team.listed_package(&id).await;
 
     // The relay stores the envelope, but the owner never gets its answer.
     team.cloud.members.lock().machines.lose_next_mailbox_reply = true;
-    assert_eq!(team.approve(&id).await["keyDelivery"], "failed");
+    assert_eq!(team.approve(&id, &package).await["keyDelivery"], "failed");
     let retried = team
         .ok(
             &team.owner,
@@ -982,6 +1106,7 @@ async fn desktop_member_key_delivery_survives_a_list_poll_during_approval() {
     let team = Team::new().await;
     let bob = team.person(BOB);
     let id = team.request_join(&bob).await;
+    let package = team.listed_package(&id).await;
 
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -993,7 +1118,7 @@ async fn desktop_member_key_delivery_survives_a_list_poll_during_approval() {
             .await;
         release.notify_one();
     };
-    let (approved, ()) = tokio::join!(team.approve(&id), poll);
+    let (approved, ()) = tokio::join!(team.approve(&id, &package), poll);
     assert_eq!(approved["keyDelivery"], "delivered");
 }
 
@@ -1667,11 +1792,19 @@ async fn desktop_account_pairing_rejects_membership_mismatch_and_tampered_eviden
     .await
     .unwrap();
     let m2 = req2["requestId"].as_str().unwrap().to_string();
+    let listed2 = exec_json(
+        &team.owner.engine,
+        &ws2,
+        "desktop_member_join_requests",
+        json!({}),
+    )
+    .await
+    .unwrap();
     exec_json(
         &team.owner.engine,
         &ws2,
         "desktop_approve_member_join",
-        json!({ "requestId": m2, "mode": "explicit" }),
+        json!({ "requestId": m2, "mode": "explicit", "keyPackageHex": listed2["items"][0]["keyPackageHex"] }),
     )
     .await
     .unwrap();

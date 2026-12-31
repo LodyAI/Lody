@@ -242,6 +242,8 @@ let memberRelay: {
   submitted?: string[];
   /** The relay reports `committed` before the ledger shows the admission. */
   claimLies?: boolean;
+  /** The workspace admits nobody more. */
+  full?: boolean;
   /** Request ids an approver rejected. */
   rejected?: Set<string>;
   /** The latest invitation this device endorsed, as the relay stored it. */
@@ -569,7 +571,12 @@ export async function boot(
                 return { offer: memberRelay.invitation! };
               memberRelay.invitation = input.offer;
               memberRelay.invitedEmail = input.email;
-              return { offer: input.offer };
+              // A dishonest relay answers a link with a checkpoint of its own.
+              return {
+                offer: input.email
+                  ? input.offer
+                  : { ...input.offer, checkpointHash: 'ff'.repeat(32) },
+              };
             }),
           pending: (access) =>
             Effect.sync(() => {
@@ -582,6 +589,7 @@ export async function boot(
                   ...entry,
                   applicantName: 'Riley',
                   applicantEmail: 'r@example.test',
+                  memberLimitReached: memberRelay.full,
                 })),
                 hasMore: false,
                 seatPreview: null as never,
@@ -2854,11 +2862,14 @@ export async function runtimeInvoke(action: string) {
       case 'forbiddenTransfer':
         value = await runtime.transferOwnership!(offer.workspaceId, '0a'.repeat(16));
         break;
-      case 'memberInvite':
-        value = (
-          await runtime.createMemberInvitation!({ workspaceId: offer.workspaceId, mode: 'link' })
-        ).mode;
+      case 'memberInvite': {
+        const { mode, checkpointHash } = await runtime.createMemberInvitation!({
+          workspaceId: offer.workspaceId,
+          mode: 'link',
+        });
+        value = { mode, signed: checkpointHash === memberRelay.invitation!.checkpointHash };
         break;
+      }
       case 'memberApplicant':
         memberRelay.item = await Effect.runPromise(memberApplicant(41, 0x51));
         value = memberRelay.item.requestId;
@@ -2924,6 +2935,13 @@ export async function runtimeInvoke(action: string) {
           'explicit',
           memberRelay.item!.keyPackageHex
         );
+        break;
+      case 'memberReject':
+        value = await runtime.rejectMemberJoin!(offer.workspaceId, memberRelay.item!.requestId);
+        break;
+      case 'memberSetFull':
+        memberRelay.full = !memberRelay.full;
+        value = true;
         break;
       case 'memberAutomatic':
         value = await runtime.approveMemberJoin!(

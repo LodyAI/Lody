@@ -88,7 +88,7 @@ fn invite_role_key(workspace_id: &str, token: &str) -> String {
     format!("{workspace_id}\0{token}")
 }
 
-fn derive_invite_safety_number(key_package_json: &str) -> String {
+pub(super) fn derive_invite_safety_number(key_package_json: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(INVITE_SAFETY_NUMBER_DOMAIN.as_bytes());
     hasher.update(key_package_json.as_bytes());

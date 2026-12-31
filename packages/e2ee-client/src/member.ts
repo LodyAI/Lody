@@ -17,7 +17,7 @@ import {
 } from '@lody/e2ee-core/protocol';
 import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
-import type { E2eeMemberKeyPackage, E2eeMemberOffer } from '@lody/cloud-api';
+import type { E2eeMemberKeyPackage, E2eeMemberOffer, E2eeMemberReplies } from '@lody/cloud-api';
 import { fromHex, toHex } from './bytes';
 import type { PersonalPairingOffer } from './pairing';
 
@@ -371,6 +371,7 @@ export function memberPairingOfferFor(
 
 /** Domain separator for out-of-band invitation-link join-request MACs (invitation-trust §2). */
 export const MEMBER_JOIN_REQUEST_MAC_DOMAIN = 'lody-e2ee/member-join-request-mac/v1\0';
+const SAFETY_NUMBER_DOMAIN = 'lody-e2ee/safety-number/v1\0';
 const MEMBER_LINK_SECRET_BYTES = 16;
 const MEMBER_LINK_SECRET_PATTERN = /^[A-Za-z0-9_-]{22}$/;
 const MEMBER_REQUEST_MAC_PATTERN = /^[0-9a-f]{64}$/;
@@ -496,3 +497,27 @@ export function verifyMemberJoinRequestMac(input: {
   }
   return diff === 0;
 }
+
+/** The safety number of a join request: the applicant reads it out to an approver whose
+ * device cannot check the request. Every client derives these digits from the package. */
+export function memberSafetyNumber(keyPackageHex: string): string {
+  const digest = sha256(new TextEncoder().encode(SAFETY_NUMBER_DOMAIN + keyPackageHex));
+  const words = new DataView(digest.buffer, digest.byteOffset);
+  return Array.from({ length: 6 }, (_, i) =>
+    String(words.getUint32(i * 4) % 100_000).padStart(5, '0')
+  ).join(' ');
+}
+
+/** Whether the relay says that it would not admit this waiting request now: the free plan is
+ * full, or a payment is due. */
+export const memberAdmissionBlocked = (
+  { items, seatPreview }: Pick<E2eeMemberReplies['pending'], 'items' | 'seatPreview'>,
+  requestId: string
+): boolean =>
+  items.some(
+    (item) =>
+      item.requestId === requestId &&
+      item.state === 'pending' &&
+      (item.memberLimitReached === true ||
+        (seatPreview?.status === 'billed' && seatPreview.paymentAction !== undefined))
+  );

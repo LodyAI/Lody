@@ -1254,9 +1254,14 @@ impl LoroE2eeRuntimeEngine {
             .await
             .map_cloud()?;
         sync_meta_from_vault(&mut meta, &unlocked.vault, false);
+        // An older record would keep a workspace verified that the new vault does not open.
+        meta.workspaces
+            .retain(|id, _| covered.iter().any(|item| item.ws.0 == *id));
         self.clear_replacing_and_save_meta(account_id, &mut meta)?;
         *self.cached_recovery_vault.lock().await = Some(unlocked.vault);
-        Ok(json!({ "outcome": "Committed" }))
+        // The service lists the workspaces, so the caller must see which ones were sealed.
+        let proven: Vec<&str> = covered.iter().map(|item| item.ws.0.as_str()).collect();
+        Ok(json!({ "outcome": "Committed", "proven": proven }))
     }
 
     async fn desktop_run_replacement(

@@ -516,10 +516,10 @@ void test('routes table-driven e2ee actions to lody-app-server with exact payloa
     ['memberJoinRequests', ['ws-m'], 'desktop_member_join_requests', 'ws-m', {}],
     [
       'approveMemberJoin',
-      ['ws-m', 'req', 'explicit'],
+      ['ws-m', 'req', 'explicit', 'pkg'],
       'desktop_approve_member_join',
       'ws-m',
-      { requestId: 'req', mode: 'explicit' }
+      { requestId: 'req', mode: 'explicit', keyPackageHex: 'pkg' }
     ],
     [
       'rejectMemberJoin',

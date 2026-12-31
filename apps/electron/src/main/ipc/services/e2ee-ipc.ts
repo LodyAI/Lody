@@ -32,7 +32,11 @@ import type {
 import { LedgerJoinSource, LedgerLogError, type RecoveryVaultStore } from '@lody/e2ee-core/services'
 import { Bytes, deviceIdOf, type JoinAnchor } from '@lody/e2ee-core/protocol'
 import { joinWorkspaceFromAnchor } from '@lody/e2ee-client/checkpoint-join'
-import { computeMemberJoinRequestMac } from '@lody/e2ee-client/member'
+import {
+  computeMemberJoinRequestMac,
+  memberAdmissionBlocked,
+  memberSafetyNumber
+} from '@lody/e2ee-client/member'
 import { PersonalHostError } from '@lody/e2ee-client/errors'
 import { isLocalPlatform } from '../../platform'
 import {
@@ -934,12 +938,17 @@ export class E2eeIpc extends ProductWindowIpcService {
         throw new Error('e2ee_member_invitation_request_pending')
       throw error
     })
+    const stored = result.offer.token === offer.token
+    // Inviting an email again answers with its earlier invitation.
     if (
       result.offer.workspaceId !== offer.workspaceId ||
-      result.offer.genesisHash !== offer.genesisHash
+      result.offer.genesisHash !== offer.genesisHash ||
+      (!stored && input.mode === 'link')
     )
       throw new Error('e2ee_conflict')
-    return result.offer
+    // A link's pins must not pass through the relay, which could have changed the
+    // checkpoint: hand out what this device signed.
+    return stored ? offer : result.offer
   }
   @IpcMethod()
   async pendingMemberJoin(workspaceId: string) {
@@ -957,6 +966,9 @@ export class E2eeIpc extends ProductWindowIpcService {
                   decodeMemberKeyPackage(pending.keyPackageHex).request.requestId.toBytes()
                 ).toString('hex')
               : null,
+            ...(pending.keyPackageHex
+              ? { safetyNumber: memberSafetyNumber(pending.keyPackageHex) }
+              : {}),
             ...(pending.submitted ? {} : { submitted: false }),
             ...(upgradeHalted ? { upgradeRequired: true } : {})
           }
@@ -1315,9 +1327,32 @@ export class E2eeIpc extends ProductWindowIpcService {
   }
   @IpcMethod()
   async rejectMemberJoin(workspaceId: string, requestId: string) {
-    const access = await this.memberAccess(workspaceId, sender())
+    const id = sender()
+    const scope = this.memberScope(workspaceId)
+    const access = await this.memberAccess(workspaceId, id, scope)
     const cloud = await desktopE2eeCloudClient()
     if (cloud.accountId !== access.accountId) throw new Error('e2ee_account_mismatch')
+    const admission = () =>
+      scope((owner) =>
+        owner.accountId === access.accountId && owner.readers.get(workspaceId)?.has(id)
+          ? owner.host.memberAdmission(workspaceId, requestId)
+          : Effect.fail(new Error('e2ee_account_mismatch'))
+      )
+    // The relay may hold or already have appended the admission signed here before.
+    if ((await admission()) !== 'none') {
+      await this.refresh(workspaceId, { keyMode: 'none' })
+      const now = await admission()
+      if (now === 'committed') return { state: 'allowed' as const }
+      // While the relay would not admit anybody, nobody can allow the request either.
+      if (
+        now === 'open' &&
+        !memberAdmissionBlocked(
+          await this.memberResult(access, cloud.client.memberPending(access)),
+          requestId
+        )
+      )
+        return { state: 'allowed' as const }
+    }
     return this.memberResult(access, cloud.client.memberReject({ ...access, requestId }))
   }
   @IpcMethod()

@@ -252,6 +252,7 @@ export const isVaultWorkspaceAccessLoss = (error: unknown): boolean => {
 
 /** One workspace's recovery owner, bound to the new vault. */
 export interface VaultReplacementWorkspace {
+  readonly id: string;
   readonly name: string;
   readonly setup: () => Effect.Effect<
     { readonly outcome: string; readonly status: { readonly recoverable: boolean } },
@@ -273,8 +274,14 @@ export const planVaultReplacement = <W extends { readonly id: string }>(
 });
 
 export type VaultReplacementResult =
-  /** `unconfirmed`: abandoned where this device cannot tell whether a new R remains active. */
-  | { readonly outcome: 'Committed'; readonly unconfirmed?: true }
+  /** `proven`: the ids of the workspaces whose new R passed. The service lists the
+   * workspaces, and one it leaves out is only missing here. `unconfirmed`: abandoned
+   * where this device cannot tell whether a new R remains active. */
+  | {
+      readonly outcome: 'Committed';
+      readonly proven?: readonly string[];
+      readonly unconfirmed?: true;
+    }
   /** Stopped at this workspace. Rerunning resumes; nothing is signed twice. */
   | { readonly outcome: 'Pending'; readonly step: 'setup' | 'revoke'; readonly workspace: string };
 
@@ -332,7 +339,10 @@ export const replaceAccountVault = Effect.fnUntraced(function* (input: {
     if (attempt.success.outcome !== 'Committed') return pending('revoke', workspace.name);
   }
   yield* input.finish();
-  return { outcome: 'Committed' } satisfies VaultReplacementResult as VaultReplacementResult;
+  return {
+    outcome: 'Committed',
+    proven: input.workspaces.filter((row) => !skipped.has(row)).map(({ id }) => id),
+  } satisfies VaultReplacementResult as VaultReplacementResult;
 });
 
 export type OwnRecoveryRevocation = { readonly outcome: string; readonly unconfirmed?: true };

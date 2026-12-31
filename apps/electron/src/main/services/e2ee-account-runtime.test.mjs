@@ -1109,7 +1109,8 @@ void test('a confirmed link invitation closes through the quit barrier and reope
   f.client.memberCreateInvitation = ({ offer }) =>
     f.remote(() => {
       published = structuredClone(offer)
-      return { offer }
+      // The link keeps what this device signed, whatever checkpoint the relay answers with.
+      return { offer: { ...offer, checkpointHash: 'ff'.repeat(32) } }
     })
   const invitation = await owner.ipc.createMemberInvitation({
     workspaceId: f.workspaceId,

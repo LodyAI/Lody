@@ -1875,7 +1875,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
     type ClientPairingKey = import('@lody/e2ee-core/services').ClientPairingKey;
     const { accountUserId } = await import('@lody/e2ee-core/protocol');
     const { makePersonalDeviceHost } = await import('../src/host');
-    const { memberPairingOffer } = await import('../src/member');
+    const { memberPairingOffer, memberSafetyNumber } = await import('../src/member');
     const { PersonalHostPlatform, PersonalHostRemote } = await import('../src/platform');
 
     const accountId = 'k17p1260000000000000000000000001';
@@ -2101,11 +2101,14 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       const host2 = await Effect.runPromise(
         makePersonalDeviceHost().pipe(Effect.provide(makeHostLayer()), Scope.provide(scope2))
       );
+      // The number that both people compare is the one of the saved request.
+      const safetyNumber = memberSafetyNumber(submitInputs[0]!.keyPackageHex);
       const pendingBeforeRetry = await Effect.runPromise(host2.memberJoin(pairingOffer));
       expect(pendingBeforeRetry).toEqual({
         offer,
         requestId: pairingOffer.pairingSessionId,
         submitted: false,
+        safetyNumber,
       });
 
       // Network recovers: claimMember immediately resubmits the exact saved request without calling claim.
@@ -2123,6 +2126,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       expect(pendingAfterRetry).toEqual({
         offer,
         requestId: pairingOffer.pairingSessionId,
+        safetyNumber,
       });
     } finally {
       await Effect.runPromise(Scope.close(scope1, Exit.void));

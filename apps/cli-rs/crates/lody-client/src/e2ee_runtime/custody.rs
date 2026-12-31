@@ -58,18 +58,21 @@ const PENDING_JOINS_FILE: &str = "e2ee_pending_joins.json";
 const PENDING_ROLE_CHANGES_FILE: &str = "e2ee_pending_role_changes.json";
 const VAULT_STATE_FILE: &str = "e2ee_vault_state.json";
 const MEMBER_KEY_DELIVERIES_FILE: &str = "e2ee_member_key_deliveries.json";
+const MEMBER_ADMISSIONS_FILE: &str = "e2ee_member_admissions.json";
 
 const LINK_SECRETS_NS: &str = "__lody_account_link_secrets__";
 const PENDING_JOINS_NS: &str = "__lody_account_pending_joins__";
 const PENDING_ROLE_CHANGES_NS: &str = "__lody_account_pending_role_changes__";
 const VAULT_STATE_NS: &str = "__lody_account_recovery_vault__";
 const MEMBER_KEY_DELIVERIES_NS: &str = "__lody_account_member_key_deliveries__";
+const MEMBER_ADMISSIONS_NS: &str = "__lody_account_member_admissions__";
 
 const LINK_SECRETS_AAD: &[u8] = b"lody-e2ee/custody-state/link-secrets/v1";
 const PENDING_JOINS_AAD: &[u8] = b"lody-e2ee/custody-state/pending-joins/v1";
 const PENDING_ROLE_CHANGES_AAD: &[u8] = b"lody-e2ee/custody-state/pending-role-changes/v1";
 const VAULT_STATE_AAD: &[u8] = b"lody-e2ee/custody-state/recovery-vault/v1";
 const MEMBER_KEY_DELIVERIES_AAD: &[u8] = b"lody-e2ee/custody-state/member-key-deliveries/v1";
+const MEMBER_ADMISSIONS_AAD: &[u8] = b"lody-e2ee/custody-state/member-admissions/v1";
 
 static STATE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -1371,6 +1374,34 @@ pub(super) async fn save_key_deliveries(
         MEMBER_KEY_DELIVERIES_FILE,
         MEMBER_KEY_DELIVERIES_NS,
         MEMBER_KEY_DELIVERIES_AAD,
+        map,
+    )
+    .await
+}
+
+/// The ledger head that each member admission signed here follows, by request.
+pub(super) async fn load_member_admissions(
+    engine: &LoroE2eeRuntimeEngine,
+) -> PortResult<BTreeMap<String, String>> {
+    Ok(load_sealed(
+        engine,
+        MEMBER_ADMISSIONS_FILE,
+        MEMBER_ADMISSIONS_NS,
+        MEMBER_ADMISSIONS_AAD,
+    )
+    .await?
+    .unwrap_or_default())
+}
+
+pub(super) async fn save_member_admissions(
+    engine: &LoroE2eeRuntimeEngine,
+    map: &BTreeMap<String, String>,
+) -> PortResult<()> {
+    save_sealed(
+        engine,
+        MEMBER_ADMISSIONS_FILE,
+        MEMBER_ADMISSIONS_NS,
+        MEMBER_ADMISSIONS_AAD,
         map,
     )
     .await

@@ -2,21 +2,26 @@
 //! delivery, removal, roles and ownership (`packages/platform/src/e2ee-workspaces.ts`).
 
 use super::LoroE2eeRuntimeEngine;
-use super::custody::{PersistedKeyDelivery, load_key_deliveries, save_key_deliveries};
+use super::custody::{
+    PersistedKeyDelivery, load_key_deliveries, load_member_admissions, save_key_deliveries,
+    save_member_admissions,
+};
 use super::desktop_lifecycle::validate_workspace_id;
 use super::desktop_management::append_ledger_operation;
 use super::lifecycle::map_runtime_err;
 use super::ops::{
     EpochKeyDelivery, INVITE_TTL_MS, PendingJoinClaimOutcome, check_join_account,
     claim_pending_join_from_anchor, decode_v2_member_key_package, deliver_member_epoch_key,
-    load_pending_join_for_workspace, member_offer_json, remove_pending_join_for_workspace,
-    s5_invite_join, s5_invite_revoke,
+    derive_invite_safety_number, load_pending_join_for_workspace, member_offer_json,
+    remove_pending_join_for_workspace, s5_invite_join, s5_invite_revoke,
 };
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use crate::util::{decode_hex_16, random_bytes, require_str};
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_e2ee::RotationKind;
-use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, MembershipId, Role};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{
+    DeviceKind, MembershipId, RequestId, Role,
+};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{LedgerStateSnapshot, Operation};
 use loro_e2ee::loro_e2ee_core::protocol::pairing::MemberOfferMode;
 use serde_json::{Value, json};
@@ -46,6 +51,23 @@ fn membership_id(raw: &str) -> PortResult<MembershipId> {
 
 fn delivery_key(account_id: &str, workspace_id: &str, request_id: &str) -> String {
     format!("{account_id}\0{workspace_id}\0{request_id}")
+}
+
+fn admission_key(ws: &WorkspaceId, request_id: &str) -> String {
+    format!("{}\0{request_id}", ws.0)
+}
+
+/// Whether the relay says that it would not admit this waiting request now: the free plan is
+/// full, or a payment is due (`memberAdmissionBlocked` in `packages/e2ee-client`).
+fn admission_blocked(listed: &Value, request_id: &str) -> bool {
+    let payment_due = listed["seatPreview"]["paymentAction"].is_string();
+    listed["items"].as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item["requestId"] == request_id
+                && item["state"] == "pending"
+                && (payment_due || item["memberLimitReached"] == true)
+        })
+    })
 }
 
 fn delivery_view(delivery: &PersistedKeyDelivery) -> Value {
@@ -107,20 +129,26 @@ impl LoroE2eeRuntimeEngine {
             .await?;
         let mut offer = member_offer_json(&ws.0, &body);
         offer["signature"] = json!(hex::encode(signature));
-        let genesis = offer["genesisHash"].clone();
         let reply = cloud
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersCreateInvitation {
                 workspace_id: ws.0.clone(),
                 credential: custody.credential_hex.clone(),
-                offer,
+                offer: offer.clone(),
                 email,
             })
             .await?;
         let stored = &reply["offer"];
-        if stored["workspaceId"] != ws.0.as_str() || stored["genesisHash"] != genesis {
+        let accepted = stored["token"] == offer["token"];
+        // Inviting an email again answers with its earlier invitation.
+        if stored["workspaceId"] != ws.0.as_str()
+            || stored["genesisHash"] != offer["genesisHash"]
+            || (!accepted && offer["mode"] == "link")
+        {
             return Err(conflict());
         }
-        Ok(stored.clone())
+        // A link's pins must not pass through the relay, which could have changed the
+        // checkpoint: hand out what this device signed.
+        Ok(if accepted { offer } else { stored.clone() })
     }
 
     pub(super) async fn handle_desktop_revoke_member_invitation(
@@ -210,6 +238,7 @@ impl LoroE2eeRuntimeEngine {
         let mut pending = json!({
             "offer": saved.offer_json,
             "requestId": saved.server_request_id.as_ref().unwrap_or(&saved.request_id_hex),
+            "safetyNumber": derive_invite_safety_number(&saved.key_package_json),
         });
         if saved.server_request_id.is_none() {
             pending["submitted"] = json!(false);
@@ -354,6 +383,7 @@ impl LoroE2eeRuntimeEngine {
     ) -> PortResult<Value> {
         validate_workspace_id(&ws.0)?;
         let request_id = field(payload, "requestId")?;
+        let reviewed_package = field(payload, "keyPackageHex")?;
         if field(payload, "mode")? != "explicit" {
             return Err(invalid_input());
         }
@@ -369,11 +399,14 @@ impl LoroE2eeRuntimeEngine {
                 request_id: request_id.to_string(),
             })
             .await?;
-        if material["workspaceId"] != ws.0.as_str() || material["requestId"] != request_id {
+        // The administrator approved one reviewed package; the relay may now return another.
+        if material["workspaceId"] != ws.0.as_str()
+            || material["requestId"] != request_id
+            || material["keyPackageHex"] != reviewed_package
+        {
             return Err(conflict());
         }
-        let package =
-            decode_v2_member_key_package(material["keyPackageHex"].as_str().ok_or_else(conflict)?)?;
+        let package = decode_v2_member_key_package(reviewed_package)?;
         let applicant = super::account_id_from_ledger_user_id(&package.fields.user_id);
         if package.fields.genesis != custody.scope.group_id
             || applicant.as_deref() != material["accountId"].as_str()
@@ -438,6 +471,74 @@ impl LoroE2eeRuntimeEngine {
             "keyPending": true,
             "keyDelivery": delivery.map_or_else(|| json!("pending"), |d| d["state"].clone()),
         }))
+    }
+
+    /// Remembers which head an admission follows, before the relay sees its signed record.
+    pub(super) async fn record_member_admission(
+        &self,
+        ws: &WorkspaceId,
+        request_id: &RequestId,
+        parent: &[u8; 32],
+    ) -> PortResult<()> {
+        let parent = hex::encode(parent);
+        let workspace = admission_key(ws, "");
+        let mut admissions = load_member_admissions(self).await?;
+        // An admission that follows an earlier head can no longer be appended.
+        admissions.retain(|key, head| !key.starts_with(&workspace) || *head == parent);
+        admissions.insert(admission_key(ws, &hex::encode(request_id)), parent);
+        save_member_admissions(self, &admissions).await
+    }
+
+    /// Whether this request is already an active member in the verified ledger, or the admission
+    /// signed here for it may still be appended (the ledger holds nothing after its parent, and
+    /// the relay would admit it).
+    async fn member_admission_open(&self, ws: &WorkspaceId, request_id: &str) -> PortResult<bool> {
+        let membership = membership_id(request_id);
+        let parent = load_member_admissions(self)
+            .await?
+            .remove(&admission_key(ws, request_id));
+        if parent.is_none() && membership.is_err() {
+            return Ok(false);
+        }
+        let group_id = self
+            .unseal_workspace_custody_checked(ws, None, false)
+            .await?
+            .scope
+            .group_id;
+        let rt = self
+            .resolve_desktop_runtime_for_command(ws, Some(group_id))
+            .await?;
+        drop(rt.sync_ledger().await.map_err(|e| map_runtime_err(&e))?);
+        if let Ok(membership) = membership {
+            let snap = rt
+                .inspect_verified_ledger()
+                .await
+                .map_err(|e| map_runtime_err(&e))?;
+            if snap.members.contains_key(&membership) {
+                return Ok(true);
+            }
+        }
+        let Some(parent) = parent else {
+            return Ok(false);
+        };
+        let custody = self
+            .unseal_workspace_custody_checked(ws, None, false)
+            .await?;
+        if custody
+            .checkpoint
+            .is_none_or(|(head, _)| hex::encode(head) != parent)
+        {
+            return Ok(false);
+        }
+        // While the relay would not admit anybody, nobody can allow the request either.
+        let listed = self
+            .require_cloud_rpc()?
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersPending {
+                workspace_id: ws.0.clone(),
+                credential: custody.credential_hex.clone(),
+            })
+            .await?;
+        Ok(!admission_blocked(&listed, request_id))
     }
 
     /// Attempts one recorded delivery and persists the outcome. `None` means there is no
@@ -578,18 +679,26 @@ impl LoroE2eeRuntimeEngine {
         validate_workspace_id(&ws.0)?;
         let request_id = field(payload, "requestId")?;
         self.require_open_desktop_reader(ws).await?;
+        let ws_lock = self.desktop_workspace_lock(ws);
+        let _guard = ws_lock.lock().await;
+        // The relay may hold or already have appended the admission signed here before.
+        if self.member_admission_open(ws, request_id).await? {
+            return Ok(json!({ "state": "allowed" }));
+        }
         let custody = self
             .unseal_workspace_custody_checked(ws, None, false)
             .await?;
-        drop(
-            self.require_cloud_rpc()?
-                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersReject {
-                    workspace_id: ws.0.clone(),
-                    credential: custody.credential_hex.clone(),
-                    request_id: request_id.to_string(),
-                })
-                .await?,
-        );
+        let reply = self
+            .require_cloud_rpc()?
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersReject {
+                workspace_id: ws.0.clone(),
+                credential: custody.credential_hex.clone(),
+                request_id: request_id.to_string(),
+            })
+            .await?;
+        if reply["state"].as_str() != Some("rejected") {
+            return Err(conflict());
+        }
         Ok(json!({ "state": "rejected" }))
     }
 

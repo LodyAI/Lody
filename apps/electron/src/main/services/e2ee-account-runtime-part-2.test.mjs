@@ -1942,6 +1942,76 @@ void test('replacing the recovery vault reserves nothing while a stored workspac
   assert.equal(reserved.length, 1)
 })
 
+void test('a finished recovery vault replacement does not name a workspace that the service dropped from its list meanwhile', async (t) => {
+  const { api } = await nativeAccountFixture(t)
+  await createAccountWorkspace(api, 'acme')
+  let listed = [{ id: 'acme', name: 'Acme' }]
+  const lost = '11'.repeat(32)
+  const vaults = { current: lost, replacing: null }
+  const entries = new Map()
+  const indexes = new Map()
+  const { E2eeIpc } = await load(
+    '../ipc/services/e2ee-ipc.ts',
+    {
+      ...e2eeIpcDependencies(
+        {
+          ...api,
+          desktopE2eeCloudClient: async () => ({
+            accountId: 'acc1',
+            client: {
+              recoveryVault: () => ({
+                putImmutable: (vaultId, entry) =>
+                  Effect.sync(() => void entries.set(vaultId + entry.entryId, entry)),
+                readEntry: (vaultId, entryId) =>
+                  Effect.sync(() => entries.get(vaultId + entryId) ?? null),
+                readIndex: (vaultId) => Effect.sync(() => indexes.get(vaultId) ?? null),
+                compareAndSwapIndex: (vaultId, _expected, next) =>
+                  Effect.sync(() => {
+                    indexes.set(vaultId, next)
+                    return 'Committed'
+                  })
+              }),
+              hasRecoveryVault: () => Effect.succeed(true),
+              recoveryVaultReplacement: () => ({
+                state: () => Effect.sync(() => ({ ...vaults })),
+                reserve: (vaultId) => Effect.sync(() => void (vaults.replacing = vaultId)),
+                finish: (_old, vaultId) =>
+                  Effect.sync(
+                    () => void Object.assign(vaults, { current: vaultId, replacing: null })
+                  )
+              }),
+              recoveryVaultAccountWorkspaces: () => Effect.sync(() => listed)
+            }
+          })
+        },
+        Object.assign(new EventEmitter(), { id: 1 })
+      ),
+      '../ipc-service-deps': {
+        getIpcServiceDeps: () => ({
+          authService: { getCachedSessionIdentity: () => ({ userId: 'acc1', generation: 1 }) }
+        })
+      },
+      '../../services/e2ee-recovery-vault.mjs': recoveryVault
+    },
+    undefined,
+    { VITE_SITE_URL: 'https://lody.example' }
+  )
+  const ipc = new E2eeIpc()
+  const plan = await ipc.recoveryReplacementPlan()
+  assert.deepEqual(
+    plan.covered.map(({ id }) => id),
+    ['acme']
+  )
+  listed = []
+  const replaced = await ipc.replaceRecoveryVault({
+    method: 'password',
+    password: 'synthetic replacement passphrase',
+    compromised: false
+  })
+  assert.deepEqual(plain(replaced), { outcome: 'Committed', proven: [] })
+  assert.notEqual(vaults.current, lost)
+})
+
 void test('abandoning a recovery vault replacement skips a workspace identity that cannot be read', async (t) => {
   const { api } = await nativeAccountFixture(t)
   await createAccountWorkspace(api, 'healthy')

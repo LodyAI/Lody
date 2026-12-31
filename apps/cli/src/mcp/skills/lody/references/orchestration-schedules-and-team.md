@@ -60,7 +60,7 @@ Automations run on the session's owning machine daemon. For exact condition cont
 ## End-to-End Encrypted (E2EE) workspaces
 
 - **Security model**: Content keys stay on authorized devices; a signed permission ledger prevents silent member/device injection. Verify membership integrity under **Settings -> Encryption -> Security code & history**; invite, approve and remove members under **Settings -> Members**.
-- **Device & member onboarding**: Opening an E2EE workspace on a new device or browser requests approval from an already authorized device (match the displayed numbers before clicking **Authorize**).
+- **Device & member onboarding**: Opening an E2EE workspace on a new device or browser requests approval from an already authorized device (scan or enter the code one of them shows, then click **Allow** on the authorized one).
 - **Mandatory recovery setup**: Configure a **Recovery file** or **Passkey** under **Settings -> Encryption -> Recovery**. If every authorized device is lost without recovery, Lody cannot decrypt the workspace.
 - **Headless machine pairing without account login**: Claim an expiring desktop offer on the server with `lody machine pair --offer <cmd>`, then run `lody start --paired-workspace <account/workspace>`. Never echo pairing offers in chat or reuse a claimed offer.
 
