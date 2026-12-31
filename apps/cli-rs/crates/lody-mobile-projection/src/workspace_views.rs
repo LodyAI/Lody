@@ -25,7 +25,12 @@ use lody_app_protocol::next::{
     MachineId, Position, ScheduleRow, SessionId, WorkspaceCatalogRow,
 };
 use lody_app_protocol::workspace_commands::{
-    WORKSPACE_CMD_MAX_BOT_WORK_ITEMS, WORKSPACE_CMD_MAX_GROUP_PROJECTS,
+    AcpCommandSummaryRow, AcpConfigOptionChoiceRow, AcpConfigOptionRow, AcpModelSummary,
+    AcpSessionModeSummary, MAX_ACP_COMMANDS, MAX_ACP_CONFIG_OPTION_CHOICES,
+    MAX_ACP_CONFIG_OPTIONS, MAX_ACP_DESC_BYTES, MAX_ACP_GOAL_ACTIONS, MAX_ACP_LABEL_BYTES,
+    MAX_ACP_MODES, MAX_ACP_MODELS, MAX_ACP_SHORT_BYTES, WORKSPACE_CMD_MAX_BOT_WORK_ITEMS,
+    WORKSPACE_CMD_MAX_GROUP_PROJECTS, WORKSPACE_CMD_MAX_ID_BYTES, WORKSPACE_CMD_MAX_LABEL_BYTES,
+    is_sensitive_acp_config_key,
 };
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -37,6 +42,7 @@ const MAX_EMOJI_CHARS: usize = 8;
 const MAX_SHORT_CHARS: usize = 64;
 const MAX_EMAIL_CHARS: usize = 160;
 const MAX_CAPABILITY_FLAGS: usize = 32;
+const ACP_CAPABILITY_ROW_TARGET_BYTES: usize = 48 * 1024;
 const WORKSPACE_BOT_VERSION: u64 = 1;
 const DEFAULT_BOT_NAME: &str = "Lody";
 
@@ -93,6 +99,64 @@ fn clean_text(val: Option<&Value>, max_chars: usize) -> Option<String> {
         .collect();
     let trimmed = cleaned.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn clean_bounded_text(val: Option<&Value>, max_chars: usize, max_bytes: usize) -> Option<String> {
+    let raw = non_empty_trimmed(val)?;
+    let mut out = String::new();
+    let mut chars = 0usize;
+    for ch in raw.chars() {
+        if ch.is_control() && ch != ' ' {
+            continue;
+        }
+        let next_bytes = out.len().saturating_add(ch.len_utf8());
+        if chars >= max_chars || next_bytes > max_bytes {
+            break;
+        }
+        out.push(ch);
+        chars = chars.saturating_add(1);
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn clean_scalar_text(val: Option<&Value>, max_chars: usize, max_bytes: usize) -> Option<String> {
+    match val {
+        Some(Value::String(_)) => clean_bounded_text(val, max_chars, max_bytes),
+        Some(Value::Bool(flag)) => Some(if *flag { "true" } else { "false" }.to_owned()),
+        _ => None,
+    }
+}
+
+fn encode_key_component(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            let hi = usize::from(b >> 4);
+            let lo = usize::from(b & 0x0f);
+            if let (Some(&hc), Some(&lc)) = (HEX.get(hi), HEX.get(lo)) {
+                out.push(char::from(hc));
+                out.push(char::from(lc));
+            }
+        }
+    }
+    out
+}
+
+fn epoch_seconds_to_ms(value: &Value) -> Option<u64> {
+    let secs = value.as_f64()?;
+    if !secs.is_finite() || secs < 0.0 || secs > 9_007_199_254_740.0 {
+        return None;
+    }
+    let ms = (secs * 1000.0).round();
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    Some(ms as u64)
 }
 
 fn clean_id(raw: &str) -> Option<String> {
@@ -429,6 +493,9 @@ fn machine_sort_key(row: &MachineFlockRow) -> (u8, &str) {
         MachineFlockRow::LocalProject { id, .. } => (1, id.0.as_str()),
         MachineFlockRow::DotlodyPath { id, .. } => (2, id.as_str()),
         MachineFlockRow::Capability { id, .. } => (3, id.as_str()),
+        MachineFlockRow::AcpCapability { id, .. } => (4, id.as_str()),
+        MachineFlockRow::ProviderSetup { id, .. } => (5, id.as_str()),
+        MachineFlockRow::RateLimit { id, .. } => (6, id.as_str()),
     }
 }
 
@@ -439,6 +506,9 @@ pub fn machine_flock_row_id(row: &MachineFlockRow) -> String {
         MachineFlockRow::LocalProject { id, .. } => format!("localProject:{}", id.0),
         MachineFlockRow::DotlodyPath { id, .. } => format!("dotlodyPath:{id}"),
         MachineFlockRow::Capability { id, .. } => format!("capability:{id}"),
+        MachineFlockRow::AcpCapability { id, .. } => format!("acpCapability:{id}"),
+        MachineFlockRow::ProviderSetup { id, .. } => format!("providerSetup:{id}"),
+        MachineFlockRow::RateLimit { id, .. } => format!("rateLimit:{id}"),
     }
 }
 
@@ -480,9 +550,408 @@ fn extract_capability_flags(obj: &Map<String, Value>) -> Vec<String> {
     flags.into_iter().take(MAX_CAPABILITY_FLAGS).collect()
 }
 
+fn estimate_opt_bytes(s: Option<&str>) -> usize {
+    s.map_or(0, |v| v.len().saturating_add(20))
+}
+
+fn push_choice_if_valid(
+    raw: &Map<String, Value>,
+    out: &mut Vec<AcpConfigOptionChoiceRow>,
+    budget_used: &mut usize,
+) {
+    if out.len() >= MAX_ACP_CONFIG_OPTION_CHOICES {
+        return;
+    }
+    let Some(value) = clean_scalar_text(raw.get("value"), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)
+    else {
+        return;
+    };
+    let name = clean_bounded_text(raw.get("name"), MAX_NAME_CHARS, MAX_ACP_LABEL_BYTES)
+        .unwrap_or_else(|| value.clone());
+    let description = clean_bounded_text(raw.get("description"), MAX_DESC_CHARS, MAX_ACP_DESC_BYTES);
+    let cost = value
+        .len()
+        .saturating_add(name.len())
+        .saturating_add(estimate_opt_bytes(description.as_deref()))
+        .saturating_add(28);
+    if budget_used.saturating_add(cost) > ACP_CAPABILITY_ROW_TARGET_BYTES {
+        return;
+    }
+    *budget_used = budget_used.saturating_add(cost);
+    out.push(AcpConfigOptionChoiceRow {
+        value,
+        name,
+        description,
+    });
+}
+
+fn project_acp_capability_row(
+    id: String,
+    machine_id: &MachineId,
+    obj: &Map<String, Value>,
+    doc_revision: u64,
+) -> Option<MachineFlockRow> {
+    let cli_type = clean_bounded_text(obj.get("cliType"), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)
+        .unwrap_or_else(|| "custom".to_owned());
+    let agent_type = clean_bounded_text(obj.get("agentType"), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)
+        .unwrap_or_else(|| "custom".to_owned());
+    let cache_version = obj
+        .get("cacheVersion")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let provenance = clean_bounded_text(obj.get("provenance"), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES);
+    let source_version = clean_bounded_text(
+        obj.get("sourceVersion"),
+        MAX_NAME_CHARS,
+        WORKSPACE_CMD_MAX_LABEL_BYTES,
+    );
+    let mut budget_used = id
+        .len()
+        .saturating_add(machine_id.0.len())
+        .saturating_add(cli_type.len())
+        .saturating_add(agent_type.len())
+        .saturating_add(estimate_opt_bytes(provenance.as_deref()))
+        .saturating_add(estimate_opt_bytes(source_version.as_deref()))
+        .saturating_add(512);
+
+    let goal_actions = obj
+        .get("goalActions")
+        .and_then(Value::as_array)
+        .map(|items| {
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            for item in items {
+                if out.len() >= MAX_ACP_GOAL_ACTIONS {
+                    break;
+                }
+                let Some(action) = clean_bounded_text(Some(item), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)
+                else {
+                    continue;
+                };
+                if seen.insert(action.clone()) {
+                    budget_used = budget_used.saturating_add(action.len().saturating_add(4));
+                    out.push(action);
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+
+    let mut modes = Vec::new();
+    if let Some(raw_modes) = obj.get("modes").and_then(Value::as_array) {
+        for raw_mode in raw_modes {
+            if modes.len() >= MAX_ACP_MODES {
+                break;
+            }
+            let Some(mode_obj) = raw_mode.as_object() else {
+                continue;
+            };
+            let Some(mode_id) =
+                clean_bounded_text(mode_obj.get("id"), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)
+            else {
+                continue;
+            };
+            let name =
+                clean_bounded_text(mode_obj.get("name"), MAX_NAME_CHARS, MAX_ACP_LABEL_BYTES)
+                    .unwrap_or_else(|| mode_id.clone());
+            let description =
+                clean_bounded_text(mode_obj.get("description"), MAX_DESC_CHARS, MAX_ACP_DESC_BYTES);
+            let cost = mode_id
+                .len()
+                .saturating_add(name.len())
+                .saturating_add(estimate_opt_bytes(description.as_deref()))
+                .saturating_add(28);
+            if budget_used.saturating_add(cost) > ACP_CAPABILITY_ROW_TARGET_BYTES {
+                break;
+            }
+            budget_used = budget_used.saturating_add(cost);
+            modes.push(AcpSessionModeSummary {
+                id: mode_id,
+                name,
+                description,
+            });
+        }
+    }
+
+    let mut models = Vec::new();
+    if let Some(raw_models) = obj.get("models").and_then(Value::as_array) {
+        for raw_model in raw_models {
+            if models.len() >= MAX_ACP_MODELS {
+                break;
+            }
+            let Some(model_obj) = raw_model.as_object() else {
+                continue;
+            };
+            let Some(model_id) = clean_bounded_text(
+                model_obj.get("modelId"),
+                MAX_NAME_CHARS,
+                WORKSPACE_CMD_MAX_ID_BYTES,
+            ) else {
+                continue;
+            };
+            let name =
+                clean_bounded_text(model_obj.get("name"), MAX_NAME_CHARS, MAX_ACP_LABEL_BYTES)
+                    .unwrap_or_else(|| model_id.clone());
+            let description = clean_bounded_text(
+                model_obj.get("description"),
+                MAX_DESC_CHARS,
+                MAX_ACP_DESC_BYTES,
+            );
+            let cost = model_id
+                .len()
+                .saturating_add(name.len())
+                .saturating_add(estimate_opt_bytes(description.as_deref()))
+                .saturating_add(36);
+            if budget_used.saturating_add(cost) > ACP_CAPABILITY_ROW_TARGET_BYTES {
+                break;
+            }
+            budget_used = budget_used.saturating_add(cost);
+            models.push(AcpModelSummary {
+                model_id,
+                name,
+                description,
+            });
+        }
+    }
+
+    let mut config_options = Vec::new();
+    if let Some(raw_opts) = obj.get("configOptions").and_then(Value::as_array) {
+        for raw_opt in raw_opts {
+            if config_options.len() >= MAX_ACP_CONFIG_OPTIONS {
+                break;
+            }
+            let Some(opt_obj) = raw_opt.as_object() else {
+                continue;
+            };
+            let Some(opt_id) =
+                clean_bounded_text(opt_obj.get("id"), MAX_NAME_CHARS, WORKSPACE_CMD_MAX_ID_BYTES)
+            else {
+                continue;
+            };
+            if is_sensitive_acp_config_key(&opt_id) {
+                continue;
+            }
+            let category =
+                clean_bounded_text(opt_obj.get("category"), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES);
+            if category
+                .as_deref()
+                .is_some_and(is_sensitive_acp_config_key)
+            {
+                continue;
+            }
+            let name =
+                clean_bounded_text(opt_obj.get("name"), MAX_NAME_CHARS, MAX_ACP_LABEL_BYTES)
+                    .unwrap_or_else(|| opt_id.clone());
+            let current_value = clean_scalar_text(
+                opt_obj.get("currentValue"),
+                MAX_SHORT_CHARS,
+                MAX_ACP_SHORT_BYTES,
+            );
+            let header_cost = opt_id
+                .len()
+                .saturating_add(name.len())
+                .saturating_add(estimate_opt_bytes(category.as_deref()))
+                .saturating_add(estimate_opt_bytes(current_value.as_deref()))
+                .saturating_add(48);
+            if budget_used.saturating_add(header_cost) > ACP_CAPABILITY_ROW_TARGET_BYTES {
+                break;
+            }
+            budget_used = budget_used.saturating_add(header_cost);
+
+            let mut choices = Vec::new();
+            if let Some(raw_choices) = opt_obj.get("options").and_then(Value::as_array) {
+                for raw_choice in raw_choices {
+                    if choices.len() >= MAX_ACP_CONFIG_OPTION_CHOICES {
+                        break;
+                    }
+                    let Some(choice_obj) = raw_choice.as_object() else {
+                        continue;
+                    };
+                    if let Some(nested) = choice_obj.get("options").and_then(Value::as_array) {
+                        for inner in nested {
+                            if choices.len() >= MAX_ACP_CONFIG_OPTION_CHOICES {
+                                break;
+                            }
+                            if let Some(inner_obj) = inner.as_object() {
+                                push_choice_if_valid(inner_obj, &mut choices, &mut budget_used);
+                            }
+                        }
+                    } else {
+                        push_choice_if_valid(choice_obj, &mut choices, &mut budget_used);
+                    }
+                }
+            }
+            config_options.push(AcpConfigOptionRow {
+                id: opt_id,
+                name,
+                category,
+                current_value,
+                options: choices,
+            });
+        }
+    }
+
+    let mut available_commands = Vec::new();
+    if let Some(raw_cmds) = obj.get("availableCommands").and_then(Value::as_array) {
+        for raw_cmd in raw_cmds {
+            if available_commands.len() >= MAX_ACP_COMMANDS {
+                break;
+            }
+            let Some(cmd_obj) = raw_cmd.as_object() else {
+                continue;
+            };
+            let Some(name) =
+                clean_bounded_text(cmd_obj.get("name"), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)
+            else {
+                continue;
+            };
+            let description =
+                clean_bounded_text(cmd_obj.get("description"), MAX_DESC_CHARS, MAX_ACP_DESC_BYTES);
+            let cost = name
+                .len()
+                .saturating_add(estimate_opt_bytes(description.as_deref()))
+                .saturating_add(24);
+            if budget_used.saturating_add(cost) > ACP_CAPABILITY_ROW_TARGET_BYTES {
+                break;
+            }
+            budget_used = budget_used.saturating_add(cost);
+            available_commands.push(AcpCommandSummaryRow { name, description });
+        }
+    }
+
+    let row = MachineFlockRow::AcpCapability {
+        id,
+        machine_id: machine_id.clone(),
+        cli_type,
+        agent_type,
+        cache_version,
+        provenance,
+        source_version,
+        acknowledged_steer: obj.get("acknowledgedSteer").and_then(Value::as_bool),
+        session_fork: obj.get("sessionFork").and_then(Value::as_bool),
+        session_title: obj.get("sessionTitle").and_then(Value::as_bool),
+        system_prompt: obj.get("systemPrompt").and_then(Value::as_bool),
+        session_fork_worktree: obj.get("sessionForkWorktree").and_then(Value::as_bool),
+        goal_actions,
+        modes,
+        models,
+        config_options,
+        available_commands,
+        fetched_at: parse_u64(obj.get("fetchedAt")),
+        revision: parse_revision(obj, doc_revision),
+    };
+    row.validate().ok()?;
+    Some(row)
+}
+
+fn project_rate_limit_row(
+    key: &[String],
+    machine_id: &MachineId,
+    obj: &Map<String, Value>,
+    doc_revision: u64,
+) -> Option<MachineFlockRow> {
+    let (id, agent_config_id, cli_type, limit_id) = match key.len() {
+        3 => {
+            let cli = clean_bounded_text(key.get(1).map(|s| Value::String(s.clone())).as_ref(), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)?;
+            let lim = clean_bounded_text(key.get(2).map(|s| Value::String(s.clone())).as_ref(), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)?;
+            let row_id = format!("{}::{}", encode_key_component(&cli), encode_key_component(&lim));
+            if row_id.len() > WORKSPACE_CMD_MAX_ID_BYTES {
+                return None;
+            }
+            (row_id, None, Some(cli), lim)
+        }
+        4 => {
+            let cfg = key.get(1).and_then(|s| clean_id(s))?;
+            let cli = clean_bounded_text(key.get(2).map(|s| Value::String(s.clone())).as_ref(), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)?;
+            let lim = clean_bounded_text(key.get(3).map(|s| Value::String(s.clone())).as_ref(), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)?;
+            let row_id = format!(
+                "provider::{}::{}::{}",
+                encode_key_component(&cfg),
+                encode_key_component(&cli),
+                encode_key_component(&lim)
+            );
+            if row_id.len() > WORKSPACE_CMD_MAX_ID_BYTES {
+                return None;
+            }
+            (row_id, Some(cfg), Some(cli), lim)
+        }
+        _ => return None,
+    };
+
+    let mut derived_exhausted = false;
+    let mut derived_warning = false;
+    let mut exhausted_reset_ms: Option<u64> = None;
+    let mut latest_reset_ms: Option<u64> = None;
+    if let Some(windows) = obj.get("windows").and_then(Value::as_array) {
+        for win in windows {
+            let Some(win_obj) = win.as_object() else {
+                continue;
+            };
+            let used = win_obj
+                .get("usedPercent")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite());
+            let is_exhausted = used.is_some_and(|v| v >= 100.0);
+            if is_exhausted {
+                derived_exhausted = true;
+            } else if used.is_some_and(|v| v >= 80.0) {
+                derived_warning = true;
+            }
+            if let Some(reset_ms) = win_obj
+                .get("resetsAtEpochSeconds")
+                .and_then(epoch_seconds_to_ms)
+            {
+                latest_reset_ms = Some(latest_reset_ms.map_or(reset_ms, |cur| cur.max(reset_ms)));
+                if is_exhausted {
+                    exhausted_reset_ms =
+                        Some(exhausted_reset_ms.map_or(reset_ms, |cur| cur.max(reset_ms)));
+                }
+            }
+        }
+    }
+
+    let status = clean_bounded_text(obj.get("status"), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)
+        .unwrap_or_else(|| {
+            if derived_exhausted {
+                "exhausted".to_owned()
+            } else if derived_warning {
+                "limited".to_owned()
+            } else {
+                "ok".to_owned()
+            }
+        });
+    let reset_at_ms = obj
+        .get("resetAtMs")
+        .or_else(|| obj.get("resetsAtMs"))
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("resetsAtEpochSeconds").and_then(epoch_seconds_to_ms))
+        .or(exhausted_reset_ms)
+        .or(latest_reset_ms);
+    let updated_at_ms = parse_u64(
+        obj.get("updatedAtMs")
+            .or_else(|| obj.get("updatedAt"))
+            .or_else(|| obj.get("fetchedAt")),
+    );
+
+    let row = MachineFlockRow::RateLimit {
+        id,
+        machine_id: machine_id.clone(),
+        agent_config_id,
+        cli_type,
+        limit_id,
+        status,
+        reset_at_ms,
+        updated_at_ms,
+        revision: parse_revision(obj, doc_revision),
+    };
+    row.validate().ok()?;
+    Some(row)
+}
+
 /// Projects bounded secret-free `MachineFlockRow` items from `{ws}:mf:{machineId}`.
 ///
-/// Strictly omits env secrets, auth tokens, raw commands/args, and absolute host paths.
+/// Strictly omits env secrets, auth tokens, raw commands/args, `authMethods`,
+/// sensitive ACP config options, and absolute host paths.
 pub fn project_machine_flock_rows(
     rows: &[(Vec<String>, Value)],
     machine_id: &MachineId,
@@ -647,6 +1116,66 @@ pub fn project_machine_flock_rows(
                     status,
                     revision: parse_revision(obj, doc_revision),
                 });
+            }
+            "acpCapability" => {
+                if key.len() != 2 {
+                    continue;
+                }
+                let Some(id) = key.get(1).and_then(|s| clean_id(s)) else {
+                    continue;
+                };
+                let Some(obj) = value.as_object() else {
+                    continue;
+                };
+                if let Some(row) = project_acp_capability_row(id, machine_id, obj, doc_revision) {
+                    out.push(row);
+                }
+            }
+            "providerSetup" => {
+                if key.len() != 2 {
+                    continue;
+                }
+                let Some(id) = key.get(1).and_then(|s| clean_id(s)) else {
+                    continue;
+                };
+                let Some(obj) = value.as_object() else {
+                    continue;
+                };
+                let provider = clean_bounded_text(
+                    obj.get("provider")
+                        .or_else(|| obj.get("config").and_then(|c| c.get("agentType")))
+                        .or_else(|| obj.get("agentType")),
+                    MAX_SHORT_CHARS,
+                    MAX_ACP_SHORT_BYTES,
+                )
+                .unwrap_or_else(|| id.clone());
+                let status =
+                    clean_bounded_text(obj.get("status"), MAX_SHORT_CHARS, MAX_ACP_SHORT_BYTES)
+                        .unwrap_or_else(|| "unknown".to_owned());
+                let updated_at_ms = parse_u64(
+                    obj.get("updatedAt")
+                        .or_else(|| obj.get("updatedAtMs"))
+                        .or_else(|| obj.get("createdAt")),
+                );
+                let row = MachineFlockRow::ProviderSetup {
+                    id,
+                    machine_id: machine_id.clone(),
+                    provider,
+                    status,
+                    updated_at_ms,
+                    revision: parse_revision(obj, doc_revision),
+                };
+                if row.validate().is_ok() {
+                    out.push(row);
+                }
+            }
+            "rateLimit" => {
+                let Some(obj) = value.as_object() else {
+                    continue;
+                };
+                if let Some(row) = project_rate_limit_row(key, machine_id, obj, doc_revision) {
+                    out.push(row);
+                }
             }
             _ => {}
         }
@@ -979,5 +1508,250 @@ mod tests {
             filtered.get(1),
             Some(MachineFlockRow::DotlodyPath { .. })
         ));
+    }
+
+    #[test]
+    fn machine_flock_projects_acp_capability_provider_setup_and_rate_limit_without_secrets() {
+        let machine_id = MachineId("m-1".to_owned());
+        let rows = vec![
+            (
+                vec!["acpCapability".to_owned(), "cfg-1".to_owned()],
+                json!({
+                    "cliType": "builtin",
+                    "agentType": "codex",
+                    "cacheVersion": 14,
+                    "provenance": "runtime",
+                    "sourceVersion": "builtin-codex@1.2.3",
+                    "acknowledgedSteer": true,
+                    "sessionFork": true,
+                    "sessionTitle": true,
+                    "systemPrompt": false,
+                    "sessionForkWorktree": true,
+                    "goalActions": ["set", "pause", "set", "resume"],
+                    "modes": [
+                        { "id": "auto", "name": "Auto\n", "description": "Full auto" }
+                    ],
+                    "models": [
+                        {
+                            "modelId": "gpt-5.4",
+                            "name": "GPT-5.4",
+                            "description": "Default model",
+                            "_meta": { "secretMeta": "drop-me" }
+                        }
+                    ],
+                    "configOptions": [
+                        {
+                            "id": "reasoning_effort",
+                            "name": "Reasoning effort",
+                            "category": "thought_level",
+                            "currentValue": "high",
+                            "options": [
+                                { "value": "low", "name": "Low" },
+                                { "group": "Pro", "options": [{ "value": "high", "name": "High", "description": "Deep" }] }
+                            ]
+                        },
+                        {
+                            "id": "fast_mode",
+                            "name": "Fast mode",
+                            "currentValue": true,
+                            "options": []
+                        },
+                        {
+                            "id": "openai_api_key",
+                            "name": "API Key",
+                            "currentValue": "sk-secret-value-1",
+                            "options": [{ "value": "sk-secret-opt", "name": "Leaked" }]
+                        },
+                        {
+                            "id": "auth_token",
+                            "name": "Auth",
+                            "currentValue": "tok-secret-value-2"
+                        },
+                        {
+                            "id": "custom_env",
+                            "name": "Env",
+                            "currentValue": "env-secret-value-3"
+                        },
+                        {
+                            "id": "session_cookie",
+                            "name": "Cookie",
+                            "currentValue": "cookie-secret-4"
+                        },
+                        {
+                            "id": "user_password",
+                            "name": "Password",
+                            "currentValue": "pw-secret-5"
+                        },
+                        {
+                            "id": "vault_credential",
+                            "name": "Credential",
+                            "currentValue": "cred-secret-6"
+                        },
+                        {
+                            "id": "harmless_id",
+                            "name": "Nested secret",
+                            "category": "auth",
+                            "currentValue": "cat-secret-7"
+                        }
+                    ],
+                    "availableCommands": [
+                        { "name": "compact", "description": "Compact history" }
+                    ],
+                    "authMethods": [
+                        { "type": "terminal", "id": "login", "args": ["--token", "auth-method-secret"] }
+                    ],
+                    "fetchedAt": 1_760_000_000_000u64,
+                    "revision": 9
+                }),
+            ),
+            (
+                vec!["providerSetup".to_owned(), "setup-1".to_owned()],
+                json!({
+                    "v": 1,
+                    "id": "setup-1",
+                    "machineId": "m-1",
+                    "status": "awaiting-auth",
+                    "config": {
+                        "agentType": "claude",
+                        "env": { "ANTHROPIC_API_KEY": "sk-ant-never-emit" }
+                    },
+                    "updatedAt": 1_760_000_001_000u64
+                }),
+            ),
+            (
+                vec![
+                    "rateLimit".to_owned(),
+                    "cfg-1".to_owned(),
+                    "codex".to_owned(),
+                    "default".to_owned(),
+                ],
+                json!({
+                    "windows": [
+                        { "label": "5h", "usedPercent": 100.0, "resetsAtEpochSeconds": 1_760_003_600 }
+                    ],
+                    "updatedAt": 1_760_000_002_000u64
+                }),
+            ),
+            (
+                vec![
+                    "rateLimit".to_owned(),
+                    "claude".to_owned(),
+                    "daily".to_owned(),
+                ],
+                json!({
+                    "status": "limited",
+                    "resetAtMs": 1_760_007_200_000u64,
+                    "updatedAtMs": 1_760_000_003_000u64
+                }),
+            ),
+        ];
+
+        let all = project_machine_flock_rows(&rows, &machine_id, None, 5);
+        assert_eq!(all.len(), 4);
+        for row in &all {
+            assert_eq!(row.validate(), Ok(()), "row failed validate: {row:?}");
+        }
+        let wire = serde_json::to_string(&all).expect("serialize");
+        for forbidden in [
+            "drop-me",
+            "sk-secret-value-1",
+            "sk-secret-opt",
+            "tok-secret-value-2",
+            "env-secret-value-3",
+            "cookie-secret-4",
+            "pw-secret-5",
+            "cred-secret-6",
+            "cat-secret-7",
+            "auth-method-secret",
+            "sk-ant-never-emit",
+        ] {
+            assert!(!wire.contains(forbidden), "leaked {forbidden}");
+        }
+
+        let only_acp =
+            project_machine_flock_rows(&rows, &machine_id, Some(&["acpCapability".to_owned()]), 5);
+        assert_eq!(only_acp.len(), 1);
+        assert_eq!(machine_flock_row_id(&only_acp[0]), "acpCapability:cfg-1");
+        match &only_acp[0] {
+            MachineFlockRow::AcpCapability {
+                id,
+                acknowledged_steer,
+                session_fork,
+                session_title,
+                system_prompt,
+                session_fork_worktree,
+                goal_actions,
+                modes,
+                models,
+                config_options,
+                available_commands,
+                fetched_at,
+                revision,
+                ..
+            } => {
+                assert_eq!(id, "cfg-1");
+                assert_eq!(*acknowledged_steer, Some(true));
+                assert_eq!(*session_fork, Some(true));
+                assert_eq!(*session_title, Some(true));
+                assert_eq!(*system_prompt, Some(false));
+                assert_eq!(*session_fork_worktree, Some(true));
+                assert_eq!(goal_actions, &["set", "pause", "resume"]);
+                assert_eq!(modes.len(), 1);
+                assert_eq!(modes[0].name, "Auto");
+                assert_eq!(models.len(), 1);
+                assert_eq!(models[0].model_id, "gpt-5.4");
+                assert_eq!(config_options.len(), 2);
+                assert_eq!(config_options[0].id, "reasoning_effort");
+                assert_eq!(config_options[0].current_value.as_deref(), Some("high"));
+                assert_eq!(config_options[0].options.len(), 2);
+                assert_eq!(config_options[0].options[1].value, "high");
+                assert_eq!(config_options[1].id, "fast_mode");
+                assert_eq!(config_options[1].current_value.as_deref(), Some("true"));
+                assert_eq!(available_commands.len(), 1);
+                assert_eq!(available_commands[0].name, "compact");
+                assert_eq!(*fetched_at, 1_760_000_000_000);
+                assert_eq!(*revision, 9);
+            }
+            other => panic!("expected AcpCapability, got {other:?}"),
+        }
+
+        let only_setup =
+            project_machine_flock_rows(&rows, &machine_id, Some(&["providerSetup".to_owned()]), 5);
+        assert_eq!(only_setup.len(), 1);
+        assert_eq!(
+            machine_flock_row_id(&only_setup[0]),
+            "providerSetup:setup-1"
+        );
+        assert!(matches!(
+            &only_setup[0],
+            MachineFlockRow::ProviderSetup { provider, status, .. }
+                if provider == "claude" && status == "awaiting-auth"
+        ));
+
+        let only_rl =
+            project_machine_flock_rows(&rows, &machine_id, Some(&["rateLimit".to_owned()]), 5);
+        assert_eq!(only_rl.len(), 2);
+        assert!(only_rl.iter().any(|r| matches!(
+            r,
+            MachineFlockRow::RateLimit {
+                agent_config_id: Some(cfg),
+                cli_type: Some(cli),
+                limit_id,
+                status,
+                reset_at_ms: Some(1_760_003_600_000),
+                ..
+            } if cfg == "cfg-1" && cli == "codex" && limit_id == "default" && status == "exhausted"
+        )));
+        assert!(only_rl.iter().any(|r| matches!(
+            r,
+            MachineFlockRow::RateLimit {
+                agent_config_id: None,
+                cli_type: Some(cli),
+                limit_id,
+                status,
+                reset_at_ms: Some(1_760_007_200_000),
+                ..
+            } if cli == "claude" && limit_id == "daily" && status == "limited"
+        )));
     }
 }

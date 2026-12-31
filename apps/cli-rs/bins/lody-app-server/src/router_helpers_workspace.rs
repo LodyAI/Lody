@@ -66,7 +66,7 @@ const WORKSPACE_CATALOG_PREFIXES: &[&str] =
     &["pinSection", "mcpServer", "agentRole", "bot", "project"];
 
 const DEFAULT_MACHINE_FLOCK_FAMILIES: &[&str] =
-    &["agentConfig", "localProject", "dotlodyPath", "capability"];
+    lody_app_protocol::workspace_commands::MACHINE_FLOCK_ALLOWED_FAMILIES;
 
 /// Pre-projected row emitted back to `next/source.rs` for `Frame` wrapping.
 pub(crate) struct ProjectedViewRow {

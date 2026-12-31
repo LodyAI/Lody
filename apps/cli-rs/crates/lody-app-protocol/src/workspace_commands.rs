@@ -48,6 +48,57 @@ pub const WORKSPACE_CMD_MAX_TOKEN_BYTES: usize = 512;
 pub const MAX_MACHINE_FLOCK_FAMILIES: usize = 16;
 /// Maximum UTF-8 bytes for a single `Query::MachineFlock` family filter name.
 pub const MAX_MACHINE_FLOCK_FAMILY_BYTES: usize = 64;
+/// Allowed family names for `Query::MachineFlock { families }`.
+pub const MACHINE_FLOCK_ALLOWED_FAMILIES: &[&str] = &[
+    "agentConfig",
+    "localProject",
+    "dotlodyPath",
+    "capability",
+    "acpCapability",
+    "providerSetup",
+    "rateLimit",
+];
+/// Maximum capability flags carried by one `MachineFlockRow::AgentConfig`.
+pub const MAX_MACHINE_FLOCK_CAPABILITY_FLAGS: usize = 32;
+/// Maximum goal actions carried by one `MachineFlockRow::AcpCapability`.
+pub const MAX_ACP_GOAL_ACTIONS: usize = 16;
+/// Maximum session modes carried by one `MachineFlockRow::AcpCapability`.
+pub const MAX_ACP_MODES: usize = 32;
+/// Maximum models carried by one `MachineFlockRow::AcpCapability`.
+pub const MAX_ACP_MODELS: usize = 64;
+/// Maximum config options carried by one `MachineFlockRow::AcpCapability`.
+pub const MAX_ACP_CONFIG_OPTIONS: usize = 32;
+/// Maximum selectable choices inside one `AcpConfigOptionRow`.
+pub const MAX_ACP_CONFIG_OPTION_CHOICES: usize = 64;
+/// Maximum advertised commands carried by one `MachineFlockRow::AcpCapability`.
+pub const MAX_ACP_COMMANDS: usize = 64;
+/// Maximum UTF-8 bytes for short ACP identifiers, categories, versions, and statuses.
+pub const MAX_ACP_SHORT_BYTES: usize = 128;
+/// Maximum UTF-8 bytes for ACP display names.
+pub const MAX_ACP_LABEL_BYTES: usize = 256;
+/// Maximum UTF-8 bytes for ACP descriptions.
+pub const MAX_ACP_DESC_BYTES: usize = 512;
+
+const SENSITIVE_ACP_CONFIG_SUBSTRINGS: &[&str] = &[
+    "key",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "auth",
+    "bearer",
+    "env",
+    "credential",
+    "cookie",
+];
+
+/// Returns true when an ACP config option id or category looks like it carries a secret.
+pub fn is_sensitive_acp_config_key(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    SENSITIVE_ACP_CONFIG_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
 /// Maximum session IDs in a single `session/batch` request.
 pub const WORKSPACE_CMD_MAX_BATCH_ITEMS: usize = 128;
 /// Maximum member project IDs inside a project group summary.
@@ -140,7 +191,14 @@ pub fn validate_machine_flock_families(families: Option<&[String]>) -> Result<()
         families,
         MAX_MACHINE_FLOCK_FAMILIES,
         MAX_MACHINE_FLOCK_FAMILY_BYTES,
-    )
+    )?;
+    if families
+        .iter()
+        .any(|family| !MACHINE_FLOCK_ALLOWED_FAMILIES.contains(&family.as_str()))
+    {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -420,9 +478,63 @@ pub enum WorkspaceCatalogRow {
     },
 }
 
+/// Secret-free summary of an ACP session mode (`SessionMode`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcpSessionModeSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Secret-free summary of an ACP model (`ModelInfo`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcpModelSummary {
+    pub model_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Secret-free selectable value within an ACP session config option.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcpConfigOptionChoiceRow {
+    pub value: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Secret-free summary of an ACP session config option.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcpConfigOptionRow {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<AcpConfigOptionChoiceRow>,
+}
+
+/// Secret-free summary of an ACP advertised command or skill.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcpCommandSummaryRow {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 /// Secret-free tagged union for `Query::MachineFlock`.
 ///
-/// Excludes environment secrets, auth tokens, raw launch commands, and args.
+/// Excludes environment secrets, auth tokens, raw launch commands, args,
+/// `authMethods`, and absolute host filesystem paths.
 /// Wrapped under `"entry"` inside `RowDetail::MachineFlock` on the wire so its
 /// inner `"kind"` tag never collides with the outer `RowDetail` `"kind"`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -485,6 +597,248 @@ pub enum MachineFlockRow {
         status: String,
         revision: u64,
     },
+    AcpCapability {
+        id: String,
+        machine_id: MachineId,
+        cli_type: String,
+        agent_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provenance: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acknowledged_steer: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_fork: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_title: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_prompt: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_fork_worktree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        goal_actions: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modes: Vec<AcpSessionModeSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<AcpModelSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        config_options: Vec<AcpConfigOptionRow>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        available_commands: Vec<AcpCommandSummaryRow>,
+        fetched_at: u64,
+        revision: u64,
+    },
+    ProviderSetup {
+        id: String,
+        machine_id: MachineId,
+        provider: String,
+        status: String,
+        updated_at_ms: u64,
+        revision: u64,
+    },
+    RateLimit {
+        id: String,
+        machine_id: MachineId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_config_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cli_type: Option<String>,
+        limit_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reset_at_ms: Option<u64>,
+        updated_at_ms: u64,
+        revision: u64,
+    },
+}
+
+impl MachineFlockRow {
+    /// Validate bounds and secret-free invariants for a projected `MachineFlockRow`.
+    pub fn validate(&self) -> Result<(), Error> {
+        match self {
+            Self::AgentConfig {
+                id,
+                machine_id,
+                name,
+                agent_type,
+                cli_type,
+                model_id,
+                mode_id,
+                capability_flags,
+                ..
+            } => {
+                validate_id(id, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_id(&machine_id.0, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_non_empty_text(name, WORKSPACE_CMD_MAX_LABEL_BYTES)?;
+                validate_id(agent_type, MAX_ACP_SHORT_BYTES)?;
+                validate_id(cli_type, MAX_ACP_SHORT_BYTES)?;
+                validate_optional_id(model_id.as_deref(), WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_optional_id(mode_id.as_deref(), WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_unique_ids(
+                    capability_flags,
+                    MAX_MACHINE_FLOCK_CAPABILITY_FLAGS,
+                    MAX_ACP_SHORT_BYTES,
+                )
+            }
+            Self::LocalProject {
+                id,
+                machine_id,
+                name,
+                repo_full_name,
+                repo_provider,
+                ..
+            } => {
+                validate_id(&id.0, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_id(&machine_id.0, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_non_empty_text(name, WORKSPACE_CMD_MAX_LABEL_BYTES)?;
+                validate_optional_id(repo_full_name.as_deref(), WORKSPACE_CMD_MAX_LABEL_BYTES)?;
+                validate_optional_id(repo_provider.as_deref(), MAX_ACP_SHORT_BYTES)
+            }
+            Self::DotlodyPath {
+                id,
+                machine_id,
+                label,
+                relative_path,
+                path_kind,
+                ..
+            } => {
+                validate_id(id, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_id(&machine_id.0, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_non_empty_text(label, WORKSPACE_CMD_MAX_LABEL_BYTES)?;
+                validate_non_empty_text(relative_path, WORKSPACE_CMD_MAX_LABEL_BYTES)?;
+                if relative_path.starts_with('/')
+                    || relative_path.starts_with('\\')
+                    || relative_path.starts_with('~')
+                    || relative_path.contains("..")
+                {
+                    return Err(Error::InvalidRequest);
+                }
+                validate_id(path_kind, MAX_ACP_SHORT_BYTES)
+            }
+            Self::Capability {
+                id,
+                machine_id,
+                name,
+                version,
+                status,
+                ..
+            } => {
+                validate_id(id, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_id(&machine_id.0, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_non_empty_text(name, WORKSPACE_CMD_MAX_LABEL_BYTES)?;
+                validate_optional_id(version.as_deref(), MAX_ACP_SHORT_BYTES)?;
+                validate_id(status, MAX_ACP_SHORT_BYTES)
+            }
+            Self::AcpCapability {
+                id,
+                machine_id,
+                cli_type,
+                agent_type,
+                provenance,
+                source_version,
+                goal_actions,
+                modes,
+                models,
+                config_options,
+                available_commands,
+                ..
+            } => {
+                validate_id(id, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_id(&machine_id.0, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_id(cli_type, MAX_ACP_SHORT_BYTES)?;
+                validate_id(agent_type, MAX_ACP_SHORT_BYTES)?;
+                validate_optional_id(provenance.as_deref(), MAX_ACP_SHORT_BYTES)?;
+                validate_optional_id(source_version.as_deref(), WORKSPACE_CMD_MAX_LABEL_BYTES)?;
+                validate_unique_ids(goal_actions, MAX_ACP_GOAL_ACTIONS, MAX_ACP_SHORT_BYTES)?;
+                if modes.len() > MAX_ACP_MODES {
+                    return Err(Error::InvalidRequest);
+                }
+                for mode in modes {
+                    validate_id(&mode.id, MAX_ACP_SHORT_BYTES)?;
+                    validate_non_empty_text(&mode.name, MAX_ACP_LABEL_BYTES)?;
+                    validate_optional_label(mode.description.as_deref(), MAX_ACP_DESC_BYTES)?;
+                }
+                if models.len() > MAX_ACP_MODELS {
+                    return Err(Error::InvalidRequest);
+                }
+                for model in models {
+                    validate_id(&model.model_id, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                    validate_non_empty_text(&model.name, MAX_ACP_LABEL_BYTES)?;
+                    validate_optional_label(model.description.as_deref(), MAX_ACP_DESC_BYTES)?;
+                }
+                if config_options.len() > MAX_ACP_CONFIG_OPTIONS {
+                    return Err(Error::InvalidRequest);
+                }
+                for option in config_options {
+                    validate_id(&option.id, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                    if is_sensitive_acp_config_key(&option.id) {
+                        return Err(Error::InvalidRequest);
+                    }
+                    validate_non_empty_text(&option.name, MAX_ACP_LABEL_BYTES)?;
+                    if let Some(category) = option.category.as_deref() {
+                        validate_id(category, MAX_ACP_SHORT_BYTES)?;
+                        if is_sensitive_acp_config_key(category) {
+                            return Err(Error::InvalidRequest);
+                        }
+                    }
+                    validate_optional_label(
+                        option.current_value.as_deref(),
+                        MAX_ACP_SHORT_BYTES,
+                    )?;
+                    if option.options.len() > MAX_ACP_CONFIG_OPTION_CHOICES {
+                        return Err(Error::InvalidRequest);
+                    }
+                    for choice in &option.options {
+                        validate_non_empty_text(&choice.value, MAX_ACP_SHORT_BYTES)?;
+                        validate_non_empty_text(&choice.name, MAX_ACP_LABEL_BYTES)?;
+                        validate_optional_label(
+                            choice.description.as_deref(),
+                            MAX_ACP_DESC_BYTES,
+                        )?;
+                    }
+                }
+                if available_commands.len() > MAX_ACP_COMMANDS {
+                    return Err(Error::InvalidRequest);
+                }
+                for cmd in available_commands {
+                    validate_id(&cmd.name, MAX_ACP_SHORT_BYTES)?;
+                    validate_optional_label(cmd.description.as_deref(), MAX_ACP_DESC_BYTES)?;
+                }
+                Ok(())
+            }
+            Self::ProviderSetup {
+                id,
+                machine_id,
+                provider,
+                status,
+                ..
+            } => {
+                validate_id(id, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_id(&machine_id.0, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_id(provider, MAX_ACP_SHORT_BYTES)?;
+                validate_id(status, MAX_ACP_SHORT_BYTES)
+            }
+            Self::RateLimit {
+                id,
+                machine_id,
+                agent_config_id,
+                cli_type,
+                limit_id,
+                status,
+                ..
+            } => {
+                validate_id(id, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_id(&machine_id.0, WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_optional_id(agent_config_id.as_deref(), WORKSPACE_CMD_MAX_ID_BYTES)?;
+                validate_optional_id(cli_type.as_deref(), MAX_ACP_SHORT_BYTES)?;
+                validate_id(limit_id, MAX_ACP_SHORT_BYTES)?;
+                validate_id(status, MAX_ACP_SHORT_BYTES)
+            }
+        }
+    }
 }
 
 /// Secret-free schedule registry row without raw prompts or filesystem paths.
@@ -1666,12 +2020,113 @@ mod tests {
         };
         assert_eq!(bad_ver.validate(), Err(Error::InvalidRequest));
 
-        let families = alloc::vec!["agentConfig".into(), "localProject".into()];
+        let families = alloc::vec![
+            "agentConfig".into(),
+            "localProject".into(),
+            "acpCapability".into(),
+            "providerSetup".into(),
+            "rateLimit".into(),
+        ];
         assert_eq!(validate_machine_flock_families(Some(&families)), Ok(()));
         let dup = alloc::vec!["agentConfig".into(), "agentConfig".into()];
         assert_eq!(
             validate_machine_flock_families(Some(&dup)),
             Err(Error::InvalidRequest)
         );
+        let disallowed = alloc::vec!["sessionLaunchConfig".into()];
+        assert_eq!(
+            validate_machine_flock_families(Some(&disallowed)),
+            Err(Error::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn machine_flock_row_validates_acp_capability_and_rejects_sensitive_config_options() {
+        let valid = MachineFlockRow::AcpCapability {
+            id: "cfg-1".into(),
+            machine_id: MachineId("m-1".into()),
+            cli_type: "builtin".into(),
+            agent_type: "codex".into(),
+            cache_version: Some(14),
+            provenance: Some("runtime".into()),
+            source_version: Some("builtin-codex@1.0.0".into()),
+            acknowledged_steer: Some(true),
+            session_fork: Some(true),
+            session_title: Some(true),
+            system_prompt: Some(false),
+            session_fork_worktree: Some(true),
+            goal_actions: alloc::vec!["set".into(), "pause".into()],
+            modes: alloc::vec![AcpSessionModeSummary {
+                id: "auto".into(),
+                name: "Auto".into(),
+                description: Some("Automatic mode".into()),
+            }],
+            models: alloc::vec![AcpModelSummary {
+                model_id: "gpt-5.4".into(),
+                name: "GPT-5.4".into(),
+                description: None,
+            }],
+            config_options: alloc::vec![AcpConfigOptionRow {
+                id: "reasoning_effort".into(),
+                name: "Reasoning".into(),
+                category: Some("thought_level".into()),
+                current_value: Some("high".into()),
+                options: alloc::vec![AcpConfigOptionChoiceRow {
+                    value: "high".into(),
+                    name: "High".into(),
+                    description: None,
+                }],
+            }],
+            available_commands: alloc::vec![AcpCommandSummaryRow {
+                name: "compact".into(),
+                description: Some("Compact context".into()),
+            }],
+            fetched_at: 1_760_000_000_000,
+            revision: 3,
+        };
+        assert_eq!(valid.validate(), Ok(()));
+
+        let roundtrip: MachineFlockRow =
+            serde_json::from_value(serde_json::to_value(&valid).unwrap()).unwrap();
+        assert_eq!(roundtrip, valid);
+
+        let mut sensitive = valid.clone();
+        if let MachineFlockRow::AcpCapability { config_options, .. } = &mut sensitive {
+            config_options.push(AcpConfigOptionRow {
+                id: "api_key".into(),
+                name: "API Key".into(),
+                category: None,
+                current_value: Some("sk-secret".into()),
+                options: alloc::vec![],
+            });
+        }
+        assert_eq!(sensitive.validate(), Err(Error::InvalidRequest));
+        assert!(is_sensitive_acp_config_key("authToken"));
+        assert!(is_sensitive_acp_config_key("cookie_jar"));
+        assert!(is_sensitive_acp_config_key("env_override"));
+        assert!(!is_sensitive_acp_config_key("reasoning_effort"));
+
+        let setup = MachineFlockRow::ProviderSetup {
+            id: "cfg-2".into(),
+            machine_id: MachineId("m-1".into()),
+            provider: "claude".into(),
+            status: "verifying".into(),
+            updated_at_ms: 100,
+            revision: 2,
+        };
+        assert_eq!(setup.validate(), Ok(()));
+
+        let limit = MachineFlockRow::RateLimit {
+            id: "provider::cfg-1::codex::default".into(),
+            machine_id: MachineId("m-1".into()),
+            agent_config_id: Some("cfg-1".into()),
+            cli_type: Some("codex".into()),
+            limit_id: "default".into(),
+            status: "exhausted".into(),
+            reset_at_ms: Some(1_760_003_600_000),
+            updated_at_ms: 1_760_000_000_000,
+            revision: 4,
+        };
+        assert_eq!(limit.validate(), Ok(()));
     }
 }

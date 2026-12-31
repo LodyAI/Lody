@@ -329,6 +329,91 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
                     &["capability", "git"],
                     &json!({ "name": "git", "enabled": true, "version": "2.45" }),
                 ),
+                (
+                    &["acpCapability", "cfg-1"],
+                    &json!({
+                        "cliType": "builtin",
+                        "agentType": "codex",
+                        "cacheVersion": 14,
+                        "provenance": "runtime",
+                        "sourceVersion": "builtin-codex@1.0.0",
+                        "acknowledgedSteer": true,
+                        "sessionFork": true,
+                        "sessionTitle": true,
+                        "goalActions": ["set", "pause"],
+                        "modes": [
+                            { "id": "auto", "name": "Auto", "description": "Auto mode" }
+                        ],
+                        "models": [
+                            {
+                                "modelId": "gpt-5.4",
+                                "name": "GPT-5.4",
+                                "description": "Flagship",
+                                "_meta": { "internal": "meta-secret-never-emit" }
+                            }
+                        ],
+                        "configOptions": [
+                            {
+                                "id": "reasoning_effort",
+                                "name": "Reasoning effort",
+                                "category": "thought_level",
+                                "currentValue": "high",
+                                "options": [
+                                    { "value": "low", "name": "Low" },
+                                    { "value": "high", "name": "High" }
+                                ]
+                            },
+                            {
+                                "id": "api_key_override",
+                                "name": "API Key",
+                                "currentValue": "sk-acp-secret-never-emit",
+                                "options": [
+                                    { "value": "sk-acp-choice-secret", "name": "Secret" }
+                                ]
+                            },
+                            {
+                                "id": "auth_token",
+                                "name": "Auth Token",
+                                "currentValue": "tok-acp-secret-never-emit"
+                            }
+                        ],
+                        "availableCommands": [
+                            { "name": "compact", "description": "Compact context" }
+                        ],
+                        "authMethods": [
+                            { "type": "terminal", "id": "login", "args": ["--token", "auth-method-secret"] }
+                        ],
+                        "fetchedAt": 1_760_000_000_000u64,
+                        "revision": 7
+                    }),
+                ),
+                (
+                    &["providerSetup", "setup-1"],
+                    &json!({
+                        "v": 1,
+                        "id": "setup-1",
+                        "machineId": machine_id.0,
+                        "status": "awaiting-auth",
+                        "config": {
+                            "agentType": "claude",
+                            "env": { "ANTHROPIC_API_KEY": "sk-setup-secret-never-emit" }
+                        },
+                        "updatedAt": 1_760_000_001_000u64
+                    }),
+                ),
+                (
+                    &["rateLimit", "cfg-1", "codex", "default"],
+                    &json!({
+                        "windows": [
+                            {
+                                "label": "5h",
+                                "usedPercent": 100.0,
+                                "resetsAtEpochSeconds": 1_760_003_600
+                            }
+                        ],
+                        "updatedAt": 1_760_000_002_000u64
+                    }),
+                ),
             ],
         )
         .expect("seed machine flock");
@@ -466,9 +551,15 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
         Position::Head,
     )
     .await;
-    assert_eq!(mf_page.items.len(), 4);
+    assert_eq!(mf_page.items.len(), 7);
     let mf_wire = serde_json::to_string(&mf_page).expect("encode mf");
-    for forbidden in ["sk-never-emit", "/opt/secret", "/Users/secret"] {
+    for forbidden in [
+        "sk-never-emit",
+        "sk-acp-secret",
+        "sk-provider-setup-secret",
+        "/opt/secret",
+        "/Users/secret",
+    ] {
         assert!(
             !mf_wire.contains(forbidden),
             "machine flock leaked {forbidden}"
@@ -491,6 +582,106 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
         mf_filtered.items[0].detail.as_ref(),
         Some(RowDetail::MachineFlock(e)) if matches!(e.as_ref(), MachineFlockRow::LocalProject { .. })
     ));
+
+    // 4b. MachineFlock acpCapability projection (full steer/modes/models/safe configOptions, zero secrets)
+    let acp_page = read_page(
+        &mut ui,
+        42,
+        Query::MachineFlock {
+            workspace_id: ws.clone(),
+            machine_id: machine_id.clone(),
+            families: Some(vec!["acpCapability".to_owned()]),
+        },
+        16,
+        Position::Head,
+    )
+    .await;
+    assert_eq!(acp_page.items.len(), 1);
+    let acp_wire = serde_json::to_string(&acp_page).expect("encode acp");
+    for forbidden in [
+        "sk-acp-secret-never-emit",
+        "sk-acp-choice-secret",
+        "tok-acp-secret-never-emit",
+        "auth-method-secret",
+        "meta-secret-never-emit",
+    ] {
+        assert!(!acp_wire.contains(forbidden), "acpCapability leaked {forbidden}");
+    }
+    match acp_page.items[0].detail.as_ref() {
+        Some(RowDetail::MachineFlock(e)) => match e.as_ref() {
+            MachineFlockRow::AcpCapability {
+                id,
+                acknowledged_steer,
+                session_fork,
+                session_title,
+                goal_actions,
+                modes,
+                models,
+                config_options,
+                available_commands,
+                ..
+            } => {
+                assert_eq!(id, "cfg-1");
+                assert_eq!(*acknowledged_steer, Some(true));
+                assert_eq!(*session_fork, Some(true));
+                assert_eq!(*session_title, Some(true));
+                assert_eq!(goal_actions, &["set", "pause"]);
+                assert_eq!(modes.len(), 1);
+                assert_eq!(modes[0].id, "auto");
+                assert_eq!(models.len(), 1);
+                assert_eq!(models[0].model_id, "gpt-5.4");
+                assert_eq!(config_options.len(), 1);
+                assert_eq!(config_options[0].id, "reasoning_effort");
+                assert_eq!(config_options[0].current_value.as_deref(), Some("high"));
+                assert_eq!(available_commands.len(), 1);
+                assert_eq!(available_commands[0].name, "compact");
+            }
+            other => panic!("expected AcpCapability, got {other:?}"),
+        },
+        other => panic!("expected MachineFlock detail, got {other:?}"),
+    }
+
+    // 4c. MachineFlock providerSetup & rateLimit projection (secret-free)
+    let setup_rl_page = read_page(
+        &mut ui,
+        43,
+        Query::MachineFlock {
+            workspace_id: ws.clone(),
+            machine_id: machine_id.clone(),
+            families: Some(vec!["providerSetup".to_owned(), "rateLimit".to_owned()]),
+        },
+        16,
+        Position::Head,
+    )
+    .await;
+    assert_eq!(setup_rl_page.items.len(), 2);
+    let setup_rl_wire = serde_json::to_string(&setup_rl_page).expect("encode setup/rl");
+    assert!(
+        !setup_rl_wire.contains("sk-setup-secret-never-emit"),
+        "providerSetup leaked secret"
+    );
+    assert!(setup_rl_page.items.iter().any(|r| matches!(
+        r.detail.as_ref(),
+        Some(RowDetail::MachineFlock(e)) if matches!(
+            e.as_ref(),
+            MachineFlockRow::ProviderSetup { id, provider, status, .. }
+                if id == "setup-1" && provider == "claude" && status == "awaiting-auth"
+        )
+    )));
+    assert!(setup_rl_page.items.iter().any(|r| matches!(
+        r.detail.as_ref(),
+        Some(RowDetail::MachineFlock(e)) if matches!(
+            e.as_ref(),
+            MachineFlockRow::RateLimit {
+                agent_config_id: Some(cfg),
+                cli_type: Some(cli),
+                limit_id,
+                status,
+                reset_at_ms: Some(1_760_003_600_000),
+                ..
+            } if cfg == "cfg-1" && cli == "codex" && limit_id == "default" && status == "exhausted"
+        )
+    )));
 
     // 5. Schedules (empty)
     let sched_page = read_page(
