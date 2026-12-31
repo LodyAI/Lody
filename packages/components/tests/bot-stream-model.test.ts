@@ -8,6 +8,7 @@ import {
   type SessionHistoryParsed,
   type SessionId,
 } from '@lody/shared';
+import { isMessageContent } from '../src/components/ai-gui/message-content-guards';
 import type { ChatStreamItem } from '../src/components/ai-gui/view';
 import {
   buildSupersededBotCardKeys,
@@ -779,5 +780,36 @@ describe('bot-stream-model', () => {
     expect(searchBlocks.map((b) => b.messageId)).toEqual(['u-human-1', 'a-card-1', 'a-summary-1']);
     expect(searchBlocks.some((b) => b.text.includes('反馈核查结论'))).toBe(false);
     expect(searchBlocks.some((b) => b.text.includes('External webhook payload'))).toBe(false);
+  });
+
+  it('retains valid bot_question and bot_question_settled content items in message guards', () => {
+    const question = {
+      type: 'bot_question',
+      id: 'q-1',
+      body: 'Choose rollout mode',
+      questions: [
+        {
+          id: 'mode',
+          header: 'Mode',
+          question: 'Which mode?',
+          multiSelect: false,
+          options: [{ label: 'Canary' }, { label: 'Full' }],
+        },
+      ],
+      attachments: [{ label: 'Metrics', ref: 'https://example.com/metrics', kind: 'link' }],
+      createdAt: 1000,
+    };
+    const settled = {
+      type: 'bot_question_settled',
+      questionId: 'q-1',
+      status: 'answered',
+      answers: { mode: 'Canary' },
+      settledAt: 2000,
+    };
+
+    expect(isMessageContent(question)).toBe(true);
+    expect(isMessageContent(settled)).toBe(true);
+    expect(isMessageContent({ ...question, id: '' })).toBe(false);
+    expect(isMessageContent({ ...settled, status: 'pending' })).toBe(false);
   });
 });

@@ -264,9 +264,33 @@ export const isMessageContent = (value: unknown): value is MessageContent => {
         (value.files === undefined || Array.isArray(value.files)) &&
         (value.replyTo === undefined || isRecord(value.replyTo)) &&
         (value.linkedSessionIds === undefined || Array.isArray(value.linkedSessionIds)) &&
+        (value.inboxCardId === undefined || typeof value.inboxCardId === 'string') &&
+        (value.inboxItemIds === undefined || Array.isArray(value.inboxItemIds)) &&
+        (value.replaces === undefined || Array.isArray(value.replaces)) &&
+        (value.edited === undefined || typeof value.edited === 'boolean') &&
         (value.card === undefined || isRecord(value.card)) &&
         (value.actionResolutions === undefined || isRecord(value.actionResolutions)) &&
         (value.createdAt === undefined || typeof value.createdAt === 'number')
+      );
+    case 'bot_question':
+      return (
+        typeof value.id === 'string' &&
+        value.id.length > 0 &&
+        Array.isArray(value.questions) &&
+        (value.body === undefined || typeof value.body === 'string') &&
+        (value.attachments === undefined || Array.isArray(value.attachments)) &&
+        (value.createdAt === undefined || typeof value.createdAt === 'number')
+      );
+    case 'bot_question_settled':
+      return (
+        typeof value.questionId === 'string' &&
+        value.questionId.length > 0 &&
+        (value.status === 'answered' ||
+          value.status === 'skipped' ||
+          value.status === 'withdrawn') &&
+        typeof value.settledAt === 'number' &&
+        (value.answers === undefined || isRecord(value.answers)) &&
+        (value.note === undefined || typeof value.note === 'string')
       );
     case 'bot_status':
       return (
