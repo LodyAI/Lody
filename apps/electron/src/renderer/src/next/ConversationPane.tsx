@@ -20,7 +20,7 @@ import {
 import { ConnectionPanel } from './ConnectionPanel'
 import type { ConnectionState, DisconnectReason } from './connection-status'
 import type { TailVisibilityState } from './auto-read'
-import { asMessageDetail, asSessionDetail } from './helpers'
+import { asMessageDetail, asSessionDetail, canMutateSession, isReadOnlySession } from './helpers'
 import { formatHistoryError, type Copy } from './i18n'
 import { SettingsPanel } from './SettingsPanel'
 import { MessageText } from './MessageText'
@@ -89,6 +89,7 @@ interface ConversationPaneProps {
   disconnectReason?: DisconnectReason | null
   connectionError: string | null
   session: Row | null
+  canMutate?: boolean
   messages: Row[]
   expandedBodies: Record<string, ExpandedBodyState>
   historyLoading: boolean
@@ -158,6 +159,7 @@ export function ConversationPane({
   disconnectReason = null,
   connectionError,
   session,
+  canMutate: canMutateProp,
   messages,
   expandedBodies,
   historyLoading,
@@ -258,7 +260,18 @@ export function ConversationPane({
   const isZh = copy.send === '发送'
   const sessionId = session?.id ?? null
   const sessionDetail = session ? asSessionDetail(session) : null
+  const isReadOnly = isReadOnlySession(session)
+  const canReadBody = Boolean(sessionId && sessionDetail)
+  const canMutate =
+    Boolean(canMutateProp ?? canMutateSession(sessionId, session)) &&
+    Boolean(sessionId) &&
+    !isReadOnly
+  const activeSessionIdRef = useRef<string | null>(sessionId)
+  activeSessionIdRef.current = sessionId
+  const canMutateRef = useRef(canMutate)
+  canMutateRef.current = canMutate
   const canSuggestFiles =
+    canMutate &&
     connectionState === 'connected' &&
     Boolean(client && typeof client.files === 'function') &&
     Boolean(sessionId && sessionDetail?.projectId && !sessionDetail?.archived)
@@ -267,8 +280,9 @@ export function ConversationPane({
   const currentMentionKey = fileMentionQueryKey(mentionScopeKey, mentionTrigger)
   const activeMentionItems =
     currentMentionKey && mentionResult.key === currentMentionKey ? mentionResult.items : []
-  const activeTurnId = sessionDetail?.activeTurnId?.trim() || null
+  const activeTurnId = canMutate ? sessionDetail?.activeTurnId?.trim() || null : null
   const failedUserMsgId =
+    canMutate &&
     sessionDetail &&
     !sessionDetail.archived &&
     typeof sessionDetail.failedUserMsgId === 'string' &&
@@ -282,9 +296,11 @@ export function ConversationPane({
     connectionState === 'connected' &&
     (!matchingFailureAck || matchingFailureAck.state === 'failed')
   const activeTerminatePrompt =
-    terminatePrompt && sessionId && terminatePrompt.sessionId === sessionId ? terminatePrompt : null
+    canMutate && terminatePrompt && sessionId && terminatePrompt.sessionId === sessionId
+      ? terminatePrompt
+      : null
   const lastEditableUserRow =
-    client && typeof client.rewrite === 'function'
+    canMutate && client && typeof client.rewrite === 'function'
       ? findLastEditableUserRow(messages, {
           connected: connectionState === 'connected',
           archived: Boolean(sessionDetail?.archived),
@@ -311,6 +327,7 @@ export function ConversationPane({
           ? s3.actionInterrupt
           : copy.send
   const canSend =
+    canMutate &&
     connectionState === 'connected' &&
     Boolean(sessionId) &&
     (draft.trim().length > 0 || quotes.length > 0 || stagedAttachmentCount > 0) &&
@@ -324,8 +341,11 @@ export function ConversationPane({
     if (!canSend) return
     const handle = attachmentsRef.current
     if (handle?.hasStagedFiles()) {
+      const originSessionId = sessionId
       void handle.uploadForSend(draft, composeMode).then((payload) => {
-        if (payload) onSend(payload.mode, payload)
+        if (payload && activeSessionIdRef.current === originSessionId && canMutateRef.current) {
+          onSend(payload.mode, payload)
+        }
       })
       return
     }
@@ -643,6 +663,7 @@ export function ConversationPane({
 
   const handleJumpSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (!canMutate) return
     const targetId = jumpValue.trim()
     if (!targetId || connectionState !== 'connected') return
     const activeSession = sessionId
@@ -738,6 +759,11 @@ export function ConversationPane({
               {sessionDetail?.projectName ? (
                 <span className="nx-header-subtitle">{sessionDetail.projectName}</span>
               ) : null}
+              {isReadOnly ? (
+                <span className="nx-message-tag" data-testid="next-session-readonly">
+                  {isZh ? '只读' : 'Read-only'}
+                </span>
+              ) : null}
             </>
           ) : (
             <h1 className="nx-header-title">{copy.appName}</h1>
@@ -756,7 +782,8 @@ export function ConversationPane({
               {stopping ? copy.stopping : copy.stop}
             </button>
           ) : null}
-          {client &&
+          {canMutate &&
+          client &&
           typeof client.organize === 'function' &&
           session &&
           !sessionDetail?.archived &&
@@ -848,20 +875,22 @@ export function ConversationPane({
                 {isZh ? '部分历史' : 'Partial history'}
               </span>
             ) : null}
-            <button
-              type="button"
-              data-testid="next-jump-toggle"
-              className="nx-btn-ghost nx-focusable"
-              aria-expanded={jumpOpen}
-              disabled={connectionState !== 'connected'}
-              onClick={() => {
-                if (jumpOpen) onClearJumpError()
-                setJumpOpen((v) => !v)
-              }}
-            >
-              {copy.jumpMessage}
-            </button>
-            {jumpOpen ? (
+            {isReadOnly ? null : (
+              <button
+                type="button"
+                data-testid="next-jump-toggle"
+                className="nx-btn-ghost nx-focusable"
+                aria-expanded={jumpOpen}
+                disabled={connectionState !== 'connected' || !canMutate}
+                onClick={() => {
+                  if (jumpOpen) onClearJumpError()
+                  setJumpOpen((v) => !v)
+                }}
+              >
+                {copy.jumpMessage}
+              </button>
+            )}
+            {canMutate && jumpOpen ? (
               <form
                 data-testid="next-jump-form"
                 onSubmit={(event) => void handleJumpSubmit(event)}
@@ -969,7 +998,8 @@ export function ConversationPane({
                   const isTruncated = Boolean(detail?.truncated)
                   const canLoadMore = expanded ? expanded.more : isTruncated
                   const hasPrevSlice = Boolean(expanded && expanded.prevSliceOffsets.length > 0)
-                  const showBodyControls = isTruncated && (canLoadMore || expanded !== null)
+                  const showBodyControls =
+                    canReadBody && isTruncated && (canLoadMore || expanded !== null)
                   const isHighlighted = highlightedId === row.id
                   const isCopied = copiedMessageId === row.id
                   const isCopyFailed = copyErrorId === row.id
@@ -1029,39 +1059,42 @@ export function ConversationPane({
                               ? copy.copiedMessageId
                               : copy.copyMessageId}
                         </button>
-                        <button
-                          type="button"
-                          data-testid="next-quote-message"
-                          className="nx-focusable"
-                          disabled={
-                            connectionState !== 'connected' ||
-                            Boolean(sessionDetail?.archived) ||
-                            !displayBody.trim()
-                          }
-                          aria-label={isZh ? '引用此消息' : 'Quote message'}
-                          onClick={(event) => {
-                            const bodyEl =
-                              event.currentTarget
-                                .closest('article')
-                                ?.querySelector('.nx-message-body') ?? null
-                            const quoted = extractQuoteText(bodyEl, displayBody)
-                            if (!quoted) return
-                            onAddQuote({ id: row.id, text: quoted })
-                            composerRef.current?.focus()
-                          }}
-                          style={{
-                            border: 0,
-                            background: 'transparent',
-                            color: 'var(--nx-label-3)',
-                            fontSize: 11,
-                            lineHeight: 1.2,
-                            paddingInline: 4,
-                            paddingBlock: 1,
-                            borderRadius: 4
-                          }}
-                        >
-                          {isZh ? '引用' : 'Quote'}
-                        </button>
+                        {!isReadOnly ? (
+                          <button
+                            type="button"
+                            data-testid="next-quote-message"
+                            className="nx-focusable"
+                            disabled={
+                              !canMutate ||
+                              connectionState !== 'connected' ||
+                              Boolean(sessionDetail?.archived) ||
+                              !displayBody.trim()
+                            }
+                            aria-label={isZh ? '引用此消息' : 'Quote message'}
+                            onClick={(event) => {
+                              const bodyEl =
+                                event.currentTarget
+                                  .closest('article')
+                                  ?.querySelector('.nx-message-body') ?? null
+                              const quoted = extractQuoteText(bodyEl, displayBody)
+                              if (!quoted) return
+                              onAddQuote({ id: row.id, text: quoted })
+                              composerRef.current?.focus()
+                            }}
+                            style={{
+                              border: 0,
+                              background: 'transparent',
+                              color: 'var(--nx-label-3)',
+                              fontSize: 11,
+                              lineHeight: 1.2,
+                              paddingInline: 4,
+                              paddingBlock: 1,
+                              borderRadius: 4
+                            }}
+                          >
+                            {isZh ? '引用' : 'Quote'}
+                          </button>
+                        ) : null}
                         {isLastEditable && !isEditingThisRow && lastEditableUserRow ? (
                           <button
                             type="button"
@@ -1244,7 +1277,7 @@ export function ConversationPane({
                           <MessageText text={displayBody} labels={codeLabels} />
                         </div>
                       )}
-                      {client && sessionId && (
+                      {canMutate && client && sessionId && (
                         <MessageAssets
                           client={client}
                           sessionId={sessionId}
@@ -1252,7 +1285,7 @@ export function ConversationPane({
                           copy={copy}
                         />
                       )}
-                      {client && sessionId && role === 'assistant' && (
+                      {canMutate && client && sessionId && role === 'assistant' && (
                         <MessageBlocks
                           client={client}
                           sessionId={sessionId}
@@ -1267,7 +1300,9 @@ export function ConversationPane({
                               type="button"
                               className="nx-btn-ghost nx-focusable"
                               disabled={
-                                Boolean(expanded?.loading) || connectionState !== 'connected'
+                                !canReadBody ||
+                                Boolean(expanded?.loading) ||
+                                connectionState !== 'connected'
                               }
                               onClick={() => onLoadBodyPrevSlice(row)}
                             >
@@ -1279,7 +1314,9 @@ export function ConversationPane({
                               type="button"
                               className="nx-btn-ghost nx-focusable"
                               disabled={
-                                Boolean(expanded?.loading) || connectionState !== 'connected'
+                                !canReadBody ||
+                                Boolean(expanded?.loading) ||
+                                connectionState !== 'connected'
                               }
                               data-testid="next-body-more"
                               onClick={() => onLoadBodyMore(row)}
@@ -1310,462 +1347,496 @@ export function ConversationPane({
           </div>
 
           <div className="nx-composer-dock nx-no-drag">
-            {activeTerminatePrompt && activeTerminatePrompt.phase !== 'terminating' ? (
-              <div
-                className="nx-banner"
-                role={
-                  activeTerminatePrompt.phase === 'confirm' && activeTerminatePrompt.target
-                    ? 'alertdialog'
-                    : 'status'
-                }
-                aria-label={isZh ? '确认终止运行实例' : 'Confirm instance termination'}
-                data-testid="next-terminate-confirm"
-                data-phase={activeTerminatePrompt.phase}
-                data-tone={activeTerminatePrompt.phase === 'error' ? 'error' : 'warning'}
-              >
-                <span
-                  data-testid={
-                    activeTerminatePrompt.phase === 'error' ? 'next-terminate-error' : undefined
-                  }
-                >
-                  {activeTerminatePrompt.phase === 'loading'
-                    ? isZh
-                      ? '正在读取当前运行实例…'
-                      : 'Inspecting active runtime instance…'
-                    : activeTerminatePrompt.phase === 'error'
-                      ? activeTerminatePrompt.error
-                      : activeTerminatePrompt.target
-                        ? isZh
-                          ? activeTerminatePrompt.target.activeTurnId
-                            ? '终止当前实例并停止这一轮回复？'
-                            : '终止当前空闲实例？'
-                          : activeTerminatePrompt.target.activeTurnId
-                            ? 'Terminate this agent and stop the current reply?'
-                            : 'Terminate this idle agent?'
-                        : isZh
-                          ? '当前会话没有可终止的运行实例。'
-                          : 'No active runtime instance for this session.'}
-                </span>
-                <div className="nx-banner-actions">
-                  {activeTerminatePrompt.phase === 'confirm' && activeTerminatePrompt.target ? (
-                    <button
-                      type="button"
-                      className="nx-btn-stop nx-focusable"
-                      data-testid="next-terminate-submit"
-                      disabled={connectionState !== 'connected'}
-                      onClick={onConfirmTerminate}
-                    >
-                      {isZh ? '确认终止' : 'Confirm terminate'}
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="nx-btn-ghost nx-focusable"
-                    data-testid="next-terminate-cancel"
-                    onClick={onCancelTerminate}
-                  >
-                    {activeTerminatePrompt.phase === 'confirm' && activeTerminatePrompt.target
-                      ? isZh
-                        ? '取消'
-                        : 'Cancel'
-                      : copy.dismiss}
-                  </button>
-                </div>
-              </div>
-            ) : null}
-            {showFailureBanner && failedUserMsgId ? (
+            {isReadOnly ? (
               <div
                 className="nx-banner"
                 role="status"
-                data-testid="next-failure-banner"
-                data-failed-id={failedUserMsgId}
-                data-tone="warning"
+                data-testid="next-readonly-notice"
+                data-tone="info"
               >
                 <span>
-                  {matchingFailureAck?.state === 'failed' && matchingFailureAck.error
-                    ? matchingFailureAck.error
-                    : isZh
-                      ? '有一条消息执行失败，确认后不再提示。'
-                      : 'A message failed to run. Acknowledge to dismiss this alert.'}
+                  {isZh ? '旧版会话，当前仅支持只读浏览。' : 'Legacy conversation — read-only.'}
                 </span>
-                <div className="nx-banner-actions">
-                  <button
-                    type="button"
-                    className="nx-btn-ghost nx-focusable"
-                    data-testid="next-failure-ack"
-                    onClick={() => onAcknowledgeFailure(failedUserMsgId)}
+              </div>
+            ) : (
+              <>
+                {activeTerminatePrompt && activeTerminatePrompt.phase !== 'terminating' ? (
+                  <div
+                    className="nx-banner"
+                    role={
+                      activeTerminatePrompt.phase === 'confirm' && activeTerminatePrompt.target
+                        ? 'alertdialog'
+                        : 'status'
+                    }
+                    aria-label={isZh ? '确认终止运行实例' : 'Confirm instance termination'}
+                    data-testid="next-terminate-confirm"
+                    data-phase={activeTerminatePrompt.phase}
+                    data-tone={activeTerminatePrompt.phase === 'error' ? 'error' : 'warning'}
                   >
-                    {isZh ? '知道了' : 'Acknowledge'}
-                  </button>
-                </div>
-              </div>
-            ) : null}
-            {pendingEdit && !pendingEditRowVisible ? (
-              <div
-                className="nx-banner"
-                data-testid="next-edit-recovery"
-                data-state={pendingEdit.phase}
-                data-tone={pendingEdit.phase === 'error' ? 'error' : 'warning'}
-              >
-                <span
-                  style={{
-                    minWidth: 0,
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap'
-                  }}
-                  title={pendingEdit.prompt}
-                >
-                  {pendingEdit.error ||
-                    (pendingEdit.phase === 'sending'
-                      ? isZh
-                        ? '正在提交消息编辑…'
-                        : 'Submitting message edit…'
-                      : isZh
-                        ? `已保留未提交的消息编辑：${pendingEdit.prompt}`
-                        : `Preserved message edit: ${pendingEdit.prompt}`)}
-                </span>
-                <div className="nx-banner-actions">
-                  {pendingEdit.phase === 'unknown' && pendingEdit.replacementUserTurnId ? (
-                    <button
-                      type="button"
-                      className="nx-btn-ghost nx-focusable"
-                      disabled={Boolean(pendingEdit.checking) || connectionState !== 'connected'}
-                      data-testid="next-edit-check"
-                      onClick={onCheckEdit}
+                    <span
+                      data-testid={
+                        activeTerminatePrompt.phase === 'error' ? 'next-terminate-error' : undefined
+                      }
                     >
-                      {pendingEdit.checking ? copy.checking : copy.checkStatus}
-                    </button>
-                  ) : null}
-                  {pendingEdit.phase !== 'sending' ? (
-                    <button
-                      type="button"
-                      className="nx-btn-ghost nx-focusable"
-                      data-testid="next-edit-cancel"
-                      onClick={onCancelEdit}
-                    >
-                      {copy.dismiss}
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
-            {pendingSend && pendingSend.phase !== 'sending' ? (
-              <div
-                className="nx-banner"
-                data-testid="next-receipt"
-                data-state={pendingSend.phase}
-                data-tone={
-                  pendingSend.phase === 'confirmed'
-                    ? 'ok'
-                    : pendingSend.phase === 'rejected'
-                      ? 'error'
-                      : 'warning'
-                }
-              >
-                <span>
-                  {pendingSend.phase === 'confirmed'
-                    ? copy.sendConfirmed
-                    : pendingSend.phase === 'rejected'
-                      ? pendingSend.error || copy.sendRejected
-                      : pendingSend.error || copy.sendUnknown}
-                </span>
-                <div className="nx-banner-actions">
-                  {pendingSend.phase === 'unknown' ? (
-                    <>
-                      <button
-                        type="button"
-                        className="nx-btn-ghost nx-focusable"
-                        disabled={pendingSend.checking || connectionState !== 'connected'}
-                        data-testid="next-check-receipt"
-                        onClick={onCheckStatus}
-                      >
-                        {pendingSend.checking ? copy.checking : copy.checkStatus}
-                      </button>
-                      <button
-                        type="button"
-                        className="nx-btn-ghost nx-focusable"
-                        onClick={onRestoreDraft}
-                      >
-                        {copy.restoreDraft}
-                      </button>
-                      {!pendingSend.allowNewInput ? (
+                      {activeTerminatePrompt.phase === 'loading'
+                        ? isZh
+                          ? '正在读取当前运行实例…'
+                          : 'Inspecting active runtime instance…'
+                        : activeTerminatePrompt.phase === 'error'
+                          ? activeTerminatePrompt.error
+                          : activeTerminatePrompt.target
+                            ? isZh
+                              ? activeTerminatePrompt.target.activeTurnId
+                                ? '终止当前实例并停止这一轮回复？'
+                                : '终止当前空闲实例？'
+                              : activeTerminatePrompt.target.activeTurnId
+                                ? 'Terminate this agent and stop the current reply?'
+                                : 'Terminate this idle agent?'
+                            : isZh
+                              ? '当前会话没有可终止的运行实例。'
+                              : 'No active runtime instance for this session.'}
+                    </span>
+                    <div className="nx-banner-actions">
+                      {activeTerminatePrompt.phase === 'confirm' && activeTerminatePrompt.target ? (
                         <button
                           type="button"
-                          className="nx-btn-ghost nx-focusable"
-                          data-testid="next-new-input"
-                          onClick={onAllowNewInput}
+                          className="nx-btn-stop nx-focusable"
+                          data-testid="next-terminate-submit"
+                          disabled={connectionState !== 'connected' || !canMutate}
+                          onClick={onConfirmTerminate}
                         >
-                          {copy.newInput}
+                          {isZh ? '确认终止' : 'Confirm terminate'}
                         </button>
                       ) : null}
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      className="nx-btn-ghost nx-focusable"
-                      onClick={onDismissPending}
-                    >
-                      {copy.dismiss}
-                    </button>
-                  )}
-                </div>
-              </div>
-            ) : null}
-
-            <InlineInteractions
-              client={client}
-              sessionId={sessionId}
-              sessionStatus={sessionDetail?.status}
-              connectionState={connectionState}
-              archived={Boolean(sessionDetail?.archived)}
-              copy={copy}
-            />
-            {client && sessionId && (
-              <PendingPanel
-                key={sessionId}
-                client={client}
-                sessionId={sessionId}
-                copy={copy}
-                skipInputId={pendingSend?.inputId}
-              />
-            )}
-            {activeTurnId && !sessionDetail?.archived ? (
-              <div
-                className="nx-send-modes"
-                data-testid="next-send-modes"
-                role="group"
-                aria-label={s3.modeLabel}
-              >
-                <button
-                  type="button"
-                  data-testid="next-mode-queue"
-                  className="nx-chip-toggle nx-focusable"
-                  aria-pressed={composeChoice === 'queue'}
-                  onClick={() => setComposeChoice('queue')}
-                >
-                  {s3.modeQueue}
-                </button>
-                <button
-                  type="button"
-                  data-testid="next-mode-steer"
-                  className="nx-chip-toggle nx-focusable"
-                  aria-pressed={composeChoice === 'steer'}
-                  title={s3.boundTurnTitle(activeTurnId)}
-                  onClick={() => setComposeChoice('steer')}
-                >
-                  {s3.modeSteer}
-                </button>
-                <button
-                  type="button"
-                  data-testid="next-mode-interrupt"
-                  className="nx-chip-toggle nx-focusable"
-                  aria-pressed={composeChoice === 'interruptAndSend'}
-                  title={s3.boundTurnTitle(activeTurnId)}
-                  onClick={() => setComposeChoice('interruptAndSend')}
-                >
-                  {s3.modeInterrupt}
-                </button>
-              </div>
-            ) : null}
-
-            {draftError && (
-              <div role="status" className="nx-banner" data-tone="error">
-                {copy.send === '发送'
-                  ? '此窗口暂时无法保存或恢复草稿。'
-                  : 'This window could not save or restore the draft.'}
-              </div>
-            )}
-
-            {quoteError ? (
-              <div role="status" className="nx-banner" data-tone="error">
-                <span>{quoteError}</span>
-                <button
-                  type="button"
-                  className="nx-btn-ghost nx-focusable"
-                  onClick={onClearQuoteError}
-                >
-                  {copy.dismiss}
-                </button>
-              </div>
-            ) : null}
-
-            {quotes.length > 0 ? (
-              <div
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  gap: 6,
-                  marginBlockEnd: 6
-                }}
-              >
-                {quotes.map((quote) => (
-                  <span
-                    key={quote.id}
-                    data-testid="next-quote-chip"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      maxWidth: '100%',
-                      padding: '3px 8px',
-                      borderRadius: 6,
-                      background: 'var(--nx-bg-well)',
-                      border: '1px solid var(--nx-separator)',
-                      color: 'var(--nx-label-2)',
-                      fontSize: 11.5
-                    }}
+                      <button
+                        type="button"
+                        className="nx-btn-ghost nx-focusable"
+                        data-testid="next-terminate-cancel"
+                        onClick={onCancelTerminate}
+                      >
+                        {activeTerminatePrompt.phase === 'confirm' && activeTerminatePrompt.target
+                          ? isZh
+                            ? '取消'
+                            : 'Cancel'
+                          : copy.dismiss}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+                {showFailureBanner && failedUserMsgId ? (
+                  <div
+                    className="nx-banner"
+                    role="status"
+                    data-testid="next-failure-banner"
+                    data-failed-id={failedUserMsgId}
+                    data-tone="warning"
+                  >
+                    <span>
+                      {matchingFailureAck?.state === 'failed' && matchingFailureAck.error
+                        ? matchingFailureAck.error
+                        : isZh
+                          ? '有一条消息执行失败，确认后不再提示。'
+                          : 'A message failed to run. Acknowledge to dismiss this alert.'}
+                    </span>
+                    <div className="nx-banner-actions">
+                      <button
+                        type="button"
+                        className="nx-btn-ghost nx-focusable"
+                        data-testid="next-failure-ack"
+                        onClick={() => onAcknowledgeFailure(failedUserMsgId)}
+                      >
+                        {isZh ? '知道了' : 'Acknowledge'}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+                {pendingEdit && !pendingEditRowVisible ? (
+                  <div
+                    className="nx-banner"
+                    data-testid="next-edit-recovery"
+                    data-state={pendingEdit.phase}
+                    data-tone={pendingEdit.phase === 'error' ? 'error' : 'warning'}
                   >
                     <span
                       style={{
-                        maxWidth: 260,
+                        minWidth: 0,
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
                         whiteSpace: 'nowrap'
                       }}
+                      title={pendingEdit.prompt}
                     >
-                      {quote.text}
+                      {pendingEdit.error ||
+                        (pendingEdit.phase === 'sending'
+                          ? isZh
+                            ? '正在提交消息编辑…'
+                            : 'Submitting message edit…'
+                          : isZh
+                            ? `已保留未提交的消息编辑：${pendingEdit.prompt}`
+                            : `Preserved message edit: ${pendingEdit.prompt}`)}
                     </span>
+                    <div className="nx-banner-actions">
+                      {pendingEdit.phase === 'unknown' && pendingEdit.replacementUserTurnId ? (
+                        <button
+                          type="button"
+                          className="nx-btn-ghost nx-focusable"
+                          disabled={
+                            Boolean(pendingEdit.checking) || connectionState !== 'connected'
+                          }
+                          data-testid="next-edit-check"
+                          onClick={onCheckEdit}
+                        >
+                          {pendingEdit.checking ? copy.checking : copy.checkStatus}
+                        </button>
+                      ) : null}
+                      {pendingEdit.phase !== 'sending' ? (
+                        <button
+                          type="button"
+                          className="nx-btn-ghost nx-focusable"
+                          data-testid="next-edit-cancel"
+                          onClick={onCancelEdit}
+                        >
+                          {copy.dismiss}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+                {pendingSend && pendingSend.phase !== 'sending' ? (
+                  <div
+                    className="nx-banner"
+                    data-testid="next-receipt"
+                    data-state={pendingSend.phase}
+                    data-tone={
+                      pendingSend.phase === 'confirmed'
+                        ? 'ok'
+                        : pendingSend.phase === 'rejected'
+                          ? 'error'
+                          : 'warning'
+                    }
+                  >
+                    <span>
+                      {pendingSend.phase === 'confirmed'
+                        ? copy.sendConfirmed
+                        : pendingSend.phase === 'rejected'
+                          ? pendingSend.error || copy.sendRejected
+                          : pendingSend.error || copy.sendUnknown}
+                    </span>
+                    <div className="nx-banner-actions">
+                      {pendingSend.phase === 'unknown' ? (
+                        <>
+                          <button
+                            type="button"
+                            className="nx-btn-ghost nx-focusable"
+                            disabled={pendingSend.checking || connectionState !== 'connected'}
+                            data-testid="next-check-receipt"
+                            onClick={onCheckStatus}
+                          >
+                            {pendingSend.checking ? copy.checking : copy.checkStatus}
+                          </button>
+                          <button
+                            type="button"
+                            className="nx-btn-ghost nx-focusable"
+                            onClick={onRestoreDraft}
+                          >
+                            {copy.restoreDraft}
+                          </button>
+                          {!pendingSend.allowNewInput ? (
+                            <button
+                              type="button"
+                              className="nx-btn-ghost nx-focusable"
+                              data-testid="next-new-input"
+                              onClick={onAllowNewInput}
+                            >
+                              {copy.newInput}
+                            </button>
+                          ) : null}
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="nx-btn-ghost nx-focusable"
+                          onClick={onDismissPending}
+                        >
+                          {copy.dismiss}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : null}
+
+                {canMutate ? (
+                  <>
+                    <InlineInteractions
+                      client={client}
+                      sessionId={sessionId}
+                      sessionStatus={sessionDetail?.status}
+                      connectionState={connectionState}
+                      archived={Boolean(sessionDetail?.archived)}
+                      copy={copy}
+                    />
+                    {client && sessionId && (
+                      <PendingPanel
+                        key={sessionId}
+                        client={client}
+                        sessionId={sessionId}
+                        copy={copy}
+                        skipInputId={pendingSend?.inputId}
+                      />
+                    )}
+                  </>
+                ) : null}
+                {activeTurnId && !sessionDetail?.archived ? (
+                  <div
+                    className="nx-send-modes"
+                    data-testid="next-send-modes"
+                    role="group"
+                    aria-label={s3.modeLabel}
+                  >
                     <button
                       type="button"
-                      data-testid="next-quote-remove"
-                      className="nx-focusable"
-                      aria-label={copy.send === '发送' ? '移除引用' : 'Remove quote'}
-                      onClick={() => onRemoveQuote(quote.id)}
-                      style={{
-                        border: 0,
-                        background: 'transparent',
-                        color: 'var(--nx-label-3)',
-                        padding: 0,
-                        lineHeight: 1
-                      }}
+                      data-testid="next-mode-queue"
+                      className="nx-chip-toggle nx-focusable"
+                      aria-pressed={composeChoice === 'queue'}
+                      onClick={() => setComposeChoice('queue')}
                     >
-                      ×
+                      {s3.modeQueue}
                     </button>
-                  </span>
-                ))}
-              </div>
-            ) : null}
+                    <button
+                      type="button"
+                      data-testid="next-mode-steer"
+                      className="nx-chip-toggle nx-focusable"
+                      aria-pressed={composeChoice === 'steer'}
+                      title={s3.boundTurnTitle(activeTurnId)}
+                      onClick={() => setComposeChoice('steer')}
+                    >
+                      {s3.modeSteer}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="next-mode-interrupt"
+                      className="nx-chip-toggle nx-focusable"
+                      aria-pressed={composeChoice === 'interruptAndSend'}
+                      title={s3.boundTurnTitle(activeTurnId)}
+                      onClick={() => setComposeChoice('interruptAndSend')}
+                    >
+                      {s3.modeInterrupt}
+                    </button>
+                  </div>
+                ) : null}
 
-            <div className="nx-composer-tools">
-              <QueuePanel
-                copy={copy}
-                client={client}
-                sessionId={sessionId}
-                connectionState={connectionState}
-                archived={Boolean(sessionDetail?.archived)}
-              />
-              <Attachments
-                ref={attachmentsRef}
-                copy={copy}
-                api={client?.attachments ?? null}
-                sessionId={sessionId}
-                connected={connectionState === 'connected'}
-                archived={Boolean(sessionDetail?.archived)}
-                draftText={draft}
-                draftQuotes={quotes}
-                composeMode={composeMode}
-                pastedFiles={pastedFiles}
-                onPastedConsumed={() => setPastedFiles([])}
-                onStagedCountChange={setStagedAttachmentCount}
-                onUploadingChange={setAttachmentUploading}
-                clearedInputId={clearedAttachmentInput}
-                onReadySubmit={(payload) => onSend(payload.mode, payload)}
-                onLookupSubmitted={onLookupAttachment}
-              />
-              <ComposerModelPicker
-                client={client}
-                sessionId={sessionId}
-                sessionStatus={sessionDetail?.status}
-                activeTurnId={activeTurnId}
-                archived={Boolean(sessionDetail?.archived)}
-                connected={connectionState === 'connected'}
-                copy={copy}
-              />
-            </div>
+                {draftError && (
+                  <div role="status" className="nx-banner" data-tone="error">
+                    {copy.send === '发送'
+                      ? '此窗口暂时无法保存或恢复草稿。'
+                      : 'This window could not save or restore the draft.'}
+                  </div>
+                )}
 
-            <ComposerSuggest
-              client={client}
-              copy={copy}
-              sessionId={sessionId}
-              enabled={canSuggestFiles}
-              trigger={mentionTrigger}
-              activeIndex={mentionActiveIndex}
-              onActiveIndexChange={setMentionActiveIndex}
-              onItemsChange={handleMentionItemsChange}
-              onSelect={handleSelectMention}
-            />
+                {quoteError ? (
+                  <div role="status" className="nx-banner" data-tone="error">
+                    <span>{quoteError}</span>
+                    <button
+                      type="button"
+                      className="nx-btn-ghost nx-focusable"
+                      onClick={onClearQuoteError}
+                    >
+                      {copy.dismiss}
+                    </button>
+                  </div>
+                ) : null}
 
-            <div className="nx-composer">
-              <textarea
-                ref={composerRef}
-                data-testid="next-input"
-                className="nx-input"
-                rows={1}
-                value={draft}
-                placeholder={copy.composerPlaceholder}
-                aria-label={copy.composerPlaceholder}
-                disabled={connectionState !== 'connected'}
-                onChange={(event) => {
-                  const nextValue = event.target.value
-                  onDraftChange(nextValue)
-                  syncMentionTrigger(nextValue, event.target.selectionStart)
-                }}
-                onCompositionStart={() => {
-                  composingRef.current = true
-                  justEndedCompositionRef.current = false
-                  clearTimeout(compositionResetTimerRef.current)
-                  closeMentionSuggest()
-                }}
-                onCompositionEnd={(event) => {
-                  composingRef.current = false
-                  justEndedCompositionRef.current = true
-                  clearTimeout(compositionResetTimerRef.current)
-                  compositionResetTimerRef.current = setTimeout(() => {
-                    justEndedCompositionRef.current = false
-                  }, 0)
-                  syncMentionTrigger(event.currentTarget.value, event.currentTarget.selectionStart)
-                }}
-                onClick={(event) =>
-                  syncMentionTrigger(event.currentTarget.value, event.currentTarget.selectionStart)
-                }
-                onKeyUp={(event) => {
-                  if (
-                    event.key === 'ArrowDown' ||
-                    event.key === 'ArrowUp' ||
-                    event.key === 'Escape' ||
-                    event.key === 'Enter' ||
-                    event.key === 'Tab'
-                  ) {
-                    return
-                  }
-                  syncMentionTrigger(event.currentTarget.value, event.currentTarget.selectionStart)
-                }}
-                onBlur={() => closeMentionSuggest()}
-                onPaste={(event) => {
-                  const files = extractPastedFiles(event.clipboardData)
-                  if (files.length > 0) {
-                    event.preventDefault()
-                    setPastedFiles(files)
-                  }
-                }}
-                onKeyDown={handleComposerKeyDown}
-              />
-              <button
-                type="button"
-                data-testid="next-send"
-                className="nx-send nx-focusable"
-                disabled={!canSend}
-                title={
-                  'expectedTurnId' in composeMode
-                    ? s3.boundTurnTitle(composeMode.expectedTurnId)
-                    : undefined
-                }
-                onClick={triggerSend}
-              >
-                {sendLabel}
-              </button>
-            </div>
+                {quotes.length > 0 ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                      marginBlockEnd: 6
+                    }}
+                  >
+                    {quotes.map((quote) => (
+                      <span
+                        key={quote.id}
+                        data-testid="next-quote-chip"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          maxWidth: '100%',
+                          padding: '3px 8px',
+                          borderRadius: 6,
+                          background: 'var(--nx-bg-well)',
+                          border: '1px solid var(--nx-separator)',
+                          color: 'var(--nx-label-2)',
+                          fontSize: 11.5
+                        }}
+                      >
+                        <span
+                          style={{
+                            maxWidth: 260,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap'
+                          }}
+                        >
+                          {quote.text}
+                        </span>
+                        <button
+                          type="button"
+                          data-testid="next-quote-remove"
+                          className="nx-focusable"
+                          aria-label={copy.send === '发送' ? '移除引用' : 'Remove quote'}
+                          onClick={() => onRemoveQuote(quote.id)}
+                          style={{
+                            border: 0,
+                            background: 'transparent',
+                            color: 'var(--nx-label-3)',
+                            padding: 0,
+                            lineHeight: 1
+                          }}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+
+                {canMutate ? (
+                  <div className="nx-composer-tools">
+                    <QueuePanel
+                      copy={copy}
+                      client={client}
+                      sessionId={sessionId}
+                      connectionState={connectionState}
+                      archived={Boolean(sessionDetail?.archived)}
+                    />
+                    <Attachments
+                      ref={attachmentsRef}
+                      copy={copy}
+                      api={client?.attachments ?? null}
+                      sessionId={sessionId}
+                      connected={connectionState === 'connected'}
+                      archived={Boolean(sessionDetail?.archived)}
+                      draftText={draft}
+                      draftQuotes={quotes}
+                      composeMode={composeMode}
+                      pastedFiles={pastedFiles}
+                      onPastedConsumed={() => setPastedFiles([])}
+                      onStagedCountChange={setStagedAttachmentCount}
+                      onUploadingChange={setAttachmentUploading}
+                      clearedInputId={clearedAttachmentInput}
+                      onReadySubmit={(payload) => {
+                        if (canMutateRef.current) onSend(payload.mode, payload)
+                      }}
+                      onLookupSubmitted={onLookupAttachment}
+                    />
+                    <ComposerModelPicker
+                      client={client}
+                      sessionId={sessionId}
+                      sessionStatus={sessionDetail?.status}
+                      activeTurnId={activeTurnId}
+                      archived={Boolean(sessionDetail?.archived)}
+                      connected={connectionState === 'connected'}
+                      copy={copy}
+                    />
+                  </div>
+                ) : null}
+
+                <ComposerSuggest
+                  client={client}
+                  copy={copy}
+                  sessionId={sessionId}
+                  enabled={canSuggestFiles}
+                  trigger={mentionTrigger}
+                  activeIndex={mentionActiveIndex}
+                  onActiveIndexChange={setMentionActiveIndex}
+                  onItemsChange={handleMentionItemsChange}
+                  onSelect={handleSelectMention}
+                />
+
+                <div className="nx-composer">
+                  <textarea
+                    ref={composerRef}
+                    data-testid="next-input"
+                    className="nx-input"
+                    rows={1}
+                    value={draft}
+                    placeholder={copy.composerPlaceholder}
+                    aria-label={copy.composerPlaceholder}
+                    disabled={connectionState !== 'connected' || !canMutate}
+                    onChange={(event) => {
+                      const nextValue = event.target.value
+                      onDraftChange(nextValue)
+                      syncMentionTrigger(nextValue, event.target.selectionStart)
+                    }}
+                    onCompositionStart={() => {
+                      composingRef.current = true
+                      justEndedCompositionRef.current = false
+                      clearTimeout(compositionResetTimerRef.current)
+                      closeMentionSuggest()
+                    }}
+                    onCompositionEnd={(event) => {
+                      composingRef.current = false
+                      justEndedCompositionRef.current = true
+                      clearTimeout(compositionResetTimerRef.current)
+                      compositionResetTimerRef.current = setTimeout(() => {
+                        justEndedCompositionRef.current = false
+                      }, 0)
+                      syncMentionTrigger(
+                        event.currentTarget.value,
+                        event.currentTarget.selectionStart
+                      )
+                    }}
+                    onClick={(event) =>
+                      syncMentionTrigger(
+                        event.currentTarget.value,
+                        event.currentTarget.selectionStart
+                      )
+                    }
+                    onKeyUp={(event) => {
+                      if (
+                        event.key === 'ArrowDown' ||
+                        event.key === 'ArrowUp' ||
+                        event.key === 'Escape' ||
+                        event.key === 'Enter' ||
+                        event.key === 'Tab'
+                      ) {
+                        return
+                      }
+                      syncMentionTrigger(
+                        event.currentTarget.value,
+                        event.currentTarget.selectionStart
+                      )
+                    }}
+                    onBlur={() => closeMentionSuggest()}
+                    onPaste={(event) => {
+                      const files = extractPastedFiles(event.clipboardData)
+                      if (files.length > 0) {
+                        event.preventDefault()
+                        setPastedFiles(files)
+                      }
+                    }}
+                    onKeyDown={handleComposerKeyDown}
+                  />
+                  <button
+                    type="button"
+                    data-testid="next-send"
+                    className="nx-send nx-focusable"
+                    disabled={!canSend}
+                    title={
+                      'expectedTurnId' in composeMode
+                        ? s3.boundTurnTitle(composeMode.expectedTurnId)
+                        : undefined
+                    }
+                    onClick={triggerSend}
+                  >
+                    {sendLabel}
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </>
       )}

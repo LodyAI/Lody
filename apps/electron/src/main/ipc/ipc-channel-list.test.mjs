@@ -1532,6 +1532,7 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
       assert.equal(await exposed.ipc.invoke('app.notifyRendererMounted'), 'state')
       assert.equal(await exposed.ipc.invoke('app.openWindow'), 'state')
       const visibility = shared.IPC_PUSH_CHANNELS.appWindowVisible
+      const sessionTarget = shared.IPC_PUSH_CHANNELS.appNextSessionTarget
       const visibleStates = []
       const emitVisibility = (payload) => {
         for (const handler of pushListeners.get(visibility) ?? []) handler({}, payload)
@@ -1549,6 +1550,8 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
         { revision: 3, visible: true }
       ])
       if (cloud) {
+        assert.equal(pushListeners.get(sessionTarget)?.size ?? 0, 0)
+        assert.throws(() => exposed.ipc.on(sessionTarget, () => {}), /Blocked IPC on/)
         for (const allowed of [
           'auth.startLogin',
           'auth.cancelLogin',
@@ -1620,6 +1623,41 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
         () => exposed.ipc.on(shared.IPC_PUSH_CHANNELS.authLoginState, () => {}),
         /Blocked IPC on/
       )
+      const receivedTargets = []
+      const emitTarget = (payload) => {
+        for (const handler of pushListeners.get(sessionTarget) ?? []) handler({}, payload)
+      }
+      emitTarget('lody://workspace/ws-1/sessions/s-1')
+      emitTarget({ workspaceId: 'ws_1', sessionId: 's-1', extra: 'drop' })
+      emitTarget({ sessionId: 's-1' })
+      emitTarget({ workspaceId: 'ws/1', sessionId: 's-1' })
+      emitTarget({ workspaceId: 'w'.repeat(129), sessionId: 's-1' })
+      emitTarget({ workspaceId: null, sessionId: 's-中文' })
+      emitTarget({ workspaceId: 'ws_1', sessionId: 's-1' })
+      emitTarget({ workspaceId: null, sessionId: 's_2' })
+      emitTarget({ workspaceId: 'ws_2', sessionId: 's-bad', url: 'https://example.invalid' })
+      const stopTarget = exposed.ipc.on(sessionTarget, (value) => receivedTargets.push(value))
+      assert.deepEqual(structuredClone(receivedTargets), [{ workspaceId: null, sessionId: 's_2' }])
+      const secondTargets = []
+      const stopSecond = exposed.ipc.on(sessionTarget, (value) => secondTargets.push(value))
+      assert.deepEqual(structuredClone(secondTargets), [])
+      emitTarget({ workspaceId: 'ws_3', sessionId: 's-3' })
+      assert.deepEqual(structuredClone(receivedTargets), [
+        { workspaceId: null, sessionId: 's_2' },
+        { workspaceId: 'ws_3', sessionId: 's-3' }
+      ])
+      assert.deepEqual(structuredClone(secondTargets), [{ workspaceId: 'ws_3', sessionId: 's-3' }])
+      stopTarget()
+      stopSecond()
+      const thirdTargets = []
+      const stopThird = exposed.ipc.on(sessionTarget, (value) => thirdTargets.push(value))
+      assert.deepEqual(structuredClone(thirdTargets), [])
+      stopThird()
+      emitTarget({ workspaceId: 'ws_4', sessionId: 's-4' })
+      const fourthTargets = []
+      const stopFourth = exposed.ipc.on(sessionTarget, (value) => fourthTargets.push(value))
+      assert.deepEqual(structuredClone(fourthTargets), [{ workspaceId: 'ws_4', sessionId: 's-4' }])
+      stopFourth()
       assert.equal(await exposed.ipc.invoke('app.openExternalUrl'), 'state')
       assert.equal(await exposed.ipc.invoke('app.setWindowBadge'), 'state')
       for (const blocked of [
@@ -1664,6 +1702,10 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
       continue
     }
     assert.equal(await exposed.ipc.invoke('cli.getState'), 'state')
+    assert.throws(
+      () => exposed.ipc.on(shared.IPC_PUSH_CHANNELS.appNextSessionTarget, () => {}),
+      /Blocked IPC on/
+    )
     await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
     if (nativeEnabled) {
       assert.equal(await exposed.ipc.invoke('nativeWorkspaceMeta.available'), 'state')

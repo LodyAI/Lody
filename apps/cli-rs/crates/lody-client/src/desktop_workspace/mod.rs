@@ -27,6 +27,7 @@ mod test_support;
 pub(crate) mod visibility;
 
 pub use cloud_next::{NextCloudHistory, NextCloudPage, NextCloudReader};
+pub use docs::{MAX_NEXT_LORO_WINDOW_ROWS, NextLoroHistoryRequest, NextLoroHistoryWindow};
 pub use meta::NextMeta;
 pub use roost::{NextPrimary, NextRoostPage};
 pub use visibility::is_session_scoped_doc_id;

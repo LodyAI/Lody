@@ -1,5 +1,8 @@
 //! Loro documents: replica documents, Session reads and checked Session patches.
 
+#[path = "docs_history_watch.rs"]
+mod docs_history_watch;
+
 use super::access::SessionAccess;
 use super::flock::encode_uri_component;
 use super::visibility::is_native_preview_comment_doc_id;
@@ -14,7 +17,10 @@ use crate::rooms::{
     wire_path_from_segments,
 };
 use chrono::NaiveDate;
-use lody_ports::{DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId};
+use lody_ports::{
+    DataPlaneRoom, PlatformCapability, PortError, PortErrorKind, PortResult, SessionId,
+    WorkspaceId, WorkspaceSecurityMode, is_local_workspace_id,
+};
 use loro_repo_client::loro_repo_types::{
     DocNodeKind, DocRootContainerKind, DocSchema, ListFieldSpec, ListItemFilter, RepoError,
     RoomKey, TxId, WireValue, WritePrecondition,
@@ -37,6 +43,37 @@ const MAX_LIST_FIELDS: usize = 64;
 const MAX_FILTER_VALUES: usize = 32;
 const MAX_OMIT_PATHS: usize = 8;
 const MAX_PATCH_OPS: usize = 256;
+
+/// Hard row and byte bounds for read-only legacy local plaintext Loro history windows.
+///
+/// `loro-repo-engine`'s `read_list_fields` stops *after* the row that reaches `max_bytes`
+/// (returning at least one row for non-empty ranges, measured over wrapped `[[entry]]` JSON).
+/// `unpack_next_loro_rows` trims any trailing overshoot and rejects an oversized first row
+/// with `Unavailable("next_loro_history_budget_exceeded")`.
+pub const MAX_NEXT_LORO_WINDOW_ROWS: u64 = 64;
+pub const MAX_NEXT_LORO_WINDOW_BYTES: u32 = 512 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextLoroHistoryRequest {
+    /// Inclusive lower bound; `None` selects tail or backward window before `end`.
+    pub start: Option<u64>,
+    /// Exclusive upper bound; `None` selects tail or forward window from `start`.
+    pub end: Option<u64>,
+    /// Bounded row count in `1..=MAX_NEXT_LORO_WINDOW_ROWS`.
+    pub limit: u64,
+    /// Optional caller-observed `room_tx_id`; mismatch fails closed with `Conflict`.
+    pub expected_room_tx_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextLoroHistoryWindow {
+    pub len: u64,
+    pub start: u64,
+    pub end: u64,
+    pub room_tx_id: u64,
+    pub rows: Vec<Value>,
+    pub truncated: bool,
+}
 
 const LOCAL_SHORTCUT_WORKING_DOC_PREFIX: &str = "shortcut-working:";
 const TODAY_DOC_PREFIX: &str = "today-";
@@ -810,6 +847,283 @@ async fn read_doc_list_fields(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Restricted read-only window reader for legacy local plaintext Loro history
+// ---------------------------------------------------------------------------
+
+fn validate_next_loro_window_request(req: &NextLoroHistoryRequest) -> PortResult<()> {
+    if req.limit == 0 || req.limit > MAX_NEXT_LORO_WINDOW_ROWS {
+        return Err(invalid_input("invalid next loro history limit"));
+    }
+    if let (Some(start), Some(end)) = (req.start, req.end)
+        && (start > end || end - start > req.limit)
+    {
+        return Err(invalid_input("invalid next loro history range"));
+    }
+    Ok(())
+}
+
+fn plan_next_loro_request(req: &NextLoroHistoryRequest) -> PortResult<(i64, Option<i64>, bool)> {
+    validate_next_loro_window_request(req)?;
+    let to_i64 = |v: u64, what: &str| {
+        i64::try_from(v)
+            .map_err(|_| invalid_input(format!("next loro history {what} out of range")))
+    };
+    match (req.start, req.end) {
+        (None, None) => Ok((-(req.limit as i64), None, false)),
+        (None, Some(end)) => {
+            let e = to_i64(end, "end")?;
+            Ok((
+                to_i64(end.saturating_sub(req.limit), "start")?,
+                Some(e),
+                end == 0,
+            ))
+        }
+        (Some(start), None) => {
+            let s = to_i64(start, "start")?;
+            let end = start
+                .checked_add(req.limit)
+                .ok_or_else(|| invalid_input("next loro history end out of range"))?;
+            Ok((s, Some(to_i64(end, "end")?), false))
+        }
+        (Some(start), Some(end)) => Ok((
+            to_i64(start, "start")?,
+            Some(to_i64(end, "end")?),
+            start == end,
+        )),
+    }
+}
+
+fn resolve_next_loro_window_range(
+    len: u64,
+    req: &NextLoroHistoryRequest,
+) -> PortResult<(u64, u64)> {
+    let stale = || PortError::new(PortErrorKind::Conflict, "next_loro_history_range_stale");
+    if len == 0 {
+        return if req.start.is_some_and(|s| s > 0) || req.end.is_some_and(|e| e > 0) {
+            Err(stale())
+        } else {
+            Ok((0, 0))
+        };
+    }
+    match (req.start, req.end) {
+        (None, None) => Ok((len.saturating_sub(req.limit), len)),
+        (None, Some(end)) if end <= len => Ok((end.saturating_sub(req.limit), end)),
+        (Some(start), None) if start <= len => {
+            Ok((start, start.saturating_add(req.limit).min(len)))
+        }
+        (Some(start), Some(end)) if end <= len => Ok((start, end)),
+        _ => Err(stale()),
+    }
+}
+
+fn check_next_loro_workspace(window: &DesktopWindow, ws: &WorkspaceId) -> PortResult<()> {
+    window.require_attached(ws)?;
+    let runtime = window.runtime();
+    if !is_local_workspace_id(&ws.0)
+        || runtime
+            .control_backend()
+            .profile()
+            .supports(PlatformCapability::CloudSync)
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "next_loro_history_local_only",
+        ));
+    }
+    if runtime.is_workspace_receive_halted(ws) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_upgrade_required",
+        ));
+    }
+    if !matches!(
+        runtime.e2ee_engine().workspace_security_mode(ws),
+        WorkspaceSecurityMode::Plaintext
+    ) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "next_loro_history_plaintext_only",
+        ));
+    }
+    Ok(())
+}
+
+struct LimitedByteCounter(usize);
+
+impl std::io::Write for LimitedByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(buf.len())
+            .ok_or(std::io::ErrorKind::WriteZero)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_fits_remaining<T: Serialize + ?Sized>(
+    value: &T,
+    remaining: usize,
+) -> PortResult<Option<usize>> {
+    let mut counter = LimitedByteCounter(remaining);
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(Some(counter.0)),
+        Err(err) if err.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => Ok(None),
+        Err(_) => Err(PortError::new(
+            PortErrorKind::Internal,
+            "next_loro_history_encode",
+        )),
+    }
+}
+
+fn unpack_next_loro_rows(raw: Value, requested_len: u64) -> PortResult<(Vec<Value>, bool)> {
+    let Value::Array(items) = raw else {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "next_loro_history_bad_rows",
+        ));
+    };
+    if items.len() as u64 > MAX_NEXT_LORO_WINDOW_ROWS {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "next_loro_history_row_limit_exceeded",
+        ));
+    }
+    let bad_cells = || PortError::new(PortErrorKind::Internal, "next_loro_history_bad_row_cells");
+    let mut rows = Vec::with_capacity(items.len());
+    let mut remaining = MAX_NEXT_LORO_WINDOW_BYTES as usize;
+    let mut truncated = (items.len() as u64) < requested_len;
+    for row in items {
+        // Each projected row is `[[entry]]` or `[[]]` when absent.
+        let entry = match row {
+            Value::Array(mut cells) if !cells.is_empty() => match cells.swap_remove(0) {
+                Value::Array(values) => values.into_iter().next().unwrap_or(Value::Null),
+                _ => return Err(bad_cells()),
+            },
+            _ => return Err(bad_cells()),
+        };
+        // Never exceed the window byte budget: the engine pushes a row before checking `max_bytes`.
+        let Some(next_remaining) = json_fits_remaining(&entry, remaining)? else {
+            if rows.is_empty() {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "next_loro_history_budget_exceeded",
+                ));
+            }
+            truncated = true;
+            break;
+        };
+        remaining = next_remaining;
+        rows.push(entry);
+    }
+    Ok((rows, truncated))
+}
+
+impl DesktopWindow {
+    /// Reads one bounded slice of a legacy local plaintext Loro session's `history` list
+    /// in a single `read_list_fields` request (using negative `start = -limit` for tail reads
+    /// and `fields = []` when `start == end` as a zero-body probe), capped at 64 rows / 512 KiB.
+    /// Callers must enforce explicit `historyBackend == "loro"` via Meta double-auth before and after.
+    pub async fn next_loro_history_window(
+        self: &Arc<Self>,
+        ws: &WorkspaceId,
+        session_id: &SessionId,
+        req: NextLoroHistoryRequest,
+    ) -> PortResult<NextLoroHistoryWindow> {
+        validate_id(&ws.0, "workspaceId")?;
+        validate_id(&session_id.0, "sessionId")?;
+        if session_id.0.starts_with("ps1_") {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "next_loro_history_forbidden",
+            ));
+        }
+        let (req_start, req_end, is_empty_probe) = plan_next_loro_request(&req)?;
+        check_next_loro_workspace(self, ws)?;
+
+        let doc_id = format!("{SESSION_DOC_PREFIX}{}", session_id.0);
+        validate_session_doc_id(&doc_id)?;
+        self.authorize_session(ws, &doc_id, SessionAccess::Read)
+            .await?;
+
+        let ns = self.runtime().open_namespace(ws).await?;
+        let handle = doc_handle_for(&ns, &doc_id);
+        let history_path = wire_path_from_segments(&[Value::String("history".to_owned())])?;
+        let (fields, max_bytes) = if is_empty_probe {
+            (Vec::new(), None)
+        } else {
+            let empty_path = wire_path_from_segments(&[])?;
+            (
+                vec![ListFieldSpec {
+                    path: empty_path,
+                    shape: false,
+                    item_filter: None,
+                    omit: Vec::new(),
+                }],
+                Some(MAX_NEXT_LORO_WINDOW_BYTES),
+            )
+        };
+        let page = handle
+            .read_list_fields(
+                history_path.0,
+                ReadListFieldsOpts {
+                    start: req_start,
+                    end: req_end,
+                    fields,
+                    max_bytes,
+                },
+            )
+            .await
+            .map_err(map_client_err)?;
+        let rev_changed = || {
+            PortError::new(
+                PortErrorKind::Conflict,
+                "next_loro_history_revision_changed",
+            )
+        };
+        if req
+            .expected_room_tx_id
+            .is_some_and(|e| e != page.room_tx_id.0)
+        {
+            return Err(rev_changed());
+        }
+        let (expected_start, expected_end) = resolve_next_loro_window_range(page.len, &req)?;
+        if page.start != expected_start {
+            return Err(rev_changed());
+        }
+        let (rows, truncated) = if is_empty_probe || expected_start == expected_end {
+            (Vec::new(), false)
+        } else {
+            let requested_len = expected_end - expected_start;
+            let (rows, truncated) =
+                unpack_next_loro_rows(json_from_wire_value(WireValue(page.rows))?, requested_len)?;
+            if rows.len() as u64 > requested_len {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "next_loro_history_row_limit_exceeded",
+                ));
+            }
+            (rows, truncated)
+        };
+        let actual_end = expected_start.saturating_add(rows.len() as u64);
+        check_next_loro_workspace(self, ws)?;
+        self.authorize_session(ws, &doc_id, SessionAccess::Read)
+            .await?;
+        Ok(NextLoroHistoryWindow {
+            len: page.len,
+            start: expected_start,
+            end: actual_end,
+            room_tx_id: page.room_tx_id.0,
+            rows,
+            truncated,
+        })
+    }
+}
+
 async fn observe_doc_paths(
     window: &Arc<DesktopWindow>,
     input: ObserveDocPathsParams,
@@ -1403,5 +1717,401 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].payload["observationId"], obs_id);
         assert_eq!(events[0].payload["event"]["kind"], "reset");
+    }
+
+    #[tokio::test]
+    async fn next_loro_history_window_reads_tail_and_older_pages_from_session_doc() {
+        use crate::desktop_workspace::test_support::{
+            StubControlBackend, StubHostBridge, spawn_duplex_repo_server, test_server_profile,
+        };
+        use crate::e2ee::PlaintextStubE2eeEngine;
+        use crate::port::{ClientStartConfig, LodyClientPort};
+        use crate::rooms::wire_value_from_json;
+        use crate::runtime::LodyClientRuntime;
+        use lody_ports::VirtualClock;
+        use loro::{ExportMode, LoroMap, LoroValue};
+        use loro_repo_client::loro_repo_types::{ClientRequest, RpcResult, ServerMessage};
+
+        fn loro_to_json(val: &LoroValue) -> Value {
+            match val {
+                LoroValue::Null | LoroValue::Container(_) => Value::Null,
+                LoroValue::Bool(b) => Value::Bool(*b),
+                LoroValue::I64(i) => json!(i),
+                LoroValue::Double(f) => json!(f),
+                LoroValue::String(s) => Value::String(s.to_string()),
+                LoroValue::Binary(b) => encode_bytes(b.as_slice()),
+                LoroValue::List(a) => Value::Array(a.iter().map(loro_to_json).collect()),
+                LoroValue::Map(m) => Value::Object(
+                    m.iter()
+                        .map(|(k, v)| (k.clone(), loro_to_json(v)))
+                        .collect(),
+                ),
+            }
+        }
+
+        let seeded = LoroDoc::new();
+        let history = seeded.get_list("history");
+        for i in 0..5 {
+            let entry = history.push_container(LoroMap::new()).expect("entry");
+            entry.insert("id", format!("m{i}")).expect("id");
+            entry
+                .insert("role", if i % 2 == 0 { "user" } else { "assistant" })
+                .expect("role");
+            entry.insert("text", format!("msg-{i}")).expect("text");
+        }
+        seeded.commit();
+        let server_doc = LoroDoc::new();
+        server_doc
+            .import(&seeded.export(ExportMode::Snapshot).expect("snapshot"))
+            .expect("import");
+
+        let room_tx_id = 7u64;
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::<(
+            Value,
+            i64,
+            Option<i64>,
+            Vec<Value>,
+            Option<u32>,
+        )>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let unexpected = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let unexpected_srv = Arc::clone(&unexpected);
+        let duplex_srv = spawn_duplex_repo_server(256 * 1024, move |env, out_tx| {
+            let req_id = env.req_id;
+            let msg = match env.request {
+                // Runtime startup also requests workspace presence and Meta changes.
+                // This fixture only serves the session document.
+                ClientRequest::EphemeralSubscribe { room, .. }
+                | ClientRequest::FlockSubscribeChanges { room, .. }
+                | ClientRequest::FlockScanPage { room, .. }
+                    if room.id == "meta" || room.id == "lw_local_loro:wf:workspace" =>
+                {
+                    ServerMessage::Err {
+                        req_id,
+                        error: RepoError::Unsupported("workspace subscriptions".into()),
+                    }
+                }
+                ClientRequest::CreateRoom { .. } => ServerMessage::Ok {
+                    req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(room_tx_id),
+                        receiving_held: false,
+                    },
+                },
+                ClientRequest::DocReadListFields {
+                    room,
+                    list,
+                    start,
+                    end,
+                    fields,
+                    max_bytes,
+                    ..
+                } if room.id == "session-s1" => {
+                    let list_json = serde_json::to_value(&list).expect("list");
+                    let field_paths: Vec<Value> = fields
+                        .iter()
+                        .map(|f| serde_json::to_value(&f.path).expect("path"))
+                        .collect();
+                    recorded_srv.lock().push((
+                        list_json.clone(),
+                        start,
+                        end,
+                        field_paths,
+                        max_bytes,
+                    ));
+                    if list_json != json!(["history"]) {
+                        ServerMessage::Err {
+                            req_id,
+                            error: RepoError::InvalidQuery("path is not a list".into()),
+                        }
+                    } else {
+                        let Value::Array(items) =
+                            loro_to_json(&server_doc.get_list("history").get_deep_value())
+                        else {
+                            panic!("expected history array");
+                        };
+                        let len = items.len();
+                        let position = |at: i64| -> usize {
+                            let at = if at < 0 { len as i64 + at } else { at };
+                            at.clamp(0, len as i64) as usize
+                        };
+                        let from = position(start);
+                        let to = end.map(position).unwrap_or(len).max(from);
+                        let rows: Vec<Value> = items[from..to]
+                            .iter()
+                            .map(|e| {
+                                if fields.is_empty() {
+                                    json!([])
+                                } else {
+                                    json!([[e]])
+                                }
+                            })
+                            .collect();
+                        ServerMessage::Ok {
+                            req_id,
+                            data: RpcResult::DocListFields {
+                                tx_id: TxId(room_tx_id),
+                                room_tx_id: TxId(room_tx_id),
+                                len: len as u64,
+                                start: from as u64,
+                                rows: wire_value_from_json(&Value::Array(rows)).expect("rows"),
+                                item_filters: false,
+                            },
+                        }
+                    }
+                }
+                other => {
+                    // Return a response even on failure. A panic in the detached server
+                    // would strand the reader waiting for the unanswered request.
+                    unexpected_srv.lock().push(format!("{other:?}"));
+                    ServerMessage::Err {
+                        req_id,
+                        error: RepoError::Unsupported("unexpected fixture request".into()),
+                    }
+                }
+            };
+            drop(out_tx.send(msg));
+        });
+
+        let ws = WorkspaceId("lw_local_loro".to_owned());
+        let base_dir = std::env::temp_dir().join(format!(
+            "lody-loro-win-{}",
+            crate::util::random_uuid_v4().expect("uuid")
+        ));
+        std::fs::create_dir_all(&base_dir).expect("temp dir");
+        let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+        e2ee.seed_pin(ws.clone(), WorkspaceSecurityMode::Plaintext)
+            .expect("pin");
+        let profile = test_server_profile("inst-loro-win", None);
+        let runtime = Arc::new(LodyClientRuntime::new(
+            duplex_srv.repo_client,
+            Arc::new(StubControlBackend::new(profile.clone(), "local:u1")),
+            Arc::new(StubHostBridge),
+            e2ee,
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: profile,
+                base_data_dir: base_dir.clone(),
+                initial_workspace_id: Some(ws.clone()),
+                read_only_offline: true,
+            })
+            .await
+            .expect("start");
+        let window = Arc::new(DesktopWindow::with_test_access(
+            runtime,
+            Arc::new(|_| {}),
+            Arc::new(TestAccess::allowing(
+                "local:u1",
+                HashSet::from(["s1".to_owned()]),
+                true,
+            )),
+        ));
+        let sid = SessionId("s1".to_owned());
+        let tail = window
+            .next_loro_history_window(
+                &ws,
+                &sid,
+                NextLoroHistoryRequest {
+                    start: None,
+                    end: None,
+                    limit: 3,
+                    expected_room_tx_id: None,
+                },
+            )
+            .await
+            .expect("tail");
+        assert_eq!(
+            (
+                tail.len,
+                tail.start,
+                tail.end,
+                tail.room_tx_id,
+                tail.truncated
+            ),
+            (5, 2, 5, 7, false)
+        );
+        assert_eq!(
+            tail.rows
+                .iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["m2", "m3", "m4"]
+        );
+
+        let older = window
+            .next_loro_history_window(
+                &ws,
+                &sid,
+                NextLoroHistoryRequest {
+                    start: None,
+                    end: Some(tail.start),
+                    limit: 3,
+                    expected_room_tx_id: Some(tail.room_tx_id),
+                },
+            )
+            .await
+            .expect("older");
+        assert_eq!(
+            (
+                older.len,
+                older.start,
+                older.end,
+                older.room_tx_id,
+                older.truncated
+            ),
+            (5, 0, 2, 7, false)
+        );
+        assert_eq!(
+            older
+                .rows
+                .iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["m0", "m1"]
+        );
+
+        let after = window
+            .next_loro_history_window(
+                &ws,
+                &sid,
+                NextLoroHistoryRequest {
+                    start: Some(1),
+                    end: None,
+                    limit: 3,
+                    expected_room_tx_id: Some(tail.room_tx_id),
+                },
+            )
+            .await
+            .expect("after");
+        assert_eq!(
+            (
+                after.len,
+                after.start,
+                after.end,
+                after.room_tx_id,
+                after.truncated
+            ),
+            (5, 1, 4, 7, false)
+        );
+        assert_eq!(
+            after
+                .rows
+                .iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["m1", "m2", "m3"]
+        );
+
+        let probe = window
+            .next_loro_history_window(
+                &ws,
+                &sid,
+                NextLoroHistoryRequest {
+                    start: Some(0),
+                    end: Some(0),
+                    limit: 1,
+                    expected_room_tx_id: Some(tail.room_tx_id),
+                },
+            )
+            .await
+            .expect("probe");
+        assert_eq!(
+            (
+                probe.len,
+                probe.start,
+                probe.end,
+                probe.room_tx_id,
+                probe.truncated
+            ),
+            (5, 0, 0, 7, false)
+        );
+        assert!(probe.rows.is_empty());
+
+        assert_eq!(
+            *recorded.lock(),
+            vec![
+                (
+                    json!(["history"]),
+                    -3,
+                    None,
+                    vec![json!([])],
+                    Some(MAX_NEXT_LORO_WINDOW_BYTES)
+                ),
+                (
+                    json!(["history"]),
+                    0,
+                    Some(2),
+                    vec![json!([])],
+                    Some(MAX_NEXT_LORO_WINDOW_BYTES)
+                ),
+                (
+                    json!(["history"]),
+                    1,
+                    Some(4),
+                    vec![json!([])],
+                    Some(MAX_NEXT_LORO_WINDOW_BYTES)
+                ),
+                (json!(["history"]), 0, Some(0), vec![], None),
+            ]
+        );
+        let err = window
+            .next_loro_history_window(
+                &ws,
+                &sid,
+                NextLoroHistoryRequest {
+                    start: None,
+                    end: Some(2),
+                    limit: 3,
+                    expected_room_tx_id: Some(tail.room_tx_id + 1),
+                },
+            )
+            .await
+            .expect_err("stale revision rejected");
+        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert_eq!(recorded.lock().len(), 5);
+        assert_eq!(*unexpected.lock(), Vec::<String>::new());
+        duplex_srv.server_task.abort();
+        drop(std::fs::remove_dir_all(&base_dir));
+    }
+
+    #[test]
+    fn unpack_next_loro_rows_caps_overshoot_and_rejects_oversized_first_row() {
+        let budget = MAX_NEXT_LORO_WINDOW_BYTES as usize;
+        let big = json!({ "text": "x".repeat(budget) });
+        let err = unpack_next_loro_rows(json!([[[big]]]), 1).expect_err("oversized first row");
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+        assert_eq!(err.message, "next_loro_history_budget_exceeded");
+
+        let small = json!({ "id": "m0" });
+        let overshoot = json!({ "text": "y".repeat(budget) });
+        let (rows, truncated) =
+            unpack_next_loro_rows(json!([[[small]], [[overshoot]]]), 2).expect("trim trailing row");
+        assert!(truncated);
+        assert_eq!(rows, vec![json!({ "id": "m0" })]);
+
+        // Exact boundary fits with 0 bytes left; 1 byte less aborts early; serialize errors propagate.
+        let exact = json!({ "a": 1 });
+        let exact_len = serde_json::to_vec(&exact).expect("encode").len();
+        assert_eq!(
+            json_fits_remaining(&exact, exact_len).expect("fit"),
+            Some(0)
+        );
+        assert_eq!(
+            json_fits_remaining(&exact, exact_len - 1).expect("over"),
+            None
+        );
+
+        struct FailingSerialize;
+        impl Serialize for FailingSerialize {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("boom"))
+            }
+        }
+        let enc_err = json_fits_remaining(&FailingSerialize, 1024).expect_err("encode failure");
+        assert_eq!(enc_err.kind, PortErrorKind::Internal);
+        assert_eq!(enc_err.message, "next_loro_history_encode");
     }
 }

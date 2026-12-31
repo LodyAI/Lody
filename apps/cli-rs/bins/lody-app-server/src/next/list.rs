@@ -14,8 +14,8 @@ const MAX_ID_BYTES: usize = 128;
 const MAX_PROJECT_BYTES: usize = 256;
 const MAX_STATUS_BYTES: usize = 64;
 
-pub(super) use lody_app::local_roost::visible;
 use lody_app::local_roost::{archived, status_str};
+pub(super) use lody_app::local_roost::{visible, visible_history};
 
 fn non_empty_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     obj.get(key)
@@ -508,6 +508,7 @@ pub(super) fn header(id: &str, obj: &Map<String, Value>) -> Option<Message> {
             unread,
             failed_user_msg_id,
             active_turn_id: active_turn_raw.map(|t| truncate_utf8(t, MAX_ID_BYTES)),
+            read_only: obj.get("historyBackend").and_then(Value::as_str) == Some("loro"),
         }),
     })
 }
@@ -1306,6 +1307,7 @@ mod tests {
                     unread: false,
                     failed_user_msg_id: None,
                     active_turn_id: None,
+                    read_only: false,
                 }),
             };
         let mut items = [
@@ -2509,5 +2511,49 @@ mod tests {
                 .contains_key(&"p".repeat(MAX_PROJECT_BYTES + 12))
         );
         Ok(())
+    }
+
+    #[test]
+    fn visible_history_allows_explicit_loro_as_read_only_and_keeps_visible_roost_only() {
+        let roost = base_meta();
+        assert!(visible("s-1", &roost, "local:owner", "m-1"));
+        assert!(visible_history("s-1", &roost, "local:owner", "m-1"));
+        let Some(RowDetail::Session { read_only, .. }) =
+            header("s-1", &roost).and_then(|m| m.detail)
+        else {
+            panic!("expected roost session detail");
+        };
+        assert!(!read_only);
+
+        let mut loro = base_meta();
+        loro.insert("historyBackend".into(), json!("loro"));
+        assert!(!visible("s-1", &loro, "local:owner", "m-1"));
+        assert!(visible_history("s-1", &loro, "local:owner", "m-1"));
+        let Some(RowDetail::Session { read_only, .. }) =
+            header("s-1", &loro).and_then(|m| m.detail)
+        else {
+            panic!("expected loro session detail");
+        };
+        assert!(read_only);
+
+        let mut missing = base_meta();
+        missing.remove("historyBackend");
+        assert!(!visible("s-1", &missing, "local:owner", "m-1"));
+        assert!(!visible_history("s-1", &missing, "local:owner", "m-1"));
+
+        for (key, value) in [
+            ("historyBackend", Value::Null),
+            ("historyBackend", json!("LORO")),
+            ("historyBackend", json!("other")),
+            ("ownerUserId", json!("local:other")),
+            ("importFence", json!({ "workspaceId": "ws-1" })),
+            ("visibility", json!("private")),
+            ("encrypted", json!(true)),
+            ("deleted", json!(true)),
+        ] {
+            let mut bad = loro.clone();
+            bad.insert(key.into(), value);
+            assert!(!visible_history("s-1", &bad, "local:owner", "m-1"), "{key}");
+        }
     }
 }

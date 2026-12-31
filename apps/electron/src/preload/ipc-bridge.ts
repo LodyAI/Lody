@@ -71,6 +71,28 @@ const pendingDeepLinks: unknown[] = []
 const deepLinkHandlers = new Set<(payload: unknown) => void>()
 const visibilityHandlers = new Set<(payload: unknown) => void>()
 let latestVisibility: { revision: number; visible: boolean } | undefined
+const NEXT_TARGET_ID = /^[a-zA-Z0-9_-]{1,128}$/
+const sessionTargetHandlers = new Set<(payload: unknown) => void>()
+let pendingSessionTarget: { workspaceId: string | null; sessionId: string } | undefined
+
+function parseNextSessionTarget(
+  payload: unknown
+): { workspaceId: string | null; sessionId: string } | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null
+  const keys = Object.keys(payload)
+  if (keys.length !== 2 || !keys.includes('workspaceId') || !keys.includes('sessionId')) {
+    return null
+  }
+  const { workspaceId, sessionId } = payload as Record<string, unknown>
+  if (typeof sessionId !== 'string' || !NEXT_TARGET_ID.test(sessionId)) return null
+  if (
+    workspaceId !== null &&
+    (typeof workspaceId !== 'string' || !NEXT_TARGET_ID.test(workspaceId))
+  ) {
+    return null
+  }
+  return { workspaceId, sessionId }
+}
 
 if (next) {
   // Subscribe before dom-ready. A late component gets the latest snapshot
@@ -88,6 +110,17 @@ if (next) {
     latestVisibility = { revision, visible }
     for (const handler of visibilityHandlers) handler({ ...latestVisibility })
   })
+  if (!nextCloud) {
+    ipcRenderer.on(IPC_PUSH_CHANNELS.appNextSessionTarget, (_event, payload: unknown) => {
+      const target = parseNextSessionTarget(payload)
+      if (!target) return
+      if (sessionTargetHandlers.size === 0) {
+        pendingSessionTarget = target
+        return
+      }
+      for (const handler of sessionTargetHandlers) handler({ ...target })
+    })
+  }
 } else {
   ipcRenderer.on(IPC_PUSH_CHANNELS.appDeepLink, (_event, url: unknown) => {
     if (deepLinkHandlers.size === 0) {
@@ -137,6 +170,18 @@ export const ipcBridge = {
           visibilityHandlers.delete(listener)
         }
       }
+      if (channel === IPC_PUSH_CHANNELS.appNextSessionTarget) {
+        if (nextCloud) {
+          throw new Error(`Blocked IPC on: ${channel}`)
+        }
+        sessionTargetHandlers.add(listener)
+        const pending = pendingSessionTarget
+        pendingSessionTarget = undefined
+        if (pending) listener({ ...pending })
+        return () => {
+          sessionTargetHandlers.delete(listener)
+        }
+      }
       if (!nextCloud || channel !== IPC_PUSH_CHANNELS.authLoginState) {
         throw new Error(`Blocked IPC on: ${channel}`)
       }
@@ -147,7 +192,11 @@ export const ipcBridge = {
       ipcRenderer.on(channel, handler)
       return () => ipcRenderer.removeListener(channel, handler)
     }
-    if (channel === IPC_PUSH_CHANNELS.appWindowVisible || !isIpcPushChannel(channel)) {
+    if (
+      channel === IPC_PUSH_CHANNELS.appWindowVisible ||
+      channel === IPC_PUSH_CHANNELS.appNextSessionTarget ||
+      !isIpcPushChannel(channel)
+    ) {
       throw new Error(`Blocked IPC on: ${channel}`)
     }
     if (channel === IPC_PUSH_CHANNELS.appDeepLink) {

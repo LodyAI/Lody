@@ -49,6 +49,9 @@ const sessionLinks = loadTypeScript(
     './today-types': todayTypes,
   }
 );
+const nextSessionTarget = loadMain('next-session-target', {
+  '@lody/shared/session-link': sessionLinks,
+});
 
 test('common legacy routes reach Stable without loops while chat/new stays in the default app', () => {
   for (const protocol of ['lody-oss', 'ai.lody.nightly']) {
@@ -102,6 +105,7 @@ test('native handoff opens only the private alias and reports unavailable handle
       './platform': { desktopInstallationProfile: profile },
       './desktop-channel': { getDesktopCallbackProtocol },
       './deep-link-url': routes,
+      './next-session-target': nextSessionTarget,
       electron: {
         app: {
           whenReady: () => ({

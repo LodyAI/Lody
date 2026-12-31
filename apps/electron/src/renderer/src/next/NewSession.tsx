@@ -7,19 +7,18 @@ import {
   composerDraftsEqual,
   createSessionInputsEqual,
   emptyComposerDraft,
-  getPendingCreate,
   isComposerDraftEmpty,
   isStaleComposerError,
   isValidComposerId,
   isValidComposerTitle,
   mergeLoadedComposerDraft,
   resolvePendingCreate,
-  setPendingCreate as storePendingCreate,
   shouldConsumeDraftOnCreate,
   trackComposerFlush,
   type ComposerDraft,
   type ComposerSnapshot,
-  type PendingCreateAttempt
+  type PendingCreateAttempt,
+  type ReservedCreateAttempt
 } from './composer-api'
 import { createInputId } from './helpers'
 import type { Copy } from './i18n'
@@ -67,6 +66,8 @@ type ConflictState = {
   remote: ComposerSnapshot
 }
 
+type PendingLoadState = 'loading' | 'ready' | 'error'
+
 export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps) {
   const isZh = copy.send === '发送'
   const labels = isZh
@@ -83,6 +84,9 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
         addProjectFailed: '添加项目失败。',
         createUnconfirmedSame: '创建结果未确认，再次点击将按原 ID 重查/创建。',
         createUnconfirmedChanged: '有未确认的创建请求，当前表单已修改。',
+        pendingLoadFailed: '读取待确认创建失败。',
+        pendingReserveFailed: '无法记录待确认创建，未发送新建请求。',
+        pendingForgetFailed: '无法清除待确认创建，请重试。',
         retryCreate: '重试创建',
         retryOriginal: '重试原请求',
         startNewCreate: '改用新请求'
@@ -100,6 +104,9 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
         addProjectFailed: 'Could not add project.',
         createUnconfirmedSame: 'Create outcome unconfirmed. Clicking again reuses the original ID.',
         createUnconfirmedChanged: 'A previous create is unconfirmed and inputs have changed.',
+        pendingLoadFailed: 'Could not load pending create.',
+        pendingReserveFailed: 'Could not reserve pending create. Request was not sent.',
+        pendingForgetFailed: 'Could not clear pending create. Please try again.',
         retryCreate: 'Retry create',
         retryOriginal: 'Retry original',
         startNewCreate: 'Start new'
@@ -135,14 +142,15 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
   const [draftSaved, setDraftSaved] = useState(false)
   const [hasRemoteDraft, setHasRemoteDraft] = useState(false)
   const [conflict, setConflict] = useState<ConflictState | null>(null)
-  const [pendingCreate, setPendingCreateState] = useState<PendingCreateAttempt | null>(() =>
-    client ? getPendingCreate(client) : null
-  )
+  const [pendingCreate, setPendingCreateState] = useState<PendingCreateAttempt | null>(null)
+  const [pendingLoad, setPendingLoad] = useState<PendingLoadState>('loading')
   const pendingCreateRef = useRef<PendingCreateAttempt | null>(pendingCreate)
   pendingCreateRef.current = pendingCreate
+  const pendingSeqRef = useRef(0)
+  const pendingActionGenRef = useRef<number | null>(null)
 
-  const updatePendingCreate = useCallback((active: Client, next: PendingCreateAttempt | null) => {
-    storePendingCreate(active, next)
+  const updatePendingCreate = useCallback((next: PendingCreateAttempt | null) => {
+    pendingSeqRef.current += 1
     pendingCreateRef.current = next
     setPendingCreateState(next)
   }, [])
@@ -336,6 +344,24 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
     [applyDraftToForm, currentDraft, labels.draftLoadFailed, scheduleDraftSave]
   )
 
+  const loadPendingCreate = useCallback(
+    async (active: Client, gen: number) => {
+      const seq = ++pendingSeqRef.current
+      setPendingLoad('loading')
+      try {
+        const res = await active.composer.pendingCreate()
+        if (!isLive(active, gen) || pendingSeqRef.current !== seq) return
+        setPendingLoad('ready')
+        // Restored reservations are strictly prompts; never auto-resend nextNew.
+        updatePendingCreate(res.attempt ? { ...res.attempt, unconfirmed: true } : null)
+      } catch {
+        if (!isLive(active, gen) || pendingSeqRef.current !== seq) return
+        setPendingLoad('error')
+      }
+    },
+    [updatePendingCreate]
+  )
+
   const loadPage = async (active: Client, gen: number, kind: ChoiceKind, after?: string) => {
     setKindState(kind, (prev) => ({ ...prev, loading: true, error: null, failedAfter: undefined }))
     try {
@@ -377,6 +403,8 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
     mountedRef.current = true
     const gen = ++genRef.current
     loadedRef.current = false
+    pendingSeqRef.current += 1
+    pendingActionGenRef.current = null
     dirtyRef.current = false
     conflictRef.current = false
     pendingSaveRef.current = null
@@ -391,9 +419,9 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
     setResolving(false)
     setAddingProject(false)
     setProjectAddError(null)
-    const restoredPending = client ? getPendingCreate(client) : null
-    pendingCreateRef.current = restoredPending
-    setPendingCreateState(restoredPending)
+    setPendingLoad('loading')
+    pendingCreateRef.current = null
+    setPendingCreateState(null)
     setProject(() => {
       const next = emptyChoices()
       projectRef.current = next
@@ -409,6 +437,7 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
     void loadPage(client, gen, 'project')
     void loadPage(client, gen, 'agent')
     void loadDraft(client, gen)
+    void loadPendingCreate(client, gen)
 
     return () => {
       mountedRef.current = false
@@ -451,10 +480,56 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
   )
   const pendingCreateBlocked = Boolean(pendingCreate?.unconfirmed && !pendingMatchesForm)
   const canSubmit = Boolean(
-    client && !creating && !resolving && currentCreateInput && !pendingCreateBlocked
+    client &&
+    !creating &&
+    !resolving &&
+    pendingLoad === 'ready' &&
+    currentCreateInput &&
+    !pendingCreateBlocked
   )
   const draftHasContent =
     title !== '' || project.selected !== null || agent.selected !== null || hasRemoteDraft
+
+  const applyForgetResult = (
+    active: Client,
+    gen: number,
+    targetId: string,
+    res: { attempt: ReservedCreateAttempt | null }
+  ): 'cleared' | 'adopted' | 'mismatch' => {
+    if (res.attempt && res.attempt.sessionId !== targetId) {
+      if (isLive(active, gen)) {
+        updatePendingCreate({ ...res.attempt, unconfirmed: true })
+      }
+      return 'adopted'
+    }
+    if (!res.attempt) {
+      if (isLive(active, gen) && pendingCreateRef.current?.sessionId === targetId) {
+        updatePendingCreate(null)
+      }
+      return 'cleared'
+    }
+    return 'mismatch'
+  }
+
+  const refreshPendingOnConflict = async (active: Client, gen: number) => {
+    const seq = ++pendingSeqRef.current
+    try {
+      const latest = await active.composer.pendingCreate()
+      if (!isLive(active, gen) || pendingSeqRef.current !== seq) return
+      setPendingLoad('ready')
+      if (latest.attempt) {
+        updatePendingCreate({ ...latest.attempt, unconfirmed: true })
+        setCreateError(null)
+      } else {
+        updatePendingCreate(null)
+        setCreateError(labels.pendingReserveFailed)
+      }
+    } catch {
+      if (!isLive(active, gen) || pendingSeqRef.current !== seq) return
+      setPendingLoad('error')
+      setCreateError(labels.pendingReserveFailed)
+    }
+  }
 
   const runCreateAttempt = async (
     active: Client,
@@ -463,21 +538,73 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
     submittedDraft: ComposerDraft
   ) => {
     const gen = genRef.current
-    updatePendingCreate(active, attempt)
+    if (pendingActionGenRef.current === gen) return
+    pendingActionGenRef.current = gen
     setCreating(true)
     setCreateError(null)
     try {
-      const sessionId = await active.create(
-        attempt.title,
-        attempt.projectId,
-        attempt.agentConfigId,
-        attempt.sessionId
-      )
-      if (pendingCreateRef.current?.sessionId === attempt.sessionId) {
-        updatePendingCreate(active, null)
+      // composer-api serializes only the 4 protocol fields and verifies the echoed attempt.
+      // Reserve must succeed before invoking nextNew; never send on reserve failure or conflict.
+      try {
+        await active.composer.reserveCreate(attempt)
+      } catch (err) {
+        if (!isLive(active, gen)) return
+        if (isStaleComposerError(err)) {
+          await refreshPendingOnConflict(active, gen)
+        } else {
+          setCreateError(labels.pendingReserveFailed)
+        }
+        return
       }
-      // Clear only the exact draft generation that succeeded when no newer conflict exists.
+      if (!isLive(active, gen)) return
+      updatePendingCreate(attempt)
+
+      let sessionId: string
+      try {
+        sessionId = await active.create(
+          attempt.title,
+          attempt.projectId,
+          attempt.agentConfigId,
+          attempt.sessionId
+        )
+      } catch (err) {
+        const kind = classifyNextNewError(err)
+        if (kind === 'rejected') {
+          let forgetOutcome: 'cleared' | 'adopted' | 'mismatch' | 'failed' = 'failed'
+          try {
+            const res = await active.composer.forgetCreate(attempt.sessionId)
+            forgetOutcome = applyForgetResult(active, gen, attempt.sessionId, res)
+          } catch {
+            if (isLive(active, gen) && pendingCreateRef.current?.sessionId === attempt.sessionId) {
+              updatePendingCreate({ ...attempt, unconfirmed: true })
+            }
+          }
+          if (!isLive(active, gen)) return
+          setCreateError(
+            forgetOutcome === 'adopted'
+              ? null
+              : forgetOutcome === 'cleared'
+                ? copy.createFailed
+                : labels.pendingForgetFailed
+          )
+        } else if (isLive(active, gen)) {
+          if (
+            !pendingCreateRef.current ||
+            pendingCreateRef.current.sessionId === attempt.sessionId
+          ) {
+            updatePendingCreate({ ...attempt, unconfirmed: true })
+          } else {
+            setCreateError(labels.createUnconfirmedSame)
+          }
+        }
+        return
+      }
+
+      let canForget = isLive(active, gen)
+      // Clear the exact submitted draft before forgetting the pending marker so a
+      // crash, unmount, or clear I/O failure keeps the guard against resending it.
       if (
+        canForget &&
         shouldConsumeDraftOnCreate(submittedGen, editGenRef.current, submittedDraft, currentDraft())
       ) {
         clearTimeout(saveTimerRef.current)
@@ -485,9 +612,9 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
         if (saveInFlightRef.current) {
           await saveInFlightRef.current.catch(() => undefined)
         }
-        if (
-          isLive(active, gen) &&
-          loadedRef.current &&
+        if (!isLive(active, gen)) {
+          canForget = false
+        } else if (
           !conflictRef.current &&
           shouldConsumeDraftOnCreate(
             submittedGen,
@@ -496,33 +623,50 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
             currentDraft()
           )
         ) {
-          try {
-            const cleared = await active.composer.clear(revisionRef.current)
-            if (isLive(active, gen)) {
-              revisionRef.current = cleared.revision
-              setHasRemoteDraft(false)
-              setDraftSaved(false)
+          if (!loadedRef.current) {
+            canForget = false
+          } else {
+            try {
+              const cleared = await active.composer.clear(revisionRef.current)
+              if (isLive(active, gen)) {
+                revisionRef.current = cleared.revision
+                setHasRemoteDraft(false)
+                setDraftSaved(false)
+              } else {
+                canForget = false
+              }
+            } catch (err) {
+              // Confirmed newer remote version must not be deleted, but the succeeded
+              // marker can be forgotten. Any other I/O error keeps the pending guard.
+              if (!isStaleComposerError(err)) {
+                canForget = false
+              }
             }
-          } catch {
-            // Never overwrite a newer revision from another window or fail a created session.
           }
         }
+      }
+
+      if (canForget && isLive(active, gen)) {
+        try {
+          const res = await active.composer.forgetCreate(attempt.sessionId)
+          applyForgetResult(active, gen, attempt.sessionId, res)
+        } catch {
+          // Do not fail an already-created session; leave matching local marker unconfirmed if live.
+          if (isLive(active, gen) && pendingCreateRef.current?.sessionId === attempt.sessionId) {
+            updatePendingCreate({ ...attempt, unconfirmed: true })
+          }
+        }
+      } else if (isLive(active, gen) && pendingCreateRef.current?.sessionId === attempt.sessionId) {
+        updatePendingCreate({ ...attempt, unconfirmed: true })
       }
       if (!isLive(active, gen)) return
       createdRef.current(sessionId)
       onClose()
-    } catch (err) {
-      const kind = classifyNextNewError(err)
-      if (kind === 'rejected') {
-        if (pendingCreateRef.current?.sessionId === attempt.sessionId) {
-          updatePendingCreate(active, null)
-        }
-      } else {
-        updatePendingCreate(active, { ...attempt, unconfirmed: true })
+    } finally {
+      if (pendingActionGenRef.current === gen) {
+        pendingActionGenRef.current = null
       }
-      if (!isLive(active, gen)) return
-      setCreating(false)
-      setCreateError(kind === 'unconfirmed' ? labels.createUnconfirmedSame : copy.createFailed)
+      if (isLive(active, gen)) setCreating(false)
     }
   }
 
@@ -548,7 +692,9 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
   }
 
   const handleRetryOriginalCreate = async () => {
-    if (!client || creating || resolving || !pendingCreateRef.current) return
+    if (!client || creating || resolving || pendingLoad !== 'ready' || !pendingCreateRef.current) {
+      return
+    }
     const attempt = pendingCreateRef.current
     const submittedDraft: ComposerDraft = {
       title: attempt.title,
@@ -558,10 +704,35 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
     await runCreateAttempt(client, attempt, editGenRef.current, submittedDraft)
   }
 
-  const handleStartNewCreate = () => {
+  const handleStartNewCreate = async () => {
     if (!client || creating || resolving) return
-    updatePendingCreate(client, null)
+    const current = pendingCreateRef.current
+    if (!current) {
+      setCreateError(null)
+      return
+    }
+    const active = client
+    const gen = genRef.current
+    if (pendingActionGenRef.current === gen) return
+    pendingActionGenRef.current = gen
+    setResolving(true)
     setCreateError(null)
+    try {
+      const res = await active.composer.forgetCreate(current.sessionId)
+      const outcome = applyForgetResult(active, gen, current.sessionId, res)
+      if (!isLive(active, gen)) return
+      if (outcome !== 'cleared' && outcome !== 'adopted') {
+        setCreateError(labels.pendingForgetFailed)
+      }
+    } catch {
+      if (!isLive(active, gen)) return
+      setCreateError(labels.pendingForgetFailed)
+    } finally {
+      if (pendingActionGenRef.current === gen) {
+        pendingActionGenRef.current = null
+      }
+      if (isLive(active, gen)) setResolving(false)
+    }
   }
 
   const handleDiscardDraft = async () => {
@@ -893,37 +1064,55 @@ export function NewSession({ client, copy, onCreated, onClose }: NewSessionProps
           ) : null}
         </div>
       ) : null}
+      {pendingLoad === 'error' ? (
+        <div className="nx-new-select-row" data-testid="next-new-pending-error">
+          <span className="nx-new-error">{labels.pendingLoadFailed}</span>
+          <button
+            type="button"
+            data-testid="next-new-pending-retry-load"
+            className="nx-btn-ghost nx-focusable nx-new-more"
+            disabled={!client || creating || resolving}
+            onClick={() => {
+              if (client) void loadPendingCreate(client, genRef.current)
+            }}
+          >
+            {copy.retry}
+          </button>
+        </div>
+      ) : null}
       {pendingCreate?.unconfirmed ? (
         <div className="nx-new-error" data-testid="next-new-pending">
           <div>
             {pendingMatchesForm ? labels.createUnconfirmedSame : labels.createUnconfirmedChanged}
           </div>
-          {!pendingMatchesForm ? (
-            <div className="nx-new-actions">
+          <div className="nx-new-actions">
+            {!pendingMatchesForm ? (
               <button
                 type="button"
                 data-testid="next-new-retry-pending"
                 className="nx-btn-ghost nx-focusable"
-                disabled={creating || resolving}
+                disabled={creating || resolving || pendingLoad !== 'ready'}
                 onClick={() => void handleRetryOriginalCreate()}
               >
                 {labels.retryOriginal}
               </button>
-              <button
-                type="button"
-                data-testid="next-new-reset-pending"
-                className="nx-btn-ghost nx-focusable"
-                disabled={creating || resolving}
-                onClick={handleStartNewCreate}
-              >
-                {labels.startNewCreate}
-              </button>
-            </div>
-          ) : null}
+            ) : null}
+            <button
+              type="button"
+              data-testid="next-new-reset-pending"
+              className="nx-btn-ghost nx-focusable"
+              disabled={creating || resolving}
+              onClick={() => void handleStartNewCreate()}
+            >
+              {labels.startNewCreate}
+            </button>
+          </div>
         </div>
       ) : null}
-      {createError && !pendingCreate?.unconfirmed ? (
-        <div className="nx-new-error">{createError}</div>
+      {createError ? (
+        <div className="nx-new-error" data-testid="next-new-create-error">
+          {createError}
+        </div>
       ) : null}
       <div className="nx-new-actions">
         {draftHasContent ? (

@@ -1,6 +1,10 @@
 //! The local observer registers before its first read. One control mailbox
 //! and one coalesced storage wake-up per view bound work even if a tab stops.
-use super::{CAPS, DEADLINE, Host, port, source::Source, wire};
+use super::{
+    CAPS, DEADLINE, Host, port,
+    source::{HistoryBackend, Source, history_backend, validate_history_backend},
+    wire,
+};
 use lody_app_protocol::next::*;
 use lody_app_service::{Access, Authority, Observation, RefreshError};
 use parking_lot::Mutex;
@@ -52,6 +56,32 @@ fn send_watch_control(
             mpsc::error::TrySendError::Closed(_) => Error::Closed,
             mpsc::error::TrySendError::Full(_) => Error::Busy,
         })
+}
+
+fn check_watch_access(
+    host: &Host,
+    query: &Query,
+    expected_backend: Option<HistoryBackend>,
+) -> Result<(), Error> {
+    if let (
+        Query::History {
+            workspace_id,
+            session_id,
+            ..
+        },
+        Some(expected),
+    ) = (query, expected_backend)
+    {
+        if host.cancel.is_cancelled() || workspace_id != &host.owner.ws {
+            return Err(Error::Unauthorized);
+        }
+        let (_, meta) = host.view_session_header(session_id)?;
+        return validate_history_backend(&meta, expected);
+    }
+    if host.check(query) != Access::Allowed(host.scope) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
 }
 
 fn refresh_outcome(send_failed: bool, err: Option<Error>) -> Result<bool, Error> {
@@ -136,6 +166,7 @@ impl Host {
             instance,
         };
         let mut revision = self.meta.revision();
+        let mut history_backend_kind = None;
         let mut events = None;
         if let Query::History {
             workspace_id,
@@ -143,17 +174,36 @@ impl Host {
             ..
         } = &request.query
         {
+            let (header_rev, meta) = self.view_session_header(session_id)?;
+            let backend = history_backend(&meta)?;
+            revision = header_rev;
             let (tx, notices) = watch::channel(());
-            self.window
-                .next_roost_watch(workspace_id, session_id, tx, cancel.clone())
-                .await
-                .map_err(port)?;
+            match backend {
+                HistoryBackend::Loro => {
+                    self.window
+                        .next_loro_history_watch(workspace_id, session_id, tx, cancel.clone())
+                        .await
+                        .map_err(port)?;
+                }
+                HistoryBackend::Roost => {
+                    self.window
+                        .next_roost_watch(workspace_id, session_id, tx, cancel.clone())
+                        .await
+                        .map_err(port)?;
+                }
+            }
+            let (_, current) = self.view_session_header(session_id)?;
+            validate_history_backend(&current, backend)?;
+            history_backend_kind = Some(backend);
             events = Some(notices);
         }
-        let source = self.capture(&request.query, &request.window).await?;
+        let source = self
+            .capture_with_backend(&request.query, &request.window, history_backend_kind)
+            .await?;
         if cancel.is_cancelled() || self.cancel.is_cancelled() {
             return Err(Error::Closed);
         }
+        check_watch_access(self, &request.query, history_backend_kind)?;
         let (observation, reply) =
             lody_app_service::open(self.as_ref(), &source, CAPS, id, request.clone())?;
         let result = wire(reply)?;
@@ -166,6 +216,7 @@ impl Host {
             let mut task = Task {
                 host: &host,
                 request,
+                history_backend: history_backend_kind,
                 observation,
                 source,
                 commands: rx,
@@ -198,23 +249,34 @@ impl Host {
 struct Task<'a> {
     host: &'a Host,
     request: Watch,
+    history_backend: Option<HistoryBackend>,
     observation: Observation<Source>,
     source: Source,
     commands: mpsc::Receiver<Control>,
 }
 
 impl Task<'_> {
+    fn ensure_access(&self) -> Result<(), Error> {
+        check_watch_access(self.host, &self.request.query, self.history_backend)
+    }
+
     async fn reload(&self) -> Result<u64, Error> {
+        self.ensure_access()?;
         let meta_rev = self.host.meta.revision();
         // Streaming updates use the same bounded tail seek as the initial
         // page. Neither acknowledging a snapshot nor awaiting changes may
         // rebuild the whole index for an otherwise idle conversation.
         let prepared = tokio::time::timeout(
             DEADLINE,
-            self.host.capture(&self.request.query, &self.request.window),
+            self.host.capture_with_backend(
+                &self.request.query,
+                &self.request.window,
+                self.history_backend,
+            ),
         )
         .await
         .map_err(|_| Error::Unconfirmed)??;
+        self.ensure_access()?;
         self.source.replace(prepared);
         Ok(meta_rev)
     }
@@ -279,9 +341,7 @@ impl Task<'_> {
                 },
                 _ = verify.tick() => {
                     self.host.verify().await?;
-                    if self.host.check(&self.request.query) != Access::Allowed(self.host.scope) {
-                        return Err(Error::Unauthorized);
-                    }
+                    self.ensure_access()?;
                     false
                 },
                 meta_change = self.host.meta.changed(*revision), if ready => {
@@ -297,9 +357,7 @@ impl Task<'_> {
                         .meta
                         .session_changed_since(*revision, target)
                         .map_err(port)?;
-                    if self.host.check(&self.request.query) != Access::Allowed(self.host.scope) {
-                        return Err(Error::Unauthorized);
-                    }
+                    self.ensure_access()?;
                     *revision = next_rev;
                     changed && events.is_none()
                 },
@@ -310,6 +368,8 @@ impl Task<'_> {
                     }
                 }, if ready => {
                     event?;
+                    self.host.verify().await?;
+                    self.ensure_access()?;
                     true
                 }
             };
@@ -398,6 +458,55 @@ mod tests {
         assert_eq!(
             send_watch_control(&watches, WatchId(3), Control::Ready),
             Err(Error::Closed)
+        );
+    }
+
+    #[test]
+    fn history_backend_requires_explicit_value_and_rejects_switches() {
+        let row = |val: Option<Value>| {
+            let mut m = serde_json::Map::new();
+            if let Some(v) = val {
+                m.insert("historyBackend".to_owned(), v);
+            }
+            m
+        };
+        let roost = row(Some(json!("roost")));
+        let loro = row(Some(json!("loro")));
+        assert_eq!(history_backend(&roost), Ok(HistoryBackend::Roost));
+        assert_eq!(history_backend(&loro), Ok(HistoryBackend::Loro));
+        assert_eq!(history_backend(&row(None)), Err(Error::Unauthorized));
+        assert_eq!(
+            history_backend(&row(Some(Value::Null))),
+            Err(Error::Unauthorized)
+        );
+        assert_eq!(
+            history_backend(&row(Some(json!("other")))),
+            Err(Error::Unauthorized)
+        );
+        assert_eq!(
+            history_backend(&row(Some(json!(1)))),
+            Err(Error::Unauthorized)
+        );
+
+        assert_eq!(
+            validate_history_backend(&roost, HistoryBackend::Roost),
+            Ok(())
+        );
+        assert_eq!(
+            validate_history_backend(&loro, HistoryBackend::Loro),
+            Ok(())
+        );
+        assert_eq!(
+            validate_history_backend(&loro, HistoryBackend::Roost),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            validate_history_backend(&roost, HistoryBackend::Loro),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            validate_history_backend(&row(None), HistoryBackend::Loro),
+            Err(Error::Unauthorized)
         );
     }
 

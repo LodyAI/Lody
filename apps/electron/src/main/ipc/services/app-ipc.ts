@@ -17,6 +17,7 @@ import { parseAppIconName } from '../../services/app-icon-core'
 import { productWindows } from '../../window-state'
 import { parseWindowTarget, openSessionWindow, type WindowTarget } from '../../session-windows'
 import { isValidTodayWorkspace, parseTodayWindowTarget } from '../../today-window-target'
+import { dispatchDeepLinkToRenderer, getDeepLinkMode } from '../../next-session-target'
 import {
   isTodayWindow,
   openTodayWindow,
@@ -656,8 +657,12 @@ export class AppIpc extends ProductWindowIpcService {
     if (typeof urlRaw === 'string' && isAppResourceLink(urlRaw)) {
       const { event } = getIpcContext()
       assertProductWindowSender(event)
-      event.sender.send('app.deepLink', urlRaw)
-      return { opened: true, url: urlRaw }
+      const mode = getDeepLinkMode()
+      const outcome = dispatchDeepLinkToRenderer(event.sender, urlRaw, mode)
+      if (outcome === 'ignored') {
+        return { opened: false, error: 'unsupported' }
+      }
+      return outcome === 'raw' ? { opened: true, url: urlRaw } : { opened: true }
     }
     const externalUrl = normalizeExternalHttpUrl(urlRaw)
     if (!externalUrl) {

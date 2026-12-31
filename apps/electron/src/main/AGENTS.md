@@ -38,20 +38,23 @@ startup dialogs can use the persisted renderer choice.
 
 ## Diagnostics
 
-Resource links use `lody://` in every channel; startup never replaces an existing
-default handler. Packaged Windows fills an absent handler on first launch. Forward
-legacy cloud routes only to Stable's private alias, never through the common scheme;
-OSS must not exchange cloud credentials. Callback schemes stay channel-specific. Validate session resources before
-product-window dispatch, preserving the explicit workspace. Provider import links stay local to
-the chosen installation and only stage user confirmation; never dispatch cloud auth or write
-Provider settings from a URL. Contract: [Magpie import](../../../../specs/magpie-provider-import.md). See [deep links](../../../../specs/deep-links.md).
+Use `lody://` for resources across channels. Never replace a registered handler.
+Packaged Windows registers missing handlers on first launch. Only Stable's private
+alias receives legacy cloud routes. Keep callback schemes channel-specific.
+OSS never exchanges cloud credentials. Validate [session links](../../../../specs/deep-links.md)
+before dispatch and preserve explicit workspaces. [Provider imports](../../../../specs/magpie-provider-import.md)
+only stage local confirmation in the chosen installation. Never authenticate or
+write provider settings from links.
 
-On a cross-channel desktop-lease conflict, hand a channel-neutral `session`,
-`chat/new` or `provider/import` destination to the running owner over the bounded
-lease before quitting. The owner acknowledges only after its launch handler is
-bound; a refused startup rejects the handoff instead of acknowledging an unconsumed
-buffer. Never hand off auth/cloud callbacks, and keep credentials and business
-modules unloaded.
+Before quitting on cross-channel lease conflict, hand `session`, `chat/new` or
+`provider/import` to the owner over the bounded lease. Acknowledge only with a
+bound launch handler. Reject refused startups. Never forward auth/cloud callbacks
+or load credentials or business modules for handoff.
+
+Route all Next links through `next-session-target.ts`. Keep authentication and
+raw URLs in main. Cloud Next ignores resource targets. Local Next dispatches only
+validated root sessions via `app.nextSessionTarget`. Limit each ID to 128 bytes
+and reject tabs or extra parameters.
 
 Main-process `console` output, lifecycle, and embedded-CLI supervision reach the
 CLI daily log through `desktop-log.ts`; write synchronously, never persist

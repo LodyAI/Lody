@@ -2,6 +2,12 @@ import { allowTodayCompanion } from './today-windows'
 import { allowDetachedPanelWindow } from './detached-panel-windows'
 import { installRendererUnloadConfirmation } from './renderer-unload'
 import { isAppResourceLink } from '@lody/shared/session-link'
+import {
+  dispatchDeepLinkToRenderer,
+  getDeepLinkMode,
+  prepareDeepLinkDispatch,
+  sendPreparedDeepLink
+} from './next-session-target'
 import { getWindowTargetPath, presentWindowTarget } from './window-target'
 import { app, BrowserWindow, dialog, nativeTheme, shell } from 'electron'
 import { is } from '@electron-toolkit/utils'
@@ -266,7 +272,7 @@ function installNavigationGuard(window: BrowserWindow, targets: readonly ReloadT
 
     event.preventDefault()
     if (isAppResourceLink(event.url)) {
-      window.webContents.send('app.deepLink', event.url)
+      dispatchDeepLinkToRenderer(window.webContents, event.url, getDeepLinkMode())
       return
     }
     const externalUrl = normalizeExternalHttpUrl(event.url)
@@ -538,7 +544,7 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
     const detachedPanel = allowDetachedPanelWindow(window, details)
     if (detachedPanel) return detachedPanel
     if (isAppResourceLink(details.url)) {
-      window.webContents.send('app.deepLink', details.url)
+      dispatchDeepLinkToRenderer(window.webContents, details.url, getDeepLinkMode())
       return { action: 'deny' }
     }
     const externalUrl = normalizeExternalHttpUrl(details.url)
@@ -620,9 +626,13 @@ export function openMainWindow(options: OpenMainWindowOptions): BrowserWindow {
         if (!target || target.isDestroyed()) {
           logDeepLinkDebug('pending deep link dropped because window reference is unavailable')
         } else {
-          target.webContents.send('app.deepLink', pendingDeepLink)
-          logDeepLinkDebug('pending deep link sent to renderer after did-finish-load', {
-            pendingDeepLink: describeDeepLinkForAuthDebug(pendingDeepLink)
+          const mode = getDeepLinkMode()
+          const outcome = dispatchDeepLinkToRenderer(target.webContents, pendingDeepLink, mode)
+          logDeepLinkDebug('pending deep link processed after did-finish-load', {
+            outcome,
+            pendingDeepLink: mode.next
+              ? 'next_session_target'
+              : describeDeepLinkForAuthDebug(pendingDeepLink)
           })
         }
       } else {
@@ -683,12 +693,16 @@ export function setMainWindowOnboardingReloadTarget(window: BrowserWindow): void
  * its own did-finish-load handoff.
  */
 export function openLinkInMainWindow(url: string): void {
+  const prepared = prepareDeepLinkDispatch(url, getDeepLinkMode())
+  if (prepared.kind === 'ignored') {
+    return
+  }
   const window = openOrFocusMainWindow({ icon: productWindowIcon })
   if (window.webContents.isLoading() || !window.webContents.getURL()) {
     setPendingDeepLink(url)
     return
   }
-  window.webContents.send('app.deepLink', url)
+  sendPreparedDeepLink(window.webContents, prepared)
 }
 
 export function openOrFocusMainWindow(options: OpenMainWindowOptions): BrowserWindow {

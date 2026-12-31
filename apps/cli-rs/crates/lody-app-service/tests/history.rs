@@ -908,6 +908,7 @@ fn sessions_query_and_row_detail_round_trip_and_reject_invalid_inputs() -> Resul
             is_pinned: false,
             unread: false,
             failed_user_msg_id: None,
+            read_only: false,
         },
         RowDetail::Message {
             role: "assistant".into(),

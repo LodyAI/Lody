@@ -186,6 +186,10 @@ async function main(): Promise<void> {
     const setSessionMeta = (sessionId: string, fields: Record<string, unknown>) =>
       writeSessionMeta(meta, sessionId, fields);
 
+    // The automatic read receipt must never acknowledge a watermark past the Roost tail.
+    const largeMessageAt = (index: number) =>
+      BASE_TIME_MS + EXTRA_SESSION_COUNT * 60_000 + index * 1_000;
+    const largeLastMessageAt = largeMessageAt(LARGE_MESSAGE_COUNT - 1);
     const extraSessionIds: string[] = [];
     try {
       await dp.join(scoped.workspaceId, metaPeer, { scope: 'meta' });
@@ -232,10 +236,6 @@ async function main(): Promise<void> {
       }
 
       // Seed the primary resumable Roost session with newest timestamps.
-      const largeCreatedAt = isoAt(BASE_TIME_MS + EXTRA_SESSION_COUNT * 60_000);
-      const largeUpdatedAt = isoAt(
-        BASE_TIME_MS + EXTRA_SESSION_COUNT * 60_000 + LARGE_MESSAGE_COUNT * 1_000
-      );
       const lastUserId = `msg-${String(LARGE_MESSAGE_COUNT - 2).padStart(4, '0')}`;
       setSessionMeta(LARGE_SESSION_ID, {
         id: LARGE_SESSION_ID,
@@ -247,10 +247,10 @@ async function main(): Promise<void> {
         title: 'Large history',
         titleSource: 'user',
         isArchived: false,
-        createdAt: largeCreatedAt,
-        updatedAt: largeUpdatedAt,
-        lastMessageAt: Date.parse(largeUpdatedAt),
-        lastActivityAt: Date.parse(largeUpdatedAt),
+        createdAt: isoAt(largeMessageAt(0)),
+        updatedAt: isoAt(largeLastMessageAt),
+        lastMessageAt: largeLastMessageAt,
+        lastActivityAt: largeLastMessageAt,
         status: { type: 'idle' },
         historyBackend: 'roost',
         latestUserMsgId: lastUserId,
@@ -279,6 +279,7 @@ async function main(): Promise<void> {
           return (
             check.get(['e', `session-${LARGE_SESSION_ID}`]) === true &&
             check.get(['m', `session-${LARGE_SESSION_ID}`, 'historyBackend']) === 'roost' &&
+            check.get(['m', `session-${LARGE_SESSION_ID}`, 'lastMessageAt']) === largeLastMessageAt &&
             check.get(['m', `session-${extraSessionIds.at(-1)}`, 'isArchived']) === true
           );
         } finally {
@@ -300,7 +301,7 @@ async function main(): Promise<void> {
           `msg-${idx}`,
           role,
           `history-${idx}`,
-          isoAt(BASE_TIME_MS + EXTRA_SESSION_COUNT * 60_000 + i * 1_000),
+          isoAt(largeMessageAt(i)),
           scoped.userId,
           userTurnId
         )
@@ -311,6 +312,7 @@ async function main(): Promise<void> {
     const verifiedLarge = await history(scoped, LARGE_SESSION_ID);
     assert.ok(verifiedLarge && verifiedLarge.length === LARGE_MESSAGE_COUNT);
     assert.equal(verifiedLarge[0]?.items?.[0]?.text, 'history-0000');
+    assert.equal(Date.parse(verifiedLarge.at(-1)?.timestamp), largeLastMessageAt);
     assert.equal(
       verifiedLarge.at(-1)?.items?.[0]?.text,
       'history-' + String(LARGE_MESSAGE_COUNT - 1).padStart(4, '0')

@@ -7,7 +7,10 @@ pub(super) mod cloud_projection;
 use super::{Host, Owner, list, message, port};
 use lody_app_protocol::next::*;
 use lody_app_service::{Access, Authority, IndexedMessage, LocalHistory, LocalRead, LocalWindow};
-use lody_client::desktop_workspace::{NextMeta, NextRoostPage};
+use lody_client::desktop_workspace::{
+    MAX_NEXT_LORO_WINDOW_ROWS, NextLoroHistoryRequest, NextLoroHistoryWindow, NextMeta,
+    NextRoostPage,
+};
 use lody_ports::{PortError, PortErrorKind};
 use parking_lot::Mutex;
 use std::{
@@ -23,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct Cursors {
     pages: VecDeque<Cursor>,
     children: VecDeque<ChildCursor>,
+    loro_bodies: VecDeque<LoroBodyHint>,
 }
 
 struct Cursor {
@@ -40,18 +44,88 @@ struct ChildCursor {
     after_id: String,
 }
 
+/// Server-side pointer from a delivered, truncated Loro row identity to its
+/// `(room_tx_id, idx)`. Never stores body text and never leaves the host.
+struct LoroBodyHint {
+    session_id: SessionId,
+    id: String,
+    version: Revision,
+    room_tx_id: u64,
+    /// `None` poisons an ambiguous duplicate `(session_id, id, version)` at `room_tx_id`.
+    idx: Option<u64>,
+}
+
 const MAX_CHILD_CURSORS: usize = 64;
+const MAX_LORO_BODY_HINTS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Anchor {
     List(String),
     History { key: String, include_sibling: bool },
+    Loro(u64),
 }
 
 impl Cursors {
     pub(super) fn clear(&mut self) {
         self.pages.clear();
         self.children.clear();
+        self.loro_bodies.clear();
+    }
+    fn upsert_loro_body(
+        &mut self,
+        session_id: &SessionId,
+        id: String,
+        version: Revision,
+        room_tx_id: u64,
+        idx: Option<u64>,
+    ) {
+        if let Some(pos) = self
+            .loro_bodies
+            .iter()
+            .position(|h| &h.session_id == session_id && h.id == id && h.version == version)
+        {
+            let Some(mut hint) = self.loro_bodies.remove(pos) else {
+                return;
+            };
+            if hint.room_tx_id > room_tx_id {
+                self.loro_bodies.insert(pos, hint);
+                return;
+            }
+            if hint.room_tx_id == room_tx_id {
+                hint.idx = match (hint.idx, idx) {
+                    (Some(prev), Some(next)) if prev == next => Some(prev),
+                    _ => None,
+                };
+            } else {
+                hint.room_tx_id = room_tx_id;
+                hint.idx = idx;
+            }
+            self.loro_bodies.push_back(hint);
+            return;
+        }
+        if self.loro_bodies.len() >= MAX_LORO_BODY_HINTS {
+            self.loro_bodies.pop_front();
+        }
+        self.loro_bodies.push_back(LoroBodyHint {
+            session_id: session_id.clone(),
+            id,
+            version,
+            room_tx_id,
+            idx,
+        });
+    }
+    fn seek_loro_body(
+        &self,
+        session_id: &SessionId,
+        id: &str,
+        version: Revision,
+    ) -> Result<(u64, u64), Error> {
+        self.loro_bodies
+            .iter()
+            .rev()
+            .find(|h| &h.session_id == session_id && h.id == id && h.version == version)
+            .and_then(|h| h.idx.map(|idx| (h.room_tx_id, idx)))
+            .ok_or(Error::Stale)
     }
     fn seek(&self, query: &Query, at: &Position) -> Result<Option<(u64, Anchor)>, Error> {
         let (token, older) = match at {
@@ -211,6 +285,7 @@ fn badge_frame(revision: u32, unread: u32, waiting: u32) -> Frame {
             },
             before: None,
             after: None,
+            loro_idx: None,
         }],
         partial: false,
         continuation: None,
@@ -301,7 +376,7 @@ impl ListIndex {
     ) -> Result<(bool, usize, usize), Error> {
         check_cancelled(cancel)?;
         let project = |id: &str, m: &serde_json::Map<String, serde_json::Value>| {
-            if !list::visible(id, m, &self.owner.user.0, &self.owner.machine.0) {
+            if !list::visible_history(id, m, &self.owner.user.0, &self.owner.machine.0) {
                 return None;
             }
             list::ProjectedRow::from_meta(id, m)
@@ -433,6 +508,7 @@ impl ListIndex {
                 before: older.then(|| Anchor::List(message.id.0.clone())),
                 after: newer.then(|| Anchor::List(message.id.0.clone())),
                 message,
+                loro_idx: None,
             })
             .collect();
         Ok(Frame {
@@ -448,6 +524,7 @@ struct Row {
     message: Message,
     before: Option<Anchor>,
     after: Option<Anchor>,
+    loro_idx: Option<u64>,
 }
 
 pub(super) struct Frame {
@@ -524,6 +601,35 @@ impl LocalWindow for Source {
                 info.after = Some(make(false, anchor));
             }
         }
+        let mut staged_loro: Vec<(String, Revision, Option<u64>, bool)> = Vec::new();
+        if matches!(query.as_ref(), Query::History { .. }) {
+            for row in &rows {
+                let Some(idx) = row.loro_idx else {
+                    continue;
+                };
+                let truncated = matches!(
+                    row.message.detail,
+                    Some(RowDetail::Message {
+                        truncated: true,
+                        ..
+                    })
+                );
+                if let Some(existing) = staged_loro
+                    .iter_mut()
+                    .find(|(id, ver, _, _)| id == &row.message.id.0 && *ver == row.message.version)
+                {
+                    existing.2 = None;
+                    existing.3 |= truncated;
+                } else {
+                    staged_loro.push((
+                        row.message.id.0.clone(),
+                        row.message.version,
+                        Some(idx),
+                        truncated,
+                    ));
+                }
+            }
+        }
         let indexed = rows.into_iter().map(|row| {
             Ok(IndexedMessage {
                 message: row.message,
@@ -539,12 +645,44 @@ impl LocalWindow for Source {
                 cursors.remember(cursor);
             }
         }
+        if !staged_loro.is_empty()
+            && let Query::History { session_id, .. } = query.as_ref()
+        {
+            for item in &page.items {
+                if let Some(pos) = staged_loro
+                    .iter()
+                    .position(|(id, ver, _, _)| id == &item.id.0 && *ver == item.version)
+                {
+                    let (id, version, idx, truncated) = staged_loro.swap_remove(pos);
+                    if truncated
+                        || idx.is_none()
+                        || cursors.loro_bodies.iter().any(|hint| {
+                            &hint.session_id == session_id
+                                && hint.id == id
+                                && hint.version == version
+                                && hint.room_tx_id == revision
+                        })
+                    {
+                        cursors.upsert_loro_body(session_id, id, version, revision, idx);
+                    }
+                }
+            }
+        }
         Ok(page)
     }
 }
 
 impl Host {
     pub(super) async fn capture(&self, query: &Query, window: &Window) -> Result<Source, Error> {
+        self.capture_with_backend(query, window, None).await
+    }
+
+    pub(super) async fn capture_with_backend(
+        &self,
+        query: &Query,
+        window: &Window,
+        expected_backend: Option<HistoryBackend>,
+    ) -> Result<Source, Error> {
         match self.check(query) {
             Access::Allowed(_) => {}
             Access::Denied => return Err(Error::Unauthorized),
@@ -572,7 +710,7 @@ impl Host {
                 if matches!(window.at, Position::Anchor(_)) {
                     return Err(Error::InvalidRequest);
                 }
-                let (revision, meta) = self.session_header(session_id)?;
+                let (revision, meta) = self.view_session_header(session_id)?;
                 let message = list::header(&session_id.0, &meta).ok_or(Error::Unauthorized)?;
                 Frame {
                     revision,
@@ -580,6 +718,7 @@ impl Host {
                         message,
                         before: None,
                         after: None,
+                        loro_idx: None,
                     }],
                     partial: false,
                     continuation: None,
@@ -605,32 +744,64 @@ impl Host {
                 session_id,
                 ..
             } => {
-                if let Position::Anchor(target_id) = &window.at {
-                    self.locate_history_frame(workspace_id, session_id, &target_id.0, limit)
-                        .await?
-                } else {
-                    let boundary = history_boundary(seek.as_ref(), reverse)?;
-                    let raw = self
-                        .window
-                        .next_roost_page(
-                            workspace_id,
-                            session_id,
-                            reverse,
-                            boundary.as_deref(),
-                            limit,
-                        )
-                        .await
-                        .map_err(|e| history_page_error(boundary.is_some(), e))?;
-                    lody_telemetry::tracing::debug!(
-                        tail = seek.is_none(),
-                        scanned = raw.scanned,
-                        read = raw.entries.len(),
-                        partial = raw.partial,
-                        limit,
-                        "Next history seek"
-                    );
-                    history(raw, reverse, seek.as_ref())?
-                }
+                read_history_with_backend_guard(
+                    expected_backend,
+                    || {
+                        let (_, meta) = self.view_session_header(session_id)?;
+                        history_backend(&meta)
+                    },
+                    |backend| async move {
+                        match backend {
+                            HistoryBackend::Loro => {
+                                if matches!(window.at, Position::Anchor(_)) {
+                                    return Err(Error::InvalidRequest);
+                                }
+                                fetch_loro_history_frame(reverse, seek.as_ref(), limit, |req| {
+                                    self.window.next_loro_history_window(
+                                        workspace_id,
+                                        session_id,
+                                        req,
+                                    )
+                                })
+                                .await
+                            }
+                            HistoryBackend::Roost => {
+                                if let Position::Anchor(target_id) = &window.at {
+                                    self.locate_history_frame(
+                                        workspace_id,
+                                        session_id,
+                                        &target_id.0,
+                                        limit,
+                                    )
+                                    .await
+                                } else {
+                                    let boundary = history_boundary(seek.as_ref(), reverse)?;
+                                    let raw = self
+                                        .window
+                                        .next_roost_page(
+                                            workspace_id,
+                                            session_id,
+                                            reverse,
+                                            boundary.as_deref(),
+                                            limit,
+                                        )
+                                        .await
+                                        .map_err(|e| history_page_error(boundary.is_some(), e))?;
+                                    lody_telemetry::tracing::debug!(
+                                        tail = seek.is_none(),
+                                        scanned = raw.scanned,
+                                        read = raw.entries.len(),
+                                        partial = raw.partial,
+                                        limit,
+                                        "Next history seek"
+                                    );
+                                    history(raw, reverse, seek.as_ref())
+                                }
+                            }
+                        }
+                    },
+                )
+                .await?
             }
         };
         self.verify().await?;
@@ -780,6 +951,382 @@ pub(super) fn replay_history_cursor(
     Ok((reply.result.page, boundary))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HistoryBackend {
+    Roost,
+    Loro,
+}
+
+pub(super) fn history_backend(
+    meta: &serde_json::Map<String, serde_json::Value>,
+) -> Result<HistoryBackend, Error> {
+    match meta
+        .get("historyBackend")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("roost") => Ok(HistoryBackend::Roost),
+        Some("loro") => Ok(HistoryBackend::Loro),
+        _ => Err(Error::Unauthorized),
+    }
+}
+
+pub(super) fn validate_history_backend(
+    meta: &serde_json::Map<String, serde_json::Value>,
+    expected: HistoryBackend,
+) -> Result<(), Error> {
+    if history_backend(meta)? != expected {
+        return Err(Error::Stale);
+    }
+    Ok(())
+}
+
+async fn read_history_with_backend_guard<C, F, Fut>(
+    expected: Option<HistoryBackend>,
+    mut check_meta: C,
+    read: F,
+) -> Result<Frame, Error>
+where
+    C: FnMut() -> Result<HistoryBackend, Error>,
+    F: FnOnce(HistoryBackend) -> Fut,
+    Fut: std::future::Future<Output = Result<Frame, Error>>,
+{
+    let backend = check_meta()?;
+    if expected.is_some_and(|want| want != backend) {
+        return Err(Error::Stale);
+    }
+    let result = read(backend).await;
+    // Re-check backend and access even when the underlying read failed so a
+    // mid-read switch or revocation never leaks the old backend's error.
+    let after = check_meta()?;
+    if after != backend {
+        return Err(Error::Stale);
+    }
+    result
+}
+
+fn is_loro_budget_exceeded(e: &PortError) -> bool {
+    e.kind == PortErrorKind::Unavailable && e.message == "next_loro_history_budget_exceeded"
+}
+
+fn loro_page_error(has_known_revision: bool, e: PortError) -> Error {
+    if has_known_revision && e.kind == PortErrorKind::Conflict {
+        Error::Stale
+    } else {
+        port(e)
+    }
+}
+
+fn loro_seek(seek: Option<&(u64, Anchor)>) -> Result<Option<(u64, u64)>, Error> {
+    match seek {
+        None => Ok(None),
+        Some((rev, Anchor::Loro(idx))) => Ok(Some((*rev, *idx))),
+        Some(_) => Err(Error::Stale),
+    }
+}
+
+fn project_loro_row(entry: &serde_json::Value) -> Option<Message> {
+    let role = entry.get("role").and_then(serde_json::Value::as_str)?;
+    if !matches!(role, "user" | "assistant" | "system") {
+        return None;
+    }
+    let mut projected = message::project(entry);
+    (projected.len() == 1).then(|| projected.pop()).flatten()
+}
+
+fn loro_unavailable_frame(
+    idx: u64,
+    len: u64,
+    room_tx_id: u64,
+    reverse: bool,
+    has_near: bool,
+) -> Frame {
+    let mut before = (idx > 0).then_some(Anchor::Loro(idx));
+    let mut after = (idx + 1 < len).then_some(Anchor::Loro(idx + 1));
+    if !has_near {
+        if reverse {
+            after = None;
+        } else {
+            before = None;
+        }
+    }
+    Frame {
+        revision: room_tx_id,
+        rows: vec![Row {
+            message: Message {
+                id: TurnId(format!("unavailable:loro:{idx}")),
+                body: String::new(),
+                version: Revision(room_tx_id as u32),
+                detail: Some(RowDetail::Unavailable {}),
+            },
+            before,
+            after,
+            loro_idx: None,
+        }],
+        partial: false,
+        continuation: None,
+    }
+}
+
+fn loro_frame(
+    window: &NextLoroHistoryWindow,
+    reverse: bool,
+    seek: Option<&(u64, Anchor)>,
+) -> Result<Frame, Error> {
+    let bounded = loro_seek(seek)?;
+    if bounded.is_some_and(|(rev, _)| rev != window.room_tx_id) {
+        return Err(Error::Stale);
+    }
+    let has_near = bounded.is_some();
+    let mut rows = Vec::new();
+    let pairs: Vec<(u64, &serde_json::Value)> =
+        (window.start..window.end).zip(&window.rows).collect();
+    let iter: Box<dyn Iterator<Item = (u64, &serde_json::Value)>> = if reverse {
+        Box::new(pairs.into_iter().rev())
+    } else {
+        Box::new(pairs.into_iter())
+    };
+    for (idx, entry) in iter {
+        let Some(message) = project_loro_row(entry) else {
+            continue;
+        };
+        rows.push(Row {
+            message,
+            before: (idx > 0).then_some(Anchor::Loro(idx)),
+            after: (idx + 1 < window.len).then_some(Anchor::Loro(idx + 1)),
+            loro_idx: Some(idx),
+        });
+    }
+    if !has_near && let Some(first) = rows.first_mut() {
+        if reverse {
+            first.after = None;
+        } else {
+            first.before = None;
+        }
+    }
+    let mut continuation = if reverse {
+        (window.start > 0).then_some(Anchor::Loro(window.start))
+    } else {
+        (window.end < window.len).then_some(Anchor::Loro(window.end))
+    };
+    if let Some(last) = rows.last_mut() {
+        if reverse {
+            last.before = continuation.take();
+        } else {
+            last.after = continuation.take();
+        }
+    }
+    Ok(Frame {
+        revision: window.room_tx_id,
+        partial: window.truncated || (rows.is_empty() && continuation.is_some()),
+        rows,
+        continuation,
+    })
+}
+
+fn seek_loro_body_request(
+    cursors: &Cursors,
+    session_id: &SessionId,
+    id: &str,
+    version: Revision,
+) -> Result<(u64, u64, NextLoroHistoryRequest), Error> {
+    let (room_tx_id, idx) = cursors.seek_loro_body(session_id, id, version)?;
+    let end = idx.checked_add(1).ok_or(Error::Stale)?;
+    Ok((
+        room_tx_id,
+        idx,
+        NextLoroHistoryRequest {
+            start: Some(idx),
+            end: Some(end),
+            limit: 1,
+            expected_room_tx_id: Some(room_tx_id),
+        },
+    ))
+}
+
+fn extract_loro_body_chunk(
+    window: &NextLoroHistoryWindow,
+    room_tx_id: u64,
+    idx: u64,
+    id: &str,
+    offset: u32,
+    version: Revision,
+) -> Result<(String, bool), Error> {
+    let end = idx.checked_add(1).ok_or(Error::Stale)?;
+    if window.room_tx_id != room_tx_id
+        || window.start != idx
+        || window.end != end
+        || idx >= window.len
+    {
+        return Err(Error::Stale);
+    }
+    let [entry] = window.rows.as_slice() else {
+        return Err(Error::Stale);
+    };
+    let projected = project_loro_row(entry).ok_or(Error::Stale)?;
+    if projected.id.0 != id || projected.version != version {
+        return Err(Error::Stale);
+    }
+    message::body_chunk(entry, id, offset, version)
+}
+
+impl Host {
+    /// Expands one chunk of a previously delivered message body with strict
+    /// before/after authorization and explicit backend pinning.
+    pub(super) async fn read_body_chunk(
+        &self,
+        session_id: &SessionId,
+        id: &str,
+        offset: u32,
+        version: Revision,
+    ) -> Result<(String, bool), Error> {
+        if id.trim().is_empty() || id.len() > 256 {
+            return Err(Error::InvalidRequest);
+        }
+        let backend = {
+            let (_, meta) = self.view_session_header(session_id)?;
+            history_backend(&meta)?
+        };
+        match backend {
+            HistoryBackend::Loro => {
+                let (room_tx_id, idx, req) =
+                    seek_loro_body_request(&self.cursors.lock(), session_id, id, version)?;
+                let result = self
+                    .window
+                    .next_loro_history_window(&self.owner.ws, session_id, req)
+                    .await;
+                self.verify().await?;
+                let (_, after_meta) = self.view_session_header(session_id)?;
+                validate_history_backend(&after_meta, HistoryBackend::Loro)?;
+                let window = result.map_err(|e| {
+                    if is_loro_budget_exceeded(&e) {
+                        Error::BudgetTooSmall
+                    } else {
+                        loro_page_error(true, e)
+                    }
+                })?;
+                extract_loro_body_chunk(&window, room_tx_id, idx, id, offset, version)
+            }
+            HistoryBackend::Roost => {
+                let result = self.turn(session_id, id).await;
+                self.verify().await?;
+                let (_, after_meta) = self.view_session_header(session_id)?;
+                validate_history_backend(&after_meta, HistoryBackend::Roost)?;
+                let row = result?.ok_or(Error::Stale)?;
+                message::body_chunk(&row, id, offset, version)
+            }
+        }
+    }
+}
+
+async fn fetch_loro_history_frame<F, Fut>(
+    reverse: bool,
+    seek: Option<&(u64, Anchor)>,
+    limit: usize,
+    mut fetch: F,
+) -> Result<Frame, Error>
+where
+    F: FnMut(NextLoroHistoryRequest) -> Fut,
+    Fut: std::future::Future<Output = lody_ports::PortResult<NextLoroHistoryWindow>>,
+{
+    if limit == 0 {
+        return Err(Error::InvalidRequest);
+    }
+    let bounded = loro_seek(seek)?;
+    let has_boundary = bounded.is_some();
+    let mut known_rev = bounded.map(|(rev, _)| rev);
+    let mut target_end = if reverse {
+        bounded.map(|(_, idx)| idx)
+    } else {
+        None
+    };
+    let fixed_start = if reverse {
+        None
+    } else {
+        bounded.map(|(_, idx)| idx)
+    };
+    let mut req_limit = (limit as u64).min(MAX_NEXT_LORO_WINDOW_ROWS);
+
+    loop {
+        let req = NextLoroHistoryRequest {
+            start: fixed_start,
+            end: target_end,
+            limit: req_limit,
+            expected_room_tx_id: known_rev,
+        };
+        match fetch(req).await {
+            Ok(window) => {
+                known_rev = Some(window.room_tx_id);
+                let expected_end = target_end.unwrap_or(window.len);
+                // List slices always run forward from `window.start`. Narrow reverse
+                // reads when truncated before `expected_end` so newest rows are not skipped.
+                if reverse && window.truncated && window.end < expected_end {
+                    if req_limit > 1 {
+                        target_end = Some(expected_end);
+                        req_limit = (req_limit / 2).max(1);
+                        continue;
+                    }
+                    let idx = expected_end.checked_sub(1).ok_or(Error::Stale)?;
+                    return Ok(loro_unavailable_frame(
+                        idx,
+                        window.len,
+                        window.room_tx_id,
+                        true,
+                        has_boundary,
+                    ));
+                }
+                if !reverse && window.truncated && window.rows.is_empty() {
+                    if req_limit > 1 {
+                        req_limit = (req_limit / 2).max(1);
+                        continue;
+                    }
+                    let idx = fixed_start.unwrap_or(window.start);
+                    return Ok(loro_unavailable_frame(
+                        idx,
+                        window.len,
+                        window.room_tx_id,
+                        false,
+                        has_boundary,
+                    ));
+                }
+                return loro_frame(&window, reverse, seek);
+            }
+            Err(e) if is_loro_budget_exceeded(&e) => {
+                if req_limit > 1 {
+                    req_limit = (req_limit / 2).max(1);
+                    continue;
+                }
+                let probe = fetch(NextLoroHistoryRequest {
+                    start: Some(0),
+                    end: Some(0),
+                    limit: 1,
+                    expected_room_tx_id: known_rev,
+                })
+                .await
+                .map_err(|pe| loro_page_error(known_rev.is_some(), pe))?;
+                let idx = if reverse {
+                    target_end
+                        .unwrap_or(probe.len)
+                        .checked_sub(1)
+                        .ok_or(Error::Stale)?
+                } else {
+                    fixed_start.ok_or(Error::Stale)?
+                };
+                if idx >= probe.len {
+                    return Err(Error::Stale);
+                }
+                return Ok(loro_unavailable_frame(
+                    idx,
+                    probe.len,
+                    probe.room_tx_id,
+                    reverse,
+                    has_boundary,
+                ));
+            }
+            Err(e) => return Err(loro_page_error(known_rev.is_some(), e)),
+        }
+    }
+}
+
 fn history_page_error(has_boundary: bool, e: PortError) -> Error {
     if has_boundary && e.kind == PortErrorKind::Unavailable && e.message == "next_roost_catching_up"
     {
@@ -875,6 +1422,7 @@ fn history(
                 message,
                 before: Some(edge(true)),
                 after: Some(edge(false)),
+                loro_idx: None,
             });
         }
     }
@@ -1427,5 +1975,525 @@ mod tests {
         assert!(!group.is_active());
         assert!(!group.register(&h3));
         assert!(group.revoke().is_empty());
+    }
+
+    fn loro_msg(id: &str, role: &str, text: &str) -> serde_json::Value {
+        json!({"id":id,"role":role,"items":[{"type":"text","text":text}]})
+    }
+
+    #[tokio::test]
+    async fn loro_history_pages_bidirectionally_skips_non_messages_and_enforces_stale()
+    -> Result<(), Error> {
+        let rows = vec![
+            loro_msg("u0", "user", "first"),
+            json!({"id":"c0","userPrompt":"legacy","assistantBlocks":[{"kind":"text","text":"x"}]}),
+            json!({"id":"x0","role":"tool","items":[]}),
+            loro_msg("a0", "assistant", "reply"),
+            json!({"id":"s0","role":"system","items":[
+                {"type":"text","text":"internal only"},
+                {"type":"system_notice","text":"note"}
+            ]}),
+        ];
+        let room_tx_id = 42u64;
+        let cursors = Arc::new(Mutex::new(Cursors::default()));
+        let q = query("loro-1");
+        let read = |at: Position, limit: u16, rev: u64| {
+            let cursors = Arc::clone(&cursors);
+            let rows = rows.clone();
+            let q = q.clone();
+            async move {
+                let seek = cursors.lock().seek(&q, &at)?;
+                let reverse = !matches!(at, Position::After(_));
+                let frame =
+                    fetch_loro_history_frame(reverse, seek.as_ref(), usize::from(limit), |req| {
+                        let rows = rows.clone();
+                        async move {
+                            if req
+                                .expected_room_tx_id
+                                .is_some_and(|expected| expected != rev)
+                            {
+                                return Err(PortError::new(
+                                    PortErrorKind::Conflict,
+                                    "next_loro_history_revision_changed",
+                                ));
+                            }
+                            let len = rows.len() as u64;
+                            let (start, end) = match (req.start, req.end) {
+                                (None, None) => (len.saturating_sub(req.limit), len),
+                                (None, Some(e)) => (e.saturating_sub(req.limit), e),
+                                (Some(s), None) => (s, s.saturating_add(req.limit).min(len)),
+                                (Some(s), Some(e)) => (s, e),
+                            };
+                            Ok(NextLoroHistoryWindow {
+                                len,
+                                start,
+                                end,
+                                room_tx_id: rev,
+                                rows: rows[start as usize..end as usize].to_vec(),
+                                truncated: false,
+                            })
+                        }
+                    })
+                    .await?;
+                let src = Source {
+                    frame: Arc::new(Mutex::new(Some(frame))),
+                    cursors,
+                };
+                let req = PageRequest {
+                    query: q,
+                    window: Window {
+                        at,
+                        rows: limit,
+                        bytes: MESSAGE_BYTES,
+                    },
+                };
+                Ok(
+                    lody_app_service::read(&Allow, &src, super::super::CAPS, 1, &req)?
+                        .result
+                        .page,
+                )
+            }
+        };
+
+        // LocalRead returns a backward scan in chronological order.
+        let tail = read(Position::Tail, 2, room_tx_id).await?;
+        assert_eq!(ids(&tail), vec!["a0", "s0"]);
+        assert_eq!(tail.items[1].body, "note");
+        assert!(tail.info.after.is_none());
+        let b1 = tail.info.before.clone().ok_or(Error::Gap)?;
+
+        // Empty page over non-message rows preserves a progressing backward continuation.
+        let empty = read(Position::Before(b1.clone()), 2, room_tx_id).await?;
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.info.coverage, Coverage::Partial);
+        let b2 = empty.info.before.clone().ok_or(Error::Gap)?;
+
+        let oldest = read(Position::Before(b2), 2, room_tx_id).await?;
+        assert_eq!(ids(&oldest), vec!["u0"]);
+        assert!(oldest.info.before.is_none());
+        let a0 = oldest.info.after.clone().ok_or(Error::Gap)?;
+
+        // Forward paging walks back through the empty window to assistant + system.
+        let fwd_empty = read(Position::After(a0), 2, room_tx_id).await?;
+        assert!(fwd_empty.items.is_empty());
+        assert_eq!(fwd_empty.info.coverage, Coverage::Partial);
+        let a1 = fwd_empty.info.after.clone().ok_or(Error::Gap)?;
+
+        let fwd_end = read(Position::After(a1), 2, room_tx_id).await?;
+        assert_eq!(fwd_end.items, tail.items);
+        assert!(fwd_end.info.after.is_none());
+
+        // Revision change invalidates Loro cursor; Roost/list anchors reject Loro and vice versa.
+        assert_eq!(
+            read(Position::Before(b1.clone()), 2, room_tx_id + 1).await,
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            history_boundary(Some(&(room_tx_id, Anchor::Loro(2))), true),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            loro_seek(Some(&(
+                room_tx_id,
+                Anchor::History {
+                    key: K0.to_owned(),
+                    include_sibling: false,
+                }
+            ))),
+            Err(Error::Stale)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn loro_history_narrows_reverse_truncation_and_marks_oversized_row_unavailable()
+    -> Result<(), Error> {
+        let mut requested = Vec::new();
+        let frame = fetch_loro_history_frame(true, None, 100, |req| {
+            requested.push((req.start, req.end, req.limit, req.expected_room_tx_id));
+            async move {
+                assert!(req.limit <= MAX_NEXT_LORO_WINDOW_ROWS);
+                if req.limit > 2 {
+                    Ok(NextLoroHistoryWindow {
+                        len: 10,
+                        start: 0,
+                        end: 3,
+                        room_tx_id: 9,
+                        rows: vec![
+                            loro_msg("m0", "user", "a"),
+                            loro_msg("m1", "user", "b"),
+                            loro_msg("m2", "user", "c"),
+                        ],
+                        truncated: true,
+                    })
+                } else {
+                    let end = req.end.unwrap_or(10);
+                    Ok(NextLoroHistoryWindow {
+                        len: 10,
+                        start: end - 2,
+                        end,
+                        room_tx_id: 9,
+                        rows: vec![
+                            loro_msg("m8", "user", "h"),
+                            loro_msg("m9", "assistant", "i"),
+                        ],
+                        truncated: false,
+                    })
+                }
+            }
+        })
+        .await?;
+        // First request clamped to 64; narrowed reverse retries keep end=10 and room_tx_id=9.
+        assert_eq!(requested[0], (None, None, MAX_NEXT_LORO_WINDOW_ROWS, None));
+        assert_eq!(
+            requested.last().copied(),
+            Some((None, Some(10), 2, Some(9)))
+        );
+        assert_eq!(
+            frame
+                .rows
+                .iter()
+                .map(|r| r.message.id.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m9", "m8"]
+        );
+        assert_eq!(frame.rows[1].before, Some(Anchor::Loro(8)));
+        assert!(frame.rows[0].after.is_none());
+
+        // Oversized single row narrows to limit=1, probes (len, room_tx_id), emits Unavailable.
+        let mut oversized_calls = Vec::new();
+        let seek = (9u64, Anchor::Loro(4));
+        let unavailable = fetch_loro_history_frame(true, Some(&seek), 4, |req| {
+            oversized_calls.push((req.start, req.end, req.limit));
+            async move {
+                if req.start == Some(0) && req.end == Some(0) {
+                    return Ok(NextLoroHistoryWindow {
+                        len: 5,
+                        start: 0,
+                        end: 0,
+                        room_tx_id: 9,
+                        rows: Vec::new(),
+                        truncated: false,
+                    });
+                }
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "next_loro_history_budget_exceeded",
+                ))
+            }
+        })
+        .await?;
+        assert_eq!(oversized_calls.last().copied(), Some((Some(0), Some(0), 1)));
+        assert_eq!(unavailable.rows.len(), 1);
+        assert_eq!(
+            unavailable.rows[0].message.detail,
+            Some(RowDetail::Unavailable {})
+        );
+        assert_eq!(unavailable.rows[0].before, Some(Anchor::Loro(3)));
+        assert_eq!(unavailable.rows[0].after, Some(Anchor::Loro(4)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_backend_guard_rejects_switch_before_and_after_read_including_errors() {
+        let empty = || Frame {
+            revision: 1,
+            rows: Vec::new(),
+            partial: false,
+            continuation: None,
+        };
+
+        // Pre-read switch refuses to touch the wrong backend.
+        let mut called = false;
+        let err = read_history_with_backend_guard(
+            Some(HistoryBackend::Loro),
+            || Ok(HistoryBackend::Roost),
+            |_| async {
+                called = true;
+                Ok(empty())
+            },
+        )
+        .await;
+        assert_eq!(err.err(), Some(Error::Stale));
+        assert!(!called);
+
+        // Mid-read switch turns both Ok and Err from the old backend into Stale.
+        for read_err in [None, Some(Error::Busy), Some(Error::CatchingUp)] {
+            let mut checks = [Ok(HistoryBackend::Loro), Ok(HistoryBackend::Roost)].into_iter();
+            let res = read_history_with_backend_guard(
+                Some(HistoryBackend::Loro),
+                || checks.next().unwrap_or(Err(Error::InvalidRequest)),
+                |backend| async move {
+                    assert_eq!(backend, HistoryBackend::Loro);
+                    match read_err {
+                        Some(e) => Err(e),
+                        None => Ok(empty()),
+                    }
+                },
+            )
+            .await;
+            assert_eq!(res.err(), Some(Error::Stale));
+        }
+
+        // Mid-read revocation overrides the backend's error instead of leaking Busy.
+        let mut checks = [Ok(HistoryBackend::Loro), Err(Error::Unauthorized)].into_iter();
+        let revoked = read_history_with_backend_guard(
+            None,
+            || checks.next().unwrap_or(Err(Error::InvalidRequest)),
+            |_| async { Err(Error::Busy) },
+        )
+        .await;
+        assert_eq!(revoked.err(), Some(Error::Unauthorized));
+
+        // Stable backend preserves the original backend error.
+        let unchanged = read_history_with_backend_guard(
+            Some(HistoryBackend::Roost),
+            || Ok(HistoryBackend::Roost),
+            |_| async { Err(Error::CatchingUp) },
+        )
+        .await;
+        assert_eq!(unchanged.err(), Some(Error::CatchingUp));
+    }
+
+    #[tokio::test]
+    async fn initial_loro_tail_narrowing_maps_known_revision_conflict_to_stale() {
+        let mut calls = 0usize;
+        let err = fetch_loro_history_frame(true, None, 100, |req| {
+            calls += 1;
+            let n = calls;
+            async move {
+                if n == 1 {
+                    assert_eq!(req.expected_room_tx_id, None);
+                    Ok(NextLoroHistoryWindow {
+                        len: 10,
+                        start: 0,
+                        end: 3,
+                        room_tx_id: 7,
+                        rows: vec![
+                            loro_msg("m0", "user", "a"),
+                            loro_msg("m1", "user", "b"),
+                            loro_msg("m2", "user", "c"),
+                        ],
+                        truncated: true,
+                    })
+                } else {
+                    assert_eq!(req.expected_room_tx_id, Some(7));
+                    Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "next_loro_history_revision_changed",
+                    ))
+                }
+            }
+        })
+        .await;
+        assert_eq!(calls, 2);
+        assert_eq!(err.err(), Some(Error::Stale));
+
+        // Same when Conflict arrives on the single-row probe after `known_rev` is pinned.
+        let mut probe_calls = 0usize;
+        let probe_err = fetch_loro_history_frame(true, None, 2, |req| {
+            probe_calls += 1;
+            let n = probe_calls;
+            async move {
+                match n {
+                    1 => Ok(NextLoroHistoryWindow {
+                        len: 10,
+                        start: 0,
+                        end: 1,
+                        room_tx_id: 7,
+                        rows: vec![loro_msg("m0", "user", "a")],
+                        truncated: true,
+                    }),
+                    2 => {
+                        assert_eq!(req.limit, 1);
+                        assert_eq!(req.expected_room_tx_id, Some(7));
+                        Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            "next_loro_history_budget_exceeded",
+                        ))
+                    }
+                    _ => {
+                        assert_eq!((req.start, req.end, req.limit), (Some(0), Some(0), 1));
+                        assert_eq!(req.expected_room_tx_id, Some(7));
+                        Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "next_loro_history_revision_changed",
+                        ))
+                    }
+                }
+            }
+        })
+        .await;
+        assert_eq!(probe_calls, 3);
+        assert_eq!(probe_err.err(), Some(Error::Stale));
+    }
+
+    #[test]
+    fn loro_body_hints_record_only_delivered_truncated_rows_and_fail_closed() -> Result<(), Error> {
+        let q = query("loro-body-1");
+        let Query::History { ref session_id, .. } = q else {
+            unreachable!();
+        };
+        let long_text = "x".repeat(40_000);
+        let short_entry = loro_msg("s1", "assistant", "short");
+        let long_entry = loro_msg("l1", "assistant", &long_text);
+        let long_msg = project_loro_row(&long_entry).ok_or(Error::Stale)?;
+        let long_ver = long_msg.version;
+        let long_preview_len = long_msg.body.len() as u32;
+        assert!(matches!(
+            long_msg.detail,
+            Some(RowDetail::Message {
+                truncated: true,
+                ..
+            })
+        ));
+
+        let cursors = Arc::new(Mutex::new(Cursors::default()));
+        let deliver = |rows: Vec<serde_json::Value>, rev: u64, bytes: u32| {
+            let win = NextLoroHistoryWindow {
+                len: rows.len() as u64,
+                start: 0,
+                end: rows.len() as u64,
+                room_tx_id: rev,
+                rows,
+                truncated: false,
+            };
+            let frame = loro_frame(&win, true, None)?;
+            let src = Source {
+                frame: Arc::new(Mutex::new(Some(frame))),
+                cursors: Arc::clone(&cursors),
+            };
+            let req = PageRequest {
+                query: q.clone(),
+                window: Window {
+                    at: Position::Tail,
+                    rows: 10,
+                    bytes,
+                },
+            };
+            Ok::<_, Error>(
+                lody_app_service::read(&Allow, &src, super::super::CAPS, 1, &req)?
+                    .result
+                    .page,
+            )
+        };
+
+        // Short row is not cached; delivered truncated row points to (rev=10, idx=1).
+        let page = deliver(
+            vec![short_entry.clone(), long_entry.clone()],
+            10,
+            MESSAGE_BYTES,
+        )?;
+        assert_eq!(page.items.len(), 2);
+        let short_ver = page.items[0].version;
+        assert_eq!(
+            cursors.lock().seek_loro_body(session_id, "s1", short_ver),
+            Err(Error::Stale)
+        );
+        let (rev, idx, req) = seek_loro_body_request(&cursors.lock(), session_id, "l1", long_ver)?;
+        assert_eq!(
+            (rev, idx, req.start, req.end, req.limit),
+            (10, 1, Some(1), Some(2), 1)
+        );
+        assert_eq!(req.expected_room_tx_id, Some(10));
+
+        // Single-row extraction returns remainder and rejects drift/bounds/version mismatches.
+        let one = NextLoroHistoryWindow {
+            len: 2,
+            start: 1,
+            end: 2,
+            room_tx_id: 10,
+            rows: vec![long_entry.clone()],
+            truncated: false,
+        };
+        let (tail_text, more) =
+            extract_loro_body_chunk(&one, 10, 1, "l1", long_preview_len, long_ver)?;
+        assert!(!more);
+        assert_eq!(tail_text.len() + long_preview_len as usize, long_text.len());
+        assert_eq!(
+            extract_loro_body_chunk(&one, 11, 1, "l1", 0, long_ver),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            extract_loro_body_chunk(&one, 10, 1, "other", 0, long_ver),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            extract_loro_body_chunk(&one, 10, 1, "l1", 0, Revision(long_ver.0.wrapping_add(1))),
+            Err(Error::Stale)
+        );
+        let oob = NextLoroHistoryWindow {
+            len: 1,
+            ..one.clone()
+        };
+        assert_eq!(
+            extract_loro_body_chunk(&oob, 10, 1, "l1", 0, long_ver),
+            Err(Error::Stale)
+        );
+
+        // Duplicate `(id, version)` at the same revision poisons lookup.
+        deliver(
+            vec![long_entry.clone(), long_entry.clone()],
+            10,
+            MESSAGE_BYTES,
+        )?;
+        assert_eq!(
+            cursors.lock().seek_loro_body(session_id, "l1", long_ver),
+            Err(Error::Stale)
+        );
+
+        // Stale older revision cannot overwrite; newer revision restores unique entry.
+        deliver(vec![long_entry.clone()], 9, MESSAGE_BYTES)?;
+        assert_eq!(
+            cursors.lock().seek_loro_body(session_id, "l1", long_ver),
+            Err(Error::Stale)
+        );
+        deliver(vec![long_entry.clone()], 11, MESSAGE_BYTES)?;
+        assert_eq!(
+            cursors.lock().seek_loro_body(session_id, "l1", long_ver),
+            Ok((11, 0))
+        );
+
+        // Cross-page duplicate at same revision poisons again.
+        cursors
+            .lock()
+            .upsert_loro_body(session_id, "l1".to_owned(), long_ver, 11, Some(3));
+        assert_eq!(
+            cursors.lock().seek_loro_body(session_id, "l1", long_ver),
+            Err(Error::Stale)
+        );
+
+        // Bounded eviction at 256 entries and `clear()` drops all hints.
+        for i in 0..=MAX_LORO_BODY_HINTS {
+            cursors.lock().upsert_loro_body(
+                session_id,
+                format!("cap-{i}"),
+                Revision(1),
+                12,
+                Some(i as u64),
+            );
+        }
+        assert_eq!(cursors.lock().loro_bodies.len(), MAX_LORO_BODY_HINTS);
+        assert_eq!(
+            cursors
+                .lock()
+                .seek_loro_body(session_id, "cap-0", Revision(1)),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            cursors.lock().seek_loro_body(
+                session_id,
+                &format!("cap-{MAX_LORO_BODY_HINTS}"),
+                Revision(1)
+            ),
+            Ok((12, MAX_LORO_BODY_HINTS as u64))
+        );
+        cursors.lock().clear();
+        assert!(cursors.lock().loro_bodies.is_empty());
+
+        // Missing/unknown history backend fails closed with Unauthorized (never falls back).
+        let empty = serde_json::Map::new();
+        assert_eq!(history_backend(&empty), Err(Error::Unauthorized));
+        Ok(())
     }
 }

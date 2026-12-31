@@ -28,6 +28,7 @@ import {
 } from '../../../e2e/node_modules/@playwright/test'
 import { verifyAgentSettings } from './next-agents'
 import { verifyAttachments } from './next-attachments'
+import { verifyNextPendingCreate } from './next-pending-create'
 import { verifyNewSessionDraft } from './next-composer'
 import { verifyNextProvider } from './next-provider'
 import { exerciseDrafts } from './next-drafts'
@@ -38,6 +39,7 @@ import { verifyNextDaily } from './next-daily'
 import { verifyNextRelations } from './next-relations'
 import { verifyNextAutomation } from './next-automation'
 import { verifyNextBots } from './next-bots'
+import { verifyNextSessionTarget } from './next-session-target'
 import { verifyNextProjectFilter, verifyNextSearchArrowDown } from './next-project-filter'
 import { verifyNextWorkflow } from './next-workflow'
 import { verifyNextAssets } from './next-assets'
@@ -910,6 +912,13 @@ async function runDesktop(
       await expect(first.getByTestId('next-message')).toHaveCount(2)
       await verifyNextQuotes(first)
       await verifyAttachments(first, tmpRoot)
+      await verifyNextPendingCreate(
+        first,
+        app,
+        dataDir,
+        workspaceId,
+        readSeedField(seedResult.stdout, 'projectId')
+      )
       await sampleMemory('first-conversation', [['win-0', first]])
       await first.screenshot({ path: test.info().outputPath('created.png') })
       await saveMeasurements()
@@ -1437,6 +1446,18 @@ async function runDesktop(
             timeout: 15000
           })
           .toEqual(nonPinnedOrder)
+      }
+      await expectBadge(app!, ACTIVE_SESSION_COUNT, 2)
+      await sessionActions(restarted).click()
+      await restarted.getByTestId('next-session-mark-read').click()
+      for (const page of [restarted, restartedSecond]) {
+        await expect(sessionRow(page)).toHaveAttribute('data-unread', 'false', { timeout: 15000 })
+      }
+      await expectBadge(app!, ACTIVE_SESSION_COUNT - 1, 2)
+      await sessionActions(restarted).click()
+      await restarted.getByTestId('next-session-mark-unread').click()
+      for (const page of [restarted, restartedSecond]) {
+        await expect(sessionRow(page)).toHaveAttribute('data-unread', 'true', { timeout: 15000 })
       }
       await expectBadge(app!, ACTIVE_SESSION_COUNT, 2)
       await sessionActions(restarted).click()
@@ -2249,6 +2270,7 @@ async function runDesktop(
     await verifyAgentSettings(first, second)
     await verifyRealRevocationAndManualReconnect(first, second, dataDir, workspaceId)
     await verifyNextSearchArrowDown(first)
+    await verifyNextSessionTarget(first, app, workspaceId)
     await saveMeasurements()
     expect(pageErrors).toEqual([])
     expect(reactErrors).toEqual([])

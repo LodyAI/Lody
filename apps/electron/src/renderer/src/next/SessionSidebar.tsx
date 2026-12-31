@@ -37,6 +37,7 @@ interface SessionSidebarProps {
   listError: string | null
   onRetryList: () => void
   selectedSessionId: string | null
+  selectedSessionReadOnly?: boolean
   onCreated: (sessionId: string) => void
   onManaged: (sessionId: string) => void
   onSearchChange: (value: string) => void
@@ -67,6 +68,7 @@ export function SessionSidebar({
   listError,
   onRetryList,
   selectedSessionId,
+  selectedSessionReadOnly = false,
   onCreated,
   onManaged,
   onSearchChange,
@@ -163,6 +165,12 @@ export function SessionSidebar({
   const hasPrev = Boolean(listPage?.after)
   const hasNext = Boolean(listPage?.before)
   const showFooter = hasPrev || hasNext
+  const selectedRowReadOnly =
+    selectedSessionReadOnly ||
+    Boolean(
+      selectedSessionId &&
+      orderedRows.some((row) => row.id === selectedSessionId && asSessionDetail(row)?.readOnly)
+    )
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented) return
@@ -420,63 +428,77 @@ export function SessionSidebar({
                   : ''
                 const projectText = detail?.projectName?.trim() || ''
                 const edit = edits.get(row.id)
+                const isReadOnly = Boolean(detail?.readOnly)
                 const isOpeningWindow = openingIds.has(row.id)
                 const canOpenWindow = Boolean(
                   client && hasOpenWindowBridge && isValidWindowTarget(client.workspaceId, row.id)
                 )
+                const rowButton = (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    data-testid="next-session"
+                    data-session-id={row.id}
+                    data-pinned={Boolean(detail?.isPinned)}
+                    data-unread={Boolean(detail?.unread)}
+                    data-readonly={isReadOnly ? 'true' : undefined}
+                    className="nx-session-item nx-focusable"
+                    onClick={() => onSelectSession(row.id)}
+                  >
+                    <div className="nx-session-top">
+                      <span
+                        className="nx-status-dot"
+                        data-tone={statusTone(detail?.status)}
+                        aria-hidden="true"
+                      />
+                      <span className="nx-session-title">{title}</span>
+                      {isReadOnly ? (
+                        <span className="nx-session-time" data-testid="next-session-readonly-badge">
+                          {copy.send === '发送' ? '只读' : 'Read-only'}
+                        </span>
+                      ) : null}
+                      {detail?.isPinned ? (
+                        <svg
+                          width="12"
+                          height="12"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.3"
+                          viewBox="0 0 16 16"
+                          className="nx-pin-icon"
+                          aria-hidden="true"
+                        >
+                          <path
+                            d="M7 2h7v7l-1.5-1.5-3 3v2L3.5 6.5h2l3-3L7 2ZM6.5 9.5 2 14"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                      ) : null}
+                      {timeText ? <span className="nx-session-time">{timeText}</span> : null}
+                    </div>
+                    {projectText && group !== 'project' ? (
+                      <div className="nx-session-meta">
+                        <span className="nx-session-project">{projectText}</span>
+                      </div>
+                    ) : null}
+                  </button>
+                )
                 return (
                   <div key={row.id} className="nx-session-row-wrap">
-                    <SessionActions
-                      client={client}
-                      copy={copy}
-                      row={row}
-                      edit={edit}
-                      onAction={(command) => void actions.current?.apply(command)}
-                    >
-                      <button
-                        type="button"
-                        role="option"
-                        aria-selected={isSelected}
-                        data-testid="next-session"
-                        data-session-id={row.id}
-                        data-pinned={Boolean(detail?.isPinned)}
-                        data-unread={Boolean(detail?.unread)}
-                        className="nx-session-item nx-focusable"
-                        onClick={() => onSelectSession(row.id)}
+                    {isReadOnly ? (
+                      rowButton
+                    ) : (
+                      <SessionActions
+                        client={client}
+                        copy={copy}
+                        row={row}
+                        edit={edit}
+                        onAction={(command) => void actions.current?.apply(command)}
                       >
-                        <div className="nx-session-top">
-                          <span
-                            className="nx-status-dot"
-                            data-tone={statusTone(detail?.status)}
-                            aria-hidden="true"
-                          />
-                          <span className="nx-session-title">{title}</span>
-                          {detail?.isPinned ? (
-                            <svg
-                              width="12"
-                              height="12"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth="1.3"
-                              viewBox="0 0 16 16"
-                              className="nx-pin-icon"
-                              aria-hidden="true"
-                            >
-                              <path
-                                d="M7 2h7v7l-1.5-1.5-3 3v2L3.5 6.5h2l3-3L7 2ZM6.5 9.5 2 14"
-                                strokeLinejoin="round"
-                              />
-                            </svg>
-                          ) : null}
-                          {timeText ? <span className="nx-session-time">{timeText}</span> : null}
-                        </div>
-                        {projectText && group !== 'project' ? (
-                          <div className="nx-session-meta">
-                            <span className="nx-session-project">{projectText}</span>
-                          </div>
-                        ) : null}
-                      </button>
-                    </SessionActions>
+                        {rowButton}
+                      </SessionActions>
+                    )}
                     {canOpenWindow ? (
                       <button
                         type="button"
@@ -569,10 +591,10 @@ export function SessionSidebar({
       <WorkspaceTools
         onLocate={onLocate}
         client={client}
-        sessionId={selectedSessionId}
+        sessionId={selectedRowReadOnly ? null : selectedSessionId}
         copy={copy}
         onChange={() => {
-          if (selectedSessionId) managed.current(selectedSessionId)
+          if (selectedSessionId && !selectedRowReadOnly) managed.current(selectedSessionId)
         }}
       />
     </aside>

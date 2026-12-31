@@ -1763,6 +1763,7 @@ mod mobile_next {
             active_turn_id: None,
             is_pinned: true,
             unread: false,
+            read_only: false,
             failed_user_msg_id: None,
         });
         for at in [
@@ -2090,8 +2091,24 @@ mod mobile_next {
             active_turn_id: None,
             is_pinned: false,
             unread: true,
+            read_only: false,
             failed_user_msg_id: Some("err-secret".into()),
         });
+        let mut preview = rows.clone();
+        if let Some(wire::RowDetail::Session { read_only, .. }) = &mut preview.items[1].detail {
+            *read_only = true;
+        }
+        let other = MobileNextClient::new(SCOPE, CAPS);
+        let call = other.watch(frame(&watch())).unwrap();
+        let readonly = through_ffi(
+            other
+                .receive(call.id, reply(call.id, SCOPE, preview, true))
+                .unwrap(),
+        );
+        assert_eq!(
+            readonly.items[1].detail,
+            Some(MobileNextDetail::Unavailable)
+        );
         let delivered = through_ffi(
             client
                 .receive(valid.id, reply(valid.id, SCOPE, rows, true))

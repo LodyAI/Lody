@@ -18,6 +18,7 @@ export interface SessionRowDetail {
   unread?: boolean
   failedUserMsgId?: string | null
   activeTurnId?: string | null
+  readOnly?: boolean
 }
 
 export interface MessageRowDetail {
@@ -31,6 +32,23 @@ export function asSessionDetail(row: Row): SessionRowDetail | null {
   const detail = row.detail
   if (!detail || detail.kind !== 'session') return null
   return detail
+}
+
+export function isReadOnlySession(row: Row | null | undefined): boolean {
+  const detail = row ? asSessionDetail(row) : null
+  return detail?.readOnly === true
+}
+
+/** True only when the target session matches the selection, its header is confirmed as a session, and it is not read-only. */
+export function canMutateSession(
+  selectedSessionId: string | null,
+  sessionHeader: Row | null | undefined,
+  targetSessionId: string | null = selectedSessionId
+): boolean {
+  if (!targetSessionId || selectedSessionId !== targetSessionId) return false
+  if (!sessionHeader || sessionHeader.id !== targetSessionId) return false
+  const detail = asSessionDetail(sessionHeader)
+  return Boolean(detail && detail.readOnly !== true)
 }
 
 export function asMessageDetail(row: Row): MessageRowDetail | null {

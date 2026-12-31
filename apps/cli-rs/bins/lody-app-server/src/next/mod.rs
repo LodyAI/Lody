@@ -407,16 +407,31 @@ impl Host {
         self.session_header(id).map(|(_, m)| m)
     }
 
+    fn session_header_with(
+        &self,
+        id: &SessionId,
+        allow: fn(&str, &serde_json::Map<String, Value>, &str, &str) -> bool,
+    ) -> Result<(u64, serde_json::Map<String, Value>), Error> {
+        let (revision, meta) = self.meta.session(&id.0).map_err(port)?;
+        let meta = meta.ok_or(Error::Unauthorized)?;
+        if !allow(&id.0, &meta, &self.owner.user.0, &self.owner.machine.0) {
+            return Err(Error::Unauthorized);
+        }
+        Ok((revision, meta))
+    }
+
     fn session_header(
         &self,
         id: &SessionId,
     ) -> Result<(u64, serde_json::Map<String, Value>), Error> {
-        let (revision, meta) = self.meta.session(&id.0).map_err(port)?;
-        let meta = meta.ok_or(Error::Unauthorized)?;
-        if !list::visible(&id.0, &meta, &self.owner.user.0, &self.owner.machine.0) {
-            return Err(Error::Unauthorized);
-        }
-        Ok((revision, meta))
+        self.session_header_with(id, list::visible)
+    }
+
+    fn view_session_header(
+        &self,
+        id: &SessionId,
+    ) -> Result<(u64, serde_json::Map<String, Value>), Error> {
+        self.session_header_with(id, list::visible_history)
     }
 
     fn target(&self, sid: SessionId) -> Target {
@@ -687,11 +702,9 @@ impl Host {
             Action::Body => {
                 let req: Chunk = data(payload)?;
                 self.verify().await?;
-                let row = self
-                    .turn(&req.session_id, &req.id)
-                    .await?
-                    .ok_or(Error::Stale)?;
-                let (text, more) = message::body_chunk(&row, &req.id, req.offset, req.version)?;
+                let (text, more) = self
+                    .read_body_chunk(&req.session_id, &req.id, req.offset, req.version)
+                    .await?;
                 wire(json!({"text":text,"more":more}))
             }
             Action::Cloud | Action::Attach | Action::Close => Err(Error::InvalidRequest),
@@ -718,7 +731,7 @@ impl Authority for Host {
                 workspace_id,
                 session_id,
                 ..
-            } if workspace_id == &self.owner.ws => match self.session(session_id) {
+            } if workspace_id == &self.owner.ws => match self.view_session_header(session_id) {
                 Ok(_) => Access::Allowed(self.scope),
                 Err(Error::Busy | Error::Unconfirmed) => Access::Unconfirmed,
                 Err(_) => Access::Denied,

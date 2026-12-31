@@ -164,10 +164,15 @@ pub(super) fn manual_mark_read_patch(
 }
 
 /// Computes the automatic `seenTail` `markRead` patch strictly from a valid
-/// `unreadMessageAt` (falling back to `lastMessageAt` only when omitted, and
-/// only when bounded by the verified Roost tail message's `timestamp`).
-/// Never uses system clock fallback, never writes on explicit `null` or malformed
-/// timestamps, and never clears `lastSeenFailedUserMsgId`.
+/// `unreadMessageAt` (falling back to `lastMessageAt` only when omitted).
+///
+/// Any new `lastReadAt` write must be bounded by the verified Roost tail
+/// message timestamp (`tail_ts_ms`); missing/invalid tail timestamps or any
+/// newer `unreadMessageAt`/`lastMessageAt` watermark ahead of `tail_ts_ms`
+/// fails closed with `Error::Stale` (leaving read acknowledgement to manual
+/// `markRead`). Cases with no write intent (explicit `null`/malformed/missing
+/// unread target, or `lastReadAt` already `>= target` / malformed) stay no-ops.
+/// Never uses system clock fallback and never clears `lastSeenFailedUserMsgId`.
 pub(super) fn seen_tail_read_patch(
     meta: &Map<String, Value>,
     tail_ts_ms: Option<u64>,
@@ -177,30 +182,30 @@ pub(super) fn seen_tail_read_patch(
     }
     let target = match meta.get("unreadMessageAt") {
         Some(val) => strict_positive_ms(val),
-        None => {
-            let Some(last_msg_ms) = meta.get("lastMessageAt").and_then(strict_positive_ms) else {
-                return Ok(Map::new());
-            };
-            let Some(tail_ms) = tail_ts_ms else {
-                return Err(Error::Stale);
-            };
-            if last_msg_ms > tail_ms {
-                return Err(Error::Stale);
-            }
-            Some(last_msg_ms)
-        }
+        None => meta.get("lastMessageAt").and_then(strict_positive_ms),
     };
     let Some(target) = target else {
         return Ok(Map::new());
     };
-    let mut patch = Map::new();
     let should_write = match meta.get("lastReadAt") {
         None | Some(Value::Null) => true,
         Some(val) => strict_nonneg_ms(val).is_some_and(|cur| cur < target),
     };
-    if should_write {
-        patch.insert("lastReadAt".to_owned(), Value::from(target));
+    if !should_write {
+        return Ok(Map::new());
     }
+    // Fail closed when writing a new `lastReadAt`: the verified Roost tail must
+    // carry a trusted timestamp that covers both the target and `lastMessageAt`.
+    let Some(tail_ms) = tail_ts_ms else {
+        return Err(Error::Stale);
+    };
+    if target > tail_ms
+        || time_ceil_u64(meta, "lastMessageAt").is_some_and(|last_msg_ms| last_msg_ms > tail_ms)
+    {
+        return Err(Error::Stale);
+    }
+    let mut patch = Map::new();
+    patch.insert("lastReadAt".to_owned(), Value::from(target));
     Ok(patch)
 }
 
@@ -1092,8 +1097,9 @@ mod tests {
             );
         }
 
-        // Valid explicit unreadMessageAt writes lastReadAt even without tail timestamp
-        // and NEVER clears lastSeenFailedUserMsgId.
+        // Valid explicit unreadMessageAt writes lastReadAt only when bounded by a trusted
+        // tail timestamp (and with no newer lastMessageAt watermark), and NEVER clears
+        // lastSeenFailedUserMsgId. Missing tail timestamp or newer watermark rejects as Stale.
         let unread_with_fail = meta_obj(json!({
             "lastReadAt": 100,
             "unreadMessageAt": 200,
@@ -1101,7 +1107,33 @@ mod tests {
             "lastHandledUserMsgId": "err-1"
         }));
         assert_eq!(
-            seen_tail_read_patch(&unread_with_fail, None).expect("valid patch"),
+            seen_tail_read_patch(&unread_with_fail, Some(200)).expect("bounded explicit unread"),
+            meta_obj(json!({ "lastReadAt": 200 }))
+        );
+        assert_eq!(
+            seen_tail_read_patch(&unread_with_fail, Some(250)).expect("unread behind tail"),
+            meta_obj(json!({ "lastReadAt": 200 }))
+        );
+        assert_eq!(
+            seen_tail_read_patch(&unread_with_fail, None),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            seen_tail_read_patch(&unread_with_fail, Some(199)),
+            Err(Error::Stale)
+        );
+        let concurrent_last_msg = meta_obj(json!({
+            "lastReadAt": 100,
+            "unreadMessageAt": 200,
+            "lastMessageAt": 200.5
+        }));
+        assert_eq!(
+            seen_tail_read_patch(&concurrent_last_msg, Some(200)),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            seen_tail_read_patch(&concurrent_last_msg, Some(201))
+                .expect("tail covers lastMessageAt"),
             meta_obj(json!({ "lastReadAt": 200 }))
         );
 
@@ -1241,16 +1273,18 @@ mod tests {
             assert_eq!(seen_tail_read_patch(&meta, Some(200)), Err(Error::Stale));
         }
 
-        // Auto-read ignores snoozedUntil and never moves lastReadAt backwards.
+        // Auto-read ignores snoozedUntil (still bounded by tail_ts_ms) and never moves
+        // lastReadAt backwards (no write intent stays a no-op even without tail_ts_ms).
         let snoozed = meta_obj(json!({
             "lastReadAt": 100,
             "unreadMessageAt": 200,
             "snoozedUntil": 300
         }));
         assert_eq!(
-            seen_tail_read_patch(&snoozed, None).expect("ignores snooze"),
+            seen_tail_read_patch(&snoozed, Some(200)).expect("ignores snooze"),
             meta_obj(json!({ "lastReadAt": 200 }))
         );
+        assert_eq!(seen_tail_read_patch(&snoozed, None), Err(Error::Stale));
         let newer_read = meta_obj(json!({ "lastReadAt": 250, "unreadMessageAt": 200 }));
         assert!(
             seen_tail_read_patch(&newer_read, None)

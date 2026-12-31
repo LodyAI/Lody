@@ -4,13 +4,13 @@ import {
   classifyNextNewError,
   composerApi,
   composerDraftsEqual,
-  getPendingCreate,
+  isCanonicalUuidV4,
   isStaleComposerError,
   isValidComposerId,
   isValidComposerTitle,
   mergeLoadedComposerDraft,
+  parsePendingCreateResult,
   resolvePendingCreate,
-  setPendingCreate,
   shouldConsumeDraftOnCreate
 } from './composer-api.ts'
 
@@ -117,12 +117,110 @@ void test('freezes nextNew UUID across unconfirmed retries and blocks implicit i
   assert.equal(classifyNextNewError(new Error('timeout')), 'unconfirmed')
   assert.equal(classifyNextNewError(new Error('invalidRequest')), 'rejected')
   assert.equal(classifyNextNewError(new Error('unauthorized')), 'rejected')
+})
 
-  const clientA = {}
-  const clientB = {}
-  setPendingCreate(clientA, unconfirmed)
-  assert.deepEqual(getPendingCreate(clientA), unconfirmed)
-  assert.equal(getPendingCreate(clientB), null)
-  setPendingCreate(clientA, null)
-  assert.equal(getPendingCreate(clientA), null)
+void test('composerApi pendingCreate, reserveCreate, and forgetCreate isolate scopes, enforce UUIDv4, and validate responses', async () => {
+  const calls = []
+  const base = {
+    sessionId: '00000000-0000-4000-8000-0000000000aa',
+    title: 'New chat',
+    agentConfigId: 'agent-1',
+    projectId: 'proj-1'
+  }
+  const makeScopedStore = () => {
+    let stored = null
+    return composerApi(async (action, data) => {
+      calls.push({ action, data })
+      if (data.op === 'pendingCreate') return { attempt: stored ? { ...stored } : null }
+      if (data.op === 'reserveCreate') {
+        stored = { ...data.attempt }
+        return { attempt: { ...stored } }
+      }
+      if (data.op === 'forgetCreate') {
+        if (stored && stored.sessionId === data.sessionId) stored = null
+        return { attempt: stored ? { ...stored } : null }
+      }
+      throw new Error(`unexpected op: ${data.op}`)
+    })
+  }
+  const api = makeScopedStore()
+  const otherApi = makeScopedStore()
+
+  assert.deepEqual(await api.pendingCreate(), { attempt: null })
+  // Extra caller fields (such as `unconfirmed`) must be stripped before IPC.
+  assert.deepEqual(await api.reserveCreate({ ...base, unconfirmed: true, extra: 'drop-me' }), {
+    attempt: base
+  })
+  assert.deepEqual(await api.pendingCreate(), { attempt: base })
+  assert.deepEqual(await otherApi.pendingCreate(), { attempt: null })
+  assert.deepEqual(await api.forgetCreate(base.sessionId), { attempt: null })
+  assert.deepEqual(await api.pendingCreate(), { attempt: null })
+
+  assert.deepEqual(calls.slice(0, 2), [
+    { action: 'nextComposer', data: { op: 'pendingCreate' } },
+    { action: 'nextComposer', data: { op: 'reserveCreate', attempt: base } }
+  ])
+  assert.deepEqual(Object.keys(calls[1].data.attempt).sort(), [
+    'agentConfigId',
+    'projectId',
+    'sessionId',
+    'title'
+  ])
+
+  // Input validation rejects non-UUIDv4 sessionIds and empty/untrimmed/control titles before IPC.
+  const countBefore = calls.length
+  const badUuids = [
+    '',
+    'sess-1',
+    ` ${base.sessionId} `,
+    base.sessionId.toUpperCase(),
+    '00000000-0000-0000-8000-0000000000aa',
+    '00000000-0000-1000-8000-0000000000aa',
+    '00000000-0000-4000-0000-0000000000aa',
+    '00000000-0000-4000-c000-0000000000aa'
+  ]
+  for (const sessionId of badUuids) {
+    assert.equal(isCanonicalUuidV4(sessionId), false)
+    await assert.rejects(() => api.reserveCreate({ ...base, sessionId }), /invalidRequest/)
+    await assert.rejects(() => api.forgetCreate(sessionId), /invalidRequest/)
+  }
+  await assert.rejects(() => api.reserveCreate({ ...base, title: '' }), /invalidRequest/)
+  await assert.rejects(() => api.reserveCreate({ ...base, title: ' trimmed ' }), /invalidRequest/)
+  await assert.rejects(() => api.reserveCreate({ ...base, title: 'bad\ntitle' }), /invalidRequest/)
+  assert.equal(calls.length, countBefore)
+
+  // reserveCreate fails closed when server echoes null or a different attempt.
+  const nullReserve = composerApi(async () => ({ attempt: null }))
+  await assert.rejects(() => nullReserve.reserveCreate(base), /invalidResponse/)
+  const mismatchedReserve = composerApi(async () => ({
+    attempt: { ...base, sessionId: '00000000-0000-4000-8000-0000000000bb' }
+  }))
+  await assert.rejects(() => mismatchedReserve.reserveCreate(base), /invalidResponse/)
+
+  // forgetCreate surfaces a different remaining pending attempt as-is without masking it.
+  const other = { ...base, sessionId: '00000000-0000-4000-8000-0000000000cc' }
+  const keptOther = composerApi(async () => ({ attempt: other }))
+  assert.deepEqual(await keptOther.forgetCreate(base.sessionId), { attempt: other })
+
+  // Response validator rejects unknown keys, missing fields, bad prototypes, non-UUIDv4, and invalid values.
+  for (const bad of [
+    null,
+    [],
+    {},
+    { attempt: null, extra: true },
+    { attempt: undefined },
+    { attempt: { ...base, extra: true } },
+    { attempt: { ...base, [Symbol('s')]: 1 } },
+    { attempt: { sessionId: base.sessionId, title: base.title, projectId: base.projectId } },
+    { attempt: { ...base, sessionId: base.sessionId.toUpperCase() } },
+    { attempt: { ...base, sessionId: '00000000-0000-1000-8000-0000000000aa' } },
+    { attempt: { ...base, title: '' } },
+    { attempt: { ...base, title: ' pad ' } },
+    { attempt: { ...base, title: 'x'.repeat(65) } },
+    { attempt: { ...base, agentConfigId: '' } },
+    { attempt: { ...base, projectId: 'bad\nid' } },
+    { attempt: Object.assign(new Date(), base) }
+  ]) {
+    assert.throws(() => parsePendingCreateResult(bad), /invalidResponse/)
+  }
 })

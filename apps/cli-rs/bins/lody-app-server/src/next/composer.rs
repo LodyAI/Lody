@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::path::Path;
 
 const STORE_LABEL: &str = "next-composer";
+const CREATE_STORE_LABEL: &str = "next-create";
 const STORE_VERSION: u32 = 1;
 const STORE_VERSION_DIR: &str = "v1";
 const MAX_TITLE_CHARS: usize = 64;
@@ -95,6 +96,38 @@ struct ComposerSnapshot {
     draft: Option<ComposerDraft>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PendingCreateAttempt {
+    pub session_id: String,
+    pub title: String,
+    pub agent_config_id: String,
+    pub project_id: String,
+}
+
+impl PendingCreateAttempt {
+    fn validate(&self) -> Result<(), Error> {
+        if !is_canonical_uuid_v4(&self.session_id)
+            || self.title.is_empty()
+            || self.title.trim() != self.title
+            || self.title.len() > MAX_TITLE_BYTES
+            || self.title.chars().count() > MAX_TITLE_CHARS
+            || local_file::has_ctl_chars(&self.title)
+            || !local_file::is_valid_id(&self.agent_config_id)
+            || !local_file::is_valid_id(&self.project_id)
+        {
+            return Err(Error::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingCreateResponse {
+    attempt: Option<PendingCreateAttempt>,
+}
+
 #[derive(Deserialize)]
 #[serde(
     tag = "op",
@@ -111,6 +144,19 @@ enum ComposerAction {
     Clear {
         expected_revision: u64,
     },
+    PendingCreate,
+    ReserveCreate {
+        attempt: PendingCreateAttempt,
+    },
+    ForgetCreate {
+        session_id: String,
+    },
+}
+
+enum CreateAction {
+    Pending,
+    Reserve(PendingCreateAttempt),
+    Forget(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +192,19 @@ struct StoredRecord {
     draft: Option<ComposerDraft>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredCreateRecord {
+    version: u32,
+    scope: StoredScope,
+    attempt: PendingCreateAttempt,
+}
+
+fn is_canonical_uuid_v4(raw: &str) -> bool {
+    uuid::Uuid::parse_str(raw)
+        .is_ok_and(|id| id.get_version() == Some(uuid::Version::Random) && id.to_string() == raw)
+}
+
 impl Host {
     fn composer_scope(&self) -> Result<ComposerScope, Error> {
         ComposerScope::new(
@@ -155,17 +214,30 @@ impl Host {
         )
     }
 
-    /// Handles `nextComposer` (`op`: `load` | `save` | `clear`) with revision CAS.
+    /// Handles `nextComposer` (`load`/`save`/`clear` and `pendingCreate`/`reserveCreate`/`forgetCreate`).
     pub(super) async fn composer(&self, data: Value) -> Result<Value, Error> {
         let action: ComposerAction = parse(data)?;
         self.verify().await?;
         let scope = self.composer_scope()?;
         let data_dir = self.server.data_dir.clone();
-        let snapshot = tokio::task::spawn_blocking(move || execute(&data_dir, &scope, action))
-            .await
-            .map_err(|_| Error::Unconfirmed)??;
+        let value = tokio::task::spawn_blocking(move || match action {
+            ComposerAction::Load | ComposerAction::Save { .. } | ComposerAction::Clear { .. } => {
+                execute(&data_dir, &scope, action).and_then(wire)
+            }
+            ComposerAction::PendingCreate => {
+                execute_create(&data_dir, &scope, CreateAction::Pending).and_then(wire)
+            }
+            ComposerAction::ReserveCreate { attempt } => {
+                execute_create(&data_dir, &scope, CreateAction::Reserve(attempt)).and_then(wire)
+            }
+            ComposerAction::ForgetCreate { session_id } => {
+                execute_create(&data_dir, &scope, CreateAction::Forget(session_id)).and_then(wire)
+            }
+        })
+        .await
+        .map_err(|_| Error::Unconfirmed)??;
         self.verify().await?;
-        wire(snapshot)
+        Ok(value)
     }
 }
 
@@ -181,6 +253,9 @@ fn execute(
     let current = load_record(&root_dir, &digest, scope)?;
 
     match action {
+        ComposerAction::PendingCreate
+        | ComposerAction::ReserveCreate { .. }
+        | ComposerAction::ForgetCreate { .. } => Err(Error::InvalidRequest),
         ComposerAction::Load => Ok(current),
         ComposerAction::Save {
             expected_revision,
@@ -264,6 +339,100 @@ fn save_record(
         draft: draft.clone(),
     };
     local_file::write_json(root_dir, digest, &record, MAX_FILE_BYTES, STORE_LABEL)
+}
+
+fn execute_create(
+    data_dir: &Path,
+    scope: &ComposerScope,
+    action: CreateAction,
+) -> Result<PendingCreateResponse, Error> {
+    let digest = scope.digest_hex()?;
+    let root_dir = data_dir.join(CREATE_STORE_LABEL).join(STORE_VERSION_DIR);
+    let lock = local_file::path_lock(&local_file::json_path(&root_dir, &digest));
+    let _guard = lock.lock();
+    let current = load_create_record(&root_dir, &digest, scope)?;
+
+    match action {
+        CreateAction::Pending => Ok(PendingCreateResponse { attempt: current }),
+        CreateAction::Reserve(attempt) => {
+            attempt.validate()?;
+            if let Some(existing) = current {
+                if existing == attempt {
+                    return Ok(PendingCreateResponse {
+                        attempt: Some(existing),
+                    });
+                }
+                return Err(Error::Stale);
+            }
+            let record = StoredCreateRecord {
+                version: STORE_VERSION,
+                scope: StoredScope::from_scope(scope),
+                attempt: attempt.clone(),
+            };
+            local_file::write_json(
+                &root_dir,
+                &digest,
+                &record,
+                MAX_FILE_BYTES,
+                CREATE_STORE_LABEL,
+            )?;
+            Ok(PendingCreateResponse {
+                attempt: Some(attempt),
+            })
+        }
+        CreateAction::Forget(session_id) => {
+            if !is_canonical_uuid_v4(&session_id) {
+                return Err(Error::InvalidRequest);
+            }
+            let Some(existing) = current else {
+                return Ok(PendingCreateResponse { attempt: None });
+            };
+            if existing.session_id != session_id {
+                return Ok(PendingCreateResponse {
+                    attempt: Some(existing),
+                });
+            }
+            remove_create_file(&root_dir, &digest)?;
+            Ok(PendingCreateResponse { attempt: None })
+        }
+    }
+}
+
+fn load_create_record(
+    root_dir: &Path,
+    digest: &str,
+    scope: &ComposerScope,
+) -> Result<Option<PendingCreateAttempt>, Error> {
+    let Some(record): Option<StoredCreateRecord> =
+        local_file::read_json(root_dir, digest, MAX_FILE_BYTES, CREATE_STORE_LABEL)?
+    else {
+        return Ok(None);
+    };
+    if record.version != STORE_VERSION {
+        return Err(Error::Unconfirmed);
+    }
+    if !record.scope.matches(scope) {
+        return Err(Error::Unauthorized);
+    }
+    record.attempt.validate().map_err(|_| Error::Unconfirmed)?;
+    Ok(Some(record.attempt))
+}
+
+fn remove_create_file(root_dir: &Path, digest: &str) -> Result<(), Error> {
+    let path = local_file::json_path(root_dir, digest);
+    local_file::reject_symlink_if_present(&path)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                let dir = std::fs::File::open(root_dir).map_err(|_| Error::Unconfirmed)?;
+                dir.sync_all().map_err(|_| Error::Unconfirmed)?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(Error::Unconfirmed),
+    }
 }
 
 #[cfg(test)]
@@ -437,6 +606,159 @@ mod tests {
             std::os::unix::fs::symlink(&target, &path).expect("symlink");
             assert_eq!(
                 execute(dir.path(), &a, ComposerAction::Load),
+                Err(Error::Unauthorized)
+            );
+        }
+    }
+
+    fn attempt(id: u128, title: &str, project_id: &str, agent_id: &str) -> PendingCreateAttempt {
+        PendingCreateAttempt {
+            session_id: uuid::Builder::from_random_bytes(id.to_be_bytes())
+                .into_uuid()
+                .to_string(),
+            title: title.to_owned(),
+            agent_config_id: agent_id.to_owned(),
+            project_id: project_id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn pending_create_persists_across_restart_conflicts_and_forgets_by_id() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let a = scope("local:alice", "lw_alpha", "m_1");
+        let b = scope("local:bob", "lw_alpha", "m_1");
+
+        let empty = execute_create(dir.path(), &a, CreateAction::Pending).expect("empty pending");
+        assert_eq!(empty.attempt, None);
+        assert!(
+            !dir.path().join(CREATE_STORE_LABEL).exists(),
+            "pendingCreate must not create dir"
+        );
+
+        let a1 = attempt(1, "New chat", "proj-1", "agent-1");
+        assert_eq!(
+            execute_create(dir.path(), &a, CreateAction::Reserve(a1.clone()))
+                .expect("reserve")
+                .attempt
+                .as_ref(),
+            Some(&a1)
+        );
+        // Same ID + identical payload is idempotent; different payload or ID is Stale.
+        assert_eq!(
+            execute_create(dir.path(), &a, CreateAction::Reserve(a1.clone()))
+                .expect("idempotent reserve")
+                .attempt
+                .as_ref(),
+            Some(&a1)
+        );
+        let mut altered = a1.clone();
+        altered.title = "Changed".to_owned();
+        assert_eq!(
+            execute_create(dir.path(), &a, CreateAction::Reserve(altered)),
+            Err(Error::Stale)
+        );
+        let a2 = attempt(2, "New chat", "proj-1", "agent-1");
+        assert_eq!(
+            execute_create(dir.path(), &a, CreateAction::Reserve(a2.clone())),
+            Err(Error::Stale)
+        );
+
+        // Simulated restart and cross-owner isolation.
+        assert_eq!(
+            execute_create(dir.path(), &a, CreateAction::Pending)
+                .expect("reopen pending")
+                .attempt
+                .as_ref(),
+            Some(&a1)
+        );
+        assert_eq!(
+            execute_create(dir.path(), &b, CreateAction::Pending)
+                .expect("bob pending")
+                .attempt,
+            None
+        );
+
+        // Forget with mismatched ID leaves existing intact; matching ID removes it; missing is idempotent.
+        assert_eq!(
+            execute_create(dir.path(), &a, CreateAction::Forget(a2.session_id.clone()),)
+                .expect("mismatch forget")
+                .attempt
+                .as_ref(),
+            Some(&a1)
+        );
+        assert_eq!(
+            execute_create(dir.path(), &a, CreateAction::Forget(a1.session_id.clone()),)
+                .expect("forget")
+                .attempt,
+            None
+        );
+        assert_eq!(
+            execute_create(dir.path(), &a, CreateAction::Forget(a1.session_id.clone()),)
+                .expect("idempotent forget")
+                .attempt,
+            None
+        );
+        assert_eq!(
+            execute_create(dir.path(), &a, CreateAction::Pending)
+                .expect("post-forget pending")
+                .attempt,
+            None
+        );
+    }
+
+    #[test]
+    fn pending_create_rejects_invalid_inputs_corruption_and_symlinks() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let a = scope("local:alice", "lw_alpha", "m_1");
+
+        let mut bad_uuid = attempt(3, "Title", "proj-1", "agent-1");
+        bad_uuid.session_id = uuid::Uuid::from_u128(3).to_string(); // version 0, not v4
+        assert_eq!(
+            execute_create(dir.path(), &a, CreateAction::Reserve(bad_uuid)),
+            Err(Error::InvalidRequest)
+        );
+        assert_eq!(
+            execute_create(
+                dir.path(),
+                &a,
+                CreateAction::Reserve(attempt(4, " padded ", "p", "a"))
+            ),
+            Err(Error::InvalidRequest)
+        );
+        assert_eq!(
+            execute_create(
+                dir.path(),
+                &a,
+                CreateAction::Reserve(attempt(5, "", "p", "a"))
+            ),
+            Err(Error::InvalidRequest)
+        );
+        assert_eq!(
+            execute_create(
+                dir.path(),
+                &a,
+                CreateAction::Forget("not-a-uuid".to_owned())
+            ),
+            Err(Error::InvalidRequest)
+        );
+
+        let root = dir.path().join(CREATE_STORE_LABEL).join(STORE_VERSION_DIR);
+        fs::create_dir_all(&root).expect("mkdir");
+        let path = local_file::json_path(&root, &a.digest_hex().expect("digest"));
+        fs::write(&path, b"{bad").expect("write corrupt");
+        assert_eq!(
+            execute_create(dir.path(), &a, CreateAction::Pending),
+            Err(Error::Unconfirmed)
+        );
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&path).expect("rm corrupt");
+            let target = dir.path().join("outside-create.json");
+            fs::write(&target, b"{}").expect("write outside");
+            std::os::unix::fs::symlink(&target, &path).expect("symlink");
+            assert_eq!(
+                execute_create(dir.path(), &a, CreateAction::Pending),
                 Err(Error::Unauthorized)
             );
         }

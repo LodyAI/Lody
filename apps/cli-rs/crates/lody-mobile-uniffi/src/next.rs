@@ -194,8 +194,12 @@ impl From<RowDetail> for MobileNextDetail {
     fn from(detail: RowDetail) -> Self {
         match detail {
             RowDetail::Unavailable {} => Self::Unavailable,
-            // Mobile does not expose workspace badge rows through Next views.
-            RowDetail::Badge { .. } => Self::Unavailable,
+            // The existing native row has no read-only flag. Keep such rows
+            // unavailable rather than presenting an editable conversation.
+            RowDetail::Badge { .. }
+            | RowDetail::Session {
+                read_only: true, ..
+            } => Self::Unavailable,
             RowDetail::Session {
                 machine_id,
                 project_id,

@@ -31,6 +31,26 @@ export interface ComposerClearRequest {
 export type ComposerRequest = ComposerLoadRequest | ComposerSaveRequest | ComposerClearRequest
 export type ComposerResult = ComposerSnapshot
 
+export type ReservedCreateAttempt = CreateSessionInput & { sessionId: string }
+
+export interface ComposerPendingCreateRequest {
+  op: 'pendingCreate'
+}
+
+export interface ComposerReserveCreateRequest {
+  op: 'reserveCreate'
+  attempt: ReservedCreateAttempt
+}
+
+export interface ComposerForgetCreateRequest {
+  op: 'forgetCreate'
+  sessionId: string
+}
+
+export interface ComposerPendingCreateResult {
+  attempt: ReservedCreateAttempt | null
+}
+
 export type ComposerApi = ReturnType<typeof composerApi>
 
 export function composerApi(call: <T>(action: string, data: unknown) => Promise<T>) {
@@ -47,7 +67,35 @@ export function composerApi(call: <T>(action: string, data: unknown) => Promise<
         op: 'clear',
         expectedRevision
       } satisfies ComposerClearRequest),
-    request: (req: ComposerRequest) => call<ComposerSnapshot>('nextComposer', req)
+    request: (req: ComposerRequest) => call<ComposerSnapshot>('nextComposer', req),
+    pendingCreate: async (): Promise<ComposerPendingCreateResult> => {
+      const res = await call<unknown>('nextComposer', {
+        op: 'pendingCreate'
+      } satisfies ComposerPendingCreateRequest)
+      return parsePendingCreateResult(res)
+    },
+    reserveCreate: async (attempt: ReservedCreateAttempt): Promise<ComposerPendingCreateResult> => {
+      const payload = serializeReservedCreateAttempt(attempt)
+      const res = await call<unknown>('nextComposer', {
+        op: 'reserveCreate',
+        attempt: payload
+      } satisfies ComposerReserveCreateRequest)
+      const parsed = parsePendingCreateResult(res)
+      if (!parsed.attempt || !reservedCreateAttemptsEqual(parsed.attempt, payload)) {
+        throw new Error('invalidResponse')
+      }
+      return parsed
+    },
+    forgetCreate: async (sessionId: string): Promise<ComposerPendingCreateResult> => {
+      if (typeof sessionId !== 'string' || !isCanonicalUuidV4(sessionId)) {
+        throw new Error('invalidRequest')
+      }
+      const res = await call<unknown>('nextComposer', {
+        op: 'forgetCreate',
+        sessionId
+      } satisfies ComposerForgetCreateRequest)
+      return parsePendingCreateResult(res)
+    }
   }
 }
 
@@ -184,6 +232,76 @@ export function createSessionInputsEqual(a: CreateSessionInput, b: CreateSession
   return a.title === b.title && a.projectId === b.projectId && a.agentConfigId === b.agentConfigId
 }
 
+export function reservedCreateAttemptsEqual(
+  a: ReservedCreateAttempt,
+  b: ReservedCreateAttempt
+): boolean {
+  return a.sessionId === b.sessionId && createSessionInputsEqual(a, b)
+}
+
+const CANONICAL_UUID_V4_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+const RESERVED_CREATE_KEYS = ['sessionId', 'title', 'agentConfigId', 'projectId'] as const
+
+export function isCanonicalUuidV4(raw: string): boolean {
+  return CANONICAL_UUID_V4_PATTERN.test(raw)
+}
+
+function isPlainObject(raw: unknown): raw is Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  const proto = Object.getPrototypeOf(raw)
+  return proto === Object.prototype || proto === null
+}
+
+function readReservedCreateAttempt(
+  raw: unknown,
+  strictKeys: boolean,
+  errorCode: 'invalidRequest' | 'invalidResponse'
+): ReservedCreateAttempt {
+  const validObject = strictKeys
+    ? isPlainObject(raw) && Reflect.ownKeys(raw).length === RESERVED_CREATE_KEYS.length
+    : Boolean(raw && typeof raw === 'object' && !Array.isArray(raw))
+  if (
+    !validObject ||
+    RESERVED_CREATE_KEYS.some((key) => !Object.prototype.hasOwnProperty.call(raw, key))
+  ) {
+    throw new Error(errorCode)
+  }
+  const { sessionId, title, agentConfigId, projectId } = raw as Record<string, unknown>
+  if (
+    typeof sessionId !== 'string' ||
+    !isCanonicalUuidV4(sessionId) ||
+    typeof title !== 'string' ||
+    title.length === 0 ||
+    title.trim() !== title ||
+    !isValidComposerTitle(title) ||
+    typeof agentConfigId !== 'string' ||
+    !isValidComposerId(agentConfigId) ||
+    typeof projectId !== 'string' ||
+    !isValidComposerId(projectId)
+  ) {
+    throw new Error(errorCode)
+  }
+  // Explicitly pick only the 4 protocol fields so extras (e.g. `unconfirmed`) never cross IPC.
+  return { sessionId, title, agentConfigId, projectId }
+}
+
+function serializeReservedCreateAttempt(attempt: ReservedCreateAttempt): ReservedCreateAttempt {
+  return readReservedCreateAttempt(attempt, false, 'invalidRequest')
+}
+
+export function parsePendingCreateResult(raw: unknown): ComposerPendingCreateResult {
+  if (
+    !isPlainObject(raw) ||
+    Reflect.ownKeys(raw).length !== 1 ||
+    !Object.prototype.hasOwnProperty.call(raw, 'attempt')
+  ) {
+    throw new Error('invalidResponse')
+  }
+  if (raw.attempt === null) return { attempt: null }
+  return { attempt: readReservedCreateAttempt(raw.attempt, true, 'invalidResponse') }
+}
+
 /**
  * Freezes a pre-generated UUIDv4 sessionId before calling `nextNew`.
  * - No pending attempt: mints a fresh attempt via `makeId()`.
@@ -223,18 +341,4 @@ export function classifyNextNewError(err: unknown): 'rejected' | 'unconfirmed' {
     return 'rejected'
   }
   return 'unconfirmed'
-}
-
-const pendingCreateByClient = new WeakMap<object, PendingCreateAttempt>()
-
-export function getPendingCreate(client: object): PendingCreateAttempt | null {
-  return pendingCreateByClient.get(client) ?? null
-}
-
-export function setPendingCreate(client: object, attempt: PendingCreateAttempt | null): void {
-  if (attempt) {
-    pendingCreateByClient.set(client, attempt)
-  } else {
-    pendingCreateByClient.delete(client)
-  }
 }

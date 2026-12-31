@@ -414,6 +414,8 @@ pub enum RowDetail {
         unread: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failed_user_msg_id: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        read_only: bool,
     },
     Message {
         role: String,
@@ -1362,6 +1364,7 @@ mod tests {
                 is_pinned: false,
                 unread: false,
                 failed_user_msg_id: None,
+                read_only: false,
             }
         );
 
@@ -1370,6 +1373,7 @@ mod tests {
         assert!(legacy_json.get("isPinned").is_none());
         assert!(legacy_json.get("unread").is_none());
         assert!(legacy_json.get("failedUserMsgId").is_none());
+        assert!(legacy_json.get("readOnly").is_none());
 
         let flagged = RowDetail::Session {
             machine_id: "m-1".to_string(),
@@ -1383,6 +1387,7 @@ mod tests {
             is_pinned: true,
             unread: true,
             failed_user_msg_id: Some("err-1".to_string()),
+            read_only: true,
         };
         let encoded_flagged = encode(&flagged, MESSAGE_BYTES).unwrap();
         let flagged_json: serde_json::Value = serde_json::from_slice(&encoded_flagged).unwrap();
@@ -1392,6 +1397,7 @@ mod tests {
             flagged_json.get("failedUserMsgId"),
             Some(&serde_json::json!("err-1"))
         );
+        assert_eq!(flagged_json.get("readOnly"), Some(&serde_json::json!(true)));
         assert_eq!(
             decode::<RowDetail>(&encoded_flagged, MESSAGE_BYTES).unwrap(),
             flagged
@@ -1401,6 +1407,8 @@ mod tests {
             br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false,"isPinned":"yes"}"#.as_slice(),
             br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false,"unread":1}"#.as_slice(),
             br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false,"is_pinned":true}"#.as_slice(),
+            br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false,"readOnly":"yes"}"#.as_slice(),
+            br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false,"read_only":true}"#.as_slice(),
         ] {
             assert_eq!(
                 decode::<RowDetail>(raw, MESSAGE_BYTES),

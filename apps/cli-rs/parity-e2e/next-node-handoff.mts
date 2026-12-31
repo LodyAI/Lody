@@ -200,6 +200,10 @@ async function runNextPhase(
     projectName: string;
     sessionId: string;
     nodeTexts: string[];
+    loroSessionId: string;
+    loroTexts: string[];
+    longSessionId: string;
+    longTurns: StoredTurn[];
   }
 ): Promise<{ inputId: string; prompt: string; reply: string }> {
   const token = randomBytes(32).toString('hex');
@@ -291,15 +295,25 @@ async function runNextPhase(
     assert.equal(access.machineId, expected.machineId);
     assert.equal(access.userId, expected.userId);
 
-    const readPage = async (id: number, query: Json) =>
+    const readPage = async (id: number, query: Json, at: unknown = 'tail', rows = 20) =>
       invokeNext<{
         result: {
           page: {
             items: Array<{
               id: string;
+              version: number;
               body: string;
-              detail?: { kind?: string; projectId?: string | null; projectName?: string | null };
+              detail?: {
+                role?: string;
+                truncated?: boolean;
+                kind?: string;
+                projectId?: string | null;
+                projectName?: string | null;
+                readOnly?: boolean;
+              };
             }>;
+            before: string | null;
+            after: string | null;
           };
         };
       }>('nextCall', {
@@ -307,7 +321,7 @@ async function runNextPhase(
         data: {
           id,
           method: 'view/read',
-          params: { query, window: { at: 'tail', rows: 20, bytes: 65_536 } },
+          params: { query, window: { at, rows, bytes: 65_536 } },
         },
       });
 
@@ -336,6 +350,126 @@ async function runNextPhase(
       initialHistory.result.page.items.map((row) => row.body),
       expected.nodeTexts
     );
+
+    // Verify explicit legacy `historyBackend=loro` row is visible read-only, pages cleanly, and rejects writes.
+    currentStage = 'phase2-loro-preview';
+    const loroRow = sessionsPage.result.page.items.find((row) => row.id === expected.loroSessionId);
+    assert.ok(loroRow, 'legacy loro session must appear in Next first-screen list');
+    assert.equal(loroRow.detail?.kind, 'session');
+    assert.equal(loroRow.detail?.readOnly, true);
+    assert.equal(loroRow.detail?.projectId, expected.projectId);
+    const loroQuery: Json = {
+      kind: 'history',
+      workspaceId: access.workspaceId,
+      sessionId: expected.loroSessionId,
+      projection: 'messages',
+    };
+    const loroTail = (await readPage(20, loroQuery, 'tail', 2)).result.page;
+    assert.deepEqual(
+      loroTail.items.map((row) => row.body),
+      expected.loroTexts.slice(2, 4)
+    );
+    assert.ok(typeof loroTail.before === 'string' && loroTail.before.length > 0);
+    const loroOlder = (await readPage(21, loroQuery, { before: loroTail.before }, 2)).result.page;
+    assert.deepEqual(
+      loroOlder.items.map((row) => row.body),
+      expected.loroTexts.slice(0, 2)
+    );
+    assert.ok(typeof loroOlder.after === 'string' && loroOlder.after.length > 0);
+    assert.equal(new Set([...loroOlder.items, ...loroTail.items].map((row) => row.id)).size, 4);
+    const loroForward = (await readPage(22, loroQuery, { after: loroOlder.after }, 2)).result.page;
+    assert.deepEqual(
+      loroForward.items.map((row) => row.body),
+      expected.loroTexts.slice(2, 4)
+    );
+    const loroWatchId = 23;
+    const loroWatch = await invokeNext<{ result: { page: { items: Array<{ body: string }> } } }>(
+      'nextCall',
+      {
+        workspaceId: access.workspaceId,
+        data: {
+          id: loroWatchId,
+          method: 'view/watch',
+          params: {
+            query: loroQuery,
+            window: { at: 'tail', rows: 2, bytes: 65_536 },
+            push: { frames: 1, bytes: 65_536 },
+          },
+        },
+      }
+    );
+    assert.deepEqual(
+      loroWatch.result.page.items.map((row) => row.body),
+      expected.loroTexts.slice(2, 4)
+    );
+    await invokeNext('nextReady', { workspaceId: access.workspaceId, watchId: loroWatchId });
+    await invokeNext('nextClose', { workspaceId: access.workspaceId, watchId: loroWatchId });
+    await assert.rejects(
+      invokeNext('nextCall', {
+        workspaceId: access.workspaceId,
+        data: {
+          id: 24,
+          method: 'input/submit',
+          params: {
+            target: {
+              workspaceId: access.workspaceId,
+              sessionId: expected.loroSessionId,
+              machineId: access.machineId,
+            },
+            inputId: randomUUID(),
+            text: `blocked loro write ${randomUUID().slice(0, 8)}`,
+            mode: 'send',
+          },
+        },
+      }),
+      { message: 'unauthorized' },
+      'input/submit on read-only legacy loro session must be rejected'
+    );
+    assert.deepEqual(
+      (await readPage(25, loroQuery, 'tail', 2)).result.page.items.map((row) => row.body),
+      expected.loroTexts.slice(2, 4)
+    );
+
+    // Resolve both sides of another real Loro conversation by their delivered row and byte offset.
+    currentStage = 'phase2-loro-long';
+    const longQuery = { ...loroQuery, sessionId: expected.longSessionId };
+    const tail = (await readPage(30, longQuery, 'tail', 1)).result.page;
+    assert.ok(tail.before);
+    const older = (await readPage(31, longQuery, { before: tail.before }, 1)).result.page;
+    for (const [index, page] of [older, tail].entries()) {
+      const original = expected.longTurns[index]!;
+      const full = plainText(original);
+      assert.equal(page.items.length, 1);
+      const row = page.items[0]!;
+      assert.equal(row.id, original.id);
+      assert.equal(row.detail?.role, original.role);
+      assert.equal(row.detail?.truncated, true);
+      assert.ok(row.body.length > 0 && row.body.length < full.length && full.startsWith(row.body));
+      const body = (offset: number, version = row.version, sessionId = expected.longSessionId) =>
+        invokeNext<{ text: string; more: boolean }>('nextBody', {
+          workspaceId: access.workspaceId,
+          data: { sessionId, id: row.id, version, offset },
+        });
+      const offset = Buffer.byteLength(row.body);
+      await assert.rejects(body(offset, (row.version + 1) >>> 0), { message: 'stale' });
+      await assert.rejects(body(offset, row.version, expected.loroSessionId), { message: 'stale' });
+      const compass = row.body.indexOf('🧭');
+      assert.ok(compass >= 0);
+      await assert.rejects(body(Buffer.byteLength(row.body.slice(0, compass)) + 1), {
+        message: 'invalidRequest',
+      });
+      let text = row.body;
+      // The escaped fixture exceeds two 32 KiB chunks. Follow the host's actual boundaries.
+      for (let part = 0; part < 4; part++) {
+        const chunk = await body(Buffer.byteLength(text));
+        assert.ok(chunk.text.length > 0);
+        text += chunk.text;
+        assert.ok(full.startsWith(text));
+        assert.equal(chunk.more, text.length < full.length);
+        if (!chunk.more) break;
+      }
+      assert.equal(text, full);
+    }
 
     // Submit a real turn through Next against the Node-registered mock-parity-v2 AgentConfig.
     currentStage = 'phase2-next-submit';
@@ -446,6 +580,10 @@ export async function runNextNodeHandoffCheck(): Promise<Record<string, unknown>
       projectMeta: Record<string, unknown>;
       sessionId: string;
       nodeTurns: StoredTurn[];
+      loroSessionId: string;
+      loroTurns: StoredTurn[];
+      longSessionId: string;
+      longTurns: StoredTurn[];
       machineIdBefore: string;
     };
     let agentId: string;
@@ -467,6 +605,27 @@ export async function runNextNodeHandoffCheck(): Promise<Record<string, unknown>
         assert.equal(metaBefore.id, sessionId);
         assert.equal(metaBefore.agentConfigId, ws.agentId);
         assert.equal(metaBefore.historyBackend, 'roost');
+        const loroSessionId = await chat(ws, 'loro', 'legacy loro turn 1');
+        await continueChat(ws, 'loro', loroSessionId, 'legacy loro turn 2');
+        const loroTurns = await waitFor(async () => {
+          const rows = await waitSettled(node1, loroSessionId);
+          return rows.length === 4 ? rows : undefined;
+        });
+        const loroMetaBefore = await waitIdle(node1, loroSessionId, loroTurns[2]!.id);
+        assert.equal(loroMetaBefore.historyBackend, 'loro');
+
+        currentStage = 'phase1-loro-long';
+        const longPrompt = `long loro ${'字"🧭\\'.repeat(6400)} END`;
+        const longSessionId = await chat(ws, 'loro', longPrompt);
+        const longTurns = await waitSettled(node1, longSessionId);
+        assert.equal(longTurns.length, 2);
+        assert.equal(plainText(longTurns[0]!), longPrompt);
+        assert.equal(longTurns[1]!.userTurnId, longTurns[0]!.id);
+        assert.ok(plainText(longTurns[1]!).includes(longPrompt));
+        assert.equal(
+          (await waitIdle(node1, longSessionId, longTurns[0]!.id)).historyBackend,
+          'loro'
+        );
         const machineIdBefore = await readFile(join(dataDir, 'machine-id'), 'utf8');
         assert.ok(machineIdBefore.trim().length > 0, 'machine-id anchor must exist');
         const projectMeta = { type: 'local', id: ws.projectId, name: 'repo', path: ws.repoDir };
@@ -480,6 +639,10 @@ export async function runNextNodeHandoffCheck(): Promise<Record<string, unknown>
           projectMeta,
           sessionId,
           nodeTurns,
+          loroSessionId,
+          loroTurns,
+          longSessionId,
+          longTurns,
           machineIdBefore,
         };
         agentId = ws.agentId;
@@ -507,6 +670,10 @@ export async function runNextNodeHandoffCheck(): Promise<Record<string, unknown>
       projectName: String(expected.projectMeta.name),
       sessionId: expected.sessionId,
       nodeTexts: expected.nodeTurns.map(plainText),
+      loroSessionId: expected.loroSessionId,
+      loroTexts: expected.loroTurns.map(plainText),
+      longSessionId: expected.longSessionId,
+      longTurns: expected.longTurns,
     });
     assert.equal(
       await readFile(join(dataDir, 'machine-id'), 'utf8'),
@@ -558,6 +725,19 @@ export async function runNextNodeHandoffCheck(): Promise<Record<string, unknown>
       assert.equal(new Set(afterNext.map((row) => row.id)).size, afterNext.length);
       assert.equal(afterNext[3]!.userTurnId, afterNext[2]!.id);
 
+      const loroMetaAfter = await readMetaSnapshot(node2, expected.loroSessionId);
+      assert.equal(loroMetaAfter.historyBackend, 'loro');
+      assert.equal(loroMetaAfter.latestUserMsgId, expected.loroTurns[2]!.id);
+      assert.equal(loroMetaAfter.status?.type, 'idle');
+      assert.deepEqual(loroMetaAfter.project, expected.projectMeta);
+      assert.deepEqual(await waitSettled(node2, expected.loroSessionId), expected.loroTurns);
+
+      currentStage = 'phase3-loro-long';
+      const longMeta = await readMetaSnapshot(node2, expected.longSessionId);
+      assert.equal(longMeta.historyBackend, 'loro');
+      assert.equal(longMeta.latestUserMsgId, expected.longTurns[0]!.id);
+      assert.deepEqual(await waitSettled(node2, expected.longSessionId), expected.longTurns);
+
       currentStage = 'phase3-node-followup';
       const dp = await node2.connectDataPlane();
       try {
@@ -599,6 +779,8 @@ export async function runNextNodeHandoffCheck(): Promise<Record<string, unknown>
       nodeCreatedProjectAndSession: true,
       lockCollisionRejected: true,
       nextReadNodeProjectAndTurnOk: true,
+      loroPreviewReadOnlyRejectedOk: true,
+      loroLongBodiesAndReopenOk: true,
       nodeReopenReadbackAndFollowupOk: true,
     };
   } finally {

@@ -11,6 +11,12 @@ import {
 import { readDesktopLoginCallback } from './services/desktop-login'
 import { focusMainWindow } from './window'
 import { describeDeepLinkForAuthDebug, describeUrlForAuthDebug, logAuthDebug } from './auth-debug'
+import {
+  getDeepLinkMode,
+  nextSessionTargetKey,
+  prepareDeepLinkDispatch,
+  sendPreparedDeepLink
+} from './next-session-target'
 
 let lastHandledDeepLink: string | null = null
 let lastHandledAt = 0
@@ -32,12 +38,12 @@ function readLoginCallback(url: string): string | null {
   )
 }
 
-function shouldSkipDuplicateDeepLink(url: string): boolean {
+function shouldSkipDuplicateDeepLink(key: string): boolean {
   const now = Date.now()
-  if (lastHandledDeepLink === url && now - lastHandledAt < 5000) {
+  if (lastHandledDeepLink === key && now - lastHandledAt < 5000) {
     return true
   }
-  lastHandledDeepLink = url
+  lastHandledDeepLink = key
   lastHandledAt = now
   return false
 }
@@ -91,15 +97,23 @@ export function handleDeepLink(url: string): void {
     if (window && !window.isDestroyed()) focusMainWindow(window)
     return
   }
-  if (shouldSkipDuplicateDeepLink(parsedDeepLink)) {
+  const mode = getDeepLinkMode()
+  const prepared = prepareDeepLinkDispatch(parsedDeepLink, mode)
+  if (prepared.kind === 'ignored') {
+    logAuthDebug('handleDeepLink ignored non-session deep link in Next mode')
+    return
+  }
+  const dedupeKey =
+    prepared.kind === 'next' ? nextSessionTargetKey(prepared.target) : parsedDeepLink
+  if (shouldSkipDuplicateDeepLink(dedupeKey)) {
     logAuthDebug('handleDeepLink skipped duplicate deep link', {
-      deepLink: describeDeepLinkForAuthDebug(parsedDeepLink)
+      deepLink: mode.next ? 'next_session_target' : describeDeepLinkForAuthDebug(parsedDeepLink)
     })
     return
   }
 
   logAuthDebug('handleDeepLink accepted deep link', {
-    deepLink: describeDeepLinkForAuthDebug(parsedDeepLink)
+    deepLink: mode.next ? 'next_session_target' : describeDeepLinkForAuthDebug(parsedDeepLink)
   })
   setPendingDeepLink(parsedDeepLink)
 
@@ -130,10 +144,11 @@ export function handleDeepLink(url: string): void {
     return
   }
 
-  logAuthDebug('handleDeepLink sending deep link to renderer', {
-    deepLink: describeDeepLinkForAuthDebug(parsedDeepLink),
+  const outcome = sendPreparedDeepLink(contents, prepared)
+  logAuthDebug('handleDeepLink dispatched deep link to renderer', {
+    outcome,
+    deepLink: mode.next ? 'next_session_target' : describeDeepLinkForAuthDebug(parsedDeepLink),
     currentUrl: describeUrlForAuthDebug(currentUrl)
   })
-  contents.send('app.deepLink', parsedDeepLink)
   setPendingDeepLink(null)
 }

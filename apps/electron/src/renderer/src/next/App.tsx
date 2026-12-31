@@ -21,6 +21,7 @@ import {
   errorMessage,
   flattenHistoryPages,
   isAcceptedReceipt,
+  canMutateSession,
   utf8ByteLength,
   type SessionGroup,
   type SessionSort
@@ -29,6 +30,7 @@ import { detectLocale, getCopy } from './i18n'
 import { SessionSidebar } from './SessionSidebar'
 import { useDraft } from './useDraft'
 import { useWindowBadge } from './useWindowBadge'
+import { subscribeSessionTarget } from './session-target'
 import { shouldAutoReconnect, type DisconnectReason } from './connection-status'
 import { subscribeWindowVisibility } from './window-visibility'
 import {
@@ -113,6 +115,7 @@ export function App() {
   const clientRef = useRef<Client | null>(null)
   const mountedRef = useRef(true)
   const listUnsubRef = useRef<(() => void) | null>(null)
+  const headerUnsubRef = useRef<(() => void) | null>(null)
   const historyUnsubRef = useRef<(() => void) | null>(null)
   const listEpochRef = useRef(0)
   const historyPageEpochRef = useRef(0)
@@ -149,6 +152,10 @@ export function App() {
 
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null)
   const [sessionHeader, setSessionHeader] = useState<Row | null>(null)
+  const sessionHeaderRef = useRef<Row | null>(null)
+  sessionHeaderRef.current = sessionHeader
+  // Bumped only by explicit user selection, never by cold-start default selection.
+  const userSelectEpochRef = useRef(0)
   const [historyPages, setHistoryPages] = useState<Page[]>([])
   historyPagesRef.current = historyPages
   const [historyDetached, setHistoryDetached] = useState(false)
@@ -206,6 +213,23 @@ export function App() {
     [listPage]
   )
   const selectedSession = sessionHeader?.id === selectedSessionId ? sessionHeader : null
+  const canMutateSelected = canMutateSession(selectedSessionId, sessionHeader)
+  const canMutate = useCallback(
+    (sid: string | null) =>
+      canMutateSession(historySessionRef.current, sessionHeaderRef.current, sid),
+    []
+  )
+  const canReadBody = useCallback((sid: string | null) => {
+    const header = sessionHeaderRef.current
+    return Boolean(
+      sid &&
+      historySessionRef.current === sid &&
+      header &&
+      header.id === sid &&
+      header.detail?.kind === 'session'
+    )
+  }, [])
+  const selectedSessionToolsBlocked = Boolean(selectedSessionId && !canMutateSelected)
 
   const activeDraft = selectedSessionId ? (draftsBySession[selectedSessionId] ?? '') : ''
   const activeQuotes = selectedSessionId ? (quotesBySession[selectedSessionId] ?? []) : []
@@ -227,7 +251,7 @@ export function App() {
     : null
   const { error: draftError, clearSent } = useDraft({
     client: clientRef.current,
-    sessionId: selectedSession?.id ?? null,
+    sessionId: canMutateSelected ? selectedSession!.id : null,
     pending: activePending?.phase === 'sending' || activePending?.phase === 'unknown',
     value: activeDraft,
     setValue(sid, body) {
@@ -284,6 +308,12 @@ export function App() {
     if (unsub) unsub()
   }, [])
 
+  const stopHeaderWatch = useCallback(() => {
+    const unsub = headerUnsubRef.current
+    headerUnsubRef.current = null
+    if (unsub) unsub()
+  }, [])
+
   const stopHistoryWatch = useCallback(() => {
     const unsub = historyUnsubRef.current
     historyUnsubRef.current = null
@@ -294,12 +324,33 @@ export function App() {
   // session is off screen, filtered out, or in a separate deep-linked window.
   useEffect(() => {
     const client = clientRef.current
-    if (!client || connectionState !== 'connected' || !selectedSessionId) return
-    return client.watch(
+    if (!client || connectionState !== 'connected' || !selectedSessionId) {
+      stopHeaderWatch()
+      return
+    }
+    stopHeaderWatch()
+    let active = true
+    let unsub: (() => void) | undefined
+    const stop = () => {
+      if (!active) return
+      active = false
+      if (headerUnsubRef.current === stop) headerUnsubRef.current = null
+      unsub?.()
+    }
+    headerUnsubRef.current = stop
+    const isCurrent = () => active && mountedRef.current && clientRef.current === client
+    unsub = client.watch(
       { kind: 'session', workspaceId: client.workspaceId, sessionId: selectedSessionId },
       1,
-      (page) => setSessionHeader(page.items[0] ?? null),
+      (page) => {
+        if (!isCurrent()) return
+        const next = page.items[0] ?? null
+        sessionHeaderRef.current = next
+        setSessionHeader(next)
+      },
       (error) => {
+        if (!isCurrent()) return
+        stop()
         // A terminal header failure ends its lease. Drop the selection
         // so clicking the same row can open a fresh pair of observations.
         historyPageEpochRef.current += 1
@@ -314,13 +365,16 @@ export function App() {
         stopHistoryWatch()
         clearExpandedBodies()
         setSelectedSessionId(null)
+        sessionHeaderRef.current = null
         setSessionHeader(null)
         historyPagesRef.current = []
         setHistoryPages([])
         setHistoryError(errorMessage(error))
       }
     )
-  }, [clearExpandedBodies, connectionState, selectedSessionId, stopHistoryWatch])
+    if (!active) unsub?.()
+    return stop
+  }, [clearExpandedBodies, connectionState, selectedSessionId, stopHeaderWatch, stopHistoryWatch])
 
   // Each window owns one SDK transport across its bridge reconnects.
   useEffect(() => {
@@ -338,6 +392,7 @@ export function App() {
       historyPageEpochRef.current += 1
       bodyEpochRef.current += 1
       stopListWatch()
+      stopHeaderWatch()
       stopHistoryWatch()
       autoReadRef.current?.dispose()
       autoReadRef.current = null
@@ -348,6 +403,8 @@ export function App() {
       setListDetached(false)
       setHistoryDetached(false)
       setListPage(null)
+      historySessionRef.current = null
+      sessionHeaderRef.current = null
       setSessionHeader(null)
       historyPagesRef.current = []
       setHistoryPages([])
@@ -540,7 +597,11 @@ export function App() {
           failureAckBySessionRef.current = {}
           terminateGenRef.current += 1
           terminatePromptRef.current = null
-          setSelectedSessionId(windowSession(nextClient.workspaceId))
+          const nextSelectedId = windowSession(nextClient.workspaceId)
+          historySessionRef.current = nextSelectedId
+          sessionHeaderRef.current = null
+          setSelectedSessionId(nextSelectedId)
+          setSessionHeader(null)
           setProjectFilter(null)
           setDraftsBySession({})
           setQuotesBySession({})
@@ -591,6 +652,7 @@ export function App() {
       historyPageEpochRef.current += 1
       bodyEpochRef.current += 1
       stopListWatch()
+      stopHeaderWatch()
       stopHistoryWatch()
       if (activeClient) {
         if (clientRef.current === activeClient) clientRef.current = null
@@ -603,6 +665,7 @@ export function App() {
     copy.disconnected,
     copy.send,
     copy.sendUnknown,
+    stopHeaderWatch,
     stopHistoryWatch,
     stopListWatch
   ])
@@ -648,6 +711,10 @@ export function App() {
   useEffect(() => {
     const activeClient = clientRef.current
     if (!activeClient || connectionState !== 'connected' || !selectedSessionId) return
+    if (!canMutateSelected) {
+      setCurrentAutoReadTail(activeClient, selectedSessionId, null)
+      return
+    }
     if (autoReadClientRef.current !== activeClient) {
       autoReadRef.current?.dispose()
       autoReadClientRef.current = activeClient
@@ -709,6 +776,7 @@ export function App() {
     historyError,
     historyLoading,
     historyPages,
+    canMutateSelected,
     selectedSession,
     selectedSessionId,
     tailVisibleTick,
@@ -840,14 +908,32 @@ export function App() {
       stopHistoryWatch()
       return
     }
-    if (historyDetached) return
+    if (historyDetached) {
+      stopHistoryWatch()
+      return
+    }
 
     historySessionRef.current = selectedSessionId
     stopHistoryWatch()
+    let active = true
+    let unsub: (() => void) | undefined
+    const stop = () => {
+      if (!active) return
+      active = false
+      if (historyUnsubRef.current === stop) historyUnsubRef.current = null
+      unsub?.()
+    }
+    historyUnsubRef.current = stop
+    const isCurrent = () =>
+      active &&
+      mountedRef.current &&
+      clientRef.current === client &&
+      historySessionRef.current === selectedSessionId
     historyLoadingRef.current = true
     setHistoryLoading(true)
     setHistoryError(null)
     const done = (err: Error | null) => {
+      if (!isCurrent()) return
       historyLoadingRef.current = false
       setHistoryLoading(false)
       setHistoryError(err?.message ?? null)
@@ -861,10 +947,11 @@ export function App() {
         setHistoryDetached(true)
       }
     }
-    historyUnsubRef.current = client.watch(
+    unsub = client.watch(
       historyQuery,
       HISTORY_PAGE_ROWS,
       (page) => {
+        if (!isCurrent()) return
         done(null)
         const nextPages = [page]
         historyPagesRef.current = nextPages
@@ -874,7 +961,8 @@ export function App() {
       },
       done
     )
-    return stopHistoryWatch
+    if (!active) unsub?.()
+    return stop
   }, [
     connectionState,
     historyDetached,
@@ -891,6 +979,7 @@ export function App() {
 
   const selectSession = useCallback(
     (sessionId: string) => {
+      userSelectEpochRef.current += 1
       if (sessionId === selectedSessionId) return
       clearAutoReadSuppression(clientRef.current, sessionId)
       autoReadCursorRef.current = null
@@ -898,11 +987,13 @@ export function App() {
       tailVisibleRef.current = null
       historyPageEpochRef.current += 1
       historySessionRef.current = sessionId
+      stopHeaderWatch()
       stopHistoryWatch()
       clearExpandedBodies()
       historyLoadingRef.current = false
       const matched = orderedSessionRows.find((row) => row.id === sessionId) ?? null
       setSelectedSessionId(sessionId)
+      sessionHeaderRef.current = matched
       setSessionHeader(matched)
       historyPagesRef.current = []
       setHistoryPages([])
@@ -914,8 +1005,77 @@ export function App() {
       setJumpTarget(null)
       setStopping(false)
     },
-    [clearExpandedBodies, orderedSessionRows, selectedSessionId, stopHistoryWatch]
+    [clearExpandedBodies, orderedSessionRows, selectedSessionId, stopHeaderWatch, stopHistoryWatch]
   )
+
+  const selectSessionRef = useRef(selectSession)
+  selectSessionRef.current = selectSession
+
+  // Accept deep-link targets only after authorized local handshake, verifying each
+  // session with a bounded point read (1 in-flight, at most 1 latest queued) before selecting.
+  useEffect(() => {
+    const client = clientRef.current
+    if (
+      connectionState !== 'connected' ||
+      !client ||
+      !workspaceId ||
+      client.workspaceId !== workspaceId
+    ) {
+      return
+    }
+    let disposed = false
+    let inFlight = false
+    let queued: { sessionId: string; userEpoch: number } | null = null
+
+    const drain = async () => {
+      if (inFlight || disposed) return
+      const next = queued
+      if (!next) return
+      queued = null
+      if (userSelectEpochRef.current !== next.userEpoch) return
+      inFlight = true
+      try {
+        const page = await client.read(
+          { kind: 'session', workspaceId, sessionId: next.sessionId },
+          'tail',
+          1
+        )
+        if (
+          disposed ||
+          !mountedRef.current ||
+          clientRef.current !== client ||
+          queued !== null ||
+          userSelectEpochRef.current !== next.userEpoch
+        ) {
+          return
+        }
+        const row = page.items.length === 1 ? page.items[0] : null
+        if (!row || row.id !== next.sessionId || row.detail?.kind !== 'session') {
+          return
+        }
+        selectSessionRef.current(next.sessionId)
+      } catch {
+        // Unauthorized, missing, stale, or cancelled targets fail closed without replay.
+      } finally {
+        inFlight = false
+        if (!disposed && queued !== null && clientRef.current === client) {
+          void drain()
+        }
+      }
+    }
+
+    const stop = subscribeSessionTarget(workspaceId, (sessionId) => {
+      if (disposed || !mountedRef.current || clientRef.current !== client) return
+      queued = { sessionId, userEpoch: userSelectEpochRef.current }
+      void drain()
+    })
+
+    return () => {
+      disposed = true
+      queued = null
+      stop()
+    }
+  }, [connectionState, workspaceId])
 
   const stepHistory = useCallback(
     async (older: boolean, anchor?: string): Promise<boolean> => {
@@ -1011,7 +1171,7 @@ export function App() {
       }
       const client = clientRef.current
       const sid = selectedSessionId
-      if (!client || !historyQuery || !sid) return false
+      if (!client || !historyQuery || !sid || !canMutate(sid)) return false
 
       const epoch = ++historyPageEpochRef.current
       const current = () =>
@@ -1071,6 +1231,7 @@ export function App() {
       historyQuery,
       pruneExpandedBodies,
       selectedSessionId,
+      canMutate,
       stopHistoryWatch
     ]
   )
@@ -1079,7 +1240,7 @@ export function App() {
     async (row: Row) => {
       const client = clientRef.current
       const sid = selectedSessionId
-      if (!client || !sid) return
+      if (!client || !sid || !canReadBody(sid)) return
 
       const current = expandedBodiesRef.current[row.id]
       const base =
@@ -1108,7 +1269,8 @@ export function App() {
           !mountedRef.current ||
           clientRef.current !== client ||
           bodyEpoch !== bodyEpochRef.current ||
-          historySessionRef.current !== sid
+          historySessionRef.current !== sid ||
+          !canReadBody(sid)
         ) {
           return
         }
@@ -1169,7 +1331,7 @@ export function App() {
         setExpandedBodies(expandedBodiesRef.current)
       }
     },
-    [copy.bodyLoadFailed, selectedSessionId]
+    [copy.bodyLoadFailed, selectedSessionId, canReadBody]
   )
 
   const handleLoadBodyPrevSlice = useCallback(
@@ -1177,7 +1339,15 @@ export function App() {
       const client = clientRef.current
       const sid = selectedSessionId
       const current = expandedBodiesRef.current[row.id]
-      if (!client || !sid || !current || current.version !== row.version || current.loading) return
+      if (
+        !client ||
+        !sid ||
+        !canReadBody(sid) ||
+        !current ||
+        current.version !== row.version ||
+        current.loading
+      )
+        return
       if (current.prevSliceOffsets.length === 0) return
 
       const prevStart = current.prevSliceOffsets[current.prevSliceOffsets.length - 1]
@@ -1212,7 +1382,8 @@ export function App() {
           !mountedRef.current ||
           clientRef.current !== client ||
           bodyEpoch !== bodyEpochRef.current ||
-          historySessionRef.current !== sid
+          historySessionRef.current !== sid ||
+          !canReadBody(sid)
         ) {
           return
         }
@@ -1248,7 +1419,7 @@ export function App() {
         setExpandedBodies(expandedBodiesRef.current)
       }
     },
-    [copy.bodyLoadFailed, selectedSessionId]
+    [copy.bodyLoadFailed, selectedSessionId, canReadBody]
   )
 
   const handleCollapseBody = useCallback((messageId: string) => {
@@ -1283,7 +1454,7 @@ export function App() {
     async (mode: ComposeMode, prepared?: AttachmentSubmitPayload) => {
       const activeClient = clientRef.current
       const sid = selectedSessionId
-      if (!activeClient || !sid) return
+      if (!activeClient || !sid || !canMutate(sid)) return
       const rawDraft = prepared ? prepared.text : (draftsBySession[sid] ?? '')
       const text = rawDraft.trim()
       const attachments = prepared?.attachments
@@ -1431,46 +1602,118 @@ export function App() {
       draftsBySession,
       historyDetached,
       quoteErrorText,
-      selectedSessionId
+      selectedSessionId,
+      canMutate
     ]
   )
 
-  const handleLookupAttachment = useCallback(
-    async (inputId: string) => {
+  const handleCheckStatus = useCallback(
+    async (attachmentInputId?: string) => {
       const activeClient = clientRef.current
       const sid = selectedSessionId
-      if (!activeClient || !sid || !inputId) return
+      if (!activeClient || !sid) return
       const existing = pendingBySessionRef.current[sid]
-      if (existing?.phase === 'sending' || (existing?.inputId === inputId && existing.checking)) {
-        return
-      }
-      const seed: PendingSendState =
-        existing && existing.inputId === inputId
-          ? { ...existing, checking: true }
-          : { inputId, text: '', phase: 'unknown', checking: true }
-      pendingBySessionRef.current = { ...pendingBySessionRef.current, [sid]: seed }
-      setPendingBySession(pendingBySessionRef.current)
-      try {
-        const receipt = await activeClient.lookup(sid, inputId)
-        if (!mountedRef.current || clientRef.current !== activeClient) return
-        if (isAcceptedReceipt(receipt) && pendingBySessionRef.current[sid]?.inputId === inputId) {
+
+      if (attachmentInputId) {
+        // Never overwrite another tracked input (sending/unknown/confirmed/rejected):
+        // perform an isolated lookup, clear only the matching attachment on acceptance,
+        // and surface failures through the existing dismissible per-session banner.
+        if (existing && existing.inputId !== attachmentInputId) {
+          try {
+            const receipt = await activeClient.lookup(sid, attachmentInputId)
+            if (!mountedRef.current || clientRef.current !== activeClient) return
+            if (isAcceptedReceipt(receipt)) {
+              setClearedAttachmentInput({
+                sessionId: sid,
+                inputId: attachmentInputId,
+                token: ++clearedAttachmentTokenRef.current
+              })
+            } else {
+              setQuoteErrorBySession((prev) => ({
+                ...prev,
+                [sid]: receipt === 'rejected' ? copy.sendRejected : copy.sendStillUnknown
+              }))
+            }
+          } catch (err) {
+            if (!mountedRef.current || clientRef.current !== activeClient) return
+            setQuoteErrorBySession((prev) => ({
+              ...prev,
+              [sid]: `${copy.sendStillUnknown} (${errorMessage(err)})`
+            }))
+          }
+          return
+        }
+        if (existing?.phase === 'sending' || existing?.checking) return
+        if (existing?.phase === 'confirmed') {
           setClearedAttachmentInput({
             sessionId: sid,
-            inputId,
+            inputId: attachmentInputId,
             token: ++clearedAttachmentTokenRef.current
           })
+          return
+        }
+      } else if (!existing || existing.phase !== 'unknown' || existing.checking) {
+        return
+      }
+
+      const targetInputId = attachmentInputId ?? existing?.inputId
+      if (!targetInputId) return
+      const matchedText = existing ? existing.text : ''
+      if (!existing) {
+        const seed: PendingSendState = {
+          inputId: targetInputId,
+          text: '',
+          phase: 'unknown',
+          checking: true
+        }
+        pendingBySessionRef.current = { ...pendingBySessionRef.current, [sid]: seed }
+        setPendingBySession(pendingBySessionRef.current)
+      } else {
+        setPendingBySession((prev) => {
+          const current = prev[sid]
+          if (!current || current.inputId !== targetInputId) return prev
+          return { ...prev, [sid]: { ...current, checking: true } }
+        })
+      }
+
+      try {
+        const receipt = await activeClient.lookup(sid, targetInputId)
+        if (!mountedRef.current || clientRef.current !== activeClient) {
+          return
+        }
+        if (
+          isAcceptedReceipt(receipt) &&
+          pendingBySessionRef.current[sid]?.inputId === targetInputId
+        ) {
+          if (matchedText) clearSent(sid, matchedText)
+          setClearedAttachmentInput({
+            sessionId: sid,
+            inputId: targetInputId,
+            token: ++clearedAttachmentTokenRef.current
+          })
+          // Only discard the automatically restored copy. The user may have
+          // started a different draft while the receipt query was in flight.
+          setDraftsBySession((prev) =>
+            matchedText && prev[sid]?.trim() === matchedText ? { ...prev, [sid]: '' } : prev
+          )
         }
         setPendingBySession((prev) => {
           const current = prev[sid]
-          if (!current || current.inputId !== inputId) return prev
+          if (!current || current.inputId !== targetInputId) return prev
           if (isAcceptedReceipt(receipt)) {
-            return { ...prev, [sid]: { ...current, phase: 'confirmed', checking: false } }
+            const nextEntry: PendingSendState = { ...current, phase: 'confirmed', checking: false }
+            delete nextEntry.allowNewInput
+            return { ...prev, [sid]: nextEntry }
           }
           if (receipt === 'rejected') {
-            return {
-              ...prev,
-              [sid]: { ...current, phase: 'rejected', checking: false, error: copy.sendRejected }
+            const nextEntry: PendingSendState = {
+              ...current,
+              phase: 'rejected',
+              checking: false,
+              error: copy.sendRejected
             }
+            delete nextEntry.allowNewInput
+            return { ...prev, [sid]: nextEntry }
           }
           return {
             ...prev,
@@ -1478,10 +1721,12 @@ export function App() {
           }
         })
       } catch (err) {
-        if (!mountedRef.current || clientRef.current !== activeClient) return
+        if (!mountedRef.current || clientRef.current !== activeClient) {
+          return
+        }
         setPendingBySession((prev) => {
           const current = prev[sid]
-          if (!current || current.inputId !== inputId) return prev
+          if (!current || current.inputId !== targetInputId) return prev
           return {
             ...prev,
             [sid]: {
@@ -1494,93 +1739,14 @@ export function App() {
         })
       }
     },
-    [copy.sendRejected, copy.sendStillUnknown, selectedSessionId]
+    [clearSent, copy.sendRejected, copy.sendStillUnknown, selectedSessionId]
   )
-
-  const handleCheckStatus = useCallback(async () => {
-    const activeClient = clientRef.current
-    const sid = selectedSessionId
-    const pending = sid ? pendingBySessionRef.current[sid] : undefined
-    if (!activeClient || !sid || !pending || pending.phase !== 'unknown' || pending.checking) {
-      return
-    }
-
-    const targetInputId = pending.inputId
-    setPendingBySession((prev) => {
-      const current = prev[sid]
-      if (!current || current.inputId !== targetInputId) return prev
-      return { ...prev, [sid]: { ...current, checking: true } }
-    })
-
-    try {
-      const receipt = await activeClient.lookup(sid, targetInputId)
-      if (!mountedRef.current || clientRef.current !== activeClient) {
-        return
-      }
-      if (
-        isAcceptedReceipt(receipt) &&
-        pendingBySessionRef.current[sid]?.inputId === targetInputId
-      ) {
-        if (pending.text) clearSent(sid, pending.text)
-        setClearedAttachmentInput({
-          sessionId: sid,
-          inputId: targetInputId,
-          token: ++clearedAttachmentTokenRef.current
-        })
-        // Only discard the automatically restored copy. The user may have
-        // started a different draft while the receipt query was in flight.
-        setDraftsBySession((prev) =>
-          pending.text && prev[sid]?.trim() === pending.text ? { ...prev, [sid]: '' } : prev
-        )
-      }
-      setPendingBySession((prev) => {
-        const current = prev[sid]
-        if (!current || current.inputId !== targetInputId) return prev
-        if (isAcceptedReceipt(receipt)) {
-          const nextEntry: PendingSendState = { ...current, phase: 'confirmed', checking: false }
-          delete nextEntry.allowNewInput
-          return { ...prev, [sid]: nextEntry }
-        }
-        if (receipt === 'rejected') {
-          const nextEntry: PendingSendState = {
-            ...current,
-            phase: 'rejected',
-            checking: false,
-            error: copy.sendRejected
-          }
-          delete nextEntry.allowNewInput
-          return { ...prev, [sid]: nextEntry }
-        }
-        return {
-          ...prev,
-          [sid]: { ...current, phase: 'unknown', checking: false, error: copy.sendStillUnknown }
-        }
-      })
-    } catch (err) {
-      if (!mountedRef.current || clientRef.current !== activeClient) {
-        return
-      }
-      setPendingBySession((prev) => {
-        const current = prev[sid]
-        if (!current || current.inputId !== targetInputId) return prev
-        return {
-          ...prev,
-          [sid]: {
-            ...current,
-            phase: 'unknown',
-            checking: false,
-            error: `${copy.sendStillUnknown} (${errorMessage(err)})`
-          }
-        }
-      })
-    }
-  }, [clearSent, copy.sendRejected, copy.sendStillUnknown, selectedSessionId])
 
   const handleStartEdit = useCallback(
     async (expectedUserTurnId: string, body: string) => {
       const sid = selectedSessionId
       const activeClient = clientRef.current
-      if (!activeClient || !sid || pendingEditBySessionRef.current[sid]) return
+      if (!activeClient || !sid || !canMutate(sid) || pendingEditBySessionRef.current[sid]) return
       const preparing: PendingEditState = {
         expectedUserTurnId,
         replacementUserTurnId: null,
@@ -1623,7 +1789,7 @@ export function App() {
         })
       }
     },
-    [selectedSessionId, copy.send]
+    [selectedSessionId, copy.send, canMutate]
   )
 
   const handleEditChange = useCallback(
@@ -1667,7 +1833,8 @@ export function App() {
   const handleSubmitEdit = useCallback(async () => {
     const activeClient = clientRef.current
     const sid = selectedSessionId
-    const pending = sid ? pendingEditBySessionRef.current[sid] : undefined
+    if (!sid || !canMutate(sid)) return
+    const pending = pendingEditBySessionRef.current[sid]
     const zh = copy.send === '发送'
     if (
       !activeClient ||
@@ -1803,7 +1970,7 @@ export function App() {
         }
       })
     }
-  }, [copy.send, hasNewer, historyDetached, selectedSessionId])
+  }, [copy.send, hasNewer, historyDetached, selectedSessionId, canMutate])
 
   const handleCheckEdit = useCallback(async () => {
     const activeClient = clientRef.current
@@ -1919,7 +2086,7 @@ export function App() {
     async (failedUserMsgId: string) => {
       const activeClient = clientRef.current
       const sid = selectedSessionId
-      if (!activeClient || !sid || !failedUserMsgId) return
+      if (!activeClient || !sid || !canMutate(sid) || !failedUserMsgId) return
       const existing = failureAckBySessionRef.current[sid]
       if (
         existing &&
@@ -1966,13 +2133,14 @@ export function App() {
         })
       }
     },
-    [copy.send, selectedSessionId]
+    [copy.send, selectedSessionId, canMutate]
   )
 
   const handleRequestTerminate = useCallback(async () => {
     const activeClient = clientRef.current
     const sid = selectedSessionId
-    if (!activeClient || typeof activeClient.organize !== 'function' || !sid) return
+    if (!activeClient || typeof activeClient.organize !== 'function' || !sid || !canMutate(sid))
+      return
     const current = terminatePromptRef.current
     if (current && (current.phase === 'loading' || current.phase === 'terminating')) return
     const gen = ++terminateGenRef.current
@@ -2007,7 +2175,7 @@ export function App() {
         error: formatTerminateError(err, copy.send === '发送')
       })
     }
-  }, [copy.send, selectedSessionId])
+  }, [copy.send, selectedSessionId, canMutate])
 
   const handleConfirmTerminate = useCallback(async () => {
     const activeClient = clientRef.current
@@ -2017,6 +2185,7 @@ export function App() {
       !activeClient ||
       typeof activeClient.organize !== 'function' ||
       !sid ||
+      !canMutate(sid) ||
       !current ||
       current.sessionId !== sid ||
       current.phase !== 'confirm' ||
@@ -2060,7 +2229,7 @@ export function App() {
         error: formatTerminateError(err, copy.send === '发送')
       })
     }
-  }, [copy.send, selectedSessionId])
+  }, [copy.send, selectedSessionId, canMutate])
 
   const handleCancelTerminate = useCallback(() => {
     if (terminatePromptRef.current?.phase === 'terminating') return
@@ -2073,7 +2242,7 @@ export function App() {
     async (turnId: string) => {
       const activeClient = clientRef.current
       const sid = selectedSessionId
-      if (!activeClient || !sid || stopping) return
+      if (!activeClient || !sid || !canMutate(sid) || stopping) return
       setStopping(true)
       try {
         await activeClient.stop(sid, turnId)
@@ -2095,7 +2264,7 @@ export function App() {
         }
       }
     },
-    [selectedSessionId, stopping]
+    [selectedSessionId, stopping, canMutate]
   )
 
   const navigateList = useCallback(
@@ -2193,6 +2362,7 @@ export function App() {
         listError={listError}
         onRetryList={resetListToTail}
         selectedSessionId={selectedSessionId}
+        selectedSessionReadOnly={selectedSessionToolsBlocked}
         onSearchChange={(value) => {
           resetListToTail()
           setSearch(value)
@@ -2235,6 +2405,7 @@ export function App() {
         }
         connectionError={connectionError}
         session={selectedSession}
+        canMutate={canMutateSelected}
         messages={messages}
         expandedBodies={expandedBodies}
         historyLoading={historyLoading}
@@ -2273,11 +2444,11 @@ export function App() {
         onLoadBodyPrevSlice={(row) => void handleLoadBodyPrevSlice(row)}
         onCollapseBody={handleCollapseBody}
         onDraftChange={(value) => {
-          if (!selectedSessionId) return
+          if (!selectedSessionId || !canMutate(selectedSessionId)) return
           setDraftsBySession((prev) => ({ ...prev, [selectedSessionId]: value }))
         }}
         onAddQuote={(quote) => {
-          if (!selectedSessionId) return
+          if (!selectedSessionId || !canMutate(selectedSessionId)) return
           const res = addQuote(quotesBySessionRef.current[selectedSessionId] ?? [], quote)
           if (!res.ok) {
             setQuoteErrorBySession((prev) => ({
@@ -2302,7 +2473,7 @@ export function App() {
           setQuoteErrorBySession((prev) => ({ ...prev, [selectedSessionId]: null }))
         }}
         onSend={(mode, prepared) => void handleSend(mode, prepared)}
-        onLookupAttachment={(inputId) => void handleLookupAttachment(inputId)}
+        onLookupAttachment={(inputId) => void handleCheckStatus(inputId)}
         onStop={(turnId) => void handleStop(turnId)}
         onCheckStatus={() => void handleCheckStatus()}
         onRestoreDraft={() => {

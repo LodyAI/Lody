@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { flattenHistoryPages } from './helpers.ts'
+import { canMutateSession, flattenHistoryPages, isReadOnlySession } from './helpers.ts'
 import { formatHistoryError, getCopy } from './i18n.ts'
 import {
   applyHistoryPageStep,
@@ -396,4 +396,37 @@ test('flattenHistoryPages deduplicates overlapping boundary rows keeping newer v
       ['m3', 2, 'new-3']
     ]
   )
+})
+
+test('canMutateSession fails closed for unconfirmed headers and stale targets without marking them legacy', () => {
+  const sessionRow = (id, readOnly) => ({
+    id,
+    version: 1,
+    body: id,
+    detail: {
+      kind: 'session',
+      machineId: 'm1',
+      updatedAt: 2,
+      createdAt: 1,
+      status: 'idle',
+      archived: false,
+      ...(readOnly === undefined ? {} : { readOnly })
+    }
+  })
+  const writable = sessionRow('s1', false)
+  const legacy = sessionRow('s2', true)
+  const unavailable = { id: 's3', version: 1, body: 's3', detail: { kind: 'unavailable' } }
+
+  assert.equal(isReadOnlySession(null), false)
+  assert.equal(isReadOnlySession(unavailable), false)
+  assert.equal(isReadOnlySession(legacy), true)
+
+  assert.equal(canMutateSession('s1', null), false)
+  assert.equal(canMutateSession('s1', legacy), false)
+  assert.equal(canMutateSession('s3', unavailable), false)
+  assert.equal(canMutateSession('s2', legacy), false)
+  assert.equal(canMutateSession('s1', writable), true)
+  assert.equal(canMutateSession('s1', sessionRow('s1', undefined)), true)
+  assert.equal(canMutateSession('s1', writable, 's2'), false)
+  assert.equal(canMutateSession('s2', sessionRow('s2', false), 's1'), false)
 })
