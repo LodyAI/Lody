@@ -3640,24 +3640,15 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           ? { ok: true }
           : { ok: false, error: 'Remote Bot connector authorization is unavailable.' },
       prepareSealedOperation: async ({ requestId, runtimeNonce }) => {
-        const signer = deps.signBotTriggersOwnerProof;
-        if (!signer) {
-          throw new Error('Remote Bot connector authorization is unavailable.');
-        }
-        const ownerProof = await signer({
+        const ownerProof = await deps.signBotTriggersOwnerProof!({
           workspaceId,
           machineId,
           requestId,
           runtimeNonce,
           operation: parsedOperation,
         });
-        if (!ownerProof) {
-          throw new Error('Only the Bot owner can manage connectors');
-        }
-        return {
-          ...parsedOperation,
-          ownerProof,
-        };
+        if (!ownerProof) throw new Error('Only the Bot owner can manage connectors');
+        return { ...parsedOperation, ownerProof };
       },
       sendSealed: (client, params) => client.requestMachineBotTriggers(params),
       parseResult: (raw) => SessionBotTriggersResponseSchema.parse(raw),

@@ -256,6 +256,7 @@ import { createLocalLoroDataPlaneConnection } from './local-loro-data-plane-conn
 import { createWorkspaceMachineRpcFacade } from './workspace-machine-rpc-facade';
 import {
   createStreamsCodeCollabV3ReadAdapter,
+  issueStreamsRpcIdentity,
   type StreamsReadAccess,
 } from './streams-code-collab-v3-adapter';
 import { createE2eeCodeCollabV3Adapter } from './e2ee-code-collab-v3-adapter';
@@ -2958,36 +2959,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           workspaceId,
           signal: egressAbort.signal,
           getLoginToken: () => authToken,
-          issueIdentity: async (input, loginToken, signal) => {
-            const url = new URL(
-              '/api/rpc/identity',
-              buildLoroStreamsTokenEndpoint(import.meta.env.VITE_CONVEX_SITE_URL)
-            );
-            if (url.protocol !== 'https:' || signal.aborted) return null;
-            const response = await fetch(url, {
-              method: 'POST',
-              signal,
-              credentials: 'omit',
-              redirect: 'error',
-              cache: 'no-store',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: 'Bearer ' + loginToken,
-              },
-              body: JSON.stringify(input),
-            });
-            if (response.status !== 200) return null;
-            const result: unknown = await response.json();
-            if (
-              result &&
-              typeof result === 'object' &&
-              (('grantToken' in result && result.grantToken === loginToken) ||
-                ('authGeneration' in result && result.authGeneration === loginToken))
-            ) {
-              return null;
-            }
-            return result;
-          },
+          issueIdentity: (input, loginToken, signal) =>
+            issueStreamsRpcIdentity(
+              buildLoroStreamsTokenEndpoint(import.meta.env.VITE_CONVEX_SITE_URL),
+              loginToken,
+              input,
+              signal
+            ),
           now: getServerNow,
         })
       : undefined;

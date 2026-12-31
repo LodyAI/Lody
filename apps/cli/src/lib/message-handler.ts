@@ -5065,64 +5065,11 @@ export class MessageHandler {
                   listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
                   allowMachineOwnerGitHubCredentials: false,
                 }),
-          // Ordinary Streams carries no caller authentication of its own; require an
-          // operation-bound owner proof verified via `authorizeCollabRead`, and withhold
-          // the handler completely in encrypted workspaces or without an online authorizer.
           controlBotTriggers:
             this.encryptedAttachments || !authorize
               ? undefined
-              : async (operation, meta) => {
-                  const sessionMeta = await this.resolveCodeCollabOwnerSessionMeta(
-                    operation.sessionId
-                  );
-                  const parentId =
-                    typeof sessionMeta?.parentSessionId === 'string'
-                      ? (sessionMeta.parentSessionId as SessionId)
-                      : undefined;
-                  const parentMeta = parentId
-                    ? await this.resolveCodeCollabOwnerSessionMeta(parentId)
-                    : undefined;
-                  const ownerSessionId: SessionId =
-                    parentId &&
-                    parentMeta &&
-                    sessionMeta &&
-                    isContainedSession(
-                      { ...sessionMeta, id: operation.sessionId },
-                      { ...parentMeta, id: parentId }
-                    )
-                      ? parentId
-                      : operation.sessionId;
-                  const ownerMeta = ownerSessionId === parentId ? parentMeta : sessionMeta;
-                  const localProjectId =
-                    ownerMeta?.project?.kind === 'local'
-                      ? ownerMeta.project.localProjectId
-                      : undefined;
-                  const verified = await verifyBotTriggersOwnerProof({
-                    workspaceId: this.workspaceId,
-                    machineId: this.machineId,
-                    expectedOwnerUserId: this.userId,
-                    requestId: meta.requestId,
-                    runtimeNonce: meta.runtimeNonce,
-                    ownerSessionId,
-                    localProjectId,
-                    operation,
-                    authorize,
-                    signal: meta.signal,
-                    now: getServerNow,
-                  });
-                  if (!verified.ok) {
-                    return {
-                      type: 'session/bot-triggers_response',
-                      sessionId: operation.sessionId,
-                      ok: false,
-                      error: verified.error,
-                    };
-                  }
-                  return await this.controlBotTriggers(
-                    { sessionId: operation.sessionId, action: operation.action },
-                    verified.subjectUserId
-                  );
-                },
+              : (operation, meta) =>
+                  this.verifyAndControlRemoteBotTriggers(operation, meta, authorize),
           controlAgentConfig: this.encryptedAttachments
             ? undefined
             : async (operation) => this.controlMachineAgents(operation),
@@ -9664,6 +9611,61 @@ export class MessageHandler {
     return await dispatchBotTriggersAction(this.botRuntime.getTriggers(), operation, {
       actorUserId,
     });
+  }
+
+  /** Ordinary Streams carries no caller auth: verify operation-bound owner proof before dispatch. */
+  private async verifyAndControlRemoteBotTriggers(
+    operation: import('@lody/shared').MachineBotTriggersSealedOperation,
+    meta: {
+      readonly requestId: string;
+      readonly runtimeNonce: string;
+      readonly signal: AbortSignal;
+    },
+    authorize: import('@lody/loro-streams-rpc').BotTriggersOwnerAuthorizer
+  ): Promise<import('@lody/shared').SessionBotTriggersResponse> {
+    const sessionMeta = await this.resolveCodeCollabOwnerSessionMeta(operation.sessionId);
+    const parentId =
+      typeof sessionMeta?.parentSessionId === 'string'
+        ? (sessionMeta.parentSessionId as SessionId)
+        : undefined;
+    const parentMeta = parentId
+      ? await this.resolveCodeCollabOwnerSessionMeta(parentId)
+      : undefined;
+    const isChild =
+      parentId &&
+      parentMeta &&
+      sessionMeta &&
+      isContainedSession(
+        { ...sessionMeta, id: operation.sessionId },
+        { ...parentMeta, id: parentId }
+      );
+    const ownerMeta = isChild ? parentMeta : sessionMeta;
+    const verified = await verifyBotTriggersOwnerProof({
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      expectedOwnerUserId: this.userId,
+      requestId: meta.requestId,
+      runtimeNonce: meta.runtimeNonce,
+      ownerSessionId: isChild ? parentId : operation.sessionId,
+      localProjectId:
+        ownerMeta?.project?.kind === 'local' ? ownerMeta.project.localProjectId : undefined,
+      operation,
+      authorize,
+      signal: meta.signal,
+      now: getServerNow,
+    });
+    if (!verified.ok) {
+      return {
+        type: 'session/bot-triggers_response',
+        sessionId: operation.sessionId,
+        ok: false,
+        error: verified.error,
+      };
+    }
+    return await this.controlBotTriggers(
+      { sessionId: operation.sessionId, action: operation.action },
+      verified.subjectUserId
+    );
   }
 
   private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {

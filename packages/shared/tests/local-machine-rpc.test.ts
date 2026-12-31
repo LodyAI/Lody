@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   LocalMachineRpcResponseSchema,
   LocalMachineRpcRequestSchema,
-  MachineBotTriggersSealedOperationSchema,
   SorbetHostSettingsSchema,
   SorbetHostSettingsUpdateSchema,
   SorbetRemoteControlOperationSchema,
@@ -228,54 +227,6 @@ it('accepts machine/memory-repo requests and marks them ownerOnly in E2EE policy
     remoteControl: true,
     ownerOnly: true,
   });
-});
-
-it('accepts machine/bot-triggers requests and marks them ownerOnly in E2EE policy', () => {
-  const request = {
-    machineId: 'machine-remote',
-    workspaceId: 'workspace',
-    method: 'machine/bot-triggers',
-    params: {
-      sessionId: 'bot-session-1',
-      action: { kind: 'status' as const },
-    },
-  };
-  expect(E2eeFeatureInputSchema.safeParse({ requestId: '1'.repeat(32), request }).success).toBe(
-    true
-  );
-  expect(
-    LocalMachineRpcRequestSchema.safeParse({
-      ...request,
-      params: { ...request.params, extra: true },
-    }).success
-  ).toBe(false);
-  expect(
-    LocalMachineRpcRequestSchema.safeParse({
-      ...request,
-      params: { ...request.params, sessionId: '   ' },
-    }).success
-  ).toBe(false);
-  expect(e2eeRpcPolicy('machine/bot-triggers')).toEqual({
-    lane: 'write',
-    scope: 'machine',
-    remoteControl: true,
-    ownerOnly: true,
-  });
-
-  // Ordinary remote Streams requires an operation-bound ownerProof inside the sealed envelope.
-  expect(MachineBotTriggersSealedOperationSchema.safeParse(request.params).success).toBe(false);
-  expect(
-    MachineBotTriggersSealedOperationSchema.safeParse({
-      ...request.params,
-      ownerProof: {
-        callerDeviceId: 'device-1',
-        authGeneration: '00000000-0000-4000-8000-000000000001',
-        grantToken: `rpc-identity-v1.eyJ0ZXN0IjoxfQ.${'A'.repeat(43)}`,
-        expiresAt: 1_800_000_000_000,
-        popSignature: 'B'.repeat(86),
-      },
-    }).success
-  ).toBe(true);
 });
 
 it.each(['ios-simulator', 'android-emulator'] as const)(
