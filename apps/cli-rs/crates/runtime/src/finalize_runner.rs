@@ -136,6 +136,7 @@ pub(crate) async fn run_finalization_pipeline<'a>(
     let mut cancelled_mid_flight = false;
     let mut native_work_interrupted = false;
     let mut history_persist_failed = false;
+    let mut finished_ended_ms: Option<u64> = None;
 
     let mut idx = 0usize;
     let mut active_plan = planned;
@@ -342,6 +343,9 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                 .await
                 {
                     Ok(true) if persist_ok => {
+                        if !input.assistant_id.is_empty() && !cancelled_mid_flight {
+                            finished_ended_ms = Some(ended_ms);
+                        }
                         if input.outcome == TurnOutcome::Completed
                             && input.finalization_ctx.has_visible_output
                             && let Some(record) = hooks.record_completed_input.take()
@@ -402,12 +406,16 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                 }
             }
             FinalizationStage::SetIdle => {
-                let ended_ms = input.clock.now_epoch_ms().as_u64();
                 let publish_last_msg = !input.finalization_ctx.has_native_background_work
                     && matches!(
                         input.outcome,
                         TurnOutcome::Completed | TurnOutcome::Silent | TurnOutcome::Failed
                     );
+                let ended_ms = if publish_last_msg && !cancelled_mid_flight {
+                    finished_ended_ms.unwrap_or_else(|| input.clock.now_epoch_ms().as_u64())
+                } else {
+                    input.clock.now_epoch_ms().as_u64()
+                };
                 tokio::time::timeout(
                     budget,
                     input
@@ -506,12 +514,34 @@ mod tests {
     use lody_ports::VirtualClock;
     use serde_json::Value;
 
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    struct NoopHistorySink;
+    struct RecordingHistorySink {
+        end_ok: bool,
+        advance_after_end: Option<(Arc<VirtualClock>, u64)>,
+        end_called: AtomicBool,
+        end_ms: AtomicU64,
+        idle_called: AtomicBool,
+        idle_ms: AtomicU64,
+        idle_publish: AtomicBool,
+    }
+
+    impl RecordingHistorySink {
+        fn new(end_ok: bool, advance_after_end: Option<(Arc<VirtualClock>, u64)>) -> Self {
+            Self {
+                end_ok,
+                advance_after_end,
+                end_called: AtomicBool::new(false),
+                end_ms: AtomicU64::new(0),
+                idle_called: AtomicBool::new(false),
+                idle_ms: AtomicU64::new(0),
+                idle_publish: AtomicBool::new(false),
+            }
+        }
+    }
 
     #[async_trait]
-    impl SessionHistorySink for NoopHistorySink {
+    impl SessionHistorySink for RecordingHistorySink {
         async fn mark_turn_processing(&self, _: &str, _: &str, _: u64, _: &str, _: Option<Value>) {}
         async fn append_assistant_text(&self, _: &str, _: &str, _: &str) {}
         async fn append_assistant_thought(&self, _: &str, _: &str, _: &str) {}
@@ -545,10 +575,26 @@ mod tests {
         ) -> bool {
             true
         }
-        async fn end_assistant_turn(&self, _: &str, _: &str, _: u64, _: Option<String>) -> bool {
-            true
+        async fn end_assistant_turn(
+            &self,
+            _: &str,
+            _: &str,
+            ended_ms: u64,
+            _: Option<String>,
+        ) -> bool {
+            self.end_called.store(true, Ordering::SeqCst);
+            self.end_ms.store(ended_ms, Ordering::SeqCst);
+            if let Some((clock, delta)) = &self.advance_after_end {
+                clock.advance_ms(*delta);
+            }
+            self.end_ok
         }
-        async fn set_idle_meta_and_presence(&self, _: u64, _: bool) {}
+        async fn set_idle_meta_and_presence(&self, ended_ms: u64, publish_last_message_at: bool) {
+            self.idle_called.store(true, Ordering::SeqCst);
+            self.idle_ms.store(ended_ms, Ordering::SeqCst);
+            self.idle_publish
+                .store(publish_last_message_at, Ordering::SeqCst);
+        }
         async fn publish_last_message_at(&self, _: u64) {}
         async fn persist_runtime_config(&self, _: Option<Value>, _: Option<Value>) {}
         async fn append_interrupted_continuation(
@@ -564,34 +610,90 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn await_native_work_settlement_times_out_and_continues_to_notification() {
-        let ws = WorkspaceId("ws-finalize-timeout".to_string());
+    struct CaseSpec {
+        assistant_id: &'static str,
+        outcome: TurnOutcome,
+        reason: TurnTerminalReason,
+        has_native_bg: bool,
+        has_worktree: bool,
+        start_ms: u64,
+        end_ok: bool,
+        advance_after_end_ms: u64,
+        capture_delay_ms: u64,
+        mid_flight_cancel_delay_ms: u64,
+        native_timeout_flag: Option<Arc<AtomicBool>>,
+        budgets: FinalizationStageBudgets,
+    }
+
+    impl CaseSpec {
+        fn completed(start_ms: u64) -> Self {
+            Self {
+                assistant_id: "a-1",
+                outcome: TurnOutcome::Completed,
+                reason: TurnTerminalReason::Completed,
+                has_native_bg: false,
+                has_worktree: false,
+                start_ms,
+                end_ok: true,
+                advance_after_end_ms: 0,
+                capture_delay_ms: 0,
+                mid_flight_cancel_delay_ms: 0,
+                native_timeout_flag: None,
+                budgets: FinalizationStageBudgets::default(),
+            }
+        }
+    }
+
+    async fn run_case(spec: CaseSpec) -> (FinalizationReport, RecordingHistorySink) {
+        let ws = WorkspaceId("ws-finalize-test".to_string());
         let diff_store: Arc<dyn DiffStorePort> = Arc::new(NoopDiff);
-        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(10_000));
-        let sink = NoopHistorySink;
-        let notified_interrupted = Arc::new(AtomicBool::new(false));
-        let notified_flag = Arc::clone(&notified_interrupted);
-
-        let budgets = FinalizationStageBudgets {
-            native_work_settlement: Duration::from_millis(50),
-            ..Default::default()
-        };
-
+        let virtual_clock = Arc::new(VirtualClock::new(spec.start_ms));
+        let clock: Arc<dyn ClockPort> = Arc::clone(&virtual_clock) as Arc<dyn ClockPort>;
+        let advance = (spec.advance_after_end_ms > 0)
+            .then(|| (Arc::clone(&virtual_clock), spec.advance_after_end_ms));
+        let sink = RecordingHistorySink::new(spec.end_ok, advance);
+        let cancel = (spec.mid_flight_cancel_delay_ms > 0).then(CancellationToken::new);
+        let mut hooks = FinalizationHooks::default();
+        if spec.capture_delay_ms > 0 {
+            let c = Arc::clone(&virtual_clock);
+            let delay = spec.capture_delay_ms;
+            hooks.capture_turn_diff = Some(Box::new(move || {
+                let c = Arc::clone(&c);
+                Box::pin(async move { c.advance_ms(delay) })
+            }));
+        }
+        if let Some(tok) = cancel.as_ref() {
+            let c = Arc::clone(&virtual_clock);
+            let tok = tok.clone();
+            let delay = spec.mid_flight_cancel_delay_ms;
+            hooks.record_completed_input = Some(Box::new(move || {
+                Box::pin(async move {
+                    c.advance_ms(delay);
+                    tok.cancel();
+                })
+            }));
+        }
+        if let Some(flag) = spec.native_timeout_flag {
+            hooks.await_native_work = Some(Box::new(|| Box::pin(std::future::pending::<()>())));
+            hooks.notify_completion = Some(Box::new(move |interrupted| {
+                let flag = Arc::clone(&flag);
+                Box::pin(async move { flag.store(interrupted, Ordering::SeqCst) })
+            }));
+        }
         let report = run_finalization_pipeline(
             FinalizationRunnerInput {
                 workspace_id: &ws,
                 session_id: "s-1",
                 turn_id: "t-1",
-                assistant_id: "a-1",
-                outcome: TurnOutcome::Completed,
-                reason: &TurnTerminalReason::Completed,
+                assistant_id: spec.assistant_id,
+                outcome: spec.outcome,
+                reason: &spec.reason,
                 finalization_ctx: FinalizationContext {
-                    has_visible_output: true,
+                    has_visible_output: spec.outcome != TurnOutcome::Canceled,
                     prompt_started: true,
                     has_pending_permissions: false,
-                    has_native_background_work: true,
-                    has_worktree_or_project: false,
+                    has_native_background_work: spec.has_native_bg,
+                    has_worktree_or_project: spec.has_worktree,
                     is_delegated_child: false,
                     is_encrypted_workspace: false,
                     cancel_outcome_already_persisted: false,
@@ -603,26 +705,27 @@ mod tests {
                 diff_store: &diff_store,
                 clock: &clock,
                 sink: &sink,
-                cancel_signal: None,
+                cancel_signal: cancel.as_ref(),
                 phase_before: "running",
                 phase_after: "idle",
-                budgets,
+                budgets: spec.budgets,
             },
-            FinalizationHooks {
-                await_native_work: Some(Box::new(|| Box::pin(std::future::pending::<()>()))),
-                notify_completion: Some(Box::new(move |interrupted| {
-                    let flag = Arc::clone(&notified_flag);
-                    Box::pin(async move {
-                        flag.store(interrupted, Ordering::SeqCst);
-                    })
-                })),
-                ..Default::default()
-            },
+            hooks,
         )
         .await;
+        (report, sink)
+    }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn await_native_work_settlement_times_out_and_continues_to_notification() {
+        let notified = Arc::new(AtomicBool::new(false));
+        let mut spec = CaseSpec::completed(10_000);
+        spec.has_native_bg = true;
+        spec.native_timeout_flag = Some(Arc::clone(&notified));
+        spec.budgets.native_work_settlement = Duration::from_millis(50);
+        let (report, _) = run_case(spec).await;
         assert!(report.native_work_interrupted);
-        assert!(notified_interrupted.load(Ordering::SeqCst));
+        assert!(notified.load(Ordering::SeqCst));
         assert!(
             report
                 .executed_stages
@@ -632,6 +735,74 @@ mod tests {
             report
                 .executed_stages
                 .contains(&FinalizationStage::PublishCompletionNotification)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn set_idle_shares_ended_ms_only_for_persisted_normal_completion() {
+        let mut shared = CaseSpec::completed(10_000);
+        shared.has_worktree = true;
+        shared.capture_delay_ms = 15_000;
+        let (report, sink) = run_case(shared).await;
+        assert!(!report.history_persist_failed);
+        assert!(sink.end_called.load(Ordering::SeqCst) && sink.idle_called.load(Ordering::SeqCst));
+        assert!(sink.idle_publish.load(Ordering::SeqCst));
+        assert_eq!(
+            (
+                sink.end_ms.load(Ordering::SeqCst),
+                sink.idle_ms.load(Ordering::SeqCst)
+            ),
+            (10_000, 10_000)
+        );
+
+        let mut failed = CaseSpec::completed(10_000);
+        failed.end_ok = false;
+        failed.advance_after_end_ms = 12_000;
+        let (report, sink) = run_case(failed).await;
+        assert!(report.history_persist_failed);
+        assert_eq!(
+            (
+                sink.end_ms.load(Ordering::SeqCst),
+                sink.idle_ms.load(Ordering::SeqCst)
+            ),
+            (10_000, 22_000)
+        );
+
+        let mut empty = CaseSpec::completed(20_000);
+        empty.assistant_id = "";
+        empty.advance_after_end_ms = 5_000;
+        assert_eq!(
+            run_case(empty).await.1.idle_ms.load(Ordering::SeqCst),
+            25_000
+        );
+
+        let mut bg = CaseSpec::completed(10_000);
+        bg.has_native_bg = true;
+        bg.advance_after_end_ms = 7_000;
+        let (_, sink) = run_case(bg).await;
+        assert!(!sink.idle_publish.load(Ordering::SeqCst));
+        assert_eq!(sink.idle_ms.load(Ordering::SeqCst), 17_000);
+
+        let mut canceled = CaseSpec::completed(30_000);
+        canceled.outcome = TurnOutcome::Canceled;
+        canceled.reason = TurnTerminalReason::Canceled;
+        canceled.advance_after_end_ms = 4_000;
+        let (_, sink) = run_case(canceled).await;
+        assert!(!sink.idle_publish.load(Ordering::SeqCst));
+        assert_eq!(sink.idle_ms.load(Ordering::SeqCst), 34_000);
+
+        let mut mid = CaseSpec::completed(40_000);
+        mid.has_worktree = true;
+        mid.advance_after_end_ms = 3_000;
+        mid.mid_flight_cancel_delay_ms = 6_000;
+        let (report, sink) = run_case(mid).await;
+        assert!(report.cancelled_mid_flight);
+        assert_eq!(
+            (
+                sink.end_ms.load(Ordering::SeqCst),
+                sink.idle_ms.load(Ordering::SeqCst)
+            ),
+            (40_000, 49_000)
         );
     }
 }

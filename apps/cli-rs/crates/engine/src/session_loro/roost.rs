@@ -1845,6 +1845,32 @@ pub(crate) fn roost_read_raw_entries(
         .collect())
 }
 
+/// Semantically equivalent to
+/// `roost_read_raw_entries(hub, workspace_id, session_id)?.into_iter().rev().find(|e| e.get("id").and_then(Value::as_str) == Some(entry_id))`,
+/// using the caught-up Roost index on unique hits and confirmed misses without scanning history.
+pub(crate) fn roost_read_raw_entry(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entry_id: &str,
+) -> PortResult<Option<Value>> {
+    let find_in_full = || {
+        Ok(roost_read_raw_entries(hub, workspace_id, session_id)?
+            .into_iter()
+            .rev()
+            .find(|e| e.get("id").and_then(Value::as_str) == Some(entry_id)))
+    };
+    if entry_id.is_empty() || entry_id.trim() != entry_id {
+        return find_in_full();
+    }
+    let room = canonical_roost_room(workspace_id, session_id)?;
+    match roost_index::read_raw_entry_indexed(hub, workspace_id, &room, entry_id)? {
+        roost_index::IndexedRawEntry::Found(entry) => Ok(Some(entry)),
+        roost_index::IndexedRawEntry::Missing => Ok(None),
+        roost_index::IndexedRawEntry::Fallback => find_in_full(),
+    }
+}
+
 pub(crate) fn roost_read_raw_entry_records(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,

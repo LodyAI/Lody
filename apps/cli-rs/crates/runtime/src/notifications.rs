@@ -567,11 +567,9 @@ impl NotificationDispatcher {
         }
         if is_roost {
             self.data_plane
-                .roost_read_raw_entries(workspace_id, session_id)
-                .ok()?
-                .into_iter()
-                .rev()
-                .find(|row| row.get("id").and_then(Value::as_str) == Some(entry_id))
+                .roost_read_raw_entry(workspace_id, session_id, entry_id)
+                .ok()
+                .flatten()
         } else {
             self.data_plane
                 .read_loro_session_history_entry(workspace_id, session_id, entry_id)

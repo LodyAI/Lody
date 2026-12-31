@@ -1696,11 +1696,7 @@ impl LoroHistorySink {
         let assistant_id = owner.assistant_id.clone();
         let read = tokio::task::spawn_blocking(move || {
             if is_roost {
-                Ok(dp
-                    .roost_read_raw_entries(&ws, &sid)?
-                    .into_iter()
-                    .rev()
-                    .find(|entry| entry["id"] == assistant_id))
+                dp.roost_read_raw_entry(&ws, &sid, &assistant_id)
             } else {
                 dp.read_loro_session_history_entry(&ws, &sid, &assistant_id)
             }

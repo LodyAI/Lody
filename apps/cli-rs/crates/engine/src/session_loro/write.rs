@@ -21,6 +21,32 @@ fn entry_text(entry: &Value) -> Option<&str> {
         .or_else(|| entry.get("text").and_then(Value::as_str))
 }
 
+fn find_roost_user_turn(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    turn_id: &str,
+) -> PortResult<Option<Value>> {
+    match super::roost::roost_read_raw_entry(hub, workspace_id, session_id, turn_id)? {
+        None => Ok(None),
+        Some(existing)
+            if existing.get("role").and_then(Value::as_str) == Some("user")
+                && existing.get("id").and_then(Value::as_str) == Some(turn_id) =>
+        {
+            Ok(Some(existing))
+        }
+        // Mixed user/non-user duplicate history: the latest entry for `turn_id` is not a user
+        // turn, so fall back to the full reverse scan to avoid missing an older user entry.
+        Some(_) => Ok(roost_read_raw_entries(hub, workspace_id, session_id)?
+            .into_iter()
+            .rev()
+            .find(|existing| {
+                existing.get("role").and_then(Value::as_str) == Some("user")
+                    && existing.get("id").and_then(Value::as_str) == Some(turn_id)
+            })),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_user_turn_to_loro_history(
     history: &LoroList,
@@ -153,24 +179,19 @@ pub(crate) fn append_user_turn_to_roost_locked(
 ) -> PortResult<String> {
     retry_roost_locked_write(
         || {
-            let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
-            for existing in entries.iter().rev() {
-                if existing.get("role").and_then(Value::as_str) == Some("user")
-                    && existing.get("id").and_then(Value::as_str) == Some(turn_id)
-                {
-                    let existing_text = entry_text(existing).unwrap_or("");
-                    if existing_text != text {
-                        return Err(PortError::new(
-                            PortErrorKind::Conflict,
-                            format!("User turn '{turn_id}' already exists with different content"),
-                        ));
-                    }
-                    return Ok(existing
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("pending")
-                        .to_string());
+            if let Some(existing) = find_roost_user_turn(hub, workspace_id, session_id, turn_id)? {
+                let existing_text = entry_text(&existing).unwrap_or("");
+                if existing_text != text {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        format!("User turn '{turn_id}' already exists with different content"),
+                    ));
                 }
+                return Ok(existing
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending")
+                    .to_string());
             }
 
             let entry = user_turn_entry(
@@ -339,12 +360,7 @@ pub(crate) fn commit_mq_enqueue_only(
         .filter(|s| !s.is_empty());
     if is_roost
         && let Some(tid) = target_turn_id
-        && roost_read_raw_entries(hub, workspace_id, session_id)?
-            .iter()
-            .any(|entry| {
-                entry.get("role").and_then(Value::as_str) == Some("user")
-                    && entry.get("id").and_then(Value::as_str) == Some(tid)
-            })
+        && find_roost_user_turn(hub, workspace_id, session_id, tid)?.is_some()
     {
         return Ok(Some("already_in_history".to_string()));
     }

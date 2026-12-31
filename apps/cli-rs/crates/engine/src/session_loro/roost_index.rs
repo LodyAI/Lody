@@ -913,6 +913,179 @@ pub(super) struct IndexedBusinessLookup {
     pub(super) biz_index: Option<RsBizIndex>,
 }
 
+pub(super) enum IndexedRawEntry {
+    Found(Value),
+    Missing,
+    Fallback,
+}
+
+const MAX_POINT_READ_RETRIES: usize = 2;
+
+fn index_cursor_unchanged(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    meta: &RsIndexMeta,
+    expected_meta_bytes: Option<&[u8]>,
+) -> PortResult<bool> {
+    let current_meta = index_read_batch(
+        hub,
+        workspace_id,
+        room,
+        &[index_key(IDX_META_TABLE, IDX_META_KEY)],
+    )?
+    .into_iter()
+    .next()
+    .flatten();
+    if current_meta.as_deref() != expected_meta_bytes {
+        return Ok(false);
+    }
+    let Some(ev_val) = roost_read_query(
+        hub,
+        workspace_id,
+        room,
+        RoostQuery::Events {
+            after: meta.event_cursor.to_string(),
+            limit: 1,
+        },
+    )?
+    else {
+        return Ok(true);
+    };
+    let events = ev_val.get("events").and_then(Value::as_array);
+    let next_cursor = ev_val
+        .get("next_cursor")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok());
+    let has_more = ev_val
+        .get("has_more")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(events.is_some_and(Vec::is_empty) && next_cursor == Some(meta.event_cursor) && !has_more)
+}
+
+/// Point-reads one projected raw entry by business ID using the caught-up index.
+/// Falls back to a full projection whenever multiplicity, supersession, ordering,
+/// legacy/corrupt records, or concurrent revisions leave exactness uncertain.
+pub(super) fn read_raw_entry_indexed(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    entry_id: &str,
+) -> PortResult<IndexedRawEntry> {
+    let biz_key = sha256_bytes(entry_id.as_bytes());
+    for _attempt in 0..MAX_POINT_READ_RETRIES {
+        let IndexCatchupOutcome::Ready {
+            meta,
+            expected_meta_bytes,
+        } = ensure_roost_index_caught_up(hub, workspace_id, room)?
+        else {
+            return Ok(IndexedRawEntry::Fallback);
+        };
+        let values = index_read_batch(
+            hub,
+            workspace_id,
+            room,
+            &[
+                index_key(IDX_BIZ_TABLE, &biz_key),
+                index_key(IDX_PERM_TABLE, &biz_key),
+            ],
+        )?;
+        let Some(biz_bytes) = values.first().and_then(|v| v.as_ref()) else {
+            if index_cursor_unchanged(
+                hub,
+                workspace_id,
+                room,
+                &meta,
+                expected_meta_bytes.as_deref(),
+            )? {
+                return Ok(IndexedRawEntry::Missing);
+            }
+            continue;
+        };
+        let Ok(biz) = decode_index_json::<RsBizIndex>(biz_bytes, IDX_BIZ_TABLE) else {
+            return Ok(IndexedRawEntry::Fallback);
+        };
+        if !biz.superseded_turn_ids.is_empty() {
+            return Ok(IndexedRawEntry::Fallback);
+        }
+        let [primary_id] = biz.primary_turn_ids.as_slice() else {
+            return Ok(IndexedRawEntry::Fallback);
+        };
+        let perm_turn_ids: Vec<String> = match values.get(1).and_then(|v| v.as_ref()) {
+            Some(bytes) => match decode_index_json::<Vec<String>>(bytes, IDX_PERM_TABLE) {
+                Ok(ids) => ids,
+                Err(_) => return Ok(IndexedRawEntry::Fallback),
+            },
+            None => Vec::new(),
+        };
+        if perm_turn_ids.len() > 1 {
+            return Ok(IndexedRawEntry::Fallback);
+        }
+        let state_turn_ids: Vec<String> = match index_read_batch(
+            hub,
+            workspace_id,
+            room,
+            &[index_key(IDX_STATE_TABLE, primary_id.as_bytes())],
+        )?
+        .into_iter()
+        .next()
+        .flatten()
+        {
+            Some(bytes) => match decode_index_json::<Vec<String>>(&bytes, IDX_STATE_TABLE) {
+                Ok(ids) => ids,
+                Err(_) => return Ok(IndexedRawEntry::Fallback),
+            },
+            None => Vec::new(),
+        };
+        if state_turn_ids.len() > 1 {
+            return Ok(IndexedRawEntry::Fallback);
+        }
+        let Ok(found) = project_indexed_turns(
+            hub,
+            workspace_id,
+            room,
+            primary_id.clone(),
+            state_turn_ids,
+            perm_turn_ids,
+        ) else {
+            return Ok(IndexedRawEntry::Fallback);
+        };
+        if !index_cursor_unchanged(
+            hub,
+            workspace_id,
+            room,
+            &meta,
+            expected_meta_bytes.as_deref(),
+        )? {
+            continue;
+        }
+        return match found {
+            // Full projection overlays permission replies using the raw assistant ID
+            // before normalizing it to the envelope's business ID. An index lookup
+            // under only the latter cannot rule out replies for a different raw ID.
+            Some(projected)
+                if projected.uses_lody_envelope
+                    && projected.entry.get("role").and_then(Value::as_str) == Some("assistant")
+                    && projected
+                        .primary_entry
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|raw_id| raw_id.trim() != entry_id) =>
+            {
+                Ok(IndexedRawEntry::Fallback)
+            }
+            Some(projected)
+                if projected.entry.get("id").and_then(Value::as_str) == Some(entry_id) =>
+            {
+                Ok(IndexedRawEntry::Found(projected.entry))
+            }
+            _ => Ok(IndexedRawEntry::Fallback),
+        };
+    }
+    Ok(IndexedRawEntry::Fallback)
+}
+
 pub(super) fn lookup_projected_by_business(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -982,6 +1155,30 @@ pub(super) fn lookup_indexed_business(
         None => Vec::new(),
     };
 
+    let existing = project_indexed_turns(
+        hub,
+        workspace_id,
+        room,
+        target_primary_id,
+        state_turn_ids,
+        perm_turn_ids,
+    )?;
+
+    Ok(IndexedBusinessLookup {
+        existing,
+        used_segments,
+        biz_index: Some(biz_snapshot),
+    })
+}
+
+fn project_indexed_turns(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    target_primary_id: String,
+    state_turn_ids: Vec<String>,
+    perm_turn_ids: Vec<String>,
+) -> PortResult<Option<ProjectedRoostEntry>> {
     let mut fetch_ids = Vec::with_capacity(1 + state_turn_ids.len() + perm_turn_ids.len());
     fetch_ids.push(target_primary_id.clone());
     fetch_ids.extend(state_turn_ids);
@@ -1068,11 +1265,7 @@ pub(super) fn lookup_indexed_business(
     }
 
     let Some(primary) = primary_cand else {
-        return Ok(IndexedBusinessLookup {
-            existing: None,
-            used_segments,
-            biz_index: Some(biz_snapshot),
-        });
+        return Ok(None);
     };
 
     let latest_state = states.last().cloned();
@@ -1082,22 +1275,18 @@ pub(super) fn lookup_indexed_business(
         Some(&permission_responses),
     );
 
-    Ok(IndexedBusinessLookup {
-        existing: Some(ProjectedRoostEntry {
-            roost_turn_id: primary.turn_id,
-            owner_hex: primary.owner_hex,
-            next_seq: primary.next_seq,
-            sealed: primary.sealed,
-            sealed_hash: primary.sealed_hash,
-            uses_lody_envelope: primary.uses_lody_envelope,
-            uses_raw_entry: primary.uses_raw_entry,
-            primary_entry: primary.primary_entry,
-            latest_state,
-            entry: projected_entry,
-        }),
-        used_segments,
-        biz_index: Some(biz_snapshot),
-    })
+    Ok(Some(ProjectedRoostEntry {
+        roost_turn_id: primary.turn_id,
+        owner_hex: primary.owner_hex,
+        next_seq: primary.next_seq,
+        sealed: primary.sealed,
+        sealed_hash: primary.sealed_hash,
+        uses_lody_envelope: primary.uses_lody_envelope,
+        uses_raw_entry: primary.uses_raw_entry,
+        primary_entry: primary.primary_entry,
+        latest_state,
+        entry: projected_entry,
+    }))
 }
 
 fn read_sealed_hash_for_turn(
@@ -1459,4 +1648,205 @@ fn append_indexed_entry_inner(
         roost_turn_id: turn_id_hex,
         entry: entry.clone(),
     })
+}
+
+#[cfg(test)]
+mod point_read_tests {
+    use super::*;
+
+    fn full_find(hub: &LoroEngineHub, ws: &WorkspaceId, sid: &str, id: &str) -> Option<Value> {
+        roost_read_raw_entries(hub, ws, sid)
+            .expect("full read")
+            .into_iter()
+            .rev()
+            .find(|e| e.get("id").and_then(Value::as_str) == Some(id))
+    }
+
+    #[test]
+    fn point_read_preserves_permission_outcomes_before_envelope_id_normalization() {
+        let hub = LoroEngineHub::in_memory(lody_ports::MachineId("m-permission".into()));
+        let ws = WorkspaceId("lw_permission".into());
+        let owner = hub.roost_owner_b64();
+        let segment = format!("response:{}", roost_owner_hex(owner).expect("owner"));
+        for (sid, raw_id) in [("ordinary", "a-public"), ("legacy", "a-original")] {
+            let room = canonical_roost_room(&ws, sid).expect("room");
+            hub.ensure_room(&ws, &room, BTreeMap::new())
+                .expect("create room");
+            let assistant = json!({
+                "id": raw_id,
+                "role": "assistant",
+                "userTurnId": "u-1",
+                "items": [{
+                    "type": "tool_call",
+                    "toolCallId": "tool-1",
+                    "permissionRequest": { "requestId": "request-1" }
+                }]
+            });
+            create_lody_turn(
+                RoostRoomWriter {
+                    hub: &hub,
+                    workspace_id: &ws,
+                    room: &room,
+                    owner_b64: owner,
+                },
+                "a-public",
+                "primary",
+                Vec::new(),
+                &assistant,
+                true,
+            )
+            .expect("assistant");
+            let outcome = json!({ "outcome": "cancelled" });
+            let response = json!({
+                "lodyHistory": {
+                    "version": "1",
+                    "kind": "permission_response",
+                    "businessId": "request-1",
+                    "segmentId": segment
+                },
+                "content": { "assistantBusinessId": raw_id, "outcome": outcome },
+                "attachments": []
+            });
+            let key = lody_message_binding_key_b64("permission_response", "request-1", &segment);
+            execute_batch(
+                &hub,
+                &ws,
+                &room,
+                owner,
+                vec![
+                    RoostBatchWrite::CreateOnce {
+                        key_b64: key.clone(),
+                        parents: Vec::new(),
+                        content_json: response.to_string(),
+                    },
+                    RoostBatchWrite::SealOnce {
+                        key_b64: key,
+                        expected_next_seq: 1,
+                    },
+                ],
+            )
+            .expect("sealed permission response");
+            let full = full_find(&hub, &ws, sid, "a-public").expect("normalized assistant");
+            assert_eq!(full["items"][0]["permissionRequest"]["outcome"], outcome);
+            assert_eq!(
+                roost_read_raw_entry(&hub, &ws, sid, "a-public").expect("point read"),
+                Some(full),
+                "raw assistant id {raw_id}"
+            );
+            if raw_id == "a-public" {
+                assert!(matches!(
+                    read_raw_entry_indexed(&hub, &ws, &room, "a-public").expect("hot lookup"),
+                    IndexedRawEntry::Found(_)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn point_read_matches_full_scan_and_uses_index_for_hot_paths() {
+        let hub = LoroEngineHub::in_memory(lody_ports::MachineId("m-point".into()));
+        let ws = WorkspaceId("lw_point".into());
+        let sid = "sess-point";
+        let room = canonical_roost_room(&ws, sid).expect("room");
+
+        // Missing room returns Missing without scanning or creating storage.
+        assert!(matches!(
+            read_raw_entry_indexed(&hub, &ws, &room, "absent").expect("missing room"),
+            IndexedRawEntry::Missing
+        ));
+        assert_eq!(
+            roost_read_raw_entry(&hub, &ws, sid, "absent").expect("entry"),
+            None
+        );
+
+        // Standard envelope entry: hot hit returns Found (not Fallback).
+        let u1 = json!({"id":"u-1","role":"user","status":"pending","text":"first"});
+        roost_append_raw_entry(&hub, &ws, sid, &u1).expect("append u1");
+        let got = read_raw_entry_indexed(&hub, &ws, &room, "u-1").expect("indexed u1");
+        assert!(matches!(got, IndexedRawEntry::Found(_)));
+        assert_eq!(
+            roost_read_raw_entry(&hub, &ws, sid, "u-1").expect("entry u1"),
+            full_find(&hub, &ws, sid, "u-1")
+        );
+
+        // Live-room confirmed miss returns Missing (not Fallback).
+        assert!(matches!(
+            read_raw_entry_indexed(&hub, &ws, &room, "absent").expect("indexed absent"),
+            IndexedRawEntry::Missing
+        ));
+        assert_eq!(
+            roost_read_raw_entry(&hub, &ws, sid, "absent").expect("entry absent"),
+            None
+        );
+
+        // Non-envelope legacy entry written directly is indexed and matches full scan.
+        let legacy = json!({"id":"legacy-1","role":"user","text":"legacy"});
+        let content_json = serde_json::to_string(&json!({ "rawEntry": legacy })).expect("json");
+        execute_batch_with_cursor(
+            &hub,
+            &ws,
+            &room,
+            hub.roost_owner_b64(),
+            vec![RoostBatchWrite::Create {
+                parents: Vec::new(),
+                content_json,
+            }],
+        )
+        .expect("legacy write");
+        assert!(matches!(
+            read_raw_entry_indexed(&hub, &ws, &room, "legacy-1").expect("indexed legacy"),
+            IndexedRawEntry::Found(_)
+        ));
+        assert_eq!(
+            roost_read_raw_entry(&hub, &ws, sid, "legacy-1").expect("entry legacy"),
+            full_find(&hub, &ws, sid, "legacy-1")
+        );
+
+        // Multi-generation state updates match full scan (Fallback when state_len > 1).
+        let state_v1 = json!({"id":"u-state","role":"user","status":"pending","text":"s"});
+        let state_v2 = json!({"id":"u-state","role":"user","status":"running","text":"s"});
+        let state_v3 = json!({"id":"u-state","role":"user","status":"done","text":"s"});
+        roost_append_raw_entry_with_seal(&hub, &ws, sid, &state_v1, true).expect("state v1");
+        roost_upsert_raw_entry_with_seal(&hub, &ws, sid, &state_v2, true).expect("state v2");
+        roost_upsert_raw_entry_with_seal(&hub, &ws, sid, &state_v3, true).expect("state v3");
+        assert!(matches!(
+            read_raw_entry_indexed(&hub, &ws, &room, "u-state").expect("indexed multi-state"),
+            IndexedRawEntry::Fallback
+        ));
+        assert_eq!(
+            roost_read_raw_entry(&hub, &ws, sid, "u-state").expect("entry state"),
+            full_find(&hub, &ws, sid, "u-state")
+        );
+
+        // Duplicate primaries fall back and return the exact latest copy.
+        let dup_1 = json!({"id":"u-dup","role":"user","text":"old"});
+        let dup_2 = json!({"id":"u-dup","role":"user","text":"new"});
+        let owner_b64 = hub.roost_owner_b64().to_string();
+        for payload in [dup_1, dup_2] {
+            let env = build_lody_message_envelope("u-dup", "primary", &payload);
+            execute_batch_with_cursor(
+                &hub,
+                &ws,
+                &room,
+                &owner_b64,
+                vec![RoostBatchWrite::Create {
+                    parents: Vec::new(),
+                    content_json: serde_json::to_string(&env).expect("env json"),
+                }],
+            )
+            .expect("dup write");
+        }
+        assert!(matches!(
+            read_raw_entry_indexed(&hub, &ws, &room, "u-dup").expect("indexed dup"),
+            IndexedRawEntry::Fallback
+        ));
+        assert_eq!(
+            roost_read_raw_entry(&hub, &ws, sid, "u-dup").expect("entry dup"),
+            full_find(&hub, &ws, sid, "u-dup")
+        );
+        assert_eq!(
+            roost_read_raw_entry(&hub, &ws, sid, "").expect("empty id"),
+            full_find(&hub, &ws, sid, "")
+        );
+    }
 }

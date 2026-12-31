@@ -2258,6 +2258,19 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(Vec::new())
     }
 
+    fn roost_read_raw_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        entry_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(self
+            .roost_read_raw_entries(workspace_id, session_id)?
+            .into_iter()
+            .rev()
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some(entry_id)))
+    }
+
     fn roost_read_raw_entry_records(
         &self,
         workspace_id: &WorkspaceId,

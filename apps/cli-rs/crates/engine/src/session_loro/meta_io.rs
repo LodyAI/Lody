@@ -54,6 +54,43 @@ fn live_bool_from_read_many(results: &[Vec<FlockStateEntry>]) -> PortResult<Opti
     Ok(wire_to_value(&entry.value)?.as_bool())
 }
 
+fn positive_int_ms(value: &Value) -> Option<u64> {
+    const MAX_SAFE_INT_U64: u64 = 1u64 << 53;
+    value
+        .as_u64()
+        .filter(|v| (1..=MAX_SAFE_INT_U64).contains(v))
+}
+
+fn completed_idle_last_message_at(fields: &BTreeMap<String, Value>) -> Option<u64> {
+    let status_is_idle = fields
+        .get("status")
+        .and_then(|v| v.get("type"))
+        .and_then(Value::as_str)
+        == Some("idle");
+    let clears_processing = matches!(fields.get("processingUserMsgId"), Some(Value::Null));
+    if !status_is_idle || !clears_processing {
+        return None;
+    }
+    fields.get("lastMessageAt").and_then(positive_int_ms)
+}
+
+fn existing_last_message_at_newer_than(
+    rows: &[FlockStateEntry],
+    incoming_ms: u64,
+) -> PortResult<bool> {
+    let Some(entry) = rows.iter().find(|row| !row.deleted) else {
+        return Ok(false);
+    };
+    let val = wire_to_value(&entry.value)?;
+    Ok(if let Some(cur) = val.as_u64() {
+        cur > incoming_ms
+    } else if let Some(cur) = val.as_f64() {
+        cur.is_finite() && cur > 0.0 && (cur.ceil() as u64) > incoming_ms
+    } else {
+        false
+    })
+}
+
 fn decode_meta_rows(
     rows: &[FlockStateEntry],
 ) -> PortResult<(bool, bool, serde_json::Map<String, Value>)> {
@@ -429,9 +466,15 @@ pub(crate) fn update_loro_session_meta_fields(
     let meta_room = RoomKey::meta();
     hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
     let room_id = format!("session-{session_id}");
-    let selectors = vec![FlockReadSelector::Key {
+    let completed_idle_last_msg = completed_idle_last_message_at(fields);
+    let last_msg_key =
+        completed_idle_last_msg.map(|_| flock_key(&["m", &room_id, "lastMessageAt"]));
+    let mut selectors = vec![FlockReadSelector::Key {
         key: flock_key(&["e", &room_id]),
     }];
+    if let Some(ref key) = last_msg_key {
+        selectors.push(FlockReadSelector::Key { key: key.clone() });
+    }
     for attempt in 0..META_SESSION_CONDITIONAL_RETRIES {
         let RpcResult::FlockReadMany {
             results, read_set, ..
@@ -450,7 +493,15 @@ pub(crate) fn update_loro_session_meta_fields(
         if live_bool_from_read_many(&results)? == Some(false) {
             return Ok(());
         }
-        let ops = build_session_meta_field_ops(&room_id, fields)?;
+        let mut ops = build_session_meta_field_ops(&room_id, fields)?;
+        if let (Some(incoming_ms), Some(last_msg_key)) =
+            (completed_idle_last_msg, last_msg_key.as_ref())
+        {
+            let last_msg_rows = results.get(1).map(Vec::as_slice).unwrap_or(&[]);
+            if existing_last_message_at_newer_than(last_msg_rows, incoming_ms)? {
+                ops.retain(|op| !matches!(op, FlockOp::Put { key, .. } if key == last_msg_key));
+            }
+        }
         match hub.execute(ClientRequest::FlockBatchConditional {
             namespace: workspace_id.0.clone(),
             room: meta_room.clone(),
