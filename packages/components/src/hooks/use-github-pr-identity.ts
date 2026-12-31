@@ -1,3 +1,4 @@
+import { usePlatformCapability } from '@lody/platform/react';
 import {
   useLegacyWorkspaceMutation,
   useLegacyWorkspaceQuery,
@@ -178,14 +179,15 @@ export function useGitHubPrIdentity({
 }) {
   const { t } = useTranslation();
   const { isAuthenticated } = useAuthenticatedConvex();
+  const hasHostedGitHub = usePlatformCapability('githubIntegration');
   const requestedRepoFullName = repoFullName?.trim() || null;
   const legacyStatus = useLegacyWorkspaceQueryStatus(workspaceId);
-  const legacyQueriesEnabled = legacyStatus === 'allowed';
-  const encryptedGithubMode = legacyStatus === 'blocked';
+  const localOnlyMode = !hasHostedGitHub;
+  const legacyQueriesEnabled = hasHostedGitHub && legacyStatus === 'allowed';
+  const encryptedGithubMode = hasHostedGitHub && legacyStatus === 'blocked';
   const githubStatus = useGithubWorkspaceStatus(workspaceId);
-  const hasBaseInputs = Boolean(
-    enabled && workspaceId && requestedRepoFullName && prNumber && prNumber > 0
-  );
+  const hasLocalInputs = Boolean(enabled && requestedRepoFullName && prNumber && prNumber > 0);
+  const hasBaseInputs = Boolean(hasLocalInputs && workspaceId);
   const hasInputs = legacyQueriesEnabled && hasBaseInputs;
   const serverVersions = useLegacyWorkspaceQuery(
     cloudOperations.github.getPrCacheVersions,
@@ -256,16 +258,30 @@ export function useGitHubPrIdentity({
       !isHostedAccessDenied &&
       typeof linkedRepositoryId === 'number' &&
       Boolean(resolvedRepoFullName);
-  const unresolved = legacyQueriesEnabled
-    ? hasInputs && !ready && (isHostedAccessDenied || serverVersions !== undefined)
-    : encryptedGithubMode &&
-      hasBaseInputs &&
-      !ready &&
-      (isHostedAccessDenied ||
-        githubStatus === 'blocked' ||
-        (githubStatus === 'allowed' && workspaceRepos !== undefined));
+  const unresolved = localOnlyMode
+    ? hasLocalInputs
+    : legacyQueriesEnabled
+      ? hasInputs && !ready && (isHostedAccessDenied || serverVersions !== undefined)
+      : encryptedGithubMode &&
+        hasBaseInputs &&
+        !ready &&
+        (isHostedAccessDenied ||
+          githubStatus === 'blocked' ||
+          (githubStatus === 'allowed' && workspaceRepos !== undefined));
+  // Anonymous public-repo probing is restricted to plaintext cloud workspaces;
+  // local-only desktop and E2EE workspaces must never leak private repo names
+  // to public api.github.com.
+  const allowPublicProbe = legacyQueriesEnabled;
   useEffect(() => {
-    if (!unresolved || !visible || !requestedRepoFullName || deferPublicProbe) return undefined;
+    if (
+      !allowPublicProbe ||
+      !unresolved ||
+      !visible ||
+      !requestedRepoFullName ||
+      deferPublicProbe
+    ) {
+      return undefined;
+    }
     let cancelled = false;
     const probeKey = `${key}:${publicAttempt}`;
     void (async () => {
@@ -294,6 +310,7 @@ export function useGitHubPrIdentity({
       cancelled = true;
     };
   }, [
+    allowPublicProbe,
     deferPublicProbe,
     key,
     linkedRepositoryId,
@@ -304,6 +321,7 @@ export function useGitHubPrIdentity({
     visible,
   ]);
   const publicRead =
+    allowPublicProbe &&
     unresolved &&
     publicRepository?.key === key &&
     (linkedRepositoryId === undefined || publicRepository.id === linkedRepositoryId);
@@ -385,17 +403,22 @@ export function useGitHubPrIdentity({
   const activePublicRateLimit = publicProbeRateLimit?.key === key ? publicProbeRateLimit : null;
   const error = useMemo(() => {
     if (!unresolved || publicRead || deferPublicProbe) return null;
-    if (activePublicRateLimit && publicProbeSettled) {
+    if (allowPublicProbe && activePublicRateLimit && publicProbeSettled) {
       return new GitHubRateLimitError({
         status: 403,
         resetAtMs: activePublicRateLimit.resetAtMs,
       });
     }
     if (isHostedAccessDenied) {
-      return publicProbeSettled ? hostedAccessDenied.error : null;
+      return !allowPublicProbe || publicProbeSettled ? hostedAccessDenied.error : null;
     }
-    if (encryptedGithubMode && !publicProbeSettled) {
-      return null;
+    if (localOnlyMode) {
+      return new Error(
+        t(
+          'sessions.prTab.localGhUnavailable',
+          'GitHub CLI (gh) is not signed in or cannot access this repository on this machine.'
+        )
+      );
     }
     return new Error(
       t(
@@ -405,10 +428,11 @@ export function useGitHubPrIdentity({
     );
   }, [
     activePublicRateLimit,
+    allowPublicProbe,
     deferPublicProbe,
-    encryptedGithubMode,
     hostedAccessDenied,
     isHostedAccessDenied,
+    localOnlyMode,
     publicProbeSettled,
     publicRead,
     t,

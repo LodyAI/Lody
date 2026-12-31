@@ -591,3 +591,18 @@ pub fn compare_semver(left: &str, right: &str) -> Ordering {
         _ => left.cmp(right),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn semver_ordering_distinguishes_older_same_and_newer() {
+        assert_eq!(compare_semver("0.1.0", "0.1.0"), Ordering::Equal);
+        assert_eq!(compare_semver("0.2.0", "0.1.0"), Ordering::Greater);
+        assert_eq!(compare_semver("0.0.9", "0.1.0"), Ordering::Less);
+        assert_eq!(compare_semver("1.0.0", "1.0.0-rc.1"), Ordering::Greater);
+        assert_eq!(compare_semver("1.0.0-alpha", "1.0.0-beta"), Ordering::Less);
+    }
+}

@@ -5,7 +5,7 @@ import path from 'path';
 
 import {
   STATUS_VIEW_IDLE_AFTER_MS,
-  statusViewActivityAt,
+  statusViewAttentionAt,
   statusViewIdle,
   statusViewTier,
   type RepoId,
@@ -73,7 +73,6 @@ export function resolveSettledSinceMs(meta: SessionMeta, nowMs: number): number 
     focusRestoredAt: finiteTimestamp(meta.focusRestoredAt),
   };
   const tier = statusViewTier(tierInput, nowMs);
-  const effectiveMessageMs = statusViewActivityAt(activityAt, tierInput.snoozedUntil, nowMs);
   if (tier === 'settled') {
     return tierInput.settledAt;
   }
@@ -81,8 +80,7 @@ export function resolveSettledSinceMs(meta: SessionMeta, nowMs: number): number 
   if (!statusViewIdle(tierInput, nowMs)) {
     return null;
   }
-  const effectiveActivityMs = Math.max(effectiveMessageMs, tierInput.focusRestoredAt ?? 0);
-  return effectiveActivityMs + STATUS_VIEW_IDLE_AFTER_MS;
+  return statusViewAttentionAt(tierInput, nowMs) + STATUS_VIEW_IDLE_AFTER_MS;
 }
 
 /**

@@ -20,13 +20,12 @@ use crate::tonbo_hold::TonboHoldManager;
 use crate::{DaemonDependencies, McpStdioMountBuilder};
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
-    DEFAULT_CANCEL_DRAIN_TIMEOUT_MS, DEFAULT_PERMISSION_TIMEOUT_MS, FrozenTurnInvocation,
-    Generation, KernelAction, KernelEvent, NativeSessionActivity, SessionPhase, SessionState,
-    SteerFlightState, SteerOutcome, TurnOutcome, TurnSourceKind, TurnTerminalReason,
-    WarmAgentHandle, step, turn_id_matches_target,
+    DEFAULT_CANCEL_DRAIN_TIMEOUT_MS, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
+    NativeSessionActivity, SessionPhase, SessionState, SteerFlightState, SteerOutcome, TurnOutcome,
+    TurnSourceKind, TurnTerminalReason, WarmAgentHandle, step, turn_id_matches_target,
 };
 use lody_ports::{
-    AcpEventSink, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
+    AcpEventSink, AcpFailure, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
     AdmittedTurnInput, ClockPort, CustomCommandSpec, DataPlaneSyncPort, DiffCaptureScope,
     HistoryTurnRecord, InboxCategory, LocalProjectId, McpServerMount, PermissionDecision,
     PortError, PortErrorKind, PortResult, SessionId, SteerVerdict, SubmissionStage, TurnId,
@@ -575,10 +574,13 @@ impl AcpEventSink for ActorAcpSink {
             | AcpInboundEvent::SessionTitleUpdated { .. }
             | AcpInboundEvent::ContextWindowUsageUpdated { .. }
             | AcpInboundEvent::SessionUsageUpdated { .. }
+            | AcpInboundEvent::RateLimitsUpdated { .. } => None,
+            AcpInboundEvent::PromptAccepted
             | AcpInboundEvent::ImageGenerationBegin { .. }
             | AcpInboundEvent::ImageGenerationEnd { .. }
-            | AcpInboundEvent::InlineImageChunk { .. }
-            | AcpInboundEvent::RateLimitsUpdated { .. } => None,
+            | AcpInboundEvent::InlineImageChunk { .. } => {
+                Some(KernelEvent::AgentPromptAccepted { generation })
+            }
             AcpInboundEvent::SubagentEvent { event } => {
                 self.send_ordered(ActorEvent::SubagentEvent { event });
                 return;
@@ -631,11 +633,12 @@ pub struct SessionSpawnOptions {
     pub local_project_id: Option<LocalProjectId>,
     pub project_root: Option<PathBuf>,
     pub base_branch: Option<String>,
+    pub new_branch: Option<String>,
     pub use_worktree: bool,
     pub custom_acp: Option<CustomCommandSpec>,
     pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub settling_timeout: Duration,
-    pub permission_timeout: Duration,
+    pub permission_timeout: Option<Duration>,
     pub cancel_drain_timeout: Duration,
     pub supervisor_wake: Option<Arc<tokio::sync::Notify>>,
     pub tonbo_hold: Option<Arc<TonboHoldManager>>,
@@ -670,6 +673,7 @@ struct SessionActor {
     last_acp_archive_target: Option<(AcpSpawnSpec, String)>,
     prepare_abort: Option<AbortHandle>,
     worktree_lease: Option<WorktreeLease>,
+    direct_branch_applied: bool,
     active_turn: Arc<Mutex<Option<BufferedPortTurn>>>,
     history_sink: Arc<PortHistorySink>,
     pending_settlement_turn_id: Option<String>,
@@ -735,9 +739,9 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         opts.depth,
     );
     state.inbox.paused = opts.initial_inbox_paused;
-    let perm_ms =
-        u64::try_from(opts.permission_timeout.as_millis()).unwrap_or(DEFAULT_PERMISSION_TIMEOUT_MS);
-    state.permission_timeout_ms = perm_ms;
+    state.permission_timeout_ms = opts
+        .permission_timeout
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     state.has_worktree_or_project = opts.use_worktree || opts.project_root.is_some();
     let active_turn = Arc::new(Mutex::new(None));
     let history_sink = Arc::new(PortHistorySink::new(
@@ -768,6 +772,7 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         last_acp_archive_target: None,
         prepare_abort: None,
         worktree_lease: None,
+        direct_branch_applied: false,
         active_turn: Arc::clone(&active_turn),
         history_sink,
         pending_settlement_turn_id: None,
@@ -1147,6 +1152,11 @@ impl SessionActor {
         }
     }
 
+    fn can_retry_prompt(&self, generation: Generation, failure: Option<&AcpFailure>) -> bool {
+        !matches!(failure, Some(AcpFailure::SessionNotFound { .. }))
+            && matches!(&self.state.phase, SessionPhase::Running(r) if r.generation == generation && r.can_retry_stale_acp_before_events(self.state.workspace_encrypted))
+    }
+
     async fn handle_actor_event(&mut self, actor_ev: ActorEvent) {
         match actor_ev {
             ActorEvent::WakeInbox => {
@@ -1162,12 +1172,7 @@ impl SessionActor {
                 failure,
             } => {
                 self.last_acp_failure = failure.clone();
-                let can_retry = matches!(
-                    &self.state.phase,
-                    SessionPhase::Running(r)
-                        if r.generation == generation
-                            && r.can_retry_stale_acp_before_events(self.state.workspace_encrypted)
-                );
+                let can_retry = self.can_retry_prompt(generation, failure.as_ref());
                 let (_, events) = prompt_failure_kernel_events(
                     failure.as_ref(),
                     &message,
@@ -1231,6 +1236,7 @@ impl SessionActor {
                             mcp_selection_digest,
                             owner_user_id: self.state.default_requester_user_id.clone(),
                             advertises_session_activity,
+                            reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
                         };
                         let relay_leases = self
                             .claimed_mcp_mounts
@@ -2235,6 +2241,8 @@ impl SessionActor {
                 let data_plane = self.data_plane.clone();
                 let workspace = self.opts.workspace_id.clone();
                 let custom = self.opts.custom_acp.is_some();
+                let identity =
+                    lody_env::AgentSessionIdentity::independent(self.opts.session_id.0.clone());
                 let active_generation = Arc::new(AtomicU64::new(generation.0));
                 let prompt_in_flight = Arc::new(AtomicBool::new(false));
                 let exited = Arc::new(AtomicBool::new(false));
@@ -2256,7 +2264,7 @@ impl SessionActor {
                     let result = tokio::task::spawn_blocking(move || {
                         let _held_permit = permit;
                         let data_dir_for_launch = data_dir_opt.clone();
-                        let (launch, profile, broker) = if custom {
+                        let (mut launch, profile, broker) = if custom {
                             (spec_for_launch, None, None)
                         } else {
                             resolve_local_agent(
@@ -2267,6 +2275,7 @@ impl SessionActor {
                                 spec_for_launch,
                             )?
                         };
+                        identity.apply(&mut launch.env);
                         let port = if let Some(ref p) = profile {
                             let mut lease = if p.uses_lease() {
                                 Some(
@@ -2339,6 +2348,7 @@ impl SessionActor {
                     mcp_selection_digest: self.state.default_mcp_selection_digest.clone(),
                     owner_user_id: self.state.default_requester_user_id.clone(),
                     advertises_session_activity,
+                    reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
                 };
                 follow_ups.push_back(KernelEvent::AgentPrepared {
                     generation,
@@ -2426,10 +2436,7 @@ impl SessionActor {
                     if let Err(err) = slot.port.send_prompt(&prompt_text) {
                         slot.prompt_in_flight.store(false, Ordering::SeqCst);
                         self.last_acp_failure = err.acp_failure().cloned();
-                        let can_retry = matches!(
-                            &self.state.phase,
-                            SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(self.state.workspace_encrypted)
-                        );
+                        let can_retry = self.can_retry_prompt(generation, err.acp_failure());
                         let (_, events) = prompt_failure_kernel_events(
                             err.acp_failure(),
                             &err.message,
@@ -2696,16 +2703,59 @@ impl SessionActor {
                     .flatten()
                     .and_then(|meta| meta.branch_name)
             });
-            let lease = self.deps.worktree.acquire_or_restore_worktree(
+            let validated_new = self
+                .opts
+                .new_branch
+                .as_deref()
+                .map(lody_ports::GitBranchName::parse)
+                .transpose()?;
+            let lease = self.deps.worktree.acquire_worktree_with_mode(
                 pid,
                 root,
                 &self.opts.session_id,
-                self.opts.base_branch.as_deref(),
-                restore_branch_name.as_deref(),
+                lody_ports::WorktreeBranchMode::from_parts(
+                    self.opts.base_branch.as_deref(),
+                    restore_branch_name.as_deref(),
+                    validated_new.as_ref(),
+                ),
             )?;
             let path = lease.worktree_path.clone();
             self.worktree_lease = Some(lease);
             return Ok(path);
+        }
+        if !self.opts.use_worktree
+            && !self.direct_branch_applied
+            && let Some(root) = &self.opts.project_root
+        {
+            let validated_new = self
+                .opts
+                .new_branch
+                .as_deref()
+                .map(lody_ports::GitBranchName::parse)
+                .transpose()?;
+            let target = if let Some(ref name) = validated_new {
+                Some(lody_ports::DirectCheckoutTarget::NewBranch {
+                    name,
+                    base: self.opts.base_branch.as_deref(),
+                })
+            } else {
+                self.opts
+                    .base_branch
+                    .as_deref()
+                    .map(lody_ports::DirectCheckoutTarget::Existing)
+            };
+            if let Some(target) = target {
+                let outcome = self.deps.worktree.checkout_local_branch(root, target);
+                if !outcome.success {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        outcome
+                            .error
+                            .unwrap_or_else(|| "Failed to checkout branch".into()),
+                    ));
+                }
+                self.direct_branch_applied = true;
+            }
         }
         Ok(self
             .opts
@@ -2875,123 +2925,5 @@ fn resolve_local_agent(
 }
 
 #[cfg(test)]
-mod elicitation_deadline_tests {
-    use super::*;
-    use crate::session_history_sink::{LoroHistorySink, SessionHistorySink};
-    use lody_ports::{
-        DataPlaneDelta, DataPlaneRoom, DataPlaneSyncResult, LoroSessionDocMutation, VirtualClock,
-    };
-    use serde_json::json;
-
-    #[derive(Default)]
-    struct CapturingDp {
-        mutations: Mutex<Vec<LoroSessionDocMutation>>,
-    }
-
-    impl DataPlaneSyncPort for CapturingDp {
-        fn export_room_delta(
-            &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: Option<&str>,
-        ) -> PortResult<DataPlaneSyncResult> {
-            Ok(DataPlaneSyncResult {
-                server_version: None,
-                payload: None,
-            })
-        }
-        fn import_room_delta(
-            &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: DataPlaneDelta,
-        ) -> PortResult<Option<String>> {
-            Ok(None)
-        }
-        fn mutate_loro_session_doc(
-            &self,
-            _: &WorkspaceId,
-            _: &str,
-            _: bool,
-            mutation: &LoroSessionDocMutation,
-        ) -> PortResult<Option<String>> {
-            self.mutations.lock().push(mutation.clone());
-            Ok(Some("ok".to_owned()))
-        }
-    }
-
-    #[tokio::test]
-    async fn stored_elicitation_history_item_has_absolute_deadline_matching_kernel() {
-        let now_ms = 1_700_000_000_500u64;
-        let expected_epoch_sec = (now_ms + 120_000) / 1_000;
-        let expected_deadline_ms = expected_epoch_sec * 1_000;
-
-        let mut meta = Some(json!({
-            "lody": { "elicitation": { "version": 1, "questions": [], "autoResolveAfterSeconds": 120 } },
-            "ai.lody/elicitation": { "version": 1, "questions": [] },
-            "codex": { "requestUserInput": { "version": 1, "questions": [] } }
-        }));
-        materialize_elicitation_deadline(meta.as_mut(), now_ms);
-        let kernel_deadline = extract_auto_resolve_at_ms(&[], meta.as_ref(), now_ms);
-        assert_eq!(kernel_deadline, Some(expected_deadline_ms));
-
-        let dp_raw = Arc::new(CapturingDp::default());
-        let sink = LoroHistorySink {
-            data_plane: Arc::clone(&dp_raw) as Arc<dyn DataPlaneSyncPort>,
-            push_sink: Arc::new(RwLock::new(None)),
-            roost_mutated: Arc::new(RwLock::new(None)),
-            clock: Arc::new(VirtualClock::new(now_ms)),
-            workspace_id: WorkspaceId("ws-1".to_owned()),
-            session_id: "s-1".to_owned(),
-            is_roost: false,
-            writer: None,
-            unconfirmed_write_error: Arc::new(Mutex::new(None)),
-            pending_tool_details: Default::default(),
-            worktree: None,
-            data_dir: None,
-        };
-        sink.publish_permission_prompt(
-            "t-1",
-            "a-1",
-            PermissionPromptInput {
-                request_id: "req-1".to_owned(),
-                tool_call_id: "tc-1".to_owned(),
-                title: Some("Pick".to_owned()),
-                options: vec![json!({ "optionId": "answer", "kind": "allow_once" })],
-                meta,
-                now_ms,
-            },
-        )
-        .await;
-
-        let mutations = dp_raw.mutations.lock();
-        let stored_pr = mutations
-            .iter()
-            .find_map(|m| match m {
-                LoroSessionDocMutation::UpsertAssistantToolCall {
-                    permission_request: Some(pr),
-                    ..
-                } => Some(pr),
-                _ => None,
-            })
-            .expect("stored permissionRequest mutation");
-        let stored_meta = &stored_pr["_meta"];
-        assert_eq!(
-            stored_meta["lody"]["elicitation"]["autoResolveAtEpochSeconds"],
-            expected_epoch_sec
-        );
-        assert_eq!(
-            stored_meta["ai.lody/elicitation"]["autoResolveAtEpochSeconds"],
-            expected_epoch_sec
-        );
-        assert_eq!(
-            stored_meta["codex"]["requestUserInput"]["autoResolveAt"],
-            expected_deadline_ms
-        );
-        assert!(
-            stored_meta["lody"]["elicitation"]
-                .get("autoResolveAfterSeconds")
-                .is_none()
-        );
-    }
-}
+#[path = "actor/elicitation_deadline_tests.rs"]
+mod elicitation_deadline_tests;

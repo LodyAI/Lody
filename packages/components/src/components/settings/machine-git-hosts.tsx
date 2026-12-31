@@ -1,3 +1,4 @@
+import { useQuery } from '@tanstack/react-query';
 import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
@@ -53,6 +54,13 @@ import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { GitLabIcon } from '@/lib/git-host-presentation';
 import { toast } from '@/lib/toast';
 import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
+import { useLodyQueryClient } from '@/lib/query-client';
+import {
+  gitHostsDiscoverQueryOptions,
+  gitHostsQueryOptions,
+  settingsMachineRpcKeys,
+  type MachineGitHostsDiscoverResult,
+} from '@/queries/settings';
 import { settingsRecordsCard } from './compact-layout';
 import { CollapsibleSection, Field, FormMessage } from './form-primitives';
 import { MachinePills, type MachinePillItem } from './machine-pills';
@@ -175,7 +183,7 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
-    fontSize: '13px',
+    fontSize: uiText.subheadlineSize,
     color: colors.label,
     cursor: 'pointer',
   },
@@ -185,7 +193,7 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
     color: colors.secondaryLabel,
   },
   tokenBarActions: {
@@ -203,7 +211,7 @@ const styles = stylex.create({
     paddingBlock: space[2],
     borderRadius: radius.medium,
     cornerShape: corner.shape,
-    fontSize: '12px',
+    fontSize: uiText.footnoteSize,
     lineHeight: 1.35,
   },
   testOk: {
@@ -400,10 +408,14 @@ function draftToInput(
   };
 }
 
+const EMPTY_HOSTS: MachineGitHostSummary[] = [];
+const EMPTY_DISCOVERED: DiscoveredGitHostCandidate[] = [];
+
 /**
- * Generation-fenced state hook for machine-local Git host RPCs.
- * Keeps load-request spinner fencing separate from hosts-version fencing so a
- * fast `discover` response never strands `loading === true`.
+ * TanStack Query backed hook for machine-local Git host RPCs.
+ * Keeps `list` and `discover` on sibling keys so mutations cancel only `list`
+ * without disturbing discovery, while still painting discovered snapshots ahead
+ * of a slow `list` probe.
  */
 export function useMachineGitHosts(
   machineId: MachineId,
@@ -412,25 +424,16 @@ export function useMachineGitHosts(
   onConnected?: (id: string) => void
 ) {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const [hosts, setHosts] = useState<MachineGitHostSummary[]>([]);
-  const [discovered, setDiscovered] = useState<DiscoveredGitHostCandidate[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [discovering, setDiscovering] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const workspaceId = runtime?.workspaceId ?? '';
+  const queryClient = useLodyQueryClient();
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const tRef = useRef(t);
   tRef.current = t;
   const activeRef = useRef(true);
-  const loadReqIdRef = useRef(0);
-  const hostsVersionRef = useRef(0);
-  const discoverReqIdRef = useRef(0);
 
   useEffect(() => {
     activeRef.current = true;
-    loadReqIdRef.current += 1;
-    hostsVersionRef.current += 1;
-    discoverReqIdRef.current += 1;
     return () => {
       activeRef.current = false;
     };
@@ -478,10 +481,49 @@ export function useMachineGitHosts(
     [machineId, prepareMachine, runtime]
   );
 
-  const applyHosts = useCallback((nextHosts: MachineGitHostSummary[]) => {
-    hostsVersionRef.current += 1;
-    setHosts(nextHosts);
-  }, []);
+  const hostsQueryKey = useMemo(
+    () => settingsMachineRpcKeys.gitHosts(workspaceId, machineId),
+    [workspaceId, machineId]
+  );
+  const discoverQueryKey = useMemo(
+    () => settingsMachineRpcKeys.gitHostsDiscover(workspaceId, machineId),
+    [workspaceId, machineId]
+  );
+
+  const hostsQuery = useQuery(
+    gitHostsQueryOptions({
+      runtime,
+      workspaceId,
+      machineId,
+      enabled,
+      requestGitHost,
+      errorFallback: t('settings.gitHosts.loadError', 'Failed to load Git hosts.'),
+    }),
+    queryClient
+  );
+  const discoverQuery = useQuery(
+    gitHostsDiscoverQueryOptions({
+      runtime,
+      workspaceId,
+      machineId,
+      enabled,
+      requestGitHost,
+    }),
+    queryClient
+  );
+
+  const applyHosts = useCallback(
+    (nextHosts: MachineGitHostSummary[]) => {
+      void queryClient.cancelQueries({ queryKey: hostsQueryKey, exact: true });
+      void queryClient.cancelQueries({ queryKey: discoverQueryKey, exact: true });
+      queryClient.setQueryData<MachineGitHostSummary[]>(hostsQueryKey, nextHosts);
+      queryClient.setQueryData<MachineGitHostsDiscoverResult | undefined>(
+        discoverQueryKey,
+        (previous) => (previous ? { discovered: previous.discovered } : previous)
+      );
+    },
+    [discoverQueryKey, hostsQueryKey, queryClient]
+  );
 
   const withBusy = useCallback(async <T,>(id: string, work: () => Promise<T>): Promise<T> => {
     setBusyIds((prev) => new Set(prev).add(id));
@@ -501,63 +543,72 @@ export function useMachineGitHosts(
   const loadHosts = useCallback(
     async (options?: { probe?: boolean; forceRefresh?: boolean }) => {
       if (!runtime || !enabled) return;
-      const reqId = ++loadReqIdRef.current;
-      const versionAtStart = hostsVersionRef.current;
-      setLoading(true);
-      setLoadError(null);
       try {
-        const result = await requestGitHost({
-          action: 'list',
-          ...(options?.probe ? { probe: true } : {}),
-          ...(options?.forceRefresh ? { forceRefresh: true } : {}),
+        const nextHosts = await queryClient.fetchQuery({
+          ...gitHostsQueryOptions({
+            runtime,
+            workspaceId,
+            machineId,
+            enabled: true,
+            requestGitHost,
+            errorFallback: tRef.current('settings.gitHosts.loadError', 'Failed to load Git hosts.'),
+            probe: Boolean(options?.probe),
+            forceRefresh: options?.forceRefresh,
+          }),
+          staleTime: 0,
         });
-        if (!activeRef.current || reqId !== loadReqIdRef.current) return;
-        if (!result.ok) {
-          setLoadError(
-            result.error || tRef.current('settings.gitHosts.loadError', 'Failed to load Git hosts.')
+        if (options?.forceRefresh || nextHosts.length > 0) {
+          queryClient.setQueryData<MachineGitHostsDiscoverResult | undefined>(
+            discoverQueryKey,
+            (previous) => (previous ? { discovered: previous.discovered } : previous)
           );
-          return;
         }
-        if (hostsVersionRef.current === versionAtStart) {
-          // Discovery can paint before this probe. Preserve those rows if the
-          // older list was empty, but let checked summaries replace snapshots.
-          if (result.hosts?.length || options?.forceRefresh) applyHosts(result.hosts ?? []);
-        }
-      } finally {
-        if (activeRef.current && reqId === loadReqIdRef.current) setLoading(false);
+      } catch {
+        // Error state is surfaced via hostsQuery.error.
       }
     },
-    [applyHosts, enabled, machineId, requestGitHost, runtime]
+    [discoverQueryKey, enabled, machineId, queryClient, requestGitHost, runtime, workspaceId]
   );
 
   const scanDiscovered = useCallback(
     async (includeHosts = true) => {
       if (!runtime || !enabled) return;
-      const discoverReqId = ++discoverReqIdRef.current;
-      const versionAtStart = hostsVersionRef.current;
-      setDiscovering(true);
       try {
-        const result = await requestGitHost({
-          action: 'discover',
-          probe: true,
+        await queryClient.cancelQueries({ queryKey: discoverQueryKey, exact: true });
+        await queryClient.fetchQuery({
+          ...gitHostsDiscoverQueryOptions({
+            runtime,
+            workspaceId,
+            machineId,
+            enabled: true,
+            requestGitHost,
+            includeHosts,
+          }),
+          staleTime: 0,
         });
-        if (!activeRef.current || discoverReqId !== discoverReqIdRef.current) return;
-        if (!result.ok) return;
-        setDiscovered(result.discovered ?? []);
-        if (includeHosts && result.hosts && hostsVersionRef.current === versionAtStart) {
-          setHosts(result.hosts);
-        }
-      } finally {
-        if (activeRef.current && discoverReqId === discoverReqIdRef.current) setDiscovering(false);
+      } catch {
+        // Discovery errors are non-fatal; existing hosts stay visible.
       }
     },
-    [enabled, machineId, requestGitHost, runtime]
+    [discoverQueryKey, enabled, machineId, queryClient, requestGitHost, runtime, workspaceId]
   );
 
-  useEffect(() => {
-    void loadHosts({ probe: true });
-    void scanDiscovered();
-  }, [loadHosts, scanDiscovered]);
+  const hosts = useMemo(() => {
+    if (hostsQuery.data && hostsQuery.data.length > 0) return hostsQuery.data;
+    if (discoverQuery.data?.hosts && discoverQuery.data.hosts.length > 0) {
+      return discoverQuery.data.hosts;
+    }
+    return hostsQuery.data ?? EMPTY_HOSTS;
+  }, [discoverQuery.data?.hosts, hostsQuery.data]);
+  const discovered = discoverQuery.data?.discovered ?? EMPTY_DISCOVERED;
+  const loading = Boolean(enabled && runtime && hostsQuery.isFetching);
+  const discovering = Boolean(enabled && runtime && discoverQuery.isFetching);
+  const loadError =
+    enabled && runtime && hostsQuery.isError
+      ? hostsQuery.error instanceof Error
+        ? hostsQuery.error.message
+        : t('settings.gitHosts.loadError', 'Failed to load Git hosts.')
+      : null;
 
   const upsertHost = useCallback(
     async (input: GitHostUpsertInput, options?: GitHostRequestOptions) => {
@@ -575,9 +626,9 @@ export function useMachineGitHosts(
       // only this panel's state is skipped once it has gone.
       if (!result.ok) return { ok: false as const, error: result.error };
       invalidateGitLabMachineCache(machineId);
-      if (activeRef.current) {
-        if (result.hosts) applyHosts(result.hosts);
-        if (result.host?.status === 'connected') onConnected?.(result.host.id);
+      if (result.hosts) applyHosts(result.hosts);
+      if (activeRef.current && result.host?.status === 'connected') {
+        onConnected?.(result.host.id);
       }
       return { ok: true as const };
     },
@@ -640,14 +691,17 @@ export function useMachineGitHosts(
           action: 'test',
           instanceId: host.id,
         });
-        if (!activeRef.current) return;
         if (!result.ok) {
-          toast.error(
-            result.error || tRef.current('settings.gitHosts.testFailed', 'Connection test failed.')
-          );
+          if (activeRef.current) {
+            toast.error(
+              result.error ||
+                tRef.current('settings.gitHosts.testFailed', 'Connection test failed.')
+            );
+          }
           return;
         }
         if (result.hosts) applyHosts(result.hosts);
+        if (!activeRef.current) return;
         if (result.testResult?.ok) {
           toast.success(
             tRef.current('settings.gitHosts.testSuccess', 'Connected to {{host}}', {
@@ -674,19 +728,27 @@ export function useMachineGitHosts(
           action: 'remove',
           instanceId: host.id,
         });
-        if (!activeRef.current) return;
         if (!result.ok) {
-          toast.error(
-            result.error ||
-              tRef.current('settings.gitHosts.removeFailed', 'Failed to remove Git host.')
-          );
+          if (activeRef.current) {
+            toast.error(
+              result.error ||
+                tRef.current('settings.gitHosts.removeFailed', 'Failed to remove Git host.')
+            );
+          }
           return;
         }
         invalidateGitLabMachineCache(machineId);
         if (result.hosts) applyHosts(result.hosts);
         updateProjects(machineId, { removeInstance: host.id });
         // A probe made with the removed token no longer describes this instance.
-        setDiscovered((previous) => previous.filter((item) => item.id !== host.id));
+        queryClient.setQueryData<MachineGitHostsDiscoverResult | undefined>(
+          discoverQueryKey,
+          (previous) =>
+            previous
+              ? { discovered: previous.discovered.filter((item) => item.id !== host.id) }
+              : previous
+        );
+        if (!activeRef.current) return;
         void scanDiscovered(false);
         toast.success(
           tRef.current('settings.gitHosts.removed', 'Removed {{host}}', {
@@ -695,7 +757,17 @@ export function useMachineGitHosts(
         );
       });
     },
-    [applyHosts, machineId, requestGitHost, runtime, scanDiscovered, updateProjects, withBusy]
+    [
+      applyHosts,
+      discoverQueryKey,
+      machineId,
+      queryClient,
+      requestGitHost,
+      runtime,
+      scanDiscovered,
+      updateProjects,
+      withBusy,
+    ]
   );
 
   const instances = useMemo(() => {

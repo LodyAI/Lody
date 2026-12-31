@@ -1183,7 +1183,7 @@ impl DaemonRuntime {
         req: McpSessionManageRequest,
     ) -> PortResult<AppResponse> {
         if matches!(req.action, McpSessionManageAction::Share { .. })
-            && (!crate::remote_sync_runner::is_cloud_workspace_id(&req.workspace_id)
+            && (!crate::cloud_mounts::is_cloud_workspace_id(&req.workspace_id)
                 || self
                     .deps
                     .backend

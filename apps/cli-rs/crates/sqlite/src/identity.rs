@@ -7,7 +7,6 @@ use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -46,37 +45,6 @@ struct MachineIdentityAnchor {
     version: u32,
     machine_id: String,
     host_fingerprint_hash: String,
-}
-
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut block_key = [0u8; 64];
-    if key.len() > 64 {
-        let hashed = Sha256::digest(key);
-        block_key[..32].copy_from_slice(&hashed);
-    } else {
-        block_key[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= block_key[i];
-        opad[i] ^= block_key[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    let outer_digest = outer.finalize();
-
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&outer_digest);
-    out
 }
 
 pub fn normalize_hardware_id(raw: &str) -> Option<String> {
@@ -146,24 +114,6 @@ pub fn compute_host_fingerprint_hash(platform: &str, raw_hardware_id: &str) -> S
     sha256_hex(&format!(
         "lody:host-fingerprint:v1:{platform}:{raw_hardware_id}"
     ))
-}
-
-pub fn derive_deterministic_machine_id(
-    namespace: &str,
-    user_identity: &str,
-    raw_hardware_id: &str,
-) -> MachineId {
-    let msg = format!("lody:machine-id:v1:{namespace}:{user_identity}");
-    let digest = hmac_sha256(raw_hardware_id.as_bytes(), msg.as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x50;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    MachineId(format_uuid_bytes(&bytes))
-}
-
-fn format_uuid_bytes(bytes: &[u8; 16]) -> String {
-    Uuid::from_bytes(*bytes).hyphenated().to_string()
 }
 
 fn short_random_hex(len: usize) -> String {
@@ -494,7 +444,7 @@ impl LocalMachineIdentityStore {
         }
     }
 
-    fn recover_from_anchor_or_hardware(&self) -> Option<MachineId> {
+    fn recover_from_anchor(&self) -> Option<MachineId> {
         let raw_hw = self.resolve_hardware_id()?;
         let fp = compute_host_fingerprint_hash(self.cfg.platform, &raw_hw);
         if let Some(anchor) = self.read_anchor()
@@ -502,11 +452,7 @@ impl LocalMachineIdentityStore {
         {
             return Some(MachineId(anchor.machine_id));
         }
-        Some(derive_deterministic_machine_id(
-            &self.cfg.namespace,
-            &self.cfg.user_identity,
-            &raw_hw,
-        ))
+        None
     }
 }
 
@@ -536,7 +482,7 @@ impl MachineIdentityPort for LocalMachineIdentityStore {
         }
 
         let candidate = if self.cfg.is_default_data_dir {
-            self.recover_from_anchor_or_hardware()
+            self.recover_from_anchor()
                 .unwrap_or_else(|| generate_random_uuid_v4(&self.cfg.data_dir))
         } else {
             generate_random_uuid_v4(&self.cfg.data_dir)

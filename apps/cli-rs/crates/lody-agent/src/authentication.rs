@@ -1,11 +1,12 @@
 use crate::NoopAcpEventSink;
 use crate::launch::builtin::{ResolvedBuiltinAuthLaunch, resolve_builtin_auth_launch};
+use crate::launch::env_pipeline;
 use crate::launch::{LaunchRequest, resolve as resolve_acp_launch};
 use crate::managed_runtime::InFlightRegistry;
 use crate::protocol::ProtocolVersionCache;
 use crate::session::handshake::{NegotiateOptions, negotiate};
 use crate::session::process::{
-    ProcessSupervisor, STDERR_JOIN_TIMEOUT, SignalOnDrop, cleanup_standalone_pgid,
+    ProcessSupervisor, STDERR_JOIN_TIMEOUT, SignalOnDrop, apply_child_env, cleanup_standalone_pgid,
     graceful_shutdown_standalone_child, wait_done_signal,
 };
 use crate::session::reader::{
@@ -28,6 +29,112 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+#[cfg(target_os = "linux")]
+const LINUX_DESKTOP_BROWSER_ENV_KEYS: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_CURRENT_DESKTOP",
+    "DESKTOP_SESSION",
+    "KDE_FULL_SESSION",
+    "GNOME_DESKTOP_SESSION_ID",
+    "MATE_DESKTOP_SESSION_ID",
+];
+
+#[cfg(target_os = "linux")]
+const LINUX_XDG_OPEN_SHIM: &str = "#!/bin/sh\nexit 1\n";
+
+#[cfg(target_os = "macos")]
+const DARWIN_OPEN_SHIM: &str = "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    http://*|https://*) exit 1 ;;\n  esac\ndone\nexec /usr/bin/open \"$@\"\n";
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn create_browser_shim_dir() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempfile::Builder::new()
+        .prefix("lody-auth-nobrowser-")
+        .tempdir()?;
+    #[cfg(target_os = "linux")]
+    let (name, script) = ("xdg-open", LINUX_XDG_OPEN_SHIM);
+    #[cfg(target_os = "macos")]
+    let (name, script) = ("open", DARWIN_OPEN_SHIM);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(dir.path().join(name))?;
+    file.write_all(script.as_bytes())?;
+    Ok(dir)
+}
+
+/// Holds a sanitized authentication child environment together with its
+/// temporary browser-opener shim directory (RAII-cleaned on drop).
+#[must_use = "holds the temporary browser-suppression shim directory until the auth child exits"]
+struct SuppressedBrowserEnv {
+    env: BTreeMap<String, String>,
+    removed_keys: Vec<&'static str>,
+    _shim_dir: Option<tempfile::TempDir>,
+}
+
+impl SuppressedBrowserEnv {
+    fn from_env(mut env: BTreeMap<String, String>) -> Self {
+        env.retain(|k, _| !k.eq_ignore_ascii_case("BROWSER"));
+        env.insert("BROWSER".to_string(), "none".to_string());
+
+        #[cfg(target_os = "linux")]
+        let removed_keys = LINUX_DESKTOP_BROWSER_ENV_KEYS.to_vec();
+        #[cfg(not(target_os = "linux"))]
+        let removed_keys = Vec::new();
+        for &key in &removed_keys {
+            env.remove(key);
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let shim_dir = env
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("PATH"))
+            .cloned()
+            .and_then(|path_key| {
+                let existing = env.get(&path_key).cloned().unwrap_or_default();
+                let dir = create_browser_shim_dir().debug_on_err("acp_auth.browser_shim")?;
+                let next_path = if existing.is_empty() {
+                    dir.path().display().to_string()
+                } else {
+                    format!(
+                        "{}{}{existing}",
+                        dir.path().display(),
+                        env_pipeline::path_delimiter()
+                    )
+                };
+                env.insert(path_key, next_path);
+                Some(dir)
+            });
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let shim_dir = None;
+
+        Self {
+            env,
+            removed_keys,
+            _shim_dir: shim_dir,
+        }
+    }
+
+    fn remove_env(&mut self, key: &'static str) {
+        self.env.remove(key);
+        self.removed_keys.push(key);
+    }
+
+    fn env(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+
+    fn removed_keys(&self) -> &[&'static str] {
+        &self.removed_keys
+    }
+
+    fn apply_to_command(&self, cmd: &mut Command) {
+        apply_child_env(cmd, &self.env, &self.removed_keys);
+    }
+}
 
 #[derive(Debug, Clone)]
 enum InteractionReply {
@@ -281,6 +388,9 @@ fn schema_to_authentication_form(schema: &Value) -> Option<Value> {
         } else {
             "text"
         };
+        // JSON Schema's `required` only means the key is present. `minLength: 0`
+        // marks a text prompt whose provider accepts a blank answer.
+        let allows_empty = prop.get("minLength").and_then(Value::as_u64) == Some(0);
         let mut field = serde_json::Map::new();
         field.insert("id".to_string(), json!(id));
         field.insert("type".to_string(), json!(field_type));
@@ -290,7 +400,7 @@ fn schema_to_authentication_form(schema: &Value) -> Option<Value> {
         }
         field.insert(
             "required".to_string(),
-            json!(required_set.contains(id.as_str())),
+            json!(required_set.contains(id.as_str()) && !(field_type != "select" && allows_empty)),
         );
         if field_type != "secret"
             && let Some(def) = prop.get("default").and_then(Value::as_str)
@@ -866,13 +976,9 @@ fn run_builtin_cli_auth(
     clock: &dyn ClockPort,
     on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
 ) -> Result<AcpAuthenticateOutcome, AcpFailure> {
+    let child_env = SuppressedBrowserEnv::from_env(launch.env.clone());
     let mut cmd = Command::new(&launch.command);
-    if launch.env.keys().any(|k| k.eq_ignore_ascii_case("PATH")) {
-        cmd.env_clear();
-    }
-    for (k, v) in &launch.env {
-        cmd.env(k, v);
-    }
+    child_env.apply_to_command(&mut cmd);
     cmd.env("NO_COLOR", "1")
         .env_remove("FORCE_COLOR")
         .args(&launch.args)
@@ -1109,10 +1215,11 @@ fn run_protocol_auth(
         base_env,
         bin_progress,
     );
-    let mut launch = resolve_acp_launch(&launch_req)?;
+    let launch = resolve_acp_launch(&launch_req)?;
+    let mut child_env = SuppressedBrowserEnv::from_env(launch.env);
     // Process stdout is the ACP JSON-RPC channel; remove TERM so headless
     // browser launchers cannot fall back to text browsers onto stdout.
-    launch.env.remove("TERM");
+    child_env.remove_env("TERM");
     let auth_workdir = tempfile::Builder::new()
         .prefix("lody-acp-auth-")
         .tempdir()
@@ -1121,11 +1228,12 @@ fn run_protocol_auth(
             detail: e.to_string(),
         })?;
 
-    let (supervisor, stdout) = ProcessSupervisor::spawn(
+    let (supervisor, stdout) = ProcessSupervisor::spawn_with_env_removals(
         &launch.command,
         &launch.args,
         Some(auth_workdir.path()),
-        &launch.env,
+        child_env.env(),
+        child_env.removed_keys(),
         &launch.agent_identity_key,
     )?;
     let state = Arc::new(parking_lot::Mutex::new(ConnState::new(
@@ -1633,6 +1741,15 @@ process.exit(0);
         assert_eq!(form["fields"][0]["options"][0]["value"], "us");
         assert_eq!(form["fields"][0]["options"][0]["label"], "United States");
 
+        let blank_allowed = schema_to_authentication_form(&json!({
+            "properties": {
+                "domain": { "type": "string", "title": "Domain", "minLength": 0 }
+            },
+            "required": ["domain"]
+        }))
+        .expect("empty-allowed text form");
+        assert_eq!(blank_allowed["fields"][0]["required"], false);
+
         assert_eq!(
             parse_expires_in_seconds("This code expires in 15 minutes."),
             Some(900)
@@ -1724,6 +1841,9 @@ process.stdin.on("end", () => {
             &script,
             r#"
 import readline from "node:readline";
+if (process.env.BROWSER !== "none") {
+  process.exit(3);
+}
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let pendingAuthId = null;
@@ -1836,5 +1956,118 @@ rl.on("line", (line) => {
             .is_none()
         );
         assert!(extract_auth_url_from_line("kimi", "https://www.kimi.com/docs").is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn builtin_cli_auth_suppresses_host_browser_launch_and_cleans_up_shim_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let spy_bin = temp.path().join("spy-bin");
+        std::fs::create_dir_all(&spy_bin).unwrap();
+        let spy_log = temp.path().join("browser-opened.log");
+        let report_path = temp.path().join("child-env.json");
+        let opener_name = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let spy_opener = spy_bin.join(opener_name);
+        std::fs::write(
+            &spy_opener,
+            format!("#!/bin/sh\necho \"$*\" >> {}\n", spy_log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&spy_opener, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let script = temp.path().join("mock-browser-auth.mjs");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import {{ spawnSync }} from "node:child_process";
+import {{ writeFileSync }} from "node:fs";
+const url = "https://accounts.google.com/o/oauth2/auth?client_id=test&state=rust-synthetic";
+const res = spawnSync(process.platform === "darwin" ? "open" : "xdg-open", [url], {{ stdio: "ignore" }});
+writeFileSync({:?}, JSON.stringify({{
+  BROWSER: process.env.BROWSER ?? null,
+  DISPLAY: process.env.DISPLAY ?? null,
+  DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS ?? null,
+  firstPath: (process.env.PATH ?? "").split(":")[0] ?? "",
+  openerStatus: res.status,
+}}));
+process.stdout.write("Open " + url + "\n");"#,
+                report_path.to_string_lossy().into_owned()
+            ),
+        )
+        .unwrap();
+
+        let env = BTreeMap::from([
+            (
+                "PATH".to_string(),
+                format!(
+                    "{}:{}",
+                    spy_bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            ),
+            (
+                "BROWSER".to_string(),
+                spy_opener.to_string_lossy().into_owned(),
+            ),
+            ("DISPLAY".to_string(), ":0".to_string()),
+            (
+                "DBUS_SESSION_BUS_ADDRESS".to_string(),
+                "unix:path=/run/user/1000/bus".to_string(),
+            ),
+        ]);
+        let launch = ResolvedBuiltinAuthLaunch {
+            command: std::path::PathBuf::from("node"),
+            args: vec![script.to_string_lossy().into_owned()],
+            env,
+            cwd: Some(temp.path().to_path_buf()),
+        };
+        let handle = ActiveAuthHandle::new("antigravity".to_string());
+        let events = Arc::new(Mutex::new(Vec::<AcpAuthenticationProgress>::new()));
+        let events_cb = Arc::clone(&events);
+
+        let outcome = run_builtin_cli_auth(
+            &launch,
+            "antigravity",
+            "req-auth-nobrowser",
+            &handle,
+            &VirtualClock::default(),
+            &move |ev| events_cb.lock().expect("events lock").push(ev),
+        )
+        .expect("builtin auth outcome");
+
+        assert!(outcome.success && !spy_log.exists());
+        let report: Value =
+            serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert_eq!(report["BROWSER"].as_str(), Some("none"));
+        assert_eq!(
+            report["DBUS_SESSION_BUS_ADDRESS"].as_str(),
+            Some("unix:path=/run/user/1000/bus")
+        );
+        assert_eq!(report["openerStatus"].as_i64(), Some(1));
+        #[cfg(target_os = "linux")]
+        assert!(report["DISPLAY"].is_null());
+        let shim_dir = Path::new(report["firstPath"].as_str().unwrap());
+        assert_ne!(shim_dir, spy_bin.as_path());
+        assert!(
+            shim_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("lody-auth-nobrowser-"))
+        );
+        assert!(!shim_dir.exists());
+        assert!(
+            events
+                .lock()
+                .expect("events lock")
+                .iter()
+                .any(|ev| ev.status == "authorization")
+        );
     }
 }

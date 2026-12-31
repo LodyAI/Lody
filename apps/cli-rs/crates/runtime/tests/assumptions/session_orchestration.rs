@@ -70,9 +70,6 @@ impl RecordingInbox {
 }
 
 impl InboxStorePort for RecordingInbox {
-    fn store_name(&self) -> &'static str {
-        self.inner.store_name()
-    }
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         self.inner.admit_turn(input)
     }
@@ -426,23 +423,7 @@ impl EnginePort for ConfigurableEngine {
         Ok(())
     }
 
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
-
     fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
 }
@@ -622,6 +603,17 @@ impl DataPlaneSyncPort for StubDataPlane {
             .filter(|((w, _), m)| w == &ws.0 && m.machine_id == machine_id)
             .map(|(_, m)| m.clone())
             .collect())
+    }
+
+    fn scan_machine_session_lifecycle(
+        &self,
+        ws: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
+        Ok(lody_ports::MachineSessionLifecycleScan {
+            active: self.list_machine_sessions_needing_dispatch(ws, machine_id)?,
+            tombstoned: Vec::new(),
+        })
     }
 
     fn read_session_meta_entry(
@@ -998,32 +990,15 @@ fn build_recording_runtime(
     let inbox = Arc::new(RecordingInbox::default());
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
             history,
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(StubArtifacts),
             acp: Arc::new(RecordingAcpLauncher { state: acp_state }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -1115,6 +1090,7 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
                 turn_id: TurnId("actor_turn".to_owned()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_owned(),
                 custom_acp: None,
@@ -1567,6 +1543,7 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
                 turn_id: TurnId("t_perm_1".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
@@ -1684,6 +1661,7 @@ async fn permission_timeout_auto_cancels_via_configured_deadline_and_auto_resolv
                 turn_id: TurnId("t_perm_to".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
@@ -1756,6 +1734,7 @@ async fn silent_no_output_records_failed_with_agent_no_output_notice() {
                 turn_id: TurnId("t_silent".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
@@ -1846,6 +1825,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             use_worktree: false,
             is_worktree: false,
             project_branch: None,
+            project_new_branch: None,
             base_branch: None,
             branch_name: None,
             parent_session_id: None,
@@ -1886,6 +1866,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             use_worktree: false,
             is_worktree: false,
             project_branch: None,
+            project_new_branch: None,
             base_branch: None,
             branch_name: None,
             parent_session_id: None,
@@ -2024,6 +2005,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             use_worktree: false,
             is_worktree: false,
             project_branch: None,
+            project_new_branch: None,
             base_branch: None,
             branch_name: None,
             parent_session_id: None,
@@ -2097,6 +2079,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             use_worktree: false,
             is_worktree: false,
             project_branch: None,
+            project_new_branch: None,
             base_branch: None,
             branch_name: None,
             parent_session_id: None,
@@ -2229,6 +2212,7 @@ async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
                 turn_id: TurnId("t_base_1".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
@@ -2503,6 +2487,45 @@ mod session_turn_controls;
 
 #[path = "encrypted_synced_input.rs"]
 mod encrypted_synced_input;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_before_loro_initial_queue_promotes_the_stored_message_once() -> PortResult<()> {
+    let fx = super::session_fork::Fixture::new();
+    let (hub, ws, sid) = (&fx.hub, &fx.ws, "session-initial-queue");
+    fx.seed_session_meta(sid, "loro", vec![("latestUserMsgId", json!("u1"))]);
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    let turn = serde_json::from_value(json!({
+        "turnId": "u1", "prompt": "old offer", "configOptionValues": {}, "status": "pending",
+    }))
+    .unwrap();
+    let disposition =
+        fx.runtime
+            .dispatch_session_turn(&caller, ws, &SessionId(sid.into()), turn)?;
+    assert_eq!(disposition, "accepted");
+
+    // Mobile createSession syncs the initial user row in mq. Only this drain can promote it.
+    let enqueue = LoroSessionDocMutation::EnqueueMqMessage {
+        item: json!({
+            "userTurnId": "u1", "userId": "user-local", "operationId": "queue:u1",
+            "task": "stored message", "acpSessionConfig": { "prompt": "stored message" },
+        }),
+    };
+    hub.mutate_loro_session_doc(ws, sid, false, &enqueue)?;
+    fx.notify_doc(sid);
+    fx.wait_roost_turn_handled(sid, "u1").await;
+    let history = hub.read_loro_session_history_entries(ws, sid)?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["id"], "u1");
+    assert_eq!(history[1]["userTurnId"], "u1");
+    assert!(hub.read_loro_session_mq_entries(ws, sid)?.is_empty());
+    let prompts = fx.acp.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].1, "stored message");
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start() {

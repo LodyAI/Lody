@@ -1,5 +1,9 @@
 import {
   classifyJsonStreamReadFailure,
+  compareJsonStreamOffsets,
+  isInitialJsonStreamOffset,
+  isPositiveJsonStreamOffset,
+  isStreamTailBehindOffset,
   LORO_JSON_STREAM_START_OFFSET,
   resetJsonStreamReadState,
   type LoroJsonStreamState,
@@ -279,6 +283,8 @@ import {
   type SorbetRemoteControlResponse,
   MachineGitHostRemoteControlResponseSchema,
   type MachineGitHostRemoteControlResponse,
+  MachineBotTriggersRemoteControlResponseSchema,
+  type MachineBotTriggersRemoteControlResponse,
   AgentConfigExchangeParamsSchema,
   AgentConfigRpcResultSchema,
   type AgentConfigControlOperation,
@@ -318,6 +324,8 @@ export const LORO_STREAMS_RPC_RETENTION_SECONDS = 86400;
 // `liveIdleTimeoutMs` on `createLoroStreamsJsonStreamClient`.
 export const DEFAULT_LIVE_IDLE_TIMEOUT_MS = 120_000;
 export const DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS = 30_000;
+const LIVE_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS = 5_000;
+const LONG_POLL_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS = 30_000;
 
 // Wire-protocol error codes shared between server and clients. Treat as a
 // stable contract: clients pattern-match `code` to render localized messages
@@ -392,6 +400,7 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'machine/acp-authenticate',
   'machine/sorbet-control',
   'machine/git-host-control',
+  'machine/bot-triggers',
   'machine/agent-config',
   'machine/acp-binary-status',
   'machine/acp-binary-install',
@@ -630,19 +639,36 @@ const createSealedControlRpcParamsSchema = (
       .strict(),
   ]);
 
+export const SEALED_CONTROL_RESPONSE_SCHEMAS = {
+  'machine/sorbet-control': SorbetRemoteControlResponseSchema,
+  'machine/git-host-control': MachineGitHostRemoteControlResponseSchema,
+  'machine/bot-triggers': MachineBotTriggersRemoteControlResponseSchema,
+} as const;
+
+export type SealedControlRpcMethod = keyof typeof SEALED_CONTROL_RESPONSE_SCHEMAS;
+export type SealedControlRpcResponseType<
+  M extends SealedControlRpcMethod = SealedControlRpcMethod,
+> = `${M}_response`;
+export type SealedControlRpcResponseMap = {
+  [M in SealedControlRpcMethod]: z.infer<(typeof SEALED_CONTROL_RESPONSE_SCHEMAS)[M]>;
+};
+
+export const isSealedControlRpcMethod = (method: string): method is SealedControlRpcMethod =>
+  Object.hasOwn(SEALED_CONTROL_RESPONSE_SCHEMAS, method);
+
 const SealedControlRpcParamsSchema = createSealedControlRpcParamsSchema(RpcSecretEnvelopeV2Schema);
 const GitHostSealedControlRpcParamsSchema = createSealedControlRpcParamsSchema(
   MachineGitHostRequestSecretEnvelopeSchema
 );
-type SealedControlRpcParams = z.infer<typeof SealedControlRpcParamsSchema>;
+export type SealedControlRpcParams = z.infer<typeof SealedControlRpcParamsSchema>;
 
 /**
- * A sealed control request (Sorbet, Git host) that the machine refused or that never
- * reached it. `error` is the RPC error code and `message` its text, so callers can say
- * why instead of reporting a generic preparation failure.
+ * A sealed control request (Sorbet, Git host, Bot connectors) that the machine refused
+ * or that never reached it. `error` is the RPC error code and `message` its text, so
+ * callers can say why instead of reporting a generic preparation failure.
  */
 export type SealedControlRpcFailure = {
-  type: 'machine/sorbet-control_response' | 'machine/git-host-control_response';
+  type: SealedControlRpcResponseType;
   machineId: string;
   success: false;
   /** Absent, so `response.action` narrows a sealed control response without a guard. */
@@ -659,6 +685,11 @@ export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.ext
 export const LoroMachineGitHostControlRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/git-host-control'),
   params: GitHostSealedControlRpcParamsSchema,
+}).strict();
+
+export const LoroMachineBotTriggersRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('machine/bot-triggers'),
+  params: SealedControlRpcParamsSchema,
 }).strict();
 
 /** Ordinary workspaces send only the sealed exchange; a plain operation does not parse here. */
@@ -1130,6 +1161,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroMachineAcpAuthenticateRpcRequestSchema,
   LoroMachineSorbetControlRpcRequestSchema,
   LoroMachineGitHostControlRpcRequestSchema,
+  LoroMachineBotTriggersRpcRequestSchema,
   LoroMachineAgentConfigRpcRequestSchema,
   LoroMachineAcpBinaryStatusRpcRequestSchema,
   LoroMachineAcpBinaryInstallRpcRequestSchema,
@@ -1603,8 +1635,10 @@ export function createLoroStreamsJsonStreamClient(options: {
     { readonly streamId: string; readonly expiresAt: number }
   >();
   const inFlightEnsures = new Map<string, Promise<void>>();
+  const lastTailProbeByStream = new Map<string, number>();
 
   const evictEnsuredStream = (streamId: string): void => {
+    lastTailProbeByStream.delete(streamId);
     for (const [key, entry] of ensuredStreams) {
       if (entry.streamId === streamId) {
         ensuredStreams.delete(key);
@@ -1831,6 +1865,10 @@ export function createLoroStreamsJsonStreamClient(options: {
       let observedTransport: LoroStreamsLiveTransport | undefined;
       let deliveredBatch = false;
       let readError: unknown;
+      let observedOffset = state.nextOffset;
+      let sawDataSinceLastUpToDate = false;
+      const allowAutoCreate =
+        liveOptions?.autoCreate !== undefined && isInitialJsonStreamOffset(state.nextOffset);
 
       const watchdog = createLiveIdleWatchdog(
         options.liveIdleTimeoutMs ?? DEFAULT_LIVE_IDLE_TIMEOUT_MS,
@@ -1842,7 +1880,7 @@ export function createLoroStreamsJsonStreamClient(options: {
           offset: state.nextOffset ?? 'now',
           mode: liveMode,
           ...(webSocket ? { webSocket } : {}),
-          ...(liveOptions?.autoCreate !== undefined ? { autoCreate: liveOptions.autoCreate } : {}),
+          ...(allowAutoCreate ? { autoCreate: liveOptions.autoCreate } : {}),
           signal: watchdog.signal,
         })) {
           if (event.mode === 'ws') {
@@ -1856,12 +1894,93 @@ export function createLoroStreamsJsonStreamClient(options: {
             case 'data':
             case 'up_to_date':
             case 'eof': {
+              let effectiveNextOffset = event.nextOffset;
+              if (event.type === 'data') {
+                sawDataSinceLastUpToDate = true;
+                observedOffset = event.nextOffset;
+                lastTailProbeByStream.delete(streamId);
+              } else if (event.type === 'up_to_date') {
+                const priorOffset = observedOffset;
+                const offsetComparison =
+                  priorOffset !== undefined
+                    ? compareJsonStreamOffsets(event.nextOffset, priorOffset)
+                    : undefined;
+                const isEmptyPositiveUpToDate =
+                  !sawDataSinceLastUpToDate &&
+                  isPositiveJsonStreamOffset(priorOffset) &&
+                  offsetComparison !== undefined &&
+                  offsetComparison <= 0;
+                sawDataSinceLastUpToDate = false;
+                if (isEmptyPositiveUpToDate) {
+                  const minIntervalMs =
+                    event.mode === 'long-poll'
+                      ? LONG_POLL_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS
+                      : LIVE_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS;
+                  const nowMs = Date.now();
+                  const lastTailProbeAtMs = lastTailProbeByStream.get(streamId) ?? -Infinity;
+                  if (nowMs - lastTailProbeAtMs >= minIntervalMs) {
+                    if (
+                      lastTailProbeByStream.size >= ENSURED_STREAM_CACHE_LIMIT &&
+                      !lastTailProbeByStream.has(streamId)
+                    ) {
+                      const oldestStreamId = lastTailProbeByStream.keys().next().value;
+                      if (oldestStreamId !== undefined) {
+                        lastTailProbeByStream.delete(oldestStreamId);
+                      }
+                    }
+                    lastTailProbeByStream.delete(streamId);
+                    lastTailProbeByStream.set(streamId, nowMs);
+                    let headResult: Awaited<ReturnType<StreamsClient['head']>> | undefined;
+                    try {
+                      headResult = await streamClient.head({ signal: watchdog.signal });
+                    } catch (probeError) {
+                      if (watchdog.signal.aborted) throw probeError;
+                      headResult = undefined;
+                    }
+                    if (headResult && typeof headResult === 'object' && 'ok' in headResult) {
+                      if (!headResult.ok) {
+                        if (
+                          'status' in headResult.result &&
+                          (headResult.result.status === 404 || headResult.result.status === 410)
+                        ) {
+                          evictEnsuredStream(streamId);
+                          throw toLoroGatewayError(
+                            'read live updates from',
+                            streamId,
+                            headResult.result,
+                            {
+                              ...context,
+                              operation: 'json.live.head',
+                              method: 'HEAD',
+                            }
+                          );
+                        }
+                      } else if (
+                        isStreamTailBehindOffset(headResult.result.nextOffset, priorOffset!)
+                      ) {
+                        evictEnsuredStream(streamId);
+                        throw new LoroStreamsGatewayError(
+                          `Failed to read live updates from stream "${streamId}": stream tail offset ${headResult.result.nextOffset} is behind saved offset ${priorOffset} (status=410, code=offset_gone, operation=json.live.head, method=HEAD, url=${redactUrlForError(context.url)})`,
+                          410
+                        );
+                      }
+                    }
+                  }
+                }
+                effectiveNextOffset =
+                  offsetComparison !== undefined &&
+                  offsetComparison < 0 &&
+                  priorOffset !== undefined
+                    ? priorOffset
+                    : event.nextOffset;
+                observedOffset = effectiveNextOffset;
+              }
               const cursor = event.type === 'eof' ? undefined : event.cursor;
               // Other readers retain their existing intake semantics. A request
               // reader in particular must not replay partially dispatched writes.
               const commit = () => {
                 deliveredBatch = true;
-                state.nextOffset = event.nextOffset;
+                state.nextOffset = effectiveNextOffset;
                 state.cursor = cursor;
               };
               if (!liveOptions?.retryOwner) commit();
@@ -1869,7 +1988,7 @@ export function createLoroStreamsJsonStreamClient(options: {
                 ...(event.type === 'data'
                   ? parseJsonLivePayloadWithSizes(event.payload, streamId, 'live read')
                   : { messages: [] }),
-                nextOffset: event.nextOffset,
+                nextOffset: effectiveNextOffset,
                 cursor,
                 upToDate: event.type !== 'data',
               });
@@ -1879,6 +1998,7 @@ export function createLoroStreamsJsonStreamClient(options: {
             }
             case 'reconnecting':
             case 'reconnected':
+              sawDataSinceLastUpToDate = false;
               break;
             case 'error':
               if (
@@ -2260,6 +2380,7 @@ export type LoroMachineRpcResult =
   | MachineBugReportResponse
   | SorbetRemoteControlResponse
   | MachineGitHostRemoteControlResponse
+  | MachineBotTriggersRemoteControlResponse
   | SealedControlRpcFailure
   | AgentConfigRpcResult
   | SessionCancelResponse
@@ -2333,7 +2454,7 @@ const toLegacyRpcErrorResponse = (
   historyContext?: { sessionId: string; operation?: SessionHistoryWriteOperation },
   historyFailure?: SessionHistoryRpcFailure
 ): LoroMachineRpcResult => {
-  if (method === 'machine/sorbet-control' || method === 'machine/git-host-control')
+  if (isSealedControlRpcMethod(method))
     return {
       type: `${method}_response`,
       machineId,
@@ -2861,12 +2982,8 @@ const parseRpcSuccessResult = async (
     const parsed = MachineAcpAuthenticateResponseSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as MachineAcpAuthenticateResponse) : null;
   }
-  if (response.method === 'machine/sorbet-control') {
-    const parsed = SorbetRemoteControlResponseSchema.safeParse(response.result);
-    return parsed.success ? parsed.data : null;
-  }
-  if (response.method === 'machine/git-host-control') {
-    const parsed = MachineGitHostRemoteControlResponseSchema.safeParse(response.result);
+  if (isSealedControlRpcMethod(response.method)) {
+    const parsed = SEALED_CONTROL_RESPONSE_SCHEMAS[response.method].safeParse(response.result);
     return parsed.success ? parsed.data : null;
   }
   if (response.method === 'machine/agent-config') {
@@ -3540,7 +3657,9 @@ export class LoroStreamsRpcResponseDispatcher {
         this.options.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
       );
       const useWsAutoCreate =
-        this.shouldPrecreateResponseStream && this.options.streamClient.webSocketEnabled === true;
+        this.shouldPrecreateResponseStream &&
+        this.options.streamClient.webSocketEnabled === true &&
+        isInitialJsonStreamOffset(this.responseState.nextOffset);
       try {
         if (this.shouldPrecreateResponseStream && !this.responseStreamEnsured && !useWsAutoCreate) {
           await this.options.streamClient.ensureJsonStream(
@@ -3567,6 +3686,7 @@ export class LoroStreamsRpcResponseDispatcher {
               batch.nextOffset !== undefined &&
               batch.nextOffset !== this.responseState.nextOffset
             ) {
+              this.responseStreamEnsured = true;
               this.responseState.nextOffset = batch.nextOffset;
               this.responseState.cursor = batch.cursor;
               committedPosition = position;
@@ -3603,10 +3723,12 @@ export class LoroStreamsRpcResponseDispatcher {
         if (recovery !== 'none') {
           try {
             if (recovery === 'recreate_and_reset') {
+              this.responseStreamEnsured = false;
               await this.options.streamClient.ensureJsonStream(
                 this.responseStreamId,
                 this.options.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
               );
+              this.responseStreamEnsured = true;
             }
             resetJsonStreamReadState(this.responseState);
             committedPosition = 0;
@@ -4212,34 +4334,37 @@ export class LoroStreamsMachineRpcClient {
     })) as MachineProviderRateLimitsRefreshResponse | null;
   }
 
-  async requestMachineSorbetControl(
-    params:
-      | { action: 'prepare'; requestId: string; rpcSecretVersion: 2 }
-      | {
-          action: 'execute';
-          requestId: string;
-          runtimeNonce: string;
-          operationEnvelope: z.infer<typeof RpcSecretEnvelopeV2Schema>;
-          responseKey: z.infer<typeof RpcSecretPublicKeyV2Schema>;
-        },
-    timeoutMs = 35_000
-  ): Promise<SorbetRemoteControlResponse | SealedControlRpcFailure | null> {
+  private async requestSealedControl<M extends SealedControlRpcMethod>(
+    method: M,
+    params: SealedControlRpcParams,
+    timeoutMs: number
+  ): Promise<SealedControlRpcResponseMap[M] | SealedControlRpcFailure | null> {
     return (await this.sendRequest({
-      method: 'machine/sorbet-control',
+      method,
       params,
       timeoutMs,
-    })) as SorbetRemoteControlResponse | SealedControlRpcFailure | null;
+    })) as SealedControlRpcResponseMap[M] | SealedControlRpcFailure | null;
+  }
+
+  async requestMachineSorbetControl(
+    params: SealedControlRpcParams,
+    timeoutMs = 35_000
+  ): Promise<SorbetRemoteControlResponse | SealedControlRpcFailure | null> {
+    return await this.requestSealedControl('machine/sorbet-control', params, timeoutMs);
   }
 
   async requestMachineGitHostControl(
     params: SealedControlRpcParams,
     timeoutMs = 35_000
   ): Promise<MachineGitHostRemoteControlResponse | SealedControlRpcFailure | null> {
-    return (await this.sendRequest({
-      method: 'machine/git-host-control',
-      params,
-      timeoutMs,
-    })) as MachineGitHostRemoteControlResponse | SealedControlRpcFailure | null;
+    return await this.requestSealedControl('machine/git-host-control', params, timeoutMs);
+  }
+
+  async requestMachineBotTriggers(
+    params: SealedControlRpcParams,
+    timeoutMs = 45_000
+  ): Promise<MachineBotTriggersRemoteControlResponse | SealedControlRpcFailure | null> {
+    return await this.requestSealedControl('machine/bot-triggers', params, timeoutMs);
   }
 
   /** This route names no requesting device, so both sides bind an empty one. */
@@ -5499,12 +5624,7 @@ export class LoroStreamsMachineRpcClient {
               };
         }
       | {
-          method: 'machine/sorbet-control';
-          timeoutMs: number;
-          params: SealedControlRpcParams;
-        }
-      | {
-          method: 'machine/git-host-control';
+          method: SealedControlRpcMethod;
           timeoutMs: number;
           params: SealedControlRpcParams;
         }
@@ -6138,6 +6258,7 @@ export class LoroStreamsMachineRpcClient {
           break;
         case 'machine/sorbet-control':
         case 'machine/git-host-control':
+        case 'machine/bot-triggers':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/agent-config':

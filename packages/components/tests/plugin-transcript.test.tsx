@@ -1564,6 +1564,45 @@ it('renders plugin cards with author/stage badges, toggles host switch, and open
     // Both the host switch AND the plugin's internal secondary switch are present
     expect(dialog?.textContent).toContain('Enabled in workspace');
     expect(dialog?.textContent).toContain('Enable inline attachments');
+
+    // Close dialog and verify filter + search + Clear filter recovery
+    const closeDialog = dialog?.querySelector<HTMLButtonElement>('button[aria-label="Close"]');
+    await act(async () => {
+      closeDialog?.click();
+    });
+
+    const enabledFilter = [...container.querySelectorAll<HTMLButtonElement>('button')].find((btn) =>
+      btn.textContent?.includes('Enabled')
+    );
+    expect(enabledFilter).toBeDefined();
+    await act(async () => {
+      enabledFilter?.click();
+    });
+    expect(enabledFilter?.getAttribute('aria-pressed')).toBe('true');
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[type="search"]');
+    expect(searchInput).not.toBeNull();
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(searchInput, 'no-such-plugin-xyz');
+      searchInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('No plugins match the current filter.');
+
+    const clearFilter = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.trim() === 'Clear filter'
+    );
+    expect(clearFilter).toBeDefined();
+    await act(async () => {
+      clearFilter?.click();
+    });
+    expect(searchInput?.value).toBe('');
+    const allFilter = [...container.querySelectorAll<HTMLButtonElement>('button')].find((btn) =>
+      btn.textContent?.includes('All')
+    );
+    expect(allFilter?.getAttribute('aria-pressed')).toBe('true');
+    expect(container.querySelector('[data-plugin-card="inline-attachments"]')).not.toBeNull();
+    expect(container.querySelector('[data-plugin-card="pulse"]')).not.toBeNull();
   } finally {
     setBuiltinClientPluginEnabled(workspace, 'inline-attachments', false);
     await act(async () => root.unmount());

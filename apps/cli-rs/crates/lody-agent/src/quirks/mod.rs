@@ -295,6 +295,43 @@ impl ProviderQuirks {
         self.config_options = options.to_vec();
     }
 
+    pub(crate) fn live_config_options(&self) -> Vec<lody_ports::AcpLiveConfigOption> {
+        self.config_options
+            .iter()
+            .filter_map(|opt| {
+                let id = Self::config_option_id(opt)?.to_string();
+                let current_value = opt.get("currentValue")?.clone();
+                let category = opt
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                Some(lody_ports::AcpLiveConfigOption {
+                    id,
+                    category,
+                    current_value,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn retain_config_option_value(&mut self, config_id: &str, value: &Value) {
+        for opt in &mut self.config_options {
+            let opt_id = Self::config_option_id(opt);
+            let opt_cat = opt.get("category").and_then(Value::as_str);
+            let matches_id = opt_id == Some(config_id);
+            let matches_category = (config_id == "model" && opt_cat == Some("model"))
+                || (config_id == "mode"
+                    && (opt_cat == Some("mode")
+                        || opt_cat == Some("_permission")
+                        || opt_id == Some("permission_mode")));
+            if (matches_id || matches_category)
+                && let Some(obj) = opt.as_object_mut()
+            {
+                obj.insert("currentValue".to_string(), value.clone());
+            }
+        }
+    }
+
     pub(crate) fn find_config_option_by_category(&self, category: &str) -> Option<&Value> {
         self.config_options.iter().find(|opt| {
             let opt_cat = opt.get("category").and_then(Value::as_str);
@@ -331,12 +368,9 @@ impl ProviderQuirks {
     }
 
     pub(crate) fn has_config_option(&self, config_id: &str) -> bool {
-        self.config_options.iter().any(|opt| {
-            opt.get("id")
-                .or_else(|| opt.get("configId"))
-                .and_then(Value::as_str)
-                == Some(config_id)
-        })
+        self.config_options
+            .iter()
+            .any(|opt| Self::config_option_id(opt) == Some(config_id))
     }
 
     pub(crate) fn config_option_has_select_choice(opt: &Value, choice_value: &str) -> bool {
@@ -361,17 +395,7 @@ impl ProviderQuirks {
     }
 
     pub(crate) fn update_current_mode(&mut self, mode_id: &str) {
-        for opt in &mut self.config_options {
-            let is_mode = opt.get("category").and_then(Value::as_str) == Some("mode")
-                || opt
-                    .get("id")
-                    .or_else(|| opt.get("configId"))
-                    .and_then(Value::as_str)
-                    == Some("mode");
-            if is_mode && let Some(obj) = opt.as_object_mut() {
-                obj.insert("currentValue".to_string(), json!(mode_id));
-            }
-        }
+        self.retain_config_option_value("mode", &json!(mode_id));
     }
 
     pub(crate) fn auto_permission_outcome(&self, request: &Value, pending: bool) -> Option<Value> {

@@ -24,7 +24,7 @@ Preferences. Members (`people`) and General (`workspace`) render the same
 the research behind the grouping:
 [settings navigation](../../../../../.agents/notes/implemented/feature/2026-12-03-settings-navigation.md).
 
-Cross-links use `useOpenSettings().openSettings`, whose options are typed per tab (the `action` must match the tab; `projectKey` belongs to Projects/GitHub; `machineOwnerUserId` to Machines) and which rewrites all context through the single `settingsContextAtom` writer on every call, clearing it when no target is supplied. When no `machineId` is passed, it defaults from the action's machine. Its optional `action` mints a `settingsActionIntentAtom` intent consumed by Agents (`configId`; editors open only on owned machines), Agent Roles (`roleId`), MCP (`serverId`), Projects, and Prompt shortcuts. MCP and Memory seed their machine selectors from `settingsSelectedMachineIdAtom`; Git integrations accepts `github:<owner/repo>` to search GitHub or `gitlab:<instanceId>` to open project switches on the targeted machine. An empty GitLab instance ID selects the first connected instance. Machines also accepts an owner filter through mobile `?owner=` or `machineOwnerUserId`.
+Cross-links use `useOpenSettings().openSettings`, whose options are typed per tab (the `action` must match the tab; `projectKey` belongs to Projects/GitHub; `machineOwnerUserId` to Machines) and which rewrites all context through the single `settingsContextAtom` writer on every call, clearing it when no target is supplied. When no `machineId` is passed, it defaults from the action's machine. Its optional `action` mints a `settingsActionIntentAtom` intent consumed by Agents (`configId`; editors open only on owned machines), Agent Roles (`roleId`), MCP (`serverId`), Projects, and Prompt shortcuts. The rail's in-app actions open the provider picker on a manageable machine or the ordinary invitation form for authorized members. These actions have no external URL. Encrypted workspaces keep their own member flow. MCP and Memory seed their machine selectors from `settingsSelectedMachineIdAtom`; Git integrations accepts `github:<owner/repo>` to search GitHub or `gitlab:<instanceId>` to open project switches on the targeted machine. An empty GitLab instance ID selects the first connected instance. Machines also accepts an owner filter through mobile `?owner=` or `machineOwnerUserId`.
 
 ## Loading settings
 
@@ -32,15 +32,33 @@ Component-only settings routes use TanStack `.lazy.tsx` files. Search validation
 stays in the eager route files. These source boundaries apply to every application
 that consumes the shared route tree without requiring an application router plugin.
 The desktop modal loads on its first open and remains mounted afterward so closing
-preserves its existing behavior. Each selected panel loads through its own React
-Suspense boundary. Once the workspace shell is ready, an idle task warms the
-modal shell and the default panel, Preferences. Mobile warms only that panel. The task is canceled when
-the shell unmounts. Hovering or focusing the shared sidebar settings entry warms
-the same code; hovering or focusing a modal tab or mobile category warms only its
-panel. These shared boundaries apply to Web and Electron. Warming imports code
-without mounting a settings component or starting its subscriptions. Concurrent
-warm-up and opening share the loader promise; failed speculative loads are cleared
-so a later open can retry. Other panels remain deferred.
+preserves its existing behavior. Once the workspace shell is ready, idle tasks warm
+the modal shell and then every desktop panel through its own loader in
+`settings-code.ts`; importing the same file elsewhere, as route warm-up does, leaves
+`peekSettingsPanel` empty and the first visit unprepared. Mobile warms the settings
+routes instead. The tasks run in main windows and stop when the shell unmounts. Opening
+settings through `useOpenSettings` requests its panel, as does hovering or focusing the sidebar settings entry, a
+modal tab or a mobile category. These shared boundaries apply to Web and Electron.
+Warming imports code without mounting a settings component or starting its
+subscriptions. Concurrent warm-up and opening share the loader promise; failed
+speculative loads are cleared so a later open can retry.
+
+A loaded panel renders in the same pass as the tab change. One that is still loading
+renders in a deferred pass, so the pane keeps the previous page, inert, instead of
+committing an empty Suspense fallback, which React holds for at least 300 ms. After
+300 ms the previous page dims, or a spinner appears when settings has just opened.
+
+Data that has not arrived never replaces a page. Account, Members, General and Prompts
+draw their titles, labels and known values at once and hold only the unknown values with
+placeholders of the final height. The workspace is unknown until its list has answered and
+the active one matches the route; the server can still hold the previous workspace while the
+route is already on the next. Until then actions that depend on it stay out: an empty name
+would satisfy the typed delete confirmation. Data applies the same check in cloud workspaces
+and remounts per workspace, so a reviewed import cannot be confirmed into another one.
+A failed switch is not retried on its own, so these pages then say so and offer Retry. Account deletion waits for the list of owned
+workspaces. `AccountSettingsPreload` mounts once a cloud workspace is resolved in main windows, so CLI tokens and
+linked accounts are usually cached before Account opens; workspace members already load
+with the route.
 
 Run `NODE_OPTIONS=--max-old-space-size=12288 node apps/electron/scripts/check-settings-route-chunks.mjs` from the repository
 root to build the actual OSS renderer and verify that the modal, usage statistics,
@@ -110,6 +128,12 @@ custom providers. An empty model selector overrides any legacy model array.
 The timestamp can predate a successful check that returned unchanged data.
 It describes the previous list even if the refresh replaced it with an empty one.
 
+In ordinary workspaces, Rust CLI 0.121.0 only probes built-in Agents over remote
+RPC. **Test command** saves the custom configuration before requesting the same
+probe as model refresh. When this CLI rejects the probe, both surfaces suggest
+using the TypeScript CLI on the target machine. The editor drops the Retry prompt
+and keeps **Test command** available for a fresh check after the switch.
+
 ## Built-in runtime status
 
 The Provider list shows the launchable version by the name and the download
@@ -149,6 +173,10 @@ profiles display a lightweight ToS compliance reminder.
 
 ## Lody Agent setup
 
+`LodyAgentSpotlightHost` introduces Lody Agent once to everyone who can use it and has
+not set it up, with no separate release switch: its gate is `lodyAgentFeatureEnabledAtom`
+alone. Its copy names no provider: which ones exist is the setup page's to show.
+
 The Harness keeps its existing onboarding visible before a Sorbet config is
 published. Provider rows and their login/API-key actions come from the selected
 machine's Sorbet Control authentication directory, including providers with no
@@ -180,7 +208,9 @@ saved credential marks local setup complete and enters Settings directly. Review
 retains its progressive check display, but completion also requires an online
 device, a published config, a readable connected provider and an available
 selected model. Optional MCP synchronization remains visible without blocking
-completion.
+completion. Once the first step meets the same conditions, its primary action is
+already **Open chat**; the later steps only tune defaults and stay reachable through
+**Adjust defaults**.
 
 **Open chat** opens the workspace composer (the new-chat sheet on narrow screens)
 without sending. An empty draft can use the configured machine and Agent once,
@@ -233,12 +263,6 @@ answer always wins; the rows are never merged with it.
 The Support tab patches only `harnessFeedback.enabled` in Sorbet Host settings on the
 selected machine. It defaults to off; ACP and TUI register `harness_feedback` when
 assembling a new Session, so changing it leaves existing tool lists intact.
-
-The Tools tab patches Sorbet's `tools` read/search/edit execution policy on the selected
-machine. Control replaces the whole `tools` object on update, so each control merges its
-change over the stored policy; omitted fields keep Sorbet's defaults. The running agent
-re-reads the policy before each new Session and Run. Machines below Host settings v5,
-which do not carry `tools` or accept `includeTools`, show these controls as unsupported.
 
 ### Session defaults
 
@@ -358,6 +382,15 @@ static. Motion follows the existing `isOnline` value and adds no presence pollin
 
 The [OnlineStatusMotion story](../../stories/DevicesDesktopLayout.stories.tsx)
 uses the real machine card with a controlled online/offline value for inspection.
+
+## Daemon updates on Intel Macs
+
+New releases have no Intel Mac build, and machine metadata carries only the OS.
+`useIntelMacMachines` asks each online Mac with a newer release for its platform
+through the read-only `machine/acp-binary-status`, which every installed daemon
+answers. The badge and update buttons appear only after a Mac answers that it is
+not Intel; a failed read is retried. The batch dialog lists an Intel Mac with its
+reason and never sends it a request. [Decision](../../../../../.agents/notes/implemented/process/2026-12-30-macos-intel-retirement.md).
 
 ## Restoring a daemon identity
 

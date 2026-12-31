@@ -15,10 +15,21 @@
 
 export type ContextMenuRole = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll'
 
+export type ContextMenuAction = 'copyLink' | 'undo' | 'redo'
+
 export type ContextMenuTemplateItem =
   | { readonly type: 'separator' }
   | { readonly role: ContextMenuRole; readonly label: string; readonly enabled: boolean }
-  | { readonly action: 'copyLink'; readonly label: string }
+  | {
+      readonly action: ContextMenuAction
+      readonly label: string
+      readonly enabled?: boolean
+    }
+
+export type CustomEditableHistoryFlags = {
+  readonly canUndo: boolean
+  readonly canRedo: boolean
+}
 
 export type ContextMenuLabels = Readonly<Record<ContextMenuRole | 'copyLink', string>>
 
@@ -61,7 +72,8 @@ export function isWebLinkURL(linkURL: string): boolean {
  */
 export function buildContextMenuTemplate(
   params: ContextMenuInput,
-  labels: ContextMenuLabels
+  labels: ContextMenuLabels,
+  customHistory?: CustomEditableHistoryFlags
 ): ContextMenuTemplateItem[] {
   // The image preview draws its own menu from the renderer, which holds the
   // only copy of the bytes (a `blob:` URL main cannot download). Two handlers
@@ -83,9 +95,14 @@ export function buildContextMenuTemplate(
     copyLink ? [copyLink, { type: 'separator' }, ...rest] : rest
 
   if (params.isEditable) {
+    const historyItems: ContextMenuTemplateItem[] = customHistory
+      ? [
+          { action: 'undo', label: labels.undo, enabled: customHistory.canUndo },
+          { action: 'redo', label: labels.redo, enabled: customHistory.canRedo }
+        ]
+      : [item('undo', params.editFlags.canUndo), item('redo', params.editFlags.canRedo)]
     return withLink([
-      item('undo', params.editFlags.canUndo),
-      item('redo', params.editFlags.canRedo),
+      ...historyItems,
       { type: 'separator' },
       item('cut', params.editFlags.canCut),
       item('copy', params.editFlags.canCopy),

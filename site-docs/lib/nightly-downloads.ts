@@ -47,7 +47,6 @@ export function parseNightlyRelease(value: unknown, base: string): NightlyReleas
   }
   const targets: Array<[NightlyDownload['platform'], string, string]> = [
     ['mac', 'Apple Silicon', 'arm64.dmg'],
-    ['mac', 'Intel', 'x64.dmg'],
     ['win', 'Windows x64', 'x64-setup.exe'],
     ['linux', 'AppImage · x86-64', 'x64.AppImage'],
     ['linux', 'Debian / Ubuntu · x86-64', 'x64.deb'],

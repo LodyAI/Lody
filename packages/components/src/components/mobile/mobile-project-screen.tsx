@@ -1,9 +1,11 @@
+import { sidebarRowHasUnreadMessages } from '@/lib/session-opened-by-tree';
 import { radius as sharedRadius, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import * as stylex from '@stylexjs/stylex';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  AlarmClock,
   Archive,
   ChevronDown,
   ChevronLeft,
@@ -18,6 +20,7 @@ import {
   Search,
   Settings as SettingsIcon,
   SlidersHorizontal,
+  Timer,
   X,
 } from 'lucide-react';
 import { useAtomValue } from 'jotai';
@@ -270,10 +273,9 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '15px',
+    fontSize: textScale.calloutSize,
     fontWeight: themeFontWeight.medium,
     lineHeight: 1.375,
-    letterSpacing: '-0.01em',
     color: themeColors.foreground,
   },
   /** An archived row's title. */
@@ -288,7 +290,7 @@ const styles = stylex.create({
   /** The line-diff numbers. */
   rowDiff: {
     flexShrink: 0,
-    fontSize: '11px',
+    fontSize: textScale.captionSize,
     lineHeight: 1,
     letterSpacing: '-0.025em',
     fontVariantNumeric: 'tabular-nums',
@@ -372,11 +374,13 @@ const styles = stylex.create({
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     fontWeight: themeFontWeight.medium,
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   placeholderBody: {
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
 
@@ -421,7 +425,6 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.98rem',
     fontWeight: themeFontWeight.semibold,
-    letterSpacing: '-0.025em',
   },
 
   /** A chip in the header's corner. */
@@ -647,6 +650,7 @@ const styles = stylex.create({
     backgroundColor: themeColors.card,
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
 });
@@ -737,12 +741,20 @@ export type MobileConversationItem = {
   focusRestoredAt?: number | null;
   /** Later rows: how long until the conversation returns to Focus (`3h`). */
   snoozeCountdown?: string | null;
+  /** Expired snooze within 24h, not yet opened or placed; a quiet display mark only. */
+  isWoken?: boolean;
   /** Quiet for seven days in Focus or the Pinned area (`statusViewIdle`); a display mark only. */
   isIdle?: boolean;
   /** Muted label after the title: the project of a row in a section that mixes projects. */
   contextLabel?: string | null;
+  /** Settled placeholder representing an unsettled parent conversation (never counted or acted on). */
+  placeholderFor?: MobileConversationItem;
+  /** When nested under a Settled placeholder, overrides the real parent id for visual tree nesting. */
+  placeholderParentRowId?: string;
   /** The latest turn ended in failure; counted when the row is folded under its opener. */
   hasFailedTurn?: boolean;
+  /** Whether the current user may permanently delete this conversation when archived. */
+  canPermanentDelete?: boolean;
   readOnly?: boolean;
   /** Machine id the conversation lives on. Powers the machine filter. */
   machineId?: string | null;
@@ -870,6 +882,17 @@ export type MobileProjectScreenProps = {
   statusCommands?: MobileStatusCommands;
   statusWritable?: boolean;
   statusPreferable?: boolean;
+  /** Section-level header menu actions. */
+  onMarkSectionRead?: (sessionIds: readonly string[]) => void;
+  onArchiveSettled?: (targets: { id: string; settledAt: number }[]) => void;
+  onArchiveProjectChats?: (sessionIds: readonly string[]) => void;
+  onNewChatInProject?: (
+    target:
+      | { kind: 'local'; projectKey: string }
+      | { kind: 'github'; repoFullName: string }
+      | { kind: 'none' }
+  ) => void;
+  canCreateChat?: boolean;
   /** Set or detach (`null`) a conversation's parent conversation from its row menu. */
   onConversationSetParent?: (conversationId: string, parentId: string | null) => Promise<void>;
   onConversationRestore?: (conversationId: string) => void;
@@ -1067,7 +1090,9 @@ function ConversationRowTreeToggle({
  */
 export function conversationRowHasActivity(conversation: MobileConversationItem): boolean {
   return Boolean(
-    conversation.isWaitingPermission || conversation.isWorking || conversation.hasUnreadMessages
+    conversation.isWaitingPermission ||
+    conversation.isWorking ||
+    sidebarRowHasUnreadMessages(conversation)
   );
 }
 
@@ -1131,13 +1156,14 @@ export function ConversationRow({
   treeSlot?: SessionRowOpenedByTreeSlot;
 }) {
   const { t } = useTranslation();
+  const placeholderFor = conversation.placeholderFor;
   const prMergeStatus = useAtomValue(sessionPrMergeStatusAtomFamily(conversation.id));
   const treeChild = treeSlot?.kind === 'child' ? treeSlot : null;
   /* One node, one meaning. An active row shows its status and drops both the
      fold chevron and the ├/└ — same rule the desktop sidebar row applies. */
-  const hasActivity = conversationRowHasActivity(conversation);
+  const hasActivity = !placeholderFor && conversationRowHasActivity(conversation);
   const treeOpener = treeSlot?.kind === 'opener' && !hasActivity ? treeSlot : null;
-  const showChildConnectors = treeChild !== null && !hasActivity;
+  const showChildConnectors = !placeholderFor && treeChild !== null && !hasActivity;
   const foldedFlags = sidebarGroupActivityToStatusFlags(foldedActivity);
   const foldedDescription = useSidebarGroupActivityDescription(foldedActivity);
   const foldedStatus =
@@ -1147,8 +1173,9 @@ export function ConversationRow({
     foldedFlags.hasUnreadMessages ? (
       <StatusIndicator {...foldedFlags} />
     ) : null;
-  /* Display only, and the quietest mark: any status wins over it. */
-  const showIdle = conversation.isIdle === true && !hasActivity && !foldedStatus;
+  /* Display only, and the quietest marks: any status wins over them; woken outranks idle. */
+  const showWoken = conversation.isWoken === true && !hasActivity && !foldedStatus;
+  const showIdle = !showWoken && conversation.isIdle === true && !hasActivity && !foldedStatus;
   const hasChanges =
     typeof conversation.addedLines === 'number' &&
     typeof conversation.deletedLines === 'number' &&
@@ -1190,8 +1217,47 @@ export function ConversationRow({
      plain button. */
   const { handlers: longPressHandlers, shouldSwallowClick } = useLongPress({
     onLongPress,
-    enabled: Boolean(onLongPress) && !selectionMode,
+    enabled: Boolean(onLongPress) && !selectionMode && !placeholderFor,
   });
+
+  if (placeholderFor) {
+    const note = t('sidebar.status.placeholderParent', 'The real conversation is not settled yet');
+    const placeholderButton = (
+      <button
+        type="button"
+        data-conversation-row-indent="flat"
+        data-placeholder-for={placeholderFor.id}
+        aria-label={`${conversation.title}. ${note}`}
+        onClick={onClick}
+        {...withClassName(
+          stylex.props(styles.row, styles.rowIdle),
+          'mobile-project-conversation-row'
+        )}
+      >
+        <div
+          data-conversation-row-leading-slot=""
+          data-conversation-row-slot="flat"
+          {...stylex.props(styles.rowSlot, styles.treeSlot)}
+        />
+        <div {...stylex.props(styles.rowTitleLine)}>
+          <span {...stylex.props(styles.rowTitle, styles.rowTitleArchived)}>
+            {conversation.title}
+          </span>
+        </div>
+      </button>
+    );
+    if (!treeOpener) return placeholderButton;
+    return (
+      <div {...stylex.props(styles.treeOpenerWrap)}>
+        {placeholderButton}
+        <ConversationRowTreeToggle
+          expanded={treeOpener.expanded}
+          label={treeOpener.label}
+          onToggle={treeOpener.onToggle}
+        />
+      </div>
+    );
+  }
 
   const rowButton = (
     <button
@@ -1254,7 +1320,8 @@ export function ConversationRow({
                 isWaitingPermission={
                   conversation.isWaitingPermission || (merged && foldedFlags.isWaitingPermission)
                 }
-                hasUnreadMessages={conversation.hasUnreadMessages}
+                hasFailedTurn={conversation.hasFailedTurn || (merged && foldedFlags.hasFailedTurn)}
+                hasUnreadMessages={sidebarRowHasUnreadMessages(conversation)}
               />
             );
             return merged && foldedDescription ? (
@@ -1285,7 +1352,17 @@ export function ConversationRow({
         {conversation.readOnly ? (
           <Eye {...stylex.props(styles.readOnlyGlyph)} aria-label={t('sessions.access.read')} />
         ) : null}
-        {showIdle ? (
+        {showWoken ? (
+          <span
+            data-woken-mark=""
+            role="img"
+            aria-label={t('sidebar.status.woken', 'Returned from snooze')}
+            title={t('sidebar.status.woken', 'Returned from snooze')}
+            {...stylex.props(rowStyles.idleMark)}
+          >
+            <AlarmClock aria-hidden="true" {...stylex.props(rowStyles.wokenGlyph)} />
+          </span>
+        ) : showIdle ? (
           <span
             data-idle-mark=""
             role="img"
@@ -1299,7 +1376,8 @@ export function ConversationRow({
       </div>
       {conversation.snoozeCountdown ? (
         <span data-snooze-countdown="" {...stylex.props(rowStyles.countdown)}>
-          {conversation.snoozeCountdown}
+          <Timer aria-hidden="true" {...stylex.props(rowStyles.countdownIcon)} />
+          <span>{conversation.snoozeCountdown}</span>
         </span>
       ) : null}
       {showMergeablePill ? (
@@ -1388,6 +1466,11 @@ export function MobileProjectScreen({
   statusCommands,
   statusWritable,
   statusPreferable,
+  onMarkSectionRead,
+  onArchiveSettled,
+  onArchiveProjectChats,
+  onNewChatInProject,
+  canCreateChat,
   onConversationSetParent,
   onNewChat,
   showArchived = false,
@@ -1624,6 +1707,11 @@ export function MobileProjectScreen({
                   statusCommands={statusCommands}
                   statusWritable={statusWritable}
                   statusPreferable={statusPreferable}
+                  onMarkSectionRead={onMarkSectionRead}
+                  onArchiveSettled={onArchiveSettled}
+                  onArchiveProjectChats={onArchiveProjectChats}
+                  onNewChatInProject={onNewChatInProject}
+                  canCreateChat={canCreateChat}
                   archived={showArchived}
                   onPermanentDelete={showArchived ? onConversationPermanentDelete : undefined}
                   selectionLabels={labels.archiveSelection}
@@ -1967,6 +2055,12 @@ const rowStyles = stylex.create({
     color: colors.secondaryLabel,
   },
   idleMark: { display: 'inline-flex', flexShrink: 0 },
+  wokenGlyph: {
+    width: '13px',
+    height: '13px',
+    flexShrink: 0,
+    color: themeColors.statusWarning,
+  },
   idleGlyph: {
     width: themeSpace[3],
     height: themeSpace[3],
@@ -1974,10 +2068,19 @@ const rowStyles = stylex.create({
     color: colors.tertiaryLabel,
   },
   countdown: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
     flexShrink: 0,
     fontSize: textScale.captionSize,
     lineHeight: 1,
     fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
+  },
+  countdownIcon: {
+    width: themeSpace[3],
+    height: themeSpace[3],
+    flexShrink: 0,
+    color: colors.tertiaryLabel,
   },
 });

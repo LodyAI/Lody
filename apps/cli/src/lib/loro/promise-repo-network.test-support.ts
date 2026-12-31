@@ -6,7 +6,10 @@ export function makePromiseRepoNetwork() {
   const rooms = new Map<string, Set<Flock>>();
   const sync = (id: string, flock: Flock) => {
     for (const remote of rooms.get(id) ?? []) {
-      if (remote !== flock) flock.importFile(remote.exportFile());
+      if (remote !== flock) {
+        flock.importFile(remote.exportFile());
+        remote.importFile(flock.exportFile());
+      }
     }
   };
   const join = (id: string, flock: Flock): TransportSubscription => {

@@ -26,6 +26,13 @@ The npm package remains an alternative (`npm install -g lody`, or `npx lody` for
 run). npm installs are upgraded only locally with `lody upgrade`, and npx runs cannot be
 upgraded by Lody.
 
+## Starting a paired encrypted workspace
+
+If the TypeScript CLI reports `e2ee_incompatible_pairing`, use the Rust CLI in
+the same profile to run `start --paired-workspace <account/workspace>`. The two
+clients use different local pairing data. For `e2ee_pairing_required`, check
+the profile and workspace reference before requesting a new pairing approval.
+
 ## Agent session identity
 
 Agent processes and their ACP terminals receive `LODY_SESSION_ID` and
@@ -340,6 +347,8 @@ workspace Role the same way: the Role's machine, agent config, run configuration
 and prompt prefix win over `--machine`/`--agent`/`--agent-config`/`--mode`/`--model`/
 `--config-option` (ignored flags are listed in a warning), while `--repo`/
 `--local-project`/`--branch`/`--worktree` still supply the work context.
+Run inside a Session, `create` makes a sub-conversation of it; `--standalone` makes a
+top-level one, like the MCP tool's `standalone`.
 Merge, Plan and retry behavior: [creation contract](../../specs/session-orchestration.md#session-creation-configuration).
 
 `project list` without catalog options retains the local daemon project listing.

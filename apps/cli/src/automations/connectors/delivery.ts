@@ -8,21 +8,22 @@ import type {
 import type { OrchestrationConnection } from '@/orchestration/platform/database';
 import { formatErrorMessage } from '@/utils/format-error';
 import { registerInteractiveCardActions } from './card-actions';
+import { getChannelPlugin } from './registry';
 import {
   dedupeChannelAttachments,
-  extractAssistantTurnOutcome,
+  readBotMessages,
   pruneRowsByLimit,
   rowBelongsToBot,
   summarizeSingleLine,
   upsertBotWorkItemBestEffort,
   type BotTurnOutcomeInput,
-  type ExtractedAssistantReply,
 } from './dispatch';
 import {
   findChannelContextBySession,
   getConnectionRow,
   parseConnectionConfig,
   pluginDisplayName,
+  updateBoundIdentityDmChat,
   type ChannelRuntimeContext,
 } from './pairing';
 import type { StoredChannelContextRow, StoredIdentityRow } from './schema';
@@ -51,18 +52,6 @@ function formatBotMessageText(body: string, card?: BotProactiveCardSpec): string
     if (cardLines.length > 0) parts.push(cardLines.join('\n'));
   }
   return parts.join('\n\n').trim();
-}
-
-function formatOutboundReplyText(
-  extracted: ExtractedAssistantReply,
-  outcomeKind: BotTurnOutcomeInput['outcomeKind'],
-  errorMessage?: string
-): string {
-  if (outcomeKind === 'failed' || outcomeKind === 'unknown') {
-    const detail = errorMessage?.trim() || extracted.body.trim();
-    return detail ? `处理消息时遇到错误：${detail}` : '处理消息时遇到错误，请在 Lody 中查看详情。';
-  }
-  return formatBotMessageText(extracted.body, extracted.card);
 }
 
 function attachmentDisplayName(attachment: ChannelAttachment): string {
@@ -96,6 +85,8 @@ function pruneDeliveriesForConnection(
   );
 }
 
+type ClaimChannelDeliveryOutcome = 'claimed' | 'already_sent' | 'in_flight';
+
 function claimChannelDelivery(
   connection: OrchestrationConnection,
   args: {
@@ -104,20 +95,46 @@ function claimChannelDelivery(
     readonly connectionId: string;
     readonly chatId: string;
     readonly now: number;
+    readonly allowRetryFailed?: boolean;
   }
-): boolean {
+): ClaimChannelDeliveryOutcome {
   return connection.withImmediate(() => {
-    const res = connection.raw
+    if (!args.allowRetryFailed) {
+      const res = connection.raw
+        .prepare(
+          `INSERT OR IGNORE INTO bot_channel_deliveries (
+            context_session_id, assistant_turn_id, connection_id, chat_id, status, created_at
+          ) VALUES (?, ?, ?, ?, 'pending', ?)`
+        )
+        .run(args.contextSessionId, args.deliveryKey, args.connectionId, args.chatId, args.now);
+      if (res.changes > 0) {
+        pruneDeliveriesForConnection(connection.raw, args.connectionId);
+        return 'claimed' as const;
+      }
+      return 'already_sent' as const;
+    }
+    const existing = connection.raw
       .prepare(
-        `INSERT OR IGNORE INTO bot_channel_deliveries (
+        `SELECT status FROM bot_channel_deliveries
+         WHERE context_session_id = ? AND assistant_turn_id = ?`
+      )
+      .get(args.contextSessionId, args.deliveryKey) as { status: string } | undefined;
+    if (existing?.status === 'sent') return 'already_sent' as const;
+    if (existing?.status === 'pending') return 'in_flight' as const;
+    connection.raw
+      .prepare(
+        `INSERT INTO bot_channel_deliveries (
           context_session_id, assistant_turn_id, connection_id, chat_id, status, created_at
-        ) VALUES (?, ?, ?, ?, 'pending', ?)`
+        ) VALUES (?, ?, ?, ?, 'pending', ?)
+        ON CONFLICT(context_session_id, assistant_turn_id) DO UPDATE SET
+          chat_id = excluded.chat_id,
+          status = 'pending',
+          error = NULL,
+          created_at = excluded.created_at`
       )
       .run(args.contextSessionId, args.deliveryKey, args.connectionId, args.chatId, args.now);
-    if (res.changes > 0) {
-      pruneDeliveriesForConnection(connection.raw, args.connectionId);
-    }
-    return res.changes > 0;
+    pruneDeliveriesForConnection(connection.raw, args.connectionId);
+    return 'claimed' as const;
   });
 }
 
@@ -163,17 +180,21 @@ export async function sendDirectChannelReply(
 ): Promise<void> {
   if (!messenger) return;
   const idempotencyKey = `${args.connectionId}:${args.messageId ?? ''}:${args.idempotencySuffix}`;
+  const target: ConnectorDeliveryTarget =
+    args.preferQuoteReply && args.messageId
+      ? {
+          kind: 'reply',
+          chatId: args.chatId,
+          messageId: args.messageId,
+          ...(args.threadId ? { threadId: args.threadId, replyInThread: true } : {}),
+        }
+      : {
+          kind: 'chat',
+          chatId: args.chatId,
+          ...(args.threadId ? { threadId: args.threadId } : {}),
+        };
   try {
-    if (args.preferQuoteReply && args.messageId) {
-      await messenger.replyMessage({
-        messageId: args.messageId,
-        text: args.text,
-        ...(args.threadId ? { replyInThread: true } : {}),
-        idempotencyKey,
-      });
-      return;
-    }
-    await messenger.sendMessage({ chatId: args.chatId, text: args.text, idempotencyKey });
+    await messenger.send({ target, text: args.text, idempotencyKey });
   } catch (error) {
     ctx.logger.debug(
       `[bot-connections] Failed to send direct reply on ${args.connectionId}: ${formatErrorMessage(error)}`
@@ -226,12 +247,17 @@ function resolveChannelDeliveryTarget(
   if (shouldReplyToMessage && anchorMessageId) {
     return {
       kind: 'reply',
+      chatId: ctxRow.chat_id,
       messageId: anchorMessageId,
-      ...(anchorThreadId ? { replyInThread: true } : {}),
-      fallbackChatId: ctxRow.chat_id,
+      ...(anchorThreadId ? { threadId: anchorThreadId, replyInThread: true } : {}),
+      fallbackToChat: true,
     };
   }
-  return { kind: 'chat', chatId: ctxRow.chat_id };
+  return {
+    kind: 'chat',
+    chatId: ctxRow.chat_id,
+    ...(anchorThreadId ? { threadId: anchorThreadId } : {}),
+  };
 }
 
 async function deliverTextToTarget(
@@ -246,29 +272,26 @@ async function deliverTextToTarget(
   }
 ): Promise<{ remoteMessageId?: string; deliveryError?: string }> {
   const { target, text, card, idempotencyKey } = args;
-  const sendDirect = (chatId: string) =>
-    messenger.sendMessage({
-      chatId,
+  const sendWithTarget = (resolvedTarget: ConnectorDeliveryTarget) =>
+    messenger.send({
+      target: resolvedTarget,
       text,
       ...(card ? { card } : {}),
       idempotencyKey,
     });
 
   try {
-    if (target.kind === 'reply') {
-      const replyPromise = messenger.replyMessage({
-        messageId: target.messageId,
-        text,
-        ...(card ? { card } : {}),
-        ...(target.replyInThread ? { replyInThread: true } : {}),
-        idempotencyKey,
-      });
-      const sent = target.fallbackChatId
-        ? await replyPromise.catch(() => sendDirect(target.fallbackChatId!))
-        : await replyPromise;
-      return { ...(sent.messageId ? { remoteMessageId: sent.messageId } : {}) };
-    }
-    const sent = await sendDirect(target.chatId);
+    const attempt = sendWithTarget(target);
+    const sent =
+      target.kind === 'reply' && target.fallbackToChat
+        ? await attempt.catch(() =>
+            sendWithTarget({
+              kind: 'chat',
+              chatId: target.chatId,
+              ...(target.threadId ? { threadId: target.threadId } : {}),
+            })
+          )
+        : await attempt;
     return { ...(sent.messageId ? { remoteMessageId: sent.messageId } : {}) };
   } catch (error) {
     const deliveryError = formatErrorMessage(error).slice(0, 500);
@@ -294,6 +317,7 @@ async function deliverAttachmentsToTarget(
   remoteMessageId?: string;
   deliveryError?: string;
   permissionDenied: boolean;
+  permissionHint?: string;
   tooLargeFileNames: string[];
 }> {
   if (args.attachments.length === 0) {
@@ -320,6 +344,7 @@ async function deliverAttachmentsToTarget(
   let lastMessageId: string | undefined;
   let firstError: string | undefined;
   let permissionDenied = false;
+  let permissionHint: string | undefined;
   const tooLargeFileNames: string[] = [];
 
   for (let i = 0; i < args.attachments.length; i += 1) {
@@ -333,7 +358,7 @@ async function deliverAttachmentsToTarget(
           ? { maxBytes: messenger.maxOutboundMediaBytes }
           : {}),
       });
-      const fallbackChatId = args.target.kind === 'reply' ? args.target.fallbackChatId : undefined;
+      const canFallbackToChat = args.target.kind === 'reply' && Boolean(args.target.fallbackToChat);
       const sendAttempt = messenger.sendMedia({
         target: args.target,
         bytes: loaded.bytes,
@@ -342,11 +367,15 @@ async function deliverAttachmentsToTarget(
         idempotencyKey: mediaKey,
       });
       // Non-fallbackable errors (permission_denied, too_large) never retry as direct chat send.
-      const sent = fallbackChatId
+      const sent = canFallbackToChat
         ? await sendAttempt.catch((error) => {
             if (isNonFallbackableMediaError(error)) throw error;
             return messenger.sendMedia!({
-              target: { kind: 'chat', chatId: fallbackChatId },
+              target: {
+                kind: 'chat',
+                chatId: args.target.chatId,
+                ...(args.target.threadId ? { threadId: args.target.threadId } : {}),
+              },
               bytes: loaded.bytes,
               mimeType: loaded.mimeType,
               fileName: loaded.fileName,
@@ -359,6 +388,7 @@ async function deliverAttachmentsToTarget(
     } catch (error) {
       if (error instanceof ConnectorMediaError && error.code === 'permission_denied') {
         permissionDenied = true;
+        if (!permissionHint && error.userHint) permissionHint = error.userHint;
       } else if (error instanceof ConnectorMediaError && error.code === 'too_large') {
         tooLargeFileNames.push(attachmentDisplayName(attachment));
       }
@@ -379,21 +409,22 @@ async function deliverAttachmentsToTarget(
     ...(lastMessageId ? { remoteMessageId: lastMessageId } : {}),
     ...(firstError ? { deliveryError: firstError } : {}),
     permissionDenied,
+    ...(permissionHint ? { permissionHint } : {}),
     tooLargeFileNames,
   };
 }
 
 /**
  * Shared outbound delivery routine for live bot bubbles, settled turns, and proactive messages.
- * Emits at most one `im:resource` guidance message and one size-limit notice per delivery when
+ * Emits at most one permission guidance message and one size-limit notice per delivery when
  * `emitUserHints` is true.
  */
 async function deliverPayloadToTarget(
-  ctx: Pick<ChannelRuntimeContext, 'logger' | 'mediaStore'>,
+  ctx: Pick<ChannelRuntimeContext, 'logger' | 'mediaStore' | 'registry'>,
   messenger: ConnectorMessenger | undefined,
   args: {
     readonly connectionId: string;
-    readonly providerLabel: string;
+    readonly pluginId: ConnectorPluginId;
     readonly target: ConnectorDeliveryTarget;
     readonly sourceSessionId: SessionId;
     readonly text: string;
@@ -406,6 +437,7 @@ async function deliverPayloadToTarget(
   if (!messenger) {
     return { deliveryError: 'Connection messenger unavailable' };
   }
+  const providerLabel = pluginDisplayName(ctx.registry, args.pluginId);
 
   let remoteMessageId: string | undefined;
   let deliveryError: string | undefined;
@@ -434,10 +466,16 @@ async function deliverPayloadToTarget(
       remoteMessageId = mediaResult.remoteMessageId;
     }
     if (args.emitUserHints && mediaResult.permissionDenied) {
+      const pluginHint =
+        mediaResult.permissionHint ??
+        getChannelPlugin(ctx.registry, args.pluginId)?.formatMediaPermissionHint({
+          direction: 'outbound',
+          bucket: 'file',
+        });
       await deliverTextToTarget(ctx, messenger, {
         connectionId: args.connectionId,
         target: args.target,
-        text: `附件发送失败，请在${args.providerLabel}开放平台为应用开启 im:resource（获取与上传图片或文件资源）权限并重新发布应用版本后重试。`,
+        text: pluginHint ?? `附件发送失败，请检查 ${providerLabel} 应用的附件上传权限配置后重试。`,
         idempotencyKey: `${args.idempotencyKey}:media-perm-hint`,
       }).catch(() => {});
     }
@@ -446,7 +484,7 @@ async function deliverPayloadToTarget(
         connectionId: args.connectionId,
         target: args.target,
         text: formatOutboundTooLargeNotice(
-          args.providerLabel,
+          providerLabel,
           mediaResult.tooLargeFileNames,
           messenger.maxOutboundMediaBytes
         ),
@@ -483,14 +521,14 @@ export async function deliverChannelBotMessage(
   if (!replyText && replyAttachments.length === 0) return false;
 
   const deliveryKey = `msg:${args.messageId}`;
-  const claimed = claimChannelDelivery(ctx.connection, {
+  const claim = claimChannelDelivery(ctx.connection, {
     contextSessionId: args.sessionId,
     deliveryKey,
     connectionId: ctxRow.connection_id,
     chatId: ctxRow.chat_id,
     now: ctx.now(),
   });
-  if (!claimed) return false;
+  if (claim !== 'claimed') return false;
 
   const replyCard = registerInteractiveCardActions(ctx, {
     ctxRow,
@@ -513,7 +551,7 @@ export async function deliverChannelBotMessage(
   });
   const result = await deliverPayloadToTarget(ctx, ctx.getHandle(ctxRow.connection_id)?.messenger, {
     connectionId: ctxRow.connection_id,
-    providerLabel: pluginDisplayName(ctx.registry, ctxRow.plugin_id),
+    pluginId: ctxRow.plugin_id,
     target,
     sourceSessionId: args.sessionId,
     text: replyText,
@@ -543,24 +581,17 @@ export async function deliverChannelTurnOutcome(
 
   const assistantTurnId = input.assistantTurnId ?? `assistant:${input.turnId}`;
   const now = ctx.now();
-  const claimed = claimChannelDelivery(ctx.connection, {
+  const claim = claimChannelDelivery(ctx.connection, {
     contextSessionId: input.sessionId,
     deliveryKey: assistantTurnId,
     connectionId: ctxRow.connection_id,
     chatId: ctxRow.chat_id,
     now,
   });
-  if (!claimed) return false;
+  if (claim !== 'claimed') return false;
 
-  const extracted = await extractAssistantTurnOutcome(
-    ctx.manager,
-    input.sessionId,
-    assistantTurnId
-  );
+  const botMessages = (await readBotMessages(ctx.manager, input.sessionId, assistantTurnId)) ?? [];
   const isFailure = input.outcomeKind === 'failed' || input.outcomeKind === 'unknown';
-  const providerLabel = pluginDisplayName(ctx.registry, ctxRow.plugin_id);
-
-  const botMessages = extracted.botMessages;
   const alreadyDeliveredIds = new Set<string>();
   if (botMessages.length > 0) {
     const msgKeys = botMessages.map((m) => `msg:${m.id}`);
@@ -576,48 +607,19 @@ export async function deliverChannelTurnOutcome(
     }
   }
 
-  let replyText = '';
-  let replyCard: ConnectorOutboundRichCard | undefined;
-  let replyAttachments: ChannelAttachment[] = [];
+  const unsent = isFailure ? [] : botMessages.filter((m) => !alreadyDeliveredIds.has(m.id));
+  const replyText = isFailure
+    ? '处理消息时遇到错误，请在 Lody 中查看详情。'
+    : unsent
+        .map((m) => formatBotMessageText(m.body, m.card))
+        .filter(Boolean)
+        .join('\n\n');
+  const replyAttachments = dedupeChannelAttachments(unsent.flatMap((m) => m.attachments));
+  const single = unsent.length === 1 ? unsent[0] : undefined;
+  const replyCard = single?.card
+    ? registerInteractiveCardActions(ctx, { ctxRow, body: single.body, card: single.card })
+    : undefined;
 
-  if (isFailure) {
-    replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
-  } else if (botMessages.length > 0) {
-    const unsentMessages = botMessages.filter((m) => !alreadyDeliveredIds.has(m.id));
-    replyText = unsentMessages
-      .map((m) => formatBotMessageText(m.body, m.card))
-      .filter(Boolean)
-      .join('\n\n')
-      .trim();
-    replyAttachments = dedupeChannelAttachments(unsentMessages.flatMap((m) => m.attachments ?? []));
-    if (unsentMessages.length === 1 && unsentMessages[0]?.card) {
-      replyCard = registerInteractiveCardActions(ctx, {
-        ctxRow,
-        body: unsentMessages[0].body,
-        card: unsentMessages[0].card,
-      });
-    }
-  } else {
-    replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
-    replyAttachments = dedupeChannelAttachments(extracted.attachments);
-    if (extracted.card) {
-      replyCard = registerInteractiveCardActions(ctx, {
-        ctxRow,
-        body: extracted.body,
-        card: extracted.card,
-      });
-    }
-    if (
-      !replyText &&
-      replyAttachments.length === 0 &&
-      input.outcomeKind === 'succeeded' &&
-      extracted.dispatchedWork
-    ) {
-      replyText = '已收到并派发后台任务处理，完成后会在这里同步结果。';
-    }
-  }
-
-  const hadPriorLiveDelivery = alreadyDeliveredIds.size > 0;
   const hasContent = Boolean(replyText || replyAttachments.length > 0);
   const target = resolveChannelDeliveryTarget(ctx, {
     ctxRow,
@@ -628,7 +630,7 @@ export async function deliverChannelTurnOutcome(
   const result = hasContent
     ? await deliverPayloadToTarget(ctx, ctx.getHandle(ctxRow.connection_id)?.messenger, {
         connectionId: ctxRow.connection_id,
-        providerLabel,
+        pluginId: ctxRow.plugin_id,
         target,
         sourceSessionId: input.sessionId,
         text: replyText,
@@ -639,18 +641,23 @@ export async function deliverChannelTurnOutcome(
       })
     : {};
 
+  const skipped = !hasContent && alreadyDeliveredIds.size === 0;
   updateChannelDelivery(ctx.connection, {
     contextSessionId: input.sessionId,
     deliveryKey: assistantTurnId,
     remoteMessageId: result.remoteMessageId,
-    status:
-      !hasContent && !hadPriorLiveDelivery ? 'skipped' : result.deliveryError ? 'failed' : 'sent',
+    status: skipped ? 'skipped' : result.deliveryError ? 'failed' : 'sent',
     error: result.deliveryError,
   });
 
+  // A silent background turn has no new reply and must not replace the last real one.
+  if (skipped && ctxRow.last_inbound_user_turn_id !== input.turnId) return true;
+
   const botId = (ctxRow.bot_id as BotId | null) ?? null;
   if (ctxRow.work_item_id && botId) {
-    const firstAttachment = replyAttachments[0];
+    const providerLabel = pluginDisplayName(ctx.registry, ctxRow.plugin_id);
+    const lastMessage = botMessages.at(-1);
+    const firstAttachment = replyAttachments[0] ?? lastMessage?.attachments[0];
     const attachmentFallback = firstAttachment
       ? firstAttachment.kind === 'image'
         ? '[图片]'
@@ -658,8 +665,8 @@ export async function deliverChannelTurnOutcome(
       : '';
     const finalSummaryText =
       replyText ||
-      attachmentFallback ||
-      formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
+      (lastMessage && formatBotMessageText(lastMessage.body, lastMessage.card)) ||
+      attachmentFallback;
     await upsertBotWorkItemBestEffort({
       manager: ctx.manager,
       workspaceId: ctx.workspaceId,
@@ -670,7 +677,7 @@ export async function deliverChannelTurnOutcome(
       updater: (existing) => ({
         id: ctxRow.work_item_id!,
         title: existing?.title || ctxRow.title,
-        stage: isFailure || result.deliveryError ? 'blocked' : 'review',
+        stage: isFailure || result.deliveryError || skipped ? 'blocked' : 'review',
         origin: 'channel',
         pluginId: ctxRow.plugin_id as ConnectorPluginId,
         contextSessionId: input.sessionId,
@@ -679,7 +686,9 @@ export async function deliverChannelTurnOutcome(
           ? `Failed to deliver reply to ${providerLabel}: ${result.deliveryError}`.slice(0, 260)
           : isFailure
             ? 'Channel turn failed'
-            : `Replied in ${providerLabel}`,
+            : skipped
+              ? `No reply sent in ${providerLabel}`
+              : `Replied in ${providerLabel}`,
         ...(result.deliveryError ? { pendingAction: `Check ${providerLabel} connection` } : {}),
         mode: existing?.mode ?? 'delegated',
         createdAt: existing?.createdAt ?? ctxRow.created_at,
@@ -746,6 +755,13 @@ export async function deliverProactiveChannelMessage(
         .get(row.id, ownerIdentity.external_user_id) as { chat_id: string } | undefined;
       chatId = ctxRow?.chat_id?.trim() || undefined;
     }
+    if (!chatId && ownerIdentity && messenger.openDm) {
+      const opened = await messenger.openDm(ownerIdentity.external_user_id).catch(() => undefined);
+      if (opened?.trim()) {
+        chatId = opened.trim();
+        updateBoundIdentityDmChat(ctx.connection, ownerIdentity, chatId);
+      }
+    }
     if (!chatId) {
       return { ok: false, error: 'Owner DM is not paired on this connection yet' };
     }
@@ -753,36 +769,20 @@ export async function deliverProactiveChannelMessage(
 
   const deliveryScope = `trigger-delivery:${row.id}`;
   const now = ctx.now();
-  const claim = ctx.connection.withImmediate(() => {
-    const existingDelivery = ctx.connection.raw
-      .prepare(
-        `SELECT status FROM bot_channel_deliveries
-         WHERE context_session_id = ? AND assistant_turn_id = ?`
-      )
-      .get(deliveryScope, args.idempotencyKey) as { status: string } | undefined;
-    if (existingDelivery?.status === 'sent') return 'already_sent' as const;
-    if (existingDelivery?.status === 'pending') return 'in_flight' as const;
-    ctx.connection.raw
-      .prepare(
-        `INSERT INTO bot_channel_deliveries (
-          context_session_id, assistant_turn_id, connection_id, chat_id, status, created_at
-        ) VALUES (?, ?, ?, ?, 'pending', ?)
-        ON CONFLICT(context_session_id, assistant_turn_id) DO UPDATE SET
-          chat_id = excluded.chat_id,
-          status = 'pending',
-          error = NULL,
-          created_at = excluded.created_at`
-      )
-      .run(deliveryScope, args.idempotencyKey, row.id, chatId, now);
-    pruneDeliveriesForConnection(ctx.connection.raw, row.id);
-    return 'claimed' as const;
+  const claim = claimChannelDelivery(ctx.connection, {
+    contextSessionId: deliveryScope,
+    deliveryKey: args.idempotencyKey,
+    connectionId: row.id,
+    chatId,
+    now,
+    allowRetryFailed: true,
   });
   if (claim === 'already_sent') return { ok: true };
   if (claim === 'in_flight') return { ok: false, error: 'Delivery already in progress' };
 
   const result = await deliverPayloadToTarget(ctx, messenger, {
     connectionId: row.id,
-    providerLabel: pluginDisplayName(ctx.registry, row.plugin_id),
+    pluginId: row.plugin_id,
     target: { kind: 'chat', chatId },
     sourceSessionId: args.sourceSessionId ?? args.botSessionId,
     text: cleanText,

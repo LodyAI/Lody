@@ -1,8 +1,16 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { QueryClientProvider } from '@tanstack/react-query';
 import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from 'vitest';
+import {
+  CLOUD_PLATFORM_CAPABILITIES,
+  createStore as createPlatformStore,
+  type CloudMemoryStoragePort,
+  type PlatformProvider,
+} from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
 import {
   AGENT_ROLE_VERSION,
   LODY_MEMORY_PROVIDER_ID,
@@ -32,12 +40,18 @@ import {
 } from '../src/atoms';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
-import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import {
   EMPTY_WORKSPACE_CATALOG,
   type WorkspaceCatalogSnapshot,
 } from '../src/lib/workspace-catalog-room';
+import {
+  resolveCloudMemoryAdmissionStatus,
+  resolveMemoryRepoTargetMachineId,
+} from '../src/hooks/use-memory-catalog';
 import { MemorySetting, RoleMemoryPicker } from '../src/components/settings/memory-setting';
+import { MemoryRepoBrowser } from '../src/components/memory/memory-repo-browser';
+import { createTestQueryClient } from '../src/lib/query-client';
 import { MemoryAgentConnectList } from '../src/components/settings/memory-agent-connect';
 import { MemoryInstallCard } from '../src/components/settings/memory-install';
 import { initI18n } from '../src/i18n';
@@ -105,6 +119,8 @@ vi.mock('../src/lib/app-platform', () => ({
 }));
 vi.mock('../src/hooks/use-workspace-catalog', () => ({
   useWorkspaceCatalog: () => mocks.catalog ?? EMPTY_WORKSPACE_CATALOG,
+  useWorkspaceCatalogSelector: <T,>(selector: (snapshot: typeof EMPTY_WORKSPACE_CATALOG) => T) =>
+    selector(mocks.catalog ?? EMPTY_WORKSPACE_CATALOG),
 }));
 vi.mock('../src/hooks/use-machine-flock-agent-configs', () => ({
   useMachineFlockAgentConfigsForMachineIds: () => {},
@@ -1220,6 +1236,43 @@ it('adds search to the Memory page only above seven imported memories on the mac
   expect(container.textContent).not.toContain('Role 3');
   await fill('Search memories', 'nothing like this');
   expect(container.textContent).toContain('No memories match');
+  await click('Clear');
+  expect(container.textContent).toContain('Role 0');
+  expect(container.textContent).toContain('Role 7');
+});
+
+it('shows a calm loading card instead of the empty state while probing an online machine with no memories yet', async () => {
+  mocks.byProvider.everme = { ...mocks.provider, result: undefined };
+  await renderSetting();
+
+  const status = container.querySelector('[role="status"]');
+  expect(status?.textContent).toContain('Checking');
+  expect(container.textContent).not.toContain('No memories added yet');
+  expect(container.textContent).not.toContain('Add memory');
+  expect(container.querySelector('[aria-label="Supported memory providers"]')).toBeNull();
+});
+
+it('shows a quiet empty list without disabled provider chips or CTA when the machine is offline or unsupported', async () => {
+  mocks.online = 'offline';
+  await renderSetting();
+
+  expect(container.textContent).toContain('Connect this machine to manage its memories.');
+  expect(container.textContent).toContain('No memories added yet');
+  expect(container.querySelector('[aria-label="Supported memory providers"]')).toBeNull();
+  const buttons = [...container.querySelectorAll('button')].map((node) => node.textContent?.trim());
+  expect(buttons).not.toContain('Add memory');
+  expect(buttons).not.toContain('EverMe');
+
+  mocks.online = 'online';
+  mocks.machines.set(localId, machine(localId, 'This Mac', false));
+  await renderSetting();
+
+  expect(container.textContent).toContain('Update this machine’s Lody agent');
+  expect(container.querySelector('[aria-label="Supported memory providers"]')).toBeNull();
+  const unsupportedButtons = [...container.querySelectorAll('button')].map((node) =>
+    node.textContent?.trim()
+  );
+  expect(unsupportedButtons).not.toContain('Add memory');
 });
 
 function makeMemoryRepo(
@@ -1316,8 +1369,18 @@ it('renders Lody Memory repos with bound Bot/Role usage and gates Move to cloud 
     store.set(botModeBetaEnabledAtom, true);
     store.set(userAtom, { id: 'user-1' } as never);
     store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+    store.set(currentWorkspaceSlugAtom, 'ws');
     store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
-    store.set(workspaceContentModeAtom, null);
+    store.set(workspaceContentModeAtom, {
+      accountId: 'user-1',
+      workspaceSlug: 'ws',
+      workspaceId: 'ws-1',
+      descriptor: {
+        workspaceId: 'ws-1',
+        contentMode: 'plaintext',
+        contentModeVersion: 1,
+      } as never,
+    });
   };
 
   // Hidden when Bot developer beta is off.
@@ -1374,6 +1437,25 @@ it('renders Lody Memory repos with bound Bot/Role usage and gates Move to cloud 
   expect(encryptedMigrate?.disabled).toBe(true);
   expect(encryptedMigrate?.textContent).toContain('Move to cloud');
   expect(container.textContent).toContain('end-to-end encrypted');
+  expect(recorded).toEqual([]);
+
+  // Unknown/unverified workspace admission (`descriptor: null`) also fails closed:
+  // no cloudStatus probe is issued and Move to cloud stays unavailable.
+  await renderSetting((store) => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(botModeBetaEnabledAtom, true);
+    store.set(userAtom, { id: 'user-1' } as never);
+    store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+    store.set(currentWorkspaceSlugAtom, 'ws');
+    store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
+    store.set(workspaceContentModeAtom, {
+      accountId: 'user-1',
+      workspaceSlug: 'ws',
+      workspaceId: 'ws-1',
+      descriptor: null,
+    });
+  });
+  expect(container.querySelector('[data-lody-memory-migrate="team-notes"]')).toBeNull();
   expect(recorded).toEqual([]);
 
   await renderSetting(configureOrdinary);
@@ -1526,4 +1608,604 @@ it('expands archived Lody Memory repos to restore or permanently delete with loc
       deleteLocalFiles: true,
     },
   });
+});
+
+it('browses, edits, and views snapshot history on cloud memory repos without any online machine via PlatformProvider.cloudMemory', async () => {
+  mocks.cloudMemory = true;
+  mocks.remote = true;
+  mocks.online = 'offline';
+  mocks.onlineIds = new Set();
+  mocks.machines = new Map();
+  mocks.catalog = {
+    ...EMPTY_WORKSPACE_CATALOG,
+    memoryRepos: [
+      makeMemoryRepo({
+        id: 'cloud-notes',
+        name: 'Cloud Notes',
+        storage: { kind: 'cloud' },
+      }),
+    ],
+    loaded: true,
+  };
+
+  let soulContent = '# Cloud Soul\n';
+  let soulRev = 2;
+  const directCalls: string[] = [];
+  const openedRefs: Array<{ ownerUserId: string; scope: string; memoryId: string }> = [];
+  const cloudMemoryPort: CloudMemoryStoragePort = {
+    async getStatus() {
+      directCalls.push('status');
+      return { available: true, provisioned: true };
+    },
+    async ensureProvisioned() {
+      return { available: true, provisioned: true };
+    },
+    async deleteRepo() {},
+    async moveRepoScope() {},
+    openRepo(ref) {
+      openedRefs.push({
+        ownerUserId: ref.ownerUserId,
+        scope: ref.scope,
+        memoryId: ref.memoryId,
+      });
+      return {
+        async stat(filePath) {
+          return {
+            path: filePath,
+            kind: 'file',
+            sizeBytes: soulContent.length,
+            revision: soulRev,
+            updatedAt: 1_700_000_000_000,
+          };
+        },
+        async list() {
+          directCalls.push('list');
+          return [
+            {
+              path: 'SOUL.md',
+              kind: 'file',
+              sizeBytes: soulContent.length,
+              revision: soulRev,
+              updatedAt: 1_700_000_000_000,
+            },
+          ];
+        },
+        async read(filePath) {
+          directCalls.push(`read:${filePath}`);
+          return {
+            path: filePath,
+            content: soulContent,
+            sizeBytes: soulContent.length,
+            revision: soulRev,
+            updatedAt: 1_700_000_000_000,
+          };
+        },
+        async write(filePath, content) {
+          directCalls.push(`write:${filePath}`);
+          soulContent = content;
+          soulRev += 1;
+          return {
+            path: filePath,
+            sizeBytes: content.length,
+            revision: soulRev,
+            updatedAt: 1_700_000_000_000,
+            changed: true,
+          };
+        },
+        async move(_from, to) {
+          return {
+            path: to,
+            sizeBytes: 0,
+            revision: soulRev + 1,
+            updatedAt: 1_700_000_000_000,
+            changed: true,
+          };
+        },
+        async delete() {
+          return { deleted: true };
+        },
+        async search() {
+          return [];
+        },
+        async listHistory() {
+          directCalls.push('history');
+          return [
+            {
+              sha: '20261224T110000Z-01JCLOUD0001',
+              shortSha: '20261224T110000Z',
+              message: 'Updated SOUL.md',
+              authorName: 'Lody Memory',
+              authorEmail: 'memory@lody.local',
+              timestamp: '2026-12-24T10:00:00Z',
+            },
+          ];
+        },
+        async revertCommit(sha) {
+          directCalls.push(`revert:${sha}`);
+          soulContent = '# Reverted Soul\n';
+          soulRev += 1;
+          return { restoredFiles: 1 };
+        },
+      };
+    },
+  };
+
+  const platform: PlatformProvider = {
+    kind: 'cloud',
+    identity: {
+      session: createPlatformStore({
+        status: 'authenticated',
+        user: { id: 'user-1', name: 'Owner' },
+      }),
+      signOut: async () => {},
+    },
+    workspaces: {
+      state: createPlatformStore({
+        status: 'ready',
+        workspaces: [{ id: 'ws-1', name: 'WS', slug: 'ws', role: 'owner' }],
+        activeWorkspaceId: 'ws-1',
+      }),
+      setActive: async () => {},
+    },
+    cloudMemory: cloudMemoryPort,
+    capabilities: CLOUD_PLATFORM_CAPABILITIES,
+    cloudApi: null,
+    sync: { mode: 'cloud' },
+  };
+
+  const store = createStore();
+  store.set(localProbeResultAtom, { ok: false, error: 'offline' });
+  store.set(developerModeEnabledAtom, true);
+  store.set(botModeBetaEnabledAtom, true);
+  store.set(userAtom, { id: 'user-1' } as never);
+  store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+  store.set(currentWorkspaceSlugAtom, 'ws');
+  store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
+  store.set(workspaceContentModeAtom, {
+    accountId: 'user-1',
+    workspaceSlug: 'ws',
+    workspaceId: 'ws-1',
+    descriptor: {
+      workspaceId: 'ws-1',
+      contentMode: 'plaintext',
+      contentModeVersion: 1,
+    } as never,
+  });
+
+  await act(async () =>
+    root.render(
+      <PlatformContext.Provider value={platform}>
+        <Provider store={store}>
+          <MemorySetting />
+        </Provider>
+      </PlatformContext.Provider>
+    )
+  );
+
+  expect(directCalls).toContain('status');
+  expect(mocks.requestMemoryRepo).not.toHaveBeenCalled();
+
+  const browseBtn = container.querySelector<HTMLButtonElement>(
+    '[data-lody-memory-browse="cloud-notes"]'
+  );
+  expect(browseBtn).not.toBeNull();
+  expect(browseBtn?.disabled).toBe(false);
+  await act(async () => browseBtn!.click());
+
+  expect(directCalls).toContain('list');
+  expect(directCalls).toContain('read:SOUL.md');
+  expect(openedRefs).toContainEqual({
+    ownerUserId: 'user-1',
+    scope: 'private',
+    memoryId: 'cloud-notes',
+  });
+  expect(document.body.textContent).toContain('Cloud Soul');
+  expect(mocks.requestMemoryRepo).not.toHaveBeenCalled();
+
+  const historyBtn = document.querySelector<HTMLButtonElement>('[data-memory-history-toggle]');
+  expect(historyBtn).not.toBeNull();
+  await act(async () => historyBtn!.click());
+  expect(directCalls).toContain('history');
+  expect(document.body.textContent).toContain('Updated SOUL.md');
+});
+
+it('classifies Cloud Memory admission across local, E2EE, pending/unclassified, and plaintext states', () => {
+  const baseMode = {
+    accountId: 'user-1',
+    workspaceSlug: 'ws',
+    workspaceId: 'ws-1',
+  };
+  const cloudPlatform: PlatformProvider = {
+    kind: 'cloud',
+    identity: {
+      session: createPlatformStore({ status: 'authenticated', user: { id: 'user-1' } }),
+      signOut: async () => {},
+    },
+    workspaces: {
+      state: createPlatformStore({
+        status: 'ready',
+        workspaces: [{ id: 'ws-1', name: 'WS', slug: 'ws', role: 'owner' }],
+        activeWorkspaceId: 'ws-1',
+      }),
+      setActive: async () => {},
+    },
+    cloudMemory: null,
+    capabilities: CLOUD_PLATFORM_CAPABILITIES,
+    cloudApi: null,
+    sync: { mode: 'cloud' },
+  };
+  const baseArgs = {
+    workspaceId: 'ws-1',
+    platform: cloudPlatform,
+    runtime: makeFakeRuntime({ contentMode: 'ordinary' }),
+    accountId: 'user-1',
+    currentWorkspaceId: 'ws-1',
+    routeSlug: 'ws',
+  };
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      platform: { ...cloudPlatform, kind: 'local' },
+      mode: {
+        ...baseMode,
+        descriptor: {
+          workspaceId: 'ws-1',
+          contentMode: 'plaintext',
+          contentModeVersion: 1,
+        } as never,
+      },
+    })
+  ).toBe('blocked_local');
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: { ...baseMode, descriptor: { workspaceId: 'ws-1', contentMode: 'e2ee' } as never },
+    })
+  ).toBe('blocked_e2ee');
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: { ...baseMode, descriptor: null },
+    })
+  ).toBe('pending');
+
+  // Server-verified legacy-unclassified ordinary workspaces (zero E2EE evidence) are admitted,
+  // matching Streams and attachments; unsupported or corrupted descriptors remain pending.
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: {
+        ...baseMode,
+        descriptor: { workspaceId: 'ws-1', admission: 'legacy-unclassified' } as never,
+      },
+    })
+  ).toBe('allowed');
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: {
+        ...baseMode,
+        descriptor: {
+          workspaceId: 'ws-1',
+          contentMode: 'plaintext',
+          contentModeVersion: 2,
+        } as never,
+      },
+    })
+  ).toBe('pending');
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: {
+        ...baseMode,
+        descriptor: {
+          workspaceId: 'ws-1',
+          contentMode: 'plaintext',
+          contentModeVersion: 1,
+        } as never,
+      },
+    })
+  ).toBe('allowed');
+
+  // Target machine selection prefers host machine for local repos and online local -> preferred -> any for cloud.
+  expect(
+    resolveMemoryRepoTargetMachineId(
+      { storage: { kind: 'local', machineId: remoteId } },
+      { localMachineId: localId, onlineMachineIds: new Set([localId]) }
+    )
+  ).toBe(remoteId);
+  expect(
+    resolveMemoryRepoTargetMachineId(
+      { storage: { kind: 'cloud' } },
+      {
+        localMachineId: localId,
+        preferredMachineId: remoteId,
+        onlineMachineIds: new Set([remoteId]),
+      }
+    )
+  ).toBe(remoteId);
+});
+
+it('switches between SOUL.md and MEMORY.md from QueryClient without loading flashes, preserves dirty conflict detection, and writes through on save', async () => {
+  const repo = makeMemoryRepo({
+    id: 'local-mem',
+    name: 'Local Memory',
+    storage: { kind: 'local', machineId: localId },
+  });
+  let soulContent = '# Soul v1\n';
+  let soulRevision = 1;
+  let memoryContent = '# Memory v1\n';
+  let memoryRevision = 1;
+  let holdNextSoulRead: ((value: MachineMemoryRepoResponse) => void) | null = null;
+
+  mocks.requestMemoryRepo.mockImplementation(async (_machineId, request) => {
+    if (request.action === 'listFiles') {
+      return {
+        type: 'machine/memory-repo',
+        ok: true,
+        entries: [
+          { path: 'SOUL.md', kind: 'file', sizeBytes: soulContent.length, revision: soulRevision },
+          {
+            path: 'MEMORY.md',
+            kind: 'file',
+            sizeBytes: memoryContent.length,
+            revision: memoryRevision,
+          },
+        ],
+      };
+    }
+    if (request.action === 'getRepoInfo') {
+      return { type: 'machine/memory-repo', ok: true };
+    }
+    if (request.action === 'readFile') {
+      if (request.path === 'SOUL.md' && holdNextSoulRead) {
+        return new Promise<MachineMemoryRepoResponse>((resolve) => {
+          holdNextSoulRead = resolve;
+        });
+      }
+      const isSoul = request.path === 'SOUL.md';
+      return {
+        type: 'machine/memory-repo',
+        ok: true,
+        file: {
+          path: request.path,
+          content: isSoul ? soulContent : memoryContent,
+          sizeBytes: (isSoul ? soulContent : memoryContent).length,
+          revision: isSoul ? soulRevision : memoryRevision,
+          updatedAt: 1_700_000_000_000,
+        },
+      };
+    }
+    if (request.action === 'writeFile') {
+      if (request.path === 'MEMORY.md') {
+        memoryContent = request.content;
+        memoryRevision += 1;
+      }
+      return {
+        type: 'machine/memory-repo',
+        ok: true,
+        writeResult: {
+          path: request.path,
+          sizeBytes: request.content.length,
+          revision: request.path === 'MEMORY.md' ? memoryRevision : soulRevision,
+          updatedAt: 1_700_000_000_000,
+          changed: true,
+        },
+      };
+    }
+    return { type: 'machine/memory-repo', ok: true };
+  });
+
+  const store = createStore();
+  store.set(localProbeResultAtom, { ok: true, machineId: localId });
+  store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+  store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
+  const queryClient = createTestQueryClient();
+
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <Provider store={store}>
+          <MemoryRepoBrowser repo={repo} machineId={localId} machineOnline />
+        </Provider>
+      </QueryClientProvider>
+    )
+  );
+
+  const editor = () => container.querySelector<HTMLTextAreaElement>('[data-memory-editor]')!;
+  expect(editor().value).toBe('# Soul v1\n');
+
+  // Open MEMORY.md, edit, and save -> writes through to QueryClient.
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-file="MEMORY.md"]')!.click();
+  });
+  expect(editor().value).toBe('# Memory v1\n');
+  await fill('MEMORY.md', '# Memory saved\n');
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-save]')!.click();
+  });
+
+  // Switch back to SOUL.md while background revalidation is still pending:
+  // cached SOUL.md renders immediately (0 Loading... flash).
+  let resolveSoulRevalidate!: (value: MachineMemoryRepoResponse) => void;
+  holdNextSoulRead = (value) => resolveSoulRevalidate(value);
+  mocks.requestMemoryRepo.mockImplementationOnce(
+    () =>
+      new Promise<MachineMemoryRepoResponse>((resolve) => {
+        resolveSoulRevalidate = resolve;
+      })
+  );
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-file="SOUL.md"]')!.click();
+  });
+  expect(container.textContent).not.toContain('Loading...');
+  expect(editor().value).toBe('# Soul v1\n');
+
+  // User edits SOUL.md before background revalidation resolves with a newer remote revision:
+  // draft is preserved and conflict banner appears.
+  await fill('SOUL.md', '# Soul local draft\n');
+  await act(async () => {
+    resolveSoulRevalidate({
+      type: 'machine/memory-repo',
+      ok: true,
+      file: {
+        path: 'SOUL.md',
+        content: '# Soul remote v2\n',
+        sizeBytes: 17,
+        revision: 2,
+        updatedAt: 1_700_000_001_000,
+      },
+    });
+  });
+  expect(editor().value).toBe('# Soul local draft\n');
+  expect(container.querySelector('[data-memory-conflict-banner]')).not.toBeNull();
+
+  // Switching back to MEMORY.md immediately shows the write-through saved content.
+  holdNextSoulRead = null;
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-file="MEMORY.md"]')!.click();
+  });
+  expect(editor().value).toBe('# Memory saved\n');
+});
+
+it('keeps saved content and revision intact when an earlier background readFile resolves with the old revision', async () => {
+  const repo = makeMemoryRepo({
+    id: 'local-mem-race',
+    name: 'Local Memory Race',
+    storage: { kind: 'local', machineId: localId },
+  });
+  let soulContent = '# Soul v1\n';
+  let soulRevision = 1;
+  const writeExpectedRevisions: Array<number | undefined> = [];
+  let holdBackgroundSoulRead = false;
+  let resolveBackgroundSoulRead: ((value: MachineMemoryRepoResponse) => void) | null = null;
+
+  mocks.requestMemoryRepo.mockImplementation(async (_machineId, request) => {
+    if (request.action === 'listFiles') {
+      return {
+        type: 'machine/memory-repo',
+        ok: true,
+        entries: [
+          { path: 'SOUL.md', kind: 'file', sizeBytes: soulContent.length, revision: soulRevision },
+          { path: 'MEMORY.md', kind: 'file', sizeBytes: 12, revision: 1 },
+        ],
+      };
+    }
+    if (request.action === 'getRepoInfo') {
+      return { type: 'machine/memory-repo', ok: true };
+    }
+    if (request.action === 'readFile') {
+      if (request.path === 'SOUL.md' && holdBackgroundSoulRead) {
+        holdBackgroundSoulRead = false;
+        return new Promise<MachineMemoryRepoResponse>((resolve) => {
+          resolveBackgroundSoulRead = resolve;
+        });
+      }
+      return {
+        type: 'machine/memory-repo',
+        ok: true,
+        file: {
+          path: request.path,
+          content: request.path === 'SOUL.md' ? soulContent : '# Memory v1\n',
+          sizeBytes: request.path === 'SOUL.md' ? soulContent.length : 12,
+          revision: request.path === 'SOUL.md' ? soulRevision : 1,
+          updatedAt: 1_700_000_000_000,
+        },
+      };
+    }
+    if (request.action === 'writeFile') {
+      writeExpectedRevisions.push(request.expectedRevision);
+      soulContent = request.content;
+      soulRevision += 1;
+      return {
+        type: 'machine/memory-repo',
+        ok: true,
+        writeResult: {
+          path: request.path,
+          sizeBytes: request.content.length,
+          revision: soulRevision,
+          updatedAt: 1_700_000_001_000,
+          changed: true,
+        },
+      };
+    }
+    return { type: 'machine/memory-repo', ok: true };
+  });
+
+  const store = createStore();
+  store.set(localProbeResultAtom, { ok: true, machineId: localId });
+  store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+  store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
+  const queryClient = createTestQueryClient();
+
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <Provider store={store}>
+          <MemoryRepoBrowser repo={repo} machineId={localId} machineOnline />
+        </Provider>
+      </QueryClientProvider>
+    )
+  );
+
+  const editor = () => container.querySelector<HTMLTextAreaElement>('[data-memory-editor]')!;
+  expect(editor().value).toBe('# Soul v1\n');
+
+  // Switch to MEMORY.md, then reopen cached SOUL.md with a pending background readFile.
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-file="MEMORY.md"]')!.click();
+  });
+  expect(editor().value).toBe('# Memory v1\n');
+
+  holdBackgroundSoulRead = true;
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-file="SOUL.md"]')!.click();
+  });
+  expect(resolveBackgroundSoulRead).not.toBeNull();
+  expect(editor().value).toBe('# Soul v1\n');
+
+  // Edit and save SOUL.md while the background readFile is still pending.
+  await fill('SOUL.md', '# Soul saved v2\n');
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-save]')!.click();
+  });
+  expect(editor().value).toBe('# Soul saved v2\n');
+  expect(writeExpectedRevisions).toEqual([1]);
+
+  // Now the earlier pending background readFile resolves with the old revision 1.
+  await act(async () => {
+    resolveBackgroundSoulRead?.({
+      type: 'machine/memory-repo',
+      ok: true,
+      file: {
+        path: 'SOUL.md',
+        content: '# Soul v1\n',
+        sizeBytes: 10,
+        revision: 1,
+        updatedAt: 1_700_000_000_000,
+      },
+    });
+  });
+
+  // Saved editor content, conflict state, cached revision, and next save's expectedRevision stay intact.
+  expect(editor().value).toBe('# Soul saved v2\n');
+  expect(container.querySelector('[data-memory-conflict-banner]')).toBeNull();
+  expect(
+    queryClient.getQueryData(['machine-rpc', 'ws-1', localId, 'memory-file', repo.id, 'SOUL.md'])
+  ).toEqual({
+    path: 'SOUL.md',
+    content: '# Soul saved v2\n',
+    revision: 2,
+  });
+
+  await fill('SOUL.md', '# Soul saved v3\n');
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-save]')!.click();
+  });
+  expect(writeExpectedRevisions).toEqual([1, 2]);
 });

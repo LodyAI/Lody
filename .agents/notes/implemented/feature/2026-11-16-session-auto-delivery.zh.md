@@ -46,7 +46,12 @@ Translation: current
   快照合入旧 head。子标签页通过只读的有效视图读取属主 PR 关联；继承的轮询为每个成员写
   checkpoint，但只在属主会话上回写生命周期元数据。
 - **没有报告检查不等于通过。** 新 head 在检查套件登记前不报告任何检查，把 `null` 当作
-  通过会在 CI 运行前就合入。只有在两次轮询之间相隔五分钟的宽限后，才把 head 视为没有 CI。
+  通过会在 CI 运行前就合入。只有在两次轮询之间相隔一分钟（60 秒）的宽限后，才把 head
+  视为没有 CI，并在合入请求里说明未上报 CI 而非声称已通过。
+- **Merge Queue / Merge Train 失败会触发修复。** GitHub Merge Queue 与 GitLab Merge
+  Train 的失败（`RemovedFromMergeQueueEvent`、失败的 train 流水线与 `mergeError`）会
+  触发 `fix_ci` 或 `resolve_conflicts`，并按队列失败提交生成独立的尝试键，避免此前的
+  head CI 修复导致误判 `no_new_commit`；旧的移出提交会回退到 head 自身 CI 状态。
 - **不沿用之前的 PR。** 只有 `SessionMeta` 和账本观察都显示为打开或草稿的当前 PR 才
   会绑定到新的开启；绑定已合入的 PR 会让交付立即结束。轮询器先记录观察、后改写元数
   据，属性测试因此发现了一轮在过期的“打开”元数据下读到“已关闭”观察的情况。

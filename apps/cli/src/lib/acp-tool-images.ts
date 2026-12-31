@@ -2,11 +2,14 @@ import crypto from 'crypto';
 
 import {
   omittedToolImageContent,
+  parseAllowedSessionImageMimeType,
   readToolImageMimeType,
-  SESSION_IMAGE_ALLOWED_MIME_TYPES,
+  inspectSessionImageBytes,
+  SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME,
   SESSION_IMAGE_MAX_SIZE_BYTES,
   toolImageReferenceContent,
   type AcpSessionNotification,
+  type AllowedSessionImageMimeType,
   type SessionImagePayload,
 } from '@lody/shared';
 
@@ -17,20 +20,13 @@ export type ToolImageBytes = {
   bytes: Buffer;
   /** Hex SHA-256 of `bytes`; the same image in one session is saved once. */
   sha256: string;
-  mimeType: (typeof SESSION_IMAGE_ALLOWED_MIME_TYPES)[number];
+  mimeType: AllowedSessionImageMimeType;
   fileName: string;
 };
 
 export type SaveToolImage = (image: ToolImageBytes) => Promise<SessionImagePayload>;
 
 type ToolContentBlock = { type: string; content?: unknown };
-
-const EXTENSION_BY_MIME_TYPE: Record<string, string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/gif': 'gif',
-  'image/webp': 'webp',
-};
 
 const isImagePayload = (value: unknown): boolean => {
   if (!value || typeof value !== 'object') return false;
@@ -51,16 +47,21 @@ const imageBase64 = (value: unknown): string => {
 };
 
 const readImageBytes = (value: unknown): ToolImageBytes | undefined => {
-  const mimeType = readToolImageMimeType(value);
-  if (!(SESSION_IMAGE_ALLOWED_MIME_TYPES as readonly string[]).includes(mimeType)) return undefined;
   const bytes = Buffer.from(imageBase64(value), 'base64');
   if (bytes.byteLength <= 0 || bytes.byteLength > SESSION_IMAGE_MAX_SIZE_BYTES) return undefined;
+  const inspection = inspectSessionImageBytes(bytes);
+  if (inspection.kind === 'non-image' || inspection.kind === 'unsupported-image') return undefined;
+  const mimeType =
+    inspection.kind === 'allowed'
+      ? inspection.mimeType
+      : parseAllowedSessionImageMimeType(readToolImageMimeType(value));
+  if (!mimeType) return undefined;
   const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
   return {
     bytes,
     sha256,
-    mimeType: mimeType as ToolImageBytes['mimeType'],
-    fileName: `tool-image-${sha256.slice(0, 12)}.${EXTENSION_BY_MIME_TYPE[mimeType] ?? 'img'}`,
+    mimeType,
+    fileName: `tool-image-${sha256.slice(0, 12)}.${SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME[mimeType]}`,
   };
 };
 

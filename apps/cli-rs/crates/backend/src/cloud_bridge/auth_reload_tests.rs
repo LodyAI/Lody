@@ -2,11 +2,10 @@ use super::*;
 use crate::cloud_bridge::{CloudCoordinator, CloudSyncHandle};
 use crate::cloud_config::{CloudCredentials, CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::{SecretString, TokenSnapshot};
-use crate::cloud_monitor::CloudMachineMonitor;
 use crate::convex_client::ConvexAsyncClient;
+use crate::fake_rooms::FakeRooms;
 use crate::loro_streams::StreamsHttpClient;
-use crate::roost_transport::RoostTransportCoordinator;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -18,10 +17,10 @@ use lody_ports::{
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -70,11 +69,7 @@ struct MockAuthServerState {
     catalog_workspaces: Mutex<Vec<String>>,
     catalog_user_id: Mutex<String>,
     forbidden_register_workspaces: Mutex<BTreeSet<String>>,
-    forbidden_meta_workspaces: Mutex<BTreeSet<String>>,
-    forbidden_session_streams: Mutex<BTreeSet<String>>,
     revoked_token_workspaces: Mutex<BTreeSet<String>>,
-    meta_stream_hits: Mutex<BTreeMap<String, u32>>,
-    session_stream_hits: AtomicU32,
     catalog_calls: AtomicU32,
 }
 
@@ -238,33 +233,6 @@ async fn handle_mint_token(
         .into_response()
 }
 
-async fn handle_stream_get(
-    State(st): State<Arc<MockAuthServerState>>,
-    AxumPath(stream_id): AxumPath<String>,
-) -> Response {
-    let ws = stream_id.split(':').next().unwrap_or("");
-    if stream_id.ends_with(":meta") {
-        *st.meta_stream_hits
-            .lock()
-            .entry(ws.to_string())
-            .or_default() += 1;
-        if st.forbidden_meta_workspaces.lock().contains(ws) {
-            return (StatusCode::FORBIDDEN, "workspace meta forbidden").into_response();
-        }
-    } else if stream_id.contains(":s:") || stream_id.contains(":sh:") {
-        st.session_stream_hits.fetch_add(1, Ordering::SeqCst);
-    }
-    if st.forbidden_session_streams.lock().contains(&stream_id) {
-        return (StatusCode::FORBIDDEN, "session stream forbidden").into_response();
-    }
-    (
-        StatusCode::OK,
-        [("Stream-Next-Offset", "00000000000000000001")],
-        Vec::<u8>::new(),
-    )
-        .into_response()
-}
-
 async fn spawn_mock_server(
     state: Arc<MockAuthServerState>,
 ) -> (String, tokio::task::JoinHandle<()>) {
@@ -275,10 +243,6 @@ async fn spawn_mock_server(
         .route("/api/mutation", post(handle_mutation))
         .route("/api/time", get(handle_time))
         .route("/api/loro-streams/token", post(handle_mint_token))
-        .route("/ds/lody/{stream_id}", get(handle_stream_get))
-        .route("/ds/lody/{stream_id}/bootstrap", get(handle_stream_get))
-        .route("/gw/ds/lody/{stream_id}", get(handle_stream_get))
-        .route("/gw/ds/lody/{stream_id}/bootstrap", get(handle_stream_get))
         .with_state(state);
     let server = tokio::spawn(async move {
         drop(axum::serve(listener, app).await);
@@ -300,6 +264,7 @@ fn build_coordinator(
         user_id,
         initial_workspaces,
         Arc::new(NoopSyncPort),
+        &FakeRooms::default(),
     )
 }
 
@@ -310,6 +275,7 @@ fn build_coordinator_with_sync(
     user_id: &str,
     initial_workspaces: &[&str],
     sync_port: Arc<dyn DataPlaneSyncPort>,
+    rooms: &FakeRooms,
 ) -> (Arc<CloudCoordinator>, CancellationToken, Arc<VirtualClock>) {
     let cfg = CloudSessionConfig {
         auth_base_url: origin.to_string(),
@@ -337,97 +303,53 @@ fn build_coordinator_with_sync(
     let streams = StreamsHttpClient::new(&cfg.network).unwrap();
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let root_cancel = CancellationToken::new();
-    let roost = Arc::new(
-        RoostTransportCoordinator::new(
-            Arc::clone(&sync_port),
-            Arc::clone(&clock) as Arc<dyn ClockPort>,
-            Arc::new(|_, _| {}),
-            Arc::new(NoopPushSink),
-            streams.clone(),
-            &cfg.network,
-            Arc::clone(&convex),
-            "m_test".to_string(),
-        )
-        .unwrap(),
-    );
-    let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-    let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-    let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
     let coord = Arc::new(CloudCoordinator {
-        ctx: RemoteSyncContext {
-            host_type: lody_ports::MachineHostType::User,
-            session_control: None,
-            on_workspace_access_revoked: None,
-            preview_control: None,
-            provider_check: None,
-            code_collab_rpc: None,
-            code_collab_streams_auth: None,
-            data_dir: data_dir.to_path_buf(),
-            machine_id: "m_test".to_string(),
-            default_machine_name: "TestBox".to_string(),
-            cli_version: "0.1.0-test".to_string(),
-            os: "macos".to_string(),
-            bootstrap: RemoteCatalogBootstrap {
-                user_id: user_id.to_string(),
-                machine_name: Some("TestBox".to_string()),
-                workspaces: initial_workspaces
-                    .iter()
-                    .map(|ws| RemoteCatalogWorkspace {
-                        workspace_id: (*ws).to_string(),
-                        name: (*ws).to_string(),
-                        slug: (*ws).to_string(),
-                        role: "owner".to_string(),
-                    })
-                    .collect(),
-            },
-            sync_port,
-            local_push_sink: Arc::new(NoopPushSink),
-            room_changed_notifier: Arc::new(|_, _| {}),
-            machine_monitor_sampler: None,
-            clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
-            ids: Arc::new(SequentialIdGenerator::new(1)),
-        },
-        session: CloudSessionRuntime::new(convex, cfg, Some(env), None, data_dir.to_path_buf()),
-        streams,
-        roost,
-        monitor: CloudMachineMonitor::new(
-            "m_test".to_string(),
-            None,
-            Arc::clone(&clock) as Arc<dyn ClockPort>,
-            StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap(),
-        ),
-        presence_instance_id: "inst_test".to_string(),
-        root_cancel: root_cancel.clone(),
-        auth_revoked: Arc::new(AtomicBool::new(false)),
-        e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
         cloud_user_id: Mutex::new(user_id.to_string()),
-        workspace_links: Mutex::new(BTreeMap::new()),
-        sync_machines: Mutex::new(BTreeMap::new()),
-        rooms: Mutex::new(BTreeMap::new()),
-        synced_schedules: Mutex::new(BTreeSet::new()),
-        room_sync_generations: Mutex::new(BTreeMap::new()),
-        synced_remote_flocks: Mutex::new(BTreeSet::new()),
-        session_watchers: Mutex::new(BTreeMap::new()),
-        pending_offline_rooms: Mutex::new(BTreeMap::new()),
-        retained_observers: Mutex::new(BTreeMap::new()),
-        bootstrap_inflight: Mutex::new(BTreeSet::new()),
         known_cloud_workspaces: Mutex::new(
             initial_workspaces
                 .iter()
                 .map(|s| ((*s).to_string(), "owner".into()))
                 .collect(),
         ),
-        e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
-        active_session_presence: Mutex::new(BTreeMap::new()),
-        on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
-        presence_states: Mutex::new(BTreeMap::new()),
-        registration: crate::cloud_bridge::registration::CloudRegistrationTracker::default(),
-        registration_wakeup_tx,
-        _registration_wakeup_rx,
-        catalog_wakeup_tx,
-        _catalog_wakeup_rx,
-        link_ready_tx,
-        _link_ready_rx,
+        ..CloudCoordinator::new(
+            RemoteSyncContext {
+                host_type: lody_ports::MachineHostType::User,
+                session_control: None,
+                on_workspace_access_revoked: None,
+                preview_control: None,
+                provider_check: None,
+                code_collab_rpc: None,
+                code_collab_streams_auth: None,
+                data_dir: data_dir.to_path_buf(),
+                machine_id: "m_test".to_string(),
+                default_machine_name: "TestBox".to_string(),
+                cli_version: "0.1.0-test".to_string(),
+                os: "macos".to_string(),
+                bootstrap: RemoteCatalogBootstrap {
+                    user_id: user_id.to_string(),
+                    machine_name: Some("TestBox".to_string()),
+                    workspaces: initial_workspaces
+                        .iter()
+                        .map(|ws| RemoteCatalogWorkspace {
+                            workspace_id: (*ws).to_string(),
+                            name: (*ws).to_string(),
+                            slug: (*ws).to_string(),
+                            role: "owner".to_string(),
+                        })
+                        .collect(),
+                },
+                sync_port,
+                local_push_sink: Arc::new(NoopPushSink),
+                room_changed_notifier: Arc::new(|_, _| {}),
+                machine_monitor_sampler: None,
+                clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+                ids: Arc::new(SequentialIdGenerator::new(1)),
+            },
+            CloudSessionRuntime::new(convex, cfg, Some(env), None, data_dir.to_path_buf()),
+            streams,
+            Arc::new(rooms.clone()),
+            root_cancel.clone(),
+        )
     });
     (coord, root_cancel, clock)
 }
@@ -563,14 +485,12 @@ async fn forbidden_403_fails_closed_without_killing_catalog_discovery_or_healthy
         .forbidden_register_workspaces
         .lock()
         .insert("ws_403_reg".to_string());
-    state
-        .forbidden_meta_workspaces
-        .lock()
-        .insert("ws_403_meta".to_string());
-    state
-        .forbidden_session_streams
-        .lock()
-        .insert("ws_healthy:s:sess-403".to_string());
+    let rooms = FakeRooms::default();
+    rooms.forbid("ws_403_meta", DataPlaneRoom::Meta);
+    let refused_session = DataPlaneRoom::Doc {
+        doc_id: "session-sess-403".to_string(),
+    };
+    rooms.forbid("ws_healthy", refused_session.clone());
     let (origin, server) = spawn_mock_server(Arc::clone(&state)).await;
 
     let dir = tempfile::tempdir().unwrap();
@@ -581,8 +501,19 @@ async fn forbidden_403_fails_closed_without_killing_catalog_discovery_or_healthy
     )
     .unwrap();
 
-    let (coord, root_cancel, _clock) =
-        build_coordinator(&origin, dir.path(), "cli_tok_ok", "user_a", &["ws_healthy"]);
+    let (coord, root_cancel, _clock) = build_coordinator_with_sync(
+        &origin,
+        dir.path(),
+        "cli_tok_ok",
+        "user_a",
+        &["ws_healthy"],
+        Arc::new(NoopSyncPort),
+        &rooms,
+    );
+    let meta_pulled = |ws: &str| {
+        let meta = (ws.to_string(), DataPlaneRoom::Meta);
+        rooms.log().pulled.contains(&meta)
+    };
 
     let healthy_link = coord.get_or_create_workspace_link(
         "ws_healthy",
@@ -615,29 +546,14 @@ async fn forbidden_403_fails_closed_without_killing_catalog_discovery_or_healthy
         .expect_err("403 on machine registration must fail closed");
     assert_eq!(reg_err.kind, PortErrorKind::Forbidden);
     assert!(coord.workspace_link_for("ws_403_reg").is_none());
-    assert_eq!(
-        state
-            .meta_stream_hits
-            .lock()
-            .get("ws_403_reg")
-            .copied()
-            .unwrap_or(0),
-        0,
-        "403 registration must never proceed to protected Meta stream"
+    assert!(
+        !meta_pulled("ws_403_reg"),
+        "403 registration must never proceed to protected Meta"
     );
 
     // 3. Workspace 403 on Meta bootstrap tears down its half-bootstrapped link while keeping ws_healthy alive.
     coord.bootstrap_workspace("ws_403_meta").await;
-    assert!(
-        state
-            .meta_stream_hits
-            .lock()
-            .get("ws_403_meta")
-            .copied()
-            .unwrap_or(0)
-            >= 1,
-        "test must hit the 403 Meta stream endpoint"
-    );
+    assert!(meta_pulled("ws_403_meta"), "test must reach the refusal");
     assert!(
         coord.workspace_link_for("ws_403_meta").is_none(),
         "403 Meta bootstrap must remove half-bootstrapped link so protected ops cannot proceed"
@@ -653,14 +569,7 @@ async fn forbidden_403_fails_closed_without_killing_catalog_discovery_or_healthy
         rt: tokio::runtime::Handle::current(),
     };
     let read_err = tokio::task::spawn_blocking(move || {
-        handle.sync_room_for_read_blocking(
-            "ws_healthy",
-            DataPlaneRoom::Doc {
-                doc_id: "session-sess-403".to_string(),
-            },
-            2_000,
-            5_000,
-        )
+        handle.sync_room_for_read_blocking("ws_healthy", refused_session, 2_000, 5_000)
     })
     .await
     .unwrap()
@@ -767,7 +676,7 @@ async fn credential_reload_rejects_mismatched_account_server_or_workspace_and_pr
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn roost_refresher_reloads_bound_credentials_and_drops_without_arc_cycle() {
+async fn engine_tokens_use_reloaded_credentials_and_do_not_keep_the_bridge_alive() {
     let st = Arc::new(MockAuthServerState::default());
     st.expired_cli_tokens
         .lock()
@@ -790,55 +699,49 @@ async fn roost_refresher_reloads_bound_credentials_and_drops_without_arc_cycle()
     )
     .unwrap();
 
-    let (coord, root_cancel, _clock) =
-        build_coordinator(&origin, dir.path(), "cli_tok_old", "user_a", &["ws_alpha"]);
-    coord.bind_roost_token_refresher();
-
-    let refresher = coord.roost.current_token_refresher();
-    let minted = refresher
-        .fetch_workspace_token("ws_alpha")
-        .await
-        .expect("roost token refresh should reload bound credentials after 401");
-    assert_eq!(minted.token, "streams_tok_ws_alpha");
+    let rooms = FakeRooms::default();
+    let (coord, root_cancel, _clock) = build_coordinator_with_sync(
+        &origin,
+        dir.path(),
+        "cli_tok_old",
+        "user_a",
+        &["ws_alpha"],
+        Arc::new(NoopSyncPort),
+        &rooms,
+    );
+    let link = coord.get_or_create_workspace_link(
+        "ws_alpha",
+        TokenSnapshot {
+            token: SecretString::new("stale"),
+            gateway_base_url: origin.clone(),
+            generation: 1,
+            exp_ms: 0,
+        },
+    );
+    let tokens = rooms.tokens("ws_alpha");
+    let minted = tokens.token(Some("stale")).await.expect("fresh token");
+    assert_eq!(*minted.token, "streams_tok_ws_alpha");
     assert_eq!(
         coord.current_convex().config().credentials.token,
         "cli_tok_new"
     );
 
-    // Ensure binding the refresher does not create an Arc<CloudCoordinator> reference cycle.
-    let weak_coord = Arc::downgrade(&coord);
+    let bridge = Arc::downgrade(&coord);
     root_cancel.cancel();
-    drop(coord);
-    assert!(
-        weak_coord.upgrade().is_none(),
-        "CloudCoordinator must drop cleanly without an Arc cycle through RoostTransportCoordinator"
-    );
-    let err = refresher
-        .fetch_workspace_token("ws_alpha")
-        .await
-        .expect_err("dropped coordinator refresher should fail cleanly");
-    assert_eq!(err.kind, PortErrorKind::Unavailable);
+    drop((link, coord));
+    assert!(bridge.upgrade().is_none(), "kept alive by its own tokens");
+    assert!(tokens.token(Some("streams_tok_ws_alpha")).await.is_err());
 
     server.abort();
 }
 
 #[tokio::test]
-async fn today_writes_follow_catalog_roles_and_route_encoded_members() {
+async fn today_writes_follow_catalog_roles() {
     let dir = tempfile::tempdir().unwrap();
     let (coord, cancel, _) =
         build_coordinator("http://localhost", dir.path(), "test", "alice", &["ws"]);
     assert!(coord.authorize_today_write("ws").is_ok());
     assert!(coord.authorize_today_write("other").is_err());
-    assert_eq!(
-        coord
-            .doc_push_url("http://localhost", "ws", "today-local%3Aa-b-2026-12-15")
-            .as_deref(),
-        Some("http://localhost/ds/lody/ws%3Atd%3Alocal%253Aa-b%3A2026-12-15")
-    );
-    assert_eq!(
-        coord.doc_push_url("http://localhost", "ws", "today-a:b-2026-12-15"),
-        None
-    );
     let mut catalog = coord.ctx.bootstrap.clone();
     catalog.workspaces[0].role = " Viewer ".into();
     assert!(coord.reconcile_cloud_catalog(catalog).await);
@@ -1244,139 +1147,40 @@ impl DataPlaneSyncPort for DeletedSessionSyncPort {
     fn is_meta_doc_deleted(&self, _workspace_id: &WorkspaceId, doc_id: &str) -> PortResult<bool> {
         Ok(doc_id == self.0)
     }
+
+    fn roost_is_plaintext_sync_allowed(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(true)
+    }
 }
 
 #[tokio::test]
-async fn deleted_session_rooms_are_not_redownloaded_by_sync_or_watchers() {
-    let state = Arc::new(MockAuthServerState::default());
-    state.valid_cli_tokens.lock().insert("cli_tok".to_string());
-    *state.catalog_user_id.lock() = "user_a".to_string();
-    *state.catalog_workspaces.lock() = vec!["ws_del".to_string()];
-    let (origin, server) = spawn_mock_server(Arc::clone(&state)).await;
+async fn deleted_sessions_are_never_downloaded_again() {
+    use super::super::test_support::{context, coordinator, token};
 
-    let dir = tempfile::tempdir().unwrap();
-    let (coord, root_cancel, _clock) = build_coordinator_with_sync(
-        &origin,
-        dir.path(),
-        "cli_tok",
-        "user_a",
-        &["ws_del"],
-        Arc::new(DeletedSessionSyncPort("session-del-1")),
-    );
-    let link = coord.get_or_create_workspace_link(
-        "ws_del",
-        TokenSnapshot {
-            token: SecretString::new("streams_tok_ws_del"),
-            gateway_base_url: origin.clone(),
-            generation: 1,
-            exp_ms: 1_760_003_600_000,
-        },
-    );
-
-    // 1. Session watchers (Loro Doc and Roost) refuse to start for a deleted session.
-    assert!(
-        coord
-            .request_session_watcher(
-                Arc::clone(&link),
-                &origin,
-                "del-1".to_string(),
-                crate::cloud_bridge::SessionWatcherDemand::TransientRead { retain_ms: 5_000 },
-            )
-            .is_none()
-    );
-    assert!(!coord.roost.request_session_sync(
-        Arc::clone(&link),
-        &origin,
-        "del-1".to_string(),
-        crate::roost_transport::RoostSessionDemand::TransientRead { retain_ms: 5_000 },
-    ));
-
-    // 2. On-demand read sync for both Loro Doc and Roost returns Ok(()) without hitting the stream.
-    let handle = CloudSyncHandle {
+    let rooms = FakeRooms::default();
+    let port = Arc::new(DeletedSessionSyncPort("session-gone"));
+    let coord = coordinator(context(port), &rooms);
+    let link = coord.get_or_create_workspace_link("ws", token(1));
+    let handle = Arc::new(CloudSyncHandle {
         coordinator: Arc::clone(&coord),
-        root_cancel: root_cancel.clone(),
+        root_cancel: coord.root_cancel.clone(),
         rt: tokio::runtime::Handle::current(),
+    });
+    let read = async |room: DataPlaneRoom| {
+        let handle = Arc::clone(&handle);
+        let read = move || handle.sync_room_for_read_blocking("ws", room, 5_000, 5_000);
+        tokio::task::spawn_blocking(read).await.expect("read")
     };
-    let h1 = CloudSyncHandle {
-        coordinator: Arc::clone(&handle.coordinator),
-        root_cancel: handle.root_cancel.clone(),
-        rt: handle.rt.clone(),
-    };
-    tokio::task::spawn_blocking(move || {
-        h1.sync_room_for_read_blocking(
-            "ws_del",
-            DataPlaneRoom::Doc {
-                doc_id: "session-del-1".to_string(),
-            },
-            2_000,
-            5_000,
-        )
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    let h2 = CloudSyncHandle {
-        coordinator: Arc::clone(&handle.coordinator),
-        root_cancel: handle.root_cancel.clone(),
-        rt: handle.rt.clone(),
-    };
-    tokio::task::spawn_blocking(move || {
-        h2.sync_room_for_read_blocking(
-            "ws_del",
-            DataPlaneRoom::RoostStream {
-                session_id: "del-1".to_string(),
-            },
-            2_000,
-            5_000,
-        )
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    for session_id in ["gone", "here"] {
+        let doc_id = format!("session-{session_id}");
+        read(DataPlaneRoom::Doc { doc_id }).await.expect("control");
+        let session_id = session_id.to_string();
+        let history = read(DataPlaneRoom::RoostStream { session_id }).await;
+        history.expect("history");
+    }
 
-    // 3. Direct bootstrap_room_from_remote refuses a deleted Loro session room.
-    let room = DataPlaneRoom::Doc {
-        doc_id: "session-del-1".to_string(),
-    };
-    let url = coord.session_doc_url_for_workspace(&origin, "ws_del", "del-1");
-    let entry = coord.register_room_entry("ws_del", room.clone(), url, false, false);
-    let err = coord
-        .bootstrap_room_from_remote("ws_del", &room, &entry, &link)
-        .await
-        .expect_err("deleted session must not bootstrap from remote");
-    assert_eq!(err.kind, PortErrorKind::NotFound);
-
-    assert_eq!(
-        state.session_stream_hits.load(Ordering::SeqCst),
-        0,
-        "no stream fetch may occur for a deleted session"
-    );
-
-    // 4. Non-deleted session (e.g. absent `e` row) is NOT blocked by the re-download guard.
-    let absent_room = DataPlaneRoom::Doc {
-        doc_id: "session-absent-e".to_string(),
-    };
-    let absent_url = coord.session_doc_url_for_workspace(&origin, "ws_del", "absent-e");
-    let absent_entry = coord.register_room_entry(
-        "ws_del",
-        absent_room.clone(),
-        absent_url.clone(),
-        false,
-        false,
-    );
-    let absent_res = coord
-        .bootstrap_room_from_remote("ws_del", &absent_room, &absent_entry, &link)
-        .await;
-    assert!(
-        absent_res.is_ok(),
-        "non-deleted session bootstrap must reach server and succeed: url={absent_url} res={absent_res:?} hits={}",
-        state.session_stream_hits.load(Ordering::SeqCst)
-    );
-    assert!(
-        state.session_stream_hits.load(Ordering::SeqCst) >= 1,
-        "non-deleted session must hit stream endpoint: url={absent_url}"
-    );
-
-    root_cancel.cancel();
-    server.abort();
+    let pulled = rooms.log().pulled;
+    assert!(!format!("{pulled:?}").contains("gone"), "{pulled:?}");
+    assert!(format!("{pulled:?}").contains("session-here"), "{pulled:?}");
+    link.shutdown();
 }

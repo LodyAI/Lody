@@ -105,7 +105,7 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: space[1],
     paddingBlock: space[2],
-    borderBottomWidth: 1,
+    borderBottomWidth: { default: 1, ':last-child': 0 },
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
   },

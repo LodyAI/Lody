@@ -1,4 +1,4 @@
-import { readSessionPendingDecision, type WorkspaceBot } from '@lody/shared';
+import { isChildSessionInBotScope, readSessionPendingDecision, type WorkspaceBot } from '@lody/shared';
 import { useRouter } from '@tanstack/react-router';
 import { lazy, Suspense, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -6,7 +6,7 @@ import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import type { PendingBotDecisionItem } from '@/components/bot/bot-action-engine';
 import { useBotConversation } from '@/components/bot/bot-conversation';
 import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
-import { isSessionInMyScope } from '@/lib/session-visibility';
+import { resolveBotAvatarUrl, useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { useRegisterInboxSource } from '../inbox-context';
 import type { InboxItem } from '../types';
 import { firstMarkdownLine, useWorkspaceBotSessionIndex } from './shared';
@@ -41,13 +41,15 @@ export function useRegisterActiveBotInboxDecisions(options: {
   const { bot, pendingItems, onJumpToTurn } = options;
   const { t } = useTranslation();
   const coordinator = useBotConversation();
+  const { avatarsByBotId } = useWorkspaceBotsCatalog();
 
   const sourceId = bot ? `bot:active-decisions:${bot.id}` : 'bot:active-decisions:none';
   const replacesDedupeKeys = useMemo(() => (bot ? [`bot-decision:${bot.id}`] : undefined), [bot]);
 
   const items = useMemo<InboxItem[]>(() => {
     if (!bot) return [];
-    const botAvatar = bot.avatarUrl || coordinatorIdleAvatarUrl;
+    const customAvatarUrl = resolveBotAvatarUrl(bot, avatarsByBotId);
+    const botAvatar = customAvatarUrl || coordinatorIdleAvatarUrl;
     const eyebrowBase = `${bot.name} · ${t('bot.needsYouIsland.peekEyebrow', 'Needs your call')}`;
 
     return pendingItems.map((item) => {
@@ -73,7 +75,7 @@ export function useRegisterActiveBotInboxDecisions(options: {
         visual: {
           kind: 'avatar',
           src: botAvatar,
-          cover: Boolean(bot.avatarUrl),
+          cover: Boolean(customAvatarUrl),
         },
         isCurrentContext: true,
         suppressedFromPeek: false,
@@ -135,7 +137,7 @@ export function useRegisterActiveBotInboxDecisions(options: {
         ),
       };
     });
-  }, [bot, coordinator, onJumpToTurn, pendingItems, sourceId, t]);
+  }, [avatarsByBotId, bot, coordinator, onJumpToTurn, pendingItems, sourceId, t]);
 
   return useRegisterInboxSource(sourceId, items, {
     enabled: Boolean(bot),
@@ -153,6 +155,7 @@ export function BotMetadataInboxSource() {
   const router = useRouter();
   const {
     allActiveSessions,
+    avatarsByBotId,
     botsByActiveSessionId,
     childSessionsByParent,
     currentRouteTarget,
@@ -184,6 +187,7 @@ export function BotMetadataInboxSource() {
           params: { workspaceName: workspaceSlug, botId: bot.id },
         });
       };
+      const customBotAvatar = resolveBotAvatarUrl(bot, avatarsByBotId);
       out.push({
         id: `bot-decision-meta:${bot.id}:${pendingDecision.at}`,
         sourceId: 'bot:metadata',
@@ -196,8 +200,8 @@ export function BotMetadataInboxSource() {
         timestamp: pendingDecision.at,
         visual: {
           kind: 'avatar',
-          src: bot.avatarUrl || coordinatorIdleAvatarUrl,
-          cover: Boolean(bot.avatarUrl),
+          src: customBotAvatar || coordinatorIdleAvatarUrl,
+          cover: Boolean(customBotAvatar),
         },
         isCurrentContext: isCurrent,
         suppressedFromPeek: isCurrent,
@@ -225,10 +229,8 @@ export function BotMetadataInboxSource() {
     // 2. Bot-owned child tasks waiting on permission, user reply, or failed send.
     for (const session of allActiveSessions) {
       if (session.isArchived) continue;
-      if (!isSessionInMyScope(session, currentUserId)) continue;
-
       const ownerBot = findOwnerBot(session);
-      if (!ownerBot) continue;
+      if (!ownerBot || !isChildSessionInBotScope(session, ownerBot.childScope)) continue;
 
       const activity = getEffectiveSessionActivitySummary(
         session,
@@ -253,22 +255,15 @@ export function BotMetadataInboxSource() {
       const isViewingBot =
         currentRouteTarget === ownerBot.bot.id || currentRouteTarget === ownerBot.session.id;
       const targetBot = ownerBot.bot;
-      const isBotMainSession = session.id === ownerBot.session.id;
 
       const openTarget = () => {
-        if (isBotMainSession) {
-          void router.navigate({
-            to: '/$workspaceName/bots/$botId',
-            params: { workspaceName: workspaceSlug, botId: targetBot.id },
-          });
-          return;
-        }
         void router.navigate({
           to: '/$workspaceName/sessions/$sessionId',
           params: { workspaceName: workspaceSlug, sessionId: session.id },
         });
       };
 
+      const targetBotAvatar = resolveBotAvatarUrl(targetBot, avatarsByBotId);
       out.push({
         id: isFailed
           ? `bot-task-failed:${session.id}`
@@ -287,8 +282,8 @@ export function BotMetadataInboxSource() {
         timestamp: createdAt,
         visual: {
           kind: 'avatar',
-          src: targetBot.avatarUrl || coordinatorIdleAvatarUrl,
-          cover: Boolean(targetBot.avatarUrl),
+          src: targetBotAvatar || coordinatorIdleAvatarUrl,
+          cover: Boolean(targetBotAvatar),
         },
         isCurrentContext: isViewingTask || isViewingBot,
         suppressedFromPeek: isViewingTask,
@@ -314,6 +309,7 @@ export function BotMetadataInboxSource() {
     return out;
   }, [
     allActiveSessions,
+    avatarsByBotId,
     botsByActiveSessionId,
     childSessionsByParent,
     currentRouteTarget,

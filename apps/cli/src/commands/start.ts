@@ -1,4 +1,4 @@
-import type { CliE2eeRemoteActivation } from '@/lib/e2ee/workspace-legacy';
+import type { loadCliE2eeMachineBootstrapLegacy } from '@/lib/e2ee/workspace-legacy';
 import { ManagedDaemonUpgradeOptionsSchema } from '@lody/shared';
 import { EXIT_CODE_REMOTE_UPGRADE } from '@/lib/machine-lifecycle';
 import {
@@ -23,7 +23,7 @@ import { Command } from 'commander';
 import chalk from 'chalk';
 import { randomUUID } from 'node:crypto';
 import { version } from '@/pkg';
-import { Logger, createHybridLogger, getLogger } from '../utils/logger';
+import { Logger, createHybridLogger, getLogger, routeLoggerToStderr } from '../utils/logger';
 import { registerProcessCleanup, reportError, unregisterProcessCleanup } from '../utils/telemetry';
 import {
   AuthClient,
@@ -33,7 +33,11 @@ import {
   resolveDefaultMachineName,
 } from '@/lib/auth';
 import { LodyFleet, syncCliServerTime } from '@/lib/lody-fleet';
-import { CliType, MachineId } from '@lody/shared';
+import {
+  type AutoRegisteredBuiltinAgentType,
+  type DefaultBuiltinAgentType,
+  MachineId,
+} from '@lody/shared';
 import { checkClaude, checkCodex } from '@/utils';
 import { CliAvailability, resolveCliTypesSelection } from './start-options';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
@@ -92,11 +96,11 @@ import {
 import { traceAsync } from '@/utils/trace-span';
 import {
   captureAgentServiceEvent,
-  captureCliActivePing,
   createCliDailyActiveTracker,
   ACTIVE_PING_MIN_INTERVAL_MS,
 } from './analytics-events';
 import {
+  describePairedWorkspaceFailure,
   resolveBootstrapLoginFailure,
   resolveRejectedCredentialRecovery,
   type RejectedCredentialRecovery,
@@ -111,6 +115,8 @@ import { hasBuiltinAgentCredentials } from './builtin-agent-credentials';
 const { protocol: managedDaemonProtocol, candidate: managedCandidate } =
   getManagedWorkerLaunchContext();
 
+type PairedWorkspace = Awaited<ReturnType<typeof loadCliE2eeMachineBootstrapLegacy>>;
+
 type StartAuthMethod =
   | 'e2ee_machine_service'
   | 'api_key'
@@ -121,7 +127,7 @@ type StartAuthMethod =
   | 'local_platform';
 
 interface StartOptions {
-  cliTypes: CliType[];
+  cliTypes: DefaultBuiltinAgentType[];
   debug?: boolean;
   machineName?: string;
   heartbeatLog?: boolean;
@@ -137,6 +143,10 @@ function logCliDetectionResults(logger: Logger, availability: CliAvailability): 
   logger.debug(`grok: ${availability.grok || 'not found'}`);
   logger.debug(`claude: ${availability.claude || 'not found'}`);
   logger.debug(`codex: ${availability.codex || 'not found'}`);
+  logger.debug(`deepseek: ${availability.deepseek || 'not found'}`);
+  logger.debug(`antigravity: ${availability.antigravity || 'not found'}`);
+  logger.debug(`devin: ${availability.devin || 'not found'}`);
+  logger.debug(`pi: ${availability.pi || 'not found'}`);
 }
 
 /**
@@ -147,12 +157,12 @@ export const startCommand = new Command('start')
   .option('--machine-name <name>', 'Machine name to register (defaults to hostname)')
   .option(
     '--cli-types <types...>',
-    'Specify CLI types to register: `kimi`, `grok`, `claude`, or `codex`',
+    'Specify CLI types to register: `kimi`, `grok`, `claude`, `codex`, `deepseek`, `antigravity`, `devin`, or `pi`',
     (value, previous: string[]) => {
       if (!previous) {
-        return [value as CliType];
+        return [value as DefaultBuiltinAgentType];
       }
-      return previous.concat(value as CliType);
+      return previous.concat(value as DefaultBuiltinAgentType);
     }
   )
   .option('--debug', 'enable debug output')
@@ -201,9 +211,11 @@ export const startCommand = new Command('start')
     await traceAsync(logger, 'startup.process_resource_profile', undefined, async () =>
       normalizeCurrentProcessResourceProfile(logger)
     );
-    for (const diagnostic of getRuntimeDiagnostics(version)) {
-      logger.info(diagnostic);
-    }
+    // Runtime diagnostics include local paths. Defer them until paired startup is verified.
+    const logRuntimeDiagnostics = () => {
+      for (const diagnostic of getRuntimeDiagnostics(version)) logger.info(diagnostic);
+    };
+    if (!options.pairedWorkspace) logRuntimeDiagnostics();
 
     if (options.heartbeatLog) {
       logger.info('Heartbeat log mode enabled. Press Ctrl+C to stop.');
@@ -306,14 +318,15 @@ export const startCommand = new Command('start')
     const providedAuth = options.auth?.trim();
 
     const cliDetectionStartedAt = Date.now();
-    const cliAvailability = {
+    const cliAvailability: CliAvailability = {
       kimi: hasBuiltinAgentCredentials('kimi') && 'configured',
-      antigravity: 'managed-runtime',
-      pi: 'managed-runtime',
       grok: hasBuiltinAgentCredentials('grok') && 'configured',
-      devin: 'managed-runtime',
       claude: checkClaude(),
       codex: checkCodex(),
+      deepseek: hasBuiltinAgentCredentials('deepseek') && 'configured',
+      antigravity: hasBuiltinAgentCredentials('antigravity') && 'configured',
+      devin: hasBuiltinAgentCredentials('devin') && 'configured',
+      pi: hasBuiltinAgentCredentials('pi') && 'configured',
     };
     logger.debug(
       `[startup] CLI credential detection durationMs=${Date.now() - cliDetectionStartedAt}`
@@ -324,6 +337,10 @@ export const startCommand = new Command('start')
       grok_available: Boolean(cliAvailability.grok),
       claude_available: Boolean(cliAvailability.claude),
       codex_available: Boolean(cliAvailability.codex),
+      deepseek_available: Boolean(cliAvailability.deepseek),
+      antigravity_available: Boolean(cliAvailability.antigravity),
+      devin_available: Boolean(cliAvailability.devin),
+      pi_available: Boolean(cliAvailability.pi),
     });
 
     // Electron can persist the browser session token before the host-managed
@@ -348,7 +365,7 @@ export const startCommand = new Command('start')
 
     if (cliSelection.invalid.length > 0) {
       logger.error(
-        `Unknown CLI types: ${cliSelection.invalid.join(', ')}. Supported values: kimi, grok, claude, codex.`
+        `Unknown CLI types: ${cliSelection.invalid.join(', ')}. Supported values: kimi, grok, claude, codex, deepseek, antigravity, devin, pi.`
       );
       process.exit(1);
     }
@@ -427,10 +444,20 @@ export const startCommand = new Command('start')
       process.exit(1);
     }
 
+    let paired: PairedWorkspace | undefined;
     if (options.pairedWorkspace) {
       const { loadCliE2eeMachineBootstrapLegacy } = await import('@/lib/e2ee/workspace-legacy');
       machineId = getOrCreateMachineId();
-      const paired = await loadCliE2eeMachineBootstrapLegacy(options.pairedWorkspace, machineId);
+      try {
+        paired = await loadCliE2eeMachineBootstrapLegacy(options.pairedWorkspace, machineId);
+      } catch (error) {
+        routeLoggerToStderr();
+        logger.error(describePairedWorkspaceFailure(error));
+        await workerLease?.close();
+        await foregroundHostLease?.close();
+        process.exit(1);
+      }
+      logRuntimeDiagnostics();
       token = '';
       userId = paired.bootstrap.accountId;
       machineName = defaultMachineName;
@@ -565,7 +592,7 @@ export const startCommand = new Command('start')
         : undefined;
     try {
       await startAgentService(
-        options,
+        paired,
         token,
         userId,
         machineName,
@@ -608,12 +635,12 @@ export const startCommand = new Command('start')
  * 启动代理服务（前台模式）
  */
 async function startAgentService(
-  options: StartOptions,
+  paired: PairedWorkspace | undefined,
   token: string,
   userId: string,
   machineName: string,
   machineId: string,
-  builtinAgentConfigCliTypes: CliType[],
+  builtinAgentConfigCliTypes: AutoRegisteredBuiltinAgentType[],
   logger: Logger,
   runtimeStateReporter: CliRuntimeStateReporter,
   authMethod: StartAuthMethod,
@@ -653,11 +680,8 @@ async function startAgentService(
     null;
 
   let cloudPort: CloudPort;
-  let pendingRemoteActivation: CliE2eeRemoteActivation | undefined;
-  if (options.pairedWorkspace) {
-    const { loadCliE2eeMachineBootstrapLegacy } = await import('@/lib/e2ee/workspace-legacy');
-    const paired = await loadCliE2eeMachineBootstrapLegacy(options.pairedWorkspace, machineId);
-    pendingRemoteActivation = paired.pendingActivation;
+  const pendingRemoteActivation = paired?.pendingActivation;
+  if (paired) {
     const serverBaseUrl = paired.bootstrap.ingressUrl ?? LODY_SERVER_URL;
     if (!serverBaseUrl) {
       throw new Error('Cloud platform startup requires LODY_SERVER_URL');
@@ -722,7 +746,7 @@ async function startAgentService(
       machineName,
       runtimeStateReporter,
       cloudPort,
-      ...(options.pairedWorkspace ? { localFirstBootstrap: false } : {}),
+      ...(paired ? { localFirstBootstrap: false } : {}),
       ...(pendingRemoteActivation ? { pendingRemoteActivation } : {}),
       startupTimeSync: startupTimeSync?.ready,
       machineLifecycleCapability,
@@ -1021,11 +1045,6 @@ async function startAgentService(
       const snapshot = runtimeStateReporter.snapshot();
       if ((snapshot.activeSessionCount ?? 0) <= 0) return;
       dailyActive.recordIfNewDay({ auth_method: authMethod });
-      captureCliActivePing({
-        active_context: 'cli_agent_service',
-        active_session_count: snapshot.activeSessionCount,
-        connected_room_count: snapshot.connectedRoomCount,
-      });
     }, ACTIVE_PING_MIN_INTERVAL_MS);
     activePingTimer.unref?.();
 

@@ -381,7 +381,7 @@ fn finish_turn_flushes_codex_retry_across_all_paths_and_clears_antigravity_track
         );
         assert!(routed.events.iter().any(|ev| matches!(
             ev,
-            AcpInboundEvent::ToolStatus {
+            AcpInboundEvent::ToolCallDetail {
                 tool_call_id,
                 status,
                 ..
@@ -399,7 +399,7 @@ fn finish_turn_flushes_codex_retry_across_all_paths_and_clears_antigravity_track
             .position(|eff| {
                 matches!(
                     eff,
-                    ConnEffect::EmitEvent(AcpInboundEvent::ToolStatus {
+                    ConnEffect::EmitEvent(AcpInboundEvent::ToolCallDetail {
                         tool_call_id,
                         status,
                         ..
@@ -1161,4 +1161,121 @@ rl.on('line', (line) => {{
         params3["additionalDirectories"],
         json!(["/tmp/extra-notes"])
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn session_new_retries_once_without_initial_config_on_invalid_params() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log_file = dir.path().join("new-session-params.json");
+    let script_path = dir.path().join("fake-model-fallback.js");
+    let script = format!(
+        r#"const fs = require('fs');
+const readline = require('readline');
+const logPath = {};
+const calls = [];
+const rl = readline.createInterface({{ input: process.stdin }});
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1, agentCapabilities: {{}} }} }});
+  }} else if (msg.method === 'session/new') {{
+    calls.push(msg.params);
+    fs.writeFileSync(logPath, JSON.stringify(calls));
+    if (calls.length === 1) {{
+      send({{ jsonrpc: '2.0', id: msg.id, error: {{ code: -32602, message: 'Invalid params: unsupported model' }} }});
+    }} else {{
+      send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 'fallback-default-session' }} }});
+    }}
+  }}
+}});
+"#,
+        serde_json::to_string(&log_file.to_string_lossy().to_string()).expect("json")
+    );
+    std::fs::write(&script_path, script).expect("write script");
+
+    struct NoopSink;
+    impl AcpEventSink for NoopSink {
+        fn on_acp_event(&self, _: AcpInboundEvent) {}
+    }
+
+    let session_cfg = lody_ports::AcpSessionStartupConfig {
+        model_id: Some("retired-model".to_string()),
+        ..Default::default()
+    };
+    let session = StdioAcpSession::spawn_with_cache(
+        &AcpSpawnSpec {
+            adapter_id: "fake".to_string(),
+            command: std::path::PathBuf::from("node"),
+            args: vec![script_path.to_string_lossy().to_string()],
+            cwd: dir.path().to_path_buf(),
+            env: std::collections::BTreeMap::new(),
+            mcp_mounts: Vec::new(),
+            resume_session_id: None,
+            session_config: Some(session_cfg),
+        },
+        Arc::new(NoopSink),
+        Duration::from_secs(10),
+        None,
+    )
+    .expect("session/new should recover without initial model config");
+    assert_eq!(session.acp_session_id(), "fallback-default-session");
+    drop(session.terminate());
+
+    let calls: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(&log_file).expect("read log"))
+            .expect("parse calls");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0]["_meta"]["lody"]["sessionConfig"]["modelId"],
+        "retired-model"
+    );
+    assert!(calls[1].pointer("/_meta/lody/sessionConfig").is_none());
+}
+
+#[test]
+fn classify_prompt_rpc_error_prioritizes_auth_over_missing_session() {
+    let missing = "Session not found";
+    let resource = "Resource not found";
+    let run = |code, message: &str, details: Option<&str>| {
+        let data = details.map(|s| json!({"details":s,"methodId":"oauth"}));
+        classify_prompt_rpc_error(Some("s"), code, message.into(), data)
+    };
+    let expected = AcpFailure::SessionNotFound {
+        session_id: "s".into(),
+        detail: missing.into(),
+    };
+    let secret = "Session not found: secret=x";
+    assert_eq!(run(-32002, "Session not found: s", None), expected);
+    assert_eq!(run(-32002, resource, Some(secret)), expected);
+    assert_eq!(run(-32603, "Internal error", Some(missing)), expected);
+    for (code, message) in [
+        (-32002, "Resource not found: /missing/file"),
+        (-32002, "Resource not found: /missing/Session not found.txt"),
+        (-32602, missing),
+    ] {
+        assert!(
+            matches!(run(code, message, None), AcpFailure::AgentRpc { code: c, .. } if c == code)
+        );
+    }
+    for details in [
+        "OAuth session expired",
+        "OAuth expired",
+        "Access token has expired",
+        "API key revoked",
+        "Session expired. Log in",
+        "Access token could not be refreshed",
+        "Please sign in",
+        "Authentication required",
+    ] {
+        for code in [-32002, -32603] {
+            assert!(
+                matches!(run(code, missing, Some(details)),
+                AcpFailure::AuthRequired { method_hint: Some(hint), .. } if hint == "oauth"),
+                "{details}"
+            );
+        }
+    }
 }

@@ -1,21 +1,15 @@
 #[cfg(test)]
 mod tests {
-    use crate::test_support::{
-        NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-    };
-    use crate::{DaemonDependencies, DaemonRuntime, SystemClock, SystemIdGenerator};
+    use crate::test_support::StaticBackend;
+    use crate::{DaemonDependencies, DaemonRuntime};
     use lody_app::{SessionInboxDeliverOutcome, SessionInboxDeliverRequest};
     use lody_engine::{LoroEngineHub, RepoEngineClient};
     use lody_ports::{
         AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
         ControlPlanePort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
         EnginePort, LoroMetaSessionInfo, MachineAccessCheck, MachineAccessDecision, MachineId,
-        ManagedArtifactSource, PortError, PortErrorKind, PortResult, ProfileId, SessionId,
-        StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken, TurnId,
-        UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
-        UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger,
-        UnavailableScheduleRepo, UserId, WellKnownDiscoveryDocument, WorkspaceId,
-        WorkspaceSecurityMode,
+        PortError, PortErrorKind, PortResult, ProfileId, SessionId, StreamsSyncToken, TurnId,
+        UserId, WellKnownDiscoveryDocument, WorkspaceId, WorkspaceSecurityMode,
     };
     use serde_json::{Map, Value, json};
     use std::collections::BTreeMap;
@@ -78,45 +72,29 @@ mod tests {
         }
     }
 
-    struct MockBackend {
-        profile: BackendProfile,
-        cp: MockControlPlane,
-    }
-
-    impl MockBackend {
-        fn new(access: MockAccess) -> Arc<Self> {
-            Arc::new(Self {
-                profile: BackendProfile {
-                    profile_id: ProfileId("cloud".to_string()),
-                    server_origin: "https://example.invalid".to_string(),
-                    discovery: WellKnownDiscoveryDocument {
-                        schema_version: 1,
-                        instance_id: "inst-inbox-test".to_string(),
-                        control_api_url: "https://example.invalid/api".to_string(),
-                        auth_issuer_url: "https://example.invalid/auth".to_string(),
-                        site_origin: None,
-                        auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
-                        streams_sync_url: None,
-                        blob_service_url: None,
-                        artifact_mirror_url: None,
-                        preview_tunnel_url: None,
-                        iroh_relays: None,
-                        capabilities: CapabilitySet::default(),
-                    },
-                    network: BackendNetworkPolicy::default(),
+    fn test_backend(access: MockAccess) -> Arc<StaticBackend<MockControlPlane>> {
+        Arc::new(StaticBackend {
+            profile: BackendProfile {
+                profile_id: ProfileId("cloud".to_string()),
+                server_origin: "https://example.invalid".to_string(),
+                discovery: WellKnownDiscoveryDocument {
+                    schema_version: 1,
+                    instance_id: "inst-inbox-test".to_string(),
+                    control_api_url: "https://example.invalid/api".to_string(),
+                    auth_issuer_url: "https://example.invalid/auth".to_string(),
+                    site_origin: None,
+                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                    streams_sync_url: None,
+                    blob_service_url: None,
+                    artifact_mirror_url: None,
+                    preview_tunnel_url: None,
+                    iroh_relays: None,
+                    capabilities: CapabilitySet::default(),
                 },
-                cp: MockControlPlane { access },
-            })
-        }
-    }
-
-    impl BackendPort for MockBackend {
-        fn profile(&self) -> &BackendProfile {
-            &self.profile
-        }
-        fn control_plane(&self) -> &dyn ControlPlanePort {
-            &self.cp
-        }
+                network: BackendNetworkPolicy::default(),
+            },
+            control: Arc::new(MockControlPlane { access }),
+        })
     }
 
     struct FailingMetaReadDataPlane;
@@ -168,32 +146,10 @@ mod tests {
         let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
         let mut rt = DaemonRuntime::with_settling_timeout(
             DaemonDependencies {
-                machine_id: mid.clone(),
-                identity: Arc::new(StaticMachineIdentity(mid.clone())),
                 default_cwd: temp.to_path_buf(),
-                shell_command: ("/bin/sh".to_string(), Vec::new()),
-                agent_env_builder: Arc::new(|_| BTreeMap::new()),
-                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-                storage_lease_mode: StorageLeaseMode::OnlineHost,
-                storage_lease: None,
                 engine: engine as Arc<dyn EnginePort>,
-                history: Arc::new(NoopHistory),
-                inbox: Arc::new(NoopInbox),
-                projects: Arc::new(NoopProjects),
-                schedule_repo: Arc::new(UnavailableScheduleRepo),
-                schedule_ledger: Arc::new(UnavailableScheduleLedger),
-                automation_store: Arc::new(UnavailableAutomationStore),
-                automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-                pr_poller_store: Arc::new(UnavailablePrPollerStore),
-                github_poller: Arc::new(UnavailableGithubPollerClient),
-                diff_store: Arc::new(NoopDiff),
-                artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-                acp: Arc::new(NoopAcp),
-                pty: Arc::new(UnavailablePtyPort),
-                worktree: Arc::new(NoopWorktree),
                 backend,
-                clock: Arc::new(SystemClock::new()),
-                ids: Arc::new(SystemIdGenerator::new()),
+                ..crate::test_support::noop_deps(mid.clone())
             },
             Duration::from_millis(50),
         );
@@ -333,7 +289,7 @@ mod tests {
             &mid,
             Arc::clone(&hub),
             Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>,
-            Some(MockBackend::new(MockAccess::Denied)),
+            Some(test_backend(MockAccess::Denied)),
         );
         rt_denied
             .workspaces
@@ -355,7 +311,7 @@ mod tests {
             &mid,
             Arc::clone(&hub),
             Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>,
-            Some(MockBackend::new(MockAccess::Unavailable)),
+            Some(test_backend(MockAccess::Unavailable)),
         );
         rt_unknown
             .workspaces
@@ -377,7 +333,7 @@ mod tests {
             &mid,
             Arc::clone(&hub),
             Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>,
-            Some(MockBackend::new(MockAccess::Allowed)),
+            Some(test_backend(MockAccess::Allowed)),
         );
         rt_allowed
             .workspaces
@@ -483,7 +439,7 @@ mod tests {
             &mid,
             Arc::clone(&hub),
             Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>,
-            Some(MockBackend::new(MockAccess::Allowed)),
+            Some(test_backend(MockAccess::Allowed)),
         );
         rt.e2ee_gateway()
             .set_trust_port(Arc::clone(&trust) as Arc<dyn E2eeWorkspaceTrustPort>);

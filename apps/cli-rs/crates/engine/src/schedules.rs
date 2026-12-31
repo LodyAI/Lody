@@ -1044,69 +1044,6 @@ impl EngineScheduleRepo {
         Ok(true)
     }
 
-    fn scan_records<T>(
-        &self,
-        workspace_id: &WorkspaceId,
-        mut project: impl FnMut(ScheduleRecord, &Value) -> Option<T>,
-    ) -> PortResult<BTreeMap<String, T>> {
-        let registry = schedule_registry_room(workspace_id);
-        let tombstoned: BTreeSet<String> = self
-            .hub
-            .flock_scan_prefix(workspace_id, &registry, &["tombstone"])?
-            .into_iter()
-            .filter_map(|(key, _)| (key.len() == 2).then(|| key[1].clone()))
-            .collect();
-        let rows = self
-            .hub
-            .flock_scan_prefix(workspace_id, &registry, &["schedule"])?;
-        let mut records = BTreeMap::new();
-        for (key, val) in rows {
-            if key.len() != 2 || key[0] != "schedule" || key[1].is_empty() {
-                continue;
-            }
-            let key_id = &key[1];
-            if tombstoned.contains(key_id) || records.contains_key(key_id) {
-                continue;
-            }
-            if let Some(rec) = self.resolve_schedule_record(workspace_id, key_id, &val)?
-                && let Some(row) = project(rec, &val)
-            {
-                records.insert(key_id.clone(), row);
-            }
-        }
-        Ok(records)
-    }
-
-    fn list_records(
-        &self,
-        workspace_id: &WorkspaceId,
-        query: Option<&str>,
-        limit: usize,
-        offset: usize,
-    ) -> PortResult<Vec<ScheduleRecord>> {
-        let needle = query
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-            .map(str::to_ascii_lowercase);
-        let records = self.scan_records(workspace_id, |rec, _| {
-            if let Some(ref q) = needle {
-                let matched = rec.schedule_id.to_ascii_lowercase().contains(q)
-                    || rec.title.to_ascii_lowercase().contains(q)
-                    || rec.prompt_text.to_ascii_lowercase().contains(q);
-                if !matched {
-                    return None;
-                }
-            }
-            Some(rec)
-        })?;
-        let capped_limit = limit.clamp(1, 200);
-        Ok(records
-            .into_values()
-            .skip(offset)
-            .take(capped_limit)
-            .collect())
-    }
-
     fn get_record(
         &self,
         workspace_id: &WorkspaceId,
@@ -1174,16 +1111,6 @@ impl ScheduleRepoPort for EngineScheduleRepo {
             matched,
             next_offset: (next < matched).then_some(next),
         })
-    }
-
-    fn list_schedules(
-        &self,
-        workspace_id: &WorkspaceId,
-        query: Option<&str>,
-        limit: usize,
-        offset: usize,
-    ) -> PortResult<Vec<ScheduleRecord>> {
-        self.list_records(workspace_id, query, limit, offset)
     }
 
     fn get_schedule(

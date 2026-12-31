@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClientProvider } from '@tanstack/react-query';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -7,6 +8,7 @@ const state = vi.hoisted(() => ({ runtime: {} as unknown }));
 vi.mock('jotai', () => ({ useAtomValue: () => state.runtime }));
 vi.mock('@/atoms/runtime', () => ({ activeWorkspaceRuntimeAtom: {} }));
 import { useMemoryProvider } from '../src/hooks/use-memory-provider';
+import { createLodyQueryClient } from '../src/lib/query-client';
 
 const roots: ReturnType<typeof createRoot>[] = [];
 afterEach(async () => {
@@ -191,4 +193,178 @@ it('asks for a fresh read only when the refresh button was clicked', async () =>
     { action: 'list', providerId: 'powercontext', fresh: true },
     { action: 'list', providerId: 'powercontext' },
   ]);
+});
+
+it('reuses cached memory provider state across remounts and issues one RPC when first enabled', async () => {
+  const requests: unknown[] = [];
+  state.runtime = {
+    workspaceId: 'ws-1',
+    requestMemoryProvider: async (_machine: string, request: unknown) => {
+      requests.push(request);
+      return {
+        type: 'machine/memory',
+        status: 'ready',
+        memories: [{ id: 'primary', name: 'Primary' }],
+      };
+    },
+  };
+  let snapshot: ReturnType<typeof useMemoryProvider> | undefined;
+  function Harness({ enabled }: { enabled: boolean }) {
+    snapshot = useMemoryProvider('a' as MachineId, 'nowledge-mem', enabled);
+    return null;
+  }
+  const queryClient = createLodyQueryClient();
+  const root1 = createRoot(document.createElement('div'));
+  roots.push(root1);
+  await act(async () =>
+    root1.render(
+      <QueryClientProvider client={queryClient}>
+        <Harness enabled={false} />
+      </QueryClientProvider>
+    )
+  );
+  expect(requests).toEqual([]);
+  await act(async () =>
+    root1.render(
+      <QueryClientProvider client={queryClient}>
+        <Harness enabled />
+      </QueryClientProvider>
+    )
+  );
+  expect(requests).toEqual([{ action: 'list', providerId: 'nowledge-mem' }]);
+  expect(snapshot?.result?.memories.map((m) => m.id)).toEqual(['primary']);
+
+  // Unmounting and remounting under the shared QueryClient serves cache immediately with 0 RPCs.
+  await act(async () => root1.unmount());
+  const root2 = createRoot(document.createElement('div'));
+  roots.push(root2);
+  await act(async () =>
+    root2.render(
+      <QueryClientProvider client={queryClient}>
+        <Harness enabled />
+      </QueryClientProvider>
+    )
+  );
+  expect(requests).toHaveLength(1);
+  expect(snapshot?.result?.memories.map((m) => m.id)).toEqual(['primary']);
+});
+
+it('scopes command error and busy state per target and invalidates the previous target when disabling during a switch', async () => {
+  const listCalls: string[] = [];
+  let resolveSlowCommand!: (value: MemoryProviderResponse) => void;
+  state.runtime = {
+    workspaceId: 'ws-scope',
+    requestMemoryProvider: async (machineId: string, request: { action: string }) => {
+      if (request.action === 'list') {
+        listCalls.push(machineId);
+        return {
+          type: 'machine/memory',
+          status: 'ready',
+          memories: [{ id: `mem-${machineId}`, name: `Mem ${machineId}` }],
+        };
+      }
+      if (request.action === 'create') {
+        throw new Error('command failed');
+      }
+      if (request.action === 'install') {
+        return new Promise<MemoryProviderResponse>((resolve) => {
+          resolveSlowCommand = resolve;
+        });
+      }
+      return { type: 'machine/memory', status: 'ready', memories: [] };
+    },
+  };
+
+  const rendered: Array<{
+    machine: string;
+    status: string | undefined;
+    busy: boolean;
+  }> = [];
+  let snapshot: ReturnType<typeof useMemoryProvider> | undefined;
+  function Harness({ machine, enabled }: { machine: string; enabled: boolean }) {
+    snapshot = useMemoryProvider(machine as MachineId, 'nowledge-mem', enabled);
+    rendered.push({
+      machine,
+      status: snapshot.result?.status,
+      busy: snapshot.busy,
+    });
+    return null;
+  }
+
+  const queryClient = createLodyQueryClient();
+  const root = createRoot(document.createElement('div'));
+  roots.push(root);
+
+  // Warm caches for both machine a and machine b.
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <Harness machine="b" enabled />
+      </QueryClientProvider>
+    )
+  );
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <Harness machine="a" enabled />
+      </QueryClientProvider>
+    )
+  );
+  expect(listCalls).toEqual(['b', 'a']);
+
+  // Trigger a command error AND an in-flight command on machine a.
+  await act(async () => {
+    await snapshot!.create({ id: 'x', name: 'X' });
+  });
+  expect(snapshot?.result?.status).toBe('error');
+  let slowInstall: Promise<MemoryProviderResponse | undefined>;
+  await act(async () => {
+    slowInstall = snapshot!.install();
+  });
+  expect(snapshot?.busy).toBe(true);
+
+  // Switch to cached machine b: must NEVER flash `error` or `busy: true` on any render for b.
+  rendered.length = 0;
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <Harness machine="b" enabled />
+      </QueryClientProvider>
+    )
+  );
+  const bRenders = rendered.filter((entry) => entry.machine === 'b');
+  expect(bRenders.length).toBeGreaterThan(0);
+  expect(bRenders.every((entry) => entry.status === 'ready' && entry.busy === false)).toBe(true);
+
+  // Disable AND switch from b -> a in the same render: must invalidate b (previous), not a.
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <Harness machine="a" enabled={false} />
+      </QueryClientProvider>
+    )
+  );
+  // Re-enabling a uses its still-fresh cache (0 new list RPCs); re-enabling b refetches.
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <Harness machine="a" enabled />
+      </QueryClientProvider>
+    )
+  );
+  expect(listCalls).toEqual(['b', 'a']);
+
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <Harness machine="b" enabled />
+      </QueryClientProvider>
+    )
+  );
+  expect(listCalls).toEqual(['b', 'a', 'b']);
+
+  await act(async () => {
+    resolveSlowCommand({ type: 'machine/memory', status: 'ready', memories: [] });
+    await slowInstall!;
+  });
 });

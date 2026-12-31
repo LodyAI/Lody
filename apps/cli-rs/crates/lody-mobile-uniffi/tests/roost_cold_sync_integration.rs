@@ -16,298 +16,44 @@
 //!    under `SimFault::Retryable` (503) returns `Err(Unavailable)` instead of false permanent
 //!    `NotFound("proposal_unavailable")`, while cached local notice still inspects cleanly on 503.
 
+mod support;
+
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2};
+use lody_client::e2ee::ClientE2eeEngine;
 use lody_client::host_bridge::{ClientHostBridge, RemoteFeatureRpcReply, RemoteMachineRpcPort};
 use lody_client::{
     ClientCommand, ClientEventKind, ClientStartConfig, LodyClientPort, LodyClientRuntime,
 };
-use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
-    ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
-};
+use lody_core::{ServerId, ServerProfile};
 use lody_mobile_projection::{
     CheckTurnQuotaResult, CreateSessionRejectReason, CreateSessionResult, RetryPendingInputResult,
     RetryPendingInputState, SendTurnResult,
 };
 use lody_ports::{
-    MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
-    SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
+    MachineId, PortError, PortErrorKind, PortResult, SessionId, VirtualClock, WorkspaceId,
 };
 use loro_repo_client::loro_repo_types::repo_meta::{mark_doc_deleted, set_doc_meta_field};
 use loro_repo_client::loro_repo_types::{
-    ClientRequest, DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RoomKey,
-    RoostBatchWrite, RoostQuery, WirePatch, WirePatternSeg, WireValue,
+    ClientRequest, FlockOp, RoomKey, RoostBatchWrite, RoostQuery, WireValue,
 };
 use loro_repo_client::{
-    ClientOptions, DocHandle, Namespace, NamespaceConfig, ReadMode, RepoClient, RoostWriteBatchOpts,
+    ClientOptions, Namespace, NamespaceConfig, ReadMode, RepoClient, RoostWriteBatchOpts,
 };
 use loro_repo_engine::{RepoEngine, SimFault, SimOp, SimStreamsCloud, StreamsBackend};
 use serde_json::{Value, json};
-
-static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn shared_test_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("build shared tokio test runtime")
-    })
-}
-
-fn make_temp_dir(label: &str) -> std::path::PathBuf {
-    let seq = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
-    let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("lody-roost-cold-{label}-{pid}-{seq}"));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
-
-fn wire_val(value: &Value) -> WireValue {
-    serde_json::from_value(value.clone()).expect("encode WireValue")
-}
-
-fn wire_patch(ops: Value) -> WirePatch {
-    serde_json::from_value(ops).expect("encode WirePatch")
-}
-
-fn flock_key(parts: &[&str]) -> FlockKey {
-    serde_json::from_value(json!(parts)).expect("flock key")
-}
-
-fn session_doc_id(sid: &SessionId) -> String {
-    format!("session-{}", sid.0)
-}
-
-fn session_roost_id(ws: &WorkspaceId, sid: &SessionId) -> String {
-    format!("{}:sh:{}", ws.0, sid.0)
-}
-
-fn machine_flock_id(ws: &WorkspaceId, mid: &str) -> String {
-    format!("{}:mf:{mid}", ws.0)
-}
-
-fn session_doc(ns: &Namespace, sid: &SessionId) -> DocHandle {
-    let schema = DocSchema {
-        roots: BTreeMap::from([
-            ("session".to_string(), DocRootContainerKind::Map),
-            ("history".to_string(), DocRootContainerKind::List),
-            ("mq".to_string(), DocRootContainerKind::MovableList),
-            ("meta".to_string(), DocRootContainerKind::Map),
-            ("control".to_string(), DocRootContainerKind::Map),
-            ("humanInputReceipts".to_string(), DocRootContainerKind::Map),
-            ("cancelRequest".to_string(), DocRootContainerKind::Map),
-            ("forkOperation".to_string(), DocRootContainerKind::Map),
-            ("notification".to_string(), DocRootContainerKind::Map),
-            ("preview".to_string(), DocRootContainerKind::Map),
-            (
-                "externalHistoryCursor".to_string(),
-                DocRootContainerKind::Map,
-            ),
-            ("acpRuntimeConfig".to_string(), DocRootContainerKind::Map),
-        ]),
-        rules: Vec::new(),
-        default_object: Some(DocNodeKind::Map),
-        default_array: Some(DocNodeKind::List),
-        default_string: Some(DocNodeKind::Value),
-        cid_patterns: vec![vec![WirePatternSeg::Key("mq".into()), WirePatternSeg::Any]],
-    };
-    let roots = schema.roots.clone();
-    ns.doc(session_doc_id(sid), Some(schema))
-        .with_root_containers(roots)
-}
-
-struct TestBackend {
-    profile: ServerProfile,
-}
-
-#[async_trait]
-impl AuthAndAccessPort for TestBackend {
-    async fn verify_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-    async fn verify_delegated_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-    async fn register_machine(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &MachineId,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("user-1".to_string())))
-    }
-}
-
-#[async_trait]
-impl StreamsTokenPort for TestBackend {
-    async fn mint_streams_sync_token(
-        &self,
-        _workspace_id: &WorkspaceId,
-    ) -> PortResult<StreamsSyncToken> {
-        if let Some(sync_url) = self.profile.discovery.streams_sync_url.clone() {
-            Ok(StreamsSyncToken {
-                token: "tok-streams-cold".to_string(),
-                sync_url,
-                expires_at_epoch_ms: 1_900_000_000_000,
-            })
-        } else {
-            Err(PortError::capability_unavailable("offline"))
-        }
-    }
-    async fn mint_streams_sync_token_with_host_auth(
-        &self,
-        workspace_id: &WorkspaceId,
-        _host_auth_token: &str,
-    ) -> PortResult<StreamsSyncToken> {
-        self.mint_streams_sync_token(workspace_id).await
-    }
-}
-
-impl LodyControlBackend for TestBackend {
-    fn profile(&self) -> &ServerProfile {
-        &self.profile
-    }
-    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-        self
-    }
-    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-        self
-    }
-}
-
-struct NoopRpcPort;
-
-#[async_trait]
-impl RemoteMachineRpcPort for NoopRpcPort {
-    async fn send_feature_rpc(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &MachineId,
-        _request_id: &str,
-        _method: &str,
-        _params: Value,
-        _e2ee_intent: Option<String>,
-    ) -> PortResult<RemoteFeatureRpcReply> {
-        Ok(RemoteFeatureRpcReply {
-            result: json!({ "ok": true, "accepted": true }),
-            responder_device_id: "dev-peer".to_string(),
-        })
-    }
-}
-
-struct TestHostBridge {
-    rpc: NoopRpcPort,
-}
-
-#[async_trait]
-impl ClientHostBridge for TestHostBridge {
-    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
-        Ok(Some("tok-auth-cold".to_string()))
-    }
-    fn remote_machine_rpc(&self) -> Option<&dyn RemoteMachineRpcPort> {
-        Some(&self.rpc)
-    }
-}
-
-struct PlaintextE2eeEngine {
-    modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
-    owner: [u8; 32],
-}
-
-impl PlaintextE2eeEngine {
-    fn new(owner: [u8; 32]) -> Self {
-        Self {
-            modes: Mutex::new(BTreeMap::new()),
-            owner,
-        }
-    }
-
-    fn set_plaintext(&self, ws: &WorkspaceId) {
-        self.modes
-            .lock()
-            .expect("lock")
-            .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
-    }
-}
-
-#[async_trait]
-impl ClientE2eeEngine for PlaintextE2eeEngine {
-    fn workspace_security_mode(&self, workspace_id: &WorkspaceId) -> WorkspaceSecurityMode {
-        self.modes
-            .lock()
-            .expect("lock")
-            .get(workspace_id)
-            .cloned()
-            .unwrap_or(WorkspaceSecurityMode::Unknown)
-    }
-    fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
-        self.modes.lock().expect("lock").get(workspace_id).cloned()
-    }
-    fn verify_and_pin_mode(
-        &self,
-        workspace_id: &WorkspaceId,
-        mode: &WorkspaceSecurityMode,
-    ) -> PortResult<()> {
-        self.modes
-            .lock()
-            .expect("lock")
-            .insert(workspace_id.clone(), mode.clone());
-        Ok(())
-    }
-    async fn state_v2(&self, _ws: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
-        Ok(None)
-    }
-    async fn open_inbound_bytes(&self, _ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
-        Ok(bytes.to_vec())
-    }
-    async fn seal_outbound_bytes(&self, _ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
-        Ok(bytes.to_vec())
-    }
-    async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
-        if method == "lodyInternal/roostWriterOwner" {
-            return Ok(json!({ "ownerB64": STANDARD.encode(self.owner) }));
-        }
-        Err(PortError::capability_unavailable(method))
-    }
-}
+use support::{
+    NoopHostBridge as TestHostBridge, NoopRpcPort, PlaintextE2eeEngine, TestBackend, flock_key,
+    machine_flock_id, make_temp_dir, session_doc, session_doc_id, session_roost_id,
+    shared_test_runtime, wire_patch, wire_val,
+};
 
 fn test_profile(streams_url: Option<String>) -> ServerProfile {
-    ServerProfile {
-        server_id: ServerId::official_cloud(),
-        server_origin: "https://api.lody.ai".to_string(),
-        discovery: WellKnownDiscoveryDoc {
-            schema_version: 1,
-            instance_id: "inst-roost-cold".to_string(),
-            control_api_url: "https://api.lody.ai/api".to_string(),
-            auth_issuer_url: "https://api.lody.ai".to_string(),
-            site_origin: None,
-            auth_methods: Vec::new(),
-            streams_sync_url: streams_url,
-            blob_service_url: None,
-            artifact_mirror_url: None,
-            preview_tunnel_url: None,
-            iroh_relays: None,
-            capabilities: BackendCapabilities::local_only(),
-        },
-        network: BackendNetworkPolicy::default(),
-    }
+    support::test_profile("inst-roost-cold", streams_url)
 }
 
 async fn start_runtime(

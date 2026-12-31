@@ -9,6 +9,13 @@ Roles). Before saving a catalog row, follow the durability rule in
 Lody Agent connections, Sorbet endpoints and [the harness surface](../harness/AGENTS.md)
 follow [Lody Agent setup](README.md#lody-agent-setup).
 
+## Workspace identity
+
+- The server's active workspace can lag behind the route. In cloud composition, a page that
+  shows or acts on `useOrganization().activeOrganization` first matches its slug to
+  `useWorkspaceRouteTargetSlug()`, withholds data and actions until then, and renders
+  `WorkspaceSwitchRecovery` ([why](README.md#loading-settings)).
+
 ## Layout and components
 
 - Desktop overlay close is `absolute` on the RIGHT pane only (equal `top`/`right`
@@ -38,7 +45,8 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   GitLab switches are device preferences scoped by user, workspace and machine.
   The page stacks every source (each machine, then GitHub
   owners) as a `CompactSection` of ruled project rows. Clicking a project opens
-  a nested project window (header, page tabs) — never inline the editor beside the list.
+  an in-pane drill-down view (`SettingsPageBreadcrumb` and page tabs) — never
+  inline the editor beside the list and never stack a dialog over the Settings modal.
   Mobile keeps the previous stacked list. Local-project deletion reuses
   `useRemoveLocalProject` directly, without a confirmation overlay.
   Follow the parent removal contract.

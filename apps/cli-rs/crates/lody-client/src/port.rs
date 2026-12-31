@@ -258,7 +258,7 @@ pub enum ClientEventKind {
 #[async_trait]
 pub trait LodyClientPort: Send + Sync {
     /// Opens one desktop window's workspace surface, or `None` on hosts without it.
-    fn open_desktop_window(&self, _sink: DesktopEventSink) -> Option<Arc<DesktopWindow>> {
+    fn open_desktop_window(self: Arc<Self>, _sink: DesktopEventSink) -> Option<Arc<DesktopWindow>> {
         None
     }
 

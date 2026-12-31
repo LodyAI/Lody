@@ -78,6 +78,7 @@ import {
 } from './services/window-badge-service'
 import { setupApplicationMenu, translateAppText } from './menu'
 import { requestRendererReload } from './renderer-recovery'
+import { editableHistoryStore, parseEditableHistorySnapshot } from './editable-history-state'
 import { windowShortcuts } from './window-shortcuts'
 import { closeProductWindowsForQuit } from './renderer-unload'
 import {
@@ -340,24 +341,46 @@ export function startApplication(
       daemonRunFilePath: getLocalDaemonRunFilePath(mainPlatformKind),
       fallbackTerminalSocketPath: getLocalTerminalSocketPath(mainPlatformKind),
       resolveUserProcessEnv,
-      spawnEnvOverrides: isLocalPlatform()
-        ? { LODY_PLATFORM: mainPlatformKind }
-        : {
-            LODY_PLATFORM: mainPlatformKind,
-            ...(trustedAuthUrl ? { LODY_AUTH_URL: trustedAuthUrl } : {}),
-            ...(trustedAuthSiteUrl ? { LODY_AUTH_SITE_URL: trustedAuthSiteUrl } : {}),
-            ...(trustedServerUrl ? { LODY_SERVER_URL: trustedServerUrl } : {}),
-            ...(selfhost?.VITE_CONVEX_DEPLOY_URL
-              ? { LODY_DESKTOP_SELFHOST_ORIGIN: selfhost.VITE_CONVEX_DEPLOY_URL }
-              : {}),
-            ...(import.meta.env.VITE_LORO_STREAMS_BASE_URL
-              ? { LODY_LORO_STREAMS_BASE_URL: import.meta.env.VITE_LORO_STREAMS_BASE_URL }
-              : {}),
-            LODY_LORO_STREAMS_WS_ENABLED: import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
-          },
+      spawnEnvOverrides: {
+        LODY_PLATFORM: mainPlatformKind,
+        // The desktop already holds this installation's Host lease; the engine runs under it.
+        ...(executionHost
+          ? {
+              LODY_HOST_LEASE_INSTANCE_ID: executionHost.instanceId,
+              LODY_HOST_LEASE_PID: String(process.pid)
+            }
+          : {}),
+        ...(isLocalPlatform()
+          ? {}
+          : {
+              ...(trustedAuthUrl ? { LODY_AUTH_URL: trustedAuthUrl } : {}),
+              ...(trustedAuthSiteUrl ? { LODY_AUTH_SITE_URL: trustedAuthSiteUrl } : {}),
+              ...(trustedServerUrl ? { LODY_SERVER_URL: trustedServerUrl } : {}),
+              ...(selfhost?.VITE_CONVEX_DEPLOY_URL
+                ? { LODY_DESKTOP_SELFHOST_ORIGIN: selfhost.VITE_CONVEX_DEPLOY_URL }
+                : {}),
+              ...(import.meta.env.VITE_LORO_STREAMS_BASE_URL
+                ? { LODY_LORO_STREAMS_BASE_URL: import.meta.env.VITE_LORO_STREAMS_BASE_URL }
+                : {}),
+              LODY_LORO_STREAMS_WS_ENABLED: import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
+            })
+      },
       getCutoverSwitch: () => appServerCutover,
       probeDaemonState: () => cliService.probeLocalDaemonState(),
       resetDaemonE2eeIdentity: (message) => cliService.resetLocalE2eeIdentity(message),
+      onRecoveryStateChanged: (event) => {
+        for (const window of productWindows) {
+          if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+            try {
+              window.webContents.send(IPC_PUSH_CHANNELS.appServerRecovery, event)
+            } catch {
+              console.warn(
+                '[AppServer] Recovery state delivery failed; status query remains available'
+              )
+            }
+          }
+        }
+      },
       onAgentSubsystemStateChanged: () => {
         cliService.syncExternalCliState()
         if (
@@ -463,6 +486,9 @@ export function startApplication(
       initialPath,
       hasInitialDeepLink: Boolean(extractDeepLinkFromArgv(process.argv))
     })
+    if (appServerCutover.enabled) {
+      appServerRuntime.preparePortBroker()
+    }
     recordE2EBootDiagnostic('opening-main-window')
     openMainWindow({ icon, initialPath, hideWindowOnAutoLaunch })
     recordE2EBootDiagnostic('main-window-opened')
@@ -487,6 +513,13 @@ export function startApplication(
     onProductWindowMessage(IPC_SEND_CHANNELS.appWindowContentReady, (event, target) => {
       if (event.senderFrame === event.sender.mainFrame)
         handleWindowContentReady(event.sender.id, target)
+    })
+    onProductWindowMessage(IPC_SEND_CHANNELS.appEditableHistory, (event, payload) => {
+      if (event.senderFrame !== event.sender.mainFrame) return
+      const snapshot = parseEditableHistorySnapshot(payload)
+      if (snapshot) {
+        editableHistoryStore.set(event.sender, snapshot)
+      }
     })
     console.info('[Electron] Initial desktop surface selected', {
       initialPath,

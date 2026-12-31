@@ -141,6 +141,14 @@ pub trait ProjectStorePort: Send + Sync {
         name: &str,
         root_path: &std::path::Path,
     ) -> PortResult<LocalProjectRecord>;
+    /// Changes only the display name; `Ok(None)` when the project is not registered.
+    fn rename_project(
+        &self,
+        _project_id: &LocalProjectId,
+        _name: &str,
+    ) -> PortResult<Option<LocalProjectRecord>> {
+        Ok(None)
+    }
     fn get_project(&self, project_id: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>>;
     fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>>;
     fn delete_project(
@@ -171,7 +179,6 @@ pub struct PendingInboxInputSummary {
 }
 
 pub trait InboxStorePort: Send + Sync {
-    fn store_name(&self) -> &'static str;
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict>;
     fn claim_next_runnable(
         &self,
@@ -197,6 +204,17 @@ pub trait InboxStorePort: Send + Sync {
         _session_id: &SessionId,
     ) -> PortResult<bool> {
         Ok(false)
+    }
+    /// Record successful synced human input for a later Node owner. This is
+    /// terminal evidence only: never admit work or claim pending results.
+    fn record_completed_human_input(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _turn_id: &TurnId,
+        _requester: &UserId,
+    ) -> PortResult<()> {
+        Ok(())
     }
     fn is_input_ended(
         &self,
@@ -257,13 +275,6 @@ pub trait InboxStorePort: Send + Sync {
         _limit: usize,
     ) -> PortResult<Vec<DelegatedResultRecord>> {
         Ok(Vec::new())
-    }
-    fn get_delegated_result_by_operation(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _operation_id: &str,
-    ) -> PortResult<Option<DelegatedResultRecord>> {
-        Ok(None)
     }
     /// Positively checks whether `turn_id` is an idle TS-accepted automation row with no batch.
     fn is_unbatched_automation_orphan_candidate(

@@ -50,6 +50,7 @@ export type CodeCollabFileIndexCacheLease = {
 };
 
 export type CodeCollabFileIndexCache = {
+  has(flockDocId: string): boolean;
   acquire(flockDocId: string): Promise<CodeCollabFileIndexCacheLease>;
   dispose(): Promise<void>;
 };
@@ -430,6 +431,8 @@ export function createCodeCollabFileIndexCache(
         throw error;
       }
     },
+    has: (flockDocId: string) =>
+      accessOrder.has(flockDocId) || (borrowersByKey.get(flockDocId)?.size ?? 0) > 0,
     dispose: () => {
       if (disposePromise) return disposePromise;
       disposed = true;

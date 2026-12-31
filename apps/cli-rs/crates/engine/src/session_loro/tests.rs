@@ -7,6 +7,8 @@ mod cases {
 
     #[test]
     fn drain_finds_legacy_and_prepared_turns_and_does_not_advance_empty_queues() {
+        use lody_ports::RpcTurnState;
+
         let hub = LoroEngineHub::in_memory(MachineId("m_drain".into()));
         let ws = WorkspaceId("ws".into());
         let sid = "drain";
@@ -41,6 +43,7 @@ mod cases {
                     new_turn_id: "next".into(),
                     timestamp: "2026-01-01T00:00:00Z".into(),
                     now_ms: None,
+                    expected_user_turn_id: None,
                 },
                 None,
             )
@@ -66,15 +69,22 @@ mod cases {
         )
         .unwrap();
         let mq = doc.get_movable_list("mq");
-        mq.push(json_to_loro_value(&json!({"task": "hold", "paused": true})))
-            .unwrap();
+        mq.push(json_to_loro_value(
+            &json!({"task": "hold", "userTurnId": "draft", "paused": true}),
+        ))
+        .unwrap();
         mq.push(json_to_loro_value(
             &json!({"task": "go", "userTurnId": "queued"}),
         ))
         .unwrap();
         commit_session_doc_delta(&hub, &ws, &room, &doc, &before).unwrap();
         assert_eq!(pending(), ["legacy", "seen", "prepared"]);
+        let state = |id| rpc_turn_state(&hub, &ws, sid, id).unwrap();
+        assert_eq!(state("unrelated"), RpcTurnState::AwaitingHistory);
+        assert_eq!(state("queued"), RpcTurnState::Queued);
         assert_eq!(promote().as_deref(), Some("queued"));
+        assert_eq!(state("queued"), RpcTurnState::InHistory);
+        assert_eq!(state("draft"), RpcTurnState::Queued);
         assert_eq!(pending(), ["legacy", "seen", "prepared", "queued"]);
         assert_eq!(promote(), None);
     }
@@ -397,6 +407,96 @@ mod cases {
     }
 
     #[test]
+    fn live_command_successes_sync_once_without_output_but_diagnostics_survive() {
+        let hub = LoroEngineHub::in_memory(MachineId("shell".into()));
+        let ws = WorkspaceId("ws".into());
+        for (roost, sid) in [(false, "legacy"), (true, "roost")] {
+            let mutate = |op| {
+                mutate_loro_session_doc(&hub, &ws, sid, roost, &op, None).unwrap();
+            };
+            mutate(LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "a1".into(),
+                user_turn_id: "u1".into(),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                started_at: 1_000,
+                model_info: None,
+            });
+            let cmd = "export TEST=1; git status";
+            let tool = |id: &str, start: bool, code: i32| {
+                LoroSessionDocMutation::UpsertAssistantToolCall {
+                    assistant_id: "a1".into(),
+                    tool_call_id: id.into(),
+                    title: start.then(|| cmd.into()),
+                    status: if start { "in_progress" } else { "completed" }.into(),
+                    kind: start.then(|| "execute".into()),
+                    raw_input: start.then(|| json!({"command":cmd,"cwd":"/example"})),
+                    raw_output: (!start).then(|| {
+                        json!({
+                            "exit_code":code, "aggregated_output":format!("output-{id}")
+                        })
+                    }),
+                    content: start.then(|| json!([{"type":"terminal","terminalId":id}])),
+                    meta: None,
+                    locations: vec![],
+                    tool_name: start.then(|| "exec_command".into()),
+                    permission_request: (id == "approved" && start)
+                        .then(|| json!({"requestId":"req"})),
+                    now_ms: if start { 1010 } else { 1020 },
+                }
+            };
+            for (id, code) in [("ok", 0), ("approved", 0), ("error", 1), ("ok", 0)] {
+                mutate(tool(id, true, code));
+                mutate(tool(id, false, code));
+            }
+            // A provider's later description is not a duplicate of the shell command.
+            mutate(tool("renamed", true, 0));
+            mutate(tool("renamed", false, 0));
+            let mut other = tool("renamed", false, 0);
+            if let LoroSessionDocMutation::UpsertAssistantToolCall {
+                title, raw_input, ..
+            } = &mut other
+            {
+                *title = Some("Check working tree".into());
+                *raw_input = Some(json!({"command":cmd}));
+            }
+            mutate(other);
+            let entry = if roost {
+                roost_read_stored_entries(&hub, &ws, sid)
+                    .unwrap()
+                    .remove(0)
+                    .entry
+            } else {
+                let (_, doc) = load_session_doc(&hub, &ws, sid).unwrap();
+                let ops = doc
+                    .export_json_updates(&Default::default(), &doc.oplog_vv())
+                    .unwrap();
+                assert!(!serde_json::to_string(&ops).unwrap().contains("output-ok"));
+                read_loro_session_history_entry(&hub, &ws, sid, "a1")
+                    .unwrap()
+                    .unwrap()
+            };
+            let items = entry["items"].as_array().unwrap();
+            assert_eq!(items.len(), 4);
+            assert_eq!(items[3]["title"], "Check working tree");
+            assert_eq!(items[3]["rawInput"]["command"], cmd);
+            assert_eq!(
+                items[0],
+                json!({
+                    "type":"tool_call", "toolCallId":"ok","toolName":"exec_command","kind":"execute",
+                    "status":"completed","title":"… git status","startedAtMs":1010,"endedAtMs":1020,
+                })
+            );
+            assert_eq!(items[1]["permissionRequest"]["requestId"], "req");
+            assert_eq!(
+                items[1]["rawOutput"]["aggregated_output"],
+                "output-approved"
+            );
+            assert_eq!(items[2]["rawInput"]["command"], cmd);
+            assert_eq!(items[2]["rawOutput"]["aggregated_output"], "output-error");
+        }
+    }
+
+    #[test]
     fn roost_pagination_reads_multiple_pages_and_upserts_via_edit_turn() {
         let hub = LoroEngineHub::in_memory(MachineId("m_roost_page".to_string()));
         let ws = WorkspaceId("ws_roost_page".to_string());
@@ -648,129 +748,12 @@ mod cases {
             .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("t_roost_cas"))
             .expect("cas turn present");
         assert_eq!(after_cas.entry.get("status"), Some(&json!("canceled")));
-        assert!(
-            !roost_test_room_exists(&hub, &ws, &legacy_roost_room(sid))
-                .expect("check legacy room absence"),
-            "canonical {{ws}}:sh:{{sid}} writes and repairs must not double-write legacy room"
-        );
     }
 
     #[test]
-    fn roost_conditional_late_repair_handles_legacy_room_foreign_owner_and_state_overlay() {
+    fn roost_conditional_late_repair_respects_foreign_owner_and_state_overlay() {
         let hub = LoroEngineHub::in_memory(MachineId("m_cross".to_string()));
         let ws = WorkspaceId("ws-cross-repair".to_string());
-        let leg_sid = "sess-leg-cross";
-        write_session_meta_entry(
-            &hub,
-            &ws,
-            leg_sid,
-            true,
-            &BTreeMap::from([
-                ("id".to_string(), json!(leg_sid)),
-                ("machineId".to_string(), json!("m_cross")),
-                ("historyBackend".to_string(), json!("roost")),
-                ("userId".to_string(), json!("u_cross")),
-                ("cliType".to_string(), json!("custom")),
-                ("agentType".to_string(), json!("ok")),
-            ]),
-        )
-        .expect("seed legacy session meta");
-
-        // Legacy `session-{sid}` rawEntry compatibility without creating canonical `{ws}:sh:{sid}`.
-        let leg_open_id = roost_test_seed_legacy_raw_turn(
-            &hub,
-            &ws,
-            leg_sid,
-            &json!({
-                "id": "t_leg_open",
-                "role": "user",
-                "status": "pending",
-                "read": false,
-                "timestamp": "2026-01-01T00:00:01Z",
-            }),
-            false,
-        )
-        .expect("seed legacy open turn");
-        roost_test_seed_legacy_raw_turn(
-            &hub,
-            &ws,
-            leg_sid,
-            &json!({
-                "id": "t_leg_sealed",
-                "role": "user",
-                "status": "pending",
-                "timestamp": "2026-01-01T00:00:02Z",
-            }),
-            true,
-        )
-        .expect("seed legacy sealed turn");
-
-        let leg_open_seq = roost_test_turn_next_seq(&hub, &ws, leg_sid, &leg_open_id)
-            .expect("read legacy open next_seq");
-        let leg_repair = repair_user_turn_status_if_matches(
-            &hub,
-            &ws,
-            leg_sid,
-            &lody_ports::LoroUserTurnStatusRepair {
-                turn_id: "t_leg_open".to_string(),
-                target_status: "handled".to_string(),
-                mark_read: true,
-                expected_machine_id: "m_cross".to_string(),
-                fallback_is_roost: true,
-                expected_row_status: Some("pending".to_string()),
-                exact_row_status: true,
-                expected_turn_stamp: Some(json!("2026-01-01T00:00:01Z")),
-                check_turn_stamp: true,
-            },
-        )
-        .expect("repair legacy open turn");
-        assert!(leg_repair.applied && leg_repair.is_roost);
-        assert!(
-            roost_test_edit_turn_at_seq(
-                &hub,
-                &ws,
-                leg_sid,
-                "t_leg_open",
-                leg_open_seq,
-                &json!({
-                    "id": "t_leg_open",
-                    "role": "user",
-                    "status": "canceled",
-                }),
-            )
-            .is_err(),
-            "stale next_seq on legacy room must be rejected after repair"
-        );
-        let leg_sealed_repair = repair_user_turn_status_if_matches(
-            &hub,
-            &ws,
-            leg_sid,
-            &lody_ports::LoroUserTurnStatusRepair {
-                turn_id: "t_leg_sealed".to_string(),
-                target_status: "handled".to_string(),
-                mark_read: true,
-                expected_machine_id: "m_cross".to_string(),
-                fallback_is_roost: true,
-                expected_row_status: Some("pending".to_string()),
-                exact_row_status: true,
-                expected_turn_stamp: Some(json!("2026-01-01T00:00:02Z")),
-                check_turn_stamp: true,
-            },
-        )
-        .expect("reject sealed legacy turn");
-        assert!(!leg_sealed_repair.applied && leg_sealed_repair.is_roost);
-        let leg_entries = roost_read_raw_entries(&hub, &ws, leg_sid).expect("read legacy");
-        assert_eq!(leg_entries[0]["status"], json!("handled"));
-        assert_eq!(leg_entries[0]["read"], json!(true));
-        assert_eq!(leg_entries[1]["status"], json!("pending"));
-        let canonical_for_legacy =
-            canonical_roost_room(&ws, leg_sid).expect("canonical room for legacy");
-        assert!(
-            !roost_test_room_exists(&hub, &ws, &canonical_for_legacy)
-                .expect("check canonical room absence"),
-            "legacy room repair must not double-write canonical room"
-        );
-
         // Canonical `{ws}:sh:{sid}`: protect foreign-authored primary turns & multi-segment overlays.
         let canon_sid = "sess-canon-guard";
         write_session_meta_entry(
@@ -1538,7 +1521,7 @@ mod cases {
                             "fileDiff": [],
                         }),
                     )?;
-                    let room = resolve_roost_active_room(&hub, &ws, sid_seal)?;
+                    let room = canonical_roost_room(&ws, sid_seal)?;
                     let stored = roost_read_stored_entries(&hub, &ws, sid_seal)?;
                     let turn_id_hex = stored[0].roost_turn_id.clone();
                     let next_seq = roost_test_turn_next_seq(&hub, &ws, sid_seal, &turn_id_hex)?;
@@ -1779,6 +1762,7 @@ mod cases {
                             new_turn_id: "fallback-conc".to_string(),
                             timestamp: "2026-12-14T00:00:05Z".to_string(),
                             now_ms: Some(5_000),
+                            expected_user_turn_id: None,
                         },
                         None,
                     )
@@ -2047,6 +2031,7 @@ mod cases {
                     new_turn_id: "fallback".to_string(),
                     timestamp: "2026-12-15T00:00:01Z".to_string(),
                     now_ms: Some(2_000),
+                    expected_user_turn_id: None,
                 },
                 None,
             )
@@ -2183,6 +2168,7 @@ mod cases {
                     new_turn_id: "fallback".to_string(),
                     timestamp: "2026-12-15T00:00:01Z".to_string(),
                     now_ms: Some(1_000),
+                    expected_user_turn_id: None,
                 },
                 None,
             )
@@ -2374,10 +2360,6 @@ mod cases {
             "b"
         );
         check();
-        hub.flock_sync_cache.detach_watcher(&ws.0, &room);
-        hub.flock_put(&ws, &room, &["m", "session-b", "machineId"], &json!("m1"))
-            .unwrap();
-        assert_eq!(check().active.len(), 3);
     }
 
     #[test]

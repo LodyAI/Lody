@@ -517,6 +517,49 @@ describe('session history storage (integration)', () => {
     expect(doc.handle?.doc.export({ mode: 'snapshot' }).length).toBeLessThan(2500);
   });
 
+  it('summarizes silent shell successes but keeps interrupted and conflicting exit diagnostics', async () => {
+    const repo = await LoroRepo.create({});
+    const doc = new SessionDocument(repo, uuidv4() as SessionId);
+    await doc.initOffline();
+    const command = 'export VAR=1; git status';
+    try {
+      for (const [toolCallId, rawOutput] of Object.entries({
+        silent: { exit_code: 0, output: '' },
+        interrupted: { exit_code: 0, signal: 'SIGTERM', output: 'interrupted' },
+        conflict: { exit_code: 0, exitCode: 1, output: 'conflict' },
+      })) {
+        await appendAutonomousACPNotifications(doc, {
+          sessionId: 'agent',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId,
+            title: command,
+            kind: 'execute',
+            status: 'in_progress',
+            _meta: { lody: { toolName: 'exec_command' } },
+            rawInput: { command },
+          },
+        });
+        await appendAutonomousACPNotifications(doc, {
+          sessionId: 'agent',
+          update: { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', rawOutput },
+        });
+      }
+      const history = await doc.sessionData.history.readAll();
+      const silent = findToolCall(history, 'silent');
+      expect(silent?.title).toBe('… git status');
+      expect(silent?.content).toBeUndefined();
+      for (const id of ['interrupted', 'conflict']) {
+        expect(findToolCall(history, id)?.content).toMatchObject([
+          { type: 'terminal_command', command },
+          { type: 'terminal_output', output: id },
+        ]);
+      }
+    } finally {
+      await repo.destroy();
+    }
+  });
+
   describe('running tool snapshots do not accumulate in the document', () => {
     // A 32 KiB window over a build log whose start moves every update, as a
     // carriage-return progress screen or tail window does. The prefix/suffix

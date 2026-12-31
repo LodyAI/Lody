@@ -235,6 +235,7 @@ function useLocalOrganizationState(): UseOrganizationResult {
       hasAdminPermission: true,
       loading,
       organizationsError: null,
+      encryptedDirectoryPending: false,
       error: null,
       activeOrganization,
       activateOrganization: () => Promise.resolve(),
@@ -1196,6 +1197,8 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
         activeOrganizationIsPending),
     /** Final failure of the organization list alone; routes that only need the list gate on it. */
     organizationsError: organizationsListError,
+    /** The list may still gain encrypted workspaces: their directory has no answer yet, or failed. */
+    encryptedDirectoryPending: Boolean(user) && encryptedWorkspaces === undefined,
     error:
       (!user ? sessionError : null) ||
       organizationsListError ||

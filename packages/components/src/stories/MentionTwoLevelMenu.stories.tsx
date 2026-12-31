@@ -276,11 +276,11 @@ const UNAVAILABLE_AGENT_ROLES: MentionCandidate[] = [
   ),
   toAgentRoleCandidate(
     roleItem({
-      slug: 'Retired-Model-Reviewer',
-      role: agentRole({ id: 'retired-model-role' as AgentRoleId, name: 'Retired Model Reviewer' }),
-      availability: { kind: 'unavailable', reason: 'model_unavailable' },
+      slug: 'Retired-Mode-Reviewer',
+      role: agentRole({ id: 'retired-mode-role' as AgentRoleId, name: 'Retired Mode Reviewer' }),
+      availability: { kind: 'unavailable', reason: 'mode_unavailable' },
     }),
-    'Unavailable: its agent no longer offers the saved model. Edit this Role to pick another'
+    'Unavailable: its agent no longer offers the saved permission mode. Edit this Role to pick another'
   ),
 ];
 
@@ -582,13 +582,7 @@ const LONG_PROSE =
  * publishes its owner state, so browser tests can assert what the composer
  * holds after real keyboard, pointer, clipboard and IME input.
  */
-function EditorBehaviourHarness({
-  initialValue = '',
-  undoHistory = true,
-}: {
-  initialValue?: string;
-  undoHistory?: boolean;
-}) {
+function EditorBehaviourHarness({ initialValue = '' }: { initialValue?: string }) {
   const [value, setValue] = React.useState(initialValue);
   const [mentions, setMentions] = React.useState<MentionRange[]>([]);
   const [selected, setSelected] = React.useState<string[]>([]);
@@ -612,7 +606,6 @@ function EditorBehaviourHarness({
           onFilter={(options) => options}
           getMentionChip={getComposerMentionChip}
           onMentionClick={(mention) => setClicked(mention.value)}
-          undoHistory={undoHistory}
         >
           <MentionInput
             value={value}
@@ -1074,10 +1067,10 @@ export const EditorOverflow: Story = {
   render: () => <EditorBehaviourHarness initialValue={LONG_PROSE} />,
 };
 
-/** Behaviour harness with the editor's own undo, as a composer without quotes uses. */
+/** Behaviour harness kept for backwards-compatible story URL; shares the single Lexical undo stack. */
 export const EditorBehaviourEditorUndo: Story = {
   args: { search: '' },
-  render: () => <EditorBehaviourHarness undoHistory={false} />,
+  render: () => <EditorBehaviourHarness />,
 };
 
 /**

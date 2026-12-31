@@ -11,8 +11,9 @@ use lody_app_protocol::{
     error_codes, split_into_wire_chunks,
 };
 use lody_app_server::APP_SERVER_VERSION;
-use lody_app_server::lock::{DataDirLock, ERROR_CODE_LOCKED_SAME_OR_NEWER, data_dir_lock_path};
 use lody_app_server::transport::AppServerEndpointMetadata;
+use lody_entry::host_lease::{HostEndpoint, HostLease, HostMode, HostRecord, inspect_host};
+use lody_runtime::lock::{DataDirLock, ERROR_CODE_LOCKED_SAME_OR_NEWER, data_dir_lock_path};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -247,7 +248,9 @@ fn configure_isolated_env(cmd: &mut Command, home_dir: &Path, data_dir: &Path) {
         .env_remove("LODY_APP_SERVER_RUNNER_TOKEN")
         .env_remove("LODY_SERVER_URL")
         .env_remove("LODY_AUTH_URL")
-        .env_remove("LODY_AUTH_SITE_URL");
+        .env_remove("LODY_AUTH_SITE_URL")
+        .env_remove("LODY_HOST_LEASE_INSTANCE_ID")
+        .env_remove("LODY_HOST_LEASE_PID");
 }
 
 fn spawn_app_server(
@@ -256,6 +259,17 @@ fn spawn_app_server(
     data_dir: &Path,
     socket_path: &Path,
     host_secret: &str,
+) -> Child {
+    spawn_app_server_with_env(bin, home_dir, data_dir, socket_path, host_secret, &[])
+}
+
+fn spawn_app_server_with_env(
+    bin: &Path,
+    home_dir: &Path,
+    data_dir: &Path,
+    socket_path: &Path,
+    host_secret: &str,
+    env: &[(&str, String)],
 ) -> Child {
     let mut cmd = Command::new(bin);
     cmd.args([
@@ -270,6 +284,7 @@ fn spawn_app_server(
     .stdout(Stdio::null())
     .stderr(Stdio::piped());
     configure_isolated_env(&mut cmd, home_dir, data_dir);
+    cmd.envs(env.iter().map(|(name, value)| (*name, value)));
 
     let mut child = cmd.spawn().expect("spawn lody-app-server");
     let mut stdin = child.stdin.take().expect("child stdin");
@@ -358,6 +373,48 @@ fn blackbox_version_exits_zero_without_creating_data_dir() {
     assert!(
         !unused_data_dir.exists(),
         "--version must not create LODY_DATA_DIR"
+    );
+}
+
+/// The desktop app holds the Host lease for its lifetime and runs the engine under it.
+#[tokio::test]
+async fn app_server_starts_under_the_desktop_lease_only_when_the_desktop_lends_it() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_lody-app-server"));
+    let root = tempfile::tempdir().expect("tempdir");
+    let home_dir = root.path().join("home");
+    let data_dir = root.path().join("data");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(data_dir.join("run")).expect("mkdir data");
+    let endpoint = HostEndpoint::Unix(data_dir.join("run").join("lody-oss-agent-host.sock"));
+    let desktop = HostRecord::current("desktop-host".to_string(), HostMode::Electron, 1);
+    let _desktop_lease =
+        HostLease::acquire(&endpoint, desktop.clone(), None).expect("desktop lease");
+
+    let socket = root.path().join("s.sock");
+    let mut stranger = ChildKillGuard::new(spawn_app_server(
+        &bin, &home_dir, &data_dir, &socket, "secret-1",
+    ));
+    let refused = stranger
+        .wait_exit_bounded(500, Duration::from_millis(20))
+        .await;
+    assert!(!refused.success(), "started beside another Host");
+
+    let mut engine = ChildKillGuard::new(spawn_app_server_with_env(
+        &bin,
+        &home_dir,
+        &data_dir,
+        &socket,
+        "secret-2",
+        &[
+            ("LODY_HOST_LEASE_INSTANCE_ID", desktop.instance_id.clone()),
+            ("LODY_HOST_LEASE_PID", desktop.pid.to_string()),
+        ],
+    ));
+    let _client = wait_for_uds_ready(&mut engine, &data_dir, &socket).await;
+    assert_eq!(
+        inspect_host(&endpoint).expect("inspect Host"),
+        Some(desktop),
+        "the desktop stays the Host"
     );
 }
 

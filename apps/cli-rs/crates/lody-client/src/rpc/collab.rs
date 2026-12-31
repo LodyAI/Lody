@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use flate2::read::GzDecoder;
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::sync::Arc;
 
 use lody_core::SessionSharePublishRequest;
 use lody_mobile_projection::{
@@ -15,8 +16,8 @@ use lody_mobile_projection::{
     ConversationShareMessage, ConversationShareMessageRole, ConversationShareMessagesParams,
     ConversationShareMessagesResult, DiffBase, DiffResult, DiffSide, DiffSideKind,
     DirectoryListing, DirectoryListingEntry, DirectoryListingEntryType, FileChunk, FileContent,
-    FileContentKind, FileDiffParams, ListDirParams, MentionCatalog, MentionCatalogCategory,
-    MentionCatalogItem, MentionCatalogItemKind, MentionCatalogParams,
+    FileContentKind, FileDiffParams, FlockRow, ListDirParams, MentionCatalog,
+    MentionCatalogCategory, MentionCatalogItem, MentionCatalogItemKind, MentionCatalogParams,
     ParentConversationCandidatesParams, ParentConversationCandidatesResult, PromptShortcut,
     PromptShortcutIndexEntry, PromptShortcutsParams, PromptShortcutsResult, ReadFileChunkParams,
     ReadFileParams, SessionAutomationParams, SessionSharingAction, SessionSharingCandidateItem,
@@ -26,8 +27,10 @@ use lody_mobile_projection::{
     compute_parent_conversation_candidates, merge_workspace_catalog, present_message_text,
     resolve_session_workspace_path, validate_relative_file_path,
 };
-use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
-use loro_repo_client::ReadMode;
+use lody_ports::{
+    MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
+};
+use loro_repo_client::{Namespace, ReadMode};
 use serde_json::{Value, json};
 
 use super::roost_access::{
@@ -42,15 +45,15 @@ use super::{
     resolve_s1_ctx, resolve_s2_ctx, validate_non_empty_session_id,
 };
 use super::{decode_params, encode_result};
-use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
+use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all};
 use crate::error::map_client_err;
 use crate::rooms::{
     flock_entry_key_strings, flock_key, flock_put, json_from_wire_value, machine_flock_id,
-    session_doc, session_doc_id, wire_value_from_json,
+    session_doc, session_doc_id, wire_value_from_json, workspace_flock_id,
 };
 use crate::runtime::LodyClientRuntime;
 use loro_repo_client::loro_repo_types::{
-    DocNodeKind, DocRootContainerKind, DocSchema, FlockScanQuery,
+    DocNodeKind, DocRootContainerKind, DocSchema, FlockScanQuery, RoomKey,
 };
 
 fn shortcut_index_flock_id(ws: &WorkspaceId) -> String {
@@ -1163,8 +1166,8 @@ pub(super) async fn handle_session_sharing(
         })
         .and_then(|r| r.value.as_ref().and_then(Value::as_str))
         .map(ToOwned::to_owned);
-    let sharing_port = runtime
-        .control_backend()
+    let backend = runtime.control_backend();
+    let sharing_port = backend
         .session_sharing()
         .ok_or_else(|| PortError::capability_unavailable("session_sharing"))?;
 
@@ -1641,19 +1644,62 @@ async fn resolve_file_target(
     })
 }
 
+/// Runs a file/diff read against a freshly resolved target, retrying once when a
+/// cursorless plain v3 request receives an authenticated `context_mismatch`
+/// (which invalidates the target machine's directory cache).
+async fn with_file_target_retry<F, Fut>(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    session_id: &str,
+    can_retry_context_mismatch: bool,
+    mut run: F,
+) -> PortResult<Value>
+where
+    F: FnMut(ResolvedFileTarget) -> Fut,
+    Fut: std::future::Future<Output = PortResult<Value>>,
+{
+    let attempts = if can_retry_context_mismatch { 2 } else { 1 };
+    for attempt in 0..attempts {
+        let target = resolve_file_target(runtime, effective_workspace.clone(), session_id).await?;
+        let mismatch = target
+            .plain_read
+            .as_ref()
+            .map(crate::streams_remote_rpc::plain_reads::ReadTarget::context_mismatch_flag);
+        match run(target).await {
+            Ok(value) => return Ok(value),
+            Err(_)
+                if attempt + 1 < attempts
+                    && mismatch.as_ref().is_some_and(|flag| {
+                        flag.swap(false, std::sync::atomic::Ordering::SeqCst)
+                    }) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
 async fn forward_file_rpc(
     runtime: &LodyClientRuntime,
     target: &ResolvedFileTarget,
     rpc_method: &str,
     payload: Value,
 ) -> PortResult<Value> {
-    if let Some(target_read) = &target.plain_read {
+    if runtime.is_workspace_e2ee(&target.workspace_id) != target.encrypted {
+        return Err(stale());
+    }
+    if rpc_method.starts_with("code-collab/v3-") && !target.encrypted {
+        let Some(target_read) = &target.plain_read else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "permission_denied",
+            ));
+        };
         return target_read
             .send(runtime, rpc_method, payload, &target.owner_session_id)
             .await;
-    }
-    if runtime.is_workspace_e2ee(&target.workspace_id) != target.encrypted {
-        return Err(stale());
     }
     let Some(rpc) = runtime.host_bridge_ref().remote_machine_rpc() else {
         return Err(PortError::new(
@@ -1853,113 +1899,131 @@ pub(super) async fn handle_list_dir(
         )
     })?;
     let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
-    let target = resolve_file_target(runtime, Some(ws.clone()), &p.session_id).await?;
-    if let Some(page) = files::directory(runtime, &target, &p, &rel).await? {
-        return Ok(page);
-    }
-
-    let supports_session_dir =
-        meta_protocol_capability(runtime, &ws, &target.machine_id, "sessionDirectoryListing").await
-            >= 1;
-
-    if supports_session_dir {
-        let resp = forward_file_rpc(
-            runtime,
-            &target,
-            "file/list-dir",
-            json!({
-                "v": 3,
-                "sessionId": p.session_id,
-                "ownerSessionId": target.owner_session_id,
-                "path": rel.as_str(),
-                "limit": LIST_DIR_LIMIT,
-            }),
-        )
-        .await?;
-        if resp.get("status").and_then(Value::as_str) == Some("ok") {
-            return encode_result(
-                "listDir",
-                DirectoryListing {
-                    next_cursor: None,
-                    coverage: None,
-                    entries: parse_sorted_entries(&resp["entries"]),
-                    truncated: resp["truncated"].as_bool().unwrap_or(false),
-                },
-            );
-        }
-        let code = resp.get("code").and_then(Value::as_str).unwrap_or("");
-        if code != "unsupported_protocol" {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                if code.is_empty() {
-                    "invalid_directory".to_string()
-                } else {
-                    code.to_string()
-                },
-            ));
-        }
-    }
-
-    if let Some(ref local_project_id) = target.local_project_id {
-        let resp = forward_file_rpc(
-            runtime,
-            &target,
-            "local-project/control",
-            json!({"request":{
-                "type": "local-project/list-dir",
-                "machineId": target.machine_id,
-                "workspaceId": ws.0,
-                "localProjectId": local_project_id,
-                "relativePath": rel,
-                "requestedByUserId": p.user_id,
-                "limit": LIST_DIR_LIMIT,
-            }}),
-        )
-        .await?;
-        return encode_result(
-            "listDir",
-            DirectoryListing {
-                next_cursor: None,
-                coverage: None,
-                entries: parse_sorted_entries(&resp["entries"]),
-                truncated: resp["truncated"].as_bool().unwrap_or(false),
-            },
-        );
-    }
-
-    // Fallback: directly issue `file/list-dir` even when capability advertisement is absent.
-    let resp = forward_file_rpc(
+    with_file_target_retry(
         runtime,
-        &target,
-        "file/list-dir",
-        json!({
-            "v": 3,
-            "sessionId": p.session_id,
-            "ownerSessionId": target.owner_session_id,
-            "path": rel.as_str(),
-            "limit": LIST_DIR_LIMIT,
-        }),
+        Some(ws.clone()),
+        &p.session_id,
+        p.cursor.is_none(),
+        |target| {
+            let ws = ws.clone();
+            let p = p.clone();
+            let rel = rel.clone();
+            async move {
+                if let Some(page) = files::directory(runtime, &target, &p, &rel).await? {
+                    return Ok(page);
+                }
+
+                let supports_session_dir = meta_protocol_capability(
+                    runtime,
+                    &ws,
+                    &target.machine_id,
+                    "sessionDirectoryListing",
+                )
+                .await
+                    >= 1;
+
+                if supports_session_dir {
+                    let resp = forward_file_rpc(
+                        runtime,
+                        &target,
+                        "file/list-dir",
+                        json!({
+                            "v": 3,
+                            "sessionId": p.session_id,
+                            "ownerSessionId": target.owner_session_id,
+                            "path": rel.as_str(),
+                            "limit": LIST_DIR_LIMIT,
+                        }),
+                    )
+                    .await?;
+                    if resp.get("status").and_then(Value::as_str) == Some("ok") {
+                        return encode_result(
+                            "listDir",
+                            DirectoryListing {
+                                next_cursor: None,
+                                coverage: None,
+                                entries: parse_sorted_entries(&resp["entries"]),
+                                truncated: resp["truncated"].as_bool().unwrap_or(false),
+                            },
+                        );
+                    }
+                    let code = resp.get("code").and_then(Value::as_str).unwrap_or("");
+                    if code != "unsupported_protocol" {
+                        return Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            if code.is_empty() {
+                                "invalid_directory".to_string()
+                            } else {
+                                code.to_string()
+                            },
+                        ));
+                    }
+                }
+
+                if let Some(ref local_project_id) = target.local_project_id {
+                    let resp = forward_file_rpc(
+                        runtime,
+                        &target,
+                        "local-project/control",
+                        json!({"request":{
+                            "type": "local-project/list-dir",
+                            "machineId": target.machine_id,
+                            "workspaceId": ws.0,
+                            "localProjectId": local_project_id,
+                            "relativePath": rel,
+                            "requestedByUserId": p.user_id,
+                            "limit": LIST_DIR_LIMIT,
+                        }}),
+                    )
+                    .await?;
+                    return encode_result(
+                        "listDir",
+                        DirectoryListing {
+                            next_cursor: None,
+                            coverage: None,
+                            entries: parse_sorted_entries(&resp["entries"]),
+                            truncated: resp["truncated"].as_bool().unwrap_or(false),
+                        },
+                    );
+                }
+
+                // Fallback: directly issue `file/list-dir` even when capability advertisement is absent.
+                let resp = forward_file_rpc(
+                    runtime,
+                    &target,
+                    "file/list-dir",
+                    json!({
+                        "v": 3,
+                        "sessionId": p.session_id,
+                        "ownerSessionId": target.owner_session_id,
+                        "path": rel.as_str(),
+                        "limit": LIST_DIR_LIMIT,
+                    }),
+                )
+                .await?;
+                if resp.get("status").and_then(Value::as_str) == Some("ok") {
+                    encode_result(
+                        "listDir",
+                        DirectoryListing {
+                            next_cursor: None,
+                            coverage: None,
+                            entries: parse_sorted_entries(&resp["entries"]),
+                            truncated: resp["truncated"].as_bool().unwrap_or(false),
+                        },
+                    )
+                } else {
+                    Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        resp.get("code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("project_unavailable")
+                            .to_string(),
+                    ))
+                }
+            }
+        },
     )
-    .await?;
-    if resp.get("status").and_then(Value::as_str) == Some("ok") {
-        encode_result(
-            "listDir",
-            DirectoryListing {
-                next_cursor: None,
-                coverage: None,
-                entries: parse_sorted_entries(&resp["entries"]),
-                truncated: resp["truncated"].as_bool().unwrap_or(false),
-            },
-        )
-    } else {
-        Err(PortError::new(
-            PortErrorKind::Unavailable,
-            resp.get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("project_unavailable")
-                .to_string(),
-        ))
-    }
+    .await
 }
 
 pub(super) async fn handle_read_file(
@@ -1974,60 +2038,73 @@ pub(super) async fn handle_read_file(
             e.detail.unwrap_or_else(|| e.code.as_str().to_string()),
         )
     })?;
-    let target = resolve_file_target(runtime, effective_workspace, &p.session_id).await?;
-    if let Some(context) = target.v3.as_ref().filter(|ctx| ctx.files) {
-        return files::preview(runtime, &target, &p.session_id, &validated_path, context).await;
-    }
+    with_file_target_retry(
+        runtime,
+        effective_workspace,
+        &p.session_id,
+        true,
+        |target| {
+            let session_id = p.session_id.clone();
+            let validated_path = validated_path.clone();
+            async move {
+                if let Some(context) = target.v3.as_ref().filter(|ctx| ctx.files) {
+                    return files::preview(runtime, &target, &session_id, &validated_path, context)
+                        .await;
+                }
 
-    let mut rpc_params = target.mounts.request(&validated_path);
-    if let Some(obj) = rpc_params.as_object_mut() {
-        obj.insert("v".to_string(), json!(3));
-        obj.insert("sessionId".to_string(), json!(p.session_id));
-        obj.insert("ownerSessionId".to_string(), json!(target.owner_session_id));
-        obj.insert("maxBytes".to_string(), json!(READ_FILE_MAX_BYTES));
-    }
-    let resp = forward_file_rpc(runtime, &target, "file/preview", rpc_params).await?;
-    let status = resp.get("status").and_then(Value::as_str).unwrap_or("");
-    let resp_path = validated_path;
+                let mut rpc_params = target.mounts.request(&validated_path);
+                if let Some(obj) = rpc_params.as_object_mut() {
+                    obj.insert("v".to_string(), json!(3));
+                    obj.insert("sessionId".to_string(), json!(session_id));
+                    obj.insert("ownerSessionId".to_string(), json!(target.owner_session_id));
+                    obj.insert("maxBytes".to_string(), json!(READ_FILE_MAX_BYTES));
+                }
+                let resp = forward_file_rpc(runtime, &target, "file/preview", rpc_params).await?;
+                let status = resp.get("status").and_then(Value::as_str).unwrap_or("");
+                let resp_path = validated_path;
 
-    if status != "ok" {
-        return encode_result(
-            "readFile",
-            FileContent::Error {
-                path: resp_path,
-                code: resp["code"].as_str().unwrap_or("read_failed").to_string(),
-                message: resp["message"].as_str().map(ToOwned::to_owned),
-            },
-        );
-    }
+                if status != "ok" {
+                    return encode_result(
+                        "readFile",
+                        FileContent::Error {
+                            path: resp_path,
+                            code: resp["code"].as_str().unwrap_or("read_failed").to_string(),
+                            message: resp["message"].as_str().map(ToOwned::to_owned),
+                        },
+                    );
+                }
 
-    let bytes = resp["sizeBytes"].as_u64().unwrap_or(0) as usize;
-    let kind_str = resp.get("kind").and_then(Value::as_str).unwrap_or("text");
-    if kind_str == "binary" {
-        return encode_result(
-            "readFile",
-            FileContent::Ok {
-                path: resp_path,
-                kind: FileContentKind::Binary,
-                text: None,
-                base64: resp["content"]["data"].as_str().map(ToOwned::to_owned),
-                mime_type: resp["mimeType"].as_str().map(ToOwned::to_owned),
-                bytes,
-            },
-        );
-    }
-    let text = decode_encoded_text(&resp["content"])?;
-    encode_result(
-        "readFile",
-        FileContent::Ok {
-            path: resp_path,
-            kind: FileContentKind::Text,
-            text: Some(text),
-            base64: None,
-            mime_type: resp["mimeType"].as_str().map(ToOwned::to_owned),
-            bytes,
+                let bytes = resp["sizeBytes"].as_u64().unwrap_or(0) as usize;
+                let kind_str = resp.get("kind").and_then(Value::as_str).unwrap_or("text");
+                if kind_str == "binary" {
+                    return encode_result(
+                        "readFile",
+                        FileContent::Ok {
+                            path: resp_path,
+                            kind: FileContentKind::Binary,
+                            text: None,
+                            base64: resp["content"]["data"].as_str().map(ToOwned::to_owned),
+                            mime_type: resp["mimeType"].as_str().map(ToOwned::to_owned),
+                            bytes,
+                        },
+                    );
+                }
+                let text = decode_encoded_text(&resp["content"])?;
+                encode_result(
+                    "readFile",
+                    FileContent::Ok {
+                        path: resp_path,
+                        kind: FileContentKind::Text,
+                        text: Some(text),
+                        base64: None,
+                        mime_type: resp["mimeType"].as_str().map(ToOwned::to_owned),
+                        bytes,
+                    },
+                )
+            }
         },
     )
+    .await
 }
 
 pub(super) async fn handle_read_file_chunk(
@@ -2042,60 +2119,73 @@ pub(super) async fn handle_read_file_chunk(
             e.detail.unwrap_or_else(|| e.code.as_str().to_string()),
         )
     })?;
-    let target = resolve_file_target(runtime, effective_workspace, &p.session_id).await?;
-    if let Some(context) = target.v3.as_ref().filter(|ctx| ctx.files) {
-        return files::chunk(runtime, &target, &p, &validated_path, context).await;
-    }
-    if p.revision.as_deref().is_some_and(|v| v.starts_with("cc3.")) {
-        return Err(stale());
-    }
-
-    let file_dl = meta_protocol_capability(
+    with_file_target_retry(
         runtime,
-        &target.workspace_id,
-        &target.machine_id,
-        "fileDownload",
-    )
-    .await;
-    if file_dl == 0 && runtime.host_bridge_ref().remote_machine_rpc().is_none() {
-        return encode_result(
-            "readFileChunk",
-            FileChunk::Error {
-                path: validated_path,
-                code: "unsupported_protocol".to_string(),
-            },
-        );
-    }
+        effective_workspace,
+        &p.session_id,
+        p.revision.is_none(),
+        |target| {
+            let p = p.clone();
+            let validated_path = validated_path.clone();
+            async move {
+                if let Some(context) = target.v3.as_ref().filter(|ctx| ctx.files) {
+                    return files::chunk(runtime, &target, &p, &validated_path, context).await;
+                }
+                if p.revision.as_deref().is_some_and(|v| v.starts_with("cc3.")) {
+                    return Err(stale());
+                }
 
-    let mut rpc_params = target.mounts.request(&validated_path);
-    if let Some(obj) = rpc_params.as_object_mut() {
-        obj.insert("sessionId".to_string(), json!(p.session_id));
-        obj.insert("ownerSessionId".to_string(), json!(target.owner_session_id));
-        obj.insert("offset".to_string(), json!(p.offset));
-        if let Some(rev) = p.revision {
-            obj.insert("revision".to_string(), json!(rev));
-        }
-    }
-    let resp = forward_file_rpc(runtime, &target, "file/download-chunk", rpc_params).await?;
-    if resp.get("status").and_then(Value::as_str) != Some("ok") {
-        return encode_result(
-            "readFileChunk",
-            FileChunk::Error {
-                path: validated_path,
-                code: resp["code"].as_str().unwrap_or("read_failed").to_string(),
-            },
-        );
-    }
-    encode_result(
-        "readFileChunk",
-        FileChunk::Ok {
-            path: validated_path,
-            revision: resp["revision"].as_str().unwrap_or("").to_string(),
-            size_bytes: resp["sizeBytes"].as_u64().unwrap_or(0),
-            offset: resp["offset"].as_u64().unwrap_or(p.offset),
-            data: resp["data"].as_str().unwrap_or("").to_string(),
+                let file_dl = meta_protocol_capability(
+                    runtime,
+                    &target.workspace_id,
+                    &target.machine_id,
+                    "fileDownload",
+                )
+                .await;
+                if file_dl == 0 && runtime.host_bridge_ref().remote_machine_rpc().is_none() {
+                    return encode_result(
+                        "readFileChunk",
+                        FileChunk::Error {
+                            path: validated_path,
+                            code: "unsupported_protocol".to_string(),
+                        },
+                    );
+                }
+
+                let mut rpc_params = target.mounts.request(&validated_path);
+                if let Some(obj) = rpc_params.as_object_mut() {
+                    obj.insert("sessionId".to_string(), json!(p.session_id));
+                    obj.insert("ownerSessionId".to_string(), json!(target.owner_session_id));
+                    obj.insert("offset".to_string(), json!(p.offset));
+                    if let Some(rev) = p.revision {
+                        obj.insert("revision".to_string(), json!(rev));
+                    }
+                }
+                let resp =
+                    forward_file_rpc(runtime, &target, "file/download-chunk", rpc_params).await?;
+                if resp.get("status").and_then(Value::as_str) != Some("ok") {
+                    return encode_result(
+                        "readFileChunk",
+                        FileChunk::Error {
+                            path: validated_path,
+                            code: resp["code"].as_str().unwrap_or("read_failed").to_string(),
+                        },
+                    );
+                }
+                encode_result(
+                    "readFileChunk",
+                    FileChunk::Ok {
+                        path: validated_path,
+                        revision: resp["revision"].as_str().unwrap_or("").to_string(),
+                        size_bytes: resp["sizeBytes"].as_u64().unwrap_or(0),
+                        offset: resp["offset"].as_u64().unwrap_or(p.offset),
+                        data: resp["data"].as_str().unwrap_or("").to_string(),
+                    },
+                )
+            }
         },
     )
+    .await
 }
 
 pub(super) async fn handle_file_diff(
@@ -2110,37 +2200,49 @@ pub(super) async fn handle_file_diff(
             e.detail.unwrap_or_else(|| e.code.as_str().to_string()),
         )
     })?;
-    let target = resolve_file_target(runtime, effective_workspace, &p.session_id).await?;
-    let diff = MobileDiff {
+    with_file_target_retry(
         runtime,
-        target: &target,
-        session_id: &p.session_id,
-        path: Some(&validated_path),
-        scope: p.scope,
-        turn_id: None,
-        cursor: p.cursor.as_deref(),
-        limit: 1,
-    };
-    if let Some(page) = diff.page().await? {
-        return Ok(page);
-    }
+        effective_workspace,
+        &p.session_id,
+        p.cursor.is_none(),
+        |target| {
+            let p = p.clone();
+            let validated_path = validated_path.clone();
+            async move {
+                let diff = MobileDiff {
+                    runtime,
+                    target: &target,
+                    session_id: &p.session_id,
+                    path: Some(&validated_path),
+                    scope: p.scope,
+                    turn_id: None,
+                    cursor: p.cursor.as_deref(),
+                    limit: 1,
+                };
+                if let Some(page) = diff.page().await? {
+                    return Ok(page);
+                }
 
-    let mut rpc_params = target.mounts.request(&validated_path);
-    if let Some(obj) = rpc_params.as_object_mut() {
-        obj.insert("sessionId".to_string(), json!(p.session_id));
-        obj.insert("ownerSessionId".to_string(), json!(target.owner_session_id));
-        if let Some(scope) = p.scope {
-            obj.insert("scope".to_string(), json!(scope));
-        }
-    }
-    let resp = forward_file_rpc(
-        runtime,
-        &target,
-        "code-collab/open-current-diff",
-        rpc_params,
+                let mut rpc_params = target.mounts.request(&validated_path);
+                if let Some(obj) = rpc_params.as_object_mut() {
+                    obj.insert("sessionId".to_string(), json!(p.session_id));
+                    obj.insert("ownerSessionId".to_string(), json!(target.owner_session_id));
+                    if let Some(scope) = p.scope {
+                        obj.insert("scope".to_string(), json!(scope));
+                    }
+                }
+                let resp = forward_file_rpc(
+                    runtime,
+                    &target,
+                    "code-collab/open-current-diff",
+                    rpc_params,
+                )
+                .await?;
+                to_diff_result(&resp, DiffBase::Current, &validated_path)
+            }
+        },
     )
-    .await?;
-    to_diff_result(&resp, DiffBase::Current, &validated_path)
+    .await
 }
 
 pub(super) async fn handle_turn_diff(
@@ -2155,29 +2257,43 @@ pub(super) async fn handle_turn_diff(
             e.detail.unwrap_or_else(|| e.code.as_str().to_string()),
         )
     })?;
-    let target = resolve_file_target(runtime, effective_workspace, &p.session_id).await?;
-    let diff = MobileDiff {
+    with_file_target_retry(
         runtime,
-        target: &target,
-        session_id: &p.session_id,
-        path: Some(&validated_path),
-        scope: None,
-        turn_id: Some(&p.entry_id),
-        cursor: p.cursor.as_deref(),
-        limit: 1,
-    };
-    if let Some(page) = diff.page().await? {
-        return Ok(page);
-    }
+        effective_workspace,
+        &p.session_id,
+        p.cursor.is_none(),
+        |target| {
+            let p = p.clone();
+            let validated_path = validated_path.clone();
+            async move {
+                let diff = MobileDiff {
+                    runtime,
+                    target: &target,
+                    session_id: &p.session_id,
+                    path: Some(&validated_path),
+                    scope: None,
+                    turn_id: Some(&p.entry_id),
+                    cursor: p.cursor.as_deref(),
+                    limit: 1,
+                };
+                if let Some(page) = diff.page().await? {
+                    return Ok(page);
+                }
 
-    let mut rpc_params = target.mounts.request(&validated_path);
-    if let Some(obj) = rpc_params.as_object_mut() {
-        obj.insert("sessionId".to_string(), json!(p.session_id));
-        obj.insert("turnId".to_string(), json!(p.entry_id));
-        obj.insert("ownerSessionId".to_string(), json!(target.owner_session_id));
-    }
-    let resp = forward_file_rpc(runtime, &target, "code-collab/open-turn-diff", rpc_params).await?;
-    to_diff_result(&resp, DiffBase::Turn, &validated_path)
+                let mut rpc_params = target.mounts.request(&validated_path);
+                if let Some(obj) = rpc_params.as_object_mut() {
+                    obj.insert("sessionId".to_string(), json!(p.session_id));
+                    obj.insert("turnId".to_string(), json!(p.entry_id));
+                    obj.insert("ownerSessionId".to_string(), json!(target.owner_session_id));
+                }
+                let resp =
+                    forward_file_rpc(runtime, &target, "code-collab/open-turn-diff", rpc_params)
+                        .await?;
+                to_diff_result(&resp, DiffBase::Turn, &validated_path)
+            }
+        },
+    )
+    .await
 }
 
 fn to_diff_result(resp: &Value, base: DiffBase, fallback_path: &str) -> PortResult<Value> {
@@ -2214,86 +2330,101 @@ pub(super) async fn handle_workspace_changes(
     params: Value,
 ) -> PortResult<Value> {
     let p: WorkspaceChangesParams = decode_params("workspaceChanges", params)?;
-    let target = resolve_file_target(runtime, effective_workspace, &p.session_id).await?;
-    let diff = MobileDiff {
+    let limit = paging::page_limit(p.limit)?;
+    with_file_target_retry(
         runtime,
-        target: &target,
-        session_id: &p.session_id,
-        path: None,
-        scope: p.scope,
-        turn_id: None,
-        cursor: p.cursor.as_deref(),
-        limit: paging::page_limit(p.limit)?,
-    };
-    if let Some(page) = diff.page().await? {
-        return Ok(page);
-    }
+        effective_workspace,
+        &p.session_id,
+        p.cursor.is_none(),
+        |target| {
+            let p = p.clone();
+            async move {
+                let diff = MobileDiff {
+                    runtime,
+                    target: &target,
+                    session_id: &p.session_id,
+                    path: None,
+                    scope: p.scope,
+                    turn_id: None,
+                    cursor: p.cursor.as_deref(),
+                    limit,
+                };
+                if let Some(page) = diff.page().await? {
+                    return Ok(page);
+                }
 
-    let mut rpc_params = json!({
-        "sessionId": p.session_id,
-        "ownerSessionId": target.owner_session_id,
-    });
-    if let Some(scope) = p.scope
-        && let Some(obj) = rpc_params.as_object_mut()
-    {
-        obj.insert("scope".to_string(), json!(scope));
-    }
-    let resp = forward_file_rpc(
-        runtime,
-        &target,
-        "code-collab/open-all-changes-diff",
-        rpc_params,
-    )
-    .await?;
-    if resp.get("status").and_then(Value::as_str) != Some("ok") {
-        return encode_result(
-            "workspaceChanges",
-            WorkspaceChanges::Unavailable {
-                reason: resp["reason"].as_str().unwrap_or("unavailable").to_string(),
-                message: resp["message"].as_str().map(ToOwned::to_owned),
-            },
-        );
-    }
-    let base = resp["base"].as_str().unwrap_or("HEAD").to_string();
-    let mut files: Vec<WorkspaceChangesFileItem> = resp["entries"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter(|e| e.get("status").and_then(Value::as_str) != Some("unavailable"))
-                .filter_map(|e| {
-                    let raw = manifest::display_path(e.get("path")?.as_str()?)?;
-                    let path = target.mounts.display(&raw);
-                    let kind = if e.get("status").and_then(Value::as_str) == Some("ok") {
-                        if e["oldSnapshot"]["kind"].as_str() == Some("missing") {
-                            Some(WorkspaceChangesFileKind::Added)
-                        } else if e["newSnapshot"]["kind"].as_str() == Some("missing") {
-                            Some(WorkspaceChangesFileKind::Deleted)
-                        } else {
-                            Some(WorkspaceChangesFileKind::Modified)
-                        }
-                    } else {
-                        None
-                    };
-                    Some(WorkspaceChangesFileItem {
-                        path,
-                        add: e.get("add").and_then(Value::as_u64),
-                        del: e.get("del").and_then(Value::as_u64),
-                        kind,
+                let mut rpc_params = json!({
+                    "sessionId": p.session_id,
+                    "ownerSessionId": target.owner_session_id,
+                });
+                if let Some(scope) = p.scope
+                    && let Some(obj) = rpc_params.as_object_mut()
+                {
+                    obj.insert("scope".to_string(), json!(scope));
+                }
+                let resp = forward_file_rpc(
+                    runtime,
+                    &target,
+                    "code-collab/open-all-changes-diff",
+                    rpc_params,
+                )
+                .await?;
+                if resp.get("status").and_then(Value::as_str) != Some("ok") {
+                    return encode_result(
+                        "workspaceChanges",
+                        WorkspaceChanges::Unavailable {
+                            reason: resp["reason"].as_str().unwrap_or("unavailable").to_string(),
+                            message: resp["message"].as_str().map(ToOwned::to_owned),
+                        },
+                    );
+                }
+                let base = resp["base"].as_str().unwrap_or("HEAD").to_string();
+                let mut files: Vec<WorkspaceChangesFileItem> = resp["entries"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|e| {
+                                e.get("status").and_then(Value::as_str) != Some("unavailable")
+                            })
+                            .filter_map(|e| {
+                                let raw = manifest::display_path(e.get("path")?.as_str()?)?;
+                                let path = target.mounts.display(&raw);
+                                let kind = if e.get("status").and_then(Value::as_str) == Some("ok")
+                                {
+                                    if e["oldSnapshot"]["kind"].as_str() == Some("missing") {
+                                        Some(WorkspaceChangesFileKind::Added)
+                                    } else if e["newSnapshot"]["kind"].as_str() == Some("missing") {
+                                        Some(WorkspaceChangesFileKind::Deleted)
+                                    } else {
+                                        Some(WorkspaceChangesFileKind::Modified)
+                                    }
+                                } else {
+                                    None
+                                };
+                                Some(WorkspaceChangesFileItem {
+                                    path,
+                                    add: e.get("add").and_then(Value::as_u64),
+                                    del: e.get("del").and_then(Value::as_u64),
+                                    kind,
+                                })
+                            })
+                            .collect()
                     })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    encode_result(
-        "workspaceChanges",
-        WorkspaceChanges::Ok {
-            base,
-            files,
-            next_cursor: None,
-            coverage: None,
+                    .unwrap_or_default();
+                files.sort_by(|a, b| a.path.cmp(&b.path));
+                encode_result(
+                    "workspaceChanges",
+                    WorkspaceChanges::Ok {
+                        base,
+                        files,
+                        next_cursor: None,
+                        coverage: None,
+                    },
+                )
+            }
         },
     )
+    .await
 }
 
 /// Expands composer references before a user turn is written, as the WebView
@@ -2323,11 +2454,20 @@ pub(super) async fn expand_turn_references(
     } else {
         Vec::new()
     };
-    let snap = if tokens.iter().any(|t| t.2.starts_with('@')) {
-        let (_ws, _ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
-        Some(coord.ensure_snapshot(!runtime.read_only_offline()).await?)
+    let (snap, mut role_pull_error) = if tokens.iter().any(|t| t.2.starts_with('@')) {
+        let (ws, ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
+        let mut snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
+        let pull_error = if tokens.iter().any(|t| t.2.starts_with("@role:")) {
+            let ws_sync = sync_workspace_flock_rows(runtime, &ws, &ns, &coord, false).await?;
+            snap.workspace_rows = ws_sync.rows;
+            snap.workspace_synced = ws_sync.synced;
+            ws_sync.pull_error
+        } else {
+            None
+        };
+        (Some(snap), pull_error)
     } else {
-        None
+        (None, None)
     };
     let skills = match machine_id.filter(|_| tokens.iter().any(|t| t.2.starts_with('$'))) {
         Some(mid) => match super::require_user_id(runtime, None).await {
@@ -2399,24 +2539,29 @@ pub(super) async fn expand_turn_references(
                 Some((id, m)) => (id, Some(m)),
                 None => (target, None),
             };
-            let name = snap
-                .as_ref()
-                .and_then(|snap| {
-                    snap.workspace_rows.iter().find_map(|row| {
-                        (row.key.len() == 2
-                            && row.key[0].as_str() == Some("agentRole")
-                            && row.key[1].as_str() == Some(id))
-                        .then(|| {
-                            row.value
-                                .as_ref()?
-                                .get("name")?
-                                .as_str()
-                                .map(ToOwned::to_owned)
-                        })
-                        .flatten()
+            let name = match snap.as_ref().and_then(|snap| {
+                snap.workspace_rows.iter().find_map(|row| {
+                    (row.key.len() == 2
+                        && row.key[0].as_str() == Some("agentRole")
+                        && row.key[1].as_str() == Some(id))
+                    .then(|| {
+                        row.value
+                            .as_ref()?
+                            .get("name")?
+                            .as_str()
+                            .map(ToOwned::to_owned)
                     })
+                    .flatten()
                 })
-                .ok_or_else(|| unavailable("role_unavailable"))?;
+            }) {
+                Some(name) => name,
+                None => {
+                    if let Some(err) = role_pull_error.take() {
+                        return Err(err);
+                    }
+                    return Err(unavailable("role_unavailable"));
+                }
+            };
             match machine {
                 Some(m) => {
                     format!("[Agent Role: {name} (agentRoleId: {id}, agentRoleMachineId: {m})]")
@@ -2601,6 +2746,66 @@ fn skill_prompt(item: &SkillMention) -> String {
     format!("use /{} [Skill Path]({destination})", item.token)
 }
 
+pub(super) struct WorkspaceFlockSync {
+    pub(super) rows: Vec<FlockRow>,
+    pub(super) synced: bool,
+    pub(super) pull_error: Option<PortError>,
+}
+
+/// Pulls `{ws}:wf:workspace` when online (outside `publish_gate`), then rescans local SQLite
+/// into the catalog coordinator so MCP defaults and Roles never rely on a stale snapshot cache.
+///
+/// When `strict` is `false` and the initial catalog pull has already completed, transient
+/// `Unavailable` / `Timeout` pull failures fall back to local rows while returning `pull_error`
+/// so callers fail closed only for ids/Roles missing locally. `Forbidden` and E2EE custody errors
+/// always fail closed immediately.
+pub(super) async fn sync_workspace_flock_rows(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    ns: &Namespace,
+    coord: &Arc<WorkspaceCatalogCoordinator>,
+    strict: bool,
+) -> PortResult<WorkspaceFlockSync> {
+    let mut pull_error = None;
+    if !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
+        let wf_id = workspace_flock_id(ws);
+        let encrypted = matches!(
+            runtime.e2ee_engine().workspace_security_mode(ws),
+            WorkspaceSecurityMode::Encrypted { .. }
+        );
+        if let Err(err) = super::roost_ops::pull_room_strict_bounded(
+            runtime,
+            ns,
+            ws,
+            &SessionId("workspace-flock".to_string()),
+            RoomKey::flock(wf_id),
+            encrypted,
+            super::roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
+            "workspace_flock_sync_timeout",
+        )
+        .await
+        {
+            if !strict
+                && coord.has_remote_pulled()
+                && matches!(
+                    err.kind,
+                    PortErrorKind::Unavailable | PortErrorKind::Timeout
+                )
+            {
+                pull_error = Some(err);
+            } else {
+                return Err(err);
+            }
+        }
+    }
+    let (rows, synced) = coord.refresh_workspace_rows_local().await?;
+    Ok(WorkspaceFlockSync {
+        rows,
+        synced,
+        pull_error,
+    })
+}
+
 /// `sessionMcpSelection` in `runtime/mcp.ts`: an explicit list wins; otherwise the
 /// session's previous selection, the project's default, then servers enabled by
 /// default. A session that already ran a user turn without a selection keeps none (`REQ-CONS-01`).
@@ -2646,10 +2851,9 @@ pub(super) async fn session_mcp_selection(
             }
         }
     };
-    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
-    let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
-    let catalog =
-        lody_mobile_projection::build_mcp_catalog(&snap.workspace_rows, snap.workspace_synced);
+    let (ws, ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
+    let mut ws_sync = sync_workspace_flock_rows(runtime, &ws, &ns, &coord, false).await?;
+    let catalog = lody_mobile_projection::build_mcp_catalog(&ws_sync.rows, ws_sync.synced);
     let project = session_meta.get("project").cloned().unwrap_or(Value::Null);
     let project_key = match project["kind"].as_str() {
         Some("github") => Some(format!(
@@ -2683,6 +2887,9 @@ pub(super) async fn session_mcp_selection(
     let mut ids: Vec<String> = Vec::new();
     for id in selected {
         let Some(server) = catalog.servers.iter().find(|s| s.id == id) else {
+            if let Some(err) = ws_sync.pull_error.take() {
+                return Err(err);
+            }
             continue;
         };
         if server.connection_summary.is_none() {

@@ -5,6 +5,7 @@ import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 
 import { AcpBottomBarModeSelector } from '../src/components/shared/acp-inline-selector-group';
+import { BranchSelector, ModeSelector } from '../src/components/chat/chat-landing-selectors';
 import type {
   AcpConfigOptionSelector,
   AcpConfigOptionValue,
@@ -150,5 +151,88 @@ describe('AcpBottomBarModeSelector UI', () => {
     // The selector is icon-only; the selected mode is named in its label.
     expect(permissionButton?.getAttribute('aria-label')).toBe('Permission Mode: Ask Every Time');
     expect(container?.textContent).not.toContain('Agent');
+  });
+
+  it('includes the active mode display name in ModeSelector triggerTitle without duplicating colons', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const options = [
+      { value: 'plan', label: 'Plan' },
+      { value: 'accept-edits', label: 'Accept edits' },
+    ];
+
+    flushSync(() => {
+      root?.render(
+        createElement(ModeSelector, {
+          value: 'plan',
+          onChange: vi.fn(),
+          options,
+          tone: 'light',
+        })
+      );
+    });
+    const selectedBtn = container.querySelector('button');
+    expect(selectedBtn?.getAttribute('title')).toBe('Mode: Plan');
+    expect(selectedBtn?.getAttribute('aria-label')).toBe('Mode: Plan');
+
+    flushSync(() => {
+      root?.render(
+        createElement(ModeSelector, {
+          value: null,
+          onChange: vi.fn(),
+          options,
+          tone: 'light',
+        })
+      );
+    });
+    const unselectedBtn = container.querySelector('button');
+    expect(unselectedBtn?.getAttribute('title')).toBe('Mode');
+    expect(unselectedBtn?.getAttribute('aria-label')).toBe('Mode');
+  });
+
+  it('keeps displaying valueLabel on BranchSelector when search empties options', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    flushSync(() => {
+      root?.render(
+        createElement(BranchSelector, {
+          value: 'lody:branch:local:main',
+          valueLabel: 'main (Local)',
+          onChange: vi.fn(),
+          options: [],
+          remoteSearchable: true,
+        })
+      );
+    });
+    expect(container.querySelector('button')?.textContent).toBe('main (Local)');
+
+    flushSync(() => {
+      root?.render(
+        createElement(BranchSelector, {
+          value: 'lody:branch:local:literal-name',
+          onChange: vi.fn(),
+          options: [],
+          remoteSearchable: true,
+        })
+      );
+    });
+    expect(container.querySelector('button')?.textContent).toBe('lody:branch:local:literal-name');
+
+    flushSync(() => {
+      root?.render(
+        createElement(BranchSelector, {
+          value: 'lody:branch:local:main',
+          valueLabel: 'main (Local)',
+          onChange: vi.fn(),
+          options: [{ value: 'lody:branch:local:main', label: 'main (option)' }],
+          remoteSearchable: true,
+        })
+      );
+    });
+    expect(container.querySelector('button')?.textContent).toBe('main (option)');
   });
 });

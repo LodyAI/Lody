@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, createElement, useEffect } from 'react';
+import { QueryClientProvider } from '@tanstack/react-query';
 import { createStore, Provider, useStore } from 'jotai';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,8 +20,15 @@ import {
 import { userAtom } from '../src/atoms';
 import { runtimeAtom } from '../src/atoms/runtime';
 import { setWorkspaceContextAtom } from '../src/atoms/workspace-context';
+import {
+  LOCAL_PLATFORM_CAPABILITIES,
+  createStaticStore,
+  type PlatformProvider,
+} from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
 import { resolveGitHubPrFallbackMachineId } from '../src/hooks/use-machine-github-pr-fallback';
 import { clearPublicGitHubRepoProbeCacheForTest } from '../src/hooks/use-github-pr-identity';
+import { createTestQueryClient } from '../src/lib/query-client';
 
 const githubMocks = vi.hoisted(() => ({
   githubBranchExists: vi.fn(),
@@ -43,6 +51,7 @@ const githubMocks = vi.hoisted(() => ({
 }));
 
 const cacheMocks = vi.hoisted(() => ({
+  peekPrCacheEntry: vi.fn(() => null),
   readPrCacheEntry: vi.fn(),
   writePrCacheEntry: vi.fn(),
 }));
@@ -106,6 +115,7 @@ const githubTokenMockModule = vi.hoisted(() => ({
       'code' in error &&
       (error as { code?: unknown }).code === 'unauthorized'
     ),
+  subscribeGitHubWorkspaceInvalidation: vi.fn(() => () => {}),
 }));
 
 vi.mock('@/lib/github-token', () => githubTokenMockModule);
@@ -122,6 +132,7 @@ const prCacheMockModule = vi.hoisted(() => ({
   },
   getPrCacheKey: (workspaceId: string, repoFullName: string, prNumber: number) =>
     `${workspaceId}:${repoFullName.toLowerCase()}:#${prNumber}`,
+  peekPrCacheEntry: cacheMocks.peekPrCacheEntry,
   readPrCacheEntry: cacheMocks.readPrCacheEntry,
   writePrCacheEntry: cacheMocks.writePrCacheEntry,
 }));
@@ -167,6 +178,7 @@ const { clearPublicPrMemoryCacheForTest, getAuthRecoveryBackoffMs, useGitHubPrDe
   await import('../src/hooks/use-github-pr-details');
 const { reconstructTextPairFromUnifiedPatch, useGitHubPrDiff } =
   await import('../src/hooks/use-github-pr-diff');
+const { usePrDiffController } = await import('../src/hooks/use-pr-diff-controller');
 const { TestCloudPlatformProvider, TestOrdinaryWorkspaceProvider } =
   await import('./test-platform');
 
@@ -315,6 +327,7 @@ describe('useGitHubPrDetails target isolation', () => {
     identityMocks.repair.mockClear();
     currentResult = null;
     convexAuthMock.state = { isAuthenticated: true, isLoading: false };
+    cacheMocks.peekPrCacheEntry.mockReturnValue(null);
     cacheMocks.readPrCacheEntry.mockImplementation(
       async (workspaceId: string, repoFullName: string, prNumber: number) => ({
         workspaceId,
@@ -1349,6 +1362,8 @@ describe('useGitHubPrDetails target isolation', () => {
       }
       expect(latest?.state).toBe('error');
       expect(latest?.error).toBeInstanceOf(Error);
+      // E2EE workspaces must never leak private repo names to unauthenticated api.github.com.
+      expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
     }
@@ -1616,5 +1631,558 @@ describe('useGitHubPrDetails target isolation', () => {
         encryptedSharedMachineIds: new Set([remoteSharedId]),
       })
     ).toBe(remoteOwnedId);
+  });
+
+  it('loads PR details via local machine gh in local-only builds without cloud queries or public GitHub probes, and settles to error when gh is unavailable', async () => {
+    clearPublicGitHubRepoProbeCacheForTest();
+    clearPublicPrMemoryCacheForTest();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 404 }));
+
+    const localPlatform: PlatformProvider = {
+      kind: 'local',
+      identity: {
+        session: createStaticStore({ status: 'unauthenticated' }),
+        signOut: async () => {},
+      },
+      workspaces: {
+        state: createStaticStore({
+          status: 'ready',
+          workspaces: [],
+          activeWorkspaceId: null,
+        }),
+        setActive: async () => {},
+      },
+      capabilities: LOCAL_PLATFORM_CAPABILITIES,
+      cloudApi: null,
+      sync: { mode: 'local' },
+    };
+
+    const machineId = 'machine-local-only' as MachineId;
+    const requestMachineGitHostControl = vi.fn(async () => ({
+      type: 'machine/git-host-control' as const,
+      ok: true as const,
+      mrDetails: {
+        pullRequest: createPullRequest(901, { title: 'Local-only desktop PR via gh' }),
+        reviewThreads: [],
+        reviews: [],
+        issueComments: [],
+        checkRuns: EMPTY_CHECK_RUNS,
+      },
+    }));
+
+    const store = createStore();
+    store.set(setWorkspaceContextAtom, {
+      workspaceId: 'lw_local_only' as never,
+      slug: 'local',
+    });
+    store.set(runtimeAtom, {
+      workspaceId: 'lw_local_only',
+      workspaceSlug: 'local',
+      requestMachineGitHostControl,
+    } as never);
+
+    let latest: UseGitHubPrDetailsResult | null = null;
+    function LocalProbe({ fallback }: { fallback: MachineId | null }) {
+      const value = useGitHubPrDetails({
+        workspaceId: 'lw_local_only',
+        repoFullName: 'corp/local-private',
+        prNumber: 901,
+        fallbackMachineId: fallback,
+      });
+      useEffect(() => {
+        latest = value;
+      }, [value]);
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    try {
+      await act(async () => {
+        root?.render(
+          createElement(
+            PlatformContext.Provider,
+            { value: localPlatform },
+            createElement(Provider, { store }, createElement(LocalProbe, { fallback: machineId }))
+          )
+        );
+      });
+      for (let i = 0; i < 30 && latest?.state !== 'ready'; i++) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+
+      expect(latest?.state).toBe('ready');
+      expect(latest?.readSource).toBe('machine-gh');
+      expect(latest?.data?.pullRequest.title).toBe('Local-only desktop PR via gh');
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Without a local gh fallback machine, local-only builds must settle cleanly to error instead of hanging.
+      await act(async () => {
+        root?.render(
+          createElement(
+            PlatformContext.Provider,
+            { value: localPlatform },
+            createElement(Provider, { store }, createElement(LocalProbe, { fallback: null }))
+          )
+        );
+      });
+      for (let i = 0; i < 20 && latest?.state !== 'error'; i++) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+
+      expect(latest?.state).toBe('error');
+      expect(latest?.error?.message).toContain('GitHub CLI (gh)');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('hydrates hosted PR details synchronously from peekPrCacheEntry and caches machine-gh details across remounts on QueryClient', async () => {
+    const cachedEntry = {
+      workspaceId: 'workspace-1',
+      repoFullName: 'loro-dev/lody',
+      prNumber: 777,
+      payload: {
+        pullRequest: createPullRequest(777, { title: 'Sync cached PR' }),
+        reviewThreads: [],
+        reviews: [],
+        issueComments: [],
+        checkRuns: EMPTY_CHECK_RUNS,
+        checksPermissionError: false,
+      },
+      versions: {
+        prDetailsFetchedAt: Date.now(),
+        reviewCommentsFetchedAt: Date.now(),
+        reviewsFetchedAt: Date.now(),
+        issueCommentsFetchedAt: Date.now(),
+        checkRunsFetchedAt: Date.now(),
+      },
+      lastWriteAt: Date.now(),
+    };
+    cacheMocks.peekPrCacheEntry.mockReturnValue(cachedEntry);
+    const pendingDetails = createDeferred<GitHubPullRequestDetails>();
+    githubMocks.githubFetchPullRequestDetails.mockReturnValueOnce(pendingDetails.promise);
+
+    const frame0Snapshots: Array<{ state: string; title: string | undefined }> = [];
+    function Frame0Probe() {
+      const value = useGitHubPrDetails({
+        workspaceId: 'workspace-1',
+        repoFullName: 'loro-dev/lody',
+        prNumber: 777,
+      });
+      if (frame0Snapshots.length === 0) {
+        frame0Snapshots.push({ state: value.state, title: value.data?.pullRequest.title });
+      }
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          TestCloudPlatformProvider,
+          null,
+          createElement(
+            TestOrdinaryWorkspaceProvider,
+            { workspaceId: 'workspace-1' },
+            createElement(Frame0Probe)
+          )
+        )
+      );
+    });
+    expect(frame0Snapshots[0]).toEqual({ state: 'ready', title: 'Sync cached PR' });
+    await act(async () => {
+      pendingDetails.resolve(createPullRequest(777, { title: 'Sync cached PR' }));
+    });
+    await act(async () => {
+      root?.unmount();
+    });
+
+    // Machine-gh fallback via TanStack QueryClient: remount within 30s renders on Frame 0 with 0 redundant RPC.
+    cacheMocks.peekPrCacheEntry.mockReturnValue(null);
+    identityMocks.versions = null;
+    const unlinkedError = Object.assign(new Error('Repository is not linked to this workspace'), {
+      code: 'repo_not_linked',
+    });
+    githubTokenMockModule.withGitHubTokenRetry.mockRejectedValue(unlinkedError);
+    const machineId = 'machine-cache-1' as MachineId;
+    const requestMachineGitHostControl = vi.fn(async () => ({
+      type: 'machine/git-host-control' as const,
+      ok: true as const,
+      mrDetails: {
+        pullRequest: createPullRequest(888, { title: 'Cached machine gh PR' }),
+        reviewThreads: [],
+        reviews: [],
+        issueComments: [],
+        checkRuns: EMPTY_CHECK_RUNS,
+      },
+    }));
+    const store = createStore();
+    store.set(userAtom, { id: 'user-1' } as never);
+    store.set(setWorkspaceContextAtom, {
+      workspaceId: 'workspace-1' as never,
+      slug: 'workspace-1',
+    });
+    store.set(workspaceContentModeAtom, {
+      accountId: 'user-1',
+      workspaceId: 'workspace-1',
+      workspaceSlug: 'workspace-1',
+      descriptor: { workspaceId: 'workspace-1', contentMode: 'plaintext', contentModeVersion: 1 },
+    });
+    store.set(runtimeAtom, {
+      workspaceId: 'workspace-1',
+      workspaceSlug: 'workspace-1',
+      requestMachineGitHostControl,
+    } as never);
+    const queryClient = createTestQueryClient();
+    const mountSnapshots: Array<{ state: string; title: string | undefined }> = [];
+    let latestMachineResult: UseGitHubPrDetailsResult | null = null;
+    function MachineProbe() {
+      const value = useGitHubPrDetails({
+        workspaceId: 'workspace-1',
+        repoFullName: 'private-org/Repo',
+        prNumber: 888,
+        fallbackMachineId: machineId,
+      });
+      latestMachineResult = value;
+      if (mountSnapshots.length === 0) {
+        mountSnapshots.push({ state: value.state, title: value.data?.pullRequest.title });
+      }
+      return null;
+    }
+
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(
+            TestCloudPlatformProvider,
+            null,
+            createElement(Provider, { store }, createElement(MachineProbe))
+          )
+        )
+      );
+    });
+    for (let i = 0; i < 20 && latestMachineResult?.state !== 'ready'; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(latestMachineResult?.state).toBe('ready');
+    expect(requestMachineGitHostControl).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root?.unmount();
+    });
+    mountSnapshots.length = 0;
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(
+            TestCloudPlatformProvider,
+            null,
+            createElement(Provider, { store }, createElement(MachineProbe))
+          )
+        )
+      );
+    });
+    expect(mountSnapshots[0]).toEqual({ state: 'ready', title: 'Cached machine gh PR' });
+    expect(requestMachineGitHostControl).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not cache transient machine-gh RPC failures for 30s and retries on remount', async () => {
+    cacheMocks.peekPrCacheEntry.mockReturnValue(null);
+    identityMocks.versions = null;
+    const machineId = 'machine-transient-err' as MachineId;
+    const requestMachineGitHostControl = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('RPC timed out'))
+      .mockResolvedValueOnce({
+        type: 'machine/git-host-control' as const,
+        ok: true as const,
+        mrDetails: {
+          pullRequest: createPullRequest(889, { title: 'Recovered machine gh PR' }),
+          reviewThreads: [],
+          reviews: [],
+          issueComments: [],
+          checkRuns: EMPTY_CHECK_RUNS,
+        },
+      });
+
+    const localPlatform: PlatformProvider = {
+      kind: 'local',
+      identity: {
+        session: createStaticStore({ status: 'unauthenticated', user: null }),
+        signOut: async () => {},
+      },
+      workspaces: {
+        state: createStaticStore({
+          status: 'ready',
+          workspaces: [],
+          activeWorkspaceId: null,
+        }),
+        setActive: async () => {},
+      },
+      capabilities: LOCAL_PLATFORM_CAPABILITIES,
+      cloudApi: null,
+      sync: { mode: 'local' },
+    };
+
+    const store = createStore();
+    store.set(setWorkspaceContextAtom, {
+      workspaceId: 'lw_transient' as never,
+      slug: 'local',
+    });
+    store.set(runtimeAtom, {
+      workspaceId: 'lw_transient',
+      workspaceSlug: 'local',
+      requestMachineGitHostControl,
+    } as never);
+    const queryClient = createTestQueryClient();
+
+    let latestResult: UseGitHubPrDetailsResult | null = null;
+    function TransientProbe() {
+      const value = useGitHubPrDetails({
+        workspaceId: 'lw_transient',
+        repoFullName: 'private-org/TransientRepo',
+        prNumber: 889,
+        fallbackMachineId: machineId,
+      });
+      latestResult = value;
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(
+            PlatformContext.Provider,
+            { value: localPlatform },
+            createElement(Provider, { store }, createElement(TransientProbe))
+          )
+        )
+      );
+    });
+    for (let i = 0; i < 20 && latestResult?.state !== 'error'; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(latestResult?.state).toBe('error');
+    expect(requestMachineGitHostControl).toHaveBeenCalledTimes(1);
+    expect(
+      queryClient.getQueryData([
+        'machine-rpc',
+        'lw_transient',
+        machineId,
+        'github-pr-details',
+        'private-org',
+        'transientrepo',
+        889,
+      ])
+    ).toBeUndefined();
+
+    // Remounting immediately on the same QueryClient retries instead of serving a cached unavailable state.
+    await act(async () => {
+      root?.unmount();
+    });
+    latestResult = null;
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(
+            PlatformContext.Provider,
+            { value: localPlatform },
+            createElement(Provider, { store }, createElement(TransientProbe))
+          )
+        )
+      );
+    });
+    for (let i = 0; i < 20 && latestResult?.state !== 'ready'; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(latestResult?.state).toBe('ready');
+    expect(latestResult?.readSource).toBe('machine-gh');
+    expect(latestResult?.data?.pullRequest.title).toBe('Recovered machine gh PR');
+    expect(requestMachineGitHostControl).toHaveBeenCalledTimes(2);
+  });
+
+  it('caches PR diff changes and immutable file contents on QueryClient without cold-error retry loops or cross-workspace leaks', async () => {
+    const queryClient = createTestQueryClient();
+    const invalidationListeners = new Set<(workspaceId: string) => void>();
+    githubTokenMockModule.subscribeGitHubWorkspaceInvalidation.mockImplementation(
+      (listener: (workspaceId: string) => void) => {
+        invalidationListeners.add(listener);
+        return () => invalidationListeners.delete(listener);
+      }
+    );
+
+    const file = {
+      path: 'src/app.ts',
+      previousPath: null,
+      status: 'modified' as const,
+      additions: 2,
+      deletions: 1,
+      changes: 3,
+      sha: 'file-sha',
+      blobUrl: null,
+      rawUrl: null,
+      patch: null,
+    };
+    const loadChanges = vi.fn(async () => ({
+      commits: [],
+      files: [file],
+      mergeBaseSha: 'base-sha',
+    }));
+    const loadFileContent = vi.fn(async () => ({
+      status: 'ready' as const,
+      oldText: 'old',
+      newText: 'new',
+    }));
+
+    let latest: ReturnType<typeof usePrDiffController> | null = null;
+    const firstMountStates: string[] = [];
+    function DiffProbe({
+      workspaceId,
+      userId,
+      changesFn = loadChanges,
+    }: {
+      workspaceId: string;
+      userId: string;
+      changesFn?: typeof loadChanges;
+    }) {
+      const value = usePrDiffController({
+        enabled: true,
+        requestKey: 'repo#42',
+        workspaceId,
+        userId,
+        baseRef: 'main',
+        baseSha: 'base-sha',
+        headSha: 'head-sha',
+        selection: { type: 'all' },
+        loadChanges: changesFn,
+        loadFileContent,
+      });
+      if (firstMountStates.length === 0) firstMountStates.push(value.state);
+      latest = value;
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(DiffProbe, { workspaceId: 'ws-a', userId: 'u-1' })
+        )
+      );
+    });
+    expect(latest?.state).toBe('ready');
+    expect(loadChanges).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await latest?.loadFile(file);
+    });
+    expect(loadFileContent).toHaveBeenCalledTimes(1);
+    expect(latest?.contentByPath.get('src/app.ts')).toEqual({
+      status: 'ready',
+      oldText: 'old',
+      newText: 'new',
+    });
+
+    // Remount same workspace/user: Frame 0 ready + file hydrated, 0 redundant RPCs.
+    await act(async () => {
+      root?.unmount();
+    });
+    firstMountStates.length = 0;
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(DiffProbe, { workspaceId: 'ws-a', userId: 'u-1' })
+        )
+      );
+    });
+    expect(firstMountStates[0]).toBe('ready');
+    expect(loadChanges).toHaveBeenCalledTimes(1);
+    expect(latest?.contentByPath.get('src/app.ts')).toEqual({
+      status: 'ready',
+      oldText: 'old',
+      newText: 'new',
+    });
+
+    // Different workspace/user never reads ws-a's cached diff.
+    await act(async () => {
+      root?.render(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(DiffProbe, { workspaceId: 'ws-b', userId: 'u-2' })
+        )
+      );
+    });
+    expect(loadChanges).toHaveBeenCalledTimes(2);
+
+    // GitHub auth invalidation evicts ws-a queries cleanly.
+    await act(async () => {
+      for (const listener of invalidationListeners) listener('ws-a');
+    });
+    expect(
+      queryClient.getQueryData(['pr-diff', 'ws-a', 'u-1', 'repo#42', 'changes'])
+    ).toBeUndefined();
+
+    // Cold error must settle once without triggering an infinite retry loop.
+    const failingLoad = vi.fn(async () => {
+      throw new Error('network failed');
+    });
+    await act(async () => {
+      root?.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(DiffProbe, {
+            workspaceId: 'ws-err',
+            userId: 'u-err',
+            changesFn: failingLoad,
+          })
+        )
+      );
+    });
+    expect(latest?.state).toBe('error');
+    expect(failingLoad).toHaveBeenCalledTimes(1);
   });
 });

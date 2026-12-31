@@ -624,7 +624,7 @@ export function DesktopMachineMenu({
       <Menu.Content
         side="top"
         align="start"
-        collisionAvoidance={{ side: 'none', align: 'none', fallbackAxisSide: 'none' }}
+        collisionAvoidance={{ side: 'none', align: 'shift', fallbackAxisSide: 'none' }}
         minWidth={hasAnyResources ? '304px' : 'calc(var(--spacing) * 52)'}
         maxWidth={hasAnyResources || hasAnyCloud ? '368px' : 'calc(var(--spacing) * 72)'}
       >
@@ -1240,7 +1240,7 @@ export function DesktopRunConfigMenu({
                 />
                 <Menu.Content
                   {...submenuPlacement}
-                  maxWidth="min(29.5rem, var(--radix-popper-available-width,29.5rem))"
+                  maxWidth="min(29.5rem, var(--available-width, 29.5rem))"
                 >
                   <ComposerAgentRolePanel
                     items={agentRoles.items}

@@ -238,7 +238,7 @@ where
     let local_owner_hex = roost_owner_hex(&owner_b64)?;
 
     for attempt in 0..MAX_ROOST_CAS_RETRIES {
-        let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+        let room = canonical_roost_room(workspace_id, session_id)?;
         hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
         let (found, used_segments, observed_cursor) =
             match lookup_entry_with_cursor_and_segments(hub, workspace_id, &room, business_id)? {
@@ -327,7 +327,7 @@ pub(in crate::session_loro) fn roost_promote_pending_apply_user_turn_locked(
     let local_owner_hex = roost_owner_hex(&owner_b64)?;
 
     for _attempt in 0..MAX_ROOST_CAS_RETRIES {
-        let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+        let room = canonical_roost_room(workspace_id, session_id)?;
         hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
         let Some(cursor_before) = roost_repair::read_room_event_cursor(hub, workspace_id, &room)?
         else {

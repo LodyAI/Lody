@@ -5,7 +5,6 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import minimaxPackageJson from '../../../../packages/acp-extension-minimax-code/package.json';
 import builtinAcpLaunchJson from '../../../../packages/shared/src/acp/builtin-acp-launch.json';
 
@@ -29,6 +28,7 @@ import {
 } from '@lody/shared';
 
 import { getAcpBinaryManager } from '@/agent/acp-binary-manager';
+import { resolvePiExtensionPath } from '@/agent/pi-extensions';
 import {
   BUILTIN_CLAUDE_CAPABILITY_SOURCE_VERSION,
   BUILTIN_CODEX_CAPABILITY_SOURCE_VERSION,
@@ -56,6 +56,7 @@ import { getLogger } from '@/utils/logger';
 import {
   DEEPSEEK_HARNESS_CAPABILITY_SOURCE_VERSION,
   resolveDeepSeekHarnessProcessLaunch,
+  type DeepSeekHarnessCatalogModel,
 } from '@/agent/deepseek-harness-runtime';
 
 export interface ACPSetting {
@@ -313,7 +314,10 @@ export function getAcpCapabilitySourceVersion(
     );
     const suffix = getBuiltinRuntimeOverrideSourceVersionSuffix(input.runtimeOverrides);
     const prefix = suffix && base.endsWith(suffix) ? base.slice(0, -suffix.length) : base;
-    return `${prefix}+magpie-v1:${createHash('sha256').update(gateway).digest('hex').slice(0, 12)}${suffix}`;
+    // v2: a gateway launch now carries the catalog into the Harness profile, so
+    // probes cached under v1 recorded model capabilities those launches never
+    // announced (image prompts included).
+    return `${prefix}+magpie-v2:${createHash('sha256').update(gateway).digest('hex').slice(0, 12)}${suffix}`;
   }
   if (input.cliType === 'custom') {
     // Derive from the launch spec itself so editing the command invalidates
@@ -674,7 +678,8 @@ export function resolveCliAdapterEntry(
 }
 
 async function resolveBuiltinACPProcessLaunch(
-  input: ResolveACPProcessLaunchInput
+  input: ResolveACPProcessLaunchInput,
+  modelCatalog?: readonly DeepSeekHarnessCatalogModel[]
 ): Promise<ResolvedACPProcessLaunch> {
   if (!isBuiltinAgentType(input.agentType)) {
     throw new Error(`Unsupported builtin ACP type: ${input.agentType}`);
@@ -685,6 +690,7 @@ async function resolveBuiltinACPProcessLaunch(
       adapterPath,
       providerId: input.agentConfigId,
       extraArgs: input.extraArgs,
+      modelCatalog,
     });
     return {
       ...launch,
@@ -696,13 +702,10 @@ async function resolveBuiltinACPProcessLaunch(
     return {
       command: getCliNodeExecutable(),
       args: [resolveSorbetStdioEntry(), ...sorbetSpec.defaultArgs, ...(input.extraArgs ?? [])],
-      env: {
-        // Third-party state: the agent owns this store's format, atomicity and migration.
-        // Lody only passes the path, and only reaches it through the bounded credentials
-        // operations. Never parse, rewrite, export or preview it from Lody.
-        SORBET_DATA_DIR: join(getLodyDataDir(), 'sorbet'),
-        ...sorbetSpec.staticEnv,
-      },
+      // Sorbet owns its store: `SORBET_DATA_DIR`, then `~/.sorbet`. Lody never
+      // supplies a custom data directory and only reaches the store through
+      // bounded credentials operations; never parse, rewrite, export or preview it.
+      env: { ...sorbetSpec.staticEnv },
       capabilitySourceVersion: getAcpCapabilitySourceVersion(
         input,
         undefined,
@@ -764,7 +767,9 @@ async function resolveBuiltinACPProcessLaunch(
   }
   if (input.agentType === 'pi') {
     const spec = getBuiltinLaunchSpec('pi');
-    const extensions = input.runtimeOverrides?.piExtensions ?? [];
+    const extensions = (input.runtimeOverrides?.piExtensions ?? []).map((extPath) =>
+      resolvePiExtensionPath(extPath)
+    );
     if (extensions.length && !PI_EXTENSIONS_SUPPORTED) {
       throw new Error(
         'This Pi runtime does not support selected extensions. Update the managed runtime.'
@@ -944,10 +949,18 @@ export async function resolveACPProcessLaunchAsync(
   input: ResolveACPProcessLaunchInput
 ): Promise<ResolvedACPProcessLaunch> {
   if (input.cliType === 'builtin') {
-    const launch = await resolveBuiltinACPProcessLaunch(input);
     const gateway = input.magpieGatewayUrl;
+    // The DeepSeek Harness composes its profile from the launch inputs, so its
+    // gateway catalog must be known before the launch resolves. Other builtins
+    // keep resolving their runtime first and receive the same env afterwards.
+    const earlyMagpie =
+      gateway && input.agentType === 'deepseek'
+        ? await prepareMagpieRuntime(input.agentType, gateway, input.signal)
+        : undefined;
+    const launch = await resolveBuiltinACPProcessLaunch(input, earlyMagpie?.modelCatalog);
     if (!gateway) return launch;
-    const magpie = await prepareMagpieRuntime(input.agentType, gateway, input.signal);
+    const magpie =
+      earlyMagpie ?? (await prepareMagpieRuntime(input.agentType, gateway, input.signal));
     return {
       ...launch,
       env: { ...launch.env, ...magpie.env },

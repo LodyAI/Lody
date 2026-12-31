@@ -281,7 +281,9 @@ export function useSessionSendPipeline({
         touchSessionActivity(sessionId).catch((err: unknown) => {
           console.warn('Failed to update session lastMessageAt/lastReadAt', err);
         });
-        trackMessageSend(userTurnId);
+        // Pending rows track their own acceptance. Syncing here would only
+        // confirm the history that preceded the local input.
+        if (accepted !== 'pending') trackMessageSend(userTurnId);
 
         if (delivery.kind === 'dispatch') {
           if (delivery.interruptTurnId && accepted !== 'pending') {

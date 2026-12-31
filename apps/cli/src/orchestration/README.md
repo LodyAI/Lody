@@ -11,6 +11,13 @@ Per-call MCP opens can also perform maintenance writes and trigger lock contenti
 the coordinator owns maintenance, while MCP keeps a read-only schema probe before
 any required migration.
 
+The coordinator treats both a failed `fs.watch` call and an asynchronous watcher
+error as a lost wake hint. It checks the same open database immediately and every
+five seconds. The first retry waits 30 seconds. Each subsequent delay doubles
+up to ten minutes until a filesystem event resets it. A fresh subscription
+triggers a check for writes during the gap. Stop interrupts the watch and its
+retry before closing the database.
+
 `operation-progress-history.ts` projects target execution into a requester card.
 With nested A -> B -> C sessions, A observes B, while B contains a card for C.
 Mirror notifies subscribers even when a state updater returns unchanged history.

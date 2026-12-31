@@ -386,7 +386,7 @@ export function canShowSubscriptionRateLimits({
   agentType: string;
   config?: Pick<
     AgentConfigMeta,
-    'brandId' | 'env' | 'codexAuth' | 'accountProfile' | 'magpieGatewayUrl'
+    'brandId' | 'env' | 'codexAuth' | 'accountProfile' | 'magpieGatewayUrl' | 'accountKind'
   > | null;
   capability?: AcpCapabilityCacheEntry['rateLimits'];
 }): boolean {
@@ -395,8 +395,48 @@ export function canShowSubscriptionRateLimits({
   );
 }
 
+export function resolveSessionRateLimits({
+  cliType,
+  agentType,
+  agentConfigId,
+  agentConfig,
+  machine,
+}: {
+  cliType: AgentConfigCliType;
+  agentType: string;
+  agentConfigId?: AgentConfigId | null;
+  agentConfig?: Pick<
+    AgentConfigMeta,
+    'brandId' | 'env' | 'codexAuth' | 'accountProfile' | 'magpieGatewayUrl' | 'accountKind'
+  > | null;
+  machine?: Pick<MachineViewMeta, 'acpCapabilities' | 'raceLimits'> | null;
+}): MachineRateLimits | undefined {
+  if (agentConfigId && !agentConfig) return undefined;
+  return canShowSubscriptionRateLimits({
+    cliType,
+    agentType,
+    config: agentConfig,
+    capability: agentConfigId ? machine?.acpCapabilities?.[agentConfigId]?.rateLimits : undefined,
+  })
+    ? machine?.raceLimits
+    : undefined;
+}
+
 const normalizeModelName = (value: string | null | undefined): string =>
   value?.toLowerCase().replace(/[^a-z0-9]+/g, '') ?? '';
+
+function parseProviderPrefixedModelId(modelId: string | null | undefined): string | null {
+  if (!modelId) return null;
+  const slashIndex = modelId.indexOf('/');
+  if (slashIndex <= 0) return null;
+  const rawProvider = modelId.slice(0, slashIndex).trim();
+  if (!rawProvider) return null;
+  try {
+    return decodeURIComponent(rawProvider).trim() || null;
+  } catch {
+    return rawProvider;
+  }
+}
 
 const modelNamesMatch = (left: string, right: string): boolean => {
   if (!left || !right) return false;
@@ -470,6 +510,23 @@ export function resolveAgentRateLimitForModel({
         ) ?? null
       );
     }
+
+    const modelProviderId = parseProviderPrefixedModelId(modelId);
+    if (modelProviderId) {
+      const normalizedProviderId = normalizeModelName(modelProviderId);
+      const providerEntry = entries.find((entry) => {
+        if (entry.limitId !== null && normalizeModelName(entry.limitId) === normalizedProviderId) {
+          return true;
+        }
+        const scopeProvider = entry.limits.scope?.providerId;
+        return (
+          Boolean(scopeProvider) &&
+          normalizeModelName(scopeProvider) === normalizedProviderId &&
+          !entry.limits.limitName?.trim()
+        );
+      });
+      if (providerEntry) return providerEntry;
+    }
   }
 
   const genericEntry = entries.find(
@@ -513,7 +570,20 @@ function selectQuotaWindowByDuration(
     if (geminiMatch) return geminiMatch;
   }
   const unlabeled = matches.find((window) => !window.label);
-  return unlabeled ?? matches[0] ?? null;
+  if (unlabeled) return unlabeled;
+  const canonicalLabel =
+    durationSeconds === FIVE_HOUR_WINDOW_SECONDS
+      ? 'five_hour'
+      : durationSeconds === SEVEN_DAY_WINDOW_SECONDS
+        ? 'seven_day'
+        : null;
+  if (canonicalLabel) {
+    const canonicalMatch = matches.find(
+      (window) => window.label?.toLowerCase() === canonicalLabel
+    );
+    if (canonicalMatch) return canonicalMatch;
+  }
+  return matches[0] ?? null;
 }
 
 export function resolveAgentQuotaSummary({

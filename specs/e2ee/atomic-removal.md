@@ -35,8 +35,8 @@ and 2 and contain tag 12, but no tag 8 or tag 10 record and no unknown capabilit
 only the ledger tests cover those. Tag 2 remains rejected. Existing tag 8
 `[8, targetMembershipId, nextEpoch, commitment, previousEpochKey]` keeps its
 Owner-personal atomic removal/next-epoch semantics, but is not the MVP removal UI.
-Current clients differ: desktop always removes with tag 10, while the Web and
-Capacitor clients use tag 8 when the Owner removes a member and tag 10 when an Admin does.
+TypeScript Electron uses tag 10 for both roles. Electron with the Rust App Server,
+Web and Capacitor use tag 8 for an Owner and tag 10 for an Admin.
 An active Owner/Admin personal device may separately publish tag 7. It may also
 revoke another device of its own membership and publish the next epoch in one
 tag 12 record `[12, targetDeviceId, epoch, commitment, history(72)]`, valid only

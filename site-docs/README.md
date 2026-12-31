@@ -24,7 +24,12 @@ builds to `site-docs/out/client`. Binding rules live in
   product workflows, feature list and shared navigation. Localized text
   lives in `components/landing-copy.ts`.
 - `components/landing-ribbon.tsx` starts the optional homepage WebGL effect
-  in `components/landing-light.ts` after load. CSS supplies the initial light.
+  in `components/landing-light.ts` after load. CSS supplies the initial light
+  and stays visible when rendering fails. The water uses the same quality
+  on desktop and touch screens. `lib/site-effects.ts` respects reduced motion
+  and data saving without relying on browser estimates of device performance.
+  The inline handler from `lib/water-controls.ts` keeps the range and readout
+  in sync even when the main script fails. The renderer reads the current inputs.
 - `components/landing-dispatch.ts` animates the prerendered session report
   when it comes into view. `components/landing-dispatch-glass.ts` draws the
   glass under both the machine picker and the localized session report.
@@ -55,7 +60,8 @@ builds to `site-docs/out/client`. Binding rules live in
   and typography. app/reading-theme.css adapts the Docs layout.
 - components/changelog.tsx renders six recent summaries and a monthly archive
   of direct links. Release details and posts use the same reading width.
-- `components/pricing-page.tsx` — pricing table, plans, and FAQ.
+- `components/pricing-page.tsx` renders both billing periods. CSS follows the
+  checked radio until React reads it and enables animated prices and offers.
 
 ## Changing landing visuals
 
@@ -89,8 +95,7 @@ an existing article without changing its published URL, move its translations
 into `(guides)/` instead. The language menu links to the translated article
 when available and to that language's Guides tab otherwise.
 
-Set `aiWritten: true` only when AI wrote the article and describe what was
-tested in the text. Use `draft: true` for unpublished work.
+Use `draft: true` for unpublished work.
 
 ## Updating screenshots and blog covers
 
@@ -171,6 +176,12 @@ and runs its loaders to populate browser MDX caches before calling React hydrati
 component preloads can swallow import failures. Failed preparation leaves the
 original HTML and links intact. Optional landing effects use
 `components/optional-enhancement.tsx` to isolate later render failures.
+
+The client build groups shared startup imports in `site-runtime`. Landing and
+pricing inline the CSS needed to show and use the page, then load shared styles
+after first paint. The homepage starts the selected hero picture before the
+runtime and matched route. Other navigation destinations preload on intent.
+Hidden gallery posters warm only as the gallery approaches the viewport.
 
 This protects direct visits with missing JavaScript; it does not guarantee recovery
 from every error after successful hydration. The intended boundary is documented

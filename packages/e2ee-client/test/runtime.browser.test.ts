@@ -572,6 +572,12 @@ type Deliveries = {
   storedSinceAccept: number;
 };
 
+const remove = (page: Page, membership: string, scenario: 'deliver' | 'refuse' | 'reopen') =>
+  page.evaluate(
+    ([id, mode]) => (globalThis as Surface).HostFixture.removeAndInspectMailbox(id, mode),
+    [membership, scenario] as const
+  );
+
 // Core lets only the owner remove a member and publish the next epoch in one record. An
 // administrator removes the member plainly, which marks the epoch for rotation, and may
 // then publish that update; the owner's single-record removal is unchanged.
@@ -592,8 +598,19 @@ it('an owner removes with the key update and an administrator removes plainly, t
     const successor = await admit('memberApplicant');
     const second = await admit('memberNextApplicant');
     const third = await admit('memberThirdApplicant');
+    // Start from a published epoch, with no reopen between the two rotations.
+    expect((await raw(page, 'addMachine')).ok).toBe(true);
+    await good(page, 'refresh');
+    await good(page, 'revokeMachine');
+    await good(page, 'updateKeys');
     const start = (await good(page, 'refresh')) as { epoch: number; membershipId: string };
-    await good(page, `memberRemove:${third}`);
+    expect(start.epoch).toBe(1);
+    const { deliveries } = await remove(page, third, 'deliver');
+    expect(deliveries.map((item) => item.member).sort()).toEqual(
+      [start.membershipId, successor, second].sort()
+    );
+    for (const item of deliveries)
+      expect(item).toMatchObject({ epoch: start.epoch + 1, stored: true });
     expect(await good(page, 'memberRoles')).not.toHaveProperty(third);
     expect(await good(page, 'refresh')).toMatchObject({
       epoch: start.epoch + 1,
@@ -607,7 +624,7 @@ it('an owner removes with the key update and an administrator removes plainly, t
       [start.membershipId]: 'admin',
       [second]: 'member',
     });
-    await good(page, `memberRemove:${second}`);
+    expect((await remove(page, second, 'deliver')).deliveries).toEqual([]);
     expect(await good(page, 'memberRoles')).not.toHaveProperty(second);
     expect(await good(page, 'refresh')).toMatchObject({
       epoch: start.epoch + 1,
@@ -623,6 +640,40 @@ it('an owner removes with the key update and an administrator removes plainly, t
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+it.each(['refuse', 'reopen'] as const)(
+  'removal mailbox handles %s after commit',
+  async (scenario) => {
+    const directory = await mkdtemp(join(tmpdir(), 'lody-removal-mailbox-'));
+    let context: BrowserContext | undefined;
+    try {
+      const opened = await openedOwnerRuntime(directory);
+      context = opened.context;
+      const page = opened.page;
+      expect((await raw(page, 'addMachine')).ok).toBe(true);
+      await good(page, 'refresh');
+      const target = (await good(page, 'memberApplicant')) as string;
+      await good(page, 'memberList');
+      await good(page, 'memberApprove');
+      const { membershipId } = (await good(page, 'refresh')) as { membershipId: string };
+      const result = await remove(page, target, scenario);
+      expect(await good(page, 'memberRoles')).not.toHaveProperty(target);
+      if (scenario === 'reopen') {
+        expect(result.deliveries).toEqual([]);
+      } else {
+        expect(result.deliveries).toHaveLength(2);
+        expect(result.deliveries.map((item) => item.kind).sort()).toEqual(['machine', 'personal']);
+        for (const item of result.deliveries)
+          expect(item).toMatchObject({ member: membershipId, epoch: 1, stored: false });
+        expect(result.retriedOriginals).toBe(true);
+      }
+      expect(await good(page, 'refresh')).toMatchObject({ epoch: 1, hasCurrentKey: true });
+    } finally {
+      await context?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+);
 
 // The approval's first key round ends with the applicant's slot still NeedsEnvelope. The
 // runtime retries on its own after the injected backoff, without the approver pressing
@@ -1828,6 +1879,26 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await ok('claim')).toEqual({ ready: true, state: 'committed' });
       // A reopened join page learns this device is already joined before it claims.
       expect(await ok('pending')).toMatchObject({ requestId: request.requestId, joined: true });
+
+      // An approval stays live until this installation's membership is confirmed removed.
+      await ok('secondInvite');
+      expect(await joining('prepare')).toMatchObject({ ok: false, reason: 'conflict' });
+      await ok('ownerRemoves');
+      // A previous failed prepare may have pinned this link before saving any request.
+      expect(await ok('pending')).toBeNull();
+      const next = (await ok('prepare')) as { requestId: string; keyPackageHex: string };
+      expect(next).toMatchObject({ state: 'pending' });
+      expect(next.requestId).not.toBe(request.requestId);
+      expect(await ok('signingKey')).not.toBe(joined.signingPublicKey);
+      expect(await ok('prepare')).toMatchObject({ keyPackageHex: next.keyPackageHex });
+      expect(await ok('claim')).toEqual({ ready: false, state: 'pending' });
+      expect((await joining('open')).ok).toBe(false);
+      await ok('ownerAdmits');
+      expect(await ok('claim')).toEqual({ ready: true, state: 'committed' });
+      expect(await ok('open')).toMatchObject({
+        membershipId: next.requestId,
+        memberRole: 'member',
+      });
     } finally {
       await context?.close();
       await rm(directory, { recursive: true, force: true });

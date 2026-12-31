@@ -8,18 +8,18 @@ use lody_ports::{
     DataPlanePushSink, DataPlaneRoom, EpochKeyMaterial, LocalWorkspaceState,
     LocalWorkspacesPort as _, MachineId, PortError, PortErrorKind, PortResult, PrivateRoomKeys,
     RemoteRoomConnectionSyncStatus, WorkspaceCatalogBaselineStatus, WorkspaceId,
-    WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
+    WorkspaceSecurityMode,
 };
 use loro_json_patch::codec::JsonCodecOptions;
 use loro_json_patch::{JsonValue, json_value_to_serde, serde_to_json_value};
 use loro_repo_engine::{
     ClientRequest, ContentProtector, DocRootContainerKind, EncryptionPolicy, KeyEpoch,
-    LodyKeyringProtector, OpenDirOptions, RemoteConfig, RepoEngine, RepoError, RoomKey, RoomKind,
-    RpcResult, SuspendOptions,
+    LodyKeyringProtector, OpenDirOptions, RepoEngine, RepoError, RoomKey, RoomKind, RpcResult,
+    SuspendOptions,
 };
 use loro_repo_types::{
     AtRestErrorKind, FlockBound, FlockKey, FlockOp, FlockPageCursor, FlockReadBudget,
-    FlockScanQuery, FlockStateEntry, RemoteHealthState, RoostErrorKind, TxId, WireValue,
+    FlockScanQuery, FlockStateEntry, RoostErrorKind, TxId, WireValue,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -268,6 +268,8 @@ pub struct LoroEngineHub {
     workspace_e2ee: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeState>>,
     workspace_e2ee_lifecycle: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeLifecycleRecord>>>,
     pub(crate) agents: Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentStore>>,
+    pub(crate) agent_publish_breakers:
+        Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentPublishBreaker>>,
     session_doc_locks: SessionDocLockMap,
     push_sink_slot: RwLock<Option<Arc<dyn DataPlanePushSink>>>,
     pub(crate) lifecycle_scans: crate::session_loro::LifecycleScans,
@@ -289,14 +291,27 @@ pub struct LoroEngineHub {
     pub(crate) registered_machines: RwLock<BTreeSet<(WorkspaceId, String)>>,
 }
 
-fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
-    let mut hasher = Sha256::new();
-    hasher.update(b"lody/loro-session-peer/v1\0");
-    hasher.update(machine_id.0.as_bytes());
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&digest[..8]);
-    u64::from_le_bytes(bytes).max(1)
+fn archive_machine_restore(root: &Path, ws: &WorkspaceId, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!("pre-pairing-{}-", hex::encode(ws.0.as_bytes())))
+        .suffix(".flock")
+        .tempfile_in(root)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    let _archive = file.keep()?;
+    #[cfg(unix)]
+    std::fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+/// Loro peer ID for the session operations this hub writes.
+///
+/// A peer is one append-only operation sequence, so two writers must never share one. Copying a
+/// data directory also copies its machine ID, and a peer derived from that ID made both copies
+/// issue different operations under the same ID, which Loro can never merge.
+fn fresh_session_peer_id() -> u64 {
+    loro::LoroDoc::new().peer_id()
 }
 
 /// This machine's public Roost owner ID (base64, 32 bytes).
@@ -439,7 +454,7 @@ impl LoroEngineHub {
         let local_workspaces = crate::local_workspaces::attach_registered(&engine, data_dir)?;
         engine.set_max_idle_loaded_bytes(8 << 20);
         engine.set_max_loaded_bytes(16 << 20);
-        let session_peer_id = derive_session_peer_id(&machine_id);
+        let session_peer_id = fresh_session_peer_id();
         let roost_owner_b64 = derive_roost_owner_b64(&machine_id);
         let hub = Arc::new(Self {
             engine,
@@ -462,6 +477,7 @@ impl LoroEngineHub {
             workspace_e2ee_lifecycle,
             active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
+            agent_publish_breakers: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
             lifecycle_scans: Default::default(),
@@ -491,7 +507,7 @@ impl LoroEngineHub {
             Arc::clone(&protector) as Arc<dyn ContentProtector>
         ));
         protector.bind_engine(&engine);
-        let session_peer_id = derive_session_peer_id(&machine_id);
+        let session_peer_id = fresh_session_peer_id();
         let roost_owner_b64 = derive_roost_owner_b64(&machine_id);
         Arc::new(Self {
             engine,
@@ -514,6 +530,7 @@ impl LoroEngineHub {
             workspace_e2ee_lifecycle,
             active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
+            agent_publish_breakers: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
             lifecycle_scans: Default::default(),
@@ -1314,77 +1331,10 @@ impl LoroEngineHub {
         entry.admitted_device_count = admitted_device_count;
     }
 
-    pub fn configure_remote(
-        &self,
-        workspace_id: &WorkspaceId,
-        remote: RemoteConfig,
-    ) -> PortResult<()> {
-        drop(self.execute(ClientRequest::ConfigureRemote {
-            namespace: workspace_id.0.clone(),
-            remote,
-        })?);
-        Ok(())
-    }
-
-    pub fn remove_remote(&self, workspace_id: &WorkspaceId, remote_id: &str) -> PortResult<()> {
-        drop(self.execute(ClientRequest::RemoveRemote {
-            namespace: workspace_id.0.clone(),
-            remote_id: remote_id.to_string(),
-        })?);
-        Ok(())
-    }
-
-    pub fn sync_remote(
-        &self,
-        workspace_id: &WorkspaceId,
-        remote_id: &str,
-    ) -> PortResult<WorkspaceRemoteSyncOutcome> {
-        let engine = Arc::clone(&self.engine);
-        let req = ClientRequest::SyncNamespace {
-            namespace: workspace_id.0.clone(),
-            remote_id: Some(remote_id.to_string()),
-        };
-        let sync_res = match tokio::runtime::Handle::try_current() {
-            Ok(handle) => handle.block_on(engine.execute_async(req)),
-            Err(_) => {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                rt.block_on(engine.execute_async(req))
-            }
-        };
-        let sync_err = match sync_res {
-            Ok(_) => None,
-            Err(err) => Some(map_v2_err(err)),
-        };
-        if let Ok(outcome) = self.remote_status(workspace_id, remote_id) {
-            if outcome.health == WorkspaceRemoteSyncHealth::AuthRequired {
-                return Ok(outcome);
-            }
-            if let Some(err) = sync_err {
-                return Err(err);
-            }
-            return Ok(outcome);
-        }
-        if let Some(err) = sync_err {
-            return Err(err);
-        }
-        Ok(WorkspaceRemoteSyncOutcome {
-            health: WorkspaceRemoteSyncHealth::Current,
-            pending_outbox: 0,
-            last_error: None,
-        })
-    }
-
-    pub fn remote_status(
-        &self,
-        workspace_id: &WorkspaceId,
-        remote_id: &str,
-    ) -> PortResult<WorkspaceRemoteSyncOutcome> {
+    pub(crate) fn remove_remotes(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         let res = self.execute(ClientRequest::GetRemoteStatus {
             namespace: workspace_id.0.clone(),
-            remote_id: Some(remote_id.to_string()),
+            remote_id: None,
         })?;
         let RpcResult::RemoteStatusSnapshot { statuses } = res else {
             return Err(PortError::new(
@@ -1392,28 +1342,13 @@ impl LoroEngineHub {
                 "unexpected rpc result for get_remote_status",
             ));
         };
-        let Some(status) = statuses.into_iter().find(|s| s.remote_id == remote_id) else {
-            return Ok(WorkspaceRemoteSyncOutcome {
-                health: WorkspaceRemoteSyncHealth::Idle,
-                pending_outbox: 0,
-                last_error: None,
-            });
-        };
-        let health = match status.health {
-            RemoteHealthState::Idle => WorkspaceRemoteSyncHealth::Idle,
-            RemoteHealthState::CatchingUp => WorkspaceRemoteSyncHealth::CatchingUp,
-            RemoteHealthState::Current => WorkspaceRemoteSyncHealth::Current,
-            RemoteHealthState::Paused => WorkspaceRemoteSyncHealth::Paused,
-            RemoteHealthState::AuthRequired => WorkspaceRemoteSyncHealth::AuthRequired,
-            RemoteHealthState::WriteDenied => WorkspaceRemoteSyncHealth::WriteDenied,
-            RemoteHealthState::ProtectionBlocked => WorkspaceRemoteSyncHealth::ProtectionBlocked,
-            RemoteHealthState::Retrying => WorkspaceRemoteSyncHealth::Retrying,
-        };
-        Ok(WorkspaceRemoteSyncOutcome {
-            health,
-            pending_outbox: status.pending_outbox,
-            last_error: status.last_error,
-        })
+        for status in statuses {
+            drop(self.execute(ClientRequest::RemoveRemote {
+                namespace: workspace_id.0.clone(),
+                remote_id: status.remote_id,
+            })?);
+        }
+        Ok(())
     }
 
     pub fn ensure_room(
@@ -1445,6 +1380,117 @@ impl LoroEngineHub {
             }
             Err(err) => Err(map_v2_err(err)),
         }
+    }
+
+    /// Only the verified personal unlock may retire the pre-pairing restore. The hub's
+    /// directory lock and keyring operation lock cover this before the workspace opens.
+    pub(crate) fn recover_pre_pairing_restore(&self, ws: &WorkspaceId) -> PortResult<()> {
+        let Some(root) = self.data_dir() else {
+            return Ok(());
+        };
+        if lody_ports::names_local_workspace(&ws.0)
+            || !self.has_namespace_loaded_or_on_disk(ws)
+            || self.engine.namespace_files_dir(&ws.0) != Some(root.join("namespaces"))
+        {
+            return Ok(());
+        }
+
+        let meta = RoomKey::meta();
+        let doc = RoomKey::doc(format!("machine-{}", self.machine_id().0));
+        let create = |room: &RoomKey| {
+            self.engine.execute(ClientRequest::CreateRoom {
+                namespace: ws.0.clone(),
+                room: room.clone(),
+                encryption: EncryptionPolicy::Encrypted,
+                root_containers: BTreeMap::new(),
+                doc_schema: None,
+            })
+        };
+        let conflict = || {
+            PortError::new(
+                PortErrorKind::Forbidden,
+                "cannot recover unverified plaintext workspace data",
+            )
+        };
+
+        // A policy mismatch can also come from an existing remote. Leave any
+        // configured namespace alone, even if its remote is paused.
+        let RpcResult::RemoteStatusSnapshot { statuses } =
+            self.execute(ClientRequest::GetRemoteStatus {
+                namespace: ws.0.clone(),
+                remote_id: None,
+            })?
+        else {
+            return Err(conflict());
+        };
+        if !statuses.is_empty()
+            || self
+                .flock_get_optional(ws, &meta, &["e", &doc.id])?
+                .is_none()
+        {
+            return Ok(());
+        }
+        match create(&meta) {
+            Ok(_) => return Ok(()),
+            Err(RepoError::EncryptionPolicyMismatch(_)) => {}
+            Err(err) => return Err(map_v2_err(err)),
+        }
+
+        // restore_machine_document wrote exactly one register and created an
+        // empty Loro document. Include tombstones and metadata in the check.
+        let bytes = self.export_flock_bytes_or_empty(ws, &meta)?;
+        let mut original =
+            crate::workspace_bundle::open_flock_from_bytes(Some(&bytes), &self.machine_id().0)?;
+        let rows = original
+            .try_scan(Default::default())
+            .map_err(|_| conflict())?;
+        if !matches!(rows.as_slice(), [row] if row.key == [Value::from("e"), Value::from(doc.id.as_str())]
+            && row.value == Some(Value::Bool(true)) && row.raw.m.is_none())
+        {
+            return Err(conflict());
+        }
+
+        let empty_doc = match create(&doc) {
+            Ok(_) => false, // Already encrypted, or retry after retiring the empty document.
+            Err(RepoError::EncryptionPolicyMismatch(_)) => {
+                let RpcResult::RawBytes {
+                    room_tx_id: TxId::ZERO,
+                    ..
+                } = self.execute(ClientRequest::LoroExportRaw {
+                    namespace: ws.0.clone(),
+                    room: doc.clone(),
+                })?
+                else {
+                    return Err(conflict());
+                };
+                true
+            }
+            Err(err) => return Err(map_v2_err(err)),
+        };
+
+        // Retain the original Flock including clocks outside every synced namespace.
+        // No plaintext state is imported. The empty doc goes first so Meta remains
+        // the retry signal across interruption until both rooms are safe.
+        archive_machine_restore(root, ws, &bytes).map_err(|error| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                format!("cannot archive pre-pairing Meta: {error}"),
+            )
+        })?;
+        if empty_doc {
+            self.delete_room(ws, &doc)?;
+            create(&doc).map_err(map_v2_err)?;
+        }
+        drop(self.execute(ClientRequest::DeleteRoom {
+            namespace: ws.0.clone(),
+            room: meta.clone(),
+        })?);
+        self.created_rooms
+            .write()
+            .remove(&(ws.0.clone(), meta.kind, meta.id.clone()));
+        self.flock_sync_cache.forget_namespace(&ws.0);
+        create(&meta).map_err(map_v2_err)?;
+        Ok(())
     }
 
     pub fn delete_room(&self, workspace_id: &WorkspaceId, room: &RoomKey) -> PortResult<()> {
@@ -1629,6 +1675,33 @@ impl LoroEngineHub {
             },
         )?;
         Ok(out)
+    }
+
+    pub(crate) fn now_epoch_ms(&self) -> u64 {
+        self.clock
+            .read()
+            .as_ref()
+            .map_or(0, |c| c.now_epoch_ms().as_u64())
+    }
+
+    pub(crate) fn flock_apply_ops(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        ops: Vec<FlockOp>,
+    ) -> PortResult<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.ensure_room(workspace_id, room, BTreeMap::new())?;
+        drop(self.execute(ClientRequest::FlockBatch {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+            ops,
+            precondition: None,
+            writer: None,
+        })?);
+        Ok(())
     }
 
     pub fn flock_put(

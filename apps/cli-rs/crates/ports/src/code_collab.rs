@@ -879,11 +879,16 @@ pub trait CodeCollabFilesPort: Send + Sync {
 
     /// Inspects a workspace file for `v3-query(kind:file)` with bounded prefix sniffing or
     /// streaming SHA-256 verification when `require_digest` is true.
+    ///
+    /// `max_binary_bytes` bounds binary/chunked handles (up to 5 MiB for single-preview or
+    /// `require_digest: true`, and up to 100 MiB for authorized chunked reads with
+    /// `require_digest: false`).
     fn v3_inspect_file(
         &self,
         _root: &Path,
         _rel_path: &str,
         _require_digest: bool,
+        _max_binary_bytes: u64,
     ) -> Result<
         crate::code_collab_v3_files::CodeCollabV3FileInspection,
         crate::code_collab_v3::CodeCollabV3ErrorCode,
@@ -1135,4 +1140,21 @@ pub struct CodeCollabV3GitChangeList {
     pub head: String,
     pub entries: Vec<CodeCollabV3GitChangeCandidate>,
     pub limited_reason: Option<String>,
+}
+
+/// True when `raw` begins with a Windows drive root (`C:/` or `C:\`).
+pub fn is_windows_drive_root(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// Strip a single leading `/` or `\` from URL-style Windows drive paths
+/// (`/D:/...`, `\D:\...`) without altering UNC (`//...`, `\\...`) paths.
+pub fn strip_leading_slash_windows_drive(raw: &str) -> &str {
+    raw.strip_prefix(['/', '\\'])
+        .filter(|rest| is_windows_drive_root(rest))
+        .unwrap_or(raw)
 }

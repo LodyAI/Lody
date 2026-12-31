@@ -1,6 +1,7 @@
 import { notifyE2eeLedgerChanged } from '../../../providers/e2ee-runtime-notifications';
 import { useEffect, useState } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
+import { useTranslation } from 'react-i18next';
 import { useNavigate } from '@tanstack/react-router';
 import { usePlatformWorkspaces } from '@lody/platform/react';
 import {
@@ -11,8 +12,14 @@ import {
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { usePageFailure } from '@/hooks/use-page-failure';
 import { getIpcServices } from '@/lib/electron-ipc-client';
-import { E2eeDevicesPanel, E2eeEncryptionStatus, E2eeSecurityPanel } from './security-panel';
+import {
+  E2eeDevicesPanel,
+  E2eeEncryptionStatus,
+  E2eeSecurityPanel,
+  errorCard,
+} from './security-panel';
 import { useKeyReplacement } from './key-replacement';
 import { useE2eeDeviceNotes } from '@/hooks/use-e2ee-device-notes';
 import { useLocalDeviceLabel, useMemberJoinAttention, useSecurityState } from './security-state';
@@ -25,6 +32,8 @@ type SecurityScope = ReturnType<typeof useSecurityState>;
 /** Key and device actions over native state. A failure stays with the part of the page
  * whose action failed. */
 function useSecurityActions(scope: SecurityScope) {
+  const { t } = useTranslation();
+  const reportFailure = usePageFailure();
   const [acting, setActing] = useState(false);
   const [failure, setFailure] = useState<{ at: 'key' | 'devices'; error: unknown }>();
   const joinRequests = useMemberJoinAttention(
@@ -58,7 +67,13 @@ function useSecurityActions(scope: SecurityScope) {
     try {
       await thenRefetch(work);
     } catch (cause) {
-      setFailure({ at, error: cause ?? 'e2ee_management_retry' });
+      const error = cause ?? 'e2ee_management_retry';
+      const { kind } = errorCard(error);
+      reportFailure(
+        () => setFailure({ at, error }),
+        t(`e2ee.security.error.${kind}.title`),
+        t(`e2ee.security.error.${kind}.body`)
+      );
     } finally {
       setActing(false);
     }

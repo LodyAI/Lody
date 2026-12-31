@@ -1,6 +1,6 @@
 import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { getDroppedFileLocalPath } from '@/lib/dropped-local-path';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
@@ -39,7 +39,19 @@ import { prepareScheduledMessage, saveScheduledMessage } from './scheduled-messa
 
 const styles = stylex.create({
   layout: { display: 'flex', flexDirection: 'column', gap: space[4], padding: space[4] },
-  notice: { margin: 0, fontSize: '0.85em' },
+  footer: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: 'flex-end',
+    gap: space[2],
+    ':empty': { display: 'none' },
+  },
+  notice: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    overflowWrap: 'anywhere',
+  },
   hidden: { display: 'none' },
 });
 
@@ -344,35 +356,39 @@ export function ScheduledMessageEditor({
         disabled={disabled}
       />
       {error ? <p role="alert">{error}</p> : null}
-      {document.definition.enabled && !sent ? (
-        <Button
-          variant="secondary"
-          disabled={user?.id !== document.definition.ownerId}
-          onClick={() => {
-            onClose();
-            void runConfirmedAction(t, onCancel, {
-              failureTitle: t('scheduledMessage.saveError'),
-            });
-          }}
-        >
-          {t('scheduledMessage.cancel')}
-        </Button>
-      ) : null}
-      {/* A sent, cancelled or failed message is finished: nothing to save. */}
-      {sent || state === 'cancelled' || state === 'failed' ? null : (
-        <Button
-          disabled={
-            disabled ||
-            !Number.isFinite(Date.parse(at)) ||
-            Date.parse(at) <= getServerNow() ||
-            (!text.trim() && !blocks.some((block) => block.type !== 'text') && !attachments.length)
-          }
-          onClick={() => void save()}
-        >
-          <Clock size={14} />
-          {t('scheduledMessage.saveChanges')}
-        </Button>
-      )}
+      <div {...stylex.props(styles.footer)}>
+        {document.definition.enabled && !sent ? (
+          <Button
+            variant="secondary"
+            disabled={user?.id !== document.definition.ownerId}
+            onClick={() => {
+              onClose();
+              void runConfirmedAction(t, onCancel, {
+                failureTitle: t('scheduledMessage.saveError'),
+              });
+            }}
+          >
+            {t('scheduledMessage.cancel')}
+          </Button>
+        ) : null}
+        {/* A sent, cancelled or failed message is finished: nothing to save. */}
+        {sent || state === 'cancelled' || state === 'failed' ? null : (
+          <Button
+            disabled={
+              disabled ||
+              !Number.isFinite(Date.parse(at)) ||
+              Date.parse(at) <= getServerNow() ||
+              (!text.trim() &&
+                !blocks.some((block) => block.type !== 'text') &&
+                !attachments.length)
+            }
+            onClick={() => void save()}
+          >
+            <Clock size={14} />
+            {t('scheduledMessage.saveChanges')}
+          </Button>
+        )}
+      </div>
     </div>
   );
 }

@@ -1,6 +1,6 @@
 ---
 title: Workflow recommandé
-description: Mettez en place un workflow Lody à fort levier — combinez worktrees Git parallèles, équipes d'agents via @Rôles, Raccourcis de prompt (/commandes) réutilisables, notes Today, aperçus en direct, Automations et suivi sur mobile natif.
+description: "Combinez worktrees parallèles, équipes d’agents @Rôles, Raccourcis de prompt (/commandes), Today, aperçus en direct, Automations et mobile natif."
 ---
 
 # Workflow recommandé
@@ -31,6 +31,8 @@ Lancez plusieurs tâches indépendantes en parallèle depuis l'accueil. Chaque s
 - **Compatible avec tous vos dépôts :** [GitHub](/fr/docs/github), [GitLab](/fr/docs/gitlab) et [Projets locaux](/fr/docs/local-project).
 - **Panachez librement les fournisseurs :** lancez Claude Code sur une refactorisation, Codex sur des tests unitaires, Antigravity sur l'UI et Kimi Code sur la doc — en même temps dans le même espace de travail.
 - **Orchestrez une équipe d'agents avec `@rôle` :** lorsqu'une tâche traverse plusieurs dépôts ou étapes (implémentation + revue + documentation), confiez la coordination à une session principale qui délègue à vos [Rôles d'agent](/fr/docs/agent-roles) (`@fixer`, `@reviewer`, `@docs`). Les sessions enfants se replient sous le parent sans spam de non-lus et réveillent automatiquement le coordinateur à la fin de leur tour ([Collaboration multi-agents](/fr/docs/agent-collaboration)).
+
+Vous cherchez des scripts d'isolation de ports et de bases de données par worktree ainsi qu'un comparatif face à Conductor, T3 Code et Orca ? Consultez [Une alternative mobile à Conductor pour les worktrees Git en parallèle](/fr/blog/guides/mobile-conductor-alternative/).
 
 <SessionListPreview locale="fr" />
 
@@ -70,9 +72,9 @@ L'archivage allège la liste active et récupère l'espace disque des [worktrees
 </Step>
 </Steps>
 
-## Quatre habitudes qui démultiplient votre efficacité
+## Quatre pratiques pour un travail parallèle efficace
 
-Une fois la boucle quotidienne acquise, ces quatre pratiques transforment Lody en véritable système d'ingénierie reproductible :
+Une fois la boucle quotidienne acquise, ces quatre pratiques réduisent la configuration et augmentent votre productivité :
 
 ### 1. Montez une petite équipe d'agents via `@rôle`
 
@@ -149,7 +151,7 @@ Oui. [GitLab](/fr/docs/gitlab) prend en charge les worktrees, merge requests, su
 
 ### Que faire si j'atteins la limite de quota d'un fournisseur en cours de journée ?
 
-Activez **Reprise après limite de capacité** dans [Automations](/fr/docs/automations) pour reprendre automatiquement les tours mis en pause dès le retour du quota, ou changez de fournisseur en cours de session depuis le compositeur (voir [Sessions](/fr/docs/session)).
+Activez **Reprise après limite de capacité** dans [Automations](/fr/docs/automations/) pour reprendre automatiquement les tours mis en pause dès le retour du quota, ou changez de fournisseur en cours de session depuis le compositeur (voir [Sessions](/fr/docs/session/)). Pour un guide pas à pas de reprise d'un fil bloqué, consultez [Vous avez atteint la limite de 5 heures de Claude Code ? Passez à Codex ou Antigravity](/fr/blog/guides/switch-claude-code-codex-antigravity/).
 
 ## Pour continuer
 

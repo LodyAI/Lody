@@ -25,7 +25,7 @@ export {
   type VerifiedPasskeyRegistration,
 } from './crypto';
 export {
-  MAX_VAULT_PASSWORD_GENERATIONS,
+  readLatestPasswordWraps,
   passwordWrapEntryId,
   generateRecoveryVaultId,
   createRecoveryVault,

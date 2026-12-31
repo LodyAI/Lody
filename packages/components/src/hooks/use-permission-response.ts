@@ -1,10 +1,6 @@
 import { useCallback } from 'react';
 import { useAtomValue } from 'jotai';
-import type {
-  SessionId,
-  PermissionOutcome,
-  PermissionResponsePromptBinding,
-} from '@lody/shared';
+import type { SessionId, PermissionOutcome, PermissionResponsePromptBinding } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 
 /**

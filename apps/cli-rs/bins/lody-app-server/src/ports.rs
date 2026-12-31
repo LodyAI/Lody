@@ -3,24 +3,21 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_app_protocol::{
-    CatalogEventDto, ClientCommandDto, ClientEventDto, ClientEventKindDto, ClientReplyDto,
-    ClientStatusDto, DaemonStartParams, DaemonStatusResult, DaemonStopParams, DaemonStopResult,
-    E2eeStateDto, FileResolveLocalParams, FileResolveLocalResult, HostAuthTokenParams,
+    ClientCommandDto, ClientReplyDto, DaemonStartParams, DaemonStatusResult, DaemonStopParams,
+    DaemonStopResult, FileResolveLocalParams, FileResolveLocalResult, HostAuthTokenParams,
     HostAuthTokenResult, HostKekUnwrapParams, HostKekUnwrapResult, HostKekWrapParams,
     HostKekWrapResult, HostPasskeyAssertParams, HostPasskeyAssertResult,
     HostRecoveryFileDialogParams, HostRecoveryFileDialogResult, MachineRpcParams, MachineRpcResult,
     McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
     McpToolDescriptor, PreviewEndpointInfo, PreviewEndpointReportParams,
     PreviewEndpointReportResult, PreviewEndpointRevokeParams, PreviewEndpointRevokeResult,
-    PreviewEndpointStatusParams, PreviewEndpointStatusResult, ProfileSwitchParams,
-    ProfileSwitchResult, RunnerInvocationScope, SessionCallToolParams, SessionCallToolResult,
-    SessionEventDto,
+    PreviewEndpointStatusParams, PreviewEndpointStatusResult, RunnerInvocationScope,
+    SessionCallToolParams, SessionCallToolResult,
 };
 use lody_client::{
-    CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientHostBridge, ClientReply,
-    ClientStartConfig, ClientStatus, E2eeState, ExternalDocBridgePort, KekCustodyPort,
-    LodyClientPort, PasskeyAssertionOutcome, PasskeyAssertionPort, PasskeyRegistrationOutcome,
-    RecoveryFileDialogPort, SessionEvent,
+    ClientCommand, ClientEvent, ClientEventKind, ClientHostBridge, ClientReply, ClientStartConfig,
+    ClientStatus, ExternalDocBridgePort, KekCustodyPort, LodyClientPort, PasskeyAssertionOutcome,
+    PasskeyAssertionPort, PasskeyRegistrationOutcome, RecoveryFileDialogPort,
 };
 use lody_core::{
     BackendCapabilities, BackendNetworkPolicy, OFFICIAL_CLOUD_SERVER_ID, ServerId, ServerProfile,
@@ -42,6 +39,8 @@ use zeroize::Zeroizing;
 pub struct RemoteDesktopHostBridge {
     coordinator: Arc<DesktopHostCoordinator>,
     default_target_origin: RwLock<Option<String>>,
+    rpc_streams_http: RwLock<Option<Arc<dyn lody_ports::RpcStreamsHttp>>>,
+    remote_machine_rpc: std::sync::OnceLock<Arc<dyn lody_client::RemoteMachineRpcPort>>,
 }
 
 impl RemoteDesktopHostBridge {
@@ -50,6 +49,20 @@ impl RemoteDesktopHostBridge {
         Self {
             coordinator,
             default_target_origin: RwLock::new(None),
+            rpc_streams_http: RwLock::new(None),
+            remote_machine_rpc: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Attaches, replaces, or clears the profile-configured HTTP client for Durable Streams JSON RPCs.
+    pub fn set_rpc_streams_http(&self, http: Option<Arc<dyn lody_ports::RpcStreamsHttp>>) {
+        *self.rpc_streams_http.write() = http;
+    }
+
+    /// Attaches the remote machine RPC port backed by `StreamsRemoteMachineRpc`.
+    pub fn set_remote_machine_rpc(&self, rpc: Option<Arc<dyn lody_client::RemoteMachineRpcPort>>) {
+        if let Some(rpc) = rpc {
+            drop(self.remote_machine_rpc.set(rpc));
         }
     }
 
@@ -58,11 +71,6 @@ impl RemoteDesktopHostBridge {
     pub fn with_default_target_origin(self, origin: Option<String>) -> Self {
         *self.default_target_origin.write() = origin;
         self
-    }
-
-    /// Updates the default target origin (e.g. after `profile/switch`).
-    pub fn set_default_target_origin(&self, origin: Option<String>) {
-        *self.default_target_origin.write() = origin;
     }
 
     /// Sends a direct `host/kek-wrap` reverse request to `DesktopHost`.
@@ -574,6 +582,14 @@ impl ClientHostBridge for RemoteDesktopHostBridge {
     fn recovery_file_dialog(&self) -> Option<&dyn RecoveryFileDialogPort> {
         Some(self)
     }
+
+    fn rpc_streams_http(&self) -> Option<Arc<dyn lody_ports::RpcStreamsHttp>> {
+        self.rpc_streams_http.read().clone()
+    }
+
+    fn remote_machine_rpc(&self) -> Option<&dyn lody_client::RemoteMachineRpcPort> {
+        self.remote_machine_rpc.get().map(Arc::as_ref)
+    }
 }
 
 /// Default in-memory [`ExternalDocBridgePort`] stub used until T10/T11 injects
@@ -919,10 +935,9 @@ impl LodyClientPort for StubLodyClientPort {
     }
 }
 
-/// Host control-plane port serving `DesktopHost` lifecycle RPCs (`profile/switch`, `daemon/*`).
+/// Host control-plane port serving `DesktopHost` lifecycle RPCs (`daemon/*`).
 #[async_trait]
 pub trait HostControlPort: Send + Sync {
-    async fn switch_profile(&self, params: ProfileSwitchParams) -> PortResult<ProfileSwitchResult>;
     async fn start_daemon(
         &self,
         params: DaemonStartParams,
@@ -937,6 +952,7 @@ pub struct DefaultHostControlPort {
     base_data_dir: PathBuf,
     client_port: Arc<dyn LodyClientPort>,
     host_bridge: Option<Arc<dyn ClientHostBridge>>,
+    default_network: BackendNetworkPolicy,
     state: Mutex<HostControlState>,
     transition_lock: tokio::sync::Mutex<()>,
 }
@@ -963,6 +979,7 @@ impl DefaultHostControlPort {
             base_data_dir,
             client_port,
             host_bridge: None,
+            default_network: BackendNetworkPolicy::default(),
             state: Mutex::new(HostControlState {
                 profile: None,
                 running: false,
@@ -992,6 +1009,11 @@ impl DefaultHostControlPort {
         self
     }
 
+    pub(crate) fn with_network_policy(mut self, network: BackendNetworkPolicy) -> Self {
+        self.default_network = network;
+        self
+    }
+
     async fn resolve_account_key(&self, profile: &ServerProfile) -> Option<ActiveAccountKey> {
         if !profile.supports(lody_ports::PlatformCapability::CloudSync) {
             return Some(ActiveAccountKey::Local);
@@ -999,21 +1021,7 @@ impl DefaultHostControlPort {
         let Some(bridge) = &self.host_bridge else {
             return Some(ActiveAccountKey::Local);
         };
-        let target_origin = profile
-            .discovery
-            .site_origin
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| {
-                let s = profile.discovery.auth_issuer_url.trim();
-                (!s.is_empty()).then(|| s.to_string())
-            })
-            .or_else(|| {
-                let s = profile.discovery.control_api_url.trim();
-                (!s.is_empty()).then(|| s.to_string())
-            });
+        let target_origin = profile.auth_target_origin();
         match bridge
             .current_account_identity(&profile.server_id, target_origin.as_deref())
             .await
@@ -1023,27 +1031,14 @@ impl DefaultHostControlPort {
         }
     }
 
-    fn build_profile(&self, params: &ProfileSwitchParams) -> PortResult<ServerProfile> {
-        if let (Some(origin), Some(raw_json)) = (&params.server_origin, &params.discovery_json) {
-            return ServerProfile::from_discovery_json(
-                origin,
-                raw_json,
-                BackendNetworkPolicy::default(),
-            );
-        }
-        let server_id = ServerId::new(&params.server_id)?;
-        let origin = params.server_origin.clone().unwrap_or_else(|| {
-            if server_id.is_official_cloud() {
-                "https://api.lody.ai".to_string()
-            } else {
-                format!("https://{}.example", server_id.as_str())
-            }
-        });
+    fn build_default_local_profile(&self) -> PortResult<ServerProfile> {
+        let server_id = ServerId::new(OFFICIAL_CLOUD_SERVER_ID)?;
+        let origin = "https://api.lody.ai".to_string();
         let discovery = WellKnownDiscoveryDoc {
             schema_version: 1,
             instance_id: server_id.as_str().to_string(),
-            control_api_url: format!("{}/api", origin.trim_end_matches('/')),
-            auth_issuer_url: origin.trim_end_matches('/').to_string(),
+            control_api_url: format!("{origin}/api"),
+            auth_issuer_url: origin.clone(),
             site_origin: None,
             auth_methods: vec![],
             streams_sync_url: None,
@@ -1057,47 +1052,13 @@ impl DefaultHostControlPort {
             server_id,
             server_origin: origin,
             discovery,
-            network: BackendNetworkPolicy::default(),
+            network: self.default_network.clone(),
         })
     }
 }
 
 #[async_trait]
 impl HostControlPort for DefaultHostControlPort {
-    async fn switch_profile(&self, params: ProfileSwitchParams) -> PortResult<ProfileSwitchResult> {
-        let _guard = self.transition_lock.lock().await;
-        let profile = self.build_profile(&params)?;
-        let scoped_dir = profile.scoped_data_dir(&self.base_data_dir);
-        let server_id_str = profile.server_id.as_str().to_string();
-        let initial_ws = params.initial_workspace_id.clone();
-        let current_account_key = self.resolve_account_key(&profile).await;
-
-        self.client_port
-            .start(ClientStartConfig {
-                server_profile: profile.clone(),
-                base_data_dir: self.base_data_dir.clone(),
-                initial_workspace_id: initial_ws.clone(),
-                read_only_offline: params.read_only_offline,
-            })
-            .await?;
-
-        {
-            let mut guard = self.state.lock();
-            guard.running = true;
-            guard.read_only_offline = params.read_only_offline;
-            guard.active_server_id = server_id_str.clone();
-            guard.profile = Some(profile);
-            guard.active_workspace_id = initial_ws.clone();
-            guard.active_account_key = current_account_key;
-        }
-
-        Ok(ProfileSwitchResult {
-            server_id: server_id_str,
-            scoped_data_dir: scoped_dir.to_string_lossy().into_owned(),
-            active_workspace_id: initial_ws,
-        })
-    }
-
     async fn start_daemon(
         &self,
         params: DaemonStartParams,
@@ -1108,13 +1069,7 @@ impl HostControlPort for DefaultHostControlPort {
             let guard = self.state.lock();
             match guard.profile.clone() {
                 Some(profile) => profile,
-                None => self.build_profile(&ProfileSwitchParams {
-                    server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
-                    server_origin: None,
-                    discovery_json: None,
-                    initial_workspace_id: params.workspace_id.clone(),
-                    read_only_offline: params.read_only_offline,
-                })?,
+                None => self.build_default_local_profile()?,
             }
         };
         let current_account_key = if !profile.supports(lody_ports::PlatformCapability::CloudSync) {
@@ -1252,6 +1207,12 @@ pub trait AgentRunnerPort: Send + Sync {
         &self,
         params: PreviewEndpointRevokeParams,
     ) -> PortResult<PreviewEndpointRevokeResult>;
+    #[cfg(test)]
+    async fn resolve_active_runner_user_id_for_test(&self) -> PortResult<lody_ports::UserId> {
+        Err(PortError::capability_unavailable(
+            "resolve_active_runner_user_id_for_test",
+        ))
+    }
 }
 
 /// Default [`AgentRunnerPort`] stub validating loopback preview hosts, path traversal,
@@ -1632,76 +1593,4 @@ pub fn from_lody_client_reply(reply: ClientReply) -> ClientReplyDto {
             data,
         },
     }
-}
-
-/// Converts a `lody_client::ClientEvent` to a protocol [`ClientEventDto`], returning
-/// `None` for mobile-only `ClientEventKind::Runtime` envelopes.
-pub fn from_lody_client_event(event: ClientEvent) -> Option<ClientEventDto> {
-    let kind = match event.kind {
-        ClientEventKind::Catalog(c) => ClientEventKindDto::Catalog(match c {
-            CatalogEvent::WorkspaceAttached {
-                workspace_id,
-                security_mode,
-            } => CatalogEventDto::WorkspaceAttached {
-                workspace_id,
-                security_mode,
-            },
-            CatalogEvent::WorkspaceDetached { workspace_id } => {
-                CatalogEventDto::WorkspaceDetached { workspace_id }
-            }
-            CatalogEvent::SessionListUpdated { workspace_id } => {
-                CatalogEventDto::SessionListUpdated { workspace_id }
-            }
-        }),
-        ClientEventKind::Session(s) => ClientEventKindDto::Session(match s {
-            SessionEvent::ActivityChanged {
-                workspace_id,
-                session_id,
-                state,
-            } => SessionEventDto::ActivityChanged {
-                workspace_id,
-                session_id,
-                state,
-            },
-            SessionEvent::HistoryAppended {
-                workspace_id,
-                session_id,
-                revision,
-            } => SessionEventDto::HistoryAppended {
-                workspace_id,
-                session_id,
-                revision,
-            },
-        }),
-        ClientEventKind::E2ee(e) => ClientEventKindDto::E2ee(match e {
-            E2eeState::Locked { workspace_id } => E2eeStateDto::Locked { workspace_id },
-            E2eeState::Unlocked {
-                workspace_id,
-                genesis_hash,
-            } => E2eeStateDto::Unlocked {
-                workspace_id,
-                genesis_hash,
-            },
-            E2eeState::PinRejected {
-                workspace_id,
-                reason,
-            } => E2eeStateDto::PinRejected {
-                workspace_id,
-                reason,
-            },
-        }),
-        ClientEventKind::Status(st) => ClientEventKindDto::Status(match st {
-            ClientStatus::Stopped => ClientStatusDto::Stopped,
-            ClientStatus::Starting => ClientStatusDto::Starting,
-            ClientStatus::Ready { active_workspace } => ClientStatusDto::Ready { active_workspace },
-            ClientStatus::Degraded { reason } => ClientStatusDto::Degraded { reason },
-        }),
-        ClientEventKind::Runtime { .. } => return None,
-    };
-
-    Some(ClientEventDto {
-        seq: event.seq,
-        timestamp_ms: event.timestamp_ms,
-        kind,
-    })
 }

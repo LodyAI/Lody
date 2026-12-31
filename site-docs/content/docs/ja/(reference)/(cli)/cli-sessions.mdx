@@ -99,11 +99,14 @@ echo '{"text":"CI build #412 failed on linux-x64"}' | \
 | --- | --- |
 | `lody project add [path]` | このマシン上のローカルプロジェクトディレクトリを登録 |
 | `lody project list` | ローカルデーモン経由でローカルプロジェクト一覧を取得、またはクラウドワークスペースカタログを検索 |
+| `lody project rename <project> <name>` | Lody に表示されるプロジェクト名を変更（ID・名前・パスで指定） |
 | `lody project delete` | 登録済みローカルプロジェクトを削除 |
 | `lody project worktree` | ワークツリーのスクリプトを表示、設定、削除します |
 
 ```bash
 lody project add .
+lody project add ./api --name "Billing API"
+lody project rename ./api "Payments API"
 lody project list
 lody project list --workspace my-team --kind local --machine build-box --json
 lody project list --workspace my-team --kind github --all-pages --json

@@ -239,7 +239,20 @@ fn is_session_active_with_heartbeat(meta: &Map<String, Value>, now_ms: i64) -> O
     }
 }
 
+/// Internal Tabs have their own receipts. An explicit null detaches a conversation
+/// even when it still carries its immutable opener.
+pub(crate) fn is_attached_conversation(meta: &Map<String, Value>) -> bool {
+    use crate::text::non_empty_str;
+    non_empty_str(meta.get("parentSessionId")).is_none()
+        && !matches!(meta.get("parentConversationId"), Some(Value::Null))
+        && (non_empty_str(meta.get("parentConversationId")).is_some()
+            || non_empty_str(meta.get("openedBySessionId")).is_some())
+}
+
 fn status_view_unread(meta: &Map<String, Value>, now_ms: i64) -> bool {
+    if is_attached_conversation(meta) {
+        return false;
+    }
     let message_ts = match meta.get("unreadMessageAt") {
         Some(Value::Null) => None,
         Some(v) => parse_timestamp_ms(Some(v)),
@@ -1108,13 +1121,6 @@ mod tests {
         fn upsert_session_meta(&self, meta: &lody_ports::SessionMetaSnapshot) -> PortResult<()> {
             self.inner.upsert_session_meta(meta)
         }
-        fn promote_next_queued_draft(
-            &self,
-            ws: &WorkspaceId,
-            sid: &SessionId,
-        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-            self.inner.promote_next_queued_draft(ws, sid)
-        }
         fn set_message_queue_paused(
             &self,
             ws: &WorkspaceId,
@@ -1122,13 +1128,6 @@ mod tests {
             paused: bool,
         ) -> PortResult<()> {
             self.inner.set_message_queue_paused(ws, sid, paused)
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            ws: &WorkspaceId,
-            keys: &[lody_ports::EpochKeyMaterial],
-        ) -> PortResult<()> {
-            self.inner.install_workspace_epoch_keys(ws, keys)
         }
     }
 
@@ -1192,9 +1191,23 @@ mod tests {
         let now = 1_700_000_000_000_i64;
         let sessions = vec![
             (
+                "attached".to_string(),
+                json!({
+                    "id": "attached",
+                    "userId": "u-1",
+                    "parentConversationId": "s-run-a",
+                    "lastMessageAt": now,
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+            (
                 "s-unread".to_string(),
                 json!({
                     "id": "s-unread",
+                    "openedBySessionId": "s-run-a",
+                    "parentConversationId": null,
                     "userId": "u-1",
                     "title": "Unread task",
                     "cliType": "builtin",

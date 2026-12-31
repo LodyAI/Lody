@@ -62,10 +62,15 @@ export async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 
   expect(child.exitCode).toBe(0)
 }
 
-export async function createDesktop(appServer?: {
-  binary: string
-  attach?: () => Promise<{ endpoint: string; uiToken: string }>
-}) {
+export async function createDesktop(
+  appServer?: {
+    binary: string
+    attach?: () => Promise<{ endpoint: string; uiToken: string }>
+  },
+  serverOptions?: {
+    mirrorCrossDomainCookiesOnly?: boolean
+  }
+) {
   const { startMobileSelfhostServer } =
     await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
   const {
@@ -85,7 +90,8 @@ export async function createDesktop(appServer?: {
     httpOnly: true,
     publicUrl: '',
     startDaemon: false,
-    seedE2ee: false
+    seedE2ee: false,
+    mirrorCrossDomainCookiesOnly: serverOptions?.mirrorCrossDomainCookiesOnly
   })
   const {
     convexUrl: url,
@@ -141,6 +147,7 @@ export async function createDesktop(appServer?: {
   let app: ElectronApplication | undefined
   let page: Page
   let env: Record<string, string>
+  let activeAppServer = appServer
   const engineDir = join(box.dataDir, 'native-repo', 'v1')
   const engine = async () =>
     JSON.parse(await readFile(join(engineDir, 'engine.json'), 'utf8')) as {
@@ -151,7 +158,9 @@ export async function createDesktop(appServer?: {
   let daemonPid: number | undefined
   async function invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T> {
     const target =
-      appServer && /^(e2ee|nativeWorkspaceMeta)\./.test(channel) ? '__LODY_E2E_BRIDGE__' : 'ipc'
+      activeAppServer && /^(e2ee|nativeWorkspaceMeta)\./.test(channel)
+        ? '__LODY_E2E_BRIDGE__'
+        : 'ipc'
     await page.waitForFunction((target) => !!Reflect.get(window, target), target)
     return page.evaluate(
       ({ target, channel, args }) => Reflect.get(window, target).invoke(channel, ...args),
@@ -171,22 +180,24 @@ export async function createDesktop(appServer?: {
   async function agentUnlocked(workspaceId: string) {
     type E2ee = { workspaces?: unknown[] }
     const e2ee = async (): Promise<E2ee | undefined> =>
-      appServer
+      activeAppServer
         ? (await invoke<{ runtime?: { e2ee?: E2ee } }>('cli.getState')).runtime?.e2ee
         : (await doctor()).e2ee
     await expect
       .poll(async () => (await e2ee())?.workspaces ?? [], { timeout: 25000 })
       .toContainEqual(expect.objectContaining({ workspaceId, state: 'unlocked' }))
   }
-  async function launch() {
-    const attachment = await appServer?.attach?.()
+  async function launch(launchOptions?: { appServer?: typeof appServer | null }) {
+    activeAppServer =
+      launchOptions?.appServer === undefined ? appServer : (launchOptions.appServer ?? undefined)
+    const attachment = await activeAppServer?.attach?.()
     env = box.env({
       ...(await allocateE2eeHostEndpoint()),
-      ...(appServer && {
+      ...(activeAppServer && {
         LODY_DESKTOP_APP_SERVER: '1',
-        LODY_APP_SERVER_BIN: appServer.binary
+        LODY_APP_SERVER_BIN: activeAppServer.binary
       }),
-      ...(!appServer && { LODY_NATIVE_WORKSPACE_META: '1', LODY_NATIVE_E2EE: '1' }),
+      ...(!activeAppServer && { LODY_NATIVE_WORKSPACE_META: '1', LODY_NATIVE_E2EE: '1' }),
       ...(attachment && {
         LODY_APP_SERVER_ENDPOINT: attachment.endpoint,
         LODY_APP_SERVER_UI_TOKEN: attachment.uiToken
@@ -226,6 +237,13 @@ export async function createDesktop(appServer?: {
         reactErrors.push(m.text())
     })
     page = await app.firstWindow()
+    // Playwright's default unhandled-dialog path calls `dialog.close()` without catching;
+    // during Electron window teardown (`beforeunload`), Electron may close the dialog first
+    // and surface an unhandled CDP `No dialog is showing` error.
+    page.on('dialog', (dialog) => {
+      const action = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
+      void action.catch(() => undefined)
+    })
     await page.waitForFunction(() => !!Reflect.get(window, 'ipc'))
     expect(
       await page.evaluate(

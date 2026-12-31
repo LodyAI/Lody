@@ -4,7 +4,7 @@ use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, PortResult, VerifiedPrincipal,
     WorkspaceId,
 };
-use lody_entry::{DaemonRunMetadata, LocalDaemonOptions, serve_local_daemon_with_options};
+use lody_entry::{DaemonRunMetadata, LocalDaemonOptions, serve_local_daemon};
 use lody_ports::MachineId;
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -96,7 +96,7 @@ async fn machine_git_host_control_list_over_local_ipc() {
         let home = home.clone();
         let shutdown = shutdown.clone();
         async move {
-            serve_local_daemon_with_options(
+            serve_local_daemon(
                 &data,
                 &home,
                 "lody-oss",

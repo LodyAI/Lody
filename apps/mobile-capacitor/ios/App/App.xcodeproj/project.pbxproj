@@ -29,8 +29,6 @@
 		B0D1A0000000000000000007 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B0D1A0000000000000000016 /* Assets.xcassets */; };
 		B0D1A0000000000000000008 /* LodyLiveActivityPermissionActionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0D1A0000000000000000017 /* LodyLiveActivityPermissionActionStore.swift */; };
 		B0D1A0000000000000000009 /* LodyLiveActivityPermissionActionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0D1A0000000000000000017 /* LodyLiveActivityPermissionActionStore.swift */; };
-		B0D1A000000000000000000A /* LodyLiveActivityPermissionResponseIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0D1A0000000000000000018 /* LodyLiveActivityPermissionResponseIntent.swift */; };
-		B0D1A000000000000000000B /* LodyLiveActivityPermissionResponseIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0D1A0000000000000000018 /* LodyLiveActivityPermissionResponseIntent.swift */; };
 		B0D1A0000000000000000060 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = B0D1A0000000000000000063 /* Localizable.strings */; };
 		B0D1A0000000000000000064 /* LodyLiveActivityLocalization.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0D1A0000000000000000066 /* LodyLiveActivityLocalization.swift */; };
 		B0D1A0000000000000000065 /* LodyLiveActivityLocalization.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0D1A0000000000000000066 /* LodyLiveActivityLocalization.swift */; };
@@ -124,7 +122,6 @@
 		B0D1A0000000000000000015 /* LodyLiveActivityWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = LodyLiveActivityWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		B0D1A0000000000000000016 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B0D1A0000000000000000017 /* LodyLiveActivityPermissionActionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LodyLiveActivityPermissionActionStore.swift; sourceTree = "<group>"; };
-		B0D1A0000000000000000018 /* LodyLiveActivityPermissionResponseIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LodyLiveActivityPermissionResponseIntent.swift; sourceTree = "<group>"; };
 		B0D1A0000000000000000019 /* LodyLiveActivityWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LodyLiveActivityWidget.entitlements; sourceTree = "<group>"; };
 		B0D1A0000000000000000061 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
 		B0D1A0000000000000000062 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
@@ -305,7 +302,6 @@
 				B0D1D0000000000000000011 /* LodyProviderQuotaWidget.swift */,
 				B0D1B0000000000000000014 /* LodyWidgetAppearance.swift */,
 				B0D1B0000000000000000013 /* PrivacyInfo.xcprivacy */,
-				B0D1A0000000000000000018 /* LodyLiveActivityPermissionResponseIntent.swift */,
 				B0D1A0000000000000000014 /* Info.plist */,
 				B0D1A0000000000000000019 /* LodyLiveActivityWidget.entitlements */,
 				B0D1A0000000000000000016 /* Assets.xcassets */,
@@ -580,7 +576,6 @@
 				B0D1A0000000000000000003 /* LodyConversationLiveActivityAttributes.swift in Sources */,
 				B0D1A0000000000000000008 /* LodyLiveActivityPermissionActionStore.swift in Sources */,
 				B0D1A0000000000000000064 /* LodyLiveActivityLocalization.swift in Sources */,
-				B0D1A000000000000000000B /* LodyLiveActivityPermissionResponseIntent.swift in Sources */,
 				504EC3081FED79650016851F /* AppDelegate.swift in Sources */,
 				B0D1A00000000000000000F7 /* SceneDelegate.swift in Sources */,
 			);
@@ -601,7 +596,6 @@
 				B0D1C0000000000000000003 /* LodyTokenUsageWidget.swift in Sources */,
 				B0D1D0000000000000000002 /* LodyProviderQuotaWidgetStore.swift in Sources */,
 				B0D1D0000000000000000003 /* LodyProviderQuotaWidget.swift in Sources */,
-				B0D1A000000000000000000A /* LodyLiveActivityPermissionResponseIntent.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

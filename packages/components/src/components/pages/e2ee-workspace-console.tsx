@@ -26,12 +26,14 @@ import { useNavigate } from '@tanstack/react-router';
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,
   type ComponentProps,
   type ReactNode,
 } from 'react';
+import { Result } from 'effect';
 import { Alert } from '@lody/ui/alert';
 import { useSetAtom } from 'jotai';
 import { RouteMessage } from '@/components/route-message';
@@ -72,9 +74,11 @@ import {
 import { E2eeConsoleSection, type E2eeConsoleTab } from '@/components/pages/e2ee-console-section';
 import {
   appendLedgerHistory,
+  bytesToHex,
   hostLedgerHistory,
   type VerifiedLedgerHistory,
 } from '@/lib/e2ee-ledger-history';
+import { auditLedgerHistory, mergeAuditedLedgerHistory } from '@/lib/e2ee-ledger-audit';
 import {
   readE2eeGenesisPin,
   readWorkspaceModeEvidence,
@@ -91,8 +95,13 @@ import {
   e2eeControlDiagnostics,
   type E2eeControlFailure,
 } from '@/lib/e2ee-control-failure';
-import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
-import { E2eeWebAssemblyUnavailableError } from '../../providers/cloud-e2ee-workspaces';
+import { isWebAssemblyCryptoAvailable, ledgerStateDigest } from '@lody/e2ee-core/protocol';
+import { useOptionalAuthenticatedConvex } from '../../hooks/use-authenticated-convex';
+import {
+  E2EE_WORKSPACE_ACTION_TIMEOUT_MS,
+  E2eeAccountUnavailableError,
+  E2eeWebAssemblyUnavailableError,
+} from '../../providers/cloud-e2ee-workspaces';
 
 // Retain actual incomplete reader owners across control-page unmounts.
 const retiredReaders = createWorkspaceRuntimeRetirements();
@@ -206,8 +215,32 @@ export function E2eeWorkspaceConsole({
   const scope = JSON.stringify([accountId, workspaceId, generation]);
   const manualPairing = manualPairingFor === identity;
   const scopeRef = useRef(scope);
-  const readOwner = useRef<{ publish?: () => Promise<void> } | null>(null);
+  const readOwner = useRef<{ publish?: () => Promise<void>; authChanged?: () => void } | null>(
+    null
+  );
+  const auth = useOptionalAuthenticatedConvex();
+  const liveAuth = useRef({ auth, session });
+  useLayoutEffect(() => {
+    liveAuth.current = { auth, session };
+    readOwner.current?.authChanged?.();
+  }, [auth, session]);
   scopeRef.current = scope;
+  const [audited, setAudited] = useState<{
+    identity: string;
+    history: VerifiedLedgerHistory;
+  } | null>(null);
+  const [fullHistoryLoad, setFullHistoryLoad] = useState<{
+    identity: string;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+  const fullHistoryAbort = useRef<AbortController | null>(null);
+  useEffect(() => {
+    return () => {
+      fullHistoryAbort.current?.abort();
+      fullHistoryAbort.current = null;
+    };
+  }, [identity]);
   const [state, setState] = useState<{
     scope: string;
     identity: string;
@@ -276,6 +309,7 @@ export function E2eeWorkspaceConsole({
     const owner: NonNullable<typeof readOwner.current> = {};
     readOwner.current = owner;
     const isCurrent = () => !disposed && scopeRef.current === scope && readOwner.current === owner;
+    const initialAuth = liveAuth.current.auth;
     void (async () => {
       try {
         if (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) {
@@ -556,8 +590,54 @@ export function E2eeWorkspaceConsole({
             return;
           }
         }
+        // A retained creator pin needs remote continuity before pairing. Wait only
+        // here, without restarting the native reader or replaying a rejected RPC.
+        const creator =
+          nativeFailure?.code === 'missing-binding' && readerGenesis && initialAuth !== null;
+        let sessionId = initialAuth?.authSessionId;
+        const authState = () => {
+          const { auth, session } = liveAuth.current;
+          if (
+            !isCurrent() ||
+            !auth ||
+            auth.confirmedUnauthenticated ||
+            (sessionId && auth.authSessionId && sessionId !== auth.authSessionId)
+          )
+            return 'failed';
+          sessionId ??= auth.authSessionId;
+          if (auth.isAuthenticated && session.status === 'authenticated')
+            return session.user.id === accountId ? 'ready' : 'failed';
+          if (
+            auth.isLoading ||
+            auth.isRecovering ||
+            (auth.isAuthenticated && session.status === 'loading')
+          )
+            return 'pending';
+          return 'failed';
+        };
+        const waitForAuth = () => {
+          const state = authState();
+          if (state === 'ready') return;
+          if (state === 'failed') throw new E2eeAccountUnavailableError();
+          return new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => finish(false), E2EE_WORKSPACE_ACTION_TIMEOUT_MS);
+            const finish = (ready: boolean) => {
+              clearTimeout(timer);
+              owner.authChanged = undefined;
+              if (ready) resolve();
+              else reject(new E2eeAccountUnavailableError());
+            };
+            owner.authChanged = () => {
+              const next = authState();
+              if (next !== 'pending') finish(next === 'ready');
+            };
+          });
+        };
+        if (creator) await waitForAuth();
+        if (!isCurrent()) return;
         const descriptor = await port.describe({ workspaceId });
-        if (disposed) return;
+        if (creator) await waitForAuth();
+        if (!isCurrent()) return;
         if (
           descriptor.workspaceId !== workspaceId ||
           !('contentMode' in descriptor) ||
@@ -566,14 +646,32 @@ export function E2eeWorkspaceConsole({
         )
           throw new Error('Not an encrypted workspace');
         retainEncryptedWorkspaceMode(localStorage, accountId, descriptor);
-        const page = await port.history({ workspaceId });
-        if (disposed) return;
-        const history = appendLedgerHistory(null, page, {
-          workspaceId,
-          genesisHash: descriptor.genesisHash,
-          localPin: readE2eeGenesisPin(localStorage, accountId, workspaceId),
-          observed: readObservedLedgerTip(localStorage, accountId, workspaceId),
-        });
+        let history: VerifiedLedgerHistory | null = null;
+        // The full-screen approval page has no Load more action. A previous engine
+        // may have observed a checkpoint beyond the first page of this ledger.
+        do {
+          const page = await port.history({
+            workspaceId,
+            ...(history && {
+              cursor: history.page.nextCursor!,
+              checkpoint: history.page.checkpoint,
+            }),
+          });
+          if (creator) await waitForAuth();
+          if (!isCurrent()) return;
+          history = appendLedgerHistory(history, page, {
+            workspaceId,
+            genesisHash: descriptor.genesisHash,
+            localPin: readE2eeGenesisPin(localStorage, accountId, workspaceId),
+            observed: readObservedLedgerTip(localStorage, accountId, workspaceId),
+          });
+        } while (
+          nativeFailure?.code === 'missing-binding' &&
+          history.locallyPinned &&
+          history.continuityPending &&
+          history.upgradeRequiredAt === undefined &&
+          history.page.nextCursor !== null
+        );
         history.continuityPending = !retainObservedLedgerTip(
           localStorage,
           accountId,
@@ -652,6 +750,7 @@ export function E2eeWorkspaceConsole({
     })();
     return () => {
       disposed = true;
+      owner.authChanged?.();
       try {
         unsubscribeLedger?.();
       } catch {
@@ -690,6 +789,17 @@ export function E2eeWorkspaceConsole({
     };
   }, [scope, authenticated, port, workspaceId, directoryRevision]);
   const current = state.identity === identity ? state : null;
+  const currentHistory = current?.history ?? null;
+  const displayedHistory = useMemo(
+    () =>
+      currentHistory
+        ? mergeAuditedLedgerHistory(
+            currentHistory,
+            audited?.identity === identity ? audited.history : null
+          )
+        : null,
+    [currentHistory, audited, identity]
+  );
   const workspaceSlug =
     workspaces.status === 'ready'
       ? workspaces.workspaces.find((workspace) => workspace.id === workspaceId)?.slug
@@ -1070,8 +1180,15 @@ export function E2eeWorkspaceConsole({
     // failure keeps the full page with its repair actions.
     (!current.failure || current.failure.kind === 'approval-required') &&
     !current.custodyFailure &&
-    // A revoked device, including the one that created the workspace, pairs again.
+    // A creation pin identifies the ledger, not a device binding in the new engine.
+    // Keep the early unpinned path separate: pinned creators must verify continuity first.
     ((!current.history?.locallyPinned && current.nativeStatus?.deviceKind !== 'personal') ||
+      (authenticated &&
+        current.failure?.code === 'missing-binding' &&
+        current.history?.locallyPinned &&
+        !current.history.continuityPending &&
+        current.history.upgradeRequiredAt === undefined &&
+        (port.runtime.startAutomaticPairing || port.runtime.requestAccountPairing)) ||
       (current.failure?.kind === 'approval-required' && current.failure.code === 'device-revoked'))
   );
   if (
@@ -1146,6 +1263,52 @@ export function E2eeWorkspaceConsole({
         )}
     </>
   );
+  const loadFullHistory =
+    port &&
+    currentHistory?.locallyPinned &&
+    displayedHistory &&
+    displayedHistory.records.length < displayedHistory.view.length
+      ? () => {
+          if (fullHistoryAbort.current) return;
+          const controller = new AbortController();
+          fullHistoryAbort.current = controller;
+          const targetIdentity = identity;
+          const targetHistory = currentHistory;
+          setFullHistoryLoad({ identity: targetIdentity, loading: true, error: null });
+          void (async () => {
+            try {
+              const result = await auditLedgerHistory({
+                workspaceId,
+                genesisHash: bytesToHex(targetHistory.view.genesis.toBytes()),
+                expected: {
+                  length: targetHistory.view.length,
+                  headHash: bytesToHex(targetHistory.view.head.toBytes()),
+                  stateDigest: bytesToHex(
+                    Result.getOrThrow(ledgerStateDigest(targetHistory.view)).toBytes()
+                  ),
+                },
+                read: port.history,
+                signal: controller.signal,
+                progress: () => {},
+              });
+              if (!controller.signal.aborted) {
+                setAudited({ identity: targetIdentity, history: result.history });
+                setFullHistoryLoad({ identity: targetIdentity, loading: false, error: null });
+              }
+            } catch {
+              if (!controller.signal.aborted) {
+                setFullHistoryLoad({
+                  identity: targetIdentity,
+                  loading: false,
+                  error: t('e2ee.control.loadFullHistoryFailed'),
+                });
+              }
+            } finally {
+              if (fullHistoryAbort.current === controller) fullHistoryAbort.current = null;
+            }
+          })();
+        }
+      : undefined;
   return (
     <E2eeWorkspaceControlPage
       // Open disclosures belong to one workspace.
@@ -1202,7 +1365,7 @@ export function E2eeWorkspaceConsole({
         current?.scope === scope && !current.failure ? current.nativeStatus?.memberRole : undefined
       }
       genesisHash={current?.descriptor?.genesisHash}
-      history={current?.history ?? null}
+      history={displayedHistory}
       loading={!current || current.loading || current.scope !== scope}
       failure={current?.failure ?? null}
       unavailable={!port || !accountId}
@@ -1222,6 +1385,9 @@ export function E2eeWorkspaceConsole({
       onLoadMore={() => {
         void loadMore();
       }}
+      onLoadFullHistory={loadFullHistory}
+      loadingFullHistory={fullHistoryLoad?.identity === identity && fullHistoryLoad.loading}
+      fullHistoryError={fullHistoryLoad?.identity === identity ? fullHistoryLoad.error : null}
       onRefresh={refresh}
       onOpen={authorizedPersonal && presentation === 'page' ? openCurrentWorkspace : undefined}
       openDisabled={!workspaceSlug}
@@ -1297,6 +1463,10 @@ export function E2eeWorkspaceConsole({
             workspaceId={workspaceId}
             history={current.history}
             read={port.history}
+            onVerified={(verified) => {
+              setAudited({ identity, history: verified });
+              setFullHistoryLoad(null);
+            }}
           />
         </E2eeConsoleSection>
       )}

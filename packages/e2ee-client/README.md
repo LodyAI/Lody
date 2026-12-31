@@ -127,8 +127,10 @@ Layer with the fixed identity/scope, verified ledger source and installed-key hi
 its real policy owner remains responsible for canonical crypto, durable originals,
 generation pins and freshness. Absence omits both sharing methods. No empty handler
 advertises personal/member/machine approval or other unsupported product channels.
-Ordinary ledger management uses the existing submit/refresh/ACK workflows; member
-removal uses atomic remove-and-publish, and rotation resumes retained candidates.
+Ordinary ledger management uses the existing submit/refresh/ACK workflows.
+Owner removal publishes the next epoch atomically and immediately starts background
+mailbox delivery to remaining devices on the publishing session. Administrator
+removal leaves rotation to a separate key update. Rotation resumes retained candidates.
 
 Each open returns an ephemeral `readerOwner`; releasing it spares other readers.
 The optional `readerLeases: 'preallocated-v1'` contract accepts a unique caller label
@@ -221,6 +223,10 @@ for approval. `cancelPendingMemberJoin(workspaceId, expectedRequestId)` refuses 
 to retire it with `cancelPending`. Only a `cancelled` reply writes the terminal claim
 receipt, so the next invitation prepares a replacement identity; an `admitting` or
 `committed` reply is returned unchanged and the earlier join continues.
+
+After confirmed member removal, a new invitation prepares a separate device without
+retiring the approved request at the relay. Its originals remain intact. The new
+request survives retries and requires its own verified admission before activation.
 
 ## Post-quantum identities and possession evidence
 
@@ -369,6 +375,11 @@ any network step; the page shows the resulting code, and a computer also shows i
 ordinary `lody://pair/…` QR code. It then announces the request (account, workspace,
 genesis, device name, deadline) to the account's other devices. The announcement is
 discovery only and never carries the code.
+
+Settings can approve the code without opening the inbox. Once the host reports the
+opened workspace joined under the original `lookupId`, the requester marks its own
+announcement approved in the background. Key reception continues even if the notice
+fails and the announcement stays visible until expiry.
 
 An approving device first verifies its retained local identity before presenting an
 announcement. Nothing is signed until the person types, pastes or scans the new device's

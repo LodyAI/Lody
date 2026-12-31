@@ -1,5 +1,7 @@
-import { SessionFileRootIdSchema } from './project-path';
+import { SessionFileRootIdSchema, stripLeadingSlashWindowsDrivePath } from './project-path';
 import { z } from 'zod';
+
+export { stripLeadingSlashWindowsDrivePath };
 
 /**
  * File Preview v3 — the machine-side "just read this file and give it back"

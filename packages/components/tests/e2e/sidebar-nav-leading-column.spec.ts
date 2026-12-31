@@ -238,7 +238,9 @@ test('nav icons sit on the sidebar leading column', async ({ page }) => {
 test('session rows centre their last trailing mark on one column', async ({ page }) => {
   const measureCentres = async (story: string, expectedSlots: number, expectedIdle: number) => {
     await page.goto(`/iframe.html?id=${story}&viewMode=story`);
-    await expect(page.locator('[data-session-idle]')).toHaveCount(expectedIdle, { timeout: 30_000 });
+    await expect(page.locator('[data-session-idle]')).toHaveCount(expectedIdle, {
+      timeout: 30_000,
+    });
     const slots = page.locator('[data-session-row-end-slot]');
     await expect(slots).toHaveCount(expectedSlots);
     const centres = await slots.evaluateAll((nodes) => {
@@ -737,4 +739,224 @@ test('sidebar footer replaces Help with a blue update-ready button and shows Chi
   await expect(restartingButton).toBeDisabled();
   await expect(restartingButton).toHaveAttribute('aria-busy', 'true');
   await expect(restartingButton.locator('[data-slot="spinner"]')).toBeVisible();
+});
+
+test('show more and show less rows match one-line session row height and title column across sidebar lists', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1000, height: 900 });
+  await page.goto('/iframe.html?id=sidebar-row-end-slot--show-more-rows&viewMode=story');
+
+  const sessionList = page.locator('[data-show-more-list="session-list"]');
+  await expect(sessionList.locator('[data-sidebar-show-more]')).toBeVisible({ timeout: 30_000 });
+  await sessionList.locator('[data-sidebar-show-more]').click();
+  await expect(sessionList.locator('[data-sidebar-show-less]')).toBeVisible();
+
+  const lists = [
+    {
+      name: 'updated',
+      showMoreSelector: '[data-sidebar-updated-show-more]',
+      showLessSelector: '[data-sidebar-updated-show-less]',
+    },
+    {
+      name: 'session-list',
+      showMoreSelector: '[data-sidebar-show-more]',
+      showLessSelector: '[data-sidebar-show-less]',
+    },
+    {
+      name: 'local-project',
+      showMoreSelector: '[data-sidebar-show-more]',
+      showLessSelector: '[data-sidebar-show-less]',
+    },
+  ] as const;
+
+  for (const fontSize of [12, 14, 16, 18]) {
+    await page.evaluate(
+      (size) => document.documentElement.style.setProperty('--ui-font-size', `${size}px`),
+      fontSize
+    );
+    for (const list of lists) {
+      const measured = await page
+        .locator(`[data-show-more-list="${list.name}"]`)
+        .evaluate((container, selectors) => {
+          const textLeft = (element: Element | null) => {
+            if (!element) return null;
+            const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+            let node = walker.nextNode();
+            while (node) {
+              if (node.textContent && node.textContent.trim().length > 0) {
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                const rect = range.getClientRects()[0];
+                if (rect) return rect.left;
+              }
+              node = walker.nextNode();
+            }
+            return element.getBoundingClientRect().left;
+          };
+          const row = container.querySelector('[data-sidebar-session-id]');
+          const showMore = container.querySelector(selectors.showMoreSelector);
+          const showLess = container.querySelector(selectors.showLessSelector);
+          if (!row || !showMore || !showLess) return null;
+          return {
+            sessionRow: {
+              height: row.getBoundingClientRect().height,
+              titleLeft: textLeft(row),
+            },
+            showMore: {
+              height: showMore.getBoundingClientRect().height,
+              labelLeft: textLeft(showMore),
+            },
+            showLess: {
+              height: showLess.getBoundingClientRect().height,
+              labelLeft: textLeft(showLess),
+            },
+          };
+        }, list);
+
+      expect(measured, `${list.name} at ${fontSize}px`).not.toBeNull();
+      const { sessionRow, showMore, showLess } = measured!;
+      expect(sessionRow.titleLeft, `${list.name} titleLeft at ${fontSize}px`).not.toBeNull();
+      expect(showMore.labelLeft, `${list.name} showMore labelLeft at ${fontSize}px`).not.toBeNull();
+      expect(showLess.labelLeft, `${list.name} showLess labelLeft at ${fontSize}px`).not.toBeNull();
+      expect(
+        Math.abs(showMore.height - sessionRow.height),
+        `${list.name} showMore height ${showMore.height} vs row ${sessionRow.height} at ${fontSize}px`
+      ).toBeLessThan(0.5);
+      expect(
+        Math.abs(showLess.height - sessionRow.height),
+        `${list.name} showLess height ${showLess.height} vs row ${sessionRow.height} at ${fontSize}px`
+      ).toBeLessThan(0.5);
+      expect(
+        Math.abs(showMore.labelLeft! - sessionRow.titleLeft!),
+        `${list.name} showMore labelLeft ${showMore.labelLeft} vs row ${sessionRow.titleLeft} at ${fontSize}px`
+      ).toBeLessThanOrEqual(1);
+      expect(
+        Math.abs(showLess.labelLeft! - sessionRow.titleLeft!),
+        `${list.name} showLess labelLeft ${showLess.labelLeft} vs row ${sessionRow.titleLeft} at ${fontSize}px`
+      ).toBeLessThanOrEqual(1);
+      if (fontSize === 14) {
+        expect(
+          Math.abs(sessionRow.height - 26),
+          `${list.name} row height ${sessionRow.height} at 14px`
+        ).toBeLessThan(0.5);
+      }
+    }
+  }
+});
+
+test('desktop navigation keeps the rail and a borderless rounded frame when the list closes', async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  for (const state of ['navigation-rail-on-mac-os', 'navigation-rail-collapsed-on-mac-os']) {
+    await page.goto(`/iframe.html?id=components-lodysidebar--${state}&viewMode=story`);
+    const rail = page.locator('[data-navigation-rail]');
+    const frame = page.locator('[data-workspace-columns]');
+    const pane = frame.locator('[data-workspace-card]');
+    await expect(rail).toBeVisible({ timeout: 60_000 });
+    await expect(rail).toHaveCSS('width', '66px');
+    await expect(rail.getByRole('separator')).toHaveCount(0);
+    const bot = rail.locator('[data-navigation-rail-item="bot"]');
+    await expect(bot).toHaveCSS('width', '36px');
+    await expect(bot).toHaveCSS('height', '36px');
+    await expect(frame).toHaveCSS('box-shadow', 'none');
+    await expect(frame).toHaveCSS('border-width', '0px');
+    expect(await frame.evaluate((el) => getComputedStyle(el, '::after').content)).toBe('none');
+    await expect(pane).toHaveCSS('border-radius', '0px');
+    await expect(pane).toHaveCSS('box-shadow', 'none');
+    const edge = await frame.boundingBox();
+    const list = await rail.boundingBox();
+    const content = await pane.boundingBox();
+    expect(edge!.x).toBe(list!.x + list!.width);
+    expect(edge!.y).toBe(list!.y + 5);
+    expect(edge!.height).toBe(list!.height - 10);
+    expect(content!.y).toBe(edge!.y);
+    expect(content!.height).toBe(edge!.height);
+    expect(content!.x > edge!.x).toBe(!state.includes('collapsed'));
+    expect(
+      await frame.evaluate((el) => parseFloat(getComputedStyle(el).borderTopLeftRadius))
+    ).toBeGreaterThan(0);
+    const lights = page.locator('[data-story-window-button]');
+    await expect(lights).toHaveCount(3);
+    const firstAction = (await bot.boundingBox())!;
+    expect(firstAction.y - list!.y).toBe(40);
+    const sessions = await rail.locator('[data-navigation-rail-item="session"]').boundingBox();
+    expect(sessions!.y - firstAction.y - firstAction.height).toBe(6);
+    let lastEdge = list!.x;
+    for (const light of await lights.all()) {
+      const button = (await light.boundingBox())!;
+      expect(button.y - list!.y).toBe(10);
+      expect(button.x - lastEdge).toBe(lastEdge === list!.x ? 8 : 4);
+      lastEdge = button.x + button.width;
+    }
+    expect(edge!.x - lastEdge).toBe(8);
+    const toolbar = frame.locator('[data-rail-toolbar]');
+    for (const [index, name] of ['Back', 'Forward', 'Toggle Sidebar'].entries()) {
+      const control = toolbar.getByRole('button', { name, exact: true });
+      const box = (await control.boundingBox())!;
+      expect(box.x + box.width / 2).toBe(edge!.x + 22 + index * 30);
+      expect(box.y + box.height / 2).toBe(edge!.y + 17);
+    }
+    if (!state.includes('collapsed')) {
+      await expect(
+        frame.locator('[data-rail-list]').getByRole('heading', { name: 'Sessions' })
+      ).toHaveCount(0);
+      await expect(
+        frame.locator('[data-rail-list]').getByRole('button', { name: 'New chat', exact: true })
+      ).toHaveCount(0);
+    }
+    await pane.hover();
+    await expect(toolbar.locator('[data-sidebar-toggle]')).toHaveCSS('opacity', '1');
+    // A later drag region wins in Electron even if Chromium can click the button.
+    const regions = await toolbar.locator('button').evaluateAll((buttons) =>
+      buttons.map((button) => {
+        const rect = button.getBoundingClientRect();
+        const x = rect.left + rect.width / 2;
+        const y = rect.top + rect.height / 2;
+        const frame = button.closest('[data-workspace-columns]')!;
+        let region = 'none';
+        for (const element of frame.querySelectorAll('*')) {
+          const area = getComputedStyle(element).getPropertyValue('-webkit-app-region');
+          if (area !== 'drag' && area !== 'no-drag') continue;
+          const box = element.getBoundingClientRect();
+          if (x >= box.left && x < box.right && y >= box.top && y < box.bottom) region = area;
+        }
+        return region;
+      })
+    );
+    const collapsed = state.includes('collapsed');
+    expect(regions).toEqual(Array(collapsed ? 3 : 4).fill('no-drag'));
+    const create = toolbar.locator('[data-rail-create]');
+    const menu = page.getByRole('menu');
+    if (collapsed) {
+      await expect(create).toHaveCount(0);
+    } else {
+      await create.click();
+      await expect(menu.getByRole('menuitem')).toHaveCount(6);
+      for (const name of [
+        'Invite members',
+        'New chat',
+        'Connect folder',
+        'Connect a GitHub repository',
+        'Create Bot',
+        'Add AI provider',
+      ]) {
+        await expect(menu.getByRole('menuitem', { name })).toBeVisible();
+      }
+      await page.keyboard.press('Escape');
+    }
+    await rail.locator('[data-navigation-rail-item="workspace"]').click();
+    await expect(menu.getByRole('menuitemradio')).toHaveCount(3);
+    await expect(menu.getByRole('menuitemradio', { checked: true })).toContainText(
+      'Plus Plan · 3 members'
+    );
+    for (const name of ['Create workspace', 'Invite members', 'Archive', 'Settings']) {
+      await expect(menu.getByRole('menuitem', { name })).toBeVisible();
+    }
+    await menu.getByRole('menuitemradio', { name: 'Acme Studio' }).click();
+    await expect(rail.locator('[data-navigation-rail-item="workspace"]')).toHaveAccessibleName(
+      'Acme Studio'
+    );
+  }
 });

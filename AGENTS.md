@@ -7,7 +7,7 @@
 Read the ancestor and scoped `AGENTS.md` files for the paths you change, then
 the Specs, `.agents/docs/` pages, module READMEs, and the notes they link.
 Search notes before reversing a recorded decision. Triggers below also bind
-callers outside the owner's directory. [README.md](README.md#repository) lists
+callers outside the owner's directory. [CONTRIBUTING.md](CONTRIBUTING.md#repository-layout) lists
 directories and is not the rule source. Archives are history, not current authority.
 
 - Encrypted workspaces, account pairing, recovery, ledger identity, key delivery,

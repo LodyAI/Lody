@@ -3,10 +3,11 @@ title: '如何在 Lody 中調度任意程式開發 Agent'
 date: 2026-12-24
 description: '讓一個 Agent 在同一段對話裡分派任務。你可以搭配不同的 Agent，也能讓同一個角色在多個獨立的 Git 工作樹中並行作業。'
 tag: '指南'
-aiWritten: true
 ---
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
+
+*最後核對：2026 年 12 月。*
 
 <figure className="guide-media">
   <video
@@ -80,8 +81,12 @@ Lody 透過 MCP 提供[工作階段調度工具](/zh-hant/docs/session-orchestra
 
 如果任務之間有相依性，先完成大家都需要的變更。如果只想讓另一個 Agent 接手未完成的任務，可以[在目前的對話中切換 Agent](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)。
 
+如需更多協調者範本（包括梳理 PR 與 Issue、跨儲存庫協同修復與審查修復循環），請參閱[多 Agent 協作指南](/zh-hant/docs/agent-collaboration/)。
+
 [在 Lody 試試看](/zh-hant/download/)
 
-<footer className="guide-note">
-  本文由 AI 撰寫。影片使用範例結帳專案，回覆和程式碼變更由腳本預先設定。
-</footer>
+## 相關指南
+
+- [支援手機控制的 Conductor 替代方案：平行 Git Worktree](/zh-hant/blog/guides/mobile-conductor-alternative/) — 比較 macOS、Windows、Linux 與 iOS/Android 上的平行 Git worktree 協作工作區。
+- [用手機遠端控制 Claude Code 與 Codex](/zh-hant/blog/guides/remote-control-claude-code-codex-from-phone/) — 比較官方遠端應用、SSH + tmux、Happy 與 Lody，掌握行動端審查 Diff 與核准流程。
+- [與團隊分享並交接 Claude Code 工作階段](/zh-hant/blog/handoff-claude-code-session/) — 逐步示範如何邀請同事進入正在執行的同一工作階段、差異檢視與工作樹繼續開發。

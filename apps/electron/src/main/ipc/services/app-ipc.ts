@@ -29,7 +29,6 @@ import { prepareDetachedPanelWindow, updateDetachedPanelWindow } from '../../det
 import { windowShortcuts } from '../../window-shortcuts'
 import { openLinkInMainWindow } from '../../window'
 import { access } from 'node:fs/promises'
-import { isAbsolute } from 'node:path'
 import { app, BrowserWindow, nativeTheme, shell, systemPreferences } from 'electron'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import {
@@ -59,6 +58,7 @@ import {
 import { setMenuLanguage } from '../../menu'
 import { resolveOpenableLocalPath } from '../../services/local-file-open-policy'
 import { localFileActionError } from '../../services/local-file-action-error'
+import { normalizeLocalAbsoluteActionPath } from '../../services/local-path-launcher-core'
 import {
   approvePathLauncher,
   resolvePathLauncher,
@@ -83,6 +83,7 @@ import {
   isNativeWindowThemeSource,
   resolveNativeWindowTheme
 } from '../../window-theme'
+import { setNavigationRailVisible } from '../../window-buttons'
 import { writeStartupThemeSource } from '../../theme-settings'
 import {
   collectDesktopNativeDiagnostics,
@@ -461,6 +462,12 @@ export class AppIpc extends ProductWindowIpcService {
   }
 
   @IpcMethod()
+  async setNavigationRailVisible(visible: boolean): Promise<void> {
+    if (process.platform !== 'darwin' || typeof visible !== 'boolean') return
+    setNavigationRailVisible(this.getSenderWindow(), visible)
+  }
+
+  @IpcMethod()
   async getFullscreen() {
     const { event } = getIpcContext()
     return BrowserWindow.fromWebContents(event.sender)?.isFullScreen() ?? false
@@ -673,11 +680,8 @@ export class AppIpc extends ProductWindowIpcService {
 
   @IpcMethod()
   async revealLocalPath(pathRaw: unknown) {
-    if (typeof pathRaw !== 'string') {
-      return { revealed: false as const, error: 'invalid_path' }
-    }
-    const targetPath = pathRaw.trim()
-    if (!targetPath || !isAbsolute(targetPath)) {
+    const targetPath = normalizeLocalAbsoluteActionPath(pathRaw)
+    if (!targetPath) {
       return { revealed: false as const, error: 'invalid_path' }
     }
     try {
@@ -694,11 +698,8 @@ export class AppIpc extends ProductWindowIpcService {
   // would run; those can still use `revealLocalPath`.
   @IpcMethod()
   async openLocalPath(pathRaw: unknown) {
-    if (typeof pathRaw !== 'string') {
-      return { opened: false as const, error: 'invalid_path' }
-    }
-    const targetPath = pathRaw.trim()
-    if (!targetPath || !isAbsolute(targetPath)) {
+    const targetPath = normalizeLocalAbsoluteActionPath(pathRaw)
+    if (!targetPath) {
       return { opened: false as const, error: 'invalid_path' }
     }
     let openPath: string | null
@@ -856,10 +857,22 @@ export class AppIpc extends ProductWindowIpcService {
       connectionEpoch: null,
       upgradeState: 'idle' as const,
       upgradeMessage: null,
+      daemonPid: null,
       activeAgentTurns: null,
       runningServerVersion: null,
-      targetServerVersion: null
+      targetServerVersion: null,
+      recovery: null
     }
+  }
+
+  @IpcMethod()
+  async retryAppServerBridgeRecovery() {
+    assertProductWindowSender(getIpcContext().event)
+    const { appServerRuntime } = getIpcServiceDeps()
+    if (!appServerRuntime) {
+      return { ok: false, error: 'app_server_unavailable' }
+    }
+    return await appServerRuntime.retryBridgeRecovery()
   }
 
   @IpcMethod()

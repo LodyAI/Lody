@@ -97,7 +97,11 @@ export function replaceAppWindowLocation(path: string): void {
   }
 
   if (window.location.protocol === 'file:') {
-    const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+    const normalizedPath = path.startsWith('./')
+      ? `/${path.slice(2)}`
+      : path.startsWith('/')
+        ? path
+        : `/${path}`;
     window.location.replace(`${window.location.pathname}#${normalizedPath}`);
     return;
   }

@@ -1,9 +1,9 @@
 import {
-  canManageWorkspaceBot,
-  canReadWorkspaceBot,
-  findBotMemberChatSession,
+  canDirectChatWorkspaceBot,
   isBotSession,
   isSessionOwnedByBotWorkItems,
+  resolveBotChildSessionScopeForUser,
+  type BotChildSessionScope,
   type SessionMeta,
   type WorkspaceBot,
 } from '@lody/shared';
@@ -16,7 +16,6 @@ import { sessionLiveStatusesAtom } from '@/atoms/presence';
 import { sessionSendStatesAtom } from '@/atoms/session-send-status';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
-import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 
 /** Extracts the active session or Bot ID from a workspace route pathname. */
 export function extractActiveSessionIdFromPathname(pathname: string): string | null {
@@ -43,7 +42,7 @@ export function firstMarkdownLine(raw: string, maxChars?: number): string {
 export type WorkspaceBotSessionEntry = {
   readonly bot: WorkspaceBot;
   readonly session: SessionMeta;
-  readonly isOwner: boolean;
+  readonly childScope: BotChildSessionScope;
 };
 
 /**
@@ -56,8 +55,7 @@ export function useWorkspaceBotSessionIndex() {
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const metaReady = useAtomValue(docMetaCacheReadyAtom);
   const { allActiveSessions } = useVisibleSessionMetas();
-  const { botWorkItemsByBotId } = useWorkspaceCatalog();
-  const { bots } = useWorkspaceBotsCatalog();
+  const { bots, avatarsByBotId } = useWorkspaceBotsCatalog();
   const { currentUserId } = useMySessionScope();
   const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
   const sendStates = useAtomValue(sessionSendStatesAtom);
@@ -92,13 +90,14 @@ export function useWorkspaceBotSessionIndex() {
 
     for (const bot of bots) {
       knownBotIds.add(bot.id);
-      if (!currentUserId || !canReadWorkspaceBot(bot, currentUserId)) continue;
-      const isOwner = canManageWorkspaceBot(bot, currentUserId);
-      const session = isOwner
-        ? (sessionsById.get(bot.activeSessionId) ?? null)
-        : findBotMemberChatSession(allActiveSessions, bot, currentUserId);
+      if (!currentUserId || !canDirectChatWorkspaceBot(bot, currentUserId)) continue;
+      const session = sessionsById.get(bot.activeSessionId) ?? null;
       if (!session) continue;
-      const entry: WorkspaceBotSessionEntry = { bot, session, isOwner };
+      const entry: WorkspaceBotSessionEntry = {
+        bot,
+        session,
+        childScope: resolveBotChildSessionScopeForUser(bot, currentUserId),
+      };
       allBotOwnedSessionIds.add(session.id);
       allBotEntries.push(entry);
       if (!session.isArchived) {
@@ -107,18 +106,13 @@ export function useWorkspaceBotSessionIndex() {
       }
     }
 
-    const findByWorkItems = (
+    const findByBotSession = (
       session: SessionMeta,
       candidates: Iterable<WorkspaceBotSessionEntry>
     ): WorkspaceBotSessionEntry | null => {
       for (const candidate of candidates) {
         if (
-          isSessionOwnedByBotWorkItems(
-            session,
-            candidate.session.id,
-            candidate.isOwner ? botWorkItemsByBotId?.[candidate.bot.id] : undefined,
-            candidate.isOwner ? candidate.bot.id : null
-          )
+          isSessionOwnedByBotWorkItems(session, candidate.session.id, undefined, candidate.bot.id)
         ) {
           return candidate;
         }
@@ -127,6 +121,8 @@ export function useWorkspaceBotSessionIndex() {
     };
 
     const findOwnerBot = (session: SessionMeta): WorkspaceBotSessionEntry | null => {
+      // Bot-native contexts (main chats, triggers, channels, collab requests) are never worker tasks.
+      if (isBotSession(session)) return null;
       if (session.openedByBotId && botsById.has(session.openedByBotId)) {
         return botsById.get(session.openedByBotId)!;
       }
@@ -135,7 +131,7 @@ export function useWorkspaceBotSessionIndex() {
         return botsByActiveSessionId.get(directOwnerId)!;
       }
       if (botsByActiveSessionId.size === 0) return null;
-      return findByWorkItems(session, botsByActiveSessionId.values());
+      return findByBotSession(session, botsByActiveSessionId.values());
     };
 
     const isBotOwnedSession = (session: SessionMeta): boolean => {
@@ -144,7 +140,7 @@ export function useWorkspaceBotSessionIndex() {
       if (session.openedByBotId && knownBotIds.has(session.openedByBotId)) return true;
       const directOwnerId = session.openedBySessionId ?? session.parentSessionId;
       if (directOwnerId && allBotOwnedSessionIds.has(directOwnerId)) return true;
-      return findByWorkItems(session, allBotEntries) !== null;
+      return findByBotSession(session, allBotEntries) !== null;
     };
 
     return {
@@ -153,10 +149,11 @@ export function useWorkspaceBotSessionIndex() {
       findOwnerBot,
       isBotOwnedSession,
     };
-  }, [allActiveSessions, botWorkItemsByBotId, bots, currentUserId]);
+  }, [allActiveSessions, bots, currentUserId]);
 
   return {
     allActiveSessions,
+    avatarsByBotId,
     childSessionsByParent,
     currentRouteTarget,
     currentUserId,

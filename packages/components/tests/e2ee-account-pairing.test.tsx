@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { toastManager } from '../src/lib/toast';
 import {
   postHogPrivacy,
   installWorkspaceTelemetryScope,
@@ -889,11 +890,6 @@ describe('automatic pairing product flow', () => {
     const phase = () => testId('e2ee-lost-access-confirm')?.getAttribute('data-lost-access-phase');
     await tick(LOST_ACCESS_SLOW_MS);
     expect(text() + document.body.textContent).toContain('e2ee.lostAccess.slow');
-    // An unanswered request cannot be dismissed while its result is pending.
-    await act(async () =>
-      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
-    );
-    expect(testId('e2ee-lost-access-confirm')).not.toBeNull();
     await tick(LOST_ACCESS_BOUND_MS - LOST_ACCESS_SLOW_MS);
     // Still listed after the bound: unknown, never failed or deleted.
     expect(phase()).toBe('unknown');
@@ -927,6 +923,30 @@ describe('automatic pairing product flow', () => {
     await act(async () => second.settle!.reject(new TypeError('Failed to fetch')));
     expect(testId('e2ee-lost-access-removed')).not.toBeNull();
     expect(second.submits).toHaveLength(2);
+  });
+
+  it('lets a pending deletion be closed and still reports how it ended', async () => {
+    const port = removalPort(async () => true);
+    await renderWaiting(waitingRuntime([]), {
+      workspaceName: 'Alpha',
+      accountRole: 'owner',
+      removal: port.removal,
+      onBackToWorkspaces: () => {},
+      onRemoved: () => {},
+    });
+    await click('e2ee.lostAccess.entry');
+    await act(async () => (testId('e2ee-lost-access-delete') as HTMLButtonElement).click());
+    await typeName('Alpha');
+    await act(async () => (testId('e2ee-lost-access-submit') as HTMLButtonElement).click());
+    await act(async () =>
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    );
+    expect(testId('e2ee-lost-access-confirm')).toBeNull();
+    const reported = vi.spyOn(toastManager, 'add');
+    await act(async () => port.settle!.resolve());
+    expect(reported.mock.lastCall?.[0].title).toContain('e2ee.lostAccess.deleted');
+    expect(port.refreshes).toBe(1);
+    reported.mockRestore();
   });
 
   it('discards a late recovery result after switching account runtime and workspace', async () => {

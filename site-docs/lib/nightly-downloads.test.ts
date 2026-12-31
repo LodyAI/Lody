@@ -9,14 +9,9 @@ import {
 const base = 'https://downloads.example.test/production/nightly';
 const version = '0.89.4-nightly.42';
 function manifestForVersion(displayVersion: string) {
-  const files = [
-    'arm64.dmg',
-    'x64.dmg',
-    'x64-setup.exe',
-    'x64.AppImage',
-    'x64.deb',
-    'x64.snap',
-  ].map((suffix) => `Lody-${displayVersion}-${suffix.replace(/\.([^.]+)$/u, '-nightly.$1')}`);
+  const files = ['arm64.dmg', 'x64-setup.exe', 'x64.AppImage', 'x64.deb', 'x64.snap'].map(
+    (suffix) => `Lody-${displayVersion}-${suffix.replace(/\.([^.]+)$/u, '-nightly.$1')}`
+  );
   return {
     minimumStableVersion: '0.100.1',
     schema: 1,
@@ -39,8 +34,17 @@ void test('Nightly download links cover the full published matrix at immutable U
   );
   assert.deepEqual(
     release.downloads.map((item) => item.platform),
-    ['mac', 'mac', 'win', 'linux', 'linux', 'linux']
+    ['mac', 'win', 'linux', 'linux', 'linux']
   );
+});
+
+void test('a manifest from before the Intel Mac retirement still loads without offering its Intel DMG', () => {
+  const intel = `Lody-${version}-x64-nightly.dmg`;
+  const release = parseNightlyRelease(
+    { ...manifest, files: [...files, intel], downloads: { ...manifest.downloads, [intel]: intel } },
+    base
+  );
+  assert.deepEqual(release, parseNightlyRelease(manifest, base));
 });
 
 void test('zero-based Nightly cycles produce all installer links without accepting malformed counters', () => {
@@ -62,7 +66,7 @@ void test('Nightly refuses missing, mixed, mutable or external installers', () =
   for (const replacement of [
     'https://evil.example/installer',
     '../latest.exe',
-    'Lody-latest-x64.dmg',
+    'Lody-latest-arm64.dmg',
     `Lody-0.89.4-nightly.41-arm64-nightly.dmg`,
   ]) {
     assert.throws(() =>
@@ -116,7 +120,7 @@ void test('Android appears only with a matching immutable APK in both manifest l
     label: 'APK',
     href: `${base}/${apk}`,
   });
-  assert.equal(parseNightlyRelease(manifest, base).downloads.length, 6);
+  assert.equal(parseNightlyRelease(manifest, base).downloads.length, 5);
   for (const invalid of [
     { ...mobile, files },
     { ...mobile, downloads: manifest.downloads },
@@ -174,7 +178,7 @@ void test('Linux ARM64 is additive for old manifests but requires a complete mat
     { platform: 'linux', label: 'AppImage · ARM64', href: `${base}/${armFiles[0]}` },
     { platform: 'linux', label: 'Debian / Ubuntu · ARM64', href: `${base}/${armFiles[1]}` },
   ]);
-  assert.equal(parseNightlyRelease(manifest, base).downloads.length, 6);
+  assert.equal(parseNightlyRelease(manifest, base).downloads.length, 5);
   for (const file of armFiles) {
     assert.throws(() =>
       parseNightlyRelease({ ...arm, files: arm.files.filter((name) => name !== file) }, base)

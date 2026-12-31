@@ -1,5 +1,6 @@
 import { WorkspaceOwnershipTransfer } from '@/components/settings/workspace-ownership-transfer';
 import { E2eeSecurityPanel } from '@/components/settings/e2ee/security-panel';
+import { SettingsStoryProviders } from './settings-story-shell';
 import type { Meta, StoryObj } from '@storybook/react';
 import { Button } from '@lody/ui/button';
 import { CompactRow } from '@/components/settings/compact-layout';
@@ -133,6 +134,13 @@ const defaultProps: AccountSettingsPureProps = {
 const meta = {
   title: 'Settings/AccountSettings',
   component: AccountSettingsPure,
+  decorators: [
+    (Story) => (
+      <SettingsStoryProviders capabilities={['cloudAccount', 'teamSharing']}>
+        <Story />
+      </SettingsStoryProviders>
+    ),
+  ],
   parameters: {
     layout: 'fullscreen',
   },
@@ -174,6 +182,7 @@ export const WithPendingInvitations: Story = {
 
 export const FreeMemberLimitReached: Story = {
   args: {
+    surface: 'members',
     memberLimit: 3,
     memberLimitReached: true,
     onOpenBilling: () => {},
@@ -255,6 +264,14 @@ export const WithCliAuthKey: Story = {
 
 export const Loading: Story = {
   args: {
+    surface: 'workspace',
+    loading: true,
+  },
+};
+
+export const MembersLoading: Story = {
+  args: {
+    surface: 'members',
     loading: true,
   },
 };

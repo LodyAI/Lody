@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import type { MachineId, SessionId, SessionMeta } from '@lody/shared';
+import type { MachineId, SessionId, SessionMeta, SessionStatus } from '@lody/shared';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,20 +10,7 @@ import {
 } from '../src/components/bot/bot-task-board-model';
 import { buildChildSessionsByParent } from '../src/components/sessions/session-list-rows';
 
-vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (
-      key: string,
-      fallback?: string | Record<string, unknown>,
-      opts?: Record<string, unknown>
-    ) => {
-      const template = typeof fallback === 'string' ? fallback : key;
-      const vars = typeof fallback === 'object' && fallback !== null ? fallback : opts;
-      if (!vars) return template;
-      return template.replace(/\{\{(\w+)\}\}/g, (_, k) => String(vars[k] ?? ''));
-    },
-  }),
-}));
+import { createTestI18n, withTestI18n } from './test-i18n';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -70,7 +57,14 @@ describe('BotTaskBoardView', () => {
     }
   });
 
-  it('shows title, latest update, and clickable linked conversation rows for multi-session, single-session, and accepted tasks', async () => {
+  async function openDetails(card: Element) {
+    const trigger = card.querySelector<HTMLButtonElement>('[data-bot-task-board-details]')!;
+    await act(async () => trigger.click());
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    return document.getElementById(trigger.getAttribute('aria-controls')!)!;
+  }
+
+  it('keeps details off the board and opens linked conversations from them for multi-session, single-session, and accepted tasks', async () => {
     const coordinator = makeSession(coordinatorId, {
       openedBySessionId: undefined,
       bot: { version: 1 },
@@ -110,7 +104,7 @@ describe('BotTaskBoardView', () => {
       sessions,
       childSessionsByParent: buildChildSessionsByParent(sessions),
       coordinatorSessionId: coordinatorId,
-      currentUserId: 'user-1',
+      sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
       liveSessionStatuses: new Map(),
       sendStates: {},
       workItems: {
@@ -147,18 +141,22 @@ describe('BotTaskBoardView', () => {
     ]);
 
     const openedSessions: string[] = [];
+    const archived: string[] = [];
     const jumpedTurns: string[] = [];
 
     await act(async () => {
       root!.render(
-        <BotTaskBoardView
-          board={board}
-          taskContextByKey={taskContextByKey}
-          getSessionHref={(id) => `/ws/sessions/${id}`}
-          onOpenSession={(id) => openedSessions.push(id)}
-          onJumpToMessage={(turnId) => jumpedTurns.push(turnId)}
-          onAcceptTasks={vi.fn()}
-        />
+        withTestI18n(
+          <BotTaskBoardView
+            board={board}
+            taskContextByKey={taskContextByKey}
+            getSessionHref={(id) => `/ws/sessions/${id}`}
+            onOpenSession={(id) => openedSessions.push(id)}
+            onJumpToMessage={(turnId) => jumpedTurns.push(turnId)}
+            onAcceptTasks={(ids) => archived.push(...ids)}
+          />,
+          createTestI18n()
+        )
       );
     });
 
@@ -166,17 +164,24 @@ describe('BotTaskBoardView', () => {
     expect(multiCard).not.toBeNull();
     expect(multiCard.textContent).toContain('老用户邀请码结算展示与后端核查');
     expect(multiCard.textContent).toContain('前后端改造已完成，等待最终验收。');
-    // Member rows carry each conversation's own role, title, branch, diff, and distinct excerpt.
-    expect(multiCard.textContent).toContain('backend-web');
-    expect(multiCard.textContent).toContain('核查老用户邀请码归属');
-    expect(multiCard.textContent).toContain('referral-invite-preview');
-    expect(multiCard.textContent).toContain('checkout');
-    expect(multiCard.textContent).toContain('付款确认前展示实际邀请人');
-    expect(multiCard.textContent).toContain('checkout-preview');
-    expect(multiCard.textContent).toContain('已修复 referral_codes 老用户回溯查询。');
+    // Linked conversations stay folded until asked for.
+    expect(multiCard.querySelector('[data-bot-task-board-linked-conversations]')).toBeNull();
+    expect(container!.textContent).not.toContain('Accept all');
+    expect(multiCard.textContent).not.toContain('Accept & archive');
+    const multiDetails = await openDetails(multiCard);
+    expect(multiDetails.textContent).toContain('前后端改造已完成，等待最终验收。');
+    expect(archived).toEqual([]);
+    // Member rows carry each conversation's own role, title, branch, and diff.
+    expect(multiDetails.textContent).toContain('backend-web');
+    expect(multiDetails.textContent).toContain('核查老用户邀请码归属');
+    expect(multiDetails.textContent).toContain('referral-invite-preview');
+    expect(multiDetails.textContent).toContain('checkout');
+    expect(multiDetails.textContent).toContain('付款确认前展示实际邀请人');
+    expect(multiDetails.textContent).toContain('checkout-preview');
+    expect(multiDetails.textContent).toContain('+2366');
 
     // Clicking each member conversation row opens that specific session.
-    const checkoutRow = multiCard.querySelector<HTMLAnchorElement>(
+    const checkoutRow = multiDetails.querySelector<HTMLAnchorElement>(
       '[data-bot-task-board-member-id="sess-checkout"]'
     )!;
     expect(checkoutRow).not.toBeNull();
@@ -184,6 +189,9 @@ describe('BotTaskBoardView', () => {
       checkoutRow.click();
     });
     expect(openedSessions).toEqual(['sess-checkout']);
+    expect(
+      multiCard.querySelector('[data-bot-task-board-details]')?.getAttribute('aria-expanded')
+    ).toBe('false');
 
     // Clicking jump-to-message scrolls back to the Bot conversation message.
     const jumpBtn = multiCard.querySelector<HTMLButtonElement>(
@@ -200,7 +208,8 @@ describe('BotTaskBoardView', () => {
     expect(soloCard).not.toBeNull();
     expect(soloCard.textContent).toContain('排查飞书图片上传失败');
     expect(soloCard.textContent).toContain('已定位到 im:resource 权限缺失并补齐上传链路。');
-    const soloMemberRow = soloCard.querySelector<HTMLAnchorElement>(
+    const soloDetails = await openDetails(soloCard);
+    const soloMemberRow = soloDetails.querySelector<HTMLAnchorElement>(
       '[data-bot-task-board-member-id="sess-solo"]'
     )!;
     expect(soloMemberRow).not.toBeNull();
@@ -211,7 +220,8 @@ describe('BotTaskBoardView', () => {
 
     // Standalone trigger WorkItem exposes its execution context session row.
     const triggerCard = container!.querySelector('[data-project-task-card="wi-trigger"]')!;
-    const contextRow = triggerCard.querySelector<HTMLAnchorElement>(
+    const triggerDetails = await openDetails(triggerCard);
+    const contextRow = triggerDetails.querySelector<HTMLAnchorElement>(
       '[data-bot-task-board-context-session-id="sess-trigger-ctx"]'
     )!;
     expect(contextRow).not.toBeNull();
@@ -227,8 +237,11 @@ describe('BotTaskBoardView', () => {
     await act(async () => {
       acceptedToggle.click();
     });
-    const acceptedRow = container!.querySelector<HTMLAnchorElement>(
-      '[data-project-task-card="sess-accepted"] [data-bot-task-board-member-id="sess-accepted"]'
+    const acceptedDetails = await openDetails(
+      container!.querySelector('[data-project-task-card="sess-accepted"]')!
+    );
+    const acceptedRow = acceptedDetails.querySelector<HTMLAnchorElement>(
+      '[data-bot-task-board-member-id="sess-accepted"]'
     )!;
     expect(acceptedRow).not.toBeNull();
     await act(async () => {
@@ -239,6 +252,94 @@ describe('BotTaskBoardView', () => {
       'sess-solo',
       'sess-trigger-ctx',
       'sess-accepted',
+    ]);
+    expect(archived).toEqual([]);
+    const review = await openDetails(multiCard);
+    const accept = [...review.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Accept & archive chats')
+    )!;
+    await act(async () => accept.click());
+    expect(archived.sort()).toEqual(['sess-backend', 'sess-checkout']);
+    expect(
+      multiCard.querySelector('[data-bot-task-board-details]')?.getAttribute('aria-expanded')
+    ).toBe('false');
+  });
+
+  it('keeps running tasks quiet in their section and offers every proposed-task action', async () => {
+    const sessions = [
+      makeSession(coordinatorId, { openedBySessionId: undefined, bot: { version: 1 } }),
+      makeSession('sess-plain', { title: '核对日活口径', lastMessageAt: Date.now() }),
+    ];
+    const board = buildBotTaskBoard({
+      sessions,
+      childSessionsByParent: buildChildSessionsByParent(sessions),
+      coordinatorSessionId: coordinatorId,
+      sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
+      liveSessionStatuses: new Map([['sess-plain', { type: 'running' } as SessionStatus]]),
+      sendStates: {},
+      workItems: {
+        'wi-new': {
+          id: 'wi-new',
+          title: '补充导出选项',
+          stage: 'proposed',
+          summary: '支持导出 CSV 和 PDF。',
+          pendingAction: '先在预发布环境验证。',
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      },
+    });
+    const calls: string[] = [];
+    await act(async () => {
+      root!.render(
+        withTestI18n(
+          <BotTaskBoardView
+            board={board}
+            getSessionHref={(id) => `/ws/sessions/${id}`}
+            onOpenSession={vi.fn()}
+            onIgnoreTask={(row) => calls.push(`ignore:${row.workItemId}`)}
+            onSendCoordinatorPrompt={(prompt) => calls.push(`send:${prompt}`)}
+            onPrefillCoordinatorPrompt={(prompt) => calls.push(`prefill:${prompt}`)}
+          />,
+          createTestI18n()
+        )
+      );
+    });
+
+    const working = container!.querySelector('[data-bot-task-board-bucket="working"]')!;
+    expect(working.textContent).toContain('核对日活口径');
+    expect(working.querySelector('[data-bot-task-board-status]')).toBeNull();
+    expect(working.querySelector('[data-session-working-indicator]')).toBeNull();
+    const details = await openDetails(working);
+    const member = details.querySelector('[data-bot-task-board-member-id="sess-plain"]')!;
+    expect(member.querySelector('[role="img"][aria-label="Working"]')).not.toBeNull();
+    expect(member.querySelector('[data-session-working-indicator]')).toBeNull();
+
+    const proposed = container!.querySelector('[data-project-task-card="wi-new"]')!;
+    expect(proposed.textContent).not.toContain('Confirm & start');
+    const preview = await openDetails(proposed);
+    expect(preview.textContent).toContain('支持导出 CSV 和 PDF。');
+    expect(preview.textContent).toContain('先在预发布环境验证。');
+    expect(calls).toEqual([]);
+    const start = [...preview.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Confirm & start')
+    )!;
+    await act(async () => start.click());
+
+    const pickFromMenu = async (label: string) => {
+      const trigger = proposed.querySelector<HTMLButtonElement>('[data-bot-task-board-more]')!;
+      await act(async () => trigger.click());
+      const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+        el.textContent?.includes(label)
+      )!;
+      await act(async () => item.click());
+    };
+    await pickFromMenu('Adjust');
+    await pickFromMenu('Ignore');
+    expect(calls).toEqual([
+      'send:Confirm and start 补充导出选项 [workItemId=wi-new].',
+      'prefill:About 补充导出选项 [workItemId=wi-new]: ',
+      'ignore:wi-new',
     ]);
   });
 });

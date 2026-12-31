@@ -2465,3 +2465,78 @@ it('isolates snapshot download budgets and in-flight coalescing across distinct 
   );
   expect(stillWorksForB).toEqual(chunkBytes);
 });
+
+it('contentStreamGcToken sends device credential and optional rejectedToken, rejects lody bucket, and preserves GC refusal codes', async () => {
+  const seenCalls: Array<{ name: string; args: unknown }> = [];
+  const { network } = fixture(async (name, args) => {
+    seenCalls.push({ name, args });
+    return {
+      token: 'gc-jwt',
+      bucketId: 'lody-ec',
+      gatewayBaseUrl: 'https://streams.example.test',
+      shardHostSuffix: 'streams.example.test',
+      expiresIn: 300,
+      expiresAt: 1000,
+    };
+  });
+  const grant = await Effect.runPromise(
+    network.contentStreamGcToken('ab'.repeat(32), { rejectedToken: 'old-gc-jwt' })
+  );
+  expect(grant).toMatchObject({
+    token: 'gc-jwt',
+    bucketId: 'lody-ec',
+    gatewayBaseUrl: 'https://streams.example.test',
+    shardHostSuffix: 'streams.example.test',
+    expiresIn: 300,
+    expiresAt: 1000,
+  });
+  expect(seenCalls).toEqual([
+    {
+      name: 'e2eeContent:contentStreamGcToken',
+      args: {
+        workspaceId: 'workspace-A',
+        credential: 'ab'.repeat(32),
+        rejectedToken: 'old-gc-jwt',
+      },
+    },
+  ]);
+
+  // Rejects ordinary bucket 'lody'
+  const { network: lodyBucketNet } = fixture(async () => ({
+    token: 'gc-jwt',
+    bucketId: 'lody',
+    gatewayBaseUrl: 'https://streams.example.test',
+    expiresIn: 300,
+    expiresAt: 1000,
+  }));
+  const badBucketExit = await Effect.runPromiseExit(
+    lodyBucketNet.contentStreamGcToken('ab'.repeat(32), {})
+  );
+  expect(Exit.isFailure(badBucketExit)).toBe(true);
+
+  // Preserves stream_gc_not_enabled and e2ee_stream_gc_forbidden refusal codes
+  for (const code of ['stream_gc_not_enabled', 'e2ee_stream_gc_forbidden'] as const) {
+    const { network: errNet } = fixture(async () => {
+      throw Object.assign(new Error(code), { data: { code } });
+    });
+    const exit = await Effect.runPromiseExit(errNet.contentStreamGcToken('ab'.repeat(32), {}));
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      const err = Cause.squash(exit.cause) as { cause?: { code?: string } };
+      expect(err?.cause?.code).toBe(code);
+    }
+  }
+
+  // Older backend missing e2eeContent:contentStreamGcToken maps quietly to stream_gc_not_enabled
+  const { network: missingActionNet } = fixture(async () => {
+    throw new Error('Could not find public function for e2eeContent:contentStreamGcToken');
+  });
+  const missingExit = await Effect.runPromiseExit(
+    missingActionNet.contentStreamGcToken('ab'.repeat(32), {})
+  );
+  expect(Exit.isFailure(missingExit)).toBe(true);
+  if (Exit.isFailure(missingExit)) {
+    const err = Cause.squash(missingExit.cause) as { cause?: { code?: string } };
+    expect(err?.cause?.code).toBe('stream_gc_not_enabled');
+  }
+});

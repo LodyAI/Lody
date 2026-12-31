@@ -140,6 +140,11 @@ retryable and cannot sign the user out. See the
 Main authentication requests use Chromium networking after app readiness, retaining
 Better Auth's credential storage hooks and cancellation. Certificate failures explain
 which clock, network, or trust settings to check before starting a fresh attempt.
+During a [slow session check](../../.agents/notes/implemented/bug-fix/2026-10-26-desktop-slow-session-refetch-sign-out.md)
+the desktop keeps the account pending and distinguishes a [temporary credential fallback failure](../../.agents/notes/implemented/bug-fix/2026-10-20-desktop-session-fallback-errors.md)
+from confirmed sign-out. Repeated Rust host lookups for the same verified cookie
+share the answer for at most five seconds to keep [chat updates](../../.agents/notes/implemented/bug-fix/2026-12-29-desktop-roost-message-latency.md)
+from waiting on a network request per read.
 
 ### Desktop performance bar
 

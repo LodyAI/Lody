@@ -89,6 +89,7 @@ function createHarness(options?: {
   workspaceProjects?: WorkspaceProject[];
   catalogReady?: () => Promise<boolean>;
   history?: SessionEntry[];
+  bot?: SessionMeta['bot'];
   sessionId?: SessionId;
   childSessionIds?: SessionId[];
   closeSessionTerminals?: (sessionId: SessionId) => void;
@@ -132,7 +133,11 @@ function createHarness(options?: {
   });
   const sessionDoc = withHistoryPort({
     getHistory: () => options?.history ?? [],
-    getMetaState: async () => ({ title: 'Fix sign-in', repoFullName: 'team/lody' }),
+    getMetaState: async () => ({
+      title: 'Fix sign-in',
+      repoFullName: 'team/lody',
+      bot: options?.bot,
+    }),
     updateHistory: vi.fn(async (updater: (history: unknown[]) => unknown[]) => {
       updater([]);
     }),
@@ -306,6 +311,40 @@ describe('MessageHandler terminal cleanup', () => {
     watch({ ...event, patch: { isArchived: false } });
     await transition;
     expect(nativeArchived).toBe(false);
+  });
+
+  it('previews only the last explicit message in the completed Bot turn', async () => {
+    const history: SessionEntry[] = [
+      {
+        id: 'quiet',
+        role: 'assistant',
+        timestamp: '2026-10-23T00:00:00.000Z',
+        items: [{ type: 'text', text: 'Internal progress' }],
+      },
+      {
+        id: 'delivered',
+        role: 'assistant',
+        timestamp: '2026-10-23T00:00:01.000Z',
+        items: [
+          { type: 'bot_message', id: 'ack', body: 'Working' },
+          { type: 'bot_message', id: 'result', body: 'Ready\nfor review' },
+          { type: 'text', text: 'Private handoff' },
+        ],
+      },
+      {
+        id: 'newer',
+        role: 'assistant',
+        timestamp: '2026-10-23T00:00:02.000Z',
+        items: [{ type: 'bot_message', id: 'next', body: 'Another request' }],
+      },
+    ];
+    const { handler, sessionId } = createHarness({ history, bot: { version: 1 } });
+    const quiet = await handler.buildNotificationPresentation(sessionId, ['input'], 'quiet');
+    expect(quiet?.conversationTitle).toBe('Fix sign-in');
+    expect(quiet?.replyPreview).toBeUndefined();
+    expect(
+      (await handler.buildNotificationPresentation(sessionId, ['input'], 'delivered'))?.replyPreview
+    ).toBe('Ready for review');
   });
 
   it('reads the completed assistant entry even after a newer reply exists', async () => {

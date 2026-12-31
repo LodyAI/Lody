@@ -19,11 +19,11 @@ flowchart TD
   N[Schedule or main dispatch] --> C[Freeze public SHA and same-run candidate]
   C --> V[Validate public composition]
   V --> P[Recover metadata and reserve R2 Nightly version]
-  P --> D[Six native SEA targets]
+  P --> D[Five native SEA targets]
   P --> CDesktop[Linux x64 compiles shared desktop bundles]
   CDesktop --> E[Native Electron builds and signing]
   P --> A[Android build]
-  D --> G[Check both installer scripts and six exact-version manifests]
+  D --> G[Check both installer scripts and five exact-version manifests]
   G --> NP[CLI npm nightly]
   G --> EP[Electron immutable assets then update feeds]
   E --> EP
@@ -111,8 +111,11 @@ the pinned native mobile submodules (`apps/mobile/ios` and `apps/mobile/android`
 Nightly calls `publish-ios-native.yml`; Stable (`release-clients.yml` and manual
 recovery `publish-ios.yml`) builds the same pinned `apps/mobile/ios` submodule,
 including its nested dependencies. Each workflow installs the native client's own
-pnpm workspace and lockfile, generates runtime assets and the XcodeGen project,
-then archives the `Lody` scheme for `ai.lody.mobile`.
+pnpm workspace and lockfile. The iOS prebuild verifies the Rust SDK pinned in
+`packages/LodyKit/rust-uniffi.lock.json` and generates runtime assets and the
+XcodeGen project. Each publisher checks the Swift package dependency before
+archiving the `Lody` scheme for `ai.lody.mobile`. Before export it also checks
+the app's arm64 link map for the live Rust production client symbol.
 
 The native publishers keep the reserved Nightly marketing version or Release Please
 stable version, App Store Connect build-number lookup (or pinned build `1` with
@@ -198,19 +201,21 @@ Electron `out/` and CLI `dist/` once on Linux x64. Windows and Linux desktop
 builds (`build`) start immediately after `compile-desktop`; macOS desktop builds
 (`build-macos`) are staggered after `publish-daemon-rs` (which itself waits for
 `publish-daemon`) so at most two macOS jobs request hosted macOS runners at any
-time. Linux x64 and the split `mac-arm64` and `mac-x64` runners verify and
+time. Linux x64 and the `mac-arm64` runner verify and
 restore `compile-desktop`'s immutable same-run archive, install only the
 `{./apps/electron}...` and `{./apps/cli}...` dependency closure with
 `LODY_SKIP_ELECTRON_POSTINSTALL=1`, then stage the CLI native packages with
 `sync:cli` on the target runner. Windows and Linux arm64 compile on their own
 runners. Both `build`/`build-macos` and `build-electron` packaging jobs set
-`LODY_SKIP_ELECTRON_POSTINSTALL=1` and pass `LODY_PASSKEY_ARCHES` matching their
-target architecture so unused Electron binaries and universal Passkey addons are
-not built twice; Nightly macOS jobs run `package:nightly:mac:arm64` /
-`package:nightly:mac:x64`, generate `lzfse` Sparkle deltas in parallel with
-`format: ULFO` DMGs, upload uncompressed CI artifacts (`compression-level: 0`),
-and `nightly-release.mjs publish` merges the verified split `nightly-mac.yml`
-manifests before committing feeds.
+`LODY_SKIP_ELECTRON_POSTINSTALL=1` so unused Electron binaries are not downloaded;
+the Nightly macOS job runs `package:nightly:mac:arm64`, generates `lzfse` Sparkle deltas in parallel with
+`format: ULFO` DMGs, uploads uncompressed CI artifacts (`compression-level: 0`),
+and `nightly-release.mjs publish` verifies every target before committing feeds.
+
+macOS clients and daemons are built for Apple silicon only. No publisher writes
+`x64/appcast.xml` or a `darwin-x64` channel pointer: the objects already published
+stay as they are, so installed Intel clients keep their last version and are never
+offered an arm64 build. See [the decision](../.agents/notes/implemented/process/2026-12-30-macos-intel-retirement.md).
 
 Nightly macOS and Linux desktop jobs also package `lody-app-server`
 (`--features connected,embedded-js`, stripped) with `apps/electron/scripts/app-server-packaging.mjs`

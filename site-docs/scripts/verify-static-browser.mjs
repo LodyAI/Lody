@@ -388,6 +388,16 @@ async function faults() {
       await run(`healthy hydration ${urlPath}`, async () => {
         await page.goto(origin + urlPath);
         await settled(page);
+        if (urlPath === '/' || urlPath === '/zh') {
+          // A cold home visit should need just the runtime and the matched
+          // route, not a waterfall of shared imports or other destinations.
+          const startup = new Set(scripts);
+          assert.ok(startup.size <= 4, `Home startup loaded ${startup.size} scripts`);
+          const preloads = await page
+            .locator('link[rel="modulepreload"]')
+            .evaluateAll((links) => links.map((link) => new URL(link.href).pathname));
+          assert.deepEqual(new Set(preloads), startup);
+        }
         const theme = await page.locator('html').getAttribute('class');
         await page
           .getByRole('button', {
@@ -649,6 +659,160 @@ const navName = (prefix, mobile) =>
       : 'Primary';
 
 async function navigation() {
+  await run('Low hardware and network estimates keep water and subpage lighting', async () => {
+    const context = await newContext();
+    try {
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'deviceMemory', { value: 0.5 });
+        Object.defineProperty(navigator, 'hardwareConcurrency', { value: 2 });
+        Object.defineProperty(navigator, 'connection', { value: { effectiveType: 'slow-2g' } });
+      });
+      const supportsWebGL = await page.evaluate(() =>
+        Boolean(document.createElement('canvas').getContext('webgl2'))
+      );
+      await page.goto(origin + '/price/');
+      await page.waitForFunction(() =>
+        document
+          .querySelector('.site-water-glint')
+          ?.getAnimations()
+          .some((animation) => animation.playState === 'running')
+      );
+
+      // Exercise the actual shader where WebGL is available. The 1440 × 560
+      // hero fits the regular water canvas without downsampling at DPR 1.
+      if (supportsWebGL) {
+        await page.goto(origin + '/');
+        const canvas = page.locator('.landing-hero__water canvas[data-ready]');
+        const { pixels, size } = await canvas.evaluate((element) => ({
+          pixels: [element.width, element.height],
+          size: [element.clientWidth, element.clientHeight],
+        }));
+        assert.deepEqual(pixels, size);
+        await page.locator('.landing-water').scrollIntoViewIfNeeded();
+        await page.locator('.landing-water__scene[data-live]').waitFor();
+      }
+
+      // Verify the static fallback independently of the test machine's GPU.
+      await page.addInitScript(() => {
+        window.WebGL2RenderingContext ??= class {};
+        const getContext = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+          if (type === 'webgl2') {
+            window.__waterContextUnavailable = true;
+            return null;
+          }
+          return getContext.call(this, type, ...args);
+        };
+      });
+      await page.goto(origin + '/');
+      await page.waitForFunction(() => window.__waterContextUnavailable);
+      const lights = () =>
+        page.evaluate(() => [
+          getComputedStyle(document.querySelector('.landing-hero__water .landing-ribbon'))
+            .backgroundImage,
+          getComputedStyle(document.querySelector('.landing-water__scene'), '::before')
+            .backgroundImage,
+        ]);
+      const lit = await lights();
+      assert.ok(lit.every((image) => image !== 'none'));
+      const rays = page.getByRole('switch', { name: 'Light rays' });
+      await rays.uncheck();
+      const dim = await lights();
+      assert.ok(dim.every((image, index) => image !== lit[index]));
+      await rays.check();
+      assert.deepEqual(await lights(), lit);
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  for (const mode of ['delayed', 'failed', 'disabled']) {
+    const release = Promise.withResolvers();
+    const context = await newContext({
+      js: mode !== 'disabled',
+      mobile: mode !== 'delayed',
+      block: async (url) => {
+        if (!url.pathname.startsWith('/assets/')) return false;
+        if (mode === 'delayed') await release.promise;
+        return mode === 'failed';
+      },
+    });
+    try {
+      await run(`Marketing controls with ${mode} client assets`, async () => {
+        const errors = [];
+        const price = await context.newPage();
+        price.on('pageerror', (error) => errors.push(error.message));
+        await price.goto(origin + '/price/', { waitUntil: 'domcontentloaded' });
+        const plus = price.locator('.pricing-card-featured');
+        const note = plus.locator('.pricing-price-note-text');
+        const amount = plus.locator('.pricing-price-value');
+        assert.equal(await amount.innerText(), '8');
+        assert.equal(await note.innerText(), 'Billed yearly');
+        const monthly = price.getByRole('radio', { name: 'Monthly' });
+        await monthly.check();
+        assert.equal(await amount.innerText(), '10');
+        assert.equal(await note.innerText(), 'Billed monthly');
+        const before = await note.boundingBox();
+
+        const home = await context.newPage();
+        home.on('pageerror', (error) => errors.push(error.message));
+        await home.goto(origin + '/zh/', { waitUntil: 'domcontentloaded' });
+        const speed = home.getByRole('slider', { name: '波纹速度' });
+        const rays = home.getByRole('switch', { name: '光束' });
+        const readout = home.locator('.landing-water output');
+        await speed.press('End');
+        await speed.press('ArrowLeft');
+        await rays.uncheck();
+        if (mode === 'disabled') {
+          assert.equal(await speed.inputValue(), '1.95');
+          assert.equal(await readout.isVisible(), false, 'Never show an out-of-date speed');
+          assert.equal(await rays.isChecked(), false);
+          return;
+        }
+        const checkWater = async () => {
+          assert.equal(await speed.inputValue(), '1.95');
+          assert.equal(await readout.innerText(), '1.95×');
+          assert.equal(await speed.getAttribute('aria-valuetext'), '1.95×');
+          assert.equal(
+            await speed.evaluate((el) => el.style.getPropertyValue('--position')),
+            '97.5%'
+          );
+          assert.equal(await rays.isChecked(), false);
+        };
+        await checkWater();
+        if (mode === 'delayed') {
+          release.resolve();
+          await settled(home);
+          await settled(price);
+          await home.getByRole('button', { name: '切换配色主题' }).first().click();
+          await home.locator('html.light').waitFor();
+          await checkWater();
+          const selectedPrice = plus.locator('.pricing-price-row .sr-only');
+          await selectedPrice.waitFor({ state: 'attached' });
+          assert.equal(await monthly.isChecked(), true);
+          assert.equal(await note.innerText(), 'Billed monthly');
+          assert.equal(await selectedPrice.innerText(), '$10 / seat / month');
+          assert.equal((await note.boundingBox()).y, before.y, 'Hydration moved the billing note');
+          await monthly.press('ArrowRight');
+          assert.equal(await note.innerText(), 'Billed yearly');
+          assert.equal(await selectedPrice.innerText(), '$8 / seat / month');
+        }
+        await speed.press('Home');
+        assert.equal(await speed.getAttribute('aria-valuetext'), '暂停');
+        assert.equal(await readout.innerText(), '0.0×');
+        assert.deepEqual(errors, []);
+      });
+    } finally {
+      release.resolve();
+      await context.close();
+    }
+  }
+
   for (const [prefix, region] of [
     ['', 'eea'],
     ['/zh', 'other'],
@@ -723,7 +887,7 @@ async function navigation() {
     await releaseContext.close();
   }
   for (const mobile of [false, true]) {
-    // Observe the static page before the hydrated app deliberately warms both themes.
+    // Observe the static page before approaching the gallery warms both themes.
     const release = Promise.withResolvers();
     const context = await newContext({
       mobile,
@@ -734,7 +898,7 @@ async function navigation() {
     });
     try {
       await run(
-        `A saved light theme loads matching screenshots before warming the other theme on ${mobile ? 'mobile' : 'desktop'}`,
+        `A saved light theme loads only matching screenshots before gallery warmup on ${mobile ? 'mobile' : 'desktop'}`,
         async () => {
           await context.addInitScript(() => localStorage.setItem('theme', 'light'));
           const page = await context.newPage();
@@ -1103,10 +1267,11 @@ async function anchors() {
           await page.goto(`${origin}${prefix}/docs/session/`);
           await settled(page);
           if (mobile) await page.getByRole('button', { name: 'Open Sidebar', exact: true }).click();
-          // The site header also links to /docs/. Use the open docs sidebar
-          // so both screen sizes exercise the Fumadocs link adapter.
+          // The mobile subnav still has a layout box behind the open drawer.
+          // Click the docs link inside the active sidebar on both screen sizes.
           const sidebarLink = page
-            .locator('a[href="' + source + '"]:visible:not(.site-nav *)')
+            .locator(mobile ? '#nd-sidebar-mobile' : '#nd-sidebar')
+            .locator(`a[href="${source}"]:visible`)
             .first();
           await clickTo(page, sidebarLink, normalize(source));
           const expectedHref = `${prefix}/docs/cli/${query}#${encodeURI(id)}`;

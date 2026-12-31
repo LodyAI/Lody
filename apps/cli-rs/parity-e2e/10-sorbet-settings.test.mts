@@ -284,9 +284,8 @@ test('10.1 Sorbet provider saved in Settings signs in, lists its models and answ
       sandboxMode: 'workspace-read',
       defaultModel: model,
       locale: 'zh',
-      tools: { search: { backend: 'walk' } },
     };
-    const include = { includeLocale: true, includeTools: true };
+    const include = { includeLocale: true };
     await sorbetOk(daemon, 'host-settings-update', { patch, ...include });
     const { settings } = await sorbetOk(daemon, 'host-settings-get', include);
     for (const [key, value] of Object.entries(patch)) assert.deepEqual(settings[key], value, key);
@@ -340,7 +339,7 @@ test('10.4 Sorbet plugins are scanned, configured and kept in the shared store',
       [true, true, override.config]
     );
     const stored = JSON.parse(
-      fs.readFileSync(path.join(daemon.dataDir, 'sorbet/plugins.json'), 'utf8')
+      fs.readFileSync(path.join(daemon.homeDir, '.sorbet', 'plugins.json'), 'utf8')
     );
     assert.deepEqual(Object.values(stored.workspaces ?? {}), [
       { entries: { [entryId]: override } },

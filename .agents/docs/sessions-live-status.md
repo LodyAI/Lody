@@ -7,6 +7,11 @@ pointer to this page live in
 [that directory's AGENTS.md](../../packages/components/src/components/sessions/AGENTS.md);
 this page is the full text of the rules summarised there.
 
+- For machines advertising `pendingInteractions` v1, `usePendingInteractions`
+  reads the executing CLI on open, reconnect, foreground and live status changes.
+  Presence and Inbox can prompt a refresh. The owner supplies the entire active
+  queue and receives decisions scoped to the exact request instance. Older
+  machines keep the history-based path. Read-only views remain history-only.
 - `floating-permission-request.tsx` owns the live permission/question queue and
   hidden-composer mobile keyboard lift/scroll. Pending question forms retain their
   local state by session and request identity; inactive forms remain hidden, inert,
@@ -71,17 +76,21 @@ this page is the full text of the rules summarised there.
   lifecycle; they never enter pending-apply history or issue a steer RPC. Native
   requests already submitted keep the delivery/recovery rules in the
   [history-write contract](../../specs/session-history-writes.md). This barrier
-  must not relight Working. Stop reads the latest assistant ID and completion
-  fields directly from the conversation index, even across a body loading gap.
-  It remains available without presence so the daemon can close a dead turn.
-  Automatic steering requires fresh presence and an unfinished assistant.
-  The pre-start label is additionally suppressed whenever the
-  status chip has an active connection/machine problem (`statusStripState !=
-null`: browser offline, machine removed or offline) — the chip owns that story,
-  and "Starting…" next to "machine offline" is a contradiction. `isSessionWorking`
-  (busy-send queue routing) shares the SAME time-bounded
-  pre-start signal, so a stalled dispatch no longer holds the composer in a busy
-  state either.
+  affects busy-send routing only; it must not relight Working UI. Stop
+  availability and its target turn are resolved together by
+  `resolveSessionStopAction` (`session-context-compaction.ts`), reading the
+  latest active assistant ID and completion fields directly from the
+  conversation index (even across a body loading gap) and exposing Stop for an
+  unfinished assistant turn (so the daemon can close a dead turn without
+  presence), for live presence including out-of-turn activity, or for a pausable
+  goal — never for the time-bounded `hasPendingDispatch` pre-start window.
+  Automatic steering requires fresh presence and an unfinished assistant. The
+  pre-start label is additionally suppressed whenever the status chip has an
+  active connection/machine problem (`statusStripState != null`: browser
+  offline, machine removed or offline) — the chip owns that story, and
+  "Starting…" next to "machine offline" is a contradiction. `isSessionWorking`
+  (busy-send queue routing) shares the SAME time-bounded pre-start signal, so a
+  stalled dispatch no longer holds the composer in a busy state either.
 
 ## Stop and retained queue drafts
 

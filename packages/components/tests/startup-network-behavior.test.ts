@@ -717,6 +717,93 @@ describe('startup network behavior', () => {
     await runtime.dispose();
   });
 
+  it('clears a config-scoped downloading snapshot when a cold npx refresh is aborted or fails without terminal progress', async () => {
+    const workspaceId = 'ws-clear-download' as WorkspaceId;
+    const machineId = 'machine-clear-download' as MachineId;
+    const configId = 'cfg-dsh-1' as AgentConfigId;
+
+    const deferreds: Array<
+      ReturnType<typeof Promise.withResolvers<MachineAcpCapabilitiesRefreshResponse | null>>
+    > = [];
+    const emitProgressFns: Array<(progress: Record<string, unknown>) => void> = [];
+
+    mocks.setRpcRefreshImpl(async (options) => {
+      const deferred = Promise.withResolvers<MachineAcpCapabilitiesRefreshResponse | null>();
+      deferreds.push(deferred);
+      emitProgressFns.push((progress) => options.onProgress?.(progress));
+      return await deferred.promise;
+    });
+
+    const runtime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      token: 'auth-token',
+    });
+
+    // Case 1: aborted mid-download clears the snapshot synchronously.
+    const abortController = new AbortController();
+    const abortedRun = runtime.requestMachineAcpCapabilitiesRefresh(
+      {
+        type: 'machine/acp-capabilities-refresh',
+        workspaceId,
+        machineId,
+        configId,
+      },
+      { signal: abortController.signal }
+    );
+    await vi.waitFor(() => expect(emitProgressFns).toHaveLength(1));
+
+    emitProgressFns[0]!({
+      type: 'machine/acp-binary-progress',
+      machineId,
+      agentType: 'deepseek',
+      configId,
+      status: 'downloading',
+      version: '0.3.0-rc.4',
+    });
+    expect(runtime.getMachineAcpBinaryProgress(machineId, 'deepseek')?.status).toBe('downloading');
+
+    abortController.abort();
+    expect(runtime.getMachineAcpBinaryProgress(machineId, 'deepseek')).toBeNull();
+    await expect(abortedRun).resolves.toBeNull();
+    deferreds[0]!.resolve(null);
+
+    // Case 2: failed response without terminal progress clears the snapshot on settlement.
+    const failedRun = runtime.requestMachineAcpCapabilitiesRefresh({
+      type: 'machine/acp-capabilities-refresh',
+      workspaceId,
+      machineId,
+      configId,
+    });
+    await vi.waitFor(() => expect(emitProgressFns).toHaveLength(2));
+
+    emitProgressFns[1]!({
+      type: 'machine/acp-binary-progress',
+      machineId,
+      agentType: 'deepseek',
+      configId,
+      status: 'downloading',
+      version: '0.3.0-rc.4',
+    });
+    expect(runtime.getMachineAcpBinaryProgress(machineId, 'deepseek')?.status).toBe('downloading');
+
+    deferreds[1]!.resolve({
+      type: 'machine/acp-capabilities-refresh_response',
+      machineId,
+      configId,
+      cliType: 'builtin',
+      agentType: 'deepseek',
+      success: false,
+      error: 'ENOTFOUND',
+    });
+    await failedRun;
+    expect(runtime.getMachineAcpBinaryProgress(machineId, 'deepseek')).toBeNull();
+
+    await runtime.dispose();
+  });
+
   it('skips startup ACP refresh in a second Electron window when another window holds the Web Lock', async () => {
     const workspaceId = 'ws-lock' as WorkspaceId;
     const machineId = 'machine-lock' as MachineId;
@@ -1125,5 +1212,98 @@ describe('startup network behavior', () => {
       warnSpy.mockRestore();
       await runtime.dispose();
     }
+  });
+
+  it('uses 2.5s default idle cooldown, enforces 5s hard deadline ceiling under continuous clicks, and detaches listeners once triggered', async () => {
+    const idle = await vi.importActual<typeof import('../src/providers/startup-network-idle')>(
+      '../src/providers/startup-network-idle'
+    );
+    expect(idle.STARTUP_NAVIGATION_COOLDOWN_MS).toBe(2_500);
+    expect(idle.STARTUP_NAVIGATION_MAX_WAIT_MS).toBe(5_000);
+
+    const createFakeEnv = () => {
+      let now = 1_000;
+      let nextId = 1;
+      let lastNavAt: number | null = null;
+      const timers = new Map<number, { dueAt: number; fn: () => void }>();
+      const listeners = new Set<() => void>();
+      const scheduler = {
+        setTimeout: (fn: () => void, ms: number) => {
+          const id = nextId++;
+          timers.set(id, { dueAt: now + ms, fn });
+          return id as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimeout: (handle: ReturnType<typeof setTimeout>) => {
+          timers.delete(handle as unknown as number);
+        },
+      };
+      const advanceTo = (target: number) => {
+        now = target;
+        for (const [id, entry] of Array.from(timers.entries())) {
+          if (entry.dueAt <= now) {
+            timers.delete(id);
+            entry.fn();
+          }
+        }
+      };
+      const navigateAt = (at: number) => {
+        now = at;
+        lastNavAt = at;
+        for (const listener of Array.from(listeners)) listener();
+      };
+      return {
+        clock: { now: () => now },
+        scheduler,
+        navigationSource: {
+          getLastNavigationAtMs: () => lastNavAt,
+          subscribe: (listener: () => void) => {
+            listeners.add(listener);
+            return () => {
+              listeners.delete(listener);
+            };
+          },
+        },
+        listeners,
+        advanceTo,
+        navigateAt,
+      };
+    };
+
+    // Case 1: Idle fires at 2_500ms and detaches listeners.
+    const idleEnv = createFakeEnv();
+    const idleCb = vi.fn();
+    idle.scheduleAfterStartupNavigationCooldown(idleCb, idleEnv);
+    expect(idleEnv.listeners.size).toBe(1);
+    idleEnv.advanceTo(3_499);
+    expect(idleCb).not.toHaveBeenCalled();
+    idleEnv.advanceTo(3_500);
+    expect(idleCb).toHaveBeenCalledTimes(1);
+    expect(idleEnv.listeners.size).toBe(0);
+    idleEnv.navigateAt(4_000);
+    idleEnv.advanceTo(10_000);
+    expect(idleCb).toHaveBeenCalledTimes(1);
+
+    // Case 2: Continuous clicks every 1s cannot starve past the 5s hard deadline ceiling.
+    const busyEnv = createFakeEnv();
+    const busyCb = vi.fn();
+    idle.scheduleAfterStartupNavigationCooldown(busyCb, busyEnv);
+    for (const clickAt of [2_000, 3_000, 4_000, 5_000, 5_500]) {
+      busyEnv.navigateAt(clickAt);
+      expect(busyCb).not.toHaveBeenCalled();
+    }
+    busyEnv.advanceTo(5_999);
+    expect(busyCb).not.toHaveBeenCalled();
+    busyEnv.advanceTo(6_000);
+    expect(busyCb).toHaveBeenCalledTimes(1);
+    expect(busyEnv.listeners.size).toBe(0);
+
+    // Case 3: Custom longer cooldown (e.g. 30s ACP refresh) is not prematurely clamped to 5s.
+    const acpEnv = createFakeEnv();
+    const acpCb = vi.fn();
+    idle.scheduleAfterStartupNavigationCooldown(acpCb, { ...acpEnv, cooldownMs: 30_000 });
+    acpEnv.advanceTo(6_000);
+    expect(acpCb).not.toHaveBeenCalled();
+    acpEnv.advanceTo(31_000);
+    expect(acpCb).toHaveBeenCalledTimes(1);
   });
 });

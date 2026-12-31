@@ -1,7 +1,11 @@
+import * as stylex from '@stylexjs/stylex';
 import { act, createRef, useState } from 'react';
 import { afterEach, describe, expect, test } from 'vitest';
-import { Button, type ButtonVariant } from '../src/button/button';
-import { mount, type Mounted } from './dom';
+import { Button, ButtonGroup, type ButtonVariant } from '../src/button/button';
+import { button as buttonTokens } from '../src/button/button.tokens.stylex';
+import { Menu } from '../src/menu/menu';
+import { colors } from '../src/tokens/colors.stylex';
+import { classesFor, classesOf, click, mount, one, until, type Mounted } from './dom';
 
 let mounted: Mounted | undefined;
 afterEach(async () => {
@@ -176,5 +180,161 @@ describe('Button', () => {
     expect(anchor.textContent).toBe('Clicks: 1');
     expect(anchor.hasAttribute('width')).toBe(false);
     expect(anchor.hasAttribute('height')).toBe(false);
+  });
+});
+
+/** Written out so a test asserts the compiled declaration rather than the primitive's own constant. */
+const groupReference = stylex.create({
+  zeroGap: { gap: 0 },
+  inkSeamShadow: {
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${buttonTokens.ringWidth} ${buttonTokens.ring}`,
+      ':active': 'none',
+      ':disabled': 'none',
+    },
+  },
+  primaryEdgeShadow: { boxShadow: buttonTokens.primaryEdge },
+  secondaryDisabledOpacity: { opacity: { default: 1, ':disabled': 1 } },
+  secondaryDestructiveRest: {
+    backgroundColor: {
+      default: buttonTokens.secondaryBackground,
+      ':disabled': buttonTokens.secondaryBackgroundDisabled,
+    },
+  },
+  destructiveOpenTint: {
+    backgroundColor: {
+      ':is([aria-expanded="true"])': `color-mix(in oklab, ${colors.destructive} 10%, transparent)`,
+    },
+  },
+});
+
+describe('ButtonGroup', () => {
+  test('joins split segments with zero gap, overrides popup-trigger shadow bleed, and keeps sibling menu triggers interactive beside a disabled action', async () => {
+    function Example() {
+      const [method, setMethod] = useState('squash');
+      const [merges, setMerges] = useState(0);
+      return (
+        <>
+          <Button variant="primary" data-popup-trigger="" data-standalone-popup-trigger>
+            Standalone trigger
+          </Button>
+          <ButtonGroup data-primary-split>
+            <Button variant="primary" data-primary-main onClick={() => setMerges((n) => n + 1)}>
+              Primary
+            </Button>
+            <Menu.Root>
+              <Menu.Trigger
+                render={
+                  <Button
+                    variant="primary"
+                    aria-label="Primary options"
+                    data-grouped-popup-trigger
+                  />
+                }
+              >
+                v
+              </Menu.Trigger>
+              <Menu.Content>
+                <Menu.Item onClick={() => setMethod('merge')}>Merge commit</Menu.Item>
+              </Menu.Content>
+            </Menu.Root>
+          </ButtonGroup>
+          <ButtonGroup data-secondary-split>
+            <Button
+              variant="secondary"
+              disabled
+              data-disabled-action
+              onClick={() => setMerges((n) => n + 1)}
+            >
+              Merge ({method})
+            </Button>
+            <Menu.Root>
+              <Menu.Trigger
+                render={
+                  <Button variant="secondary" aria-label="Choose merge method" data-menu-trigger />
+                }
+              >
+                v
+              </Menu.Trigger>
+              <Menu.Content>
+                <Menu.Item onClick={() => setMethod('rebase')}>Rebase and merge</Menu.Item>
+              </Menu.Content>
+            </Menu.Root>
+          </ButtonGroup>
+          <output data-merges>{merges}</output>
+        </>
+      );
+    }
+
+    mounted = await mount(<Example />);
+    const primarySplit = one('[data-primary-split]');
+    const standalone = one('[data-standalone-popup-trigger]');
+    const primaryMain = one('[data-primary-main]');
+    const groupedPopup = one('[data-grouped-popup-trigger]');
+    const disabledAction =
+      mounted.container.querySelector<HTMLButtonElement>('[data-disabled-action]')!;
+    const menuTrigger = mounted.container.querySelector<HTMLButtonElement>('[data-menu-trigger]')!;
+
+    expect(classesOf(primarySplit)).toEqual(
+      expect.arrayContaining(classesFor(groupReference.zeroGap))
+    );
+    expect(standalone.hasAttribute('data-ui-button-group-item')).toBe(false);
+    expect(primaryMain.getAttribute('data-ui-button-group-item')).toBe('');
+    expect(groupedPopup.getAttribute('data-ui-button-group-item')).toBe('');
+    expect(groupedPopup.hasAttribute('data-popup-trigger')).toBe(true);
+    expect(disabledAction.getAttribute('data-ui-button-group-item')).toBe('');
+    expect(menuTrigger.getAttribute('data-ui-button-group-item')).toBe('');
+    expect(menuTrigger.closest('[role="group"]')).not.toBeNull();
+
+    // Grouped filled popup trigger drops `primaryEdge` shadow bleed while keeping its focus ring.
+    expect(classesOf(standalone)).toEqual(
+      expect.arrayContaining(classesFor(groupReference.primaryEdgeShadow))
+    );
+    expect(classesOf(groupedPopup)).toEqual(
+      expect.arrayContaining(classesFor(groupReference.inkSeamShadow))
+    );
+    expect(classesOf(groupedPopup)).not.toEqual(
+      expect.arrayContaining(classesFor(groupReference.primaryEdgeShadow))
+    );
+
+    // Secondary segments keep opacity: 1 when disabled so the shared outer border stays continuous.
+    expect(classesOf(disabledAction)).toEqual(
+      expect.arrayContaining(classesFor(groupReference.secondaryDisabledOpacity))
+    );
+
+    // Disabled main segment does not fire, while its sibling menu trigger stays interactive.
+    expect(disabledAction.disabled).toBe(true);
+    expect(menuTrigger.disabled).toBe(false);
+    await act(async () => disabledAction.click());
+    expect(one('[data-merges]').textContent).toBe('0');
+
+    await click(menuTrigger);
+    await until(() => document.querySelector('[role="menuitem"]') !== null, 'split menu to open');
+    await click(one('[role="menuitem"]'));
+    await until(() => disabledAction.textContent === 'Merge (rebase)', 'selected method to update');
+    expect(one('[data-merges]').textContent).toBe('0');
+  });
+
+  test('destructive-tone secondary popup trigger keeps its resting and disabled surface fills alongside the open tint', async () => {
+    mounted = await mount(
+      <Menu.Root>
+        <Menu.Trigger
+          render={<Button variant="secondary" tone="destructive" data-destructive-trigger="" />}
+        >
+          Danger
+        </Menu.Trigger>
+        <Menu.Content>
+          <Menu.Item tone="destructive">Delete</Menu.Item>
+        </Menu.Content>
+      </Menu.Root>
+    );
+    const trigger = one('[data-destructive-trigger]');
+    expect(classesOf(trigger)).toEqual(
+      expect.arrayContaining(classesFor(groupReference.secondaryDestructiveRest))
+    );
+    expect(classesOf(trigger)).toEqual(
+      expect.arrayContaining(classesFor(groupReference.destructiveOpenTint))
+    );
   });
 });

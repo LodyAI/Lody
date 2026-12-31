@@ -1,14 +1,13 @@
 import { MotionConfig } from 'framer-motion';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
-import { usePlatformCapability } from '@lody/platform/react';
-import type {
-  AgentConfigMeta,
-  MachineId,
-  ManagedBuiltinAgentType,
-  ProviderSetupTask,
-} from '@lody/shared';
+import {
+  usePlatformCapability,
+  usePlatformSession,
+  usePlatformWorkspaces,
+} from '@lody/platform/react';
+import type { AgentConfigMeta, MachineId, ProviderSetupTask, WorkspaceId } from '@lody/shared';
 import {
   desktopOnboardingDraftAtom,
   desktopOnboardingPhaseAtom,
@@ -21,21 +20,26 @@ import {
   getAllProviderSetupsAtom,
 } from '@/atoms/agents';
 import { localMachineIdAtom } from '@/atoms/local-probe';
+import { currentWorkspaceIdAtom, setWorkspaceContextAtom } from '@/atoms/workspace-context';
+import { isListedEncryptedWorkspace } from '@/components/e2ee/encrypted-workspace-mark';
 import { lodyAgentSpotlightEnabledAtom, lodyAgentSpotlightSeenAtom } from '@/atoms/settings';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { signInRequestStore } from '@/lib/app-composition';
 import { StartChoiceScreen } from './screens/start-choice-screen';
-import { getDesktopOnboardingSteps, OnboardingStepsProvider } from './onboarding-steps';
+import {
+  getDesktopOnboardingSteps,
+  OnboardingStepsProvider,
+  resolveSoleOnboardingWorkspace,
+} from './onboarding-steps';
 import { OnboardingCeremony } from './ceremony/ceremony';
 import { useOnboardingAudio } from './ceremony/use-onboarding-audio';
 import { OnboardingShellHost } from './onboarding-shell';
 import { LoginScreen } from './screens/login-screen';
-import { WorkspaceScreen } from './screens/workspace-screen';
+import { hasLocalEncryptedEvidence, WorkspaceScreen } from './screens/workspace-screen';
 import { ProvidersScreen } from './screens/providers-screen';
 import { ProjectsScreen } from './screens/projects-screen';
 import { FirstTaskScreen } from './screens/first-task-screen';
 import { SummaryScreen } from './screens/summary-screen';
-import { useOnboardingBuiltinRuntimePrefetch } from './use-onboarding-builtin-runtime-prefetch';
 import {
   useOnboardingAnalytics,
   type DesktopOnboardingTraceProperties,
@@ -120,20 +124,43 @@ export function OnboardingOverlay({
   const multiWorkspace = usePlatformCapability('multiWorkspace');
   const localWorkspaces = usePlatformCapability('localWorkspaces');
   const hasLoginStep = cloudAccount || localWorkspaces;
+  const session = usePlatformSession();
+  const accountId = session.status === 'authenticated' ? session.user.id : null;
+  const workspaceState = usePlatformWorkspaces();
+  const soleWorkspace = useMemo(
+    () =>
+      multiWorkspace
+        ? resolveSoleOnboardingWorkspace(
+            workspaceState,
+            (workspace) =>
+              isListedEncryptedWorkspace(workspace) ||
+              accountId === null ||
+              hasLocalEncryptedEvidence(accountId, workspace.id)
+          )
+        : null,
+    [accountId, multiWorkspace, workspaceState]
+  );
+  // Only an already active workspace is entered without the step; otherwise the step activates it.
+  const enteredSoleWorkspace = soleWorkspace?.active ? soleWorkspace : null;
+  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const setWorkspaceContext = useSetAtom(setWorkspaceContextAtom);
   const [persistedPhase, setPersistedPhase] = useAtom(desktopOnboardingPhaseAtom);
   const [draft, setDraft] = useAtom(desktopOnboardingDraftAtom);
-  const [preferredBuiltinRuntime, setPreferredBuiltinRuntime] =
-    useState<ManagedBuiltinAgentType | null>(null);
   const onboardingAudio = useOnboardingAudio();
   const analytics = useOnboardingAnalytics();
   const { stop: stopOnboardingAudio } = onboardingAudio;
   const audioHandoffStoppedRef = useRef(false);
   const providerSetupTraceRef = useRef<string | null>(null);
-  useOnboardingBuiltinRuntimePrefetch(preferredBuiltinRuntime);
 
   const steps = useMemo(
-    () => getDesktopOnboardingSteps({ cloudAccount, multiWorkspace, localWorkspaces }),
-    [cloudAccount, localWorkspaces, multiWorkspace]
+    () =>
+      getDesktopOnboardingSteps({
+        cloudAccount,
+        multiWorkspace,
+        localWorkspaces,
+        soleWorkspace: enteredSoleWorkspace !== null && persistedPhase !== 'workspace',
+      }),
+    [cloudAccount, enteredSoleWorkspace, localWorkspaces, multiWorkspace, persistedPhase]
   );
   const phase = resolveDesktopOnboardingPhase(persistedPhase, {
     cloudAccount,
@@ -179,23 +206,45 @@ export function OnboardingOverlay({
     },
     [captureStepExit, setPersistedPhase]
   );
+  // A signed-in account would only flash the login step, which advances itself.
+  const visitsLogin = hasLoginStep && !(cloudAccount && session.status === 'authenticated');
+  const workspaceStepAhead = multiWorkspace && enteredSoleWorkspace === null;
   const goAfterCeremony = useCallback(
     () =>
-      advanceTo(hasLoginStep ? 'login' : multiWorkspace ? 'workspace' : 'providers', 'continue'),
-    [advanceTo, hasLoginStep, multiWorkspace]
+      advanceTo(visitsLogin ? 'login' : workspaceStepAhead ? 'workspace' : 'providers', 'continue'),
+    [advanceTo, visitsLogin, workspaceStepAhead]
   );
   const goAfterLogin = useCallback(
-    () => advanceTo(multiWorkspace ? 'workspace' : 'providers', 'authenticated'),
-    [advanceTo, multiWorkspace]
+    () => advanceTo(workspaceStepAhead ? 'workspace' : 'providers', 'authenticated'),
+    [advanceTo, workspaceStepAhead]
   );
   const startWithoutAccount = useCallback(() => {
     advanceTo('providers', 'skip');
     signInRequestStore.set('none');
   }, [advanceTo]);
   const goBeforeProviders = useCallback(
-    () => advanceTo(multiWorkspace ? 'workspace' : hasLoginStep ? 'login' : 'ceremony', 'back'),
-    [advanceTo, hasLoginStep, multiWorkspace]
+    () =>
+      advanceTo(
+        multiWorkspace && soleWorkspace === null ? 'workspace' : visitsLogin ? 'login' : 'ceremony',
+        'back'
+      ),
+    [advanceTo, multiWorkspace, soleWorkspace, visitsLogin]
   );
+  // The onboarding route publishes no workspace context, and a reload loses it. Mounted
+  // steps stay mounted while it is restored; the Workspace step commits its own choice.
+  const soleContextMissing =
+    enteredSoleWorkspace !== null &&
+    phase !== 'ceremony' &&
+    phase !== 'login' &&
+    phase !== 'workspace' &&
+    currentWorkspaceId !== enteredSoleWorkspace.id;
+  useEffect(() => {
+    if (!soleContextMissing || enteredSoleWorkspace === null) return;
+    setWorkspaceContext({
+      slug: enteredSoleWorkspace.slug,
+      workspaceId: enteredSoleWorkspace.id as WorkspaceId,
+    });
+  }, [enteredSoleWorkspace, setWorkspaceContext, soleContextMissing]);
 
   // The summary must tell the truth about a pending setup: a failed task is
   // not "still progressing", and a deleted one is no longer pending at all.
@@ -369,8 +418,9 @@ export function OnboardingOverlay({
     workspace: (
       <WorkspaceScreen
         key="workspace"
-        onBack={() => advanceTo(cloudAccount ? 'login' : 'ceremony', 'back')}
+        onBack={() => advanceTo(cloudAccount && visitsLogin ? 'login' : 'ceremony', 'back')}
         onNext={() => advanceTo('providers')}
+        autoConfirmWorkspaceId={soleWorkspace?.id ?? null}
       />
     ),
     providers: (
@@ -390,7 +440,6 @@ export function OnboardingOverlay({
             openSettings: { tab: 'lody-agent', machineId },
           });
         }}
-        onManagedRuntimeSelected={setPreferredBuiltinRuntime}
       />
     ),
     projects: (

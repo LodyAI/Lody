@@ -279,7 +279,6 @@ describe('AgentConfigDialog', () => {
       agentType: 'codex',
       success: true,
     }),
-    onManagedRuntimeSelected?: ComponentProps<typeof AgentConfigDialog>['onManagedRuntimeSelected'],
     onScanPiExtensions?: ComponentProps<typeof AgentConfigDialog>['onScanPiExtensions'],
     onOpenChange = vi.fn(),
     existingConfigs?: AgentConfigMeta[],
@@ -299,7 +298,6 @@ describe('AgentConfigDialog', () => {
               onReopen={onReopen}
               onRefreshCapabilities={onRefreshCapabilities}
               {...(typeof binary === 'function' ? { onCheckBinaryStatus: binary } : binary)}
-              onManagedRuntimeSelected={onManagedRuntimeSelected}
               onScanPiExtensions={onScanPiExtensions}
             />
           </Tooltip.Provider>
@@ -388,7 +386,6 @@ describe('AgentConfigDialog', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
       (open: boolean) => {
         transitions.push(open);
       }
@@ -464,7 +461,6 @@ describe('AgentConfigDialog', () => {
               setup: backgroundSetup,
               edit,
             }),
-          undefined,
           undefined,
           undefined,
           undefined,
@@ -635,7 +631,6 @@ describe('AgentConfigDialog', () => {
           mode,
           testedMachine(),
           onSubmit,
-          undefined,
           undefined,
           undefined,
           undefined,
@@ -859,7 +854,6 @@ describe('AgentConfigDialog', () => {
       }),
       undefined,
       undefined,
-      undefined,
       scan
     );
     const button = (text: string) =>
@@ -931,7 +925,6 @@ describe('AgentConfigDialog', () => {
               }),
           });
         }),
-      undefined,
       undefined,
       (open) => closed.push(open)
     );
@@ -1016,7 +1009,6 @@ describe('AgentConfigDialog', () => {
         agentType: 'pi',
         success: true,
       }),
-      undefined,
       scan
     );
     const button = (text: string) =>
@@ -1069,7 +1061,6 @@ describe('AgentConfigDialog', () => {
       { kind: 'edit', config },
       machine,
       submit,
-      undefined,
       undefined,
       undefined,
       () => pending
@@ -1564,7 +1555,6 @@ describe('AgentConfigDialog', () => {
 
   const renderDeepSeekCreate = (
     onSubmit = vi.fn(async (_payload: AgentConfigSubmitPayload) => {}),
-    onManagedRuntimeSelected = vi.fn(),
     onCheckBinaryStatus = vi.fn(async () => ({ status: 'not-installed' as const }))
   ) =>
     renderDialog(
@@ -1578,9 +1568,7 @@ describe('AgentConfigDialog', () => {
       },
       createMachine('Workstation'),
       onSubmit,
-      onCheckBinaryStatus,
-      undefined,
-      onManagedRuntimeSelected
+      onCheckBinaryStatus
     );
 
   const renderDeepSeekEdit = (
@@ -1605,16 +1593,14 @@ describe('AgentConfigDialog', () => {
     );
 
   it('defaults DeepSeek Harness to the official endpoint and keeps it out of managed runtime setup', async () => {
-    const onManagedRuntimeSelected = vi.fn();
     const onCheckBinaryStatus = vi.fn(async () => ({ status: 'not-installed' as const }));
     const onSubmit = vi.fn(async (_payload: AgentConfigSubmitPayload) => {});
-    await renderDeepSeekCreate(onSubmit, onManagedRuntimeSelected, onCheckBinaryStatus);
+    await renderDeepSeekCreate(onSubmit, onCheckBinaryStatus);
     const displayedConfigId = document
       .querySelector('[data-testid="agent-config-dialog"]')
       ?.getAttribute('data-agent-config-id');
     expect(displayedConfigId).toMatch(/^[0-9a-f-]{36}$/u);
 
-    expect(onManagedRuntimeSelected).not.toHaveBeenCalled();
     expect(onCheckBinaryStatus).not.toHaveBeenCalled();
     expect(getTabByName('DeepSeek official').getAttribute('aria-selected')).toBe('true');
     expect(getTabByName('Custom endpoint').getAttribute('aria-selected')).toBe('false');
@@ -2419,6 +2405,55 @@ describe('AgentConfigDialog', () => {
     }
   );
 
+  it('distinguishes a busy machine from a built-in-only probe and allows a fresh test after switching CLI', async () => {
+    const failures = [
+      'request_failed: Provider checks are busy. Try again shortly.',
+      'request_failed: Could not run the built-in provider. Check the saved configuration, runtime and sign-in method.',
+    ];
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: {
+          name: 'Synthetic agent',
+          cliType: 'custom',
+          agentType: 'custom-fixture',
+          customCommandLine: 'fixture-agent --acp',
+        },
+      },
+      createMachine('Workstation'),
+      undefined,
+      undefined,
+      async ({ machineId, configId }) => {
+        const failure = failures.shift();
+        if (failure) throw new Error(failure);
+        return {
+          type: 'machine/acp-capabilities-refresh_response',
+          machineId,
+          configId,
+          cliType: 'custom',
+          agentType: 'custom-fixture',
+          success: true,
+        };
+      }
+    );
+    const action = (label: string) =>
+      document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+    await act(async () => action('Test command')!.click());
+    expect(document.body.textContent).toContain('Provider checks are busy');
+    await act(async () => action('Retry capability probe')!.click());
+    expect(document.body.textContent).toContain('TypeScript CLI');
+    expect(document.body.textContent).not.toContain('request_failed');
+    expect(document.body.textContent).not.toContain('Click Test to refresh available options.');
+    expect(action('Retry capability probe')).toBeNull();
+    expect(action('Ready')).toBeNull();
+    expect(document.querySelector<HTMLInputElement>('#custom-acp-command')?.value).toBe(
+      'fixture-agent --acp'
+    );
+    await act(async () => action('Test command')!.click());
+    expect(action('Ready')).not.toBeNull();
+    expect(document.body.textContent).not.toContain('TypeScript CLI');
+  });
+
   it('saves the selected title model after testing capabilities', async () => {
     const mode: AgentConfigDialogMode = { kind: 'edit', config: createBuiltinConfig() };
     const onSubmit = vi.fn(async () => {});
@@ -2641,7 +2676,6 @@ describe('AgentConfigDialog', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
       []
     );
 
@@ -2691,7 +2725,6 @@ describe('AgentConfigDialog', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
       [existingClaude]
     );
 
@@ -2729,5 +2762,78 @@ describe('AgentConfigDialog', () => {
     expect(secondSaved[0]?.accountProfile).toMatchObject({ mode: 'oauth' });
     expect(secondSaved[0]?.profileSharedAssets).toBe(true);
     expect(secondSaved[0]?.runtimeOverrides).toBeUndefined();
+  });
+
+  it('shows runtime download progress before probing while testing DeepSeek Harness', async () => {
+    let reportBinaryProgress!: (progress: {
+      type: 'machine/acp-binary-progress';
+      machineId: MachineId;
+      agentType: string;
+      status: 'downloading' | 'installed';
+      version?: string;
+    }) => void;
+    let finishProbe!: (response: Awaited<ReturnType<RefreshCapabilities>>) => void;
+    const onRefreshCapabilities: RefreshCapabilities = (args) =>
+      new Promise((resolve) => {
+        reportBinaryProgress = (progress) => args.onBinaryProgress?.(progress);
+        finishProbe = resolve;
+      });
+
+    await renderDialog(
+      {
+        kind: 'edit',
+        config: createBuiltinConfig({
+          id: 'cfg-deepseek' as AgentConfigId,
+          name: 'DeepSeek Harness',
+          agentType: 'deepseek',
+        }),
+      },
+      createMachine('Workstation'),
+      vi.fn(async () => {}),
+      undefined,
+      onRefreshCapabilities
+    );
+
+    await act(async () => {
+      document.body
+        .querySelector<HTMLButtonElement>(
+          'button[aria-label="Refresh agent capabilities"], button[aria-label="Test agent capabilities"]'
+        )!
+        .click();
+    });
+    expect(document.body.textContent).toContain('Probing');
+
+    await act(async () => {
+      reportBinaryProgress({
+        type: 'machine/acp-binary-progress',
+        machineId,
+        agentType: 'deepseek',
+        status: 'downloading',
+        version: '0.3.0-rc.4',
+      });
+    });
+    expect(document.body.textContent).toContain('Downloading');
+
+    await act(async () => {
+      reportBinaryProgress({
+        type: 'machine/acp-binary-progress',
+        machineId,
+        agentType: 'deepseek',
+        status: 'installed',
+        version: '0.3.0-rc.4',
+      });
+    });
+    expect(document.body.textContent).toContain('Probing');
+
+    await act(async () => {
+      finishProbe({
+        type: 'machine/acp-capabilities-refresh_response',
+        machineId,
+        configId: 'cfg-deepseek' as AgentConfigId,
+        cliType: 'builtin',
+        agentType: 'deepseek',
+        success: true,
+      });
+    });
   });
 });

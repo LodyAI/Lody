@@ -234,7 +234,7 @@ pub struct AcpCapabilityRefreshOutcome {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpObservedSessionCapabilities {
     pub modes: Vec<AcpModeSummary>,
@@ -254,6 +254,14 @@ pub struct AcpObservedSessionCapabilities {
 }
 
 impl AcpObservedSessionCapabilities {
+    pub fn catalog_summary(&self) -> crate::data_plane::AcpCatalogSummary {
+        crate::data_plane::AcpCatalogSummary::from_parts(
+            !self.modes.is_empty(),
+            !self.models.is_empty(),
+            &self.config_options,
+        )
+    }
+
     pub fn into_refresh_outcome(self, cfg: &AgentConfigRecord) -> AcpCapabilityRefreshOutcome {
         AcpCapabilityRefreshOutcome {
             config_id: cfg.id.clone(),
@@ -450,10 +458,6 @@ pub trait ArtifactRegistryPort: Send + Sync {
         Err(PortError::capability_unavailable("acpLaunchResolver"))
     }
 
-    fn pi_extensions_supported(&self) -> bool {
-        false
-    }
-
     fn discover_pi_extensions(
         &self,
         _provider_env: Option<&BTreeMap<String, String>>,
@@ -557,6 +561,22 @@ pub struct AcpSessionStartupConfig {
     pub resolve_additional_directories: Option<AcpAdditionalDirectoriesResolver>,
 }
 
+impl AcpSessionStartupConfig {
+    pub fn requested_model_id(&self) -> Option<&str> {
+        self.model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.config_option_values
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpSpawnSpec {
     pub adapter_id: String,
@@ -635,6 +655,43 @@ pub enum SteerVerdict {
     Applied,
     NotApplied,
     Unknown,
+}
+
+/// Policy governing how mid-turn steer requests interact with session configuration
+/// (model, mode, and ACP config options).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerConfigPolicy {
+    /// Active turn runs on its locked config; steer must fail closed (promote to a new turn)
+    /// whenever the requested config differs from the active turn's live config.
+    Active,
+    /// Adapter supports mutating config before steering into the active turn, provided the
+    /// live config matches the requested values after applying.
+    Apply,
+}
+
+impl SteerConfigPolicy {
+    /// Parses a wire `configPolicy` value (`"active"` or `"apply"`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "active" => Some(Self::Active),
+            "apply" => Some(Self::Apply),
+            _ => None,
+        }
+    }
+}
+
+/// Normalized snapshot of a live ACP configuration option tracked by an active session.
+///
+/// Wire differences (V1 `id` vs V2 `configId`) are resolved inside `lody-agent` before crossing
+/// the port boundary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpLiveConfigOption {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    pub current_value: Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -773,6 +830,9 @@ pub enum AcpInboundEvent {
     SessionUsageUpdated {
         payload: Value,
     },
+    /// ACP v2 accepted `session/prompt` (returned a messageId without `stopReason`).
+    /// Marks the turn as having entered remote execution so pre-event retry will not resubmit.
+    PromptAccepted,
     PromptFinished {
         stop_reason: String,
     },
@@ -810,6 +870,15 @@ pub enum AcpPromptBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
     },
+}
+
+impl AcpPromptBlock {
+    /// Builds an `Image` block after healing `mime_type` from the Base64 magic prefix.
+    pub fn image_from_base64(data: impl Into<String>, declared_mime: Option<&str>) -> Self {
+        let data = data.into();
+        let mime_type = crate::SessionImageMime::heal_from_base64(&data, declared_mime);
+        Self::Image { data, mime_type }
+    }
 }
 
 pub trait AcpEventSink: Send + Sync {
@@ -853,6 +922,20 @@ pub trait AcpSessionPort: Send + Sync {
         self.send_prompt_blocks(blocks)
     }
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict>;
+    /// Steering configuration policy for this session, or `None` when acknowledged steer is
+    /// unsupported.
+    ///
+    /// Production `StdioAcpSession` fails closed to `Some(SteerConfigPolicy::Active)` on ACP v2
+    /// when `ai.lody/steering` is not advertised and returns `None` on unadvertised ACP v1.
+    /// The trait default returns `Some(SteerConfigPolicy::Apply)` for lightweight test stubs
+    /// that implement `steer` without handshaking.
+    fn steer_config_policy(&self) -> Option<SteerConfigPolicy> {
+        Some(SteerConfigPolicy::Apply)
+    }
+    /// Live ACP configuration options currently tracked by this session.
+    fn current_config_options(&self) -> Vec<AcpLiveConfigOption> {
+        Vec::new()
+    }
     fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()>;
     fn cancel_turn(&self) -> PortResult<()>;
     fn cancel_subagent(&self, _task_id: &str) -> PortResult<()> {
@@ -897,7 +980,8 @@ pub trait AcpLauncherPort: Send + Sync {
     ) -> PortResult<Box<dyn AcpSessionPort>>;
     /// Launches an ACP session without silently falling back to `session/new` when
     /// `spec.resume_session_id` cannot be resumed (`SessionNotFound`, `Unsupported`,
-    /// `-32001`, or `-32601`), letting callers sync prior history before opening a new session.
+    /// `-32001`, `-32601`, or definitive `"Session not found"` `-32002` / `-32603`),
+    /// letting callers sync prior history before opening a new session.
     fn launch_session_strict_resume(
         &self,
         spec: &AcpSpawnSpec,
@@ -1236,6 +1320,252 @@ pub struct ProjectSkillsListing {
     pub unchanged: Option<bool>,
 }
 
+/// Pure validator matching `git check-ref-format --branch` rules for user-supplied
+/// branch names. Rejects leading `-`, `HEAD`, `@`, `..`, `@{`, control/whitespace
+/// chars, git ref metacharacters, and invalid path segments.
+#[must_use]
+pub fn is_valid_git_branch_name(raw: &str) -> bool {
+    let name = raw.trim();
+    if name.is_empty() || name != raw {
+        return false;
+    }
+    if name.starts_with('-') || name == "HEAD" || name == "@" {
+        return false;
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.ends_with('.') {
+        return false;
+    }
+    if name.contains("..") || name.contains("@{") || name.contains("//") {
+        return false;
+    }
+    if name.bytes().any(|b| {
+        b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+    }) {
+        return false;
+    }
+    for segment in name.split('/') {
+        if segment.is_empty() || segment.starts_with('.') || segment.ends_with(".lock") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `candidate` collides with any existing local branch name (exact match or ref-namespace prefix).
+#[must_use]
+pub fn has_git_branch_ref_conflict<'a>(
+    candidate: &str,
+    existing_branches: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    existing_branches.into_iter().any(|existing| {
+        existing == candidate
+            || existing
+                .strip_prefix(candidate)
+                .is_some_and(|rest| rest.starts_with('/'))
+            || candidate
+                .strip_prefix(existing)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Validated non-empty git branch name matching `git check-ref-format --branch` rules.
+///
+/// Construct via [`GitBranchName::parse`] at ingress so downstream worktree and
+/// checkout code can rely on the ref-name invariant without re-checking raw strings.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GitBranchName(String);
+
+impl GitBranchName {
+    /// Validate and trim a user-supplied git branch name.
+    pub fn parse(raw: &str) -> PortResult<Self> {
+        let trimmed = raw.trim();
+        if !is_valid_git_branch_name(trimmed) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!(
+                    "Invalid --new-branch name \"{trimmed}\": must be a valid git branch name."
+                ),
+            ));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for GitBranchName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for GitBranchName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Origin/storage scope for session branch preflight and worktree errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchProvider {
+    Local,
+    GitHub,
+    GitLab,
+}
+
+/// Mutually exclusive branch lifecycle target for worktree acquisition.
+///
+/// Encoding `Restore` and `NewBranch` as separate variants makes it impossible
+/// to request a new branch while restoring an existing session branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeBranchMode<'a> {
+    /// Cut a fresh auto-allocated `session/<id>` (or `lody/<id>`) branch from `base`.
+    Auto { base: Option<&'a str> },
+    /// Cut a fresh explicitly named branch from `base`; fails closed with `BRANCH_ALREADY_EXISTS`.
+    NewBranch {
+        name: &'a GitBranchName,
+        base: Option<&'a str>,
+    },
+    /// Reattach a previously recorded session branch; never replaces existing session work.
+    Restore {
+        branch: &'a str,
+        base: Option<&'a str>,
+    },
+}
+
+impl<'a> WorktreeBranchMode<'a> {
+    /// Build a mode from optional metadata fields, preserving restore precedence:
+    /// a persisted `restore` branch always wins over `new_branch`.
+    pub fn from_parts(
+        base: Option<&'a str>,
+        restore: Option<&'a str>,
+        new_branch: Option<&'a GitBranchName>,
+    ) -> Self {
+        if let Some(branch) = restore.map(str::trim).filter(|s| !s.is_empty()) {
+            Self::Restore { branch, base }
+        } else if let Some(name) = new_branch {
+            Self::NewBranch { name, base }
+        } else {
+            Self::Auto { base }
+        }
+    }
+
+    #[must_use]
+    pub fn base(&self) -> Option<&'a str> {
+        match self {
+            Self::Auto { base } | Self::NewBranch { base, .. } | Self::Restore { base, .. } => {
+                *base
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn restore_branch(&self) -> Option<&'a str> {
+        match self {
+            Self::Restore { branch, .. } => Some(*branch),
+            Self::Auto { .. } | Self::NewBranch { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn new_branch(&self) -> Option<&'a GitBranchName> {
+        match self {
+            Self::NewBranch { name, .. } => Some(*name),
+            Self::Auto { .. } | Self::Restore { .. } => None,
+        }
+    }
+}
+
+/// Target for a direct (non-worktree) local project checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectCheckoutTarget<'a> {
+    Existing(&'a str),
+    NewBranch {
+        name: &'a GitBranchName,
+        base: Option<&'a str>,
+    },
+}
+
+/// Validate CLI / IPC local-session branch flag combinations in one place.
+/// Returns normalized `(base_branch, validated_new_branch)`.
+pub fn validate_local_session_branch_flags<'a>(
+    has_project: bool,
+    use_worktree: bool,
+    branch: Option<&'a str>,
+    new_branch: Option<&'a str>,
+) -> PortResult<(Option<&'a str>, Option<GitBranchName>)> {
+    let base = branch.map(str::trim).filter(|s| !s.is_empty());
+    let raw_new = new_branch.map(str::trim).filter(|s| !s.is_empty());
+    if use_worktree && !has_project {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Pass --worktree together with --local-project (--repo and --gitlab-repo always use an isolated worktree).",
+        ));
+    }
+    if base.is_some() && !has_project {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Pass --branch together with --repo, --gitlab-repo, or --local-project.",
+        ));
+    }
+    if raw_new.is_some() && !has_project {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Pass --new-branch together with --repo, --gitlab-repo, or --local-project.",
+        ));
+    }
+    if let Some(b) = base
+        && (b.starts_with('-') || b.bytes().any(|c| c < 0x20 || c == 0x7f))
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("Invalid --branch name \"{b}\": must be a valid git branch name or selector."),
+        ));
+    }
+    let validated_new = raw_new.map(GitBranchName::parse).transpose()?;
+    Ok((base, validated_new))
+}
+
+/// Unified `BRANCH_NOT_FOUND` message matching the TS CLI/daemon contract.
+#[must_use]
+pub fn format_branch_not_found_error(provider: BranchProvider, branch: &str) -> String {
+    match provider {
+        BranchProvider::Local => format!(
+            "BRANCH_NOT_FOUND: Local project branch not found: {branch}. --branch selects an existing branch; omit --branch to use the current/default branch, or pass --new-branch <name> to create a new branch."
+        ),
+        BranchProvider::GitHub => format!(
+            "BRANCH_NOT_FOUND: GitHub branch \"{branch}\" was not found on origin. --branch selects an existing base branch; push it first, omit --branch to use the repository default branch (auto-creating a session/<id> branch), or pass --new-branch <name> to create a new branch."
+        ),
+        BranchProvider::GitLab => format!(
+            "BRANCH_NOT_FOUND: GitLab branch \"{branch}\" was not found on origin. --branch selects an existing base branch; push it first, omit --branch to use the repository default branch (auto-creating a session/<id> branch), or pass --new-branch <name> to create a new branch."
+        ),
+    }
+}
+
+/// Unified `BRANCH_ALREADY_EXISTS` message matching the TS CLI/daemon contract.
+#[must_use]
+pub fn format_branch_already_exists_error(provider: BranchProvider, branch: &str) -> String {
+    match provider {
+        BranchProvider::Local => format!(
+            "BRANCH_ALREADY_EXISTS: Local project branch \"{branch}\" already exists. Pass --branch \"{branch}\" to use it, or choose a different --new-branch name."
+        ),
+        BranchProvider::GitHub => format!(
+            "BRANCH_ALREADY_EXISTS: GitHub branch \"{branch}\" already exists on origin. Pass --branch \"{branch}\" to start from it, or choose a different --new-branch name."
+        ),
+        BranchProvider::GitLab => format!(
+            "BRANCH_ALREADY_EXISTS: GitLab branch \"{branch}\" already exists on origin. Pass --branch \"{branch}\" to start from it, or choose a different --new-branch name."
+        ),
+    }
+}
+
 /// Isolated environment for Git network commands only. Contains a transient auth header.
 pub struct GithubCheckout {
     pub repository: String,
@@ -1272,13 +1602,62 @@ pub trait WorktreePort: Send + Sync {
     ) -> PortResult<WorktreeLease> {
         self.acquire_worktree(project_id, project_root, session_id, base_branch)
     }
+    /// Acquire or restore a worktree using a mutually exclusive [`WorktreeBranchMode`].
+    fn acquire_worktree_with_mode(
+        &self,
+        project_id: &LocalProjectId,
+        project_root: &Path,
+        session_id: &SessionId,
+        mode: WorktreeBranchMode<'_>,
+    ) -> PortResult<WorktreeLease> {
+        match mode {
+            WorktreeBranchMode::Auto { base } => {
+                self.acquire_or_restore_worktree(project_id, project_root, session_id, base, None)
+            }
+            WorktreeBranchMode::Restore { branch, base } => self.acquire_or_restore_worktree(
+                project_id,
+                project_root,
+                session_id,
+                base,
+                Some(branch),
+            ),
+            WorktreeBranchMode::NewBranch { .. } => {
+                Err(PortError::capability_unavailable("customNewBranch"))
+            }
+        }
+    }
+    /// Switch to an existing branch or create and switch to a new branch in a local git directory.
+    fn checkout_local_branch(
+        &self,
+        root: &Path,
+        target: DirectCheckoutTarget<'_>,
+    ) -> CheckoutBranchOutcome {
+        match target {
+            DirectCheckoutTarget::Existing(branch) => self.checkout_branch(root, branch),
+            DirectCheckoutTarget::NewBranch { .. } => CheckoutBranchOutcome {
+                success: false,
+                current_branch: None,
+                error: Some("Custom --new-branch checkout is not supported".to_string()),
+            },
+        }
+    }
+    /// Preflight-validate `--branch` / `--new-branch` / `--worktree` against a local project root
+    /// before creating session metadata or admitting turns.
+    fn validate_local_branch_request(
+        &self,
+        _root: &Path,
+        _base_branch: Option<&str>,
+        _new_branch: Option<&GitBranchName>,
+        _use_worktree: bool,
+    ) -> PortResult<()> {
+        Ok(())
+    }
     /// Never fall back to a different identity for an authorized private checkout.
     fn checkout_private_github(
         &self,
         _checkout: GithubCheckout,
         _session: &SessionId,
-        _base: Option<&str>,
-        _restore: Option<&str>,
+        _mode: WorktreeBranchMode<'_>,
     ) -> PortResult<WorktreeLease> {
         Err(PortError::capability_unavailable("githubPrivateCheckout"))
     }
@@ -1287,8 +1666,7 @@ pub trait WorktreePort: Send + Sync {
         &self,
         _checkout: GitLabCheckout,
         _session: &SessionId,
-        _base: Option<&str>,
-        _restore: Option<&str>,
+        _mode: WorktreeBranchMode<'_>,
     ) -> PortResult<WorktreeLease> {
         Err(PortError::capability_unavailable("gitlabCheckout"))
     }
@@ -1859,6 +2237,8 @@ impl AutomationSandboxPort for UnavailableAutomationSandbox {
 pub struct GithubMergeQueueFailure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1879,8 +2259,14 @@ pub struct GithubPullRequestSnapshot {
     pub updated_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci_state: Option<String>,
+    #[serde(default)]
+    pub ci_state_unknown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_ci_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_state: Option<String>,
+    #[serde(default)]
+    pub merge_queue_enabled: bool,
     #[serde(default)]
     pub queued_for_merge: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2154,4 +2540,70 @@ pub fn encode_managed_profile_legacy_guards(raw: &Value) -> Value {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::*;
+
+    #[test]
+    fn git_branch_name_and_ref_conflict_invariants() {
+        assert_eq!(
+            GitBranchName::parse("  fix/today-blur  ").unwrap().as_str(),
+            "fix/today-blur"
+        );
+        for invalid in [
+            "",
+            "-bad",
+            "HEAD",
+            "@",
+            "feat..bar",
+            "bad branch",
+            "foo.lock",
+            "a//b",
+            ".hidden",
+        ] {
+            assert_eq!(
+                GitBranchName::parse(invalid).unwrap_err().kind,
+                PortErrorKind::InvalidInput,
+                "expected invalid branch: {invalid}"
+            );
+        }
+        assert!(has_git_branch_ref_conflict("main/sub", ["main"]));
+        assert!(has_git_branch_ref_conflict("main", ["main/sub"]));
+        assert!(!has_git_branch_ref_conflict("main-2", ["main"]));
+    }
+
+    #[test]
+    fn worktree_branch_mode_preserves_restore_precedence_over_new_branch() {
+        let custom = GitBranchName::parse("feat/custom").unwrap();
+        let mode =
+            WorktreeBranchMode::from_parts(Some("main"), Some("session/existing"), Some(&custom));
+        assert_eq!(
+            mode,
+            WorktreeBranchMode::Restore {
+                branch: "session/existing",
+                base: Some("main"),
+            }
+        );
+        assert_eq!(mode.new_branch(), None);
+        assert_eq!(
+            WorktreeBranchMode::from_parts(Some("main"), None, Some(&custom)),
+            WorktreeBranchMode::NewBranch {
+                name: &custom,
+                base: Some("main"),
+            }
+        );
+    }
+
+    #[test]
+    fn local_session_branch_flags_require_project_context() {
+        assert!(validate_local_session_branch_flags(false, true, None, None).is_err());
+        assert!(validate_local_session_branch_flags(false, false, Some("main"), None).is_err());
+        assert!(validate_local_session_branch_flags(false, false, None, Some("feat/x")).is_err());
+        let (base, new_br) =
+            validate_local_session_branch_flags(true, true, Some("main"), Some("feat/x")).unwrap();
+        assert_eq!(base, Some("main"));
+        assert_eq!(new_br.unwrap().as_str(), "feat/x");
+    }
 }

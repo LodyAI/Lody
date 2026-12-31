@@ -1,12 +1,16 @@
 import { localeCode, localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
-import { SITE_URL, absolutePageUrl, isBlogGuideSource, mdxSlug } from './site-url.mjs';
+import { SITE_URL, absolutePageUrl, isBlogGuideSource, mdxSlug, pageHref } from './site-url.mjs';
 import { blogReadingMinutes } from './blog-reading-time.generated';
 
 export type BlogLocale = SiteLocale;
 
 type BlogFrontmatter = {
   title: string;
+  seoTitle?: string;
   date?: string | Date;
+  updatedAt?: string | Date;
+  dateModified?: string | Date;
+  updated?: string | Date;
   author?: string;
   authorLink?: string;
   description?: string;
@@ -14,7 +18,6 @@ type BlogFrontmatter = {
   imageAlt?: string;
   tag?: string;
   featured?: boolean;
-  aiWritten?: boolean;
   draft?: boolean;
 };
 
@@ -24,13 +27,17 @@ export type BlogSourceEntry = BlogFrontmatter & {
   };
 };
 
-export type BlogEntry = Omit<BlogFrontmatter, 'date' | 'image'> & {
+export type BlogEntry = Omit<
+  BlogFrontmatter,
+  'date' | 'updatedAt' | 'dateModified' | 'updated' | 'image'
+> & {
   /** Estimated read time in minutes, computed from the MDX body at build time. */
   readingMinutes?: number;
   locale: BlogLocale;
   slug: string;
   translations?: BlogLocale[];
   date?: string;
+  updatedAt?: string;
   image?: string;
   url: string;
   docPath: string;
@@ -78,23 +85,25 @@ export function normalizeBlogEntries(locale: BlogLocale, entries: BlogSourceEntr
     .map((entry): BlogEntry => {
       const slug = mdxSlug(entry.info.path);
       const date = asDateString(entry.date);
+      const updatedAt = asDateString(entry.updatedAt ?? entry.dateModified ?? entry.updated);
 
       return {
         title: entry.title,
+        seoTitle: entry.seoTitle,
         author: entry.author,
         authorLink: entry.authorLink === SITE_URL ? absolutePageUrl('/') : entry.authorLink,
         description: entry.description,
         tag: entry.tag,
         featured: entry.featured,
-        aiWritten: entry.aiWritten,
         draft: entry.draft,
         locale,
         slug,
         date,
+        updatedAt,
         image: normalizeImagePath(entry.image),
         imageAlt: entry.imageAlt,
         readingMinutes: blogReadingMinutes[locale]?.[slug],
-        url: localizeSitePath(`/blog/${slug}`, locale),
+        url: pageHref(localizeSitePath(`/blog/${slug}`, locale)),
         docPath: entry.info.path,
       };
     })

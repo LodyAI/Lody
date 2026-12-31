@@ -719,6 +719,16 @@ export class AutomationLedger {
   checkpoint(source: string): SourceCheckpoint | undefined {
     return this.read('sources', source);
   }
+  /** Latest finalized turn fact for a Session, the source of compact-idle detection. */
+  latestFinalizedTurn(sessionId: string): AutomationEvent | undefined {
+    const row = this.connection.raw
+      .prepare(
+        `SELECT payload FROM events WHERE session_id=? AND type='session.turn.finalized'
+        ORDER BY observed_at DESC, sequence DESC LIMIT 1`
+      )
+      .get(sessionId) as JsonRow | undefined;
+    return row ? (JSON.parse(row.payload) as AutomationEvent) : undefined;
+  }
   observe(source: string, checkpoint: SourceCheckpoint, events: AutomationEvent[]): void {
     this.connection.withImmediate(() => {
       const prior = this.checkpoint(source);
@@ -1006,6 +1016,33 @@ export class AutomationLedger {
         excludingInvocationId ?? null
       );
     return !!receipt || !!work || !!wait;
+  }
+  /** Passive conditions do not occupy an idle Session; active checks, continuations and runs do. */
+  hasSessionCompactionBlocker(sessionId: string, excludingInvocationId: string): boolean {
+    const receipt = this.connection.raw
+      .prepare(`SELECT 1 FROM receipts WHERE state IN (${nonterminal})
+      AND id<>? AND action_kind IN ('agent.invoke','session.compact') AND session_id=? LIMIT 1`)
+      .get(excludingInvocationId, sessionId);
+    const work = this.connection.raw
+      .prepare(`SELECT 1 FROM work WHERE session_id=?
+      AND state IN ('blocked_on_capacity','queued','running')
+      AND COALESCE(invocation_id,'')<>? LIMIT 1`)
+      .get(sessionId, excludingInvocationId);
+    const checking = this.connection.raw
+      .prepare(`SELECT 1 FROM waits WHERE state='checking'
+      AND id<>? AND session_id=? AND COALESCE(invocation_id,'')<>? LIMIT 1`)
+      .get(excludingInvocationId, sessionId, excludingInvocationId);
+    const managedRun = this.connection.raw
+      .prepare(`SELECT 1 FROM waits WHERE state='waiting' AND slot_key IS NULL
+      AND id<>? AND session_id=? AND COALESCE(invocation_id,'')<>? LIMIT 1`)
+      .get(excludingInvocationId, sessionId, excludingInvocationId);
+    const matched = this.connection.raw
+      .prepare(`SELECT 1 FROM waits WHERE state='matched'
+      AND id<>? AND session_id=? AND COALESCE(invocation_id,'')<>?
+      AND EXISTS (SELECT 1 FROM receipts WHERE receipts.id=waits.invocation_id
+        AND receipts.state IN (${nonterminal})) LIMIT 1`)
+      .get(excludingInvocationId, sessionId, excludingInvocationId);
+    return !!receipt || !!work || !!checking || !!managedRun || !!matched;
   }
   activityPage(
     userId: string | undefined,

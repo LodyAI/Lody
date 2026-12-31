@@ -101,9 +101,10 @@
   /* Shared content rail — matches `.site-nav__inner` left/right edges. */
   --site-content-max: 1200px;
   --site-content-width: min(var(--site-content-max), 92vw);
+  /* System-font-only stack matching `.site-frame` so portalled UI matches the page. */
   --lody-docs-font-sans:
-    Manrope, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  --lody-docs-font-heading: Sora, var(--lody-docs-font-sans);
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, ui-sans-serif, sans-serif;
+  --lody-docs-font-heading: var(--lody-docs-font-sans);
   --lody-docs-font-mono:
     'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono',
     monospace;
@@ -420,14 +421,16 @@ body::-webkit-scrollbar {
 body {
   margin: 0;
   font-family: var(--lody-docs-font-sans);
+  text-autospace: normal;
 }
 
-h1,
-h2,
-h3,
-h4,
-h5,
-h6 {
-  font-family: var(--lody-docs-font-heading);
-  letter-spacing: -0.025em;
+@layer base {
+  :where(h1, h2, h3, h4, h5, h6) {
+    font-family: var(--lody-docs-font-heading);
+    letter-spacing: -0.025em;
+  }
+
+  :where(h1, h2, h3, h4, h5, h6):is(:lang(zh), :lang(ja), :lang(ko)) {
+    letter-spacing: 0;
+  }
 }

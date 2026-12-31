@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next';
 import type { AcpCommandSummary, LodyMachinePresenceResources } from '@lody/shared';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { popup } from '@lody/ui/popup/popup.tokens.stylex';
-import { corner, space } from '@lody/ui/tokens/scales.stylex';
+import { corner, space, text } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import {
@@ -33,6 +33,8 @@ import {
   recordSlashHubUsage,
 } from '@/lib/slash-hub-usage';
 import { toast } from '@/lib/toast';
+import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
+import { getTextDiff } from '@/ui/mention/mention-input-core';
 import {
   getComposerSelection,
   getComposerText,
@@ -122,8 +124,8 @@ const styles = stylex.create({
     transform: 'translateY(0.5px)',
   },
   subHeadTitle: {
-    fontSize: '12.5px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontWeight: 500,
     color: themeColors.foregroundStrong,
     display: 'inline-flex',
@@ -135,8 +137,8 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: '6px',
-    fontSize: '11.5px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
     overflow: 'hidden',
@@ -209,12 +211,12 @@ const styles = stylex.create({
     color: themeColors.foregroundStrong,
   },
   emoji: {
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: '15px',
   },
   name: {
-    fontSize: '13px',
-    lineHeight: '18px',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     fontWeight: 400,
     color: `color-mix(in srgb, ${themeColors.foregroundStrong} 82%, transparent)`,
     whiteSpace: 'nowrap',
@@ -225,8 +227,8 @@ const styles = stylex.create({
     fontWeight: 400,
   },
   desc: {
-    fontSize: '12.5px',
-    lineHeight: '18px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.subheadlineLeading,
     fontWeight: 400,
     color: colors.secondaryLabel,
     whiteSpace: 'nowrap',
@@ -265,8 +267,8 @@ const styles = stylex.create({
     gap: '6px',
     height: '18px',
     flexShrink: 0,
-    fontSize: '11.5px',
-    lineHeight: '18px',
+    fontSize: text.captionSize,
+    lineHeight: text.subheadlineLeading,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -301,8 +303,8 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: '10px',
     height: '16px',
-    fontSize: '11px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
     overflow: 'hidden',
@@ -319,8 +321,8 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
   mLbl: {
-    fontSize: '11px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: colors.secondaryLabel,
   },
   mBar: {
@@ -349,8 +351,8 @@ const styles = stylex.create({
   empty: {
     paddingBlock: space[1.5],
     paddingInline: '8px',
-    fontSize: '12.5px',
-    lineHeight: '18px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.subheadlineLeading,
     color: colors.secondaryLabel,
     userSelect: 'none',
   },
@@ -541,6 +543,10 @@ export type DesktopSlashCommandHubProps = {
     replaceStart: number,
     replaceEnd: number
   ) => boolean;
+  /** Route plain text span rewrites through the editor's single undo transaction. */
+  onReplaceRange?: (start: number, end: number, text: string) => boolean;
+  /** Mirrors hub visibility so the composer input keeps `aria-expanded` in sync. */
+  onOpenChange?: (open: boolean) => void;
   disabled?: boolean;
 };
 
@@ -745,6 +751,8 @@ export const DesktopSlashCommandHub = React.forwardRef<
     onInsertAgentRoleMention,
     onInsertCommandMention,
     onInsertPreparedPrompt,
+    onReplaceRange,
+    onOpenChange,
     disabled = false,
   },
   forwardedRef
@@ -862,11 +870,23 @@ export const DesktopSlashCommandHub = React.forwardRef<
 
   const applyRewrite = React.useCallback(
     (nextValue: string, nextCaret: number) => {
+      const currentText = promptElement ? getComposerText(promptElement) : promptValue;
+      const diff = getTextDiff(currentText, nextValue);
+      if (
+        diff &&
+        onReplaceRange?.(diff.start, diff.prevEnd, nextValue.slice(diff.start, diff.nextEnd))
+      ) {
+        setCaret(nextCaret);
+        if (nextCaret !== diff.nextEnd) {
+          pendingCaretRef.current = { value: nextValue, position: nextCaret };
+        }
+        return;
+      }
       pendingCaretRef.current = { value: nextValue, position: nextCaret };
       setCaret(nextCaret);
       onPromptChange(nextValue);
     },
-    [onPromptChange]
+    [onPromptChange, onReplaceRange, promptElement, promptValue]
   );
 
   const enterScope = React.useCallback(
@@ -949,6 +969,36 @@ export const DesktopSlashCommandHub = React.forwardRef<
   const highlightedIndex =
     hubState.status === 'open-selectable' ? hubState.highlighted.index : null;
   const highlightedItem = hubState.status === 'open-selectable' ? hubState.highlighted.item : null;
+
+  const onOpenChangeRef = React.useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  const reportedOpenRef = React.useRef(false);
+
+  React.useLayoutEffect(() => {
+    if (reportedOpenRef.current !== open) {
+      reportedOpenRef.current = open;
+      onOpenChangeRef.current?.(open);
+    }
+    if (promptElement) {
+      if (open) {
+        promptElement.setAttribute('data-slash-hub-open', 'true');
+      } else {
+        promptElement.removeAttribute('data-slash-hub-open');
+      }
+    }
+    return () => {
+      promptElement?.removeAttribute('data-slash-hub-open');
+    };
+  }, [open, promptElement]);
+
+  React.useLayoutEffect(() => {
+    return () => {
+      if (reportedOpenRef.current) {
+        reportedOpenRef.current = false;
+        onOpenChangeRef.current?.(false);
+      }
+    };
+  }, []);
 
   React.useEffect(() => {
     if (hubState.status === 'closed') {
@@ -1483,17 +1533,35 @@ export const DesktopSlashCommandHub = React.forwardRef<
   React.useLayoutEffect(() => {
     if (!open) return undefined;
     measureFrame();
+    const frame =
+      promptElement?.closest<HTMLElement>('[data-mention-frame]') ??
+      promptElement?.parentElement ??
+      promptElement;
     const onRelayout = () => measureFrame();
+    const cleanupFrameObserver = frame
+      ? observeResizeOnAnimationFrame(frame, onRelayout)
+      : undefined;
     window.addEventListener('resize', onRelayout);
     window.addEventListener('scroll', onRelayout, true);
+    window.visualViewport?.addEventListener('resize', onRelayout);
+    window.visualViewport?.addEventListener('scroll', onRelayout);
     return () => {
+      cleanupFrameObserver?.();
       window.removeEventListener('resize', onRelayout);
       window.removeEventListener('scroll', onRelayout, true);
+      window.visualViewport?.removeEventListener('resize', onRelayout);
+      window.visualViewport?.removeEventListener('scroll', onRelayout);
     };
-  }, [measureFrame, open, view.items.length, effectiveScope]);
+  }, [measureFrame, open, promptElement, view.items.length, effectiveScope]);
 
   React.useEffect(() => {
     if (!open) return undefined;
+    const dismissWithoutTextEdit = () => {
+      setHighlightOverride(null);
+      setActiveScope(null);
+      setOpenedViaShortcut(false);
+      setDismissedTriggerKey(triggerKey);
+    };
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (!target) return;
@@ -1501,9 +1569,35 @@ export const DesktopSlashCommandHub = React.forwardRef<
       if (promptElement?.contains(target)) return;
       handleEscape();
     };
+    let effectActive = true;
+    const onFocusOut = (event: Event) => {
+      const nextTarget =
+        event instanceof FocusEvent && event.relatedTarget instanceof Node
+          ? event.relatedTarget
+          : null;
+      if (
+        nextTarget &&
+        (menuRef.current?.contains(nextTarget) || promptElement?.contains(nextTarget))
+      ) {
+        return;
+      }
+      queueMicrotask(() => {
+        if (!effectActive) return;
+        const active = promptElement?.ownerDocument?.activeElement;
+        if (active && (menuRef.current?.contains(active) || promptElement?.contains(active))) {
+          return;
+        }
+        dismissWithoutTextEdit();
+      });
+    };
     document.addEventListener('pointerdown', onPointerDown, true);
-    return () => document.removeEventListener('pointerdown', onPointerDown, true);
-  }, [handleEscape, open, promptElement]);
+    promptElement?.addEventListener('focusout', onFocusOut);
+    return () => {
+      effectActive = false;
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      promptElement?.removeEventListener('focusout', onFocusOut);
+    };
+  }, [handleEscape, open, promptElement, triggerKey]);
 
   const updateFadeMask = React.useCallback(() => {
     const el = scrollRef.current;

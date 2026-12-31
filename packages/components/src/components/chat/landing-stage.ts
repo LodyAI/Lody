@@ -31,8 +31,8 @@ export function useLandingRoom(target: RefObject<HTMLElement | null>): number | 
     const { stage, group } = landing;
     const measure = () => {
       const element = target.current;
-      // A target may hang out of the group with a negative bottom margin (the home boards);
-      // what it takes back is its own, not the rest's.
+      // A target may carry a bottom reserve margin (the home boards); what it reserves is its own,
+      // not the rest's.
       const margin = element ? Number.parseFloat(getComputedStyle(element).marginBottom) || 0 : 0;
       const own = (element?.offsetHeight ?? 0) + margin;
       const rest = group.offsetHeight - own;

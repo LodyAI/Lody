@@ -49,6 +49,14 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
   close. A failed token release retains its owner/Cause and blocks handoff until
   explicit recovery. Contract: [token ownership](../shared/src/loro-streams-token/AGENTS.md).
 
+## Cloud Memory data plane
+
+- Local OSS (`createLocalCloudPort`, `createLocalPlatformProvider`) and E2EE
+  compositions keep `memoryStorage` / `cloudMemory` strictly `null` and never
+  probe cloud reachability on local startup. Cloud transport, proxy relay,
+  CAS-ordered history, and domain enforcement rules live in
+  [memory contracts](src/memory/AGENTS.md).
+
 ## Managed runtime channel
 
 - Managed runtime downloads default to the public R2-backed channel owned by
@@ -67,6 +75,10 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
   cleanup; never change user keychains or global settings. See [validation](README.md).
 
 ## E2EE workspace control
+
+- `prepareMemberJoin` binds `requestId` and `state` to the signed-in `accountId` and
+  `workspaceId`. Keep full request validation at the cloud boundary and full requests
+  in `memberJoinRequests` for approvers.
 
 - `e2eeWorkspaces` is an optional cloud control port; `prepareCreation` exists only
   with persistent host custody. It is separate from the unconnected `./host-keys`

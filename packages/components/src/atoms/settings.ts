@@ -258,13 +258,17 @@ export const settingsContextAtom = atom(
 
 export type SettingsActionIntent = {
   id: number;
-  action: Extract<AppActionLink, { kind: 'settings' }>;
+  // In-app creation shortcuts are not external deep-link targets.
+  action:
+    | Extract<AppActionLink, { kind: 'settings' }>
+    | { kind: 'add-provider'; tab: 'agents' }
+    | { kind: 'invite-member'; tab: 'people' };
 };
 
 let nextSettingsActionIntentId = 0;
 
 export function nextSettingsActionIntent(
-  action: Extract<AppActionLink, { kind: 'settings' }>
+  action: SettingsActionIntent['action']
 ): SettingsActionIntent {
   nextSettingsActionIntentId += 1;
   return { id: nextSettingsActionIntentId, action };
@@ -314,6 +318,61 @@ export const iosLiveActivitiesEnabledAtom = atomWithStorage<boolean>(
 export const sessionSidebarCodeChangesOnlyAtom = atomWithStorage<boolean>(
   'lody-session-sidebar-code-changes-only',
   false
+);
+
+export const CUSTOMIZABLE_SIDEBAR_NAV_ITEMS = ['bot', 'today', 'prs', 'schedules'] as const;
+export type CustomizableSidebarNavItem = (typeof CUSTOMIZABLE_SIDEBAR_NAV_ITEMS)[number];
+
+const CUSTOMIZABLE_SIDEBAR_NAV_ITEM_SET: ReadonlySet<string> = new Set(
+  CUSTOMIZABLE_SIDEBAR_NAV_ITEMS
+);
+
+export const SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY = 'lody-sidebar-hidden-nav-items';
+
+export function normalizeHiddenSidebarNavItems(value: unknown): CustomizableSidebarNavItem[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<CustomizableSidebarNavItem>();
+  const result: CustomizableSidebarNavItem[] = [];
+  for (const entry of value) {
+    if (
+      typeof entry === 'string' &&
+      CUSTOMIZABLE_SIDEBAR_NAV_ITEM_SET.has(entry) &&
+      !seen.has(entry as CustomizableSidebarNavItem)
+    ) {
+      const typed = entry as CustomizableSidebarNavItem;
+      seen.add(typed);
+      result.push(typed);
+    }
+  }
+  return result;
+}
+
+export function setSidebarNavItemVisibility(
+  hiddenItems: readonly CustomizableSidebarNavItem[],
+  item: CustomizableSidebarNavItem,
+  visible: boolean
+): CustomizableSidebarNavItem[] {
+  const normalized = normalizeHiddenSidebarNavItems(hiddenItems);
+  if (visible) {
+    return normalized.filter((entry) => entry !== item);
+  }
+  return normalized.includes(item) ? normalized : [...normalized, item];
+}
+
+const hiddenSidebarNavItemsStorageAtom = atomWithStorage<unknown>(
+  SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY,
+  [],
+  undefined,
+  { getOnInit: true }
+);
+
+/** Optional sidebar navigation entries hidden by the user on this device. */
+export const hiddenSidebarNavItemsAtom = atom(
+  (get): CustomizableSidebarNavItem[] =>
+    normalizeHiddenSidebarNavItems(get(hiddenSidebarNavItemsStorageAtom)),
+  (_get, set, nextValue: readonly CustomizableSidebarNavItem[]) => {
+    set(hiddenSidebarNavItemsStorageAtom, normalizeHiddenSidebarNavItems(nextValue));
+  }
 );
 
 // All Changes workspace diff: branch cumulative (merge-base -> disk) vs uncommitted
@@ -474,16 +533,13 @@ export const botModeFeatureEnabledAtom = atom(
 );
 
 /**
- * The Lody Agent Spotlight modal is strictly an opt-in Beta announcement.
- * Requiring both the feature gate and the explicit Beta opt-in guarantees that
- * promoting Lody Agent to default-on never fires an unsolicited modal on
- * workspace load for users who did not opt into Beta.
+ * The spotlight follows the feature: whoever can use Lody Agent is told about it
+ * once. While Lody Agent is a Beta that means its opt-in testers; opening the
+ * feature to everyone introduces it to everyone who has not set it up.
  */
-export const lodyAgentSpotlightEnabledAtom = atom(
-  (get) => get(lodyAgentFeatureEnabledAtom) && get(lodyAgentBetaEnabledAtom)
-);
+export const lodyAgentSpotlightEnabledAtom = atom((get) => get(lodyAgentFeatureEnabledAtom));
 
-export const LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY = 'lody-agent-spotlight-seen-v1';
+export const LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY = 'lody-agent-spotlight-seen-v2';
 
 export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
   LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY,

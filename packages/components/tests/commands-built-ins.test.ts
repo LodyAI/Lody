@@ -22,6 +22,13 @@ describe('commands-built-ins', () => {
   });
 
   describe('built-in commands', () => {
+    it('leaves the Inbox shortcut free when the Bot workspace command is absent', () => {
+      registerBuiltInCommands();
+
+      expect(commands.findCommandBoundTo('Mod+Shift+a', 'session.new')).toBeNull();
+      expect(commands.get('inbox.toggle')).toBeUndefined();
+    });
+
     it('registers web-safe session shortcut definitions for keyboard settings', () => {
       registerBuiltInCommands();
 

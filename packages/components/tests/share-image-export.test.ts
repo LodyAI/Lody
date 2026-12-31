@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { Blob as NodeBlob } from 'node:buffer';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { copyShareImage, exportShareImage } from '../src/lib/share-image-export';
 
@@ -93,29 +94,30 @@ afterEach(() => {
 });
 
 describe('share image export', () => {
-  it.each(['copy', 'save'] as const)(
-    'checks the final bitmap size after images load before %s',
-    async (action) => {
+  it.each([
+    { width: 400, height: 600, scale: 2 },
+    { width: 400, height: 16_384, scale: 1 },
+    { width: 1000, height: 10_240, scale: 1.25 },
+  ])(
+    'preserves the layout and fits the decoded $width × $height card within PNG limits',
+    async ({ width, height, scale }) => {
       const element = document.createElement('div');
       const image = document.createElement('img');
       element.append(image);
-      let height = 600;
       Object.defineProperties(element, {
-        offsetWidth: { value: 400 },
-        offsetHeight: { get: () => height },
+        offsetWidth: { value: width },
+        offsetHeight: { get: () => image.height },
       });
       image.decode = async () => {
-        height = 8000;
+        image.height = height;
       };
-      const deliver = vi.fn();
-      mocks.bridge.mockReturnValue({ copyToClipboard: deliver, saveAs: deliver });
-      const pending =
-        action === 'copy'
-          ? copyShareImage(element, undefined, undefined, 1080)
-          : exportShareImage(element, undefined, 'test', undefined, undefined, 1080);
-      await expect(pending).rejects.toThrow('Invalid PNG width');
-      expect(mocks.toBlob).not.toHaveBeenCalled();
-      expect(deliver).not.toHaveBeenCalled();
+      mocks.toBlob.mockResolvedValue(new NodeBlob(['png'], { type: 'image/png' }));
+      mocks.bridge.mockReturnValue({ saveAs: async () => ({ saved: true }) });
+      await exportShareImage(element, undefined, 'test');
+      const options = mocks.toBlob.mock.calls[0]![1];
+      expect(options.scale).toBe(scale);
+      expect(options.width).toBeUndefined();
+      expect(options.height).toBeUndefined();
     }
   );
 

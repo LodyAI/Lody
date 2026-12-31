@@ -91,11 +91,7 @@ function PulseSidebarEntry({ workspace }: SidebarItemProps) {
         ) : undefined
       }
       onClick={() =>
-        lody.screens.open(
-          workspace,
-          'overview',
-          activeTotal > 0 ? { tab: 'active' } : undefined
-        )
+        lody.screens.open(workspace, 'overview', activeTotal > 0 ? { tab: 'active' } : undefined)
       }
     />
   );

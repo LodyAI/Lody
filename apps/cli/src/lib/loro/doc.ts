@@ -14,7 +14,7 @@ import {
 import { isNativeMigrationDeferred } from '@lody/shared/native-legacy-backlog';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
-import { isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
+import { isNativeFlockDocId, isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
 import { Cause, Effect, Semaphore } from 'effect';
 import { isDeepStrictEqual } from 'node:util';
 import { reportIfLoroMemoryLimit } from './wasm-memory-recovery';
@@ -26,7 +26,11 @@ import { createSessionAgentWrites, type SessionAgentWrites } from './session-age
 import { WorkspaceCatalogSyncLegacy } from './workspace-catalog-sync-legacy';
 import { createSessionBackend, disposeSessionBackend } from '@/session/session-backend';
 import { getLoroSessionHistoryStreamId } from '@lody/shared';
-import { nativeNamespaceRemote, type NativeRoostRepoClient } from '@lody/shared/node/native-repo';
+import {
+  nativeNamespaceRemote,
+  pullNativeRooms,
+  type NativeRoostRepoClient,
+} from '@lody/shared/node/native-repo';
 import {
   createNativeRoostSessionServices,
   guardRemoteEncryptedNativeRoostServices,
@@ -73,6 +77,7 @@ import {
   getSessionIdFromRoomId,
   SESSION_DOC_PREFIX,
   AgentConfigId,
+  AutoRegisteredBuiltinAgentType,
   MachineId,
   ManagedBuiltinAgentType,
   SessionHistoryInput,
@@ -98,6 +103,7 @@ import {
   type SessionExternalHistoryCursorDocState,
   ACP_CAPABILITY_CACHE_VERSION,
   MessageQueueItem,
+  readMessageAuthor,
   type MessageQueueItemInput,
   SessionTitleSource,
   getAcpCapabilityCacheKey,
@@ -111,8 +117,8 @@ import {
   LEGACY_SESSION_HISTORY_BACKEND,
   getMachineFlockAcpCapabilities,
   getAcpConfigOptionsModelId,
+  classifyAcpCapabilityRegression,
   hasEmptyModelSelectOption,
-  isEmptyAcpCapabilityCatalog,
   getAcpConfigOptionStructureKey,
   writeAcpModelConfigOptionsToFlock,
   getMachineFlockProviderSetupCancellations,
@@ -232,7 +238,7 @@ import {
   getBoundMachineAgentStore,
   openMachineAgentRows,
 } from '@/lib/machine-agent-rows';
-import type { MachineAgentStore } from '@/lib/machine-agent-store';
+import { MachineAgentPublishBreaker, type MachineAgentStore } from '@/lib/machine-agent-store';
 import { installCliHttpGlobalDispatcher } from '@/utils/http-transport';
 import { DocumentReadDeadline } from '@/utils/document-read';
 import { createCliStreamsTransport } from './streams-transport';
@@ -548,6 +554,8 @@ export interface LoroDocumentManagerOptions {
         | 'stopRpc'
         | 'verifyEncryptedUserPrimary'
         | 'detachNativeEngine'
+        | 'status'
+        | 'readVerifiedMemberRole'
       >
     >;
   streamsTokens?: CloudStreamsTokenPort | null;
@@ -791,6 +799,8 @@ export class LoroDocumentManager {
         | 'stopRpc'
         | 'verifyEncryptedUserPrimary'
         | 'detachNativeEngine'
+        | 'status'
+        | 'readVerifiedMemberRole'
       >
     >;
   private readonly streamsTokens: CloudStreamsTokenPort | null;
@@ -2209,6 +2219,23 @@ export class LoroDocumentManager {
     return this.encryptedWorkspace !== undefined;
   }
 
+  /** Encrypted workspaces: verified member role from the workspace's own member ledger. */
+  async getVerifiedEncryptedMemberRole(): Promise<'owner' | 'admin' | 'member' | 'guest' | null> {
+    const e2ee = this.encryptedWorkspace;
+    if (!e2ee) return null;
+    if (e2ee.readVerifiedMemberRole) {
+      return await e2ee.readVerifiedMemberRole();
+    }
+    if (!e2ee.status) return null;
+    try {
+      const status = await e2ee.status();
+      if (status.upgradeRequired !== null || !status.hasCurrentKey) return null;
+      return status.memberRole ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Exact-session read authority for the actual invoking human, with a fresh policy read. */
   async authorizeEncryptedSessionRead(
     target: Parameters<CliE2eeWorkspaceLegacy['authorizeSessionTarget']>[0]
@@ -2330,6 +2357,8 @@ export class LoroDocumentManager {
             | 'subscribeEpochReady'
             | 'stopRpc'
             | 'detachNativeEngine'
+            | 'status'
+            | 'readVerifiedMemberRole'
           >
         >;
       streamsTokens?: CloudStreamsTokenPort | null;
@@ -2339,6 +2368,7 @@ export class LoroDocumentManager {
       sessionHistoryFactory?: SessionBackendFactory;
       ownerHistoryRouter?: SessionBackendFactory;
       onStorageWriteFailure?: (error: Error) => void;
+      onDuplicateMachineChange?: (duplicate: boolean) => void;
     } = {}
   ): Promise<LoroDocumentManager> {
     // Configure the CLI's global HTTP dispatcher once (proxy/H2/diagnostics). This
@@ -2502,6 +2532,7 @@ export class LoroDocumentManager {
       // Streams sink is attached later by the remote bridge.
       presenceRuntime = await createCliPresenceRuntimeLegacy(workspaceId, {
         minimal: !!options.encryptedWorkspace,
+        onDuplicateMachineChange: options.onDuplicateMachineChange,
       });
       const machineMonitorRuntime = new CliMachineMonitorRuntime({ workspaceId, logger });
       const promptSuggestions = new CliPromptSuggestions(workspaceId, logger);
@@ -3361,6 +3392,37 @@ export class LoroDocumentManager {
       options.timeoutMs ??
       readTimeoutEnv('LODY_LORO_SYNC_MACHINE_FLOCK_TIMEOUT_MS', SYNC_CONFIRMATION_TIMEOUT_MS);
     const timeoutMessage = `Timeout waiting for Flock document sync (doc=${flockDocId})`;
+
+    if (this.nativeRepoClient && isNativeFlockDocId(this.workspaceId, flockDocId)) {
+      const hasRemote =
+        nativeNamespaceRemote(this.nativeRepoClient, this.workspaceId) !== undefined;
+      if (!hasRemote) {
+        if (
+          options.requireRemoteConfirmation &&
+          (this.streamsTokens !== null || this.remoteStreamsGeneration > 0)
+        ) {
+          throw new FlockSyncUnavailableError({
+            message: 'No remote Streams route confirmed Flock synchronization',
+            reason: 'no-route',
+          });
+        }
+        return;
+      }
+      await this.repo.openFlockDoc(flockDocId);
+      const pulled = await pullNativeRooms(
+        this.nativeRepoClient,
+        this.workspaceId,
+        [{ kind: 'flock', id: flockDocId }],
+        timeoutMs
+      );
+      if (!pulled) {
+        throw new FlockSyncUnavailableError({
+          message: `Flock document sync failed for ${flockDocId} (${reason}): native pull did not complete`,
+          reason: 'no-route',
+        });
+      }
+      return;
+    }
 
     let activeSync = this.activeFlockDocSyncs.get(flockDocId);
     if (!activeSync) {
@@ -4618,8 +4680,8 @@ export class LoroDocumentManager {
     );
   }
 
-  /** Managed builtin provider types the user removed on this machine, so they must not be auto-registered at startup. */
-  async getBuiltinAgentOptOuts(machineId: MachineId): Promise<Set<ManagedBuiltinAgentType>> {
+  /** Auto-registered builtin provider types the user removed on this machine, so they must not be auto-registered at startup. */
+  async getBuiltinAgentOptOuts(machineId: MachineId): Promise<Set<AutoRegisteredBuiltinAgentType>> {
     return await readMachineBuiltinAgentOptOuts(this.repo, this.workspaceId, machineId);
   }
 
@@ -4701,8 +4763,19 @@ export class LoroDocumentManager {
     return agentConfigId;
   }
 
+  private machineAgentPublishBreaker: MachineAgentPublishBreaker | null = null;
+
   /** Daemon only: this process alone owns the machine's Agents and publishes them. */
   attachMachineAgentStore(store: MachineAgentStore): void {
+    this.machineAgentPublishBreaker?.cleanUp();
+    this.machineAgentPublishBreaker = new MachineAgentPublishBreaker({
+      workspaceId: this.workspaceId,
+      machineId: store.machineId,
+      logger: this.logger,
+      onScheduledCheck: () => {
+        void this.publishMachineAgents({ fromTimer: true });
+      },
+    });
     bindMachineAgentStore(this.repo, store);
     store.onChange(() => {
       void this.publishMachineAgents();
@@ -4714,17 +4787,28 @@ export class LoroDocumentManager {
   }
 
   /** Runs after every store change and whenever someone else changed the published rows. */
-  async publishMachineAgents(): Promise<void> {
+  async publishMachineAgents(
+    options: { readonly fromTimer?: boolean; readonly localMutation?: boolean } = {}
+  ): Promise<void> {
     const store = this.getMachineAgentStore();
     if (!store || this.cleaningUp) return;
     try {
       const handle = await this.repo.openFlockDoc(
         getMachineFlockDocId(this.workspaceId, store.machineId)
       );
-      if (this.cleaningUp || !store.publish(handle.flock)) return;
+      if (this.cleaningUp) return;
+      const breaker = this.machineAgentPublishBreaker;
+      // Plan + breaker decision + write run synchronously with no `await` in between.
+      const changed = breaker
+        ? breaker.runPlan(store, handle.flock, store.planPublish(handle.flock), options)
+        : store.publish(handle.flock);
+      if (!changed) return;
       await this.repo.flush();
       this.markMachineFlockDocDirty(store.machineId, { reason: 'machine-agents-publish' });
     } catch (error) {
+      if (options.fromTimer) {
+        this.machineAgentPublishBreaker?.rearmHalfOpenProbeOnError();
+      }
       this.logger.warn(
         `[${this.workspaceId}] Could not publish this machine's Agents: ${formatErrorMessage(error)}`
       );
@@ -4747,7 +4831,7 @@ export class LoroDocumentManager {
     );
     const legacyConfigs = await this.listImportedAgentRecords(store.machineId);
     store.completeMigration(handle.flock, { localAgentTypes, legacyConfigs });
-    await this.publishMachineAgents();
+    await this.publishMachineAgents({ localMutation: true });
     await this.removeImportedAgentRecords();
     if (store.importsSharedAgents) return [];
     return Object.values(
@@ -5146,6 +5230,8 @@ export class LoroDocumentManager {
     }
     this.detachMachineFlockMetaRoomSyncedListener?.();
     this.detachMachineFlockMetaRoomSyncedListener = null;
+    this.machineAgentPublishBreaker?.cleanUp();
+    this.machineAgentPublishBreaker = null;
     await this.sqliteRepoMaintenance?.close();
     await this.machineFlockSync.cleanUp();
     await this.connectionRecovery.cleanUp();
@@ -6726,19 +6812,25 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     });
   }
 
-  async setLastMessageAt(timestamp?: number, options?: ComputeActivityWatermarkPatchOptions) {
+  async setLastMessageAt(
+    timestamp?: number,
+    options?:
+      | ComputeActivityWatermarkPatchOptions
+      | ((meta: Readonly<SessionMeta> | undefined) => ComputeActivityWatermarkPatchOptions)
+  ) {
     if (!this.mirror) throw new Error('SessionDocument not initialized');
-    const alertUser = options?.alertUser !== false;
     const next =
       typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : getServerNow();
     const parentSessionId = await this.activityWrites.enqueue(this.roomId, async () => {
       const current = await this.repo.getDocMeta(this.roomId);
       if (isLoroRepoDocDeleted(current)) return undefined;
       const meta = current?.meta as SessionMeta | undefined;
-      const patch = computeActivityWatermarkPatch(meta, next, {
-        alertUser,
-        settleIfLatest: options?.settleIfLatest,
-      });
+      // A metadata-dependent policy must see the same snapshot as the serialized write.
+      const patch = computeActivityWatermarkPatch(
+        meta,
+        next,
+        typeof options === 'function' ? options(meta) : options
+      );
       if (Object.keys(patch).length > 0) {
         await this.repo.upsertDocMeta(this.roomId, patch);
       }
@@ -7161,6 +7253,34 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     });
   }
 
+  /** Match the live row and delete it in one control-document mutation. */
+  withdrawUserDraft(input: {
+    queueItemId: string;
+    userTurnId: string;
+    userId: string;
+  }): 'withdrawn' | 'not_owner' | 'not_found' {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    let outcome: 'withdrawn' | 'not_owner' | 'not_found' = 'not_found';
+    this.mirror.setState((draft) => {
+      const queue = draft.mq;
+      if (!queue) return;
+      const index = queue.findIndex((item) => item.$cid === input.queueItemId);
+      const item = queue[index];
+      if (!item || item.userTurnId !== input.userTurnId) return;
+      const author = readMessageAuthor(item.author);
+      if (
+        item.userId !== input.userId ||
+        (item.author !== undefined && (author?.kind !== 'human' || author.userId !== input.userId))
+      ) {
+        outcome = 'not_owner';
+        return;
+      }
+      queue.splice(index, 1);
+      outcome = 'withdrawn';
+    });
+    return outcome;
+  }
+
   async removeMessageQueueItem(cid: string): Promise<void> {
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
@@ -7345,6 +7465,12 @@ export type AcpCapabilityWriteOptions = {
    * the reader stops waiting for a list that will never arrive.
    */
   authMethods?: AcpAuthMethodSummary[];
+  /**
+   * Explicit probe refresh: allow updated default `currentValue`s (for example
+   * after Provider `sessionDefaults` changed, or when replacing a row first
+   * seeded by a live session) even when the option structure is unchanged.
+   */
+  refreshConfigOptionDefaults?: boolean;
 };
 
 const serializeAcpCapabilityWithoutFetchTime = (entry: AcpCapabilityCacheEntry): string =>
@@ -7553,12 +7679,12 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     )[capabilityKey];
-    // An empty catalog from the same launch is a failed read (network blip, auth lag),
-    // not the agent's real catalog. Keep the usable entry and write nothing.
+    // An empty or model-less degraded catalog from the same launch is a failed read
+    // (network blip, auth lag), not the agent's real catalog. Keep the usable entry
+    // and write nothing.
     if (
       existing?.sourceVersion === sourceVersion &&
-      isEmptyAcpCapabilityCatalog(entry) &&
-      !isEmptyAcpCapabilityCatalog(existing)
+      classifyAcpCapabilityRegression(entry, existing) !== null
     ) {
       return existing;
     }
@@ -7597,9 +7723,13 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       sourceVersion,
       modelAnswers
     );
-    // Keep the probe/default selection when only a session's model, mode or
-    // effort changed. Capture the session's own per-model answer above first.
+    // Keep the probe/default selection when a created live session updates the
+    // capability row and only the session's model, mode or effort changed.
+    // Explicit probes (`refreshConfigOptionDefaults: true`) remain authoritative
+    // so updated Provider `sessionDefaults` or a clean probe after a
+    // session-seeded row refreshes `currentValue`.
     if (
+      !options.refreshConfigOptionDefaults &&
       existing?.sourceVersion === sourceVersion &&
       existing.configOptions &&
       entry.configOptions &&

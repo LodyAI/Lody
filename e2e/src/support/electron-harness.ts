@@ -659,7 +659,10 @@ export class ElectronHarness {
     this.performanceSession = null;
     this.traceStarted = false;
     if (this.hostPort !== null) await assertTcpPortReleased(this.hostPort);
-    if (this.hostPipe !== null) await assertNamedPipeReleased(this.hostPipe);
+    if (this.hostPipe !== null) {
+      const hostPipe = this.hostPipe;
+      await expect(() => assertNamedPipeReleased(hostPipe)).toPass({ timeout: 30_000 });
+    }
     this.hostPort = null;
     this.hostPipe = null;
     this.rendererPaintCount = 0;

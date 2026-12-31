@@ -39,13 +39,15 @@ import {
   readPullRequestSnapshot,
   startDeliveryEpoch,
   DELIVERY_CI_REPORT_GRACE_MS,
+  DELIVERY_EVENT_SOURCE,
   DELIVERY_PR_CREATION_GRACE_MS,
 } from './policies/delivery';
+import { parseGraphQlMrNode } from '@/lib/git-hosts/gitlab-protocol';
 import { evaluateCapacity } from './runtime/capacity';
 import { Automations, AutomationHost } from './runtime/engine';
 import { evaluateAutomationProgram as evaluateProgram } from './programs/codemode';
 import { observeNormalizedPullRequest, observePullRequests } from './sources/pull-requests';
-import type { SessionId, SessionMeta } from '@lody/shared';
+import type { LocalProjectId, SessionId, SessionMeta } from '@lody/shared';
 
 function required<A>(value: A | undefined): A {
   if (value === undefined) throw new Error('Missing fixture value');
@@ -196,6 +198,11 @@ describe('Automation durability', () => {
     assistantTurnId: `assistant-${index}`,
     userId: 'user',
     inputConfig: {},
+    compactRuntime: { cliType: 'builtin', agentType: 'codex', agentConfigId: 'agent-1' },
+    inputPointers: {
+      latestUserMsgId: `input-${index}`,
+      lastHandledUserMsgId: `input-${index}`,
+    },
     outcome: 'completed',
     released,
     finalized: true,
@@ -204,6 +211,88 @@ describe('Automation durability', () => {
   const manager = {
     repo: { getDocMeta: async () => ({ meta: { machineId: 'machine', userId: 'user' } }) },
   } as unknown as LoroDocumentManager;
+
+  it('freezes only the compact input whitelist and never persists prompt content', async () => {
+    const { ledger } = fixture();
+    const observation = {
+      ...fact(7),
+      inputConfig: {
+        prompt: 'private prompt marker',
+        inputBlocks: [{ type: 'text' as const, text: 'private block marker' }],
+        modelId: 'model-1',
+        modeId: 'mode-1',
+        mcpServerIds: ['server-1' as never],
+        configOptionValues: { reasoning: 'high', fast: true },
+        resume: 'private-native-session' as never,
+        chainDepth: 4,
+        _lodyStandaloneCreate: true as const,
+      },
+    };
+    ledger.stageTurn(observation);
+    await reconcileSessionTurnsLegacy(
+      ledger,
+      manager,
+      () => 'normal',
+      () => {},
+      101
+    );
+    const observed = required(ledger.sessionEvents('session', -1, 200)[0]);
+    expect(observed.data.idleBoundary).toMatchObject({
+      version: 1,
+      assistantTurnId: 'assistant-7',
+      inputConfig: {
+        modelId: 'model-1',
+        modeId: 'mode-1',
+        mcpServerIds: ['server-1'],
+        configOptionValues: { reasoning: 'high', fast: true },
+      },
+    });
+    expect(JSON.stringify(observed)).not.toContain('private prompt marker');
+    expect(JSON.stringify(observed)).not.toContain('private block marker');
+    expect(JSON.stringify(observed)).not.toContain('private-native-session');
+  });
+
+  it('reports invalid maintenance selections without dropping the finalized observation', async () => {
+    const { ledger } = fixture();
+    const failures: unknown[] = [];
+    ledger.stageTurn({ ...fact(8), inputConfig: { mcpServerIds: [123] } as never });
+    await reconcileSessionTurnsLegacy(
+      ledger,
+      manager,
+      () => 'normal',
+      (cause) => failures.push(cause),
+      100
+    );
+    expect(failures).toEqual([new Error('AUTOMATION_COMPACT_BOUNDARY_INVALID')]);
+    expect(ledger.sessionEvents('session', -1, 200)).toMatchObject([
+      { type: 'session.turn.finalized', subject: 'input-8' },
+    ]);
+    expect(ledger.sessionEvents('session', -1, 200)[0]?.data.idleBoundary).toBeUndefined();
+    expect(ledger.stagedTurns(100)).toEqual([]);
+  });
+
+  it('captures an inbox turn boundary from the last handled user pointers', async () => {
+    const { ledger } = fixture();
+    ledger.stageTurn({
+      ...fact(7),
+      turnId: 'inbox:completion:7',
+    });
+    await reconcileSessionTurnsLegacy(
+      ledger,
+      manager,
+      () => 'normal',
+      () => {},
+      101
+    );
+    const observed = required(ledger.sessionEvents('session', -1, 200)[0]);
+    expect(observed.data.idleBoundary).toMatchObject({
+      assistantTurnId: 'assistant-7',
+      inputPointers: {
+        latestUserMsgId: 'input-7',
+        lastHandledUserMsgId: 'input-7',
+      },
+    });
+  });
 
   it('consumes later observations with smaller hashes without restarting or an empty scan', async () => {
     const { ledger } = fixture();
@@ -1296,6 +1385,72 @@ it('cancels a claimed work intent even when input preparation has not finished',
   expect(ledger.work('unfinished')?.state).toBe('cancelled');
   expect(ledger.hasSessionWork('session')).toBe(false);
   expect(ledger.claimWork('unfinished', 'other')).toBe(false);
+});
+
+it('lets idle compaction ignore passive conditions without ignoring active automation work', () => {
+  const { ledger } = fixture();
+  const { wait } = ledger.registerWait(
+    { program: '() => false', intervalMs: 1000 },
+    'session',
+    'user',
+    100
+  );
+  expect(ledger.hasSessionWork('session')).toBe(true);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+  const keyed = ledger.registerWait(
+    { program: '() => false', key: 'ci', intervalMs: 1000 },
+    'session',
+    'user',
+    100
+  ).wait;
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+  ledger.cancelWait(keyed.id, 100);
+
+  const checking = required(
+    ledger.updateWait(wait.id, 'waiting', { state: 'checking', checks: 1 }, 101)
+  );
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(true);
+  ledger.finishWait(checking, false, 102);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+
+  const matching = required(
+    ledger.updateWait(wait.id, 'waiting', { state: 'checking', checks: 2 }, 103)
+  );
+  const matched = required(ledger.finishWait(matching, { resumeText: 'Continue' }, 104));
+  const continuationId = required(matched.invocationId);
+  expect(ledger.hasSessionCompactionBlocker('session', continuationId)).toBe(false);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(true);
+  const continuation = required(ledger.receipt(continuationId));
+  ledger.update(continuationId, continuation.state, { state: 'settled' }, 105);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+
+  const run = ledger.registerRun({ command: 'node' }, 'session', 'user', os.tmpdir(), 106);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(true);
+  ledger.cancelWait(run.id, 107);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+
+  ledger.putWork({
+    id: 'capacity-work',
+    ownerUserId: 'user',
+    updatedAt: 108,
+    sessionId: 'session',
+    turnId: 'turn',
+    nativeSessionId: 'native',
+    bindingId: 'binding',
+    fingerprint: 'config',
+    inputRef: 'turn',
+    confirmedBoundary: 'assistant',
+    unresolvedEffects: false,
+    release: 'released',
+    state: 'blocked_on_capacity',
+    attempts: 0,
+    invocationId: 'compact',
+  });
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+  ledger.putWork({ ...required(ledger.work('capacity-work')), invocationId: 'recovery' });
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(true);
+  ledger.putWork({ ...required(ledger.work('capacity-work')), state: 'settled' });
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
 });
 
 it('cancels an invocation without waiting for an unrelated capacity adapter', async () => {
@@ -2526,7 +2681,7 @@ describe('Auto delivery', () => {
         prUrl: 'https://gitlab.com/team/service/-/merge_requests/7',
       })
     ).toBe(
-      `${origin}\n\nMark team/service merge request !7: https://gitlab.com/team/service/-/merge_requests/7 as ready for review.`
+      `(Sent by **Auto delivery** in Lody, which the user turned on for this merge request.)\n\nMark team/service merge request !7: https://gitlab.com/team/service/-/merge_requests/7 as ready for review.`
     );
   });
 
@@ -3065,6 +3220,436 @@ describe('Auto delivery', () => {
       }
     }
   );
+
+  it('repairs merge queue failure after an earlier CI fix on the same head and ignores stale MQ commits on a new head', () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head1 = 'a'.repeat(40);
+      const head2 = 'b'.repeat(40);
+      const mqCommit = 'c'.repeat(40);
+
+      observePullRequests(ledger, linked, 'owner/project', [pr(head1, 'f', 'c')], 100);
+      expect(advanceDelivery({ ledger, meta: linked, options: opts, now: 101 }).step).toMatchObject(
+        { step: 'fix_ci', attempt: 1 }
+      );
+      deliver(ledger, 102);
+      settleAll(ledger, 105);
+
+      observePullRequests(
+        ledger,
+        linked,
+        'owner/project',
+        [
+          {
+            ...pr(head1, 'f', 'c'),
+            headCiState: 's',
+            mergeQueueFailure: { commitSha: mqCommit },
+          },
+        ],
+        110
+      );
+      expect(advanceDelivery({ ledger, meta: linked, options: opts, now: 111 }).step).toMatchObject(
+        { step: 'fix_ci', attempt: 2, attemptKey: `mq:${head1}:${mqCommit}` }
+      );
+      deliver(ledger, 112);
+      settleAll(ledger, 115);
+
+      // Same MQ failure on the same head stalls as no_new_commit.
+      observePullRequests(
+        ledger,
+        linked,
+        'owner/project',
+        [
+          {
+            ...pr(head1, 'f', 'c'),
+            headCiState: 's',
+            mergeQueueFailure: { commitSha: mqCommit },
+          },
+        ],
+        120
+      );
+      expect(advanceDelivery({ ledger, meta: linked, options: opts, now: 121 }).status).toEqual({
+        state: 'stalled',
+        reason: 'no_new_commit',
+        prUrl,
+      });
+
+      // Pushing head2 while GitHub still reports the old mqCommit falls back to headCiState.
+      observePullRequests(
+        ledger,
+        linked,
+        'owner/project',
+        [
+          {
+            ...pr(head2, 'f', 'c'),
+            headCiState: 'p',
+            mergeQueueFailure: { commitSha: mqCommit },
+          },
+        ],
+        130
+      );
+      const pending = advanceDelivery({ ledger, meta: linked, options: opts, now: 131 });
+      expect(pending.step).toBeUndefined();
+      expect(pending.status.state).toBe('ci');
+
+      // Once head2 passes CI while the stale mqCommit is still reported, merge is emitted and admitted without looping.
+      observePullRequests(
+        ledger,
+        linked,
+        'owner/project',
+        [
+          {
+            ...pr(head2, 'f', 'c'),
+            headCiState: 's',
+            mergeQueueFailure: { commitSha: mqCommit },
+          },
+        ],
+        140
+      );
+      const mergeDecision = advanceDelivery({ ledger, meta: linked, options: opts, now: 141 });
+      expect(mergeDecision.step?.step).toBe('merge');
+      const mergeEventId = required(mergeDecision.progress.lastStep?.eventId);
+      expect(deliveryStepCurrent(ledger, linked.id, mergeEventId)).toEqual({
+        value: 'yes',
+        reason: 'delivery_current',
+      });
+      const retuneBefore = mergeDecision.progress.retuneSeq ?? 0;
+      deliver(ledger, 142);
+      const mergeReceipt = required(ledger.eventReceipts(DELIVERY_EVENT_SOURCE, mergeEventId)[0]);
+      expect(mergeReceipt.state).not.toBe('superseded');
+      expect(
+        advanceDelivery({ ledger, meta: linked, options: opts, now: 143 }).progress.retuneSeq ?? 0
+      ).toBe(retuneBefore);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('merges BEHIND PRs when mergeQueueEnabled is true and states no CI honestly in the merge prompt', () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head = 'd'.repeat(40);
+      expect(DELIVERY_CI_REPORT_GRACE_MS).toBe(60_000);
+      observePullRequests(
+        ledger,
+        linked,
+        'owner/project',
+        [{ ...pr(head, null, 'h'), mergeQueueEnabled: true }],
+        1_000
+      );
+      expect(
+        advanceDelivery({ ledger, meta: linked, options: opts, now: 1_001 }).status.state
+      ).toBe('ci');
+      observePullRequests(
+        ledger,
+        linked,
+        'owner/project',
+        [{ ...pr(head, null, 'h'), mergeQueueEnabled: true }],
+        1_000 + DELIVERY_CI_REPORT_GRACE_MS
+      );
+      const mergeDecision = advanceDelivery({
+        ledger,
+        meta: linked,
+        options: opts,
+        now: 1_001 + DELIVERY_CI_REPORT_GRACE_MS,
+      });
+      expect(mergeDecision.step?.step).toBe('merge');
+      const mergeDelivery = required(ledger.deliveries()[0]);
+      expect(mergeDelivery.event.data).toMatchObject({ step: 'merge', checks: 'none' });
+      const prompt = deliveryRequest('merge', mergeDelivery.event.data);
+      expect(prompt).toContain(`No CI checks were reported on head commit ${head}.`);
+      expect(prompt).not.toContain('Its checks passed');
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('uses GitLab MR wording for create, merge train failure, and no-CI merge requests', () => {
+    const mrUrl = 'https://gitlab.com/team/service/-/merge_requests/15';
+    const glMeta: SessionMeta = {
+      id: 'session' as SessionId,
+      createdAt: 0,
+      updatedAt: 0,
+      project: {
+        kind: 'gitlab',
+        remoteRepo: { provider: 'gitlab', baseUrl: 'https://gitlab.com', repoPath: 'team/service' },
+        branch: 'main',
+      },
+      pullRequests: [],
+    };
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const createDecision = advanceDelivery({ ledger, meta: glMeta, options: opts, now: 100 });
+      expect(createDecision.step?.step).toBe('create_pr');
+      const createDelivery = required(ledger.deliveries()[0]);
+      const createPrompt = deliveryRequest('create_pr', createDelivery.event.data);
+      expect(createPrompt).toContain('for this merge request.');
+      expect(createPrompt).toContain('After the MR exists');
+      expect(createPrompt).not.toContain('`gh`');
+      deliver(ledger, 102);
+      settleAll(ledger, 105);
+
+      const glLinked = { ...glMeta, pullRequests: [{ url: mrUrl, status: 'open' as const }] };
+      const head = 'e'.repeat(40);
+      const trainSha = 'f'.repeat(40);
+      observeNormalizedPullRequest(ledger, glLinked, {
+        provider: 'gitlab',
+        url: mrUrl,
+        repoFullName: 'team/service',
+        number: 15,
+        status: 'open',
+        headSha: head,
+        checks: 'failed',
+        headChecks: 'passed',
+        mergeability: 'clean',
+        mergeQueueFailure: { commitSha: trainSha, reason: 'job failed' },
+        observedAt: 200,
+      });
+      const fixDecision = advanceDelivery({ ledger, meta: glLinked, options: opts, now: 201 });
+      expect(fixDecision.step?.step).toBe('fix_ci');
+      const fixDelivery = required(ledger.deliveries().find((d) => d.event.data.step === 'fix_ci'));
+      const fixPrompt = deliveryRequest('fix_ci', fixDelivery.event.data);
+      expect(fixPrompt).toContain('for this merge request.');
+      expect(fixPrompt).toContain(
+        `Fix the failing merge train CI checks of team/service merge request !15: ${mrUrl} (merge train commit ${trainSha}; job failed)`
+      );
+
+      deliver(ledger, 202);
+      settleAll(ledger, 205);
+      const head2 = '1'.repeat(40);
+      observeNormalizedPullRequest(ledger, glLinked, {
+        provider: 'gitlab',
+        url: mrUrl,
+        repoFullName: 'team/service',
+        number: 15,
+        status: 'open',
+        headSha: head2,
+        checks: 'none',
+        mergeability: 'clean',
+        observedAt: 300,
+      });
+      expect(
+        advanceDelivery({ ledger, meta: glLinked, options: opts, now: 301 }).status.state
+      ).toBe('ci');
+      observeNormalizedPullRequest(ledger, glLinked, {
+        provider: 'gitlab',
+        url: mrUrl,
+        repoFullName: 'team/service',
+        number: 15,
+        status: 'open',
+        headSha: head2,
+        checks: 'none',
+        mergeability: 'clean',
+        observedAt: 300 + DELIVERY_CI_REPORT_GRACE_MS,
+      });
+      const mergeDecision = advanceDelivery({
+        ledger,
+        meta: glLinked,
+        options: opts,
+        now: 301 + DELIVERY_CI_REPORT_GRACE_MS,
+      });
+      expect(mergeDecision.step?.step).toBe('merge');
+      const mergeDelivery = required(
+        ledger.deliveries().find((d) => d.event.data.step === 'merge')
+      );
+      const mergePrompt = deliveryRequest('merge', mergeDelivery.event.data);
+      expect(mergePrompt).toContain(`No CI checks were reported on head commit ${head2}.`);
+      expect(mergePrompt).not.toContain('`gh`');
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('resolves project group create_pr provider from projectRun.members before compatibility project', () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const glGroupMeta: SessionMeta = {
+      id: 'session' as SessionId,
+      createdAt: 0,
+      updatedAt: 0,
+      project: { kind: 'local', localProjectId: 'svc' as LocalProjectId, useWorktree: true },
+      projectRun: {
+        id: 'grp-gl',
+        name: 'GL Group',
+        root: 'grp-gl',
+        members: {
+          svc: {
+            o: 0,
+            access: 'worktree',
+            src: { kind: 'local', machineId: 'm1', localProjectId: 'svc' },
+            placement: { kind: 'root', dir: 'svc' },
+            path: 'svc',
+            base: 'main',
+            remoteRepo: {
+              provider: 'gitlab',
+              baseUrl: 'https://git.internal.example',
+              repoPath: 'team/svc',
+            },
+          },
+        },
+      } as unknown as NonNullable<SessionMeta['projectRun']>,
+      pullRequests: [],
+    };
+    const glLedger = enabled(opts);
+    try {
+      const dec = advanceDelivery({ ledger: glLedger, meta: glGroupMeta, options: opts, now: 100 });
+      expect(dec.step?.step).toBe('create_pr');
+      const d = required(glLedger.deliveries()[0]);
+      expect(d.event.data.provider).toBe('gitlab');
+      const prompt = deliveryRequest('create_pr', d.event.data);
+      expect(prompt).toContain('for this merge request.');
+      expect(prompt).not.toContain('`gh`');
+    } finally {
+      glLedger.close();
+    }
+
+    const mixedMeta: SessionMeta = {
+      ...glGroupMeta,
+      project: { kind: 'github', repoFullName: 'acme/web', branch: 'main' },
+      projectRun: {
+        id: 'grp-mix',
+        name: 'Mixed Group',
+        root: 'grp-mix',
+        members: {
+          web: {
+            o: 0,
+            access: 'worktree',
+            src: { kind: 'github', repoFullName: 'acme/web' },
+            placement: { kind: 'root', dir: 'web' },
+            path: 'web',
+            base: 'main',
+          },
+          svc: {
+            o: 1,
+            access: 'worktree',
+            src: { kind: 'local', machineId: 'm1', localProjectId: 'svc' },
+            placement: { kind: 'root', dir: 'svc' },
+            path: 'svc',
+            base: 'main',
+            remoteRepo: {
+              provider: 'gitlab',
+              baseUrl: 'https://git.internal.example',
+              repoPath: 'team/svc',
+            },
+          },
+        },
+      } as unknown as NonNullable<SessionMeta['projectRun']>,
+    };
+    const mixLedger = enabled(opts);
+    try {
+      const dec = advanceDelivery({ ledger: mixLedger, meta: mixedMeta, options: opts, now: 100 });
+      expect(dec.step?.step).toBe('create_pr');
+      const d = required(mixLedger.deliveries()[0]);
+      expect(d.event.data.provider).toBe('other');
+      const prompt = deliveryRequest('create_pr', d.event.data);
+      expect(prompt).toContain('Create a pull request (not a draft)');
+      expect(prompt).not.toContain('`gh`');
+      expect(prompt).toContain('each member repository with changes or unpublished commits');
+
+      const targetBase = {
+        provider: 'gitlab' as const,
+        repoFullName: 'team/svc',
+        prNumber: 7,
+        prUrl: 'https://git.internal.example/team/svc/-/merge_requests/7',
+        projectGroup: true,
+      };
+      for (const [step, extra] of [
+        ['mark_ready', {}],
+        ['fix_ci', {}],
+        ['resolve_conflicts', {}],
+        ['merge', { headSha: 'a'.repeat(40), checks: 'passed' as const }],
+      ] as const) {
+        const targeted = required(deliveryRequest(step, { ...targetBase, ...extra }));
+        expect(targeted).toContain(
+          'This request applies only to the repository for the named request above.'
+        );
+        expect(targeted).not.toContain(
+          'each member repository with changes or unpublished commits'
+        );
+      }
+    } finally {
+      mixLedger.close();
+    }
+  });
+
+  it('waits in ci when GitLab transiently returns a repaired merge train pipeline commit on a new head', () => {
+    const mrUrl = 'https://gitlab.com/team/service/-/merge_requests/31';
+    const glMeta: SessionMeta = {
+      id: 'session' as SessionId,
+      createdAt: 0,
+      updatedAt: 0,
+      project: {
+        kind: 'gitlab',
+        remoteRepo: { provider: 'gitlab', baseUrl: 'https://gitlab.com', repoPath: 'team/service' },
+        branch: 'main',
+      },
+      pullRequests: [{ url: mrUrl, status: 'open' }],
+    };
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head1 = 'a'.repeat(40);
+      const head2 = 'b'.repeat(40);
+      const obs1 = parseGraphQlMrNode({
+        iid: '31',
+        webUrl: mrUrl,
+        state: 'opened',
+        draft: false,
+        sourceBranch: 'feat/train',
+        updatedAt: '2026-12-01T00:00:00Z',
+        diffHeadSha: head1,
+        conflicts: false,
+        autoMergeEnabled: true,
+        autoMergeStrategy: 'merge_train',
+        detailedMergeStatus: 'mergeable',
+        headPipeline: {
+          status: 'FAILED',
+          sha: 'train-q',
+          ref: 'refs/merge-requests/31/train',
+          mergeRequestEventType: 'merge_train',
+        },
+      });
+      observeNormalizedPullRequest(ledger, glMeta, {
+        provider: 'gitlab',
+        url: mrUrl,
+        repoFullName: 'team/service',
+        number: 31,
+        status: 'open',
+        headSha: head1,
+        checks: 'failed',
+        headChecks: obs1?.headCiState === 'p' ? 'pending' : 'failed',
+        mergeability: 'clean',
+        mergeQueueFailure: obs1?.mergeQueueFailure,
+        observedAt: 100,
+      });
+      expect(advanceDelivery({ ledger, meta: glMeta, options: opts, now: 101 }).step?.step).toBe(
+        'fix_ci'
+      );
+      deliver(ledger, 102);
+      settleAll(ledger, 105);
+
+      observeNormalizedPullRequest(ledger, glMeta, {
+        provider: 'gitlab',
+        url: mrUrl,
+        repoFullName: 'team/service',
+        number: 31,
+        status: 'open',
+        headSha: head2,
+        checks: 'failed',
+        headChecks: obs1?.headCiState === 'p' ? 'pending' : 'failed',
+        mergeability: 'clean',
+        mergeQueueFailure: obs1?.mergeQueueFailure,
+        observedAt: 200,
+      });
+      const afterPush = advanceDelivery({ ledger, meta: glMeta, options: opts, now: 201 });
+      expect(afterPush.step).toBeUndefined();
+      expect(afterPush.status.state).toBe('ci');
+    } finally {
+      ledger.close();
+    }
+  });
 
   it('delivers multiple PRs across and within repositories sequentially', () => {
     const firstUrl = 'https://github.com/owner/project/pull/42';

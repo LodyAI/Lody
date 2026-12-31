@@ -250,7 +250,7 @@ pub(crate) fn derive_local_hex_id(domain: &str, seed: &str) -> String {
     hex::encode(&digest[..16])
 }
 
-pub(super) fn resolve_host_os_name() -> String {
+pub(crate) fn resolve_host_os_name() -> String {
     match std::env::consts::OS {
         "macos" => "darwin".to_string(),
         "windows" => "win32".to_string(),
@@ -378,12 +378,23 @@ pub(super) fn read_local_machine_data_plane_config(
                     else {
                         continue;
                     };
-                    let is_local_workspace = ws_id.starts_with("lw_")
-                        || ws.get("slug").and_then(Value::as_str) == Some("local");
-                    if crate::data_plane::has_e2ee_evidence(ws)
-                        || (!is_local_workspace
-                            && ws.get("contentMode").and_then(Value::as_str) != Some("plaintext"))
-                    {
+                    let disk_evidence = if lody_ports::names_local_workspace(ws_id) {
+                        lody_ports::CatalogE2eeEvidence::None
+                    } else {
+                        catalog_path
+                            .parent()
+                            .map_or(lody_ports::CatalogE2eeEvidence::None, |dir| {
+                                crate::startup_workspaces::classify_disk_e2ee_catalog_or_binding(
+                                    dir, ws_id,
+                                )
+                            })
+                    };
+                    if !lody_ports::allows_cached_plaintext_catalog_workspace(
+                        &parsed,
+                        ws,
+                        ws_id,
+                        disk_evidence,
+                    ) {
                         continue;
                     }
                     let ws_owner = ws

@@ -1,0 +1,335 @@
+---
+title: "DeepSeek Harness на десктопе, мобильных и общих хостах"
+date: 2026-12-28
+description: "Скачайте десктопное приложение DeepSeek Harness, подключите телефон через Tailscale и QR или сравните ds-harness-remote, Liveshare и Lody."
+image: /_docs-assets/deepseek-harness-remote/cover.jpg
+imageAlt: "Схема рабочей станции с запущенным DeepSeek Harness, соединённой со смартфоном, вторым компьютером и коллегой по команде."
+tag: Руководство
+---
+
+*Последняя проверка: декабрь 2026 года. Раскрытие информации: мы разрабатываем Lody.*
+
+Нужен DeepSeek Harness (`@deepseek-ai/dsh`) локально на одной машине? Установите **официальное десктопное приложение** со [страницы загрузок DeepSeek](https://www.deepseek.com/en/download/) (macOS, Windows и Linux x64 AppImage; ссылки для iOS и Android на этой странице ведут на чат-приложение DeepSeek, а не на удалённый клиент Harness).
+
+Для всего, что выходит за рамки одного локального десктопа:
+
+- **Подключиться к своей dev-машине с ноутбука или телефона:** SSH, Tailscale Serve и официальная привязка по QR (раздел 1).
+- **Поделиться транскриптом или попробовать удалённые плагины сообщества:** инструменты сообщества и экспериментальный Liveshare (раздел 2).
+- **Добавить push-одобрения на телефоне, мультихост-пространства или передачу сессий в команде:** запуск DeepSeek Harness в Lody (раздел 3).
+
+Любая живая сессия запускает `dsh` на хост-машине (ноутбуке, рабочей станции или облачном Linux-сервере), поэтому хост должен оставаться в сети, пока идут запуски. Статические экспорты в PNG или ZIP работают офлайн.
+
+## 1. Доступ к `dsh web` через SSH или Tailscale
+
+**Требования и область проверки:** Команды `dsh web` из раздела 1 запускались напрямую на **Node `v26.15.1`** с **`@deepseek-ai/dsh@0.3.0-rc.4`** (в upstream также вышел тег `v0.4.0-rc.1`; мы тестировали `0.3.0-rc.4`, поскольку именно эту версию закрепляет адаптер `acp-extension-dsh` в Lody). В `package.json` upstream указана версия **Node `^24.22.3 || >=26.13.1`** (Node 22 выводит `npm warn EBADENGINE`).
+
+### Через SSH (один хост, браузер на ноутбуке)
+
+Запустите `dsh web` на удалённом хосте внутри `tmux` или сервиса `systemd --user`:
+
+```bash
+npx -y @deepseek-ai/dsh@0.3.0-rc.4 web --no-open
+```
+
+`dsh` выводит loopback-URL с токеном сессии:
+
+```text
+dsh web: http://127.0.0.1:3080/?token=<printed-token>
+```
+
+Пробросьте порт `3080` с ноутбука:
+
+```bash
+ssh -N -L 3080:127.0.0.1:3080 user@your-dev-box
+```
+
+Откройте **полный URL с `?token=...`** в локальном браузере. В чистом браузере без сессионной cookie голый адрес `http://127.0.0.1:3080/` возвращает `HTTP 401` с экраном входа. Если вы пробросили другой локальный порт, например `3081`, сохраните `?token=...` и поменяйте только порт. Никогда не вставляйте действующий URL с токеном в скриншоты или общие логи.
+
+На свежей установке добавьте модель в **Settings → Models**, выберите рабочий каталог и выполните один read-only запрос, чтобы проверить работу туннеля. SSH шифрует только участок между браузером и `dsh web`; запросы к API модели по-прежнему уходят напрямую с удалённого хоста. `0.3.0-rc.4` нативно проверяет Host/Origin и токены и отвергает `--host 0.0.0.0`.
+
+### Через Tailscale Serve + официальная привязка по QR (ноутбук или телефон)
+
+Включите HTTPS в админ-консоли Tailscale, затем выполните эти две команды на **dev-хосте** в отдельных терминалах (поскольку `dsh web` остаётся на переднем плане):
+
+Терминал A (dev-хост) — добавьте MagicDNS-имя в разрешённые, чтобы `/api` не возвращал `HTTP 403`:
+
+```bash
+npx -y @deepseek-ai/dsh@0.3.0-rc.4 web --no-open \
+  --trusted-host your-box.your-tailnet.ts.net \
+  --public-url https://your-box.your-tailnet.ts.net
+```
+
+Терминал B (dev-хост) — проксируйте HTTPS из tailnet на loopback `3080`:
+
+```bash
+tailscale serve --bg http://127.0.0.1:3080
+```
+
+Флаг `--trusted-host` обязателен; `--public-url` лишь задаёт публикуемый адрес и доверия не даёт. Сначала войдите в `dsh web` на компьютере по выведенному URL с `?token=...`. Затем откройте **Settings → Remote connection** (доступно в `dsh web`, но не в окне официального десктопного приложения; QR-вход также остаётся скрытым, если адрес доступа — `127.0.0.1`, поэтому важен флаг `--public-url`):
+
+- Нажмите **Create QR code**, чтобы получить одноразовый QR-код входа на 120 секунд, и отсканируйте его с телефона в том же tailnet.
+- Либо откройте Tailscale URL на телефоне, чтобы отправить **запрос на привязку** (**pairing request**), сверьте проверочные коды и подтвердите запрос на компьютере.
+- Отозвать доступ любого браузера можно позже в **Device management**.
+
+Привязка по QR не заменяет сетевую доступность — телефону всё равно нужно достигать адреса Tailscale или локальной сети. Каждый привязанный браузер получает **полные права владельца**, поэтому привязывайте только свои устройства. Также учтите, что вход в аккаунт DeepSeek отделён от привязки браузера и ограничен за нелокальными обратными прокси.
+
+<div className="guide-media-grid">
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/dsh-web-remote-connection.webp"
+      width="824"
+      height="752"
+      alt="Панель Settings → Remote connection в DeepSeek Harness dsh web со скрытым адресом доступа, кнопкой Create QR code, разделами Pairing requests и Device management."
+    />
+    <figcaption>
+      Официальная панель <strong>Settings → Remote connection</strong> в <code>dsh web</code> (<code>0.3.0-rc.4</code>) с <code>--public-url</code> и <code>--trusted-host</code>.
+    </figcaption>
+  </figure>
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/dsh-web-mobile.webp"
+      width="390"
+      height="844"
+      alt="Немодифицированный официальный DeepSeek Harness dsh web в мобильном браузере шириной 390 px: кнопки выдвижных боковых панелей, выбор рабочего пространства, выбор режима Standard и поле ввода промпта."
+    />
+    <figcaption>
+      Немодифицированный официальный <code>dsh web</code> в мобильном браузере шириной 390 px (адаптивная вёрстка с выдвижными панелями).
+    </figcaption>
+  </figure>
+</div>
+
+Проверяйте активные маршруты командой `tailscale serve status` и отключайте проброс после работы:
+
+```bash
+tailscale serve --https=443 off
+```
+
+Официальный `dsh web` уже адаптируется под узкие мобильные экраны за счёт выдвижных боковых панелей. Чего SSH или Tailscale Serve сами по себе не дают: системных push-уведомлений, когда запуск ждёт подтверждения, единой боковой панели для нескольких машин и передачи сессий в команде с разделением по пользователям.
+
+## 2. Инструменты сообщества, плагины и экспериментальный Liveshare
+
+В отличие от раздела 1, мы **не** устанавливали и не запускали эти сторонние проекты сквозным прогоном; заметки ниже основаны на чтении README и исходного кода каждого репозитория в декабре 2026 года.
+
+**Простое правило для обмена:** если вы хотите лишь показать, что произошло, отправьте статический снапшот (`@zljr/dsh-share`, PNG/ZIP или **Public link…** в Lody). Включайте живой совместный доступ (Liveshare или командный доступ Lody) только для тех, кому вы бы доверили доступ к shell.
+
+### Поделиться read-only транскриптом по локальной сети (`@zljr/dsh-share`)
+
+Установите [`zljr/dsh-share`](https://github.com/zljr/dsh-share) (плагин Cordis) в профиль `web` и перезапустите `dsh web`:
+
+```bash
+# При глобально установленном dsh:
+dsh plugin --profile web add @zljr/dsh-share
+
+# Без глобальной установки:
+npx -y @deepseek-ai/dsh@0.3.0-rc.4 plugin --profile web add @zljr/dsh-share
+```
+
+Нажмите **Share** в шапке сессии, выберите срок действия, откройте защищённую токеном ссылку на другом устройстве в LAN и отзовите её после работы (отзыв не может удалить уже сохранённые копии). `@zljr/dsh-share` запускает отдельный незашифрованный HTTP-сервер на `0.0.0.0:3081` для снапшотов — изолированный от выполнения команд Harness, но без шифрования в локальной сети и со всем кодом, путями и выводом инструментов из транскрипта.
+
+Другие статические плагины:
+- [`omdsh-dev/dsh-conversation-share`](https://github.com/omdsh-dev/dsh-conversation-share) (`dsh plugin --profile web add github:omdsh-dev/dsh-conversation-share`): экспортирует выбранные ходы в длинный PNG.
+- [`quicksandznzn/dsh-session-share`](https://github.com/quicksandznzn/dsh-session-share): экспортирует и импортирует полные деревья сессий, историю субагентов и вложения в офлайн-архив `.zip`.
+
+### Удалённые плагины сообщества и мобильные клиенты
+
+- [`liguobao/ds-harness-remote`](https://github.com/liguobao/ds-harness-remote): плагин сообщества для официального десктопного приложения DeepSeek Harness (или отдельная установка). Устанавливается в официальном десктопном приложении через **Extensions / Plugin management → Install from npm → `ds-harness-remote` → Restart**. Согласно его README, поддерживаются несколько клиентов на одном хосте, личное переключение между несколькими хостами, нативный Git diff и удалённый терминал на Android (плюс бета для iOS в TestFlight), релей LAN/P2P/TURN/шифрованный WebSocket с вариантом минимального self-hosted сервера, а также `dsh`, Claude Code, Codex, Cursor и экспериментальная поддержка Kimi, Antigravity, Pi и OpenCode (заявлен E2EE; аудит мы не проводили). **Если вы уже пользуетесь официальным десктопным приложением и вам нужен лишь личный мультихост-доступ с телефона, попробуйте `ds-harness-remote`, прежде чем менять платформу.**
+- [`ericleoo/dsh-mobile`](https://github.com/ericleoo/dsh-mobile) (плагин Cordis): альтернативный мобильный CSS и вёрстка с выдвижными панелями для `dsh web` (устанавливается через локальную привязку профиля; смотрите репозиторий).
+- [`pavel-logachev/dsh-mobile`](https://github.com/pavel-logachev/dsh-mobile) (отдельный Android-клиент с голосовой диктовкой) и [`SimonMedy/DSH-Mobile`](https://github.com/SimonMedy/DSH-Mobile) (отдельная мобильная WebView-обёртка).
+- [`lixun910/dsh-share`](https://github.com/lixun910/dsh-share) (отдельная утилита): открывает локальное рабочее пространство `dsh` через временный туннель `trycloudflare` (учётные данные сохраняются локально, пока вы их не перегенерируете). Используйте её для личного удалённого доступа, а **не** как read-only ссылку.
+
+### Официальный экспериментальный Liveshare (`@deepseek-ai/dsh-experimental-liveshare`)
+
+Подключение опционального плагина DeepSeek ([README Liveshare в `dsh-v0.3.0-rc.4`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/experimental/liveshare/README.md)) в `~/.dsh/profiles/<name>/cordis.patch.yml` включает только хост-сторону:
+
+```yaml
+- insert:
+    - id: experimental-liveshare
+      name: '@deepseek-ai/dsh-experimental-liveshare'
+```
+
+Две важные оговорки из README версии `0.3.0-rc.4`:
+1. **Relay-сервер идёт отдельно.** Нужен совместимый relay-сервис и настройка идентификации владельца — одних этих трёх строк недостаточно для совместного доступа.
+2. **`view` — это НЕ безопасная read-only песочница.** Даже участники с правом `view` могут отправлять промпты и останавливать активные ходы. Обычные файловые инструменты остаются в режиме только для чтения, **но общие PTC-программы следуют политике владельца и не изолированы в пределах открытого каталога** — они могут читать или записывать файлы вне расшаренной директории. Upstream прямо предупреждает делиться только с людьми, которым вы доверяете.
+
+### Краткое сравнение
+
+<table className="guide-stack-table">
+  <thead>
+    <tr>
+      <th>Вариант</th>
+      <th>Клиенты</th>
+      <th>Область доступа и совместная работа</th>
+      <th>Сеть и стоимость</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><a href="https://www.deepseek.com/en/download/">Официальное десктопное приложение</a></td>
+      <td data-label="Клиенты">macOS, Windows, Linux x64 AppImage</td>
+      <td data-label="Область доступа и совместная работа">Только локальная машина; без удалённого доступа и командной передачи</td>
+      <td data-label="Сеть и стоимость">Только локально; бесплатно (API BYOK)</td>
+    </tr>
+    <tr>
+      <td><code>dsh web</code> + SSH / Tailscale</td>
+      <td data-label="Клиенты">Десктопный и мобильный браузер + встроенная QR-привязка</td>
+      <td data-label="Область доступа и совместная работа">Полный доступ только для владельца на хост; отдельный порт/вкладка на машину; без командной передачи</td>
+      <td data-label="Сеть и стоимость">SSH или Tailscale (напрямую/DERP); бесплатные личные тарифы</td>
+    </tr>
+    <tr>
+      <td><code>@zljr/dsh-share</code> / <code>dsh-session-share</code></td>
+      <td data-label="Клиенты">Браузер или офлайн-ZIP</td>
+      <td data-label="Область доступа и совместная работа">Снапшот или архив только для чтения; без живых промптов и доступа к файлам</td>
+      <td data-label="Сеть и стоимость">Открытый LAN HTTP (<code>0.0.0.0:3081</code>) или локальный файл; бесплатно</td>
+    </tr>
+    <tr>
+      <td><code>ds-harness-remote</code></td>
+      <td data-label="Клиенты">Веб, десктоп (плагин сообщества), Android, iOS TestFlight</td>
+      <td data-label="Область доступа и совместная работа">Личный мультихост + несколько клиентов на один хост; командная передача в стиле Lody не документирована</td>
+      <td data-label="Сеть и стоимость">Релей LAN/P2P/TURN/WS + сервер по умолчанию или минимальный self-hosted (заявлен E2EE); open source</td>
+    </tr>
+    <tr>
+      <td>Экспериментальный Liveshare</td>
+      <td data-label="Клиенты">Браузер (через отдельный релей)</td>
+      <td data-label="Область доступа и совместная работа">Один хост; <code>view</code> может отправлять промпты/останавливать, а PTC-программы не ограничены расшаренным каталогом</td>
+      <td data-label="Сеть и стоимость">Требуется отдельный relay-сервер и хостинг</td>
+    </tr>
+    <tr>
+      <td>Lody</td>
+      <td data-label="Клиенты">Десктоп, CLI, мобильный веб, <a href="/ru/docs/mobile/">iOS/Android</a></td>
+      <td data-label="Область доступа и совместная работа">Мультихост-сайдбар и живая передача сессий в команде (облако); коллеги запускают команды от имени пользователя ОС хоста</td>
+      <td data-label="Сеть и стоимость">Локальная сборка или облачная TLS-синхронизация (читаема сервером в стандартных пространствах); Free или <a href="/ru/price/">Plus</a></td>
+    </tr>
+  </tbody>
+</table>
+
+## 3. Запуск DeepSeek Harness в Lody
+
+Lody подключается к `dsh` по протоколу [Agent Client Protocol (ACP)](/ru/docs/acp-feature-support/) через [`acp-extension-dsh`](https://github.com/LodyAI/acp-extension-dsh) без правки `cordis.patch.yml`.
+
+### Десктопное рабочее пространство и просмотр диффов
+
+После добавления DeepSeek Harness на машину выберите хост, папку проекта (или Git worktree) и **DeepSeek Harness** в поле ввода.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/deepseek-harness-remote/desktop-dsh-session.webp"
+    width="1440"
+    height="900"
+    alt="Десктопный интерфейс Lody: сессия DeepSeek-V4.1-Flash от Alex Chen на dev-macbook для тестового репозитория acme-api, слева сводка изменений, справа Conversation Diff для src/rate-limiter.mjs."
+  />
+  <figcaption>
+    Десктопный интерфейс Lody с <code>DeepSeek-V4.1-Flash</code> (<code>@deepseek-ai/dsh@0.3.0-rc.4</code>) на <code>dev-macbook</code> и открытым справа <strong>Conversation Diff</strong> для <code>src/rate-limiter.mjs</code>.
+  </figcaption>
+</figure>
+
+### Командная передача и общие хосты
+
+**Прочитайте перед тем, как делиться:**
+1. **Открывайте доступ к хосту только тем коллегам, которым вы готовы дать SSH-доступ.** Lody скрывает `DEEPSEEK_API_KEY` и переменные окружения в интерфейсе, но shell-инструменты выполняются от имени пользователя ОС на хосте. Поскольку коллеги в общей сессии могут сами одобрять запросы, ни один пресет прав — включая **Read-only** — не является границей изоляции между пользователями. Используйте контейнер или выделенную учётную запись ОС, если нужна реальная изоляция.
+2. **Проверьте, что ещё станет видимым.** Включение общего доступа для приватной машины или проекта может открыть **другие сессии на той же машине или в том же проекте** участникам рабочего пространства ([Совместный доступ и передача сессии](/ru/docs/session-handoff/)). Для разового read-only транскрипта используйте меню `⋯` сессии → **Public link…** или **Copy as Markdown**.
+
+Чтобы передать живую сессию:
+1. Пригласите коллегу в рабочее пространство.
+2. Откройте меню `⋯` сессии → **Share with team…** (или включите доступ в **Settings → Machines** и **Settings → Projects**).
+3. Коллега открывает тред в **Chats** с фильтром **All Tasks** (на мобильном — **Team Tasks**), проверяет **Conversation Diff** или **All Changes** и отправляет следующий промпт.
+4. Отозвать доступ можно в любой момент в **Settings → Machines** / **Settings → Projects** (или в **Settings → Shared links** для публичных снапшотов).
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/deepseek-harness-remote/team-shared-session.webp"
+    width="1440"
+    height="900"
+    alt="Рабочее пространство Lody участницы Maya Patel с открытой общей сессией DeepSeek Harness на dev-macbook: виден предыдущий ход Alex Chen, затем ход Maya Patel и панель Conversation Diff справа."
+  />
+  <figcaption>
+    Общее рабочее пространство: Maya Patel продолжает живой тред DeepSeek Harness, начатый Alex Chen на <code>dev-macbook</code>.
+  </figcaption>
+</figure>
+
+### Подтверждения и диффы с телефона
+
+Мобильный доступ работает через облачные рабочие пространства (прямой привязки по LAN или Tailscale пока нет). Мобильный веб даёт тред, просмотр диффов и поле ввода; приложения для [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) и [Android](https://play.google.com/store/apps/details?id=ai.lody.android) добавляют push-уведомления для подтверждений и статус на экране блокировки (**iOS Live Activities** на iOS; **Android 16 Live Updates** на Android — см. [Мобильный доступ](/ru/docs/mobile/)).
+
+Поскольку `dsh` работает на демоне хоста, обрыв связи на телефоне не завершает активный ход. При переподключении пропущенные события доигрываются, а ожидающие подтверждения остаются открытыми, пока демон работает (если они не истекли и на них не ответил другой участник). Если push-уведомления о подтверждениях не приходят, проверьте **Settings → Preferences** в мобильном приложении и убедитесь, что пауза уведомлений на десктопе не глушит оповещения на телефоне, пока вы активны за компьютером ([Уведомления](/ru/docs/notification/)).
+
+<div className="guide-media-grid">
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/mobile-dsh-diff.webp"
+      width="780"
+      height="1688"
+      alt="Мобильный веб-интерфейс Lody с Conversation Diff для src/rate-limiter.mjs, показывающий добавленные и удалённые строки."
+    />
+    <figcaption>Просмотр диффа в мобильном вебе для <code>src/rate-limiter.mjs</code>.</figcaption>
+  </figure>
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/deepseek-harness-remote/mobile-dsh-chat.webp"
+      width="780"
+      height="1688"
+      alt="Мобильный веб-интерфейс Lody с общим тредом DeepSeek Harness: ход Maya Patel, список изменённых файлов и мобильное поле ввода."
+    />
+    <figcaption>Просмотр треда в мобильном вебе с подключением к <code>dev-macbook</code>.</figcaption>
+  </figure>
+</div>
+
+## 4. Переключение агентов и различия ACP
+
+Поскольку Lody запускает `dsh`, Claude Code, Codex, Kimi Code и Antigravity поверх одного ACP-слоя, агентов можно менять **между ходами** в одном рабочем дереве ([переключение агентов посреди сессии](/ru/blog/guides/switch-claude-code-codex-antigravity/)). **Agent preset** (**Standard**, **PTC**, **Minimal**, **Creator**) блокируется после первого хода, а **Agent**, **Model** и **Reasoning** остаются переключаемыми.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/deepseek-harness-remote/desktop-dsh-switcher.webp"
+    width="1440"
+    height="900"
+    alt="Меню параметров запуска в Lody Desktop внутри активной сессии DeepSeek Harness: Agent preset (Standard mode, заблокирован посреди сессии), Model (DeepSeek-V4.1-Flash), Reasoning (Max) и подменю Agent."
+  />
+  <figcaption>
+    <strong>Agent preset</strong> (<strong>Standard mode</strong>) блокируется после первого хода; <strong>Agent</strong>, <strong>Model</strong> и <strong>Reasoning</strong> можно менять между ходами.
+  </figcaption>
+</figure>
+
+Ключевые отличия от Claude Code и Codex по ACP (полная матрица в [Поддержке функций ACP](/ru/docs/acp-feature-support/)):
+- **Управление субагентами:** `dsh` предоставляет полный контроль (жизненный цикл, список, отмена, вывод); Claude Code и Codex сообщают только о жизненном цикле.
+- **AskUserQuestion и ввод изображений:** AskUserQuestion работает в `dsh` **Standard**, **PTC** и **Creator** (нет в **Minimal**); ввод изображений активируется только для vision-моделей, таких как `DeepSeek-V4.1-Flash`.
+- **Транспорты MCP:** `dsh` и Codex поддерживают `stdio` + Streamable HTTP; Claude Code также поддерживает устаревший SSE.
+- **Не предоставляется `dsh` по ACP:** окна квот 5ч/7д (оплата по API-ключу), дополнительные каталоги и встроенный контекст. Оценка стоимости в USD в `acp-extension-dsh` рассчитывается только для распознанных официальных моделей и эндпоинтов DeepSeek.
+
+## 5. Быстрая настройка, известные проблемы и цены
+
+### Настройка
+
+1. Убедитесь, что на хосте установлен отдельный Node.js (`24.22.3+` или `26.13.1+` соответствует `0.3.0-rc.4` в upstream; лаунчер Lody проверяет наличие Node-API 10+ и напрямую вызывает бинарник `node` хоста). На headless Linux установите [Lody](/ru/download/) через **Settings → Machines → Add machine** и выполните `loginctl enable-linger "$USER"`, чтобы `systemd --user` продолжал работать после выхода из сессии. Для ночных запусков на ноутбуках macOS держите его подключённым к питанию с внешним монитором в режиме clamshell или запустите `caffeinate -i`.
+2. Добавьте провайдера в **Settings → AI Providers → Add → DeepSeek Harness**, введите `DEEPSEEK_API_KEY` в write-only панели **Environment Variables** (надёжнее, чем `export` в интерактивной оболочке, и хранит учётные данные отдельно от `$DSH_HOME/.credentials.yaml`) и нажмите **Test**. В CLI команда `agent-config create` принимает `--machine <machineId>` для удалённых машин, тогда как `refresh-capabilities` нужно запускать **на целевой машине** (передавайте `<configId>`, возвращённый командой `create`, чтобы в мультихост-пространствах не возникало ошибок из-за дублирующихся имён):
+
+   ```bash
+   # Создать провайдера (добавьте --machine <machineId> для другой машины)
+   lody agent-config create \
+     --workspace my-team \
+     --agent-type deepseek \
+     --name "DeepSeek Harness" \
+     --env "DEEPSEEK_API_KEY=$DEEPSEEK_API_KEY"
+
+   # Запускайте напрямую на целевой машине с полученным <configId>
+   lody agent-config refresh-capabilities <configId> --workspace my-team
+   ```
+
+3. О кастомных шлюзах (`DEEPSEEK_BASE_URL` / `llm-pi-ai`), изоляции профилей `~/.dsh` и установке дополнительных плагинов Cordis через `lody dsh plugin add <package>` читайте в разделах [Провайдеры ИИ](/ru/docs/ai-providers/) и [Автоматизация CLI](/ru/docs/cli-automation/).
+
+### Совместимость с `~/.dsh` и известные проблемы
+
+- **Изолированный профиль, общие логи:** Lody создаёт изолированный профиль `lody-acp` на каждый провайдер без перезаписи `~/.dsh/settings.yaml` и фиксирует протестированную версию `@deepseek-ai/dsh` в каждом релизе. Ручная синхронизация в **Settings → Projects** читает существующую историю `$DSH_HOME/sessions`; после отправки нового хода в Lody продолжайте этот активный тред в одном клиенте, не переключаясь туда-обратно.
+- **Таймаут первой проверки или ручная настройка провайдера:** Если чистый `npm-cache` упирается в 30-секундный таймаут (`Local CLI daemon did not answer in time`), дождитесь, пока `npx` закончит скачивать Harness, и снова нажмите **Test**. Авторегистрация DeepSeek Harness (`#5488`) и обработка таймаута/прогресса холодного `npx` (`#5489`) вошли в GitHub Release [`lody-cli-v0.126.1`](https://github.com/LodyAI/Lody/releases/tag/lody-cli-v0.126.1), однако `npm` и каналы стабильных установщиков могут ненадолго отставать от тега на GitHub — выполните `lody --version`, чтобы проверить установленную сборку.
+- **Ошибка смешанного сжатия:** Harness требует единый формат на корень сессий (`zstd` или `.jsonl`); смешивание обоих форматов в `~/.dsh/sessions` завершается ошибкой `DSH_MIXED_SESSION_COMPRESSION`, пока вы не разделите или не мигрируете каталог.
+
+### Локальный и облачный режимы, стоимость
+
+- **Клиенты и полностью локальный режим:** Десктопный, CLI, iOS и Android клиенты распространяются под лицензией Apache 2.0. Готовые десктопные установщики используют облачные рабочие пространства; сборка цели `local` из [LodyAI/Lody](https://github.com/LodyAI/Lody) работает локально без облачного аккаунта и без лимитов на сессии.
+- **Приватность облачной синхронизации:** Привязка нескольких хостов, мобильный доступ и живой командный доступ используют облачные рабочие пространства. В **стандартных облачных рабочих пространствах** (используемых в этом руководстве) синхронизируемые транскрипты и диффы передаются по TLS и хранятся на серверах Lody в читаемом для сервера виде ([Политика конфиденциальности](/ru/privacy/)). Зашифрованные рабочие пространства устроены отдельно и не включаются автоматически с Plus ([Тарифы](/ru/price/)). Бэкенд синхронизации пока нельзя развернуть самостоятельно.
+- **Цены:** Токены API модели оплачиваются напрямую вашему провайдеру (BYOK). Облачный тариф **Free** включает 2 рабочих пространства, 200 сессий на пространство, неограниченное число ходов, мобильный доступ и до 3 участников. **Plus** стоит $8/место/месяц при годовой оплате ($10/место/месяц помесячно) и снимает лимиты на сессии и участников; дополнительные коллеги на Plus оплачиваются за место ([Тарифы](/ru/price/)).
+
+## Похожие руководства
+
+- [Удалённое управление Claude Code и Codex с телефона](/ru/blog/guides/remote-control-claude-code-codex-from-phone/) — Сравните официальные приложения, SSH + tmux, Happy и Lody для мобильного ревью и одобрений.
+- [Переключение между Claude Code, Codex и Antigravity](/ru/blog/guides/switch-claude-code-codex-antigravity/) — Продолжайте работу в той же сессии и worktree, когда заканчивается лимит одного агента.
+- [Как оркестрировать любых кодинг-агентов в Lody](/ru/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — Координируйте несколько агентов и параллельные worktree-сессии из одного диалога.

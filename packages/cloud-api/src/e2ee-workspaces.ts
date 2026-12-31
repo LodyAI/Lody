@@ -33,12 +33,19 @@ export type E2eeWorkspaceCreateRequest = {
   /** SHA-256 of the 32 raw credential bytes. */
   deviceCredentialHash: string;
   developerMode: true;
+  /** Consent to a workspace that opens only after payment, used when no free slot is left. */
+  paid?: true;
 };
 
 export type E2eeWorkspaceCreateResult = Extract<
   WorkspaceModeDescriptor,
   { contentMode: 'e2ee' }
-> & { name: string; slug: string };
+> & {
+  name: string;
+  slug: string;
+  /** Content stays refused until the owner completes a checkout. */
+  checkoutPending?: true;
+};
 
 /** A server-advertised history boundary, not a trusted cryptographic checkpoint. */
 export type E2eeLedgerTip = { headHash: string; length: number };

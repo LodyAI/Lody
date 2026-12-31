@@ -26,21 +26,22 @@ visual checks are in [`README.md`](README.md).
   Docs and Blog omit the header light. Other subpages animate only
   the light overlay while visible, once on touch screens, without WebGL.
   The homepage shares a water shader across desktop and touch screens.
-  Keep its fallback CSS-only. Respect reduced motion, data saving and
-  constrained hardware. Avoid full-screen blur on scroll.
+  Keep its fallback CSS-only. Respect reduced motion and data saving.
+  Keep one water quality on all devices. Browser estimates of hardware and
+  connection speed must not reduce or disable visual effects.
+  Avoid full-screen blur on scroll.
 - The download route embeds stable version metadata at build time when
   available. Reserve space even when offline and revalidate in the background.
 - The changelog index uses localized frontmatter summaries. Link every
   older release under a native month disclosure. Load the matching article
   body only on its detail route. Preserve links without JavaScript.
-- Pricing content lives in `components/pricing-page.tsx` + `app/pricing.css` (Vue-ported table +
-  plans + FAQ). Prerendered HTML keeps standard list pricing (`$8`/seat/mo (`$96`/yr),
-  monthly `$10`) so static HTML never depends on a build clock; after mount,
-  `usePublicPromo` optionally overlays active first-period campaigns from
-  `VITE_PUBLIC_PROMO_URL` / `VITE_CONVEX_SITE_URL` (`/api/billing/public-promo`) on `/price`
-  and in the narrow strip below `SiteNav` on the landing page, expiring immediately at
-  the server-authoritative `endsAt`. Billing toggle animates via `@number-flow/react`
-  (digit odometer) and updates the billing note.
+- In `components/pricing-page.tsx` and `app/pricing.css`, native radios must switch
+  the list price and billing note without JavaScript. Prerender both rates
+  ($8 per seat per month billed at $96 yearly, or $10 monthly). Preserve the
+  selection when `@number-flow/react` takes over. After mount, `usePublicPromo`
+  may show first-period offers from `VITE_PUBLIC_PROMO_URL` / `VITE_CONVEX_SITE_URL`
+  (`/api/billing/public-promo`) on `/price` and below the homepage navigation.
+  Offers expire at the server's `endsAt`. Keep the build clock out of pricing.
 - Nightly keeps a separate /download/nightly page, manifest and stable link.
   SitePage owns the visual treatment in both themes.
 
@@ -62,10 +63,9 @@ visual checks are in [`README.md`](README.md).
   is guaranteed.
 - `vite.config.ts` is the build integration point. Keep TanStack Start, Fumadocs
   MDX, Tailwind, React, and the `@site` alias there. `build.modulePreload`
-  filters HTML hosts only; JS hosts keep extracted route CSS so client nav to
-  `/price` or legal is not unstyled. `finalize-prerender-html.mjs` strips leftover
-  HTML preloads and inlines first-paint CSS on landing so the H1 is not waiting
-  on the shared `index-*.css` parse. Docs keep that sheet render-blocking.
+  filters HTML hosts only. JS hosts keep extracted route CSS for client navigation.
+  The [HTML finalizer](scripts/AGENTS.md) inlines first-paint CSS on landing and
+  pricing. Docs keep the shared `index-*.css` render-blocking.
   The deployable static build output is `site-docs/out/client`; do not publish the
   SSR server bundle.
 - Leave generated files alone. `pretypecheck` runs `tsr generate` for the route tree.

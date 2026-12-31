@@ -1,9 +1,11 @@
 import { useCallback, useRef, useState } from 'react';
+import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import {
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
   hasEmptyModelSelectOption,
   type AgentConfigMeta,
+  type MachineAcpBinaryProgressMessage,
   type MachineAcpCapabilitiesRefreshResponse,
   type MachineViewMeta,
 } from '@lody/shared';
@@ -11,13 +13,35 @@ import { toast } from '@/lib/toast';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import type { AcpModelOptionsRefreshProgress } from '@/hooks/use-refresh-machine-acp-capabilities';
 
-/** Refreshes one Provider; `onModelOptionsProgress` names each model whose options are read. */
+/** Refreshes one Provider; callbacks report runtime preparation and per-model option reads. */
 export type ProviderRefreshHandler = (
   config: AgentConfigMeta,
-  options?: { onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void }
+  options?: {
+    onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void;
+    onBinaryProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
+  }
 ) => Promise<
   Pick<MachineAcpCapabilitiesRefreshResponse, 'success' | 'authRequired' | 'error' | 'capability'>
 >;
+
+// Rust 0.121.0's ordinary workspace RPC flattens provider errors to this text.
+// Only a custom target makes the built-in-only limitation unambiguous.
+export function customProbeLimitation(
+  cliType: AgentConfigMeta['cliType'],
+  error: string | null,
+  t: TFunction
+) {
+  if (
+    cliType !== 'custom' ||
+    error !==
+      'request_failed: Could not run the built-in provider. Check the saved configuration, runtime and sign-in method.'
+  )
+    return null;
+  return t(
+    'settings.agent.provider.customProbeUnsupported',
+    'This machine only supports remote checks for built-in agents. To test a custom command, switch this machine to the TypeScript CLI.'
+  );
+}
 
 /** When this machine last read a usable model list for the Provider, if it has one. */
 export function previousModelListTime(
@@ -72,6 +96,7 @@ export function useProviderRefresh({
   const [running, setRunning] = useState<{
     key: string;
     progress: AcpModelOptionsRefreshProgress | null;
+    runtimeProgress: MachineAcpBinaryProgressMessage | null;
   } | null>(null);
   const inFlight = useRef(new Set<string>());
   const key = config ? providerKey(config) : null;
@@ -82,11 +107,15 @@ export function useProviderRefresh({
     const target = providerKey(config);
     if (inFlight.current.has(target)) return;
     inFlight.current.add(target);
-    setRunning({ key: target, progress: null });
+    setRunning({ key: target, progress: null, runtimeProgress: null });
     try {
       const result = await onRefresh(config, {
         onModelOptionsProgress: (progress) =>
-          setRunning((current) => (current?.key === target ? { key: target, progress } : current)),
+          setRunning((current) => (current?.key === target ? { ...current, progress } : current)),
+        onBinaryProgress: (runtimeProgress) =>
+          setRunning((current) =>
+            current?.key === target ? { ...current, runtimeProgress } : current
+          ),
       });
       if (result.authRequired) {
         throw new Error(
@@ -111,7 +140,8 @@ export function useProviderRefresh({
         t('settings.agent.provider.refreshSuccess', 'Refreshed {{name}}', { name: config.name })
       );
     } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
+      const message = error instanceof Error ? error.message : String(error);
+      const reason = customProbeLimitation(config.cliType, message, t) ?? message;
       const previousTime = previousModelListTime(machine, config);
       const previous =
         previousTime === undefined
@@ -144,6 +174,7 @@ export function useProviderRefresh({
   return {
     refreshing,
     modelProgress: refreshing ? (running?.progress ?? null) : null,
+    runtimeProgress: refreshing ? (running?.runtimeProgress ?? null) : null,
     refresh,
   };
 }

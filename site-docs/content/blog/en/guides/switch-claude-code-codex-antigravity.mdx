@@ -5,10 +5,11 @@ description: Claude Code hits its limit mid-fix. Starting a new Codex chat means
 image: /_docs-assets/switch-agents/clawd-5h-limit.jpg
 imageAlt: Claude Code’s pixel mascot with X-shaped eyes beside the message “You hit your 5h limit”.
 tag: Guide
-aiWritten: true
 ---
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
+
+*Last checked: December 2026.*
 
 <figure className="guide-media">
   <video
@@ -29,7 +30,7 @@ import { playGuideWhenVisible } from '@site/components/guide-video';
   </figcaption>
 </figure>
 
-Two builds finished, your phone showed one alert, and Claude Code just figured out why. Then it ran out of quota before making the fix.
+Claude Code found why two builds triggered only one notification, then ran out of quota before fixing it.
 
 ## Hit your limit? You have two options
 
@@ -38,11 +39,9 @@ Two builds finished, your phone showed one alert, and Claude Code just figured o
 
 Open the [usage indicator](/docs/usage-and-quota/) beside the message box to see **5h** and **Weekly** usage and reset times when your provider reports them. **Ctx** tracks the context window. If the five-hour limit resets in 20 minutes and you have weekly quota left, you might prefer to wait.
 
-## Lody is a harness for agent harnesses
+## How Lody coordinates multiple agents
 
-An **agent harness** gives a model tools to read files, run commands, and ask for permission. Claude Code, Codex, and Google Antigravity each do that in their own way.
-
-Lody coordinates them in one shared workspace and chat. In the video above, Claude Code finds the cause, Antigravity writes tests in `inbox.test.mjs`, and Codex finishes the fix.
+Claude Code, Codex, and Antigravity each give a model its own way to read files, run commands, and ask for permission. Lody coordinates them in one shared workspace and chat. In the video above, Claude Code finds the cause, Antigravity writes tests in `inbox.test.mjs`, and Codex finishes the fix.
 
 When you send the next message after a [switch](/docs/session/#switch-agent-mid-session), Lody starts a fresh session with the new agent over the [Agent Client Protocol](/docs/acp-feature-support/). The agent opens the same folder, with your uncommitted files intact.
 
@@ -108,6 +107,8 @@ To test a Mac fix on a [connected Linux server](/docs/machines/), commit and pus
 
 [Try Lody with your existing Claude Code project](/download/)
 
-<footer className="guide-note">
-  Written by AI. The usage limit and demo replies are illustrative examples.
-</footer>
+## Related guides
+
+- [How to Orchestrate Any Coding Agent in Lody](/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — Coordinate multiple coding agents or parallel worktree workers from a single chat.
+- [Remote Control Claude Code & Codex from Your Phone](/blog/guides/remote-control-claude-code-codex-from-phone/) — Compare official remote apps, SSH + tmux, Happy, and Lody for mobile diffs and approvals.
+- [DeepSeek Harness on Desktop, Mobile & Shared Hosts](/blog/guides/deepseek-harness-desktop-mobile-remote/) — Set up DeepSeek Harness locally, pair remote devices, and compare remote access workflows.

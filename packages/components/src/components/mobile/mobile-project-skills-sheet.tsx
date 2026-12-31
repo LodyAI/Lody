@@ -366,7 +366,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.foreground,
   },
   /** A skill's helper lines. */

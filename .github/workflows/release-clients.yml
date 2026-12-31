@@ -370,9 +370,9 @@ jobs:
         ${{
           fromJSON(
             needs.release.outputs.target_environment == 'production' && needs.release.outputs.linux_arm64 != 'true' &&
-            '{"include":[{"os":"macos-15","target":"mac-arm64","build_script":"build:mac:arm64:release"},{"os":"macos-15","target":"mac-x64","build_script":"build:mac:x64:release"},{"os":"windows-2022","target":"win","build_script":"build:win:release"},{"os":"ubuntu-latest","target":"linux","build_script":"build:linux:release"}]}' ||
+            '{"include":[{"os":"macos-15","target":"mac-arm64","build_script":"build:mac:arm64:release"},{"os":"windows-2022","target":"win","build_script":"build:win:release"},{"os":"ubuntu-latest","target":"linux","build_script":"build:linux:release"}]}' ||
             needs.release.outputs.target_environment == 'production' &&
-            '{"include":[{"os":"macos-15","target":"mac-arm64","build_script":"build:mac:arm64:release"},{"os":"macos-15","target":"mac-x64","build_script":"build:mac:x64:release"},{"os":"windows-2022","target":"win","build_script":"build:win:release"},{"os":"ubuntu-latest","target":"linux","build_script":"build:linux:release"},{"os":"ubuntu-24.04-arm","target":"linux-arm64","build_script":"build:linux:arm64:release"}]}' ||
+            '{"include":[{"os":"macos-15","target":"mac-arm64","build_script":"build:mac:arm64:release"},{"os":"windows-2022","target":"win","build_script":"build:win:release"},{"os":"ubuntu-latest","target":"linux","build_script":"build:linux:release"},{"os":"ubuntu-24.04-arm","target":"linux-arm64","build_script":"build:linux:arm64:release"}]}' ||
             '{"include":[{"os":"macos-15","target":"mac","build_script":"build:mac:staging"}]}'
           )
         }}
@@ -450,8 +450,6 @@ jobs:
             echo "SPARKLE_DOWNLOAD_URL_PREFIX=${update_base_url}/"
             echo "SPARKLE_APPCAST_URL_ARM64=${update_base_url}/arm64/appcast.xml"
             echo "SPARKLE_DOWNLOAD_URL_PREFIX_ARM64=${update_base_url}/arm64/"
-            echo "SPARKLE_APPCAST_URL_X64=${update_base_url}/x64/appcast.xml"
-            echo "SPARKLE_DOWNLOAD_URL_PREFIX_X64=${update_base_url}/x64/"
           } >> "$GITHUB_ENV"
       - name: Validate Electron build env
         shell: bash
@@ -595,7 +593,6 @@ jobs:
           MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64: ${{ secrets.MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64 }}
           CSC_LINK: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          LODY_PASSKEY_ARCHES: ${{ matrix.target == 'mac-arm64' && 'arm64' || (matrix.target == 'mac-x64' && 'x64' || 'arm64 x64') }}
         shell: bash
         run: bash .github/scripts/prepare-macos-passkey.sh
       - name: Build Electron package (${{ matrix.target }})
@@ -617,8 +614,6 @@ jobs:
           fi
       - name: Verify signed macOS Passkey archives (production)
         if: startsWith(matrix.target, 'mac') && needs.release.outputs.target_environment == 'production'
-        env:
-          LODY_PASSKEY_ARCHES: ${{ matrix.target == 'mac-arm64' && 'arm64' || (matrix.target == 'mac-x64' && 'x64' || 'arm64 x64') }}
         shell: bash
         run: bash .github/scripts/verify-macos-passkey-archive.sh
       - name: Verify signed macOS embedded Rust CLI
@@ -666,7 +661,7 @@ jobs:
           private-key: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
           allow-missing-appcast: ${{ vars.SPARKLE_ALLOW_MISSING_APPCAST || 'false' }}
       - name: Generate signed Sparkle appcast and deltas (arm64)
-        if: (matrix.target == 'mac' || matrix.target == 'mac-arm64') && needs.release.outputs.target_environment == 'production'
+        if: matrix.target == 'mac-arm64' && needs.release.outputs.target_environment == 'production'
         uses: ./.github/actions/generate-sparkle-appcast
         with:
           delta-compression: lzfse
@@ -676,20 +671,6 @@ jobs:
           archive-pattern: '*-arm64.zip'
           output-dir: apps/electron/dist/arm64
           download-url-prefix: ${{ env.SPARKLE_DOWNLOAD_URL_PREFIX_ARM64 }}
-          public-key: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
-          private-key: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
-          allow-missing-appcast: ${{ vars.SPARKLE_ALLOW_MISSING_APPCAST || 'false' }}
-      - name: Generate signed Sparkle appcast and deltas (x64)
-        if: (matrix.target == 'mac' || matrix.target == 'mac-x64') && needs.release.outputs.target_environment == 'production'
-        uses: ./.github/actions/generate-sparkle-appcast
-        with:
-          delta-compression: lzfse
-          appcast-url: ${{ env.SPARKLE_APPCAST_URL_X64 }}
-          archive-dir: ${{ runner.temp }}/sparkle-appcast-x64
-          dist-dir: apps/electron/dist
-          archive-pattern: '*-x64.zip'
-          output-dir: apps/electron/dist/x64
-          download-url-prefix: ${{ env.SPARKLE_DOWNLOAD_URL_PREFIX_X64 }}
           public-key: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
           private-key: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
           allow-missing-appcast: ${{ vars.SPARKLE_ALLOW_MISSING_APPCAST || 'false' }}
@@ -748,21 +729,10 @@ jobs:
               cp "$file" "${destination}"
             done
 
-          if [[ "${MATRIX_TARGET}" == "mac-arm64" || "${MATRIX_TARGET}" == "mac-x64" ]]; then
-            arch_suffix="${MATRIX_TARGET#mac-}"
-            for meta in latest-mac.yml next-mac.yml; do
-              if [[ -f "electron-release-assets/${meta}" ]]; then
-                mv "electron-release-assets/${meta}" "electron-release-assets/${meta%.yml}-${arch_suffix}.yml"
-              fi
-            done
-          fi
-
           if [[ -z "$(ls -A electron-release-assets)" ]]; then
             echo "No electron release assets collected"
             exit 1
           fi
-        env:
-          MATRIX_TARGET: ${{ matrix.target }}
       - name: Upload Electron release assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -840,8 +810,6 @@ jobs:
           pattern: electron-release-assets-*
           path: electron-release-assets
           merge-multiple: true
-      - name: Merge split macOS updater metadata
-        run: node .github/scripts/merge-mac-updater-metadata.mjs electron-release-assets
       - name: Ensure AWS CLI
         run: bash .github/scripts/setup-aws-cli.sh
         shell: bash
@@ -958,120 +926,7 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         shell: bash
-        run: |
-          set -euo pipefail
-
-          endpoint_url="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          prefix="${R2_ELECTRON_UPDATE_PREFIX#/}"
-          prefix="${prefix%/}"
-
-          # Extract version from whichever metadata YAML is present
-          metadata_file=""
-          for f in electron-release-assets/latest-mac.yml \
-                   electron-release-assets/latest.yml \
-                   electron-release-assets/next-mac.yml \
-                   electron-release-assets/next.yml; do
-            if [[ -f "$f" ]]; then
-              metadata_file="$f"
-              break
-            fi
-          done
-
-          if [[ -z "$metadata_file" ]]; then
-            echo "No metadata file found – skipping download aliases"
-            exit 0
-          fi
-
-          version=$(grep '^version:' "$metadata_file" | head -1 | sed 's/^version: *//')
-          release_date=$(grep '^releaseDate:' "$metadata_file" | head -1 \
-            | sed "s/^releaseDate: *//" | sed "s/^'//" | sed "s/'$//")
-
-          echo "Creating download aliases for v${version} (${release_date})"
-
-          mkdir -p download-aliases
-
-          # Create fixed-name copies by replacing the version segment, and
-          # record alias -> versioned filename so the download page can link
-          # directly to the immutable versioned objects (the aliases are only
-          # a fallback and can be served stale by HTTP caches).
-          shopt -s nullglob
-          downloads_json=""
-          for file in electron-release-assets/Lody-*.{dmg,exe,AppImage,deb,snap}; do
-            filename=$(basename "$file")
-            alias_name="${filename/Lody-${version}-/Lody-latest-}"
-            cp "$file" "download-aliases/${alias_name}"
-            if [[ "$alias_name" != "$filename" ]]; then
-              if [[ -n "$downloads_json" ]]; then
-                downloads_json+=","
-              fi
-              downloads_json+="\"${alias_name}\":\"${filename}\""
-            fi
-          done
-
-          # Generate version.json
-          files_json="["
-          first=true
-          for f in download-aliases/Lody-*; do
-            fname=$(basename "$f")
-            if [[ "$first" == "true" ]]; then
-              first=false
-            else
-              files_json+=","
-            fi
-            files_json+="\"${fname}\""
-          done
-          files_json+="]"
-
-          cat > download-aliases/version.json <<VEOF
-          {
-            "version": "${version}",
-            "releaseDate": "${release_date}",
-            "files": ${files_json},
-            "downloads": {${downloads_json}}
-          }
-          VEOF
-
-          echo "Download aliases:"
-          ls -la download-aliases/
-
-          s3_cp_with_retry() {
-            local attempt=1
-            local max_attempts=3
-            while true; do
-              if aws s3 cp "$@"; then
-                return 0
-              fi
-              local status=$?
-              if (( attempt >= max_attempts )); then
-                return "${status}"
-              fi
-              local delay=$(( attempt * 5 ))
-              echo "aws s3 cp failed (attempt ${attempt}/${max_attempts}, exit ${status}); retrying in ${delay}s..." >&2
-              sleep "${delay}"
-              attempt=$(( attempt + 1 ))
-            done
-          }
-
-          # Upload aliases and version.json. All of these objects are mutable
-          # pointers overwritten on every release, so they must always
-          # revalidate (no-cache) instead of relying on heuristic caching.
-          for file in download-aliases/*; do
-            filename=$(basename "$file")
-            if [[ -n "${prefix}" ]]; then
-              object_key="${prefix}/${filename}"
-            else
-              object_key="${filename}"
-            fi
-            extra_args=()
-            if [[ "$filename" == "version.json" ]]; then
-              extra_args=(--content-type application/json)
-            fi
-            s3_cp_with_retry "$file" "s3://${R2_BUCKET}/${object_key}" \
-              --endpoint-url "${endpoint_url}" \
-              --no-progress \
-              --cache-control "no-cache" \
-              "${extra_args[@]}"
-          done
+        run: bash .github/scripts/upload-electron-download-aliases.sh
   build-mobile-android:
     needs:
       - release
@@ -1713,7 +1568,7 @@ jobs:
           IOS_PROFILE_MAP="${profiles}" BUILD_NUMBER="${MOBILE_BUILD_NUMBER}" python3 apps/ios/scripts/prebuild-native.py
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${MOBILE_VERSION_NAME}" apps/ios/.generated/Lody/Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${MOBILE_BUILD_NUMBER}" apps/ios/.generated/Lody/Info.plist
-          /bin/bash .github/scripts/verify-ios-build-mode.sh apps/ios
+          LODY_REQUIRE_RUST_UNIFFI=1 /bin/bash .github/scripts/verify-ios-build-mode.sh apps/ios
       - name: Archive iOS app
         working-directory: apps/mobile/ios/apps/ios
         shell: bash
@@ -1725,6 +1580,8 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "${RUNNER_TEMP}/Lody.xcarchive" \
+            LD_GENERATE_MAP_FILE=YES \
+            "LD_MAP_FILE_PATH=$RUNNER_TEMP/\$(TARGET_NAME)-\$(CURRENT_ARCH).map" \
             MARKETING_VERSION="${MOBILE_VERSION_NAME}" \
             CURRENT_PROJECT_VERSION="${MOBILE_BUILD_NUMBER}" \
             DEVELOPMENT_TEAM="${APPLE_TEAM_ID}" \
@@ -1855,8 +1712,6 @@ jobs:
           pattern: electron-release-assets-*
           path: electron-release-assets
           merge-multiple: true
-      - name: Merge split macOS updater metadata
-        run: node .github/scripts/merge-mac-updater-metadata.mjs electron-release-assets
       - name: Attach immutable Electron installers
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:

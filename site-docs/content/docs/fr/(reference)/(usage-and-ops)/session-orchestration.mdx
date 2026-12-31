@@ -1,6 +1,6 @@
 ---
 title: Contrôle des sessions d'agent
-description: 'Référence complète des 23 outils MCP publics intégrés à Lody : modes de livraison (queue, steer, interrupt), hiérarchie parent-enfant et standalone, confirmations humaines et limite de 16 sauts.'
+description: "Référence des 23 outils MCP intégrés à Lody : modes queue, steer et interrupt, hiérarchie parent-enfant, confirmations et limite de 16 sauts."
 ---
 
 # Contrôle des sessions d'agent
@@ -34,6 +34,8 @@ Chaque agent Lody dispose automatiquement d'**outils MCP intégrés** pour coord
 | `lody_session_queue`          | Gérer vos propres entrées encore en attente sans annuler le tour actif : `list`, `withdraw` ou `replace` (au mieux)                                                                                                                                    |
 | `lody_session_cancel`         | Demander l'arrêt du tour actif d'une session ; conserve les entrées en file et n'annule ni les autres sessions ni les modifications                                                                                                                    |
 | `lody_session_manage`         | `rename`, `archive`, `settle` (uniquement sur demande explicite de l'utilisateur), `set_parent` (rattacher ou passer `null` pour détacher en standalone), `share` (lien statique approuvé par l'utilisateur) et `pr_link`, `pr_unlink`, `pr_list` (session appelante uniquement)                           |
+
+Pour un exemple concret de `lody_session_create` et `lody_session_chat` orchestrant des sessions enfants en parallèle depuis une seule conversation, consultez [Comment orchestrer n’importe quel agent de programmation dans Lody](/fr/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/).
 
 ### Inspection et Opérations asynchrones
 

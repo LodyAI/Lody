@@ -596,16 +596,21 @@ describe('conversation view React readers', () => {
   });
 });
 
-vi.mock('../src/hooks/use-workspace-catalog', () => ({
-  useWorkspaceCatalog: () => ({
+vi.mock('../src/hooks/use-workspace-catalog', () => {
+  const getSnapshot = () => ({
     servers: CATALOG,
     roles: [],
     projectMcpDefaults: {},
     loaded: true,
     failed: false,
     synced: true,
-  }),
-}));
+  });
+  return {
+    useWorkspaceCatalog: getSnapshot,
+    useWorkspaceCatalogSelector: <T,>(selector: (s: ReturnType<typeof getSnapshot>) => T) =>
+      selector(getSnapshot()),
+  };
+});
 const CATALOG = [{ id: 'default-mcp', name: 'Default', enabledByDefault: true }];
 // Deterministic (manual idle, an explicit `yieldToEventLoop` gate, fake timers)
 // but genuinely CPU-heavy: 50 turns whose assistant bodies carry 400 items each,

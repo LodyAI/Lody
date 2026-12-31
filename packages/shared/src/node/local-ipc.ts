@@ -75,13 +75,21 @@ import {
 import { LOCAL_PROJECT_CONTROL_PATH } from './local-project-control';
 import {
   getInstallationProfile,
+  getLodyDataDir,
   getLocalDaemonRunDir,
   ensureLocalDaemonRunDir,
 } from './installation-profile';
 export { getLocalDaemonRunDir, ensureLocalDaemonRunDir } from './installation-profile';
+import { resolveUnixSocketPath } from './local-socket-paths';
 import type { PlatformKind } from '../platform-kind';
 
 import { LOCAL_IPC_TOKEN_HEADER, makeWindowsLocalPipePath } from './local-ipc-auth';
+import {
+  LocalDaemonRunFileSchema,
+  tryReadLocalDaemonRunFile,
+  type LocalDaemonRunFile,
+} from './local-daemon-run-file';
+export { LocalDaemonRunFileSchema, tryReadLocalDaemonRunFile, type LocalDaemonRunFile };
 
 export const LOCAL_CONTROL_HEADER = 'x-lody-local-control';
 export const LOCAL_SESSION_CONTROL_PATH = '/session-control';
@@ -146,25 +154,6 @@ const LocalSessionControlStreamFrameSchema = z.discriminatedUnion('kind', [
 ]);
 
 type LocalControlHttpResponse = z.infer<typeof LocalControlHttpResponseSchema>;
-
-// Not `.strict()`: the run file is read across CLI/daemon version boundaries
-// during upgrade windows (S6), so a newer daemon adding a forward-compatible
-// field must still validate for an older reader. Only require the fields we read.
-const LocalDaemonRunFileSchema = z.object({
-  pid: z.number().int().positive(),
-  socketPath: z.string().min(1),
-  controlSocketPath: z.string().min(1),
-  version: z.string().min(1),
-  startedAt: z.string().min(1),
-  token: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/)
-    .optional(),
-  dataPlaneSocketPath: z.string().min(1).optional(),
-  terminalSocketPath: z.string().min(1).optional(),
-});
-
-export type LocalDaemonRunFile = z.infer<typeof LocalDaemonRunFileSchema>;
 
 export class IpcConnectError extends Data.TaggedError('IpcConnectError')<{
   message: string;
@@ -295,22 +284,20 @@ export type LocalProbeClientAutoOptions = LocalProbeClientSocketOptions;
 
 export type LocalControlClientAutoOptions = LocalControlClientSocketOptions;
 
-// sockaddr_un.sun_path is ~104 bytes on macOS and 108 on Linux, including the
-// trailing NUL; binding a longer path fails at the OS level.
-const MAX_UNIX_SOCKET_PATH_BYTES = 103;
-
 /**
  * Build the per-user local daemon socket path for a channel basename: a named
- * pipe on Windows, otherwise `<run dir>/<basename>.sock`. Sockets live in the
- * 0700 run dir, not a world-writable shared tmpdir, so other local users
- * cannot squat or symlink the well-known path (S1). Throws
- * `local_ipc_socket_path_too_long` instead of silently falling back when the
- * home dir pushes the path past the `sun_path` limit.
+ * pipe on Windows, otherwise `<run dir>/<basename>.sock` when it fits within
+ * the 103-byte `sun_path` limit, falling back to `<run dir>/<shortFilename>`
+ * and then a deterministic, user-private (`0700`) short directory matching
+ * Rust `lody_entry::resolve_private_short_socket_dir` (never a world-writable
+ * shared `/tmp`, S1). Throws `local_ipc_socket_path_too_long` if no safe
+ * private path fits.
  */
 export function getLocalDaemonSocketPath(
   basename: string,
   platform?: PlatformKind,
-  pipeSuffix?: string
+  pipeSuffix?: string,
+  shortFilename?: string
 ): string {
   if (process.platform === 'win32') {
     if (pipeSuffix) return makeWindowsLocalPipePath(basename, pipeSuffix);
@@ -324,11 +311,11 @@ export function getLocalDaemonSocketPath(
     return `\\\\.\\pipe\\${basename}-${suffix}`;
   }
 
-  const socketPath = path.join(getLocalDaemonRunDir(platform), `${basename}.sock`);
-  if (Buffer.byteLength(socketPath, 'utf8') > MAX_UNIX_SOCKET_PATH_BYTES) {
-    throw new Error(`local_ipc_socket_path_too_long:${socketPath}`);
-  }
-  return socketPath;
+  return resolveUnixSocketPath(
+    getLodyDataDir(platform),
+    `${basename}.sock`,
+    shortFilename ?? `${basename}.sock`
+  );
 }
 
 export function getLocalControlSocketPath(platform?: PlatformKind, pipeSuffix?: string): string {
@@ -337,7 +324,8 @@ export function getLocalControlSocketPath(platform?: PlatformKind, pipeSuffix?: 
   return getLocalDaemonSocketPath(
     getSocketBasename(LOCAL_CONTROL_SOCKET_SUFFIX, platform),
     platform,
-    pipeSuffix
+    pipeSuffix,
+    'c.sock'
   );
 }
 
@@ -347,7 +335,8 @@ export function getLocalProbeSocketPath(platform?: PlatformKind, pipeSuffix?: st
   return getLocalDaemonSocketPath(
     getSocketBasename(LOCAL_PROBE_SOCKET_SUFFIX, platform),
     platform,
-    pipeSuffix
+    pipeSuffix,
+    'p.sock'
   );
 }
 
@@ -365,7 +354,8 @@ export function getLocalLoroDataPlaneSocketPath(
   return getLocalDaemonSocketPath(
     getSocketBasename(LOCAL_LORO_DATA_PLANE_SOCKET_SUFFIX, platform),
     platform,
-    pipeSuffix
+    pipeSuffix,
+    'dp.sock'
   );
 }
 

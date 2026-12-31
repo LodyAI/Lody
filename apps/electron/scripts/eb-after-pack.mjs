@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
-import { buildNotificationPermission } from './build-notification-permission.mjs'
+import { buildNotificationPermission, buildWindowButtons } from './build-mac-addons.mjs'
 
 import {
   stagedRoostBindingPath,
@@ -168,6 +168,7 @@ export default async function afterPack(context) {
     resourcesDir = path.join(appDir, 'Contents', 'Resources')
     // Compile for this target before the app and its nested binaries are signed.
     buildNotificationPermission(resourcesDir, archName)
+    buildWindowButtons(resourcesDir, archName)
   } else {
     const executableName =
       context.packager.platformSpecificBuildOptions?.executableName ?? productFilename
@@ -211,6 +212,18 @@ export default async function afterPack(context) {
   const cliEntry = path.join(packedCliDir, 'index.js')
   if (!fs.existsSync(cliEntry)) {
     throw new Error(`[embedded-cli] missing expected path: ${cliEntry}`)
+  }
+  const packedCliManifest = JSON.parse(
+    fs.readFileSync(path.join(packedCliDir, 'package.json'), 'utf8')
+  )
+  const expectedCliVersion =
+    typeof packedCliManifest?.version === 'string' ? packedCliManifest.version.trim() : ''
+  const desktopBuildVersion = context.packager.config?.extraMetadata?.lodyBuild?.version
+  if (!expectedCliVersion || (desktopBuildVersion && expectedCliVersion !== desktopBuildVersion)) {
+    throw new Error(
+      `[embedded-cli] packaged package.json version (${expectedCliVersion || 'missing'}) ` +
+        `does not match expected desktop build version (${desktopBuildVersion ?? 'non-empty'})`
+    )
   }
   assertPackagedDeepSeekAssets(packedCliDir)
   // beforePack staged both native bindings for this exact target, so mirror their
@@ -388,6 +401,29 @@ export default async function afterPack(context) {
         `the packaged app would crash-loop on CLI autostart.\n${detail}`
     )
   }
+
+  const versionSmoke = spawnSync(cliRuntimePath, [cliEntry, '--version'], {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    encoding: 'utf8',
+    timeout: SMOKE_TIMEOUT_MS,
+    windowsHide: true
+  })
+  const reportedCliVersion = (versionSmoke.stdout ?? '').trim()
+  if (
+    versionSmoke.error ||
+    versionSmoke.status !== 0 ||
+    reportedCliVersion !== expectedCliVersion
+  ) {
+    const detail = [versionSmoke.error?.message, versionSmoke.stderr, versionSmoke.stdout]
+      .filter(Boolean)
+      .join('\n')
+      .slice(-4000)
+    throw new Error(
+      `[embedded-cli-smoke] embedded CLI --version mismatch or failure ` +
+        `(exit ${String(versionSmoke.status)}, reported ${JSON.stringify(reportedCliVersion)}, expected ${JSON.stringify(expectedCliVersion)}).\n${detail}`
+    )
+  }
+  console.log(`[embedded-cli-smoke] packaged CLI --version OK (${reportedCliVersion})`)
 
   if (rustCheck.present) {
     const rustSmoke = spawnSync(rustCheck.binaryPath, ['--version'], {

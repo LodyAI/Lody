@@ -300,18 +300,7 @@ function derivePersistentSessionStatus(
   );
   if (tier === 'later') return 'later';
   if (tier === 'settled') return 'done';
-  if (
-    !meta.openedBySessionId &&
-    statusViewUnread(
-      {
-        lastMessageAt: meta.lastMessageAt ?? null,
-        unreadMessageAt: meta.unreadMessageAt,
-        lastReadAt: meta.lastReadAt ?? null,
-        snoozedUntil: meta.snoozedUntil ?? null,
-      },
-      nowMs
-    )
-  ) {
+  if (statusViewUnread(meta, nowMs)) {
     return 'unread';
   }
   return undefined;

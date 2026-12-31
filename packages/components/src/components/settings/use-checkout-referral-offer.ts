@@ -39,10 +39,7 @@ export function useCheckoutReferralOffer({
   );
 
   useReferralPolicyRefresh(
-    Math.min(
-      rawOffer?.policy?.nextChangeAt ?? Infinity,
-      rawOffer?.retained?.expiresAt ?? Infinity
-    ),
+    Math.min(rawOffer?.policy?.nextChangeAt ?? Infinity, rawOffer?.retained?.expiresAt ?? Infinity),
     refreshPolicy
   );
 

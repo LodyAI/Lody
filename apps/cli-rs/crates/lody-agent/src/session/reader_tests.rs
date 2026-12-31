@@ -2071,3 +2071,73 @@ send({ jsonrpc: '2.0', id: msg.id, result: {} });
             .expect("parse closed");
     assert_eq!(closed, json!({ "sessionId": "agy-s1" }));
 }
+
+#[test]
+fn external_mcp_redaction_preserves_session_and_auth_failures() {
+    use super::super::rpc::PendingRpcWaiter;
+    let (rpc, sink, _temp) = spawn_idle_rpc(true);
+    rpc.supervisor.protect_external_mcp_credentials();
+    let auth = json!({"code": -32002, "message": "Session not found",
+        "data": {"details": "OAuth session expired", "methodId": "secret=mcp-token"}});
+    let redacted = AcpFailure::AuthRequired {
+        method_hint: None,
+        detail: "[REDACTED]".into(),
+    };
+    let open = |method: &str, error: Value| {
+        let (tx, rx) = mpsc::channel();
+        let waiter = PendingRpcWaiter {
+            method: method.into(),
+            tx,
+        };
+        rpc.state
+            .lock()
+            .pending_rpc
+            .waiters
+            .insert(RpcId::Uint(30), waiter);
+        handle_rpc_response(&rpc, &json!({"jsonrpc":"2.0","id":30,"error":error}));
+        rx.try_recv().unwrap().unwrap_err()
+    };
+    let missing = json!({"code":-32002, "message":"Resource not found",
+        "data":{"details":"Session not found: secret=mcp-token"}});
+    assert_eq!(
+        open("session/load", missing),
+        AcpFailure::SessionNotFound {
+            session_id: String::new(),
+            detail: "Session not found".into()
+        }
+    );
+
+    let prompt = |version, error: Value| {
+        rpc.state.lock().phase = ConnPhase::InTurn {
+            version,
+            session_id: "s".into(),
+            prompt_rpc_id: 31,
+            v2_prompt_accepted: false,
+        };
+        if version == AcpProtocolVersion::V1 {
+            handle_rpc_response(&rpc, &json!({"jsonrpc":"2.0","id":31,"error":error}));
+        } else {
+            handle_rpc_response(&rpc, &json!({"id":31,"result":{}}));
+            assert!(matches!(
+                sink.events.lock().pop(),
+                Some(AcpInboundEvent::PromptAccepted)
+            ));
+            let update = json!({"sessionUpdate":"state_update","state":"idle","stopReason":"error","error":error});
+            handle_session_update(&rpc, &json!({"sessionId":"s","update":update}));
+        }
+        let Some(AcpInboundEvent::PromptFailed { message, failure }) = sink.events.lock().pop()
+        else {
+            panic!("expected prompt failure");
+        };
+        assert!(!message.contains("secret"));
+        failure.unwrap()
+    };
+    let other =
+        json!({"code":-32603, "message":"secret=mcp-token", "data":{"details":"secret=mcp-token"}});
+    assert!(matches!(prompt(AcpProtocolVersion::V1, other),
+        AcpFailure::AgentRpc { message, data: None, .. } if message == "[REDACTED]"));
+    assert_eq!(prompt(AcpProtocolVersion::V1, auth.clone()), redacted);
+    assert_eq!(prompt(AcpProtocolVersion::V2, auth.clone()), redacted);
+    assert_eq!(open("session/load", auth.clone()), redacted);
+    assert_eq!(open("session/resume", auth), redacted);
+}

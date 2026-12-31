@@ -878,3 +878,53 @@ export const SpinnerBusyHistory: Story = {
     },
   },
 };
+
+const soloSwitchTargetSession: SessionMeta = {
+  ...screenshotParentSession,
+  id: 'session-solo-target' as SessionId,
+  title: 'Solo session target',
+};
+
+function SessionSwitchHarness() {
+  const [selected, setSelected] = useState<'multi' | 'solo'>('multi');
+  const [store] = useState(() => createStore());
+  const isMulti = selected === 'multi';
+  const currentParent = isMulti ? screenshotParentSession : soloSwitchTargetSession;
+  const currentChildren = isMulti ? [childSessions[0]!] : [];
+
+  return (
+    <Provider store={store}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button type="button" data-testid="switch-to-multi" onClick={() => setSelected('multi')}>
+            Multi-tab session
+          </button>
+          <button type="button" data-testid="switch-to-solo" onClick={() => setSelected('solo')}>
+            Solo session
+          </button>
+        </div>
+        <div
+          {...stylex.props(storyLayout.section)}
+          style={{ width: 900 }}
+          data-testid="session-tab-bar-story-frame"
+        >
+          <SessionTabBar
+            variant="session"
+            parentSession={currentParent}
+            childSessions={currentChildren}
+            draftTabs={[]}
+            archivedChildSessions={[]}
+            activeTabSessionId={currentParent.id}
+            onTabSelect={fn()}
+            onNewTab={fn()}
+            onTabClose={fn()}
+          />
+        </div>
+      </div>
+    </Provider>
+  );
+}
+
+export const SwitchMultiToSoloSession: Story = {
+  render: () => <SessionSwitchHarness />,
+};

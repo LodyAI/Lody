@@ -54,7 +54,6 @@ import { resolveDeepSeekHarnessSpawn } from '@/agent/deepseek-harness-runtime';
 import {
   type AcpLauncher,
   captureAcpSpawnFailed,
-  captureAcpSpawnStarted,
   classifyCliSpawnReason,
   resolveAcpLauncher,
 } from '@/agent/acp-analytics';
@@ -513,6 +512,10 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     return this.config.memory;
   }
 
+  getExposeBotTools(): import('@/mcp/lody-mcp-http-protocol').BotToolsExposure {
+    return this.config.exposeBotTools ?? 'none';
+  }
+
   updateEnv(env: Record<string, string | undefined>): void {
     const configEnv = this.config.env ?? {};
     for (const [key, value] of Object.entries(env)) {
@@ -679,7 +682,8 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     };
 
     const attemptCreateAgent = async (
-      startupTimeouts?: AcpStartupTimeoutOptions
+      startupTimeouts?: AcpStartupTimeoutOptions,
+      markRuntimeReady?: () => void
     ): Promise<string> => {
       lastStderrTail = '';
       lastAgentProcessHandle = null;
@@ -688,7 +692,6 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           callbacks.command
         } args=${JSON.stringify(callbacks.args ?? [])})`
       );
-      captureAcpSpawnStarted(spawnAnalyticsProps);
       let agentProcessHandle: SessionProcessHandle;
       let preparedLaunch: PreparedProfileLaunch | undefined;
       try {
@@ -894,7 +897,12 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           resumeSessionId: callbacks.resumeSessionId,
           forkSessionId: callbacks.forkSessionId,
           forkSessionTurnId: callbacks.forkSessionTurnId,
-          onStartupStage: callbacks.onStartupStage,
+          onStartupStage: (event) => {
+            if (event.type === 'initialize_end') {
+              markRuntimeReady?.();
+            }
+            callbacks.onStartupStage?.(event);
+          },
           onUpdateMessage: callbacks.onUpdateMessage,
           onRequestPermission: callbacks.onRequestPermission,
           onUsageUpdate: (usage, accountingId) => {
@@ -995,7 +1003,9 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
             env,
             logger: this.logger,
             logPrefix: `[${this.sessionId}]`,
-            attempt: ({ startupTimeouts }) => attemptCreateAgent(startupTimeouts),
+            signal: callbacks.abortSignal,
+            attempt: ({ startupTimeouts, markRuntimeReady }) =>
+              attemptCreateAgent(startupTimeouts, markRuntimeReady),
             cleanupFailedAttempt,
             getStderrTail: () => lastStderrTail,
           });

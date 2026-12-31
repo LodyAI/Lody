@@ -3,15 +3,14 @@ import {
   getEffectiveDefaultMcpIds,
   getMachineFlockDocId,
   getMachineFlockMcpDefault,
-  getProjectMcpDefaults,
   getProjectMcpKey,
   type MachineId,
   type McpDefaultSelection,
   type ProjectRef,
   getWorkspaceFlockDocId,
-  listWorkspaceMcpServers,
   readMachineFlockRowsFromFlock,
-  readWorkspaceFlockRowsFromFlock,
+  readProjectMcpDefaultsFromFlock,
+  readWorkspaceMcpServersFromFlock,
   writeWorkspaceMcpServerToFlock,
   type McpServerId,
   type WorkspaceFlockReadableFlock,
@@ -95,7 +94,7 @@ export async function listWorkspaceMcpCatalog(
   workspaceId: WorkspaceId
 ): Promise<WorkspaceMcpServerMeta[]> {
   const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
-  return listWorkspaceMcpServers(readWorkspaceFlockRowsFromFlock(handle.flock));
+  return readWorkspaceMcpServersFromFlock(handle.flock);
 }
 
 /**
@@ -154,9 +153,8 @@ export async function readProjectDefaultMcpIds(
   machineId: string
 ): Promise<McpServerId[]> {
   const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
-  const rows = readWorkspaceFlockRowsFromFlock(handle.flock);
   const key = getProjectMcpKey(project, machineId);
-  const projectPreference = key ? getProjectMcpDefaults(rows)[key] : undefined;
+  const projectPreference = key ? readProjectMcpDefaultsFromFlock(handle.flock)[key] : undefined;
   let machinePreference: McpDefaultSelection | undefined;
   const trimmedMachineId = machineId.trim();
   if (!projectPreference && trimmedMachineId) {
@@ -167,7 +165,7 @@ export async function readProjectDefaultMcpIds(
       readMachineFlockRowsFromFlock(machineHandle.flock, { families: ['mcpDefault'] })
     );
   }
-  return getEffectiveDefaultMcpIds(listWorkspaceMcpServers(rows), {
+  return getEffectiveDefaultMcpIds(readWorkspaceMcpServersFromFlock(handle.flock), {
     project: projectPreference,
     machine: machinePreference,
   });

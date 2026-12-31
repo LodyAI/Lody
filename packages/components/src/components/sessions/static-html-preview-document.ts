@@ -2,25 +2,11 @@ import {
   STATIC_HTML_PREVIEW_DOCUMENT_MARKER,
   VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT,
 } from '@lody/shared';
+import { STATIC_HTML_PREVIEW_CONTENT_SECURITY_POLICY } from '@lody/shared/local-file-preview';
+
+export { STATIC_HTML_PREVIEW_CONTENT_SECURITY_POLICY };
 
 const VISUAL_ANNOTATION_RUNTIME_MARKER = 'data-lody-visual-annotation-runtime';
-
-export const STATIC_HTML_PREVIEW_CONTENT_SECURITY_POLICY = [
-  "default-src 'none'",
-  "script-src 'unsafe-inline'",
-  "style-src 'unsafe-inline'",
-  'img-src data: blob:',
-  'font-src data:',
-  'media-src data: blob:',
-  "connect-src 'none'",
-  "worker-src 'none'",
-  "child-src 'none'",
-  "frame-src 'none'",
-  "object-src 'none'",
-  "manifest-src 'none'",
-  "form-action 'none'",
-  'base-uri https://html-file-preview.invalid',
-].join('; ');
 
 const escapeHtmlScriptContent = (script: string): string =>
   script.replace(/<\/script/giu, '<\\/script');
@@ -74,7 +60,7 @@ export function getStaticHtmlPreviewLogicalUrl(filePath: string): string {
   return logicalUrl.toString();
 }
 
-/** Non-executable preview: attachments, engines that may not run preview scripts,
+/** Non-executable preview: web/mobile attachments, engines that may not run preview scripts,
  * and WebKit/mobile-project HTML until the user explicitly opts in to scripts.
  * Keep CSS and embedded media, but remove document-driven navigation even when
  * activated by a user. The iframe must also have an empty sandbox permission set.

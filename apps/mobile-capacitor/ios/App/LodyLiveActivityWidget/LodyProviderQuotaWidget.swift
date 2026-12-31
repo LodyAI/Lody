@@ -176,7 +176,8 @@ struct LodyProviderQuotaWidgetView: View {
                 Text(provider.name).font(.system(size: 10, weight: .medium))
                     .foregroundStyle(ink.opacity(0.62)).lineLimit(1)
                 if provider.additionalWindows > 0 {
-                    Text("+\(provider.additionalWindows)").font(.system(size: 8)).foregroundStyle(ink.opacity(0.75))
+                    Text("+\(provider.additionalWindows)").font(.system(size: 8))
+                        .monospacedDigit().foregroundStyle(ink.opacity(0.75))
                 }
                 Spacer(minLength: 0)
                 Text(text("quotaWidget.remaining")).font(.system(size: 8)).foregroundStyle(ink.opacity(0.8))
@@ -185,7 +186,8 @@ struct LodyProviderQuotaWidgetView: View {
                 ForEach(Array(provider.windows.enumerated()), id: \.offset) { index, window in
                     VStack(spacing: 4) {
                         quotaRing(window, index: index, single: provider.windows.count == 1)
-                        Text(reset(window)).font(.system(size: 7.5)).foregroundStyle(ink.opacity(0.75))
+                        Text(reset(window)).font(.system(size: 7.5))
+                            .monospacedDigit().foregroundStyle(ink.opacity(0.75))
                             .lineLimit(1).minimumScaleFactor(0.8)
                     }
                     .frame(maxWidth: .infinity)
@@ -212,6 +214,7 @@ struct LodyProviderQuotaWidgetView: View {
                 Text(percent(window)).font(.system(size: 16, weight: .bold, design: .rounded))
                     .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
                 Text(window.label).font(.system(size: 8, weight: .medium))
+                    .monospacedDigit()
                     .foregroundStyle(ink.opacity(0.85)).lineLimit(1).minimumScaleFactor(0.7)
             }
             .padding(.horizontal, 5)
@@ -283,7 +286,8 @@ struct LodyProviderQuotaWidgetView: View {
                     HStack(spacing: 3) {
                         Text(provider.name).font(.system(size: 12, weight: .semibold)).lineLimit(1)
                         if provider.additionalWindows > 0 {
-                            Text("+\(provider.additionalWindows)").font(.system(size: 8)).foregroundStyle(ink.opacity(0.75))
+                            Text("+\(provider.additionalWindows)").font(.system(size: 8))
+                                .monospacedDigit().foregroundStyle(ink.opacity(0.75))
                         }
                     }
                     if !sharedMachine {
@@ -295,6 +299,7 @@ struct LodyProviderQuotaWidgetView: View {
                     if let attention {
                         Text("\(attention.label) · \(reset(attention))")
                             .font(.system(size: 7.5, weight: .medium))
+                            .monospacedDigit()
                             .foregroundStyle(renderingMode == .fullColor ? LodyWidgetAppearance.waiting : ink)
                             .lineLimit(1).truncationMode(.middle).minimumScaleFactor(0.8)
                     }
@@ -320,6 +325,7 @@ struct LodyProviderQuotaWidgetView: View {
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(window.label).font(.system(size: 8.5, weight: .medium))
+                    .monospacedDigit()
                     .foregroundStyle(ink.opacity(0.8)).lineLimit(1).minimumScaleFactor(0.75)
                 Spacer(minLength: 0)
                 Text(percent(window)).font(.system(size: 14, weight: .semibold, design: .rounded))

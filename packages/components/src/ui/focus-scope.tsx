@@ -28,7 +28,9 @@ let scopeSwitcherSubscriptions = 0;
 
 const DEFAULT_ITEM_SELECTOR = '[data-scope-item]';
 const OPEN_LAYER_SELECTOR =
-  '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]';
+  '[role="dialog"][data-state="open"], [role="dialog"][data-open], ' +
+  '[role="alertdialog"][data-state="open"], [role="alertdialog"][data-open], ' +
+  '[aria-modal="true"]:not([data-state="closed"]):not([data-closed])';
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]';
 

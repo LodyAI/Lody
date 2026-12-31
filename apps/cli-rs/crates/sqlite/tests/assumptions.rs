@@ -309,6 +309,91 @@ fn machine_identity_isolates_custom_data_dir_skips_containers_and_refuses_restor
 }
 
 #[test]
+fn machine_identity_generates_distinct_uuidv4_across_independent_linux_hosts_without_container_markers()
+ {
+    let shared_etc_machine_id = "0123456789abcdef0123456789abcdef\n";
+    let resolved_a = resolve_linux_machine_id(
+        |path| (path == "/etc/machine-id").then(|| shared_etc_machine_id.to_string()),
+        |_| false,
+    )
+    .expect("linux machine-id resolved when no /.dockerenv or /run/.containerenv exists");
+    let resolved_b = resolve_linux_machine_id(
+        |path| (path == "/etc/machine-id").then(|| shared_etc_machine_id.to_string()),
+        |_| false,
+    )
+    .expect("linux machine-id resolved on second cloned host");
+    assert_eq!(resolved_a, "0123456789abcdef0123456789abcdef");
+    assert_eq!(resolved_a, resolved_b);
+
+    let temp_a = tempfile::tempdir().unwrap();
+    let temp_b = tempfile::tempdir().unwrap();
+
+    let hw_a = resolved_a.clone();
+    let store_a = LocalMachineIdentityStore::with_probe(
+        MachineIdentityConfig {
+            data_dir: temp_a.path().join("data"),
+            is_default_data_dir: true,
+            namespace: "lody".to_string(),
+            user_identity: "ubuntu".to_string(),
+            state_anchor_dir: Some(temp_a.path().join("state")),
+            platform: "linux",
+        },
+        Arc::new(move || HardwareProbeResult::Ok(hw_a.clone())),
+    );
+
+    let hw_b = resolved_b.clone();
+    let store_b = LocalMachineIdentityStore::with_probe(
+        MachineIdentityConfig {
+            data_dir: temp_b.path().join("data"),
+            is_default_data_dir: true,
+            namespace: "lody".to_string(),
+            user_identity: "ubuntu".to_string(),
+            state_anchor_dir: Some(temp_b.path().join("state")),
+            platform: "linux",
+        },
+        Arc::new(move || HardwareProbeResult::Ok(hw_b.clone())),
+    );
+
+    let id_a = store_a.get_or_create_machine_id().unwrap();
+    let id_b = store_b.get_or_create_machine_id().unwrap();
+
+    assert_ne!(
+        id_b, id_a,
+        "cloned Linux hosts must not collide on machineId"
+    );
+    for id in [&id_a, &id_b] {
+        let segments: Vec<&str> = id.0.split('-').collect();
+        assert_eq!(segments.len(), 5);
+        assert!(
+            segments[2].starts_with('4'),
+            "expected random UUIDv4 segment 3, got {}",
+            id.0
+        );
+    }
+
+    // Deleting only data_dir recovers from anchor when hardware fingerprint matches.
+    fs::remove_dir_all(temp_a.path().join("data")).unwrap();
+    assert_eq!(store_a.get_or_create_machine_id().unwrap(), id_a);
+
+    // A mismatched hardware fingerprint rejects the anchor and generates a new UUIDv4.
+    fs::remove_dir_all(temp_a.path().join("data")).unwrap();
+    let migrated_store = LocalMachineIdentityStore::with_probe(
+        MachineIdentityConfig {
+            data_dir: temp_a.path().join("data"),
+            is_default_data_dir: true,
+            namespace: "lody".to_string(),
+            user_identity: "ubuntu".to_string(),
+            state_anchor_dir: Some(temp_a.path().join("state")),
+            platform: "linux",
+        },
+        Arc::new(|| HardwareProbeResult::Ok("fedcba9876543210fedcba9876543210".to_string())),
+    );
+    let migrated_id = migrated_store.get_or_create_machine_id().unwrap();
+    assert_ne!(migrated_id, id_a);
+    assert!(migrated_id.0.split('-').nth(2).unwrap().starts_with('4'));
+}
+
+#[test]
 fn schedule_ledger_matches_node_schema_rejects_future_versions_and_tracks_once_message_consumption()
 {
     let temp = tempfile::tempdir().unwrap();
@@ -832,7 +917,8 @@ fn inbox_queue_withdrawal_and_delegated_operation_queries_persist_across_reopen(
     drop(store);
     let reopened = SqliteStore::open(layout).unwrap();
     let got = reopened
-        .get_delegated_result_by_operation(&ws, "op_101")
+        .list_delegated_results(&ws, None, 100)
+        .map(|rows| rows.into_iter().find(|r| r.operation_id == "op_101"))
         .unwrap()
         .expect("delegated op persisted");
     assert_eq!(got.child_session_id, SessionId("child_1".to_string()));
@@ -1176,7 +1262,8 @@ fn inbox_batch_states_and_delegated_completion_json_match_node_zod_schemas() {
     }
 
     let ok_rec = store
-        .get_delegated_result_by_operation(&ws, "op_p04_ok")
+        .list_delegated_results(&ws, None, 100)
+        .map(|rows| rows.into_iter().find(|r| r.operation_id == "op_p04_ok"))
         .unwrap()
         .unwrap();
     assert!(ok_rec.succeeded);
@@ -1184,7 +1271,8 @@ fn inbox_batch_states_and_delegated_completion_json_match_node_zod_schemas() {
     assert_eq!(ok_rec.summary_preview, "all checks green");
 
     let fail_rec = store
-        .get_delegated_result_by_operation(&ws, "op_p04_fail")
+        .list_delegated_results(&ws, None, 100)
+        .map(|rows| rows.into_iter().find(|r| r.operation_id == "op_p04_fail"))
         .unwrap()
         .unwrap();
     assert!(!fail_rec.succeeded);

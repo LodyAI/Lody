@@ -79,12 +79,8 @@ pub(crate) fn clear_if_some(wiring: &Option<Arc<EmbeddedRemoteAutomationWiring>>
 pub(crate) fn configure_embedded_bridge(
     bridge: &Arc<CloudSyncBridge>,
     wiring: Option<&EmbeddedRemoteAutomationWiring>,
-    engine_rooms: Option<&Arc<dyn lody_backend::EngineRoomSync>>,
 ) {
     bridge.set_remote_lifecycle("electron", None);
-    if let Some(engine_rooms) = engine_rooms {
-        bridge.set_engine_rooms(Arc::clone(engine_rooms));
-    }
     if let Some(wiring) = wiring {
         wiring.attach_bridge(bridge);
     }
@@ -95,7 +91,9 @@ mod tests {
     #[cfg(unix)]
     use super::*;
     #[cfg(unix)]
-    use crate::assembly::{DaemonSubsystemConfig, resolve_embedded_remote_sync};
+    use crate::assembly::{
+        DaemonSubsystemConfig, EmbeddedRemoteSyncOutcome, resolve_embedded_remote_sync,
+    };
     #[cfg(unix)]
     use lody_client::ClientHostBridge;
     #[cfg(unix)]
@@ -106,39 +104,25 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn embedded_remote_sync_wires_and_clears_automation_hook() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        use crate::mock_convex_server::{MockConvexServer, MockHttpResponse};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let server_cancel = tokio_util::sync::CancellationToken::new();
-        let server_cancel_clone = server_cancel.clone();
-        let server_task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = server_cancel_clone.cancelled() => break,
-                    accepted = listener.accept() => {
-                        let Ok((mut stream, _)) = accepted else { break };
-                        tokio::spawn(async move {
-                            let mut buf = vec![0u8; 8192];
-                            let n = stream.read(&mut buf).await.unwrap_or(0);
-                            let req = String::from_utf8_lossy(&buf[..n]);
-                            let body = if req.contains("validateCliToken") {
-                                r#"{"status":"success","value":{"valid":true,"userId":"u-auto-test","user":{"id":"u-auto-test","email":"auto@test.local","name":"Auto Test"}}}"#
-                            } else {
-                                r#"{"status":"success","value":{"valid":true,"ok":true,"workspaces":[]}}"#
-                            };
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
-                            drop(stream.write_all(resp.as_bytes()).await);
-                        });
-                    }
-                }
+        let _server = MockConvexServer::start_sync(|req| {
+            if req.body_str().contains("validateCliToken") {
+                MockHttpResponse::convex_success(serde_json::json!({
+                    "valid": true,
+                    "userId": "u-auto-test",
+                    "user": { "id": "u-auto-test", "email": "auto@test.local", "name": "Auto Test" }
+                }))
+            } else {
+                MockHttpResponse::convex_success(serde_json::json!({
+                    "valid": true,
+                    "ok": true,
+                    "workspaces": []
+                }))
             }
-        });
+        })
+        .await;
+        let base_url = _server.url().to_string();
 
         struct StaticHostBridge;
         #[async_trait::async_trait]
@@ -199,10 +183,13 @@ mod tests {
             DaemonSubsystemConfig::new(data_dir.clone(), Arc::clone(&clock), Arc::clone(&ids));
         disk_cfg.host_env = Some(host_env.clone());
         disk_cfg.desktop_host_managed = false;
-        let (_disk_bridge, _) =
-            resolve_embedded_remote_sync(&disk_cfg, "m-auto-test", None, Some(&wiring_disk))
-                .await
-                .expect("disk embedded bridge must resolve");
+        let EmbeddedRemoteSyncOutcome::Attached {
+            bridge: _disk_bridge,
+            ..
+        } = resolve_embedded_remote_sync(&disk_cfg, "m-auto-test", None, Some(&wiring_disk)).await
+        else {
+            panic!("disk embedded bridge must resolve as Attached");
+        };
         let attached_disk = wiring_disk.attached_bridges();
         assert_eq!(
             attached_disk.len(),
@@ -228,10 +215,13 @@ mod tests {
         host_cfg.host_env = Some(host_env);
         host_cfg.desktop_host_managed = true;
         host_cfg.host_bridge = Some(Arc::new(StaticHostBridge));
-        let (_host_bridge, _) =
-            resolve_embedded_remote_sync(&host_cfg, "m-auto-test", None, Some(&wiring_host))
-                .await
-                .expect("desktop-host embedded bridge must resolve");
+        let EmbeddedRemoteSyncOutcome::Attached {
+            bridge: _host_bridge,
+            ..
+        } = resolve_embedded_remote_sync(&host_cfg, "m-auto-test", None, Some(&wiring_host)).await
+        else {
+            panic!("desktop-host embedded bridge must resolve as Attached");
+        };
         let attached_host = wiring_host.attached_bridges();
         assert_eq!(
             attached_host.len(),
@@ -241,8 +231,5 @@ mod tests {
         assert!(attached_host[0].has_remote_automation_hook());
         wiring_host.clear();
         assert!(!attached_host[0].has_remote_automation_hook());
-
-        server_cancel.cancel();
-        drop(server_task);
     }
 }

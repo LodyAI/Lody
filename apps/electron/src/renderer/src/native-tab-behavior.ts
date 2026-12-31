@@ -19,15 +19,18 @@ const INTERACTIVE_TAB_CONTEXT = [
   'input',
   'textarea',
   'select',
+  'form',
   '[contenteditable=""]',
   '[contenteditable="true"]',
   '[role="dialog"]',
+  '[role="alertdialog"]',
   '[role="menu"]',
   '[role="listbox"]',
   '[role="grid"]',
   '[role="tree"]',
   '[cmdk-root]',
-  '[data-radix-focus-guard]'
+  '[data-radix-focus-guard]',
+  '[data-native-tab-scope]'
 ].join(', ')
 
 export function installNativeTabBehavior(

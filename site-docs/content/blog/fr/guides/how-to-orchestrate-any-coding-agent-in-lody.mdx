@@ -1,12 +1,13 @@
 ---
 title: 'Comment orchestrer n’importe quel agent de programmation dans Lody'
 date: 2026-12-24
-description: 'Depuis une seule conversation, demandez à un agent de répartir les tâches. Combinez plusieurs agents ou lancez plusieurs sessions du même rôle, chacune dans son propre arbre de travail Git.'
+description: "Depuis un seul chat, demandez à un agent d’en coordonner d’autres. Mixez plusieurs agents ou lancez des copies en parallèle sur worktrees Git."
 tag: 'Guide'
-aiWritten: true
 ---
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
+
+*Dernière vérification : décembre 2026.*
 
 <figure className="guide-media">
   <video
@@ -80,9 +81,12 @@ Chaque correction reste sur sa branche. Avant la fusion, demandez au coordinateu
 
 Si les tâches dépendent les unes des autres, commencez par la modification commune. Pour passer la main en cours de tâche, [changez d’agent dans la conversation en cours](/fr/blog/guides/switch-claude-code-codex-antigravity/).
 
+Pour d'autres modèles de coordination — tri de PR, correctifs multi-dépôts et boucles revue/correction — consultez [Collaboration multi-agents](/fr/docs/agent-collaboration/).
+
 [Essayer dans Lody](/fr/download/)
 
-<footer className="guide-note">
-  Article rédigé par IA. La démonstration utilise des réponses et des correctifs prédéfinis dans un
-  exemple de module de paiement.
-</footer>
+## Guides associés
+
+- [Alternative mobile à Conductor pour worktrees Git parallèles](/fr/blog/guides/mobile-conductor-alternative/) — Comparez les espaces de worktrees parallèles sur macOS, Windows, Linux, iOS et Android.
+- [Contrôler Claude Code et Codex depuis votre téléphone](/fr/blog/guides/remote-control-claude-code-codex-from-phone/) — Comparez les apps officielles, SSH + tmux, Happy et Lody pour diffs et validations mobiles.
+- [Partager et relayer une session Claude Code en équipe](/fr/blog/handoff-claude-code-session/) — Guide pratique pour inviter un collègue dans la même session active, ses diffs et son worktree.

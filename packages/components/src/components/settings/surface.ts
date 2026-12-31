@@ -29,24 +29,22 @@ const WIDE = '@media (min-width: 640px)';
 export const settingsSurface = stylex.create({
   /**
    * A titled group: the heading, then its rows. How the group is drawn — a
-   * card, or rows on the page under a rule — is `settingsMaterial`'s.
+   * card, or rows on the page set apart by space — is `settingsMaterial`'s.
    */
   section: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[2],
+    gap: material.sectionGap,
     minWidth: 0,
-    // The page's title opens the page; only a section after another is ruled.
-    // The page gap above the rule is paid back below it, so a rule sits
-    // halfway between the last row above and the first line below.
     paddingTop: { default: material.sectionRuleGap, ':first-child': 0 },
     boxShadow: { default: material.sectionRule, ':first-child': 'none' },
     fontSize: text.bodySize,
   },
   /** A section led by its heading: the heading has no padding of its own to lend. */
   sectionTitled: { paddingTop: { default: material.sectionTitledGap, ':first-child': 0 } },
-  /** A boxed collection is set apart by its box; a rule above it would be a second edge. */
+  /** A boxed collection keeps 8px between its heading and the elevated card edge. */
   sectionBoxed: {
+    gap: space[2],
     paddingTop: { default: material.sectionBoxedGap, ':first-child': 0 },
     boxShadow: 'none',
   },
@@ -61,20 +59,28 @@ export const settingsSurface = stylex.create({
     gap: space[2],
     paddingInline: material.headingInset,
   },
+  /** Extra breathing room under a header that carries a description so it never crowds the first row. */
+  sectionHeaderWithDescription: {
+    paddingBottom: space[1.5],
+  },
   sectionHeading: { flexGrow: 1, minWidth: 0, lineHeight: type.leading },
   sectionTitle: {
     margin: 0,
-    fontSize: text.bodySize,
-    fontWeight: type.headingWeight,
-    lineHeight: type.leading,
+    fontSize: text.headlineSize,
+    fontWeight: type.titleWeight,
+    lineHeight: text.headlineLeading,
+    letterSpacing: text.headingTracking,
+    textWrap: 'balance',
     color: colors.label,
   },
   /** A group that destroys something — leave, transfer, delete — says so in its name. */
   sectionTitleDanger: { color: colors.destructive },
   sectionDescription: {
     margin: 0,
+    marginTop: '3px',
     fontSize: text.footnoteSize,
     lineHeight: type.leading,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   sectionAside: {
@@ -118,9 +124,17 @@ export const settingsSurface = stylex.create({
   },
   /** A group that destroys something marks its card, when it has one. */
   cardDanger: { boxShadow: material.dangerShadow },
-  /** One line of a group. Every line but the first is ruled from the one above, on a card. */
+  /**
+   * One line of a group; `lineRuled` paints a subtle 16px-inset top hairline on
+   * boxed/card surfaces (`material.rowRule`) and nothing on flat pages.
+   */
   line: { minWidth: 0 },
-  lineRuled: { boxShadow: material.rowRule },
+  lineRuled: {
+    backgroundImage: material.rowRule,
+    backgroundRepeat: 'no-repeat',
+    backgroundSize: `calc(100% - 2 * ${space[4]}) 1px`,
+    backgroundPosition: `${space[4]} 0`,
+  },
 
   /**
    * A setting: its name and what it does, and the control that sets it. The
@@ -143,11 +157,12 @@ export const settingsSurface = stylex.create({
   /** Helper copy is capped so it stays readable on a wide panel. */
   rowText: { minWidth: 0 },
   rowTextCapped: { maxWidth: { default: null, [WIDE]: '520px' } },
-  rowLabel: { margin: 0, lineHeight: type.leading, color: colors.label },
+  rowLabel: { margin: 0, fontWeight: 400, lineHeight: type.leading, color: colors.label },
   rowHelper: {
     margin: 0,
     fontSize: text.footnoteSize,
     lineHeight: type.leading,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   rowControl: {
@@ -162,13 +177,13 @@ export const settingsSurface = stylex.create({
   },
   rowControlTop: { alignSelf: { default: 'auto', [WIDE]: 'start' } },
 
-  /** A row a person can open: the whole line answers the pointer. */
+  /** A row a person can open: the whole line answers the pointer with a light wash. */
   pressableLine: {
     borderRadius: material.rowRadius,
     cornerShape: corner.shape,
     backgroundColor: {
       default: 'transparent',
-      ':hover': `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.label} 4%)`,
+      ':hover': `color-mix(in oklab, transparent, ${colors.label} 2.5%)`,
     },
     transitionProperty: 'background-color',
     transitionDuration: duration.fast,
@@ -182,10 +197,11 @@ export const settingsSurface = stylex.create({
   formGroup: { display: 'flex', flexDirection: 'column', gap: space[3], paddingTop: space[2] },
   formGroupTitle: {
     margin: 0,
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    fontWeight: 400,
-    color: colors.secondaryLabel,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: type.headingWeight,
+    color: colors.label,
+    textWrap: 'balance',
   },
   formGroupHint: {
     margin: 0,
@@ -235,8 +251,15 @@ export const settingsSurface = stylex.create({
       ':hover': `color-mix(in oklab, transparent, ${colors.label} 6%)`,
       ':focus-visible': `color-mix(in oklab, transparent, ${colors.label} 6%)`,
     },
-    boxShadow: { default: null, ':focus-visible': 'none' },
-    outline: { default: null, ':focus-visible': 'none' },
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
+    outline: {
+      default: 'none',
+      ':focus-visible': '2px solid transparent',
+    },
+    outlineOffset: '-2px',
     color: colors.label,
     fontFamily: 'inherit',
     fontSize: text.bodySize,
@@ -328,6 +351,7 @@ export const settingsSurface = stylex.create({
     paddingBlock: '10px',
     fontSize: text.footnoteSize,
     lineHeight: 1.375,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   /** An empty list's one line when it carries the way to fill it. */
@@ -356,12 +380,14 @@ export const settingsSurface = stylex.create({
     fontSize: text.bodySize,
     fontWeight: type.headingWeight,
     lineHeight: type.leading,
+    textWrap: 'balance',
     color: colors.label,
   },
   emptyStateDescription: {
     margin: 0,
     fontSize: text.footnoteSize,
     lineHeight: type.leading,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   emptyStateAction: { marginTop: space[3] },
@@ -394,7 +420,8 @@ export const settingsSurface = stylex.create({
     fontSize: text.titleSize,
     fontWeight: type.titleWeight,
     lineHeight: 1.3,
-    letterSpacing: '-0.01em',
+    letterSpacing: text.headingTracking,
+    textWrap: 'balance',
     color: colors.label,
   },
   /** A settings page: its sections stacked, set apart by space. */
@@ -410,10 +437,10 @@ const RING = `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`;
 
 /**
  * The catalogs (Agent Roles, MCP servers, providers, shares, prompt shortcuts)
- * and their editors. A catalog is one card per group with its records as ruled
- * rows, the group named from outside the card; an editor is one surface whose
- * groups are set apart by space, with its answers at the end and no rule above
- * them.
+ * and their editors. A catalog is one card per group with quiet inset row
+ * hairlines and light hover fills, the group named from outside the card; an
+ * editor is one surface whose groups are set apart by space, with its answers
+ * at the end and no rule above them.
  */
 export const settingsCatalog = stylex.create({
   /** A catalog page's lead sentence, above its sections. */
@@ -421,6 +448,7 @@ export const settingsCatalog = stylex.create({
     margin: 0,
     fontSize: text.footnoteSize,
     lineHeight: 1.375,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   /** The heading's name, its count and what is still syncing, on one line. */
@@ -448,9 +476,11 @@ export const settingsCatalog = stylex.create({
     minWidth: 0,
     margin: 0,
     paddingInline: material.headingInset,
-    fontSize: text.bodySize,
-    fontWeight: type.headingWeight,
-    lineHeight: type.leading,
+    fontSize: text.headlineSize,
+    fontWeight: type.titleWeight,
+    lineHeight: text.headlineLeading,
+    letterSpacing: text.headingTracking,
+    textWrap: 'balance',
     color: colors.label,
   },
   groupHeadingLabel: {
@@ -492,7 +522,7 @@ export const settingsCatalog = stylex.create({
     minWidth: 0,
     margin: 0,
     paddingInline: space[4],
-    paddingBlock: space[2],
+    paddingBlock: '10px',
     borderWidth: 0,
     borderStyle: 'none',
     backgroundColor: 'transparent',
@@ -540,6 +570,7 @@ export const settingsCatalog = stylex.create({
   },
   meta: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: space[1.5],
     minWidth: 0,
@@ -610,7 +641,7 @@ export const settingsCatalog = stylex.create({
   blockHint: {
     margin: 0,
     marginTop: '2px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: 1.375,
     color: colors.secondaryLabel,
   },

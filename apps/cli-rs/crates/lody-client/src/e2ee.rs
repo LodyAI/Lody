@@ -30,6 +30,9 @@ pub const E2EE_REASON_AWAITING_APPROVAL: &str = "awaiting_approval:";
 /// Canonical `E2eeState::PinRejected.reason` prefix for missing epoch keys (`awaiting_keys`).
 pub const E2EE_REASON_AWAITING_KEYS: &str = "awaiting_keys:";
 
+/// A scanned code identifies a verified incoming request. Review still requires explicit approval.
+pub const E2EE_PAIRING_SHOWN_BY_NEW_DEVICE: &str = "e2ee_pairing_shown_by_new_device";
+
 /// Typed V2 E2EE state projection carrying `epoch`, `wiped_reason`, and `upgrade_required`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
@@ -233,6 +236,23 @@ pub struct ListedDeviceEntry {
     pub approved_at: Option<u64>,
 }
 
+/// Verified workspace member role read from a trusted local ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedWorkspaceRole {
+    Owner,
+    Admin,
+    Member,
+    Guest,
+}
+
+impl VerifiedWorkspaceRole {
+    /// Returns `true` for roles that may permanently delete any conversation in the workspace
+    /// without requiring access to the computer or project it ran on.
+    pub const fn is_admin(self) -> bool {
+        matches!(self, Self::Owner | Self::Admin)
+    }
+}
+
 /// Verified desktop E2EE workspace access state from the local verified ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopEncryptedWorkspaceState {
@@ -384,6 +404,29 @@ pub trait ClientE2eeEngine: Send + Sync {
         Err(PortError::capability_unavailable("e2ee_engine"))
     }
 
+    /// Releases a single desktop reader lease acquired via `desktop_open`.
+    ///
+    /// Other reader leases on the same workspace stay active; background
+    /// `open_key_round` work is cancelled only when no readers remain.
+    fn release_desktop_reader(&self, _workspace_id: &WorkspaceId, _reader_owner: &str) {}
+
+    /// Returns whether `workspace_id` currently holds at least one open desktop reader lease.
+    fn has_open_desktop_reader(&self, _workspace_id: &WorkspaceId) -> bool {
+        true
+    }
+
+    /// Subscribes to notifications emitted when the last desktop reader for a workspace closes.
+    fn subscribe_desktop_readers_closed(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<WorkspaceId>> {
+        None
+    }
+
+    /// Returns whether `workspace_id` is currently unlocked in this engine.
+    fn is_workspace_unlocked(&self, _workspace_id: &WorkspaceId) -> bool {
+        true
+    }
+
     /// Executes any of the 21 `RuntimeContract` `e2ee*` JSON-RPC methods (`e2eeStatus`,
     /// `e2eeInviteJoin`, `e2eeMachineOffer`, etc.) on the unified E2EE runtime.
     async fn execute_s5_rpc(&self, _method: &str, _params: Value) -> PortResult<Value> {
@@ -483,6 +526,16 @@ pub trait ClientE2eeEngine: Send + Sync {
         _machine_id: &str,
     ) -> PortResult<DesktopEncryptedMachineSharing> {
         Err(PortError::capability_unavailable("e2ee_desktop_access"))
+    }
+
+    /// Returns this device's verified workspace role from the encrypted member ledger, or `None`
+    /// when the workspace is not encrypted, is locked, halted (`upgrade_required`), revoked,
+    /// sealing-held, missing current epoch keys, or the ledger cannot be verified.
+    async fn verified_encrypted_member_role(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> Option<VerifiedWorkspaceRole> {
+        None
     }
 }
 

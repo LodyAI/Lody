@@ -717,6 +717,12 @@ impl lody_ports::AcpSessionPort for LeasedAcpSessionPort {
     fn steer(&self, prompt_text: &str) -> PortResult<lody_ports::SteerVerdict> {
         self.inner.steer(prompt_text)
     }
+    fn steer_config_policy(&self) -> Option<lody_ports::SteerConfigPolicy> {
+        self.inner.steer_config_policy()
+    }
+    fn current_config_options(&self) -> Vec<lody_ports::AcpLiveConfigOption> {
+        self.inner.current_config_options()
+    }
     fn reply_permission(&self, decision: &lody_ports::PermissionDecision) -> PortResult<()> {
         self.inner.reply_permission(decision)
     }
@@ -1580,6 +1586,29 @@ impl crate::DaemonRuntime {
             }),
         }
     }
+    pub(crate) fn is_agent_profile_ready(
+        &self,
+        profile: &ResolvedManagedProfile,
+    ) -> PortResult<bool> {
+        let data_dir = resolve_profile_data_dir(self.project_catalog_data_dir.as_deref())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Managed account profile data directory unavailable",
+                )
+            })?;
+        match profile {
+            ResolvedManagedProfile::AgentOauth(p) => {
+                AgentProfileStore::from_data_dir(&data_dir).is_ready(p)
+            }
+            // An API-key profile has no sign-in step.
+            ResolvedManagedProfile::Codex(p) if !p.profile.is_chatgpt() => Ok(true),
+            ResolvedManagedProfile::Codex(p) => {
+                CodexProfileStore::from_data_dir(&data_dir).is_ready(p)
+            }
+        }
+    }
+
     pub(crate) fn mark_agent_profile_ready(
         &self,
         profile: &ResolvedManagedProfile,

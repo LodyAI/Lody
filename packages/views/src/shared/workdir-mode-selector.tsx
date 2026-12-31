@@ -70,7 +70,7 @@ const styles = stylex.create({
     paddingInline: field.paddingXSmall,
     borderRadius: radius.small,
     fontSize: text.subheadlineSize,
-    lineHeight: 1,
+    lineHeight: text.subheadlineLeading,
     fontWeight: 500,
     letterSpacing: text.controlTracking,
     color: colors.secondaryLabel,
@@ -83,7 +83,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: text.footnoteSize,
-    lineHeight: 1.25,
+    lineHeight: text.footnoteLeading,
     fontWeight: 500,
   },
   chevron: { width: '14px', height: '14px', flexShrink: 0, opacity: 0.7 },
@@ -157,7 +157,12 @@ export function WorktreeCheckboxPill({
     </label>
   );
 
-  if (!disabledReason) return controlNode;
+  const tooltipMessage =
+    disabledReason ??
+    t(
+      'chat.workdir.worktreeEnabledTooltip',
+      'Runs this conversation in an isolated Git worktree branch without modifying your current checkout.'
+    );
 
   return (
     <Tooltip.Root>
@@ -166,7 +171,7 @@ export function WorktreeCheckboxPill({
         render={<span {...stylex.props(styles.tooltipTrigger)}>{controlNode}</span>}
       />
       <Tooltip.Content side="top">
-        <span {...stylex.props(styles.tooltipCopy)}>{disabledReason}</span>
+        <span {...stylex.props(styles.tooltipCopy)}>{tooltipMessage}</span>
       </Tooltip.Content>
     </Tooltip.Root>
   );

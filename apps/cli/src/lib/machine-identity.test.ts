@@ -11,7 +11,6 @@ import {
 } from '../../tests/temporary-installation';
 import {
   createMachineIdentityStore,
-  deriveDeterministicMachineId,
   getOrCreateMachineId,
   getSystemMachineId,
   parseMacOsPlatformUuid,
@@ -147,35 +146,6 @@ describe('machine identity pure helpers', () => {
       )
     ).toBeNull();
   });
-
-  it('derives deterministic RFC 4122 UUIDv5 scoped by namespace and OS user', () => {
-    const uuidV5Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-    const first = deriveDeterministicMachineId({
-      namespace: 'lody',
-      userIdentity: 'alice',
-      rawHardwareId: 'b1e5f584-0936-508c-bbf3-c919c20bd0c8',
-    });
-    const second = deriveDeterministicMachineId({
-      namespace: 'lody',
-      userIdentity: 'alice',
-      rawHardwareId: 'b1e5f584-0936-508c-bbf3-c919c20bd0c8',
-    });
-    const otherNamespace = deriveDeterministicMachineId({
-      namespace: 'lody-oss',
-      userIdentity: 'alice',
-      rawHardwareId: 'b1e5f584-0936-508c-bbf3-c919c20bd0c8',
-    });
-    const otherUser = deriveDeterministicMachineId({
-      namespace: 'lody',
-      userIdentity: 'bob',
-      rawHardwareId: 'b1e5f584-0936-508c-bbf3-c919c20bd0c8',
-    });
-
-    expect(first).toMatch(uuidV5Pattern);
-    expect(first).toBe(second);
-    expect(first).not.toBe(otherNamespace);
-    expect(first).not.toBe(otherUser);
-  });
 });
 
 describe('machine identity persistence and recovery', () => {
@@ -246,7 +216,8 @@ describe('machine identity persistence and recovery', () => {
   });
 
   it('preserves legacy ID across data-dir deletion, rejects migrated anchors, skips warm probes, and never caches transient failures', () => {
-    const { dataDir, stateDir, namespace, anchorPath } = useTemporaryHome();
+    const { dataDir, stateDir, anchorPath } = useTemporaryHome();
+    const uuidV4Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
     let attempt = 0;
     const probeHostA = vi.fn((): HardwareProbeResult => {
@@ -298,17 +269,14 @@ describe('machine identity persistence and recovery', () => {
     });
     const hostBId = hostBStore.getSystemMachineId();
     expect(hostBId).not.toBe('legacy-random-v4-id');
-    expect(hostBId).toBe(
-      deriveDeterministicMachineId({
-        namespace,
-        userIdentity: 'alice',
-        rawHardwareId: 'bbbbbbbb-1111-2222-3333-444444444444',
-      })
-    );
+    expect(hostBId).toMatch(uuidV4Pattern);
 
+    // Full wipe (dataDir + stateDir) generates a fresh random UUIDv4 instead of a deterministic ID.
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(stateDir, { recursive: true, force: true });
-    expect(hostBStore.getSystemMachineId()).toBe(hostBId);
+    const afterFullWipe = hostBStore.getSystemMachineId();
+    expect(afterFullWipe).toMatch(uuidV4Pattern);
+    expect(afterFullWipe).not.toBe(hostBId);
   });
 
   it('degrades silently when the anchor path is unwritable', () => {
@@ -329,8 +297,9 @@ describe('machine identity persistence and recovery', () => {
     expect(store.getSystemMachineId()).toBe('existing-id');
   });
 
-  it('round-trips on the real host OS across data-dir wipe and full wipe', () => {
+  it('round-trips via anchor on data-dir wipe and generates a fresh random UUIDv4 on full wipe', () => {
     const { dataDir, stateDir, anchorPath } = useTemporaryHome();
+    const uuidV4Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
     fs.mkdirSync(dataDir, { recursive: true });
     fs.writeFileSync(path.join(dataDir, 'machine-id'), 'legacy-pre-upgrade-uuid');
 
@@ -345,14 +314,14 @@ describe('machine identity persistence and recovery', () => {
 
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(stateDir, { recursive: true, force: true });
-    const deterministicFirst = getSystemMachineId();
-    expect(deterministicFirst).toMatch(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-    );
+    const firstRandom = getSystemMachineId();
+    expect(firstRandom).toMatch(uuidV4Pattern);
 
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(stateDir, { recursive: true, force: true });
-    expect(getSystemMachineId()).toBe(deterministicFirst);
+    const secondRandom = getSystemMachineId();
+    expect(secondRandom).toMatch(uuidV4Pattern);
+    expect(secondRandom).not.toBe(firstRandom);
   });
 
   it('uses validated LODY_MACHINE_ID deterministically and keeps machine-id aligned without hardware probes', () => {
@@ -377,5 +346,41 @@ describe('machine identity persistence and recovery', () => {
     vi.stubEnv('LODY_MACHINE_ID', 'invalid machine id!');
     expect(() => store.getSystemMachineId()).toThrow(/Invalid machine ID/);
     expect(() => store.getOrCreateMachineId()).toThrow(/Invalid machine ID/);
+  });
+
+  it('generates distinct random UUIDv4s across independent Linux hosts without container markers even when /etc/machine-id and OS user match', () => {
+    const uuidV4Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const sharedEtcMachineId = '0123456789abcdef0123456789abcdef\n';
+    const resolvedHostA = resolveLinuxMachineId(
+      (filePath) => (filePath === '/etc/machine-id' ? sharedEtcMachineId : null),
+      () => false
+    );
+    const resolvedHostB = resolveLinuxMachineId(
+      (filePath) => (filePath === '/etc/machine-id' ? sharedEtcMachineId : null),
+      () => false
+    );
+    expect(resolvedHostA).toBe('0123456789abcdef0123456789abcdef');
+    expect(resolvedHostB).toBe(resolvedHostA);
+
+    const homeA = useTemporaryHome();
+    const storeA = createMachineIdentityStore({
+      platform: 'linux',
+      userIdentity: 'ubuntu',
+      probeHardware: () => ({ kind: 'ok', id: resolvedHostA! }),
+    });
+    const machineIdA = storeA.getOrCreateMachineId();
+
+    const homeB = useTemporaryHome();
+    expect(homeB.dataDir).not.toBe(homeA.dataDir);
+    const storeB = createMachineIdentityStore({
+      platform: 'linux',
+      userIdentity: 'ubuntu',
+      probeHardware: () => ({ kind: 'ok', id: resolvedHostB! }),
+    });
+    const machineIdB = storeB.getOrCreateMachineId();
+
+    expect(machineIdA).toMatch(uuidV4Pattern);
+    expect(machineIdB).toMatch(uuidV4Pattern);
+    expect(machineIdB).not.toBe(machineIdA);
   });
 });

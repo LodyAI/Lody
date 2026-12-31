@@ -14,10 +14,13 @@ import {
 } from '@lody/shared';
 import {
   EphemeralRoomTransport,
+  type EphemeralRoomAuthCallback,
   type EphemeralRoomStartArgs,
   type EphemeralRoomBaseOptions,
   type EphemeralRoomStoreLike,
+  type EphemeralRoomTransportLike,
 } from './ephemeral-room-transport';
+import type { LoroStreamsWebSocketOptions } from '@lody/shared';
 
 type SnapshotListener = (snapshot: MachineMonitorSnapshot | null) => void;
 
@@ -26,9 +29,19 @@ type MonitorStoreLike = EphemeralRoomStoreLike & {
   delete(key: string): void;
 };
 
+type MachineMonitorTransportOptions = EphemeralRoomBaseOptions & {
+  createStore?: () => MonitorStoreLike;
+  createTransport?: (args: {
+    streamUrl: string;
+    auth: EphemeralRoomAuthCallback;
+    store: MonitorStoreLike;
+    webSocket?: LoroStreamsWebSocketOptions;
+  }) => EphemeralRoomTransportLike;
+};
+
 export class WorkspaceMachineMonitorTransport extends EphemeralRoomTransport<
   MonitorStoreLike,
-  EphemeralRoomBaseOptions
+  MachineMonitorTransportOptions
 > {
   protected readonly warnPrefix = 'WorkspaceMachineMonitorTransport';
   protected readonly roomLabel = 'machine monitor room';
@@ -97,7 +110,16 @@ export class WorkspaceMachineMonitorTransport extends EphemeralRoomTransport<
   }
 
   protected createStore(): MonitorStoreLike {
-    return new EphemeralStore(LODY_MACHINE_MONITOR_STATE_TTL_MS);
+    return this.options.createStore?.() ?? new EphemeralStore(LODY_MACHINE_MONITOR_STATE_TTL_MS);
+  }
+
+  protected override createTransport(args: {
+    streamUrl: string;
+    auth: EphemeralRoomAuthCallback;
+    store: MonitorStoreLike;
+    webSocket?: LoroStreamsWebSocketOptions;
+  }): EphemeralRoomTransportLike {
+    return this.options.createTransport?.(args) ?? super.createTransport(args);
   }
 
   protected tagStreamUrl(durableStreamUrl: string): string {

@@ -36,6 +36,35 @@ export function shouldShowQueuedItemSteer(options: {
 export type QueuedItemPrimaryAction = 'send' | 'steer' | 'interrupt-and-send';
 
 /**
+ * Resolve which queued row is already handed off for automatic promotion:
+ * either the user requested interrupt-and-send on the unpaused head and we are
+ * waiting for the active turn to exit, or the active turn is finalizing after
+ * marking its assistant row finished and is about to drain the unpaused head.
+ */
+export function resolvePendingSendQueueCid(options: {
+  headItem: { $cid: string; paused?: boolean } | undefined;
+  activeAssistantTurnId: string | undefined;
+  isSessionWorking: boolean;
+  isFinalizing: boolean;
+  interrupting: { cid: string; turnId: string } | null;
+}): string | null {
+  const { headItem, activeAssistantTurnId, isSessionWorking, isFinalizing, interrupting } = options;
+  if (!headItem || headItem.paused === true) return null;
+  if (
+    interrupting &&
+    headItem.$cid === interrupting.cid &&
+    (isSessionWorking || activeAssistantTurnId === interrupting.turnId) &&
+    (!activeAssistantTurnId || activeAssistantTurnId === interrupting.turnId)
+  ) {
+    return interrupting.cid;
+  }
+  if (isFinalizing && !activeAssistantTurnId) {
+    return headItem.$cid;
+  }
+  return null;
+}
+
+/**
  * The queued row's primary action. Idle sends now, native steering steers the
  * running turn, and the fallback interrupts that turn and sends instead.
  * Callers pass `nativeSteerAvailable` already gated by `isSessionActive` so

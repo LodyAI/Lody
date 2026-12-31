@@ -423,6 +423,7 @@ export type MachineAcpAuthenticationFormField =
       type: 'text';
       label: string;
       description?: string;
+      placeholder?: string;
       required: boolean;
       defaultValue?: string;
     }
@@ -431,6 +432,7 @@ export type MachineAcpAuthenticationFormField =
       type: 'secret';
       label: string;
       description?: string;
+      placeholder?: string;
       required: boolean;
     }
   | {
@@ -1110,8 +1112,12 @@ export type SessionBotTriggersResponse = {
   remoteBotName?: string;
   remoteBotId?: string;
   connectors?: import('./bot-triggers').BotConnectorStatusSummary;
+  /** Daemon-published manifests of installed connector plugins (including channel UI schemas). */
+  pluginManifests?: import('./bot-connectors').ConnectorPluginManifest[];
   /** Local SQLite poll timestamps keyed by triggerId, returned on demand without writing heartbeats to Workspace Flock. */
   lastCheckAtByTriggerId?: Record<string, number>;
+  /** Authoritative snapshot of triggers owned by the local daemon for this Bot. */
+  triggers?: import('./bot-triggers').BotTriggerDoc[];
   /** Non-sensitive snapshot of connections owned by the local daemon for this Bot. */
   connections?: import('./bot-connectors').BotConnectionDoc[];
   /** Live local runtime state for each persistent Connection (e.g. Feishu WebSocket state). */
@@ -1364,6 +1370,8 @@ export type LocalProjectControlRequest =
       type: 'local-project/add';
       machineId: MachineId;
       rootPath: string;
+      /** Omitted: a registered project keeps its name, a new one takes its folder's. */
+      name?: string;
       workspace?: string;
       allWorkspaces?: boolean;
     }
@@ -1399,6 +1407,13 @@ export type LocalProjectControlRequest =
       machineId: MachineId;
       workspaceId: WorkspaceId;
       localProjectId: LocalProjectId;
+    }
+  | {
+      type: 'local-project/rename';
+      machineId: MachineId;
+      workspaceId: WorkspaceId;
+      localProjectId: LocalProjectId;
+      name: string;
     }
   | {
       type: 'local-project/removal-preflight';
@@ -1621,6 +1636,15 @@ export type LocalProjectControlResponse =
   | LocalProjectControlOkResponse<'local-project/create-directory', { path: string }>
   | LocalProjectControlOkResponse<
       'local-project/delete',
+      {
+        localProjectId: LocalProjectId;
+        name: string;
+        rootPath: string;
+        workspaceIds: WorkspaceId[];
+      }
+    >
+  | LocalProjectControlOkResponse<
+      'local-project/rename',
       {
         localProjectId: LocalProjectId;
         name: string;

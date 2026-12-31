@@ -1,5 +1,5 @@
 import type { ConnectorPluginId } from '@lody/shared';
-import { CalendarClock } from 'lucide-react';
+import { CalendarClock, Plug } from 'lucide-react';
 
 export function ConnectorBrandLogo({
   pluginId,
@@ -70,6 +70,15 @@ export function ConnectorBrandLogo({
           />
         </svg>
       );
+    case 'discord':
+      return (
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path
+            d="M19.27 5.33A18.2 18.2 0 0 0 14.8 3.9a12.3 12.3 0 0 0-.56 1.15 16.8 16.8 0 0 0-4.48 0A12.3 12.3 0 0 0 9.2 3.9a18.3 18.3 0 0 0-4.47 1.43C1.9 9.57 1.13 13.7 1.52 17.77a18.4 18.4 0 0 0 5.5 2.79 13.5 13.5 0 0 0 1.18-1.92 11.9 11.9 0 0 1-1.85-.89c.16-.11.31-.23.46-.36a12.9 12.9 0 0 0 10.38 0c.15.13.3.25.46.36-.59.35-1.21.65-1.85.89.34.67.74 1.31 1.18 1.92a18.4 18.4 0 0 0 5.5-2.79c.46-4.72-.78-8.82-3.21-12.44ZM8.68 15.27c-1.08 0-1.97-.99-1.97-2.2 0-1.22.87-2.21 1.97-2.21 1.1 0 1.98 1 1.97 2.21 0 1.21-.87 2.2-1.97 2.2Zm6.64 0c-1.08 0-1.97-.99-1.97-2.2 0-1.22.87-2.21 1.97-2.21 1.1 0 1.98 1 1.97 2.21 0 1.21-.87 2.2-1.97 2.2Z"
+            fill="#5865F2"
+          />
+        </svg>
+      );
     case 'webhook':
       return (
         <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -84,5 +93,7 @@ export function ConnectorBrandLogo({
           />
         </svg>
       );
+    default:
+      return <Plug size={size} />;
   }
 }

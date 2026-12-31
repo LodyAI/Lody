@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { hx } from './harness.tokens.stylex';
 
 const hxBreathe = stylex.keyframes({
@@ -29,12 +30,12 @@ export const parts = stylex.create({
     display: 'flex',
     alignItems: 'flex-start',
     gap: '7px',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: hx.faint,
   },
   footnoteGlyph: { flex: 'none', marginTop: '2px' },
 
-  error: { marginTop: '6px', fontSize: '12px', color: hx.err },
+  error: { marginTop: '6px', fontSize: text.footnoteSize, color: hx.err },
 
   /** A group of records: one card, a line between each pair of rows. */
   list: {
@@ -58,56 +59,50 @@ export const parts = stylex.create({
   },
   row: {
     display: 'flex',
-    flexDirection: {
-      default: 'row',
-      '@media (max-width: 600px)': 'column',
-    },
-    alignItems: {
-      default: 'center',
-      '@media (max-width: 600px)': 'stretch',
-    },
+    flexWrap: 'wrap',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    gap: {
-      default: '20px',
-      '@media (max-width: 600px)': '10px',
-    },
+    columnGap: '20px',
+    rowGap: '10px',
     padding: {
       default: '13px 16px',
       '@media (max-width: 600px)': '12px 14px',
     },
     minHeight: '58px',
   },
-  rowTitle: { display: 'flex', alignItems: 'center', gap: '7px', fontWeight: 540, color: hx.ink },
+  rowText: {
+    minWidth: 'min(10rem, 100%)',
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '10rem',
+  },
+  rowTitle: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: '7px',
+    fontWeight: 540,
+    color: hx.ink,
+  },
   rowTitleGlyph: { color: hx.muted },
-  rowHint: { marginTop: '2px', fontSize: '12px', lineHeight: 1.45, color: hx.muted },
+  rowHint: { marginTop: '2px', fontSize: text.footnoteSize, lineHeight: 1.45, color: hx.muted },
   rowControl: {
     flex: 'none',
     display: 'inline-flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    flexWrap: {
-      default: 'nowrap',
-      '@media (max-width: 600px)': 'wrap',
-    },
-    width: {
-      default: 'auto',
-      '@media (max-width: 600px)': '100%',
-    },
     gap: '8px',
+    marginInlineStart: 'auto',
+    maxWidth: '100%',
   },
 
   /** A provider: its mark, what it is and how it is reached, then its one action. */
   prov: {
-    display: 'grid',
-    gridTemplateColumns: {
-      default: 'auto 1fr auto',
-      '@media (max-width: 600px)': 'auto 1fr',
-    },
+    display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     columnGap: '12px',
-    rowGap: {
-      default: '0px',
-      '@media (max-width: 600px)': '10px',
-    },
+    rowGap: '8px',
     padding: '12px 14px',
     minHeight: '58px',
     backgroundColor: {
@@ -123,42 +118,67 @@ export const parts = stylex.create({
   provConnected: {
     backgroundImage: `linear-gradient(90deg, color-mix(in oklab, ${hx.ok} 8%, transparent), transparent 42%)`,
   },
-  provText: { minWidth: 0 },
+  provLead: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: '12px',
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '11rem',
+    minWidth: 'min(11rem, 100%)',
+  },
+  provText: { minWidth: 0, flex: 1 },
   provName: {
     display: 'flex',
-    alignItems: 'center',
     flexWrap: 'wrap',
-    gap: '8px',
+    alignItems: 'center',
+    columnGap: '8px',
+    rowGap: '4px',
+    minWidth: 0,
     fontWeight: 560,
     color: hx.ink,
   },
-  provSub: {
-    fontSize: '12px',
-    color: hx.muted,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
+  provTitleText: {
+    minWidth: 0,
+    overflowWrap: 'anywhere',
+    wordBreak: 'break-word',
   },
-  provMeta: { fontSize: '11.5px', color: hx.faint },
+  provSpinner: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    flexShrink: 0,
+    color: hx.muted,
+  },
+  provSub: {
+    fontSize: text.footnoteSize,
+    lineHeight: 1.4,
+    color: hx.muted,
+    display: '-webkit-box',
+    WebkitBoxOrient: 'vertical',
+    WebkitLineClamp: 2,
+    overflow: 'hidden',
+    overflowWrap: 'anywhere',
+  },
+  provMeta: { fontSize: text.captionSize, color: hx.faint },
   provActions: {
     display: 'flex',
-    alignItems: 'center',
     flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
     gap: '6px',
-    gridColumn: {
-      default: 'auto',
-      '@media (max-width: 600px)': '1 / -1',
-    },
-    justifyContent: {
-      default: 'flex-start',
-      '@media (max-width: 600px)': 'flex-end',
-    },
+    marginInlineStart: 'auto',
   },
+  /**
+   * A select sitting in `provActions` beside another action. The field well
+   * fills its column (`width: 100%`) for stacked forms, which here would take
+   * the whole action cluster and wrap the button after it onto a second line.
+   */
+  provSelect: { width: 'auto' },
   provWait: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: '8px',
-    fontSize: '12.5px',
+    fontSize: text.footnoteSize,
     color: hx.muted,
   },
   provKey: { gridColumn: '2 / -1', overflow: 'hidden' },
@@ -169,7 +189,7 @@ export const parts = stylex.create({
     padding: '22px 20px',
     borderRadius: '12px',
     textAlign: 'center',
-    fontSize: '12.5px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.5,
     color: hx.muted,
     backgroundColor: hx.sunken,
@@ -188,7 +208,7 @@ export const parts = stylex.create({
     gap: '12px',
     padding: '10px 12px 10px 13px',
     borderRadius: '11px',
-    fontSize: '12.5px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.45,
     color: hx.muted,
     backgroundColor: hx.sunken,
@@ -226,6 +246,22 @@ export const parts = stylex.create({
   },
   noticeBody: { minWidth: 0, flex: 1 },
   noticeTitle: { display: 'block', fontWeight: 560, color: hx.ink, marginBottom: '1px' },
+  noticeDetail: {
+    display: 'block',
+    marginTop: '4px',
+    fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
+    fontSize: text.captionSize,
+    lineHeight: 1.4,
+    color: hx.muted,
+    overflowWrap: 'anywhere',
+    wordBreak: 'break-word',
+  },
+  noticeSticky: {
+    position: 'sticky',
+    top: '0px',
+    zIndex: 3,
+    boxShadow: `${hx.float}, inset 0 0 0 1px color-mix(in oklab, ${hx.err} 28%, ${hx.lineSoft})`,
+  },
   noticeAction: { flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: '6px' },
 
   /** Calm architectural loading placeholders preserving exact row geometry. */
@@ -235,7 +271,7 @@ export const parts = stylex.create({
     alignItems: 'center',
     gap: '7px',
     paddingInline: '2px',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: hx.muted,
   },
   skeletonRow: {
@@ -284,7 +320,7 @@ export const parts = stylex.create({
     height: '19px',
     padding: '0 7px',
     borderRadius: '999px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 500,
     color: hx.muted,
     backgroundColor: hx.sunken,
@@ -321,7 +357,10 @@ export const parts = stylex.create({
   dotLive: {
     backgroundColor: hx.ok,
     boxShadow: `0 0 0 3px ${hx.okSoft}`,
-    animationName: hxBreathe,
+    animationName: {
+      default: hxBreathe,
+      '@media (prefers-reduced-motion: reduce)': 'none',
+    },
     animationDuration: '2s',
     animationIterationCount: 'infinite',
     animationTimingFunction: 'ease-in-out',
@@ -377,8 +416,10 @@ export const parts = stylex.create({
     transitionDuration: '0.15s',
     whiteSpace: 'nowrap',
     WebkitTapHighlightColor: 'transparent',
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${hx.accent}` },
   },
-  segItemSm: { height: '24px', padding: '0 9px', fontSize: '12px' },
+  segItemSm: { height: '24px', padding: '0 9px', fontSize: text.footnoteSize },
   segItemActive: { color: hx.ink },
   segDisabled: { opacity: 0.5 },
   segLabel: { position: 'relative', display: 'inline-flex', alignItems: 'center', gap: '5px' },
@@ -393,7 +434,7 @@ export const parts = stylex.create({
   },
   popLabel: {
     padding: '7px 9px 5px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 500,
     letterSpacing: '0.01em',
     color: hx.faint,
@@ -410,7 +451,13 @@ export const parts = stylex.create({
     color: hx.text,
     transitionProperty: 'background',
     transitionDuration: '0.12s',
-    ':hover': { backgroundColor: hx.hover },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${hx.accent}` },
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': hx.hover,
+      ':focus-visible': hx.hover,
+    },
   },
   popItemDevice: { minHeight: '42px' },
   popGlyph: {
@@ -427,7 +474,7 @@ export const parts = stylex.create({
   },
   popTwo: { display: 'grid', minWidth: 0, flex: 1 },
   popTwoName: { fontWeight: 520, color: hx.ink },
-  popTwoMeta: { fontSize: '11.5px', color: hx.muted },
+  popTwoMeta: { fontSize: text.captionSize, color: hx.muted },
   popCheck: { width: '14px', flexShrink: 0, color: hx.ink },
   popPlus: {
     width: '28px',
@@ -480,6 +527,8 @@ export const parts = stylex.create({
     color: hx.muted,
     transitionProperty: 'background, color',
     transitionDuration: '0.15s',
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${hx.accent}` },
     ':hover': { color: hx.ink, backgroundColor: hx.hover },
   },
 
@@ -488,8 +537,9 @@ export const parts = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: '5px',
+    borderRadius: '4px',
     color: hx.muted,
-    fontSize: '12.5px',
+    fontSize: text.subheadlineSize,
     fontWeight: 500,
     textDecoration: 'underline',
     textDecorationColor: hx.line,
@@ -497,6 +547,8 @@ export const parts = stylex.create({
     cursor: 'pointer',
     transitionProperty: 'color, text-decoration-color',
     transitionDuration: '0.15s',
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${hx.accent}` },
     ':hover': { color: hx.ink, textDecorationColor: 'currentColor' },
   },
   linkDanger: { ':hover': { color: hx.err } },
@@ -509,19 +561,21 @@ export const parts = stylex.create({
     borderWidth: 0,
     borderRadius: '8px',
     fontFamily: 'inherit',
-    fontSize: 'inherit',
+    fontSize: { default: 'inherit', '@media (max-width: 639px)': text.headlineSize },
     color: hx.ink,
     backgroundColor: hx.panel,
-    boxShadow: `inset 0 1px 2px rgb(0 0 0 / 0.04), 0 0 0 1px ${hx.line}`,
-    outline: 'none',
+    boxShadow: {
+      default: `inset 0 1px 2px rgb(0 0 0 / 0.04), 0 0 0 1px ${hx.line}`,
+      ':focus-visible': `0 0 0 1px ${hx.accent}, 0 0 0 4px ${hx.accentSoft}`,
+    },
+    outline: { default: 'none', ':focus-visible': '2px solid transparent' },
     transitionProperty: 'box-shadow',
     transitionDuration: '0.15s',
     '::placeholder': { color: hx.faint },
-    ':focus': { boxShadow: `0 0 0 1px ${hx.accent}, 0 0 0 4px ${hx.accentSoft}` },
   },
   inputMono: {
     fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
-    fontSize: '12.5px',
+    fontSize: text.subheadlineSize,
   },
 
   /** The harness's own prose scale, at the surface's 13px base. */

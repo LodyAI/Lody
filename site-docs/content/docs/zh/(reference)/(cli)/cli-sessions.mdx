@@ -24,15 +24,19 @@ description: 查阅 lody session、project、machine（含 restore-id）、githu
 | `lody session rename` | 重命名会话（配合 `LODY_SESSION_ID` 建议用 `--title`） | 否 |
 | `lody session archive` | 归档会话（从活跃列表移出） | 否 |
 | `lody session restore` | 恢复已归档会话 | 否 |
-| `lody session delete` | 彻底删除已归档会话并排队清理 Worktree | 否 |
+| `lody session delete` | 彻底删除已归档会话（仅所有者/管理员可用，Agent 会话内禁止）并排队清理 Worktree | 否 |
 | `lody session inbox deliver` | 将外部宿主机事件作为排队输入投递到会话收件箱 | 是 |
 
 ### 创建会话、续聊与附件
 
 ```bash
-# 在已关联的 GitHub 仓库上新建会话
+# 在已关联的 GitHub 仓库上新建会话（从仓库默认分支切出并自动新建 session/<id>）
 lody session create --workspace my-team --agent-config codex \
-  --repo owner/repo --branch main "修复 OAuth 刷新失败测试"
+  --repo owner/repo "修复 OAuth 刷新失败测试"
+
+# 基于 origin 上已存在的分支，切出指定名称的新分支
+lody session create --workspace my-team --agent-config codex \
+  --repo owner/repo --branch release/1.2 --new-branch fix/oauth-refresh "修复 OAuth 刷新失败测试"
 
 # 使用 Agent 角色在本地项目开启独立 Worktree 并附带日志文件
 lody session create --workspace my-team --agent-role reviewer \
@@ -47,7 +51,9 @@ lody session cancel <sessionId>
 `create` / `chat` 常用参数：
 
 - `--agent-config <idOrName>` 或 `--agent-role <idOrName>`（使用 Role 时，Role 绑定的机器、Provider 与运行配置优先生效）。
-- `--repo <owner/repo>` 与 `--local-project <id|name|path>` 互斥；本地 Git 项目可加 `--worktree` 创建隔离工作树，用 `--branch <name>` 指定起始分支。
+- `--repo <owner/repo>`、`--gitlab-repo <group/repo>` 与 `--local-project <id|name|path>` 互斥。`--repo` 与 `--gitlab-repo` 始终使用隔离 Worktree；`--worktree` 仅用于 `--local-project`。
+- `--branch <name>` 指定**已存在**的 base 分支（创建会话前会校验分支是否存在；省略时使用默认/当前分支并自动新建 `session/<id>`）。如需指定新分支名称，请使用 `--new-branch <name>`（可与 `--branch <base>` 搭配）。
+- `create` 专属：`--standalone`。Agent 在会话内执行该命令时，创建独立的顶层会话，而不是当前会话的子会话。
 - `--mode <id>`、`--model <id>`、`--mcp-server-ids <json>`（传 `[]` 禁用全部）、可重复 `--env KEY=VALUE`。
 - 提示词支持位置参数、`--prompt`、`--prompt-file <path|->` 或标准输入。
 - 可重复 `--attach <path>`：在发送前从本机读取附件（最多 **8 个非空文件**，单个上限 **100 MiB**；未超图片大小限制的支持格式按视觉图片输入）。
@@ -99,11 +105,14 @@ echo '{"text":"CI build #412 failed on linux-x64"}' | \
 | --- | --- |
 | `lody project add [path]` | 在本机注册本地项目目录 |
 | `lody project list` | 默认通过本机 Daemon 列出本地项目；传 `--workspace` / `--catalog` 可查云端目录 |
+| `lody project rename <project> <name>` | 修改项目在 Lody 中显示的名称，可用 ID、名称或路径指定 |
 | `lody project delete` | 删除已注册的本地项目 |
 | `lody project worktree` | 查看、设置或清除 Worktree 脚本 |
 
 ```bash
 lody project add .
+lody project add ./api --name "Billing API"
+lody project rename ./api "Payments API"
 lody project list
 lody project list --workspace my-team --kind local --machine build-box --json
 lody project list --workspace my-team --kind github --all-pages --json

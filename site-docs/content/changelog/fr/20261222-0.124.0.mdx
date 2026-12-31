@@ -1,0 +1,32 @@
+---
+title: '20261222-0.124.0'
+version: 0.124.0
+date: 2026-12-22
+description: Ajoute une page unifiée de Commentaires dans Paramètres, des sections de session unifiées entre vues, des paramètres mobiles natifs alignés sur le desktop et des mises à jour en temps réel lors de l'adhésion à un espace de travail, une large localisation de l'interface et des erreurs, un archivage groupé et un rendu des réponses longues plus rapides, ainsi que des correctifs de stabilité Codex/InstaBox/CLI.
+---
+
+Version 0.124.0
+
+### ✨ Nouveautés
+
+- **Page unifiée de Commentaires dans Paramètres** : Envoyez des retours produit directement depuis Paramètres avec un backend unifié (remplaçant le portail autonome `feedback.lody.ai`).
+- **Sections de session unifiées** : Regroupement unifié des sessions entre vues tout en gardant les conversations enfants visibles, et affichage des conversations de dépôt sous les machines même sans dossiers configurés.
+- **Mises à niveau mobiles (iOS et Android)** :
+  - Alignement des Paramètres mobiles natifs et des Fournisseurs d'agents sur le desktop.
+  - Allègement de la barre supérieure d'accueil mobile et resserrement de la disposition des pastilles d'état.
+  - Adoption des mises à jour en temps réel lors de l'adhésion à un espace de travail sur iOS et Android.
+- **Localisation complète** : Localisation des textes d'interface restants, des messages d'erreur et d'état, des textes du processus principal desktop, des valeurs par défaut des primitives d'interface et des libellés de configuration d'exécution d'agent avec une terminologie unifiée ; alignement des Conditions d'utilisation et de la Politique de confidentialité en huit langues.
+
+### 🛠️ Améliorations
+
+- **Archivage plus rapide et réponses longues plus fluides** : Découpage par lots et accélération de l'archivage groupé des conversations, et maintien de la fluidité des longues réponses d'assistant lors de la lecture de l'historique de conversation.
+- **Harnais d'agent intégrés et diagnostics CLI** : Mise à niveau des harnais d'agent intégrés et mise à jour de `install.sh` pour détecter les bibliothèques partagées Linux manquantes avec des commandes d'installation prêtes à copier-coller.
+- **Finitions de la barre latérale et de l'éditeur** : Affichage de l'icône GitLab au lieu d'un avatar GitHub pour les projets GitLab dans la barre latérale, maintien des raccourcis Control numérotés proprement à l'intérieur des lignes de la barre latérale et possibilité de supprimer un message en file d'attente pendant son édition.
+
+### 🐛 Correctifs
+
+- Correction d'un plantage TextKit 2 des Outils d'écriture sur iOS.
+- Correction de la perte des mentions d'Agent Role lors de l'insertion d'un Prompt depuis le Slash Hub, et arrêt des invites demandant aux agents de finaliser des sous-conversations déjà terminées.
+- Correction de la vérification des points de terminaison API personnalisés Codex pour s'aligner sur le format de transfert Codex Responses, reconstruction de l'interface des paramètres InstaBox pour éviter les expirations de délai de provisionnement et prévention du remplacement d'une entrée de capacité utilisable par un catalogue ACP vide.
+- Correction de la fuite des badges non lus d'onglets enfants sur l'onglet principal de l'espace de travail, attribution d'un classement en haut de Focus pour les sessions autonomes, maintien de la reprise de session sans blocage par la préparation du dépôt et maintien de la synchronisation du serveur HTTP MCP et du moteur du démon lors des plantages et redémarrages.
+- Correction de la réaction de la livraison automatique à l'état local de l'espace de travail, conservation du contenu de fichier prêt Code Collab lors des ré-appairages transitoires et activation des hôtes de plugins IPC locaux dans les espaces de travail cloud.

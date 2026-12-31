@@ -13,7 +13,8 @@ Lody 的 **iOS** 與 **Android** 用戶端現已全面升級為 **100% 原生應
 <Tab value="iOS">
 
 - **安裝方式：** [在 App Store 下載](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528)（支援 iPhone 與 iPad），或加入 [TestFlight](https://testflight.apple.com/join/unptfXM3) 搶先體驗新版本。
-- **即時動態與動態島：** 在鎖定畫面與動態島即時展示 Agent 執行狀態，遇到權限請求時可直接從通知核准或拒絕，無需反覆開啟 App。
+- **即時動態與動態島：** 在鎖定畫面與動態島即時追蹤多個平行執行的 Agent 任務；點擊通知即可跳轉進 Lody，檢視完整指令與 Diff 後再確認。
+- 在主畫面的**小工具**列表中搜尋 Lody，選擇小型或中型的**對話進度**、**Token 用量**或**訂閱額度**。點一下小工具即可開啟 Lody，更新目前一般工作區的資料。資料超過 15 分鐘未更新就會隱藏。
 - **系統分享延伸功能與 Universal Links：** 從任意 iOS App 直接把文字、連結、截圖或檔案分享進 Lody（離線時也會暫存本機收件匣）；輕點 `https://lody.ai/<工作區>/sessions/<id>` 連結可直達對應工作階段與分頁。
 - **原生 iOS / iPadOS 體驗：** Liquid Glass 液態玻璃導覽、iPad 自適應版面、歸檔清單雙指滑動多選、**朗讀回覆**（**設定 → 偏好設定 → 朗讀語言**），以及 **設定 → 偏好設定** 自訂應用程式圖示。
 
@@ -38,12 +39,14 @@ Lody 的 **iOS** 與 **Android** 用戶端現已全面升級為 **100% 原生應
 - **排隊訊息管理面板：** Agent 仍在執行時可提前將後續指令排入佇列，在輸入框上方的折疊佇列面板中支援**立即介入（Steer / Send now）**、回到主輸入框**就地編輯**、調整順序或刪除。
 - **核准權限與回答提問：** 隨時透過原生彈窗回應指令審批與 Agent 提問，不讓背景任務乾等。
 
+在 macOS、Windows 與 Linux 上平行執行多條 Git 分支，並透過 iOS 或 Android 解除阻塞？請參閱[支援手機控制的 Conductor 替代方案：用 Git Worktree 平行執行 Coding Agent](/zh-hant/blog/guides/mobile-conductor-alternative/)。
+
 ### 審閱程式碼、媒體、PR 與自動化
 
 - **Diff 審閱、行評論與瀏覽專案檔案：** 檢視逐輪 [Diff](/zh-hant/docs/diff-viewer) 並新增行評論，或在 **專案 → 檔案（Projects → Files）** 中直接瀏覽目錄樹並預覽原始碼文字，無需先開工作階段。
-- **原生 GenUI 互動卡片：** 在對話中直接以原生 iOS / Android 控制項操作 [GenUI](/zh-hant/docs/genui) 測算器、圖表、流程圖與動作按鈕。
+- **原生 GenUI 互動卡片（完整支援全部 69 種元件）：** 在 iOS 與 Android 原生介面中直接操作全部 69 種 [GenUI](/zh-hant/docs/genui/) 元件——包括流程圖、表格、程式碼對比、時間軸、測算器、圖表與動作按鈕。
 - **圖片疊卡、原生影片播放與對話生成長圖：** 左右滑動瀏覽 Agent 傳送的圖片疊卡、全螢幕雙指縮放並複製/儲存/分享原圖；點擊本機影片卡片以系統原生播放器播放；支援大檔分塊下載，並可在對話選單中選取輪次匯出**對話分享圖片（Share as image）** PNG 卡片。
-- **PR、遠端預覽與 Automations：** 檢視關聯的 GitHub / GitLab PR（含 **Merge Queue `Queued`** 狀態、合併、Ready for review、評論與解除關聯），在 App 內直接開啟 Quick Tunnel 遠端[即時預覽](/zh-hant/docs/preview)，並檢視或恢復對話內的[自動交付與 Automation 等待](/zh-hant/docs/automations)。
+- **原生 Pull Requests 總覽、遠端預覽與 Automations：** 在原生的 Pull Requests 總覽中跨儲存庫瀏覽未關閉的 PR 與 MR，檢視關聯的 GitHub / GitLab PR（含 **Merge Queue `Queued`** 狀態、合併、Ready for review、評論與解除關聯），在 App 內直接開啟 Quick Tunnel 遠端[即時預覽](/zh-hant/docs/preview/)，並檢視或恢復對話內的[自動交付與 Automation 等待](/zh-hant/docs/automations/)。
 
 ### 管理 Today、排程任務與工作區設定
 
@@ -53,7 +56,9 @@ Lody 的 **iOS** 與 **Android** 用戶端現已全面升級為 **100% 原生應
 
 ## 推播通知
 
-前往 **設定 → 偏好設定 → 通知** 開啟推播，及時掌握任務完成與權限待核准。完整通知策略見[通知設定](/zh-hant/docs/notification)。
+前往 **設定 → 偏好設定 → 通知** 開啟推播，及時掌握任務完成與權限待核准。完整通知策略見[通知設定](/zh-hant/docs/notification/)。
+
+想比較 Lody 與 Claude Code `/rc`、ChatGPT 桌面版配對、Tailscale 上的 SSH + `tmux` 以及 Happy？請閱讀[用手機遠端控制 Claude Code 與 Codex](/zh-hant/blog/guides/remote-control-claude-code-codex-from-phone/)。
 
 <NotificationPreview locale="zh-hant" variant="mobile" />
 
@@ -81,5 +86,11 @@ Lody 的 **iOS** 與 **Android** 用戶端現已全面升級為 **100% 原生應
   </Card>
   <Card href="/zh-hant/docs/machines" title="機器與連線">
     了解桌面端、遠端伺服器與團隊共享機器如何在背景執行行動端任務。
+  </Card>
+  <Card href="/zh-hant/blog/guides/remote-control-claude-code-codex-from-phone/" title="用手機遠端控制 Claude Code 與 Codex">
+    比較官方遠端應用、SSH + tmux、Happy 與 Lody，掌握行動端審查 Diff 與核准流程。
+  </Card>
+  <Card href="/zh-hant/blog/guides/mobile-conductor-alternative/" title="支援手機控制的 Conductor 替代方案：平行 Git Worktree">
+    比較 macOS、Windows、Linux 與 iOS/Android 上的平行 Git worktree 協作工作區。
   </Card>
 </Cards>

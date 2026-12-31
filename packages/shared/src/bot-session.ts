@@ -1,12 +1,13 @@
 import { getBuiltinAgentByAgentType, type AcpCapabilityCacheEntry } from './ai';
 import { normalizeBoundedText, normalizeNonNegativeTimestamp } from './bot-normalize';
-import type { BotId } from './ids';
+import type { AgentConfigId, BotId, MachineId } from './ids';
 import { machineSupportsBotSessions } from './machine-protocol-capabilities';
 import type {
   AgentConfigMeta,
   SessionBotContextKind,
   SessionBotMarker,
   SessionMeta,
+  SessionToCreate,
 } from './schema';
 const BOT_PENDING_DECISION_TITLE_MAX_CHARS = 80;
 
@@ -88,6 +89,15 @@ export const isBotBackgroundContextSession = (
   meta: Pick<SessionMeta, 'bot'> | null | undefined
 ): boolean => isBotSession(meta) && readSessionBotContextKind(meta) !== 'chat';
 
+/** A Bot card renders separately. A bubble needs text or an attachment, even in raw history. */
+export function hasBotBubbleBody(message: Record<string, unknown>): boolean {
+  return (
+    (typeof message.body === 'string' && message.body.trim().length > 0) ||
+    (Array.isArray(message.images) && message.images.length > 0) ||
+    (Array.isArray(message.files) && message.files.length > 0)
+  );
+}
+
 /** Extracts the owning `BotId` from a session's Bot marker, if linked to a Bot. */
 export const readSessionBotId = (
   meta: Pick<SessionMeta, 'bot'> | null | undefined
@@ -113,7 +123,8 @@ export const readSessionPendingDecision = (
 
 /** Agent ID / type prefixes minted by the unpackaged desktop E2E bridge (`seedCustomAgent`). */
 export const E2E_SCRIPTED_BOT_AGENT_ID_PREFIX = 'e2e-' as const;
-export const E2E_SCRIPTED_BOT_AGENT_TYPE_PREFIX = `custom-${E2E_SCRIPTED_BOT_AGENT_ID_PREFIX}` as const;
+export const E2E_SCRIPTED_BOT_AGENT_TYPE_PREFIX =
+  `custom-${E2E_SCRIPTED_BOT_AGENT_ID_PREFIX}` as const;
 
 /**
  * Builtin Agent provider supported as Bot hosts (`builtin:sorbet` / Lody Agent).
@@ -132,6 +143,66 @@ export const isSupportedBotAgentConfig = (
     config?.cliType === 'custom' &&
     typeof config.agentType === 'string' &&
     config.agentType.startsWith(E2E_SCRIPTED_BOT_AGENT_TYPE_PREFIX));
+
+/**
+ * Resolves the authoritative Bot agent configuration on `machineId` in a single pass.
+ *
+ * When a bound `agentConfigId` exists on that machine but is no longer supported
+ * (for example a retired non-Sorbet config), it is explicitly dropped instead of
+ * carried forward via `fallbackAgentConfigId`.
+ */
+export function selectBotAgentConfig(
+  configs: readonly AgentConfigMeta[],
+  target: {
+    readonly machineId?: MachineId | null;
+    readonly agentConfigId?: AgentConfigId | null;
+  },
+  options?: { readonly allowE2eScripted?: boolean }
+): {
+  readonly agentConfig: AgentConfigMeta | undefined;
+  readonly fallbackAgentConfigId: AgentConfigId | undefined;
+} {
+  const onMachine = target.machineId
+    ? configs.filter((cfg) => cfg.machineId === target.machineId)
+    : configs;
+  let rejectedBoundId = false;
+  if (target.agentConfigId) {
+    const exact = onMachine.find((cfg) => cfg.id === target.agentConfigId);
+    if (exact) {
+      if (isSupportedBotAgentConfig(exact, options)) {
+        return { agentConfig: exact, fallbackAgentConfigId: exact.id };
+      }
+      rejectedBoundId = true;
+    }
+  }
+  const fallbackSorbet = onMachine.find((cfg) => isSupportedBotAgentConfig(cfg));
+  if (fallbackSorbet) {
+    return { agentConfig: fallbackSorbet, fallbackAgentConfigId: fallbackSorbet.id };
+  }
+  return {
+    agentConfig: undefined,
+    fallbackAgentConfigId: rejectedBoundId ? undefined : (target.agentConfigId ?? undefined),
+  };
+}
+
+/** Projects a resolved Bot agent config into the shared launch/metadata fields for a Bot session. */
+export function buildBotSessionAgentFields(
+  agentConfig?: AgentConfigMeta | null,
+  fallbackAgentConfigId?: AgentConfigId
+): Pick<
+  SessionToCreate,
+  'agentConfigId' | 'cliType' | 'agentType' | 'customAcp' | 'runtimeOverrides' | 'env'
+> {
+  const agentConfigId = agentConfig?.id ?? fallbackAgentConfigId;
+  return {
+    ...(agentConfigId ? { agentConfigId } : {}),
+    cliType: agentConfig?.cliType ?? 'builtin',
+    agentType: agentConfig?.agentType ?? 'sorbet',
+    ...(agentConfig?.customAcp ? { customAcp: agentConfig.customAcp } : {}),
+    ...(agentConfig?.runtimeOverrides ? { runtimeOverrides: agentConfig.runtimeOverrides } : {}),
+    ...(agentConfig?.env ? { env: agentConfig.env } : {}),
+  };
+}
 
 /** Human-readable provider label for a Bot-capable builtin agent configuration. */
 export const getBotAgentProviderLabel = (

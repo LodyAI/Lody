@@ -43,7 +43,7 @@ async function createDirectorySymlink(targetPath: string, linkPath: string): Pro
 }
 
 describe('LocalProjectControlService file browsing security', () => {
-  it('scans just the two Codex entries for the requested Magpie gateway', async () => {
+  it('lists native Codex skills and keeps the requested Magpie gateway scoped', async () => {
     const homePath = await createTempProject();
     vi.stubEnv('LODY_DATA_DIR', join(homePath, '.lody-test'));
     const service = new LocalProjectControlService(createLogger());
@@ -55,19 +55,31 @@ describe('LocalProjectControlService file browsing security', () => {
         await writeFile(join(dir, 'SKILL.md'), `---\nname: ${name}\n---\nSynthetic.`);
       }
       const normal = await service.listGlobalSkills({ homePath });
-      expect(normal.groups).toEqual([]);
+      expect(
+        normal.groups.map(({ scope, dir, skills }) => ({
+          scope,
+          dir,
+          names: skills.map(({ name }) => name),
+        }))
+      ).toEqual([
+        {
+          scope: 'global',
+          dir: '~/.codex/skills',
+          names: ['magpie-setup', 'magpie-skills', 'personal'],
+        },
+      ]);
       const scoped = await service.listGlobalSkills({
         homePath,
         magpieGatewayUrl: gateway,
         knownFingerprint: normal.contentFingerprint,
       });
-      expect(
-        scoped.groups.flatMap((group) => group.skills.map((skill) => skill.absolutePath))
-      ).toEqual(
-        ['magpie-setup', 'magpie-skills'].map((name) =>
-          join(homePath, '.codex/skills', name, 'SKILL.md')
-        )
-      );
+      const paths = (result: typeof scoped) =>
+        result.groups.flatMap((group) => group.skills.map((skill) => skill.absolutePath));
+      const personal = join(homePath, '.codex/skills/personal/SKILL.md');
+      const setup = join(homePath, '.codex/skills/magpie-setup/SKILL.md');
+      const router = join(homePath, '.codex/skills/magpie-skills/SKILL.md');
+      expect(paths(scoped)).toEqual([personal, setup, router]);
+
       const profile = magpieProfileDirectory(
         join(getLodyDataDir(undefined, homePath), 'magpie'),
         gateway,
@@ -81,7 +93,15 @@ describe('LocalProjectControlService file browsing security', () => {
         magpieGatewayUrl: gateway,
         knownFingerprint: scoped.contentFingerprint,
       });
-      expect(changed.groups[0]?.skills[0]?.absolutePath).toBe(join(local, 'SKILL.md'));
+      expect(paths(changed)).toEqual([personal, join(local, 'SKILL.md'), router]);
+
+      await writeFile(setup, 'Edited native setup.');
+      const cached = await service.listGlobalSkills({
+        homePath,
+        magpieGatewayUrl: gateway,
+        knownFingerprint: changed.contentFingerprint,
+      });
+      expect(cached.unchanged).toBe(true);
     } finally {
       vi.unstubAllEnvs();
       await rm(homePath, { recursive: true, force: true });
@@ -541,12 +561,25 @@ name: imagegen
 `
       );
 
+      await mkdir(join(homePath, '.codex', 'skills', 'personal'), { recursive: true });
+      await writeFile(
+        join(homePath, '.codex', 'skills', 'personal', 'SKILL.md'),
+        '---\nname: personal\n---\n'
+      );
+
       const service = new LocalProjectControlService(createLogger());
       const result = await service.listGlobalSkills({ homePath });
 
-      expect(result.groups.map((group) => ({ scope: group.scope, dir: group.dir }))).toEqual([
-        { scope: 'global', dir: '~/.agents/skills' },
-        { scope: 'system', dir: '~/.codex/skills/.system' },
+      expect(
+        result.groups.map(({ scope, dir, skills }) => ({
+          scope,
+          dir,
+          names: skills.map(({ name }) => name),
+        }))
+      ).toEqual([
+        { scope: 'global', dir: '~/.agents/skills', names: ['pr-writer'] },
+        { scope: 'global', dir: '~/.codex/skills', names: ['personal'] },
+        { scope: 'system', dir: '~/.codex/skills/.system', names: ['imagegen'] },
       ]);
     } finally {
       await rm(homePath, { recursive: true, force: true });
@@ -684,6 +717,41 @@ Secret notes
     } finally {
       await rm(homePath, { recursive: true, force: true });
       await rm(outsidePath, { recursive: true, force: true });
+    }
+  });
+
+  it('discovers Codex-magpie skills inside LODY_DATA_DIR even when LODY_DATA_DIR is outside homePath', async () => {
+    const homePath = await createTempProject();
+    const externalDataDir = await createTempProject();
+    const gateway = 'http://127.0.0.1:3425';
+    vi.stubEnv('LODY_DATA_DIR', externalDataDir);
+    try {
+      const magpieCodexSkills = join(
+        magpieProfileDirectory(
+          join(getLodyDataDir(undefined, homePath), 'magpie'),
+          gateway,
+          'codex'
+        ),
+        'skills',
+        'magpie-skills'
+      );
+      await mkdir(magpieCodexSkills, { recursive: true });
+      await writeFile(join(magpieCodexSkills, 'SKILL.md'), '---\nname: magpie-skills\n---\n');
+
+      const service = new LocalProjectControlService(createLogger());
+      const result = await service.listGlobalSkills({
+        homePath,
+        magpieGatewayUrl: gateway,
+      });
+
+      const codexGroup = result.groups.find(
+        (group) => group.dir === '~/.codex/skills/magpie-skills'
+      );
+      expect(codexGroup?.skills.map((skill) => skill.name)).toEqual(['magpie-skills']);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(homePath, { recursive: true, force: true });
+      await rm(externalDataDir, { recursive: true, force: true });
     }
   });
 });

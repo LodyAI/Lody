@@ -7,7 +7,7 @@ pub(crate) mod mcp_simulator_runtime;
 #[path = "mcp_today_runtime.rs"]
 mod mcp_today_runtime;
 #[path = "session_edit.rs"]
-mod session_edit;
+pub(crate) mod session_edit;
 
 use crate::invocation_context::{
     resolve_active_invocation_context, resolve_session_exists_in_workspace,
@@ -94,6 +94,13 @@ impl ApplicationService for DaemonRuntime {
             "session/dispatch-turn" => rpc::session_dispatch_turn(self, caller, ws, &params),
             "session/cancel" => rpc::session_cancel(self, caller, ws, &params),
             "session/steer" => rpc::session_steer(self, caller, ws, &params),
+            "session/withdraw-input" if params.get("queueItemId").is_some() => {
+                let runner = self
+                    .loro_runner
+                    .as_ref()
+                    .ok_or_else(|| PortError::capability_unavailable("sessionInputWithdraw"))?;
+                session_edit::withdraw_user_draft(runner, caller, ws, params)
+            }
             "session/withdraw-input" => rpc::session_withdraw_input(self, caller, ws, &params),
             "session/terminate" => session_edit::session_terminate(self, caller, ws, params),
             "session/edit-and-resend" => {
@@ -560,6 +567,23 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn session_interactions(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        reply: Option<&Value>,
+    ) -> PortResult<Value> {
+        self.ensure_connected_member_plaintext_workspace(caller, workspace_id)?;
+        let runner = self.loro_runner.as_ref().ok_or_else(|| {
+            PortError::new(PortErrorKind::Unavailable, "Session runner unavailable")
+        })?;
+        self.block_on_sync(
+            "Session runner unavailable",
+            runner.session_interactions(workspace_id, &session_id.0, reply),
+        )
+    }
+
     fn session_live_status(
         &self,
         _caller: &VerifiedPrincipal,
@@ -709,7 +733,7 @@ impl ApplicationService for DaemonRuntime {
             .local_e2ee_control()
             .ok_or_else(e2ee_pairing_unavailable)?;
         let res = handler.handle_local_e2ee_pairing(payload)?;
-        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         Ok(res)
     }
 
@@ -718,7 +742,7 @@ impl ApplicationService for DaemonRuntime {
             .local_e2ee_control()
             .ok_or_else(e2ee_pairing_unavailable)?;
         let res = handler.handle_local_e2ee_reset_identity(payload)?;
-        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         Ok(res)
     }
 
@@ -727,7 +751,7 @@ impl ApplicationService for DaemonRuntime {
             .local_e2ee_control()
             .ok_or_else(e2ee_pairing_unavailable)?;
         let res = handler.pair_remote_machine_offer(offer_token, json_output)?;
-        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         Ok(res)
     }
 

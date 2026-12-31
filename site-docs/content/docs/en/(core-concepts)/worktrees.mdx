@@ -1,6 +1,6 @@
 ---
 title: Worktrees
-description: Understand how Lody uses isolated Git worktrees across GitHub, GitLab, and local Git projects — including directory layout, setup/cleanup scripts, and automatic archive cleanup rules.
+description: "Learn how Lody isolates Git worktrees across GitHub, GitLab, and local Git projects, including directory layout, setup/cleanup scripts, and archiving."
 ---
 
 # Worktrees
@@ -141,6 +141,8 @@ For local projects, Lody displays the shell native to that project's machine (Po
   </Accordion>
 </Accordions>
 
+Migrating from Conductor or setting up per-worktree ports and databases across macOS, Windows, and Linux? See [A mobile Conductor alternative for parallel Git worktrees](/blog/guides/mobile-conductor-alternative/).
+
 ## FAQ
 
 ### Does using worktrees modify my existing local repository checkout?
@@ -165,5 +167,11 @@ Cleanup runs on the owning machine once the session runtime is released and meta
   </Card>
   <Card href="/docs/local-project" title="Local Projects">
     See how local Git projects resolve local vs remote branches when creating worktrees.
+  </Card>
+  <Card href="/blog/guides/mobile-conductor-alternative/" title="Mobile Conductor Alternative for Parallel Git Worktrees">
+    Compare parallel worktree workspaces across macOS, Windows, Linux, iOS, and Android.
+  </Card>
+  <Card href="/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/" title="How to Orchestrate Any Coding Agent in Lody">
+    Coordinate multiple coding agents or parallel worktree workers from a single chat.
   </Card>
 </Cards>

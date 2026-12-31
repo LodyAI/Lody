@@ -225,7 +225,9 @@ import {
   Wrench,
 } from 'lucide-react';
 import { Spinner } from '@/ui/spinner';
+import { ScrollToLatestButton } from '../shared/scroll-to-latest-button';
 import { MarkdownRenderer } from './markdown-renderer';
+import { prepareUserMessageMarkdown } from './user-message-markdown';
 import { CarbonInProgress } from '@/components/icons/carbon-in-progress';
 import { getGoalStatusPresentation } from '@/lib/session-goal-status';
 import { detectToolCallJsonText } from '@/lib/tool-call-json-text';
@@ -351,15 +353,12 @@ import type {
   ScheduleProposalMeta,
 } from '@lody/shared';
 import type { ComposerInlineAttachmentChipDetail } from '@lody/plugin-sdk/client';
-import {
-  MessageTextWithChips,
-  type MessageInlineAttachmentChipItem,
-} from '@/components/mentions/message-text-chips';
+import type { MessageInlineAttachmentChipItem } from '@/components/mentions/message-text-chips';
 import { getMentionKindIcon, MENTION_ICON_CLASS_NAME } from '@/components/mentions/mention-chips';
 import {
   applyQuoteSourceHighlight,
-  findQuoteSourceInMessages,
-  resolveQuoteSourceFromView,
+  findQuoteSource,
+  resolveQuoteSource,
   type QuoteSourceCandidate,
   type QuoteSourceMatch,
 } from './message-quote-navigation';
@@ -367,6 +366,7 @@ import {
   QuoteSourceNavigatorProvider,
   useQuoteExpandedTarget,
   type QuoteSourceNavigationRequest,
+  type QuoteSourceNavigator,
 } from './quote-source-context';
 import { isNativeIOSAppShell } from '@/lib/native-platform';
 import { Popover, Tooltip } from '@/ui/armed-overlays';
@@ -414,6 +414,7 @@ import {
   formatSilenceCompact,
   formatTurnClockTime,
   formatWorkedDuration,
+  resolveAssistantTurnOutputDurationMs,
   resolveAssistantTurnOutputTps,
   resolveTurnLiveness,
   resolveTurnSilenceMs,
@@ -571,38 +572,6 @@ const viewStyles = stylex.create({
       },
     },
   },
-  scrollLatest: {
-    pointerEvents: 'auto',
-    borderRadius: '9999px',
-    borderWidth: 0.5,
-    borderStyle: 'solid',
-    borderColor: 'hsl(var(--border) / 1)',
-    backgroundColor: {
-      default: 'var(--color-white)',
-      '@media (hover: hover)': { default: null, ':hover': themeColors.secondary },
-    },
-    color: 'hsl(var(--foreground) / 1)',
-    boxShadow: '0 0.5px 1px 1px rgba(0, 0, 0, 0.04)',
-    transitionProperty: {
-      default: 'background-color, border-color, color, transform',
-      '@media (prefers-reduced-motion: reduce)': 'background-color, border-color, color',
-    },
-    transitionDuration: duration.fast,
-    transitionTimingFunction: ease.standard,
-    transform: {
-      default: null,
-      ':active': 'scale(0.96)',
-      '@media (prefers-reduced-motion: reduce)': 'none',
-    },
-  },
-  scrollLatestDark: {
-    backgroundColor: {
-      default: themeColors.secondary,
-      '@media (hover: hover)': { default: null, ':hover': themeColors.hover },
-    },
-    color: 'hsl(var(--secondary-foreground) / 1)',
-    boxShadow: 'none',
-  },
   profilePopup: { overflow: 'hidden' },
   terminalFailed: {
     borderColor: 'color-mix(in oklab, hsl(var(--destructive) / 1) 30%, transparent)',
@@ -708,6 +677,7 @@ const viewStyles = stylex.create({
     flexGrow: 0,
     flexShrink: 1,
     flexBasis: 'auto',
+    fontVariantNumeric: 'tabular-nums',
   },
   activityGroupLabelDesktop: {
     minWidth: 0,
@@ -715,6 +685,7 @@ const viewStyles = stylex.create({
     flexShrink: 1,
     flexBasis: 'auto',
     fontWeight: themeFontWeight.normal,
+    fontVariantNumeric: 'tabular-nums',
   },
 
   emptyState: {
@@ -892,7 +863,6 @@ const viewStyles = stylex.create({
   mtHalf: { marginTop: themeSpace[0.5] },
   breakWords: { overflowWrap: 'break-word' },
   roundedMd: { borderRadius: themeRadius.md },
-  resendSpinner: { width: 14, height: 14 },
   spinnerSm: {
     height: themeSpace[3],
     width: themeSpace[3],
@@ -1262,12 +1232,17 @@ const viewStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: themeRadius.sm,
-    color: themeColors.mutedForeground,
-    ...TRANSITION_COLORS,
-    ':hover': {
-      backgroundColor: 'hsl(var(--hover) / 0.5)',
-      color: themeColors.foreground,
+    backgroundColor: {
+      default: null,
+      ':hover': 'hsl(var(--hover) / 0.5)',
+      ':is([aria-expanded="true"])': 'hsl(var(--hover) / 0.5)',
     },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.foreground,
+      ':is([aria-expanded="true"])': themeColors.foreground,
+    },
+    ...TRANSITION_COLORS,
     /* The Tailwind `focus-visible:ring-1` this button used to carry declared a
        full box-shadow in the utilities layer, which erased the global inset
        focus ring. The button owned no ring of its own — it showed NO focus
@@ -1947,11 +1922,15 @@ type ChatVirtualRow =
 export interface SessionChatStreamHandle {
   scrollToBottom: () => void;
   scrollToIndex: (index: number, smooth?: boolean) => void;
+  /** Bring a mounted element or range inside the stream into view through the scroll engine. */
+  revealContent: (content: Range | Element, options?: { smooth?: boolean }) => void;
   /**
    * Hold the user message `messageId` at the top of the viewport, with room
    * reserved below it for the reply, as soon as its row is rendered.
    */
   anchorMessage: (messageId: string) => void;
+  /** Scroll to a quoted passage and flash it; false when it cannot be found. */
+  navigateToQuoteSource: QuoteSourceNavigator;
 }
 
 export type SessionChatUser =
@@ -2020,20 +1999,30 @@ export type GoalCommand = SessionGoalCommand;
 
 export type VisibleTurnRange = { from: number; to: number };
 
-/** Exposes row identity at the measurement boundary without inspecting message DOM. */
+const EMPTY_SELECTABLE_ROWS_REF: { readonly current: readonly SelectableConversationRow[] } = {
+  current: [],
+};
+const ZERO_LEADING_REF: { readonly current: number } = { current: 0 };
+
+/**
+ * Exposes row identity at the measurement boundary without inspecting message DOM.
+ * `rowsRef` and `leadingRef` are read imperatively during render so per-token
+ * row array rebuilds do not broadcast context updates to every mounted row;
+ * only changes to `held` invalidate subscribers.
+ */
 const NativeSelectionRowsContext = createContext<{
-  rows: readonly SelectableConversationRow[];
-  leading: number;
+  rowsRef: { readonly current: readonly SelectableConversationRow[] };
+  leadingRef: { readonly current: number };
   held: ReadonlySet<string>;
-}>({ rows: [], leading: 0, held: new Set() });
+}>({ rowsRef: EMPTY_SELECTABLE_ROWS_REF, leadingRef: ZERO_LEADING_REF, held: new Set() });
 // Keys of the list rows that are not conversation rows (the engine keys every row).
 const LEADING_ROW_KEY = '\u0000leading';
 const AGENT_ACTIVITY_ROW_KEY = '\u0000agent-activity';
 const TRAILING_ROW_KEY = '\u0000trailing';
 
 function ConversationVirtualRow({ index, ...props }: ConversationRowComponentProps) {
-  const { rows, leading, held } = useContext(NativeSelectionRowsContext);
-  const row = rows[index - leading];
+  const { rowsRef, leadingRef, held } = useContext(NativeSelectionRowsContext);
+  const row = rowsRef.current[index - leadingRef.current];
   // Row tooltips, popovers and context menus mount on the first hover or focus
   // (see `ui/interaction-arm.tsx`): they were over a third of a switch's mounts.
   const { armed, armHandlers } = useInteractionArm();
@@ -2114,6 +2103,7 @@ export interface SessionChatStreamViewProps {
     draft?: string
   ) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkWorktreeMenuOpen?: () => void;
   forkingAssistantMessageId?: string | null;
   agentActivityLabel?: string | null;
@@ -3461,6 +3451,7 @@ const CONVERSATION_VIEWPORT_STYLE = {
 } as const;
 
 export const SCROLL_TO_LATEST_THRESHOLD_PX = 120;
+export const SCROLL_TO_LATEST_HIDE_THRESHOLD_PX = 48;
 
 const SCROLL_TO_LATEST_EXIT_MS = 140;
 const SCROLL_TO_LATEST_REDUCED_EXIT_MS = 20;
@@ -3470,20 +3461,26 @@ const SCROLL_TO_LATEST_REDUCED_EXIT_MS = 20;
  * content beyond the threshold (excluding any synthetic reply-room spacer) AND
  * either the reader has scrolled meaningfully away from the bottom or temporary
  * disclosure-collapse reply room is holding follow open near the end of a long
- * conversation.
+ * conversation. Residual sent-message reply room never counts as content below.
+ * Once visible, hysteresis keeps the button steady until within 48px of the
+ * bottom or until follow re-arms, avoiding oscillation near 120px while streaming.
  */
 export function shouldShowScrollToLatestFab({
   scrollHeight,
   clientHeight,
   scrollTop,
   replyRoomHeight = 0,
+  disclosureSpace = false,
   isSticky,
+  currentlyVisible = false,
 }: {
   scrollHeight: number;
   clientHeight: number;
   scrollTop: number;
   replyRoomHeight?: number;
+  disclosureSpace?: boolean;
   isSticky: boolean;
+  currentlyVisible?: boolean;
 }): boolean {
   if (isSticky) return false;
   if (
@@ -3500,11 +3497,14 @@ export function shouldShowScrollToLatestFab({
   if (effectiveScrollHeight <= clientHeight + SCROLL_TO_LATEST_THRESHOLD_PX) {
     return false;
   }
-  if (safeReplyRoom > 0) {
+  if (disclosureSpace && safeReplyRoom > 0) {
     return true;
   }
   const distanceFromBottom = effectiveScrollHeight - Math.max(0, scrollTop) - clientHeight;
-  return distanceFromBottom > SCROLL_TO_LATEST_THRESHOLD_PX;
+  const threshold = currentlyVisible
+    ? SCROLL_TO_LATEST_HIDE_THRESHOLD_PX
+    : SCROLL_TO_LATEST_THRESHOLD_PX;
+  return distanceFromBottom > threshold;
 }
 
 function ScrollToLatestFab({
@@ -3578,32 +3578,13 @@ function ScrollToLatestFab({
             visible && shown ? viewStyles.scrollToLatestVisible : viewStyles.scrollToLatestHidden
           )}
         >
-          <Button
-            variant="secondary"
-            icon
-            data-scroll-to-latest={visible ? '' : undefined}
-            xstyle={[
-              stylex.defaultMarker(),
-              viewStyles.scrollLatest,
-              isDark && viewStyles.scrollLatestDark,
-            ]}
+          <ScrollToLatestButton
+            visible={visible}
+            isDark={isDark}
+            working={working}
+            ariaLabel={ariaLabel}
             onClick={onClick}
-            aria-label={ariaLabel}
-          >
-            {working ? (
-              <Spinner
-                {...stylex.props(scrollToLatestStyles.icon, scrollToLatestStyles.workingSpinner)}
-                aria-hidden="true"
-              />
-            ) : null}
-            <ArrowDown
-              {...stylex.props(
-                scrollToLatestStyles.icon,
-                working && scrollToLatestStyles.workingArrow
-              )}
-              aria-hidden="true"
-            />
-          </Button>
+          />
         </div>
       </ConversationColumn>
     </div>
@@ -3615,24 +3596,6 @@ const INITIAL_SCROLLER_STATE: ConversationScrollerState = {
   revealed: false,
   isSticky: true,
 };
-
-const scrollToLatestStyles = stylex.create({
-  icon: { width: space[4], height: space[4] },
-  workingSpinner: {
-    display: {
-      default: 'inline-flex',
-      [stylex.when.ancestor(':where([data-scroll-to-latest]):hover')]: 'none',
-      [stylex.when.ancestor(':where([data-scroll-to-latest]):focus-visible')]: 'none',
-    },
-  },
-  workingArrow: {
-    display: {
-      default: 'none',
-      [stylex.when.ancestor(':where([data-scroll-to-latest]):hover')]: 'block',
-      [stylex.when.ancestor(':where([data-scroll-to-latest]):focus-visible')]: 'block',
-    },
-  },
-});
 
 /**
  * The conversation: a virtualized list of keyed rows, rendered and scrolled by
@@ -3678,6 +3641,7 @@ export const SessionChatStreamView = forwardRef<
       onCopyContext,
       onForkAsText,
       forkWorktreeAvailability = 'hidden',
+      forkNewSessionAvailable = false,
       onForkWorktreeMenuOpen,
       forkingAssistantMessageId,
       agentActivityLabel = null,
@@ -3732,17 +3696,14 @@ export const SessionChatStreamView = forwardRef<
     const [assistantExpansionVersion, setAssistantExpansionVersion] = useState(0);
     const [hoveredAssistantMessageId, setHoveredAssistantMessageId] = useState<string | null>(null);
     const [activeQuoteJump, setActiveQuoteJump] = useState<
-      (QuoteSourceMatch & { jumpId: number; snapshot: string }) | null
+      (QuoteSourceMatch & { jumpId: number; request: QuoteSourceNavigationRequest }) | null
     >(null);
     const quoteJumpCounterRef = useRef(0);
     const quoteNavRequestRef = useRef(0);
-    const quoteMountedRef = useRef(true);
     const quoteHighlightCleanupRef = useRef<(() => void) | null>(null);
     const quoteHydrationLeaseRef = useRef<{ release: () => void } | null>(null);
     const itemsRef = useRef(items);
     itemsRef.current = items;
-    const sessionIdRef = useRef(sessionId);
-    sessionIdRef.current = sessionId;
     const conversationViewRef = useRef(conversationView);
     conversationViewRef.current = conversationView;
     /**
@@ -3895,8 +3856,21 @@ export const SessionChatStreamView = forwardRef<
           : EMPTY_STRING_SET,
       [queuedBehindActiveTurnKey]
     );
+    const isScrollToLatestWorking = Boolean(agentActivityLabel && agentActivityShimmer);
+    const preferFollowOnUnread =
+      liveTurnActivity === 'working' ||
+      (liveTurnActivity !== 'awaitingUser' && isScrollToLatestWorking);
     const entryAnchor = useMemo<EntryAnchorRequest | null>(() => {
       if (!unreadEntry?.active || unreadEntry.token <= 0) return null;
+      if (preferFollowOnUnread) {
+        return {
+          token: unreadEntry.token,
+          rowKey: null,
+          synced: unreadEntry.synced,
+          mode: 'follow',
+          preserveReadIntent: true,
+        };
+      }
       let rowKey: string | null = null;
       for (let i = virtualRows.length - 1; i >= 0; i -= 1) {
         const row = virtualRows[i]!;
@@ -3924,7 +3898,7 @@ export const SessionChatStreamView = forwardRef<
         rowKey,
         synced: unreadEntry.synced,
       };
-    }, [queuedBehindActiveTurnIds, unreadEntry, virtualRows]);
+    }, [preferFollowOnUnread, queuedBehindActiveTurnIds, unreadEntry, virtualRows]);
     const lastLiveAnchorRowIndex = useMemo(() => {
       let index = virtualRows.length - 1;
       while (index >= 0 && isTrailingAwaitingUserRow(virtualRows[index])) {
@@ -3991,7 +3965,6 @@ export const SessionChatStreamView = forwardRef<
     const shouldShowAgentActivityRow =
       shouldShowAgentActivity && liveGroupHeaderRowKey === null && liveStatusRowKey === null;
     const hasActivityRow = Boolean(shouldShowAgentActivityRow && agentActivityLabel);
-    const isScrollToLatestWorking = Boolean(agentActivityLabel && agentActivityShimmer);
     const leadingRowCount = leadingContent == null ? 0 : 1;
 
     /**
@@ -4111,11 +4084,6 @@ export const SessionChatStreamView = forwardRef<
       },
       [resolvePendingAnchor]
     );
-    const scrollToBottom = useCallback(() => {
-      pendingAnchorMessageIdRef.current = null;
-      anchoredMessageIdRef.current = null;
-      scrollStreamToBottom();
-    }, [scrollStreamToBottom]);
     const nativeTextSelection = useConversationTextSelection({
       sessionId,
       view: conversationView,
@@ -4153,17 +4121,27 @@ export const SessionChatStreamView = forwardRef<
           )
         ),
     });
+    const { clearSelection: clearNativeTextSelection } = nativeTextSelection;
+    const scrollToBottom = useCallback(() => {
+      pendingAnchorMessageIdRef.current = null;
+      anchoredMessageIdRef.current = null;
+      clearNativeTextSelection();
+      scrollStreamToBottom();
+    }, [clearNativeTextSelection, scrollStreamToBottom]);
     // Every row reads this context. `holds` is a fresh Map per render, so key the
     // held set by its ids: a new set per render re-rendered every row, ~10 times
-    // per session switch.
+    // per session switch. `rows` and `leading` ride refs so streaming tokens do
+    // not notify every mounted row when nothing is held.
     const heldTurnIdsKey = [...nativeTextSelection.holds.keys()].join('\0');
     const heldTurnIds = useMemo(
       () => new Set(heldTurnIdsKey === '' ? [] : heldTurnIdsKey.split('\0')),
       [heldTurnIdsKey]
     );
+    const selectableRowsRef = useLatestRef(selectableRows);
+    const leadingRowCountRef = useLatestRef(leadingRowCount);
     const nativeSelectionRows = useMemo(
-      () => ({ rows: selectableRows, leading: leadingRowCount, held: heldTurnIds }),
-      [selectableRows, leadingRowCount, heldTurnIds]
+      () => ({ rowsRef: selectableRowsRef, leadingRef: leadingRowCountRef, held: heldTurnIds }),
+      [selectableRowsRef, leadingRowCountRef, heldTurnIds]
     );
 
     // ---- Outline rail ------------------------------------------------------
@@ -4216,10 +4194,13 @@ export const SessionChatStreamView = forwardRef<
       const isAtEnd = maxScrollOffset > 0 && vlist.scrollOffset >= maxScrollOffset - 2;
       // O(log rounds) offset lookups, and setState bails out when the round is
       // unchanged — which it is for the overwhelming majority of scroll events.
+      // `scrollRowToTop` places jumped rows at `screenY = contentOffset` (below
+      // the top padding / mobile frosted header), where the item-space reading
+      // line is `(scrollOffset - contentOffset) + contentOffset = scrollOffset`.
       const next = resolveActiveOutlineIndex(
         outlineAnchors,
         (rowIndex) => vlist.getItemOffset(rowIndex + leadingRowCount),
-        vlist.scrollOffset - vlist.contentOffset,
+        vlist.scrollOffset,
         isAtEnd
       );
       setActiveOutlineIndex(next);
@@ -4322,15 +4303,19 @@ export const SessionChatStreamView = forwardRef<
       const clientHeight = viewport.clientHeight;
       const scrollTop = viewport.scrollTop;
       const replyRoomHeight = replyRoom?.offsetHeight ?? 0;
+      const disclosureSpace =
+        replyRoom?.hasAttribute('data-conversation-disclosure-space') ?? false;
       const below = scrollHeight - scrollTop - clientHeight - replyRoomHeight;
       setHasContentBelow(below > 1);
-      setCanShowScrollToLatest(
+      setCanShowScrollToLatest((currentlyVisible) =>
         shouldShowScrollToLatestFab({
           scrollHeight,
           clientHeight,
           scrollTop,
           replyRoomHeight,
+          disclosureSpace,
           isSticky: isStickyRef.current,
+          currentlyVisible,
         })
       );
     }, [isStickyRef, scrollViewportElement]);
@@ -4567,8 +4552,17 @@ export const SessionChatStreamView = forwardRef<
       const content = scrollViewportElement.firstElementChild;
       if (content) observer.observe(content);
       if (replyRoom) observer.observe(replyRoom);
+      let attrObserver: MutationObserver | null = null;
+      if (replyRoom && typeof MutationObserver !== 'undefined') {
+        attrObserver = new MutationObserver(() => syncHasContentBelow());
+        attrObserver.observe(replyRoom, {
+          attributes: true,
+          attributeFilter: ['data-conversation-disclosure-space'],
+        });
+      }
       return () => {
         observer.disconnect();
+        attrObserver?.disconnect();
         replyRoomRef.current = null;
       };
     }, [scrollViewportElement, syncHasContentBelow, syncStickyWorkGroupRef]);
@@ -4619,12 +4613,6 @@ export const SessionChatStreamView = forwardRef<
       [activeSearchBlockId, items, scrollRowToTop, virtualRows]
     );
 
-    useImperativeHandle(ref, () => ({ scrollToBottom, scrollToIndex, anchorMessage }), [
-      scrollToBottom,
-      scrollToIndex,
-      anchorMessage,
-    ]);
-
     const scrollRowToTopRef = useRef(scrollRowToTop);
     scrollRowToTopRef.current = scrollRowToTop;
 
@@ -4669,19 +4657,24 @@ export const SessionChatStreamView = forwardRef<
       []
     );
 
+    /** A jump owns its flash and the lease that keeps its message loaded; they end together. */
+    const disposeQuoteJump = useCallback(() => {
+      quoteHighlightCleanupRef.current?.();
+      quoteHighlightCleanupRef.current = null;
+      quoteHydrationLeaseRef.current?.release();
+      quoteHydrationLeaseRef.current = null;
+    }, []);
+
     const navigateToQuoteSource = useCallback(
-      ({ snapshot, fromMessageId }: QuoteSourceNavigationRequest): boolean | Promise<boolean> => {
+      (request: QuoteSourceNavigationRequest): boolean | Promise<boolean> => {
         const requestToken = ++quoteNavRequestRef.current;
-        const requestSessionId = sessionIdRef.current;
 
         const commitMatch = (
           match: QuoteSourceMatch,
           matchedMessage: SessionHistoryParsed | undefined,
           lease?: { release: () => void }
         ): true => {
-          quoteHighlightCleanupRef.current?.();
-          quoteHighlightCleanupRef.current = null;
-          quoteHydrationLeaseRef.current?.release();
+          disposeQuoteJump();
           quoteHydrationLeaseRef.current = lease ?? null;
           if (matchedMessage) {
             ensureAssistantQuoteTargetExpanded(matchedMessage, match.itemIndices);
@@ -4689,7 +4682,7 @@ export const SessionChatStreamView = forwardRef<
           setActiveQuoteJump({
             ...match,
             jumpId: ++quoteJumpCounterRef.current,
-            snapshot,
+            request,
           });
           return true;
         };
@@ -4708,18 +4701,15 @@ export const SessionChatStreamView = forwardRef<
               items: item.message.items,
             });
           }
-          const immediate = findQuoteSourceInMessages(hydratedCandidates, snapshot, fromMessageId);
+          const immediate = findQuoteSource(hydratedCandidates, request);
           return immediate ? commitMatch(immediate, hydratedById.get(immediate.messageId)) : false;
         }
 
         const isCancelled = () =>
-          !quoteMountedRef.current ||
-          sessionIdRef.current !== requestSessionId ||
-          quoteNavRequestRef.current !== requestToken ||
-          conversationViewRef.current !== view;
+          quoteNavRequestRef.current !== requestToken || conversationViewRef.current !== view;
 
         const applyResolution = (
-          resolution: Awaited<ReturnType<typeof resolveQuoteSourceFromView>>
+          resolution: Awaited<ReturnType<typeof resolveQuoteSource>>
         ): boolean => {
           if (resolution.status === 'cancelled') return true;
           if (resolution.status === 'not-found') return false;
@@ -4735,16 +4725,29 @@ export const SessionChatStreamView = forwardRef<
           return commitMatch(resolution.match, parsed, resolution.lease);
         };
 
-        const resolved = resolveQuoteSourceFromView(view, snapshot, {
-          fromMessageId,
-          isCancelled,
-        });
-        if (resolved && typeof resolved === 'object' && 'then' in resolved) {
-          return resolved.then(applyResolution);
-        }
-        return applyResolution(resolved);
+        const resolved = resolveQuoteSource(view, request, isCancelled);
+        return 'then' in resolved ? resolved.then(applyResolution) : applyResolution(resolved);
       },
-      [ensureAssistantQuoteTargetExpanded]
+      [disposeQuoteJump, ensureAssistantQuoteTargetExpanded]
+    );
+
+    const revealContent = useCallback(
+      (content: Range | Element, options?: { smooth?: boolean }) => {
+        listRef.current?.revealContent(content, { smooth: options?.smooth ?? false });
+      },
+      []
+    );
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        scrollToBottom,
+        scrollToIndex,
+        revealContent,
+        anchorMessage,
+        navigateToQuoteSource,
+      }),
+      [scrollToBottom, scrollToIndex, revealContent, anchorMessage, navigateToQuoteSource]
     );
 
     useEffect(() => {
@@ -4800,34 +4803,26 @@ export const SessionChatStreamView = forwardRef<
         return fallback >= 0 ? { index: fallback, key: rows[fallback]!.key } : null;
       };
 
-      const isVisibleInViewport = (el: HTMLElement): boolean => {
-        const viewport =
-          scrollViewportElementRef.current ??
-          scrollRootRef.current?.querySelector<HTMLElement>('.chat-scrollbar');
-        if (!viewport) return true;
-        const viewportRect = viewport.getBoundingClientRect();
-        const rect = el.getBoundingClientRect();
-        if (viewportRect.height === 0 || rect.height === 0) return true;
-        return rect.top >= viewportRect.top + 16 && rect.bottom <= viewportRect.bottom - 16;
-      };
-
       const highlightTargets = (roots: HTMLElement[]) => {
         if (highlighted) return;
         highlighted = true;
         quoteHighlightCleanupRef.current?.();
         const jumpId = activeQuoteJump.jumpId;
-        const { clear } = applyQuoteSourceHighlight(roots, activeQuoteJump.snapshot, {
+        const { snapshot, source } = activeQuoteJump.request;
+        const { matched, clear } = applyQuoteSourceHighlight(roots, snapshot, {
+          source,
           onClear: () => {
             if (quoteJumpCounterRef.current === jumpId) {
               quoteHydrationLeaseRef.current?.release();
               quoteHydrationLeaseRef.current = null;
             }
-            if (quoteMountedRef.current) {
-              setActiveQuoteJump((current) => (current?.jumpId === jumpId ? null : current));
-            }
+            setActiveQuoteJump((current) => (current?.jumpId === jumpId ? null : current));
           },
         });
         quoteHighlightCleanupRef.current = clear;
+        listRef.current?.revealContent(matched ?? roots[0]!, {
+          smooth: lastScrolledRowKey === null,
+        });
       };
 
       const tryReveal = () => {
@@ -4838,11 +4833,6 @@ export const SessionChatStreamView = forwardRef<
         const allTargetsMounted = targets.length >= activeQuoteJump.itemIndices.length;
 
         if (allTargetsMounted) {
-          const targetRow = resolveTargetRow();
-          if (lastScrolledRowKey === null && !isVisibleInViewport(targets[0]!) && targetRow) {
-            lastScrolledRowKey = targetRow.key;
-            scrollRowToTopRef.current(targetRow.index, true);
-          }
           highlightTargets(targets);
           return;
         }
@@ -4880,26 +4870,15 @@ export const SessionChatStreamView = forwardRef<
       };
     }, [activeQuoteJump]);
 
-    useEffect(() => {
-      quoteNavRequestRef.current += 1;
-      quoteHighlightCleanupRef.current?.();
-      quoteHighlightCleanupRef.current = null;
-      quoteHydrationLeaseRef.current?.release();
-      quoteHydrationLeaseRef.current = null;
-      setActiveQuoteJump(null);
-    }, [sessionId]);
-
-    useEffect(() => {
-      quoteMountedRef.current = true;
-      return () => {
-        quoteMountedRef.current = false;
+    // Leaving the conversation withdraws pending lookups and ends the jump.
+    useEffect(
+      () => () => {
         quoteNavRequestRef.current += 1;
-        quoteHighlightCleanupRef.current?.();
-        quoteHighlightCleanupRef.current = null;
-        quoteHydrationLeaseRef.current?.release();
-        quoteHydrationLeaseRef.current = null;
-      };
-    }, []);
+        disposeQuoteJump();
+        setActiveQuoteJump(null);
+      },
+      [disposeQuoteJump, sessionId]
+    );
 
     const quoteExpandedTarget = useMemo(
       () =>
@@ -4915,15 +4894,16 @@ export const SessionChatStreamView = forwardRef<
     );
 
     const noMessagesLabel = t('sessions.noMessages');
-    const galleryEntries = useMemo(
-      () =>
-        collectSessionImageGalleryEntries(
-          items.flatMap((item) => (item.type === 'message' ? [item.message] : [])),
-          sessionId
-        ),
-      [items, sessionId]
-    );
     const [activeImageKey, setActiveImageKey] = useState<string | null>(null);
+    // Lazily collect gallery entries only while the image lightbox is open so
+    // streaming tokens do not scan every hydrated message item on every delta.
+    const galleryEntries = useMemo(() => {
+      if (!activeImageKey) return EMPTY_GALLERY_ENTRIES;
+      return collectSessionImageGalleryEntries(
+        items.flatMap((item) => (item.type === 'message' ? [item.message] : [])),
+        sessionId
+      );
+    }, [activeImageKey, items, sessionId]);
     const activeGalleryEntries = useMemo(() => {
       if (!activeImageKey) return EMPTY_GALLERY_ENTRIES;
 
@@ -5108,6 +5088,7 @@ export const SessionChatStreamView = forwardRef<
               )}
               onFork={canForkAssistantMessage ? onForkLastAssistant : undefined}
               forkWorktreeAvailability={forkWorktreeAvailability}
+              forkNewSessionAvailable={forkNewSessionAvailable}
               onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
               isForking={forkingAssistantMessageId === row.item.message.id}
               onFileDiffClick={onFileDiffClick}
@@ -5307,7 +5288,14 @@ export const SessionChatStreamView = forwardRef<
                       visible={showScrollToLatest && !isSticky && canShowScrollToLatest}
                       isDark={resolvedTheme === 'dark'}
                       working={isScrollToLatestWorking}
-                      ariaLabel={t('sessions.scrollToLatest')}
+                      ariaLabel={
+                        isScrollToLatestWorking
+                          ? t(
+                              'sessions.scrollToLatestWorking',
+                              'Scroll to latest message (working)'
+                            )
+                          : t('sessions.scrollToLatest')
+                      }
                       onClick={scrollToBottom}
                     />
                     <ImagePreviewDialog
@@ -6468,7 +6456,9 @@ const AgentWarningNoticeView = ({
   sessionId: SessionId;
   inTurn?: boolean;
 }) => {
-  const meta = notice.meta as { message?: string; source?: string } | undefined;
+  const meta = notice.meta as
+    | { message?: string; source?: string; machineCondition?: boolean }
+    | undefined;
   const worktreeBase = readLocalWorktreeBaseWarningMeta(meta);
   if (worktreeBase) {
     return <LocalWorktreeBaseNoticeView notice={worktreeBase} sessionId={sessionId} />;
@@ -6477,7 +6467,15 @@ const AgentWarningNoticeView = ({
     return null;
   }
 
-  return <AgentWarningNoticeBody message={meta.message} source={meta.source} inTurn={inTurn} />;
+  return (
+    <AgentWarningNoticeBody
+      message={meta.message}
+      source={meta.source}
+      // Notices written before the flag existed: a missing sandbox was always the machine's.
+      setup={meta.machineCondition === true || meta.source === 'sandboxUnavailable'}
+      inTurn={inTurn}
+    />
+  );
 };
 
 /** Every local worktree base source must have copy: a missing key fails to compile. */
@@ -6661,10 +6659,21 @@ function agentWarningCopy(
       };
     case 'sandboxUnavailable':
       return {
-        label: t('sessions.systemNotices.agentWarning.sandboxUnavailable', 'Sandbox unavailable'),
+        label: t(
+          'sessions.systemNotices.agentWarning.sandboxUnavailable',
+          'No sandbox on this machine'
+        ),
         guidance: t(
           'sessions.systemNotices.agentWarning.sandboxUnavailableGuidance',
-          'OS sandboxing is unavailable on this machine, so this session is running without a sandbox. Install the missing prerequisites listed below and start a new session to re-enable sandboxing.'
+          'The system tools that provide a sandbox are missing here, so commands run directly on this machine and Automatic review is off. You can keep working. Settings › Lody Agent › Permissions always shows the current state.'
+        ),
+      };
+    case 'turnCancelledByAgent':
+      return {
+        label: t('sessions.systemNotices.agentWarning.turnCancelledByAgent', 'Turn cancelled'),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.turnCancelledByAgentGuidance',
+          'The agent stopped before finishing this turn, so pending restricted actions did not run. Check what already ran and send a follow-up message to continue.'
         ),
       };
     default:
@@ -6675,31 +6684,108 @@ function agentWarningCopy(
 }
 
 /**
- * One line by default, opened on demand.
- *
- * A warning IS genuine status, so it keeps a colour — but only on the triangle.
- * A filled, tinted, tint-bordered box made an amber slab of a conversation whose
- * own language is a compact transparent timeline where even execute calls are
- * not cards. And the message is arbitrary agent text: left expanded it can run
- * for paragraphs between two turns, which is why it collapses to its first line
- * and the reader opens it if it matters.
+ * How the machine or the agent is set up, not something that went wrong in this
+ * conversation: the agent is running and nobody has to act. It reads as one
+ * muted line and opens on demand; every other warning keeps the open banner.
  */
+const AgentSetupNotice = ({
+  label,
+  guidance,
+  message,
+}: {
+  label: string;
+  guidance?: string;
+  message: string;
+}) => {
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      {...stylex.props(setupNoticeStyles.root)}
+    >
+      <summary {...stylex.props(setupNoticeStyles.summary)}>
+        <AlertCircle {...stylex.props(viewStyles.iconSm)} aria-hidden="true" />
+        <span {...stylex.props(setupNoticeStyles.line)}>
+          {guidance ? label : `${label}: ${message}`}
+        </span>
+        <ChevronRight
+          {...stylex.props(
+            viewStyles.iconSm,
+            setupNoticeStyles.chevron,
+            open && setupNoticeStyles.chevronOpen
+          )}
+          aria-hidden="true"
+        />
+      </summary>
+      <div
+        data-text-selectable=""
+        {...stylex.props(noticeStyles.detailText, setupNoticeStyles.body)}
+      >
+        {guidance ? `${guidance}\n\n${message}` : message}
+      </div>
+    </details>
+  );
+};
+
+const setupNoticeStyles = stylex.create({
+  root: { minWidth: 0, color: 'hsl(var(--muted-foreground))' },
+  summary: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    width: 'fit-content',
+    maxWidth: '100%',
+    cursor: 'pointer',
+    listStyle: 'none',
+    borderRadius: '4px',
+    fontSize: textScale.subheadlineSize,
+    lineHeight: textScale.subheadlineLeading,
+  },
+  line: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  chevron: {
+    flexShrink: 0,
+    transitionProperty: 'transform',
+    transitionDuration: '150ms',
+  },
+  chevronOpen: { transform: 'rotate(90deg)' },
+  body: { paddingBlockStart: space[1], paddingInlineStart: '20px' },
+});
+
+/** Something stopped or cut short this conversation's work: always open, in the shared banner. */
 const AgentWarningNoticeBody = ({
   message,
   source,
+  setup = false,
   inTurn = false,
 }: {
   message: string;
   source?: string;
+  setup?: boolean;
   inTurn?: boolean;
 }) => {
   const { t } = useTranslation();
   const { label, guidance } = agentWarningCopy(source, t);
+  const frame = stylex.props(viewStyles.noticeStack, !inTurn && viewStyles.noticeStackIndented);
+  if (setup) {
+    return (
+      <div {...frame}>
+        <AgentSetupNotice
+          label={
+            guidance ? label : t('sessions.systemNotices.agentWarning.setupNote', 'Setup note')
+          }
+          guidance={guidance}
+          message={message}
+        />
+      </div>
+    );
+  }
   return (
-    <div
-      {...stylex.props(viewStyles.noticeStack, !inTurn && viewStyles.noticeStackIndented)}
-      role="alert"
-    >
+    <div {...frame} role="alert">
       <AgentNoticeBanner
         tone="warning"
         label={label}
@@ -7195,6 +7281,7 @@ const UserMessageRowView = ({
     if (inputBlocks.length === 0) {
       return;
     }
+    setResendDialogOpen(false);
     setIsResending(true);
     try {
       const accepted = await onResendUndelivered(message.id, inputBlocks);
@@ -7210,7 +7297,6 @@ const UserMessageRowView = ({
       toast.error(t('sessions.resendUndelivered.failed', 'Failed to resend the message'));
     } finally {
       setIsResending(false);
-      setResendDialogOpen(false);
     }
   }, [isResending, message, onResendUndelivered, sessionId, t]);
 
@@ -7218,11 +7304,13 @@ const UserMessageRowView = ({
     async (submission: UserMessageEditSubmission) => {
       if (!onEdit || isSavingEdit || !submission.text.trim()) return;
       setIsSavingEdit(true);
+      setIsEditing(false);
+      let saved = false;
       try {
-        if (await onEdit(message, submission)) {
-          setIsEditing(false);
-        }
+        saved = await onEdit(message, submission);
       } finally {
+        // A refused edit returns with what the user typed.
+        if (!saved) setIsEditing(true);
         setIsSavingEdit(false);
       }
     },
@@ -7685,13 +7773,8 @@ const ResendUndeliveredDialog = ({
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={isResending}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
             <AlertDialog.Action disabled={isResending} onClick={onConfirm}>
-              {isResending ? (
-                <Spinner {...stylex.props(viewStyles.resendSpinner)} strokeWidth={2} />
-              ) : null}
               {t('sessions.resendUndelivered.continue', 'Continue')}
             </AlertDialog.Action>
           </AlertDialog.Footer>
@@ -7720,13 +7803,8 @@ const ResendUndeliveredDialog = ({
           </AlertDialog.Description>
         </AlertDialog.Header>
         <AlertDialog.Footer>
-          <AlertDialog.Cancel disabled={isResending}>
-            {t('common.cancel', 'Cancel')}
-          </AlertDialog.Cancel>
+          <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
           <AlertDialog.Action disabled={isResending} onClick={onConfirm}>
-            {isResending ? (
-              <Spinner {...stylex.props(viewStyles.iconSmPlain)} strokeWidth={2} />
-            ) : null}
             {t('sessions.resendUndelivered.action', 'Resend message')}
           </AlertDialog.Action>
         </AlertDialog.Footer>
@@ -7748,16 +7826,21 @@ type AssistantTurnUsageRow = {
 /** Tokens, average output rate, and estimated cost this turn consumed. */
 const AssistantTurnUsageRows = ({
   usage,
-  durationMs,
+  finishedTurn,
 }: {
   usage: SessionTurnTokenUsage;
-  durationMs?: number | null;
+  finishedTurn: SessionHistoryParsed | null;
 }) => {
   const { t, i18n } = useTranslation();
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const exact = new Intl.NumberFormat(locale);
   const costUSD = usage.costUSD;
-  const outputTps = resolveAssistantTurnOutputTps(usage, durationMs);
+  const outputTokens = usage.outputTokens + usage.reasoningOutputTokens;
+  const outputMs = useMemo(
+    () => (finishedTurn ? resolveAssistantTurnOutputDurationMs(finishedTurn) : null),
+    [finishedTurn]
+  );
+  const outputTps = resolveAssistantTurnOutputTps(usage, outputMs);
   const outputTpsRate =
     outputTps === null ? '' : formatAssistantTurnOutputTpsNumber(outputTps, locale);
   /* Per-turn costs are small enough that cents hide the number; keep two
@@ -7780,7 +7863,7 @@ const AssistantTurnUsageRows = ({
       key: 'output',
       label: t('sessions.turnConfig.outputTokens', 'Output'),
       // Stored output excludes reasoning; the turn's output is both.
-      value: usage.outputTokens + usage.reasoningOutputTokens,
+      value: outputTokens,
       detail:
         usage.reasoningOutputTokens > 0
           ? t('sessions.turnConfig.outputDetail', 'Reasoning {{reasoning}}', {
@@ -7797,7 +7880,7 @@ const AssistantTurnUsageRows = ({
         write: exact.format(usage.cacheCreationInputTokens),
       }),
     },
-    ...(outputTps !== null && outputTpsRate
+    ...(outputMs !== null && outputTps !== null && outputTpsRate
       ? [
           {
             key: 'speed',
@@ -7808,7 +7891,8 @@ const AssistantTurnUsageRows = ({
             }),
             title: t(
               'sessions.turnConfig.outputSpeedHint',
-              "Average output tokens per second over the turn's effective duration, including reasoning and tool calls."
+              '{{tokens}} output tokens (including reasoning) ÷ {{seconds}} s. The estimate excludes known tool, retry and approval waits. It includes time to first token at each step.',
+              { tokens: exact.format(outputTokens), seconds: exact.format(outputMs / 1_000) }
             ),
           },
         ]
@@ -8288,10 +8372,7 @@ const AssistantTurnConfigInfoButton = ({
         </dl>
         <AssistantTurnTimingRows message={message} isLive={isLive} />
         {tokenUsage ? (
-          <AssistantTurnUsageRows
-            usage={tokenUsage}
-            durationMs={isLive ? null : resolveSessionHistoryDurationMs(message)}
-          />
+          <AssistantTurnUsageRows usage={tokenUsage} finishedTurn={isLive ? null : message} />
         ) : null}
       </Popover.Content>
     </Popover.Root>
@@ -8919,6 +9000,7 @@ const AssistantForkButton = ({
   xstyle,
   isForking,
   worktreeAvailability,
+  newSessionAvailable = false,
   onFork,
   onWorktreeMenuOpen,
 }: {
@@ -8927,6 +9009,7 @@ const AssistantForkButton = ({
   xstyle?: stylex.StyleXStyles;
   isForking?: boolean;
   worktreeAvailability: SessionForkWorktreeAvailability;
+  newSessionAvailable?: boolean;
   onFork?: (turnId: string, destination?: SessionForkDestination) => void;
   onWorktreeMenuOpen?: () => void;
 }) => {
@@ -8960,6 +9043,7 @@ const AssistantForkButton = ({
         if (open) onWorktreeMenuOpen?.();
       }}
       worktreeAvailability={worktreeAvailability}
+      newSessionAvailable={newSessionAvailable}
       nativeForkAvailable={!!onFork && !isForking}
       onEditInFork={onEditInFork}
       onForkAsText={forkAsText ? () => forkAsText(turnId) : undefined}
@@ -8983,6 +9067,7 @@ export const AssistantTurnFooter = ({
   isLatestTurn = false,
   onFork,
   forkWorktreeAvailability = 'hidden',
+  forkNewSessionAvailable = false,
   onForkWorktreeMenuOpen,
   isForking,
 }: {
@@ -8999,6 +9084,7 @@ export const AssistantTurnFooter = ({
   isLatestTurn?: boolean;
   onFork?: (turnId: string, destination?: SessionForkDestination) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkWorktreeMenuOpen?: () => void;
   isForking?: boolean;
 }) => {
@@ -9221,6 +9307,7 @@ export const AssistantTurnFooter = ({
                   xstyle={viewStyles.forkFooterSpacing}
                   isForking={isForking}
                   worktreeAvailability={forkWorktreeAvailability}
+                  newSessionAvailable={forkNewSessionAvailable}
                   onFork={showFinishedMetadata ? onFork : undefined}
                   onWorktreeMenuOpen={onForkWorktreeMenuOpen}
                 />
@@ -9294,6 +9381,7 @@ interface AssistantChatItemProps {
   assistantActions?: AssistantMessageAction[];
   onFork?: (turnId: string, destination?: SessionForkDestination) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkWorktreeMenuOpen?: () => void;
   isForking?: boolean;
   onFileDiffClick?: (turnId: string, filePath: string) => void;
@@ -9405,6 +9493,7 @@ const areAssistantChatItemPropsEqual = (
   prev.onWorkedGroupExpandedChange === next.onWorkedGroupExpandedChange &&
   prev.onFork === next.onFork &&
   prev.forkWorktreeAvailability === next.forkWorktreeAvailability &&
+  prev.forkNewSessionAvailable === next.forkNewSessionAvailable &&
   prev.onForkWorktreeMenuOpen === next.onForkWorktreeMenuOpen &&
   prev.isForking === next.isForking &&
   prev.isTurnHovered === next.isTurnHovered &&
@@ -9424,6 +9513,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
   assistantActions,
   onFork,
   forkWorktreeAvailability,
+  forkNewSessionAvailable,
   onForkWorktreeMenuOpen,
   isForking,
   onFileDiffClick,
@@ -9576,6 +9666,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
               isLatestTurn={isLatestTurn}
               onFork={onFork}
               forkWorktreeAvailability={forkWorktreeAvailability}
+              forkNewSessionAvailable={forkNewSessionAvailable}
               onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
               isForking={isForking}
             />
@@ -11187,7 +11278,7 @@ const renderUserContent = (
   switch (content.type) {
     case 'text':
       return (
-        <UserPlainTextBlock
+        <UserMessageTextBlock
           messageId={options.messageId}
           text={content.text}
           spans={content.spans}
@@ -11398,7 +11489,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   );
 });
 
-const UserPlainTextBlock = ({
+const UserMessageTextBlock = ({
   messageId,
   text,
   spans,
@@ -11442,6 +11533,26 @@ const UserPlainTextBlock = ({
   // The slice remaps its spans onto the text it produced; the full text keeps
   // the originals.
   const renderedSpans = isFullTextVisible ? spans : renderSlice.spans;
+  const truncated = !isFullTextVisible && /\S/u.test(text[renderedText.length] ?? '');
+  const userMarkdown = useMemo(
+    () =>
+      prepareUserMessageMarkdown({
+        text: renderedText,
+        spans: renderedSpans,
+        truncated,
+        messageId,
+        inlineAttachments,
+        inlineAttachmentChipDetail,
+      }),
+    [
+      renderedText,
+      renderedSpans,
+      truncated,
+      messageId,
+      inlineAttachments,
+      inlineAttachmentChipDetail,
+    ]
+  );
 
   return (
     <div {...stylex.props(conversationSurface.bubbleRow)}>
@@ -11463,22 +11574,15 @@ const UserPlainTextBlock = ({
           data-search-block-id={searchBlockId}
           data-message-quote-text=""
         >
-          {/* Search wins over chips: both want to split the same string, and a
-              match that lands inside a chip has nowhere to paint. Chips come
-              back the moment the search closes. */}
-          {isSearchActive || !renderedSpans?.length ? (
-            searchBlockId ? (
-              <SearchHighlightedText blockId={searchBlockId} text={renderedText} />
-            ) : (
-              renderedText
-            )
+          {/* The search index uses the original text, including Markdown syntax and rewrites. */}
+          {searchBlockId && searchMatch?.resultIds.length ? (
+            <SearchHighlightedText blockId={searchBlockId} text={renderedText} />
           ) : (
-            <MessageTextWithChips
+            <MarkdownRenderer
               text={renderedText}
-              spans={renderedSpans}
-              inlineAttachments={inlineAttachments}
-              inlineAttachmentChipDetail={inlineAttachmentChipDetail}
-              messageId={messageId}
+              size={fontSize}
+              flush
+              userMarkdown={userMarkdown}
             />
           )}
         </div>

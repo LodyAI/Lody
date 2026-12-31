@@ -14,7 +14,6 @@ import {
   type MemoryBinding,
   type WorkspaceBot,
 } from '@lody/shared';
-import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
@@ -43,7 +42,10 @@ import { currentWorkspaceIdAtom, getAllAgentConfigAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { MemoryBindingPicker } from '@/components/memory/memory-binding-picker';
-import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import {
+  useEffectiveOnlineMachineIds,
+  useMachineOnlineStatus,
+} from '@/hooks/use-machine-online-status';
 import {
   createBotMemoryRepo,
   resolveMemoryRepoTargetMachineId,
@@ -54,10 +56,16 @@ import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { useProjectSkills } from '@/hooks/use-project-skills';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
-import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
+import { useWorkspaceCatalogSelector } from '@/hooks/use-workspace-catalog';
+import {
+  resolveBotAvatarUrl,
+  useWorkspaceBotActions,
+  useWorkspaceBotsCatalog,
+} from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
+import { deleteWorkspaceBotAvatar, writeWorkspaceBotAvatar } from '@/lib/workspace-catalog-write';
 import {
   BotAvatarPicker,
   BotMachineAgentPicker,
@@ -68,8 +76,13 @@ import {
   buildBotMachineOptions,
   useBotMachineAgentOptions,
 } from './bot-form-primitives';
-import { createBotSession, saveBotProfileAndTitle } from './bot-session-lifecycle';
+import {
+  createBotSession,
+  saveBotProfileAndTitle,
+  syncBotAvatarMutation,
+} from './bot-session-lifecycle';
 import { useBotRunConfigSummary } from './bot-run-config';
+import { SwitchBotMachineDialog } from './switch-bot-machine-dialog';
 
 const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 11%)`;
 const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 42%)`;
@@ -95,9 +108,6 @@ const styles = stylex.create({
     paddingBottom: space[3],
     paddingLeft: space[4],
     paddingRight: 48,
-    borderBottomWidth: 1,
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.separator,
     backgroundColor: colors.elevatedBackground,
     flexShrink: 0,
   },
@@ -119,7 +129,7 @@ const styles = stylex.create({
     borderColor: 'transparent',
     backgroundColor: { default: SUBTLE_FILL, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     fontWeight: 500,
     cursor: 'pointer',
     whiteSpace: 'nowrap',
@@ -142,7 +152,7 @@ const styles = stylex.create({
     height: 15,
     borderRadius: radius.full,
     backgroundColor: SUBTLE_HOVER,
-    fontSize: 10,
+    fontSize: text.captionSize,
     fontWeight: 600,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -206,7 +216,7 @@ const styles = stylex.create({
     borderRadius: radius.full,
     backgroundColor: ACCENT_SOFT,
     color: colors.accent,
-    fontSize: 10,
+    fontSize: text.captionSize,
     fontWeight: 600,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -232,7 +242,7 @@ const styles = stylex.create({
     borderStyle: 'solid',
     borderColor: colors.separator,
     color: colors.secondaryLabel,
-    fontSize: 11,
+    fontSize: text.captionSize,
     fontWeight: 500,
     flexShrink: 0,
   },
@@ -248,11 +258,9 @@ const styles = stylex.create({
     gap: 6,
   },
   presetLabel: {
-    fontSize: 11,
+    fontSize: text.captionSize,
     fontWeight: 600,
     color: colors.tertiaryLabel,
-    textTransform: 'uppercase',
-    letterSpacing: '0.03em',
   },
   presetChipRow: {
     display: 'flex',
@@ -271,7 +279,7 @@ const styles = stylex.create({
     borderColor: colors.separator,
     backgroundColor: { default: colors.elevatedBackground, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     fontWeight: 500,
     cursor: 'pointer',
   },
@@ -305,7 +313,7 @@ const styles = stylex.create({
     color: colors.label,
   },
   sectionHint: {
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     lineHeight: '1.45',
     color: colors.secondaryLabel,
   },
@@ -427,7 +435,7 @@ const styles = stylex.create({
     borderColor: colors.separator,
     backgroundColor: { default: colors.background, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     cursor: 'pointer',
   },
   choiceChipActive: {
@@ -454,7 +462,7 @@ const styles = stylex.create({
     borderColor: ACCENT_BORDER,
     backgroundColor: ACCENT_SOFT,
     color: colors.accent,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     fontWeight: 500,
   },
   chipRemoveBtn: {
@@ -480,6 +488,13 @@ const styles = stylex.create({
     gap: 6,
     fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
+  },
+  machineReadonlyRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    flexWrap: 'wrap',
   },
   footerBar: {
     display: 'flex',
@@ -602,6 +617,8 @@ interface SpecialistBotDialogProps {
   readonly mode: 'create' | 'edit';
   readonly editBot?: WorkspaceBot | null;
   readonly preferredMachineId?: MachineId | null;
+  /** Who a new Bot starts out visible to. */
+  readonly initialVisibility?: WorkspaceBot['visibility'];
   readonly onCreated?: (botId: BotId) => void;
   readonly onArchived?: (botId: BotId) => void;
 }
@@ -612,6 +629,7 @@ export function SpecialistBotDialog({
   mode,
   editBot,
   preferredMachineId,
+  initialVisibility = 'private',
   onCreated,
   onArchived,
 }: SpecialistBotDialogProps) {
@@ -619,12 +637,13 @@ export function SpecialistBotDialog({
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
-  const onlineMachineIds = useOnlineMachineIds();
+  const effectiveOnlineMachineIds = useEffectiveOnlineMachineIds();
   const userId = useWorkspaceLocalAccountId();
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const onlineMachines = useOnlineMachines();
-  const { servers: workspaceMcpServers } = useWorkspaceCatalog();
+  const workspaceMcpServers = useWorkspaceCatalogSelector((snapshot) => snapshot.servers);
+  const { avatarsByBotId } = useWorkspaceBotsCatalog();
   const { repos: memoryRepos } = useMemoryRepos();
   const { readFile, writeFile } = useMemoryRepoActions();
   const { createSession, updateSessionMetadata, archiveSession } = useSessionActions();
@@ -673,20 +692,15 @@ export function SpecialistBotDialog({
   const [soulUnavailable, setSoulUnavailable] = useState(false);
   const [memoryBinding, setMemoryBinding] = useState<MemoryBinding | undefined>(undefined);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
+  const [avatarTouched, setAvatarTouched] = useState(false);
   const [visibility, setVisibility] = useState<BotVisibility>('private');
   const [mcpServerIds, setMcpServerIds] = useState<McpServerId[]>([]);
   const [skillNames, setSkillNames] = useState<string[]>([]);
   const [customSkillInput, setCustomSkillInput] = useState('');
+  const [switchMachineOpen, setSwitchMachineOpen] = useState(false);
   const initializedKeyRef = useRef<string | null>(null);
   const soulLoadGenRef = useRef(0);
   const loadedMemoryIdRef = useRef<string | null>(null);
-
-  const effectiveOnlineMachineIds = useMemo(() => {
-    if (!localMachineId || onlineMachineIds.has(localMachineId)) return onlineMachineIds;
-    const next = new Set(onlineMachineIds);
-    next.add(localMachineId);
-    return next;
-  }, [localMachineId, onlineMachineIds]);
 
   const preferredBotMachineId =
     mode === 'edit'
@@ -752,6 +766,7 @@ export function SpecialistBotDialog({
     setSelectedPresetId(null);
     setShowCreateTools(false);
     setCustomSkillInput('');
+    setAvatarTouched(false);
     if (mode === 'edit' && editBot) {
       setName(editBot.name);
       setDescription(editBot.description ?? '');
@@ -777,7 +792,7 @@ export function SpecialistBotDialog({
         setSoulLoading(false);
         setSoulUnavailable(false);
       }
-      setAvatarUrl(editBot.avatarUrl ?? null);
+      setAvatarUrl(resolveBotAvatarUrl(editBot, avatarsByBotId));
       setVisibility(editBot.visibility);
       setSelectedMachineId(editBot.machineId ?? null);
       setSelectedAgentId(editBot.agentConfigId ?? null);
@@ -793,7 +808,7 @@ export function SpecialistBotDialog({
       setSoulLoaded(false);
       setSoulUnavailable(false);
       setAvatarUrl(null);
-      setVisibility('private');
+      setVisibility(initialVisibility);
       const defaultMachineCandidate =
         (preferredMachineId && machineCandidates.find((m) => m.id === preferredMachineId)) ||
         machineCandidates[0] ||
@@ -812,6 +827,7 @@ export function SpecialistBotDialog({
     defaultSoul,
     defaultSoulTone,
     editBot,
+    initialVisibility,
     machineCandidates,
     mode,
     open,
@@ -865,7 +881,7 @@ export function SpecialistBotDialog({
           setInitialLoadedSoul(response.file.content);
           setSoulLoaded(true);
           setSoulUnavailable(false);
-        } else if (response.errorCode === 'not_found') {
+        } else if (!response.ok && response.errorCode === 'not_found') {
           loadedMemoryIdRef.current = selectedMemoryId;
           setSoul('');
           setInitialLoadedSoul('');
@@ -1057,12 +1073,23 @@ export function SpecialistBotDialog({
             }
           }
 
+          const nextAvatarRev =
+            avatarTouched && runtime
+              ? await syncBotAvatarMutation({
+                  runtime,
+                  botId: editBot.id,
+                  currentAvatarRev: editBot.avatarRev,
+                  currentAvatarUrl: resolvedEditAvatarUrl,
+                  nextAvatarUrl: avatarUrl,
+                })
+              : editBot.avatarRev;
+
           await saveBotProfileAndTitle({
             bot: editBot,
             patch: {
               name: cleanName,
               description: description.trim() || undefined,
-              avatarUrl: avatarUrl ?? undefined,
+              avatarRev: nextAvatarRev,
               visibility,
               memory: finalMemoryBinding,
               mcpServerIds: mcpServerIds.length > 0 ? mcpServerIds : undefined,
@@ -1133,6 +1160,10 @@ export function SpecialistBotDialog({
           agentConfig: selectedAgent,
         });
 
+        const avatarRev =
+          avatarUrl && runtime
+            ? await writeWorkspaceBotAvatar(runtime, botId, avatarUrl)
+            : undefined;
         const now = Date.now();
         await upsertBot({
           v: 1,
@@ -1142,7 +1173,7 @@ export function SpecialistBotDialog({
           visibility,
           name: cleanName,
           ...(description.trim() ? { description: description.trim() } : {}),
-          ...(avatarUrl ? { avatarUrl } : {}),
+          ...(avatarRev ? { avatarRev } : {}),
           activeSessionId: created.sessionId,
           machineId: candidate.id,
           agentConfigId: selectedAgent.id,
@@ -1173,8 +1204,12 @@ export function SpecialistBotDialog({
     void runConfirmedAction(
       t,
       async () => {
+        if (editBot.avatarRev && runtime) {
+          await deleteWorkspaceBotAvatar(runtime, editBot.id).catch(() => {});
+        }
         await upsertBot({
           ...editBot,
+          avatarRev: undefined,
           isArchived: true,
           updatedAt: Date.now(),
           revision: editBot.revision + 1,
@@ -1189,6 +1224,19 @@ export function SpecialistBotDialog({
       },
       { failureTitle: t('common.removeNamedFailed', { name: editBot.name }) }
     );
+  };
+
+  const resolvedEditAvatarUrl =
+    mode === 'edit' ? resolveBotAvatarUrl(editBot, avatarsByBotId) : null;
+  useEffect(() => {
+    if (open && mode === 'edit' && !avatarTouched) {
+      setAvatarUrl(resolvedEditAvatarUrl);
+    }
+  }, [avatarTouched, mode, open, resolvedEditAvatarUrl]);
+
+  const handleAvatarChange = (next: string | null) => {
+    setAvatarTouched(true);
+    setAvatarUrl(next);
   };
 
   const toolsCount = mcpServerIds.length + skillNames.length;
@@ -1259,7 +1307,7 @@ export function SpecialistBotDialog({
           <span {...stylex.props(styles.visibilityCardDesc)}>
             {t(
               'bot.specialist.visibilityWorkspaceHint',
-              'Visible under Team Bots for teammates. Each member gets their own private chat.'
+              'Visible under Team Bots for teammates. Everyone shares the same conversation thread.'
             )}
           </span>
         </button>
@@ -1273,7 +1321,7 @@ export function SpecialistBotDialog({
         <BotAvatarPicker
           avatarUrl={avatarUrl}
           alt=""
-          onChange={setAvatarUrl}
+          onChange={handleAvatarChange}
           size="medium"
           defaultVariant="idle"
         />
@@ -1553,7 +1601,8 @@ export function SpecialistBotDialog({
   ];
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <>
+      <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content
         width="min(620px, 94vw)"
         padding="none"
@@ -1763,12 +1812,25 @@ export function SpecialistBotDialog({
                       )}
                     </span>
                   </div>
-                  <span {...stylex.props(styles.machineReadonly)}>
-                    <Laptop size={14} />
-                    {editMachineName ?? t('common.unknown', 'Unknown')}
-                    {editAgentLabel ? ` · ${editAgentLabel}` : ''}
-                    {editModelSummary ? ` · ${editModelSummary}` : ''}
-                  </span>
+                  <div {...stylex.props(styles.machineReadonlyRow)}>
+                    <span {...stylex.props(styles.machineReadonly)}>
+                      <Laptop size={14} />
+                      {editMachineName ?? t('common.unknown', 'Unknown')}
+                      {editAgentLabel ? ` · ${editAgentLabel}` : ''}
+                      {editModelSummary ? ` · ${editModelSummary}` : ''}
+                    </span>
+                    {editBot ? (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="small"
+                        data-specialist-switch-machine-btn=""
+                        onClick={() => setSwitchMachineOpen(true)}
+                      >
+                        {t('bot.switchMachine.action', 'Change machine')}
+                      </Button>
+                    ) : null}
+                  </div>
                 </div>
               </>
             ) : (
@@ -1830,6 +1892,17 @@ export function SpecialistBotDialog({
           </div>
         </div>
       </Dialog.Content>
-    </Dialog.Root>
+      </Dialog.Root>
+      {mode === 'edit' && editBot ? (
+        <SwitchBotMachineDialog
+          open={switchMachineOpen}
+          onOpenChange={setSwitchMachineOpen}
+          bot={editBot}
+          onSwitched={() => {
+            onOpenChange(false);
+          }}
+        />
+      ) : null}
+    </>
   );
 }

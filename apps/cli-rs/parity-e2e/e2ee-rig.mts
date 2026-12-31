@@ -643,8 +643,11 @@ async function setupMachineProjectAndScriptedAcp(input: {
       },
     },
   });
-  assert.equal(saved.status, 200, 'machine/agent-config request failed');
-  assert.ok(saved.data?.ok && saved.data.result?.outcome?.ok, 'scripted Agent save failed');
+  assert.equal(saved.status, 200, `machine/agent-config request failed: ${saved.raw}`);
+  assert.ok(
+    saved.data?.ok && saved.data.result?.outcome?.ok,
+    `scripted Agent save failed: ${saved.raw}`
+  );
 
   const reader = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token);
   await reader.connect();
@@ -1062,13 +1065,39 @@ export async function runLoroTurnAndWaitReply(input: {
   turnId: string;
   inputBlocks?: Array<Record<string, unknown>>;
   timeoutMs?: number;
+  e2eeIntent?: string;
+  rig?: any;
+  machineId?: string;
 }): Promise<{ replyEntry: any; fullHistory: any[] }> {
+  const inputConfig = {
+    prompt: input.prompt,
+    cliType: 'custom',
+    agentType: 'scripted-acp',
+    modelId: 'v2-pro',
+    modeId: 'agent',
+    ...(input.inputBlocks ? { inputBlocks: input.inputBlocks } : {}),
+  };
+  const e2eeIntent =
+    input.e2eeIntent ??
+    (input.rig && input.machineId
+      ? await signUserTurn(input.rig, {
+          machineId: input.machineId,
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          inputConfig,
+        })
+      : undefined);
+  assert.ok(
+    e2eeIntent,
+    `runLoroTurnAndWaitReply requires e2eeIntent or (rig + machineId) for encrypted turn ${input.turnId}`
+  );
   const doc = new LoroDoc();
   appendSessionUserTurn(doc, input.sessionId, input.turnId, input.prompt, {
     userId: input.userId,
     agentType: 'scripted-acp',
     modelId: 'v2-pro',
     modeId: 'agent',
+    e2eeIntent,
     ...(input.inputBlocks ? { inputBlocks: input.inputBlocks } : {}),
   });
   input.dp.sendUpdate(input.workspaceId, input.peerId, input.sessionRoom, {

@@ -36,6 +36,7 @@ const styles = stylex.create({
     maxWidth: '384px',
     fontSize: text.bodySize,
     lineHeight: text.bodyLeading,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   errorText: { color: colors.destructive },

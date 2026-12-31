@@ -1,7 +1,9 @@
-//! Private ordinary-workspace Agent state. Only the display projection enters Flock.
+//! Private machine Agent state. Only the display projection enters Flock.
 use crate::LoroEngineHub;
-use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
+use crate::hub::{flock_key, value_to_wire};
+use lody_ports::{AgentRepublishStep, PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_repo_engine::RoomKey;
+use loro_repo_types::FlockOp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -13,6 +15,12 @@ use std::{
 };
 
 type Rows = BTreeMap<String, Value>;
+type StoreGuard<'a> = parking_lot::MutexGuard<'a, BTreeMap<WorkspaceId, AgentStore>>;
+
+pub(crate) struct AgentStoreFile {
+    path: PathBuf,
+    encrypted_owner: Option<String>,
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +33,8 @@ pub(crate) struct Receipt {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentStore {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    encrypted_owner: Option<String>,
     migrated: bool,
     sequence: u64,
     rows: Vec<Value>,
@@ -104,6 +114,23 @@ fn managed_builtin_agent_type(c: &Value) -> Option<&str> {
     }
     let agent_type = c["agentType"].as_str()?;
     managed_builtin_display_name(agent_type).map(|_| agent_type)
+}
+
+/// Builtin agent types that startup auto-registration and `builtinAgentOptOut` cover.
+/// Matches `isAutoRegisteredBuiltinAgentType` in `packages/shared/src/ai.ts`.
+fn auto_registered_builtin_display_name(agent_type: &str) -> Option<&'static str> {
+    managed_builtin_display_name(agent_type).or(match agent_type {
+        "deepseek" => Some("DeepSeek Harness"),
+        _ => None,
+    })
+}
+
+fn auto_registered_builtin_agent_type(c: &Value) -> Option<&str> {
+    if c["cliType"].as_str() != Some("builtin") {
+        return None;
+    }
+    let agent_type = c["agentType"].as_str()?;
+    auto_registered_builtin_display_name(agent_type).map(|_| agent_type)
 }
 
 fn is_plain_local_agent(c: &Value) -> bool {
@@ -289,8 +316,8 @@ impl AgentStore {
         }
         Ok(())
     }
-    fn load(root: &Path, ws: &WorkspaceId, mid: &str, path: &Path) -> PortResult<Self> {
-        let store: Self = match fs::read(path) {
+    fn load(root: &Path, ws: &WorkspaceId, mid: &str, file: &AgentStoreFile) -> PortResult<Self> {
+        let store: Self = match fs::read(&file.path) {
             Ok(bytes) => {
                 let mut store: Self = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
                 // Older builds recorded an empty migration when Agent settings opened before the
@@ -301,13 +328,21 @@ impl AgentStore {
                 store
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Neither older layout records which encrypted device owned the file.
+                if let Some(owner) = &file.encrypted_owner {
+                    return Ok(Self {
+                        version: 1,
+                        encrypted_owner: Some(owner.clone()),
+                        ..Self::default()
+                    });
+                }
                 let legacy = root.join(format!(
                     "agents-{}.json",
                     hex::encode(Sha256::digest(format!("{}\0{mid}", ws.0)))
                 ));
                 let mut initial = Self {
                     version: 1,
-                    migrated: true,
+                    migrated: false,
                     ..Self::default()
                 };
                 match fs::read(legacy) {
@@ -332,10 +367,14 @@ impl AgentStore {
             }
             Err(_) => return Err(unavailable()),
         };
+        if store.encrypted_owner != file.encrypted_owner {
+            return Err(unavailable());
+        }
         store.validate_loaded(mid)?;
         Ok(store)
     }
-    pub(crate) fn persist(&self, path: &Path) -> PortResult<()> {
+    pub(crate) fn persist(&self, file: &AgentStoreFile) -> PortResult<()> {
+        let path = &file.path;
         let dir = path.parent().ok_or_else(unavailable)?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -423,7 +462,7 @@ impl AgentStore {
         json!({"ok":true,"configs":configs,"preparing":preparing,"pendingReview":pending})
     }
     fn publish(&mut self, id: &str, c: Value, setup: bool) -> Value {
-        if let Some(agent_type) = managed_builtin_agent_type(&c).map(str::to_owned) {
+        if let Some(agent_type) = auto_registered_builtin_agent_type(&c).map(str::to_owned) {
             self.remove("builtinAgentOptOut", &agent_type);
         }
         self.sequence += 1;
@@ -487,6 +526,7 @@ impl AgentStore {
                 v["updatedAt"] = json!(now);
                 if let Some(o) = v.as_object_mut() {
                     o.remove("failureCode");
+                    o.remove("failureDetail");
                 }
                 self.put("providerSetup", id, v);
                 return json!({"ok":true,"id":id});
@@ -576,7 +616,7 @@ impl AgentStore {
         }
         let deleted_builtin_type = if action == "delete" {
             self.get("agentConfig", id)
-                .and_then(managed_builtin_agent_type)
+                .and_then(auto_registered_builtin_agent_type)
                 .map(str::to_owned)
         } else {
             None
@@ -601,7 +641,7 @@ impl AgentStore {
         if let Some(agent_type) = deleted_builtin_type {
             let remaining = self.rows.iter().any(|r| {
                 r["key"][0] == "agentConfig"
-                    && managed_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
+                    && auto_registered_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
             });
             if !remaining && self.get("builtinAgentOptOut", &agent_type).is_none() {
                 self.put(
@@ -615,16 +655,58 @@ impl AgentStore {
     }
 }
 impl LoroEngineHub {
-    pub(crate) fn owner_path(&self, ws: &WorkspaceId) -> PortResult<PathBuf> {
+    fn owner_file(&self, ws: &WorkspaceId) -> PortResult<AgentStoreFile> {
         let dir = self
             .data_dir()
             .and_then(Path::parent)
-            .ok_or_else(unavailable)?;
-        let identity = json!([ws.0, self.machine_id().0]).to_string();
-        Ok(dir
-            .join("agent-configs")
-            .join(format!("{}.json", hex::encode(Sha256::digest(identity)))))
+            .ok_or_else(unavailable)?
+            .join("agent-configs");
+        let mid = &self.machine_id().0;
+        let (dir, identity, encrypted) = match self.workspace_security_mode(ws) {
+            // Preserve the TypeScript ordinaryAgentFile name exactly.
+            lody_ports::WorkspaceSecurityMode::Plaintext => (dir, json!([ws.0, mid]), false),
+            lody_ports::WorkspaceSecurityMode::Unknown => return Err(unavailable()),
+            lody_ports::WorkspaceSecurityMode::Encrypted { genesis_hash } => {
+                let state = self.workspace_e2ee_state(ws).ok_or_else(unavailable)?;
+                let owners = self.keyring_owners.lock();
+                let device = match owners.get(ws) {
+                    Some(keys) => keys.machine_device_id().ok_or_else(unavailable)?,
+                    // Direct content-v0 configuration has one admitted local Ed25519 signer.
+                    None if state.admitted_pubkeys.contains(&state.signing_pubkey) => {
+                        state.signing_pubkey
+                    }
+                    None => return Err(unavailable()),
+                };
+                (
+                    dir.join("encrypted"),
+                    json!([ws.0, mid, genesis_hash, hex::encode(device)]),
+                    true,
+                )
+            }
+        };
+        let digest = hex::encode(Sha256::digest(identity.to_string()));
+        Ok(AgentStoreFile {
+            path: dir.join(format!("{digest}.json")),
+            encrypted_owner: encrypted.then_some(digest),
+        })
     }
+
+    /// Pairing can replace the machine signer without replacing the engine hub.
+    pub(crate) fn lock_agent_store(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<(AgentStoreFile, StoreGuard<'_>)> {
+        let mut stores = self.agents.lock();
+        let file = self.owner_file(ws)?;
+        if stores
+            .get(ws)
+            .is_some_and(|store| store.encrypted_owner != file.encrypted_owner)
+        {
+            stores.remove(ws);
+        }
+        Ok((file, stores))
+    }
+
     pub(crate) fn is_ordinary_workspace(&self, ws: &WorkspaceId) -> bool {
         matches!(
             self.workspace_security_mode(ws),
@@ -633,7 +715,7 @@ impl LoroEngineHub {
     }
 
     fn is_local_only_workspace(ws: &WorkspaceId) -> bool {
-        ws.0 == "local" || ws.0.starts_with("lw_")
+        lody_ports::names_local_workspace(&ws.0)
     }
 
     pub(crate) fn is_unlocked_encrypted_workspace(&self, ws: &WorkspaceId) -> bool {
@@ -655,14 +737,13 @@ impl LoroEngineHub {
         if !self.can_use_agent_store(ws) {
             return Ok(None);
         }
-        let encrypted = self.is_unlocked_encrypted_workspace(ws);
-        let path = self.owner_path(ws)?;
-        let mut stores = self.agents.lock();
+        let (file, mut stores) = self.lock_agent_store(ws)?;
+        let encrypted = file.encrypted_owner.is_some();
         if !stores.contains_key(ws) {
             let root = self.data_dir().ok_or_else(unavailable)?;
-            let store = AgentStore::load(root, ws, &self.machine_id().0, &path)?;
+            let store = AgentStore::load(root, ws, &self.machine_id().0, &file)?;
             if !store.migrated
-                || (!path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty())
+                || (!file.path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty())
             {
                 return if encrypted {
                     Ok(Some(f(&store)))
@@ -688,13 +769,12 @@ impl LoroEngineHub {
         if !self.can_use_agent_store(ws) {
             return Ok(None);
         }
-        let encrypted = self.is_unlocked_encrypted_workspace(ws);
-        let path = self.owner_path(ws)?;
-        let mut stores = self.agents.lock();
+        let (file, mut stores) = self.lock_agent_store(ws)?;
+        let encrypted = file.encrypted_owner.is_some();
         if !stores.contains_key(ws) {
             let root = self.data_dir().ok_or_else(unavailable)?;
-            let store = AgentStore::load(root, ws, &self.machine_id().0, &path)?;
-            if !path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty() {
+            let store = AgentStore::load(root, ws, &self.machine_id().0, &file)?;
+            if !file.path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty() {
                 return if encrypted { Ok(Some(None)) } else { Ok(None) };
             }
             if !store.migrated {
@@ -777,17 +857,16 @@ impl LoroEngineHub {
         if !self.can_use_agent_store(ws) {
             return Ok(Vec::new());
         }
-        let path = self.owner_path(ws)?;
-        let stores = self.agents.lock();
+        let (file, stores) = self.lock_agent_store(ws)?;
         if let Some(store) = stores.get(ws)
             && store.migrated
         {
             return Ok(Vec::new());
         }
         let root = self.data_dir().ok_or_else(unavailable)?;
-        let store = AgentStore::load(root, ws, &self.machine_id().0, &path)?;
+        let store = AgentStore::load(root, ws, &self.machine_id().0, &file)?;
         if store.migrated
-            || (!path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty())
+            || (!file.path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty())
         {
             return Ok(Vec::new());
         }
@@ -911,13 +990,24 @@ impl LoroEngineHub {
             return Ok(());
         }
         let mid = &self.machine_id().0;
-        let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+        let room_id = format!("{}:mf:{mid}", ws.0);
+        let room = RoomKey::flock(room_id.clone());
         if !self.is_remote_room_bootstrapped(ws, &room) {
             return Ok(());
         }
-        let file = self.owner_path(ws)?;
-        let mut stores = self.agents.lock();
-        self.load_and_migrate_store(&mut stores, ws, mid, &file, &room, false)
+        let published = {
+            let (file, mut stores) = self.lock_agent_store(ws)?;
+            self.load_and_migrate_store_report(&mut stores, ws, mid, &file, &room)?
+        };
+        if published {
+            self.notify_push_sink(
+                &ws.0,
+                lody_ports::DataPlaneRoom::FlockDoc {
+                    flock_doc_id: room_id,
+                },
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn load_and_migrate_store(
@@ -925,10 +1015,22 @@ impl LoroEngineHub {
         stores: &mut BTreeMap<WorkspaceId, AgentStore>,
         ws: &WorkspaceId,
         mid: &str,
-        file: &Path,
+        file: &AgentStoreFile,
         room: &RoomKey,
-        keep_all: bool,
     ) -> PortResult<()> {
+        self.load_and_migrate_store_report(stores, ws, mid, file, room)
+            .map(|_| ())
+    }
+
+    fn load_and_migrate_store_report(
+        &self,
+        stores: &mut BTreeMap<WorkspaceId, AgentStore>,
+        ws: &WorkspaceId,
+        mid: &str,
+        file: &AgentStoreFile,
+        room: &RoomKey,
+    ) -> PortResult<bool> {
+        let keep_all = file.encrypted_owner.is_none();
         let can_migrate = if keep_all {
             Self::is_local_only_workspace(ws) || self.is_remote_room_bootstrapped(ws, room)
         } else {
@@ -938,24 +1040,24 @@ impl LoroEngineHub {
             .get(ws)
             .is_some_and(|store| store.migrated || !can_migrate)
         {
-            return Ok(());
+            return Ok(false);
         }
-        let existed = file.try_exists().map_err(|_| unavailable())?;
+        let existed = file.path.try_exists().map_err(|_| unavailable())?;
         if !stores.contains_key(ws) {
-            let mut initial =
+            let initial =
                 AgentStore::load(self.data_dir().ok_or_else(unavailable)?, ws, mid, file)?;
-            if !existed && !can_migrate {
-                initial.migrated = false;
-            }
             stores.insert(ws.clone(), initial);
         }
         if !can_migrate {
-            return Ok(());
+            return Ok(false);
         }
         let store = stores.get_mut(ws).ok_or_else(unavailable)?;
         if !existed || !store.migrated {
             // An untouched empty store that stays empty is already on disk.
-            let mut changed = !existed || !store.is_untouched_empty();
+            let mut changed = !existed
+                || !store.is_untouched_empty()
+                || !store.approved.is_empty()
+                || !store.awaiting.is_empty();
             let mut migrated = if keep_all {
                 self.collect_legacy_meta_agent_configs(ws, mid)?
             } else {
@@ -1022,14 +1124,15 @@ impl LoroEngineHub {
                 let Some(agent_type) = key.get(1) else {
                     continue;
                 };
-                if managed_builtin_display_name(agent_type).is_none()
+                if auto_registered_builtin_display_name(agent_type).is_none()
                     || store.get("builtinAgentOptOut", agent_type).is_some()
                 {
                     continue;
                 }
                 let has_owner_config = store.rows.iter().any(|r| {
                     r["key"][0] == "agentConfig"
-                        && managed_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
+                        && auto_registered_builtin_agent_type(&r["value"])
+                            == Some(agent_type.as_str())
                 });
                 if !has_owner_config {
                     store.put("builtinAgentOptOut", agent_type, row);
@@ -1040,9 +1143,9 @@ impl LoroEngineHub {
             if changed {
                 store.persist(file)?;
             }
-            self.publish_agent_store_to_flock(ws, room, mid, store)?;
+            return self.publish_agent_store_to_flock_immediate(ws, room, mid, store);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn control_agents_with_capabilities(
@@ -1054,22 +1157,20 @@ impl LoroEngineHub {
         if !self.can_use_agent_store(ws) {
             return Err(unavailable());
         }
-        let keep_all = self.is_ordinary_workspace(ws);
         let mid = &self.machine_id().0;
-        let file = self.owner_path(ws)?;
         let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
-        let mut stores = self.agents.lock();
+        let (file, mut stores) = self.lock_agent_store(ws)?;
         // The job probe runs on workspace attach. A store it created before the
         // first Machine Flock sync would record an empty migration and hide every
         // config that the sync then delivers.
         if op["action"] == "_jobs"
             && !stores.contains_key(ws)
             && !self.is_remote_room_bootstrapped(ws, &room)
-            && !file.try_exists().map_err(|_| unavailable())?
+            && !file.path.try_exists().map_err(|_| unavailable())?
         {
             return Ok(json!([]));
         }
-        self.load_and_migrate_store(&mut stores, ws, mid, &file, &room, keep_all)?;
+        self.load_and_migrate_store(&mut stores, ws, mid, &file, &room)?;
         let store = stores.get_mut(ws).ok_or_else(unavailable)?;
         let now = op["_now"].as_u64().unwrap_or(0);
         let result = match op["action"].as_str() {
@@ -1124,7 +1225,8 @@ impl LoroEngineHub {
                         let Some(id) = entry["id"].as_str().filter(|s| !s.trim().is_empty()) else {
                             continue;
                         };
-                        let Some(display_name) = managed_builtin_display_name(cli_type) else {
+                        let Some(display_name) = auto_registered_builtin_display_name(cli_type)
+                        else {
                             continue;
                         };
                         if next.get("builtinAgentOptOut", cli_type).is_some() {
@@ -1198,6 +1300,16 @@ impl LoroEngineHub {
                         } else {
                             json!("verification-failed")
                         };
+                        if let Some(detail) = op["failureDetail"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let capped: String = detail.chars().take(240).collect();
+                            v["failureDetail"] = json!(capped);
+                        } else if let Some(o) = v.as_object_mut() {
+                            o.remove("failureDetail");
+                        }
                     }
                     next.put("providerSetup", id, v);
                 }
@@ -1231,28 +1343,359 @@ impl LoroEngineHub {
                 }
             }
         };
-        self.publish_agent_store_to_flock(ws, &room, mid, store)?;
+        let _step = self.publish_agent_store_through_breaker(ws, &room, mid, store)?;
         if !published_capabilities.is_empty() {
             self.publish_machine_protocol_capabilities(ws, mid, published_capabilities)?;
         }
         Ok(result)
     }
+}
 
-    fn publish_agent_store_to_flock(
+pub(crate) const AGENT_RECOVERY_WINDOW_MS: u64 = 10 * 60 * 1_000;
+pub(crate) const AGENT_MAX_RECOVERIES_IN_WINDOW: usize = 3;
+pub(crate) const AGENT_OPEN_BACKOFF_INITIAL_MS: u64 = 5 * 60 * 1_000;
+pub(crate) const AGENT_OPEN_BACKOFF_MAX_MS: u64 = 60 * 60 * 1_000;
+pub(crate) const AGENT_HALF_OPEN_SETTLE_MS: u64 = 10 * 60 * 1_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentPublishBreakerState {
+    Closed,
+    Open { next_probe_at_ms: u64 },
+    HalfOpen { recovered_at_ms: Option<u64> },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AgentPublishBreaker {
+    state: AgentPublishBreakerState,
+    last_published_projection_digest: Option<[u8; 32]>,
+    recovery_timestamps: VecDeque<u64>,
+    open_backoff_ms: u64,
+}
+
+impl Default for AgentPublishBreaker {
+    fn default() -> Self {
+        Self {
+            state: AgentPublishBreakerState::Closed,
+            last_published_projection_digest: None,
+            recovery_timestamps: VecDeque::new(),
+            open_backoff_ms: AGENT_OPEN_BACKOFF_INITIAL_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BreakerWriteKind {
+    LocalProjectionChanged,
+    ClosedRecovery,
+    HalfOpenRecovery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BreakerDecision {
+    NoOp {
+        close_reason: Option<&'static str>,
+        next_timer_ms: Option<u64>,
+    },
+    Write {
+        kind: BreakerWriteKind,
+    },
+    SuppressAndOpen {
+        double_backoff: bool,
+    },
+    SuppressAlreadyOpen {
+        next_timer_ms: u64,
+    },
+}
+
+impl AgentPublishBreaker {
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> AgentPublishBreakerState {
+        self.state
+    }
+
+    fn prune_window(&mut self, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(AGENT_RECOVERY_WINDOW_MS);
+        while self
+            .recovery_timestamps
+            .front()
+            .is_some_and(|&ts| ts <= cutoff)
+        {
+            self.recovery_timestamps.pop_front();
+        }
+    }
+
+    fn effective_state(&self, now_ms: u64) -> (AgentPublishBreakerState, Option<&'static str>) {
+        match self.state {
+            AgentPublishBreakerState::Open { next_probe_at_ms } if now_ms >= next_probe_at_ms => (
+                AgentPublishBreakerState::HalfOpen {
+                    recovered_at_ms: None,
+                },
+                None,
+            ),
+            AgentPublishBreakerState::HalfOpen {
+                recovered_at_ms: Some(recovered_at),
+            } if now_ms >= recovered_at.saturating_add(AGENT_HALF_OPEN_SETTLE_MS) => {
+                (AgentPublishBreakerState::Closed, Some("settled"))
+            }
+            other => (other, None),
+        }
+    }
+
+    fn enter_open(
+        &mut self,
+        ws: &WorkspaceId,
+        mid: &str,
+        now_ms: u64,
+        families: &[&'static str],
+    ) -> u64 {
+        let backoff_ms = self.open_backoff_ms;
+        let next_probe_at_ms = now_ms.saturating_add(backoff_ms);
+        self.state = AgentPublishBreakerState::Open { next_probe_at_ms };
+        lody_telemetry::tracing::warn!(
+            workspace_id = %ws.0,
+            machine_id = %mid,
+            recoveries = self.recovery_timestamps.len(),
+            families = %families.join(","),
+            next_probe_at_ms,
+            "Machine Agent republish circuit OPEN"
+        );
+        backoff_ms
+    }
+
+    fn transition_half_open_to_closed(&mut self, ws: &WorkspaceId, mid: &str, reason: &str) {
+        self.state = AgentPublishBreakerState::Closed;
+        self.recovery_timestamps.clear();
+        self.open_backoff_ms = AGENT_OPEN_BACKOFF_INITIAL_MS;
+        lody_telemetry::tracing::info!(
+            workspace_id = %ws.0,
+            machine_id = %mid,
+            reason,
+            "Machine Agent republish circuit CLOSED"
+        );
+    }
+
+    /// Purely inspects current state + plan without mutating recovery counters or
+    /// `HalfOpen` recovery timestamps until the underlying Flock write succeeds.
+    fn decide(&self, now_ms: u64, plan: &AgentStorePublishPlan) -> BreakerDecision {
+        let (effective, settled_reason) = self.effective_state(now_ms);
+        if !plan.has_diff() {
+            let close_reason = settled_reason.or_else(|| {
+                matches!(
+                    effective,
+                    AgentPublishBreakerState::HalfOpen {
+                        recovered_at_ms: None
+                    }
+                )
+                .then_some("no-diff")
+            });
+            let next_timer_ms = if close_reason.is_some() {
+                None
+            } else {
+                match effective {
+                    AgentPublishBreakerState::Open { next_probe_at_ms } => {
+                        Some(next_probe_at_ms.saturating_sub(now_ms))
+                    }
+                    AgentPublishBreakerState::HalfOpen {
+                        recovered_at_ms: Some(recovered_at),
+                    } => Some(
+                        recovered_at
+                            .saturating_add(AGENT_HALF_OPEN_SETTLE_MS)
+                            .saturating_sub(now_ms),
+                    ),
+                    _ => None,
+                }
+            };
+            return BreakerDecision::NoOp {
+                close_reason,
+                next_timer_ms,
+            };
+        }
+
+        // Local projection changed since last publish: write immediately even when OPEN,
+        // without resetting backoff or counting as a recovery.
+        let local_projection_changed = self
+            .last_published_projection_digest
+            .is_some_and(|prev| prev != plan.projection_digest);
+        if local_projection_changed {
+            return BreakerDecision::Write {
+                kind: BreakerWriteKind::LocalProjectionChanged,
+            };
+        }
+
+        // Projection unchanged (including first publish after startup): governed recovery.
+        match effective {
+            AgentPublishBreakerState::Open { next_probe_at_ms } => {
+                BreakerDecision::SuppressAlreadyOpen {
+                    next_timer_ms: next_probe_at_ms.saturating_sub(now_ms),
+                }
+            }
+            AgentPublishBreakerState::HalfOpen {
+                recovered_at_ms: Some(_),
+            } => BreakerDecision::SuppressAndOpen {
+                double_backoff: true,
+            },
+            AgentPublishBreakerState::HalfOpen {
+                recovered_at_ms: None,
+            } => BreakerDecision::Write {
+                kind: BreakerWriteKind::HalfOpenRecovery,
+            },
+            AgentPublishBreakerState::Closed => {
+                let cutoff = now_ms.saturating_sub(AGENT_RECOVERY_WINDOW_MS);
+                let active_count = self
+                    .recovery_timestamps
+                    .iter()
+                    .filter(|&&ts| ts > cutoff)
+                    .count();
+                if active_count >= AGENT_MAX_RECOVERIES_IN_WINDOW {
+                    BreakerDecision::SuppressAndOpen {
+                        double_backoff: false,
+                    }
+                } else {
+                    BreakerDecision::Write {
+                        kind: BreakerWriteKind::ClosedRecovery,
+                    }
+                }
+            }
+        }
+    }
+
+    fn commit_no_op(
+        &mut self,
+        ws: &WorkspaceId,
+        mid: &str,
+        projection_digest: [u8; 32],
+        close_reason: Option<&'static str>,
+        next_timer_ms: Option<u64>,
+    ) -> Option<u64> {
+        self.last_published_projection_digest = Some(projection_digest);
+        if let Some(reason) = close_reason {
+            self.transition_half_open_to_closed(ws, mid, reason);
+        }
+        next_timer_ms
+    }
+
+    fn commit_write(
+        &mut self,
+        ws: &WorkspaceId,
+        mid: &str,
+        now_ms: u64,
+        projection_digest: [u8; 32],
+        kind: BreakerWriteKind,
+    ) -> Option<u64> {
+        let (effective, settled_reason) = self.effective_state(now_ms);
+        if let Some(reason) = settled_reason {
+            self.transition_half_open_to_closed(ws, mid, reason);
+        } else {
+            self.state = effective;
+        }
+        self.last_published_projection_digest = Some(projection_digest);
+        match kind {
+            BreakerWriteKind::LocalProjectionChanged => match self.state {
+                AgentPublishBreakerState::Open { next_probe_at_ms } => {
+                    Some(next_probe_at_ms.saturating_sub(now_ms))
+                }
+                AgentPublishBreakerState::HalfOpen {
+                    recovered_at_ms: Some(recovered_at),
+                } => Some(
+                    recovered_at
+                        .saturating_add(AGENT_HALF_OPEN_SETTLE_MS)
+                        .saturating_sub(now_ms),
+                ),
+                _ => None,
+            },
+            BreakerWriteKind::ClosedRecovery => {
+                self.prune_window(now_ms);
+                self.recovery_timestamps.push_back(now_ms);
+                None
+            }
+            BreakerWriteKind::HalfOpenRecovery => {
+                self.state = AgentPublishBreakerState::HalfOpen {
+                    recovered_at_ms: Some(now_ms),
+                };
+                Some(AGENT_HALF_OPEN_SETTLE_MS)
+            }
+        }
+    }
+
+    fn commit_suppress_and_open(
+        &mut self,
+        ws: &WorkspaceId,
+        mid: &str,
+        now_ms: u64,
+        families: &[&'static str],
+        double_backoff: bool,
+    ) -> u64 {
+        self.prune_window(now_ms);
+        if double_backoff {
+            self.open_backoff_ms = self
+                .open_backoff_ms
+                .saturating_mul(2)
+                .min(AGENT_OPEN_BACKOFF_MAX_MS);
+        }
+        self.enter_open(ws, mid, now_ms, families)
+    }
+
+    fn record_local_publish(&mut self, projection_digest: [u8; 32]) {
+        self.last_published_projection_digest = Some(projection_digest);
+    }
+}
+
+struct AgentStorePublishPlan {
+    projection_digest: [u8; 32],
+    ops: Vec<FlockOp>,
+    families: Vec<&'static str>,
+}
+
+impl AgentStorePublishPlan {
+    fn has_diff(&self) -> bool {
+        !self.ops.is_empty()
+    }
+}
+
+fn canonicalize_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_value(v));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_value).collect()),
+        other => other.clone(),
+    }
+}
+
+impl LoroEngineHub {
+    fn plan_agent_store_publish(
         &self,
         ws: &WorkspaceId,
         room: &RoomKey,
         mid: &str,
         store: &AgentStore,
-    ) -> PortResult<bool> {
-        if !store.migrated {
-            return Ok(false);
+    ) -> PortResult<Option<AgentStorePublishPlan>> {
+        // Before first sync completes, an untouched store must not touch the shared
+        // Machine Flock; explicit local mutations publish additively without pruning.
+        if !store.migrated
+            && store.rows.is_empty()
+            && store.pending_review.is_empty()
+            && store.deleted.is_empty()
+        {
+            return Ok(None);
         }
-        // In an encrypted workspace a shared row this machine does not know is never usable, so
-        // it is removed. An ordinary workspace keeps it: a store that once missed the first sync
-        // must not erase the synced Agents it failed to import.
-        let prune_unknown = !self.is_ordinary_workspace(ws);
-        let mut changed = false;
+        // After migration in an encrypted workspace, a shared row this machine does not know is
+        // never usable and is removed. Before migration finishes, or in an ordinary workspace,
+        // unknown shared rows are kept so synced Agents that have not been imported yet are not
+        // erased.
+        let prune_unknown = store.migrated && store.encrypted_owner.is_some();
+        let mut ops: Vec<FlockOp> = Vec::new();
+        let mut families: BTreeSet<&'static str> = BTreeSet::new();
+        let mut projection_entries: BTreeMap<(String, String), Value> = BTreeMap::new();
+
         for family in ["agentConfig", "providerSetup"] {
             let mut desired = Rows::new();
             for r in &store.rows {
@@ -1279,26 +1722,37 @@ impl LoroEngineHub {
                     desired.insert(id.into(), v);
                 }
             }
+            for (id, v) in &desired {
+                projection_entries.insert((family.to_string(), id.clone()), canonicalize_value(v));
+            }
             for (key, old) in self.flock_scan_prefix(ws, room, &[family])? {
                 let Some(id) = key.get(1) else { continue };
                 match desired.remove(id) {
                     Some(v) if old != v => {
-                        self.flock_put(ws, room, &[family, id], &v)?;
-                        changed = true;
+                        ops.push(FlockOp::Put {
+                            key: flock_key(&[family, id]),
+                            value: value_to_wire(&v)?,
+                        });
+                        families.insert(family);
                     }
                     None if store.deleted.contains(id)
                         || store.get("agentConfig", id).is_some()
                         || (prune_unknown && is_own_machine_flock_row(family, &old, mid)) =>
                     {
-                        self.flock_delete(ws, room, &[family, id])?;
-                        changed = true;
+                        ops.push(FlockOp::Delete {
+                            key: flock_key(&[family, id]),
+                        });
+                        families.insert(family);
                     }
                     _ => {}
                 }
             }
             for (id, v) in desired {
-                self.flock_put(ws, room, &[family, &id], &v)?;
-                changed = true;
+                ops.push(FlockOp::Put {
+                    key: flock_key(&[family, &id]),
+                    value: value_to_wire(&v)?,
+                });
+                families.insert(family);
             }
         }
         let mut desired_opt_outs = Rows::new();
@@ -1309,43 +1763,179 @@ impl LoroEngineHub {
             let agent_type = r["key"][1].as_str().ok_or_else(unavailable)?;
             desired_opt_outs.insert(agent_type.into(), r["value"].clone());
         }
+        for (agent_type, v) in &desired_opt_outs {
+            projection_entries.insert(
+                ("builtinAgentOptOut".to_string(), agent_type.clone()),
+                canonicalize_value(v),
+            );
+        }
         for (key, old) in self.flock_scan_prefix(ws, room, &["builtinAgentOptOut"])? {
             let Some(agent_type) = key.get(1) else {
                 continue;
             };
             match desired_opt_outs.remove(agent_type) {
                 Some(v) if old != v => {
-                    self.flock_put(ws, room, &["builtinAgentOptOut", agent_type], &v)?;
-                    changed = true;
+                    ops.push(FlockOp::Put {
+                        key: flock_key(&["builtinAgentOptOut", agent_type]),
+                        value: value_to_wire(&v)?,
+                    });
+                    families.insert("builtinAgentOptOut");
                 }
-                None => {
-                    self.flock_delete(ws, room, &["builtinAgentOptOut", agent_type])?;
-                    changed = true;
+                None if store.migrated
+                    || store.rows.iter().any(|r| {
+                        r["key"][0] == "agentConfig"
+                            && auto_registered_builtin_agent_type(&r["value"])
+                                == Some(agent_type.as_str())
+                    }) =>
+                {
+                    ops.push(FlockOp::Delete {
+                        key: flock_key(&["builtinAgentOptOut", agent_type]),
+                    });
+                    families.insert("builtinAgentOptOut");
                 }
                 _ => {}
             }
         }
         for (agent_type, v) in desired_opt_outs {
-            self.flock_put(ws, room, &["builtinAgentOptOut", &agent_type], &v)?;
-            changed = true;
+            ops.push(FlockOp::Put {
+                key: flock_key(&["builtinAgentOptOut", &agent_type]),
+                value: value_to_wire(&v)?,
+            });
+            families.insert("builtinAgentOptOut");
         }
-        Ok(changed)
+
+        let mut hasher = Sha256::new();
+        let encoded = serde_json::to_vec(&json!({
+            "rows": projection_entries
+                .into_iter()
+                .map(|((f, id), v)| json!([f, id, v]))
+                .collect::<Vec<_>>(),
+            "deleted": store.deleted.iter().collect::<Vec<_>>(),
+        }))
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        hasher.update(encoded);
+        let projection_digest: [u8; 32] = hasher.finalize().into();
+
+        Ok(Some(AgentStorePublishPlan {
+            projection_digest,
+            ops,
+            families: families.into_iter().collect(),
+        }))
+    }
+
+    /// One-time migration write: publishes immediately without consuming recovery budget.
+    fn publish_agent_store_to_flock_immediate(
+        &self,
+        ws: &WorkspaceId,
+        room: &RoomKey,
+        mid: &str,
+        store: &AgentStore,
+    ) -> PortResult<bool> {
+        let Some(plan) = self.plan_agent_store_publish(ws, room, mid, store)? else {
+            return Ok(false);
+        };
+        let digest = plan.projection_digest;
+        let has_diff = plan.has_diff();
+        if has_diff {
+            self.flock_apply_ops(ws, room, plan.ops)?;
+        }
+        self.agent_publish_breakers
+            .lock()
+            .entry(ws.clone())
+            .or_default()
+            .record_local_publish(digest);
+        Ok(has_diff)
+    }
+
+    /// Evaluates a publish plan against the per-workspace circuit breaker, executes the
+    /// batched Flock write first, and commits breaker state only after the write succeeds.
+    fn publish_agent_store_through_breaker(
+        &self,
+        ws: &WorkspaceId,
+        room: &RoomKey,
+        mid: &str,
+        store: &AgentStore,
+    ) -> PortResult<AgentRepublishStep> {
+        let Some(plan) = self.plan_agent_store_publish(ws, room, mid, store)? else {
+            return Ok(AgentRepublishStep::default());
+        };
+        let now_ms = self.now_epoch_ms();
+        let decision = {
+            let mut breakers = self.agent_publish_breakers.lock();
+            let breaker = breakers.entry(ws.clone()).or_default();
+            breaker.decide(now_ms, &plan)
+        };
+        match decision {
+            BreakerDecision::NoOp {
+                close_reason,
+                next_timer_ms,
+            } => {
+                let next_timer_ms = self
+                    .agent_publish_breakers
+                    .lock()
+                    .entry(ws.clone())
+                    .or_default()
+                    .commit_no_op(ws, mid, plan.projection_digest, close_reason, next_timer_ms);
+                Ok(AgentRepublishStep {
+                    published: false,
+                    next_timer_ms,
+                })
+            }
+            BreakerDecision::Write { kind } => {
+                self.flock_apply_ops(ws, room, plan.ops)?;
+                let next_timer_ms = self
+                    .agent_publish_breakers
+                    .lock()
+                    .entry(ws.clone())
+                    .or_default()
+                    .commit_write(ws, mid, now_ms, plan.projection_digest, kind);
+                Ok(AgentRepublishStep {
+                    published: true,
+                    next_timer_ms,
+                })
+            }
+            BreakerDecision::SuppressAndOpen { double_backoff } => {
+                let delay = self
+                    .agent_publish_breakers
+                    .lock()
+                    .entry(ws.clone())
+                    .or_default()
+                    .commit_suppress_and_open(ws, mid, now_ms, &plan.families, double_backoff);
+                Ok(AgentRepublishStep {
+                    published: false,
+                    next_timer_ms: Some(delay),
+                })
+            }
+            BreakerDecision::SuppressAlreadyOpen { next_timer_ms } => Ok(AgentRepublishStep {
+                published: false,
+                next_timer_ms: Some(next_timer_ms),
+            }),
+        }
     }
 
     /// Re-publishes this machine's authoritative private Agent store rows into
-    /// `<ws>:mf:<mid>` whenever another client altered or removed them.
-    /// Mirrors TS `WorkspaceDocument.publishMachineAgents()`.
+    /// `<ws>:mf:<mid>` whenever another client altered or removed them, gated
+    /// by the per-workspace circuit breaker.
     pub(crate) fn republish_machine_agents(&self, ws: &WorkspaceId) -> PortResult<bool> {
+        Ok(self.republish_machine_agents_scheduled(ws)?.published)
+    }
+
+    /// Re-publishes through the per-workspace circuit breaker and returns both
+    /// whether a write occurred and any timer delay (ms) for `OPEN`/`HALF_OPEN`.
+    pub(crate) fn republish_machine_agents_scheduled(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<AgentRepublishStep> {
         if !self.can_use_agent_store(ws) || self.data_dir().is_none() {
-            return Ok(false);
+            return Ok(AgentRepublishStep::default());
         }
         let mid = &self.machine_id().0;
         let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
         match self.with_migrated_owner_store(ws, |store| {
-            self.publish_agent_store_to_flock(ws, &room, mid, store)
+            self.publish_agent_store_through_breaker(ws, &room, mid, store)
         })? {
             Some(res) => res,
-            None => Ok(false),
+            None => Ok(AgentRepublishStep::default()),
         }
     }
 }
@@ -1425,6 +2015,375 @@ mod republish_tests {
         assert!(!hub.republish_machine_agents(&ws).expect("idempotent 2"));
     }
 
+    #[test]
+    fn circuit_breaker_bounds_same_id_and_encrypted_conflicts_while_ordinary_disjoint_ids_converge()
+    {
+        use lody_ports::VirtualClock;
+        use std::sync::Arc;
+
+        let shared_mid = "d6c4c5be-ad92-5422-a207-b0229d1e4e54";
+        let sync_mf_rows =
+            |ws: &WorkspaceId, mf_room: &RoomKey, src: &LoroEngineHub, dst: &LoroEngineHub| {
+                let src_rows: BTreeMap<String, Value> = src
+                    .flock_scan_prefix(ws, mf_room, &["agentConfig"])
+                    .expect("scan src")
+                    .into_iter()
+                    .filter_map(|(k, v)| k.get(1).cloned().map(|id| (id, v)))
+                    .collect();
+                let dst_rows: BTreeSet<String> = dst
+                    .flock_scan_prefix(ws, mf_room, &["agentConfig"])
+                    .expect("scan dst")
+                    .into_iter()
+                    .filter_map(|(k, _)| k.get(1).cloned())
+                    .collect();
+                for id in dst_rows {
+                    if !src_rows.contains_key(&id) {
+                        dst.flock_delete(ws, mf_room, &["agentConfig", &id])
+                            .expect("delete missing");
+                    }
+                }
+                for (id, value) in src_rows {
+                    dst.flock_put(ws, mf_room, &["agentConfig", &id], &value)
+                        .expect("replicate row");
+                }
+            };
+
+        // 1) Same agentConfig ID with conflicting values: bounded recoveries (<= 6 total) then OPEN,
+        //    0 writes before 5m probe, and auto-recovers to Closed after peer stops + 5m probe + 10m settle.
+        {
+            let clock = Arc::new(VirtualClock::new(1_000_000));
+            let dir_a = tempfile::tempdir().expect("tempdir a");
+            let dir_b = tempfile::tempdir().expect("tempdir b");
+            let hub_a =
+                LoroEngineHub::open_dir(dir_a.path(), MachineId(shared_mid.into())).expect("hub a");
+            let hub_b =
+                LoroEngineHub::open_dir(dir_b.path(), MachineId(shared_mid.into())).expect("hub b");
+            hub_a.set_clock(Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>);
+            hub_b.set_clock(Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>);
+            let ws = WorkspaceId("ws-shared".into());
+            let mf_room = RoomKey::flock(format!("{}:{}:{}", ws.0, "mf", shared_mid));
+            hub_a.mark_remote_room_bootstrapped(&ws, &mf_room);
+            hub_b.mark_remote_room_bootstrapped(&ws, &mf_room);
+
+            assert_eq!(
+                hub_a
+                    .control_agents(
+                        &ws,
+                        save_op(
+                            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                            "agent-shared",
+                            "Host A Claude",
+                            shared_mid,
+                            Value::Null,
+                        ),
+                    )
+                    .expect("save a")["ok"],
+                true
+            );
+            assert_eq!(
+                hub_b
+                    .control_agents(
+                        &ws,
+                        save_op(
+                            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                            "agent-shared",
+                            "Host B Claude",
+                            shared_mid,
+                            Value::Null,
+                        ),
+                    )
+                    .expect("save b")["ok"],
+                true
+            );
+
+            let mut total_recoveries = 0usize;
+            for round in 0..20 {
+                clock.advance_ms(1_000);
+                if round % 2 == 0 {
+                    sync_mf_rows(&ws, &mf_room, &hub_a, &hub_b);
+                    if hub_b.republish_machine_agents(&ws).expect("republish b") {
+                        total_recoveries += 1;
+                    }
+                } else {
+                    sync_mf_rows(&ws, &mf_room, &hub_b, &hub_a);
+                    if hub_a.republish_machine_agents(&ws).expect("republish a") {
+                        total_recoveries += 1;
+                    }
+                }
+            }
+            assert!(
+                total_recoveries <= 6,
+                "expected <= 6 total recoveries, got {total_recoveries}"
+            );
+            // Hub B hits its 4th recovery first and trips OPEN without writing, halting the loop.
+            assert!(matches!(
+                hub_b
+                    .agent_publish_breakers
+                    .lock()
+                    .get(&ws)
+                    .map(|b| b.state()),
+                Some(AgentPublishBreakerState::Open { .. })
+            ));
+
+            // Before 5m probe elapses: 0 writes even on repeated remote events or read-only `list`.
+            clock.advance_ms(AGENT_OPEN_BACKOFF_INITIAL_MS - 30_000);
+            sync_mf_rows(&ws, &mf_room, &hub_a, &hub_b);
+            assert!(!hub_b.republish_machine_agents(&ws).expect("suppressed"));
+            for _ in 0..3 {
+                let listed = hub_b
+                    .control_agents(&ws, json!({ "action": "list" }))
+                    .expect("list while open");
+                assert_eq!(listed["ok"], true);
+            }
+            // Shared `:mf:` row on hub_b must still hold Host A's value (read-only `list` did NOT bypass OPEN).
+            assert_eq!(
+                hub_b
+                    .flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-shared"])
+                    .expect("read mf")
+                    .expect("row")["name"],
+                "Host A Claude"
+            );
+
+            // A real local rename while OPEN publishes once immediately without resetting OPEN backoff.
+            let renamed = hub_b
+                .control_agents(
+                    &ws,
+                    save_op(
+                        "b2222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                        "agent-shared",
+                        "Host B Renamed",
+                        shared_mid,
+                        json!(1),
+                    ),
+                )
+                .expect("rename while open");
+            assert_eq!(renamed["ok"], true);
+            assert_eq!(
+                hub_b
+                    .flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-shared"])
+                    .expect("read mf after rename")
+                    .expect("row")["name"],
+                "Host B Renamed"
+            );
+            assert!(matches!(
+                hub_b
+                    .agent_publish_breakers
+                    .lock()
+                    .get(&ws)
+                    .map(|b| b.state()),
+                Some(AgentPublishBreakerState::Open { .. })
+            ));
+
+            // Re-tamper with Host A's row before Hub A stops so the 5m probe exercises HalfOpen recovery -> 10m settle.
+            sync_mf_rows(&ws, &mf_room, &hub_a, &hub_b);
+            clock.advance_ms(60_000);
+            let probe = hub_b
+                .republish_machine_agents_scheduled(&ws)
+                .expect("half-open probe");
+            assert!(probe.published);
+            assert_eq!(probe.next_timer_ms, Some(AGENT_HALF_OPEN_SETTLE_MS));
+            assert_eq!(
+                hub_b
+                    .flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-shared"])
+                    .expect("read mf after probe")
+                    .expect("row")["name"],
+                "Host B Renamed"
+            );
+            clock.advance_ms(AGENT_HALF_OPEN_SETTLE_MS);
+            let settled = hub_b
+                .republish_machine_agents_scheduled(&ws)
+                .expect("settled");
+            assert!(!settled.published);
+            assert_eq!(
+                hub_b
+                    .agent_publish_breakers
+                    .lock()
+                    .get(&ws)
+                    .map(|b| b.state()),
+                Some(AgentPublishBreakerState::Closed)
+            );
+        }
+
+        // 2) Encrypted workspace with disjoint IDs (prune_unknown = true): bounded recoveries (<= 6) then OPEN.
+        {
+            let clock = Arc::new(VirtualClock::new(2_000_000));
+            let dir_a = tempfile::tempdir().expect("tempdir enc a");
+            let dir_b = tempfile::tempdir().expect("tempdir enc b");
+            let hub_a =
+                LoroEngineHub::open_dir(dir_a.path(), MachineId(shared_mid.into())).expect("hub a");
+            let hub_b =
+                LoroEngineHub::open_dir(dir_b.path(), MachineId(shared_mid.into())).expect("hub b");
+            hub_a.set_clock(Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>);
+            hub_b.set_clock(Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>);
+            let ws = WorkspaceId("ws-enc".into());
+            let mf_room = RoomKey::flock(format!("{}:{}:{}", ws.0, "mf", shared_mid));
+            hub_a
+                .configure_workspace_e2ee(&ws, [1; 32], [2; 32], &[])
+                .expect("e2ee a");
+            hub_b
+                .configure_workspace_e2ee(&ws, [1; 32], [2; 32], &[])
+                .expect("e2ee b");
+            hub_a.mark_remote_room_bootstrapped(&ws, &mf_room);
+            hub_b.mark_remote_room_bootstrapped(&ws, &mf_room);
+
+            assert_eq!(
+                hub_a
+                    .control_agents(
+                        &ws,
+                        save_op(
+                            "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                            "agent-enc-a",
+                            "Enc A",
+                            shared_mid,
+                            Value::Null,
+                        ),
+                    )
+                    .expect("save enc a")["ok"],
+                true
+            );
+            assert_eq!(
+                hub_b
+                    .control_agents(
+                        &ws,
+                        save_op(
+                            "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                            "agent-enc-b",
+                            "Enc B",
+                            shared_mid,
+                            Value::Null,
+                        ),
+                    )
+                    .expect("save enc b")["ok"],
+                true
+            );
+
+            let mut total_recoveries = 0usize;
+            for round in 0..20 {
+                clock.advance_ms(1_000);
+                if round % 2 == 0 {
+                    sync_mf_rows(&ws, &mf_room, &hub_a, &hub_b);
+                    if hub_b
+                        .republish_machine_agents(&ws)
+                        .expect("republish enc b")
+                    {
+                        total_recoveries += 1;
+                    }
+                } else {
+                    sync_mf_rows(&ws, &mf_room, &hub_b, &hub_a);
+                    if hub_a
+                        .republish_machine_agents(&ws)
+                        .expect("republish enc a")
+                    {
+                        total_recoveries += 1;
+                    }
+                }
+            }
+            assert!(
+                total_recoveries <= 6,
+                "expected <= 6 encrypted recoveries, got {total_recoveries}"
+            );
+            assert!(matches!(
+                hub_b
+                    .agent_publish_breakers
+                    .lock()
+                    .get(&ws)
+                    .map(|b| b.state()),
+                Some(AgentPublishBreakerState::Open { .. })
+            ));
+        }
+
+        // 3) Ordinary workspace with disjoint IDs: merges and converges without tripping OPEN.
+        {
+            let clock = Arc::new(VirtualClock::new(3_000_000));
+            let dir_a = tempfile::tempdir().expect("tempdir ord a");
+            let dir_b = tempfile::tempdir().expect("tempdir ord b");
+            let hub_a =
+                LoroEngineHub::open_dir(dir_a.path(), MachineId(shared_mid.into())).expect("hub a");
+            let hub_b =
+                LoroEngineHub::open_dir(dir_b.path(), MachineId(shared_mid.into())).expect("hub b");
+            hub_a.set_clock(Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>);
+            hub_b.set_clock(Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>);
+            let ws = WorkspaceId("ws-ord".into());
+            let mf_room = RoomKey::flock(format!("{}:{}:{}", ws.0, "mf", shared_mid));
+            hub_a.mark_remote_room_bootstrapped(&ws, &mf_room);
+            hub_b.mark_remote_room_bootstrapped(&ws, &mf_room);
+
+            assert_eq!(
+                hub_a
+                    .control_agents(
+                        &ws,
+                        save_op(
+                            "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+                            "agent-ord-a",
+                            "Ord A",
+                            shared_mid,
+                            Value::Null,
+                        ),
+                    )
+                    .expect("save ord a")["ok"],
+                true
+            );
+            assert_eq!(
+                hub_b
+                    .control_agents(
+                        &ws,
+                        save_op(
+                            "ffffffff-ffff-4fff-8fff-ffffffffffff",
+                            "agent-ord-b",
+                            "Ord B",
+                            shared_mid,
+                            Value::Null,
+                        ),
+                    )
+                    .expect("save ord b")["ok"],
+                true
+            );
+
+            // Additive merge across ordinary workspace (both rows preserved, converges immediately).
+            let a_row = hub_a
+                .flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-ord-a"])
+                .unwrap()
+                .unwrap();
+            let b_row = hub_b
+                .flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-ord-b"])
+                .unwrap()
+                .unwrap();
+            hub_b
+                .flock_put(&ws, &mf_room, &["agentConfig", "agent-ord-a"], &a_row)
+                .unwrap();
+            hub_a
+                .flock_put(&ws, &mf_room, &["agentConfig", "agent-ord-b"], &b_row)
+                .unwrap();
+
+            assert!(
+                !hub_a
+                    .republish_machine_agents(&ws)
+                    .expect("ord a converges")
+            );
+            assert!(
+                !hub_b
+                    .republish_machine_agents(&ws)
+                    .expect("ord b converges")
+            );
+            assert_eq!(
+                hub_a
+                    .agent_publish_breakers
+                    .lock()
+                    .get(&ws)
+                    .map(|b| b.state()),
+                Some(AgentPublishBreakerState::Closed)
+            );
+            assert_eq!(
+                hub_b
+                    .agent_publish_breakers
+                    .lock()
+                    .get(&ws)
+                    .map(|b| b.state()),
+                Some(AgentPublishBreakerState::Closed)
+            );
+        }
+    }
+
     fn save_op(op_id: &str, id: &str, name: &str, mid: &str, expected_rev: Value) -> Value {
         json!({
             "action": "save",
@@ -1477,7 +2436,7 @@ mod republish_tests {
         assert_eq!(pre["ok"], true);
         assert_eq!(pre["configs"], json!([]));
         assert!(
-            !hub.owner_path(&ws).expect("owner path").exists(),
+            !hub.owner_file(&ws).expect("owner file").path.exists(),
             "list before first sync must not persist an empty migrated store"
         );
 
@@ -1645,7 +2604,7 @@ mod republish_tests {
                 "local-only workspace {ws_id} must migrate immediately without remote sync: {listed}"
             );
             assert!(
-                hub.owner_path(&ws).expect("owner path").exists(),
+                hub.owner_file(&ws).expect("owner file").path.exists(),
                 "local-only workspace {ws_id} should persist migrated store immediately"
             );
         }
@@ -1710,24 +2669,16 @@ mod republish_tests {
     }
 
     fn write_empty_migrated_store(hub: &LoroEngineHub, ws: &WorkspaceId) -> PathBuf {
-        let path = hub.owner_path(ws).expect("owner path");
-        fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
-        fs::write(
-            &path,
-            serde_json::to_vec(&json!({
-                "version": 1,
-                "migrated": true,
-                "sequence": 0,
-                "rows": [],
-                "revisions": {},
-                "deleted": [],
-                "pendingReview": [],
-                "operations": []
-            }))
-            .expect("json"),
-        )
+        let file = hub.owner_file(ws).expect("owner file");
+        AgentStore {
+            version: 1,
+            migrated: true,
+            encrypted_owner: file.encrypted_owner.clone(),
+            ..AgentStore::default()
+        }
+        .persist(&file)
         .expect("write empty migrated store");
-        path
+        file.path
     }
 
     #[test]
@@ -1817,7 +2768,7 @@ mod republish_tests {
                 )
                 .expect("delete");
             assert_eq!(deleted["ok"], true);
-            hub.owner_path(&ws).expect("owner path")
+            hub.owner_file(&ws).expect("owner file").path
         };
 
         // Reopen with a stale synced row present alongside another config.
@@ -1843,6 +2794,40 @@ mod republish_tests {
                     .iter()
                     .any(|v| v == "cfg-only")
         );
+    }
+
+    #[test]
+    fn encrypted_store_rejects_a_misplaced_file_without_overwriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mid = MachineId("same-host".into());
+        let ws = WorkspaceId("encrypted".into());
+        let hub = LoroEngineHub::open_dir(dir.path(), mid).unwrap();
+        hub.configure_workspace_e2ee(&ws, [1; 32], [2; 32], &[])
+            .unwrap();
+        let path = write_empty_migrated_store(&hub, &ws);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        let mut contents: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        contents["encryptedOwner"] = json!("another-owner");
+        let bytes = serde_json::to_vec(&contents).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        hub.mark_remote_room_bootstrapped(&ws, &RoomKey::flock("encrypted:mf:same-host"));
+        assert!(hub.control_agents(&ws, json!({"action":"list"})).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

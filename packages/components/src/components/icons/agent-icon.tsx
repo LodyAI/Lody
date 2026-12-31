@@ -44,7 +44,6 @@ export function getAgentDisplayName(
   // Custom agentTypes are per-config uuid slugs; the config's `name` is the
   // real display name, which callers with access to the config should prefer.
   if (cliType === 'custom') return 'Custom Agent';
-  if (agentType === 'antigravity-acp') return 'Antigravity ACP (Legacy)';
   return getRegistryNameMap().get(agentType) ?? agentType;
 }
 
@@ -74,6 +73,16 @@ export type AgentIconSlug =
   | { kind: 'builtin'; agentType: BuiltinAgentType }
   | { kind: 'registry'; agentType: string };
 
+const DEMO_CUSTOM_AGENT_ICONS: ReadonlyMap<string, AgentIconSlug> = new Map([
+  ['custom-demo-claude', { kind: 'builtin', agentType: 'claude' }],
+  ['custom-demo-codex', { kind: 'builtin', agentType: 'codex' }],
+  ['custom-demo-antigravity', { kind: 'builtin', agentType: 'antigravity' }],
+  ['custom-demo-gemini', { kind: 'registry', agentType: 'gemini' }],
+  ['custom-demo-kimi', { kind: 'builtin', agentType: 'kimi' }],
+  ['custom-demo-devin', { kind: 'builtin', agentType: 'devin' }],
+  ['custom-demo-pi', { kind: 'builtin', agentType: 'pi' }],
+]);
+
 export function AgentIcon({
   cliType,
   agentType,
@@ -92,14 +101,17 @@ export function AgentIcon({
   env?: Record<string, string>;
   className?: string;
 }) {
+  const demoIcon = cliType === 'custom' ? DEMO_CUSTOM_AGENT_ICONS.get(agentType) : undefined;
+  const resolvedCliType = demoIcon ? demoIcon.kind : cliType;
+  const resolvedAgentType = demoIcon ? demoIcon.agentType : agentType;
   const cls = className ?? ICON_GLYPH_BOX_CLASS;
   const fill = stylex.props(iconSurface.glyphFill);
   /** The wrapper the raw registry markup is painted into. */
   const inlineGlyphClass = cn(fill.className, cls);
-  if (cliType === 'custom') {
+  if (resolvedCliType === 'custom') {
     return <SquareTerminal className={cls} />;
   }
-  if (cliType === 'builtin') {
+  if (resolvedCliType === 'builtin') {
     // Preset-created agents run as builtin/claude but should show their provider
     // brand. Resolve brand first (env is the retroactive fallback); registry
     // agents are left untouched and keep their own icon.
@@ -108,24 +120,24 @@ export function AgentIcon({
       const BrandIcon = AGENT_BRAND_ICONS[brand];
       return <BrandIcon className={cls} />;
     }
-    if (agentType === 'claude') return <AnthropicIcon className={cls} />;
-    if (agentType === 'codex') return <OpenAIIcon className={cls} />;
-    if (agentType === 'deepseek') return <DeepSeekIcon className={cls} />;
+    if (resolvedAgentType === 'claude') return <AnthropicIcon className={cls} />;
+    if (resolvedAgentType === 'codex') return <OpenAIIcon className={cls} />;
+    if (resolvedAgentType === 'deepseek') return <DeepSeekIcon className={cls} />;
     if (
-      agentType === 'bub' ||
-      agentType === 'dimcode' ||
-      agentType === 'minimax' ||
-      agentType === 'sorbet'
+      resolvedAgentType === 'bub' ||
+      resolvedAgentType === 'dimcode' ||
+      resolvedAgentType === 'minimax' ||
+      resolvedAgentType === 'sorbet'
     ) {
       return (
         <InlineSvg
           fillParent
           raw={
-            agentType === 'sorbet'
+            resolvedAgentType === 'sorbet'
               ? lodyAgentSvg
-              : agentType === 'dimcode'
+              : resolvedAgentType === 'dimcode'
                 ? dimcodeSvg
-                : agentType === 'minimax'
+                : resolvedAgentType === 'minimax'
                   ? mcodeLogoSvg
                   : bubSvg
           }
@@ -133,23 +145,23 @@ export function AgentIcon({
         />
       );
     }
-    if (agentType === 'grok') {
+    if (resolvedAgentType === 'grok') {
       const grokRaw = REGISTRY_AGENT_ICON_SVGS['grok-build'];
       if (grokRaw) {
         return <InlineSvg fillParent raw={grokRaw} className={inlineGlyphClass} />;
       }
     }
   }
-  if (cliType === 'registry' && agentType === 'claude-p') {
+  if (resolvedCliType === 'registry' && resolvedAgentType === 'claude-p') {
     return <AnthropicIcon className={cls} />;
   }
   const raw =
     REGISTRY_AGENT_ICON_SVGS[
-      cliType === 'builtin' && agentType === 'antigravity'
+      resolvedCliType === 'builtin' && resolvedAgentType === 'antigravity'
         ? 'antigravity-acp'
-        : cliType === 'builtin' && agentType === 'pi'
+        : resolvedCliType === 'builtin' && resolvedAgentType === 'pi'
           ? 'pi-acp'
-          : agentType
+          : resolvedAgentType
     ];
   if (raw) {
     return <InlineSvg fillParent raw={raw} className={inlineGlyphClass} />;

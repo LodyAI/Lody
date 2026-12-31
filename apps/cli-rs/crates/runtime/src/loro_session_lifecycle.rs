@@ -295,6 +295,7 @@ pub(crate) async fn promote_first_queued_loro(
     session_id: &str,
     is_roost: bool,
     slot: &Arc<Mutex<SessionSlot>>,
+    expected_user_turn_id: Option<&str>,
 ) -> bool {
     let now_ms = deps.clock.now_epoch_ms().as_u64();
     let new_turn_id = slot.lock().state.promotion_allocator.next_turn_id(now_ms);
@@ -306,6 +307,7 @@ pub(crate) async fn promote_first_queued_loro(
         new_turn_id,
         deps.clock.now_iso_utc(),
         Some(now_ms),
+        expected_user_turn_id.map(str::to_owned),
     )
     .await;
     if let Some(promoted_id) = promoted {
@@ -460,7 +462,7 @@ pub(crate) async fn dp_scan_machine_session_lifecycle(
     dp: Arc<dyn DataPlaneSyncPort>,
     ws: WorkspaceId,
     mid: String,
-) -> PortResult<Option<MachineSessionLifecycleScan>> {
+) -> PortResult<MachineSessionLifecycleScan> {
     match tokio::task::spawn_blocking(move || dp.scan_machine_session_lifecycle(&ws, &mid)).await {
         Ok(res) => res,
         Err(err) => Err(lody_ports::PortError::new(

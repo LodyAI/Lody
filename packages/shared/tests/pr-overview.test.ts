@@ -11,8 +11,10 @@ import {
   buildPrOverviewRepoOptions,
   buildSessionPullRequestIndex,
   filterPrOverviewItems,
+  githubFetchPullRequestsByNumber,
   githubFetchRepoPullRequests,
   groupAndSortPrOverviewItems,
+  groupPrOverviewItemsByRecency,
   machineSupportsGitHostControl,
   mergeRemotePullRequests,
   pullRequestLifecycleField,
@@ -796,5 +798,135 @@ describe('machine/git-host-control v3/v4 protocol contracts', () => {
         })
       ).toThrow();
     }
+  });
+
+  it('groups PR overview items into today, yesterday, this_week, and earlier recency buckets', () => {
+    const localNoon = new Date(2026, 11, 24, 12, 0, 0).getTime();
+    const todayMs = new Date(2026, 11, 24, 9, 30, 0).getTime();
+    const yesterdayMs = new Date(2026, 11, 23, 18, 0, 0).getTime();
+    const thisWeekMs = new Date(2026, 11, 20, 15, 0, 0).getTime();
+    const earlierMs = new Date(2026, 11, 10, 10, 0, 0).getTime();
+
+    const makeRemote = (
+      number: number,
+      updatedAtMs: number,
+      ci: 's' | 'f' = 's'
+    ): RemotePullRequestSummary => ({
+      key: `https://github.com/lodyai/lody/pull/${number}`,
+      provider: 'github',
+      baseUrl: 'https://github.com',
+      repoFullName: 'LodyAI/Lody',
+      repoKey: remoteRepoKey({
+        provider: 'github',
+        baseUrl: 'https://github.com',
+        repoPath: 'LodyAI/Lody',
+      }),
+      number,
+      url: `https://github.com/LodyAI/Lody/pull/${number}`,
+      title: `PR #${number}`,
+      status: 'open',
+      displayStatus: 'open',
+      ci,
+      merge: ci === 'f' ? 'd' : 'c',
+      updatedAtMs,
+    });
+
+    const items = mergeRemotePullRequests(
+      [],
+      [
+        makeRemote(1, earlierMs),
+        makeRemote(2, todayMs - 60_000, 'f'),
+        makeRemote(3, todayMs),
+        makeRemote(4, yesterdayMs),
+        makeRemote(5, thisWeekMs),
+      ]
+    );
+
+    const byUpdated = groupPrOverviewItemsByRecency(items, localNoon, 'updated');
+    expect(byUpdated.map((g) => [g.id, g.items.map((i) => i.number)])).toEqual([
+      ['today', [3, 2]],
+      ['yesterday', [4]],
+      ['this_week', [5]],
+      ['earlier', [1]],
+    ]);
+
+    const byAttention = groupPrOverviewItemsByRecency(items, localNoon, 'attention');
+    expect(byAttention.map((g) => [g.id, g.items.map((i) => i.number)])).toEqual([
+      ['today', [2, 3]],
+      ['yesterday', [4]],
+      ['this_week', [5]],
+      ['earlier', [1]],
+    ]);
+
+    // Calendar-day bucketing across DST transition dates (e.g. 23-hour spring-forward day).
+    const dstNextDayMorning = new Date(2026, 2, 9, 8, 0, 0).getTime();
+    const dstTransitionDay = new Date(2026, 2, 8, 12, 0, 0).getTime();
+    const dstGrouped = groupPrOverviewItemsByRecency(
+      mergeRemotePullRequests([], [makeRemote(6, dstTransitionDay)]),
+      dstNextDayMorning,
+      'updated'
+    );
+    expect(dstGrouped.map((g) => [g.id, g.items.map((i) => i.number)])).toEqual([
+      ['yesterday', [6]],
+    ]);
+  });
+});
+
+describe('githubFetchPullRequestsByNumber', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const respond = (body: unknown, status = 200) =>
+    vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify(body), { status }));
+  const node = (number: number, state: string, extra: object = {}) => ({
+    number,
+    title: `PR ${number}`,
+    url: `https://github.com/acme/app/pull/${number}`,
+    state,
+    isDraft: false,
+    isInMergeQueue: false,
+    updatedAt: '2026-12-23T11:30:00Z',
+    ...extra,
+  });
+
+  it('reads every status and keeps the readable pull requests when one number is unknown', async () => {
+    respond({
+      data: {
+        repository: {
+          nameWithOwner: 'acme/app',
+          pr1: node(1, 'OPEN'),
+          pr2: node(2, 'OPEN', { isDraft: true }),
+          pr3: node(3, 'MERGED'),
+          pr4: node(4, 'CLOSED'),
+          pr5: node(5, 'OPEN', { isInMergeQueue: true }),
+          pr6: null,
+        },
+      },
+      errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a PullRequest' }],
+    });
+
+    const prs = await githubFetchPullRequestsByNumber('t', 'acme/app', [1, 2, 3, 4, 5, 6, 1]);
+
+    expect(prs.map((pr) => [pr.number, pr.displayStatus])).toEqual([
+      [1, 'open'],
+      [2, 'draft'],
+      [3, 'merged'],
+      [4, 'closed'],
+      [5, 'queued'],
+    ]);
+    expect(prs[0]!.key).toBe('https://github.com/acme/app/pull/1');
+  });
+
+  it('reports an unreadable repository as a permission error', async () => {
+    respond({
+      data: { repository: null },
+      errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a Repository' }],
+    });
+    await expect(githubFetchPullRequestsByNumber('t', 'acme/secret', [1])).rejects.toBeInstanceOf(
+      GitHubPermissionError
+    );
   });
 });

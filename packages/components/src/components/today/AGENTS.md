@@ -40,14 +40,12 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
   `resolveTodayLink` / `todayLinkText` (`followTodayRedirects`).
 - Folds go through `TodayOutline.setCollapsed` (a `sys:` commit, never an undo step); a peer's fold
   change never refolds an open page's view (`viewFolds` in the outline).
-- `TodayToolbar` takes `surface: 'page' | 'pinned' | 'standalone'`: every surface is a window-top
-  row that carries window drag chrome (drag, and the macOS double-click zoom) and exempts every
-  control. Only `'page'` and `'standalone'` pad for the Windows caption buttons, because the pinned
-  column never reaches the window's right edge. `TodayPinnedCard` lays a `WindowDragStrip` over
-  its window ground, and its sash stays drag-exempt above the toolbar so it resizes along its
-  whole height. Only main-window surfaces (`'page'` / `'pinned'`) show `SidebarHistoryControls`
-  while the sidebar is hidden. Main pages read `mainPageAtWindowEdgeAtom` (not raw sidebar visibility) for those
-  controls and traffic-light clearance.
+- `TodayToolbar` supports window dragging and macOS double-click zoom on every surface. Exempt
+  all controls. Only `page` and `standalone` reserve Windows caption space. `TodayPinnedCard`
+  covers its window ground with `WindowDragStrip`. Keep its full-height sash drag-exempt above
+  the toolbar. With the desktop rail, pinned Today precedes the list and always reserves navigation
+  space. Otherwise it follows the list and shows `SidebarHistoryControls` when the list is hidden.
+  Main pages use `mainPageAtWindowEdgeAtom` for history controls and traffic-light clearance.
 - Import `../../providers/*` relatively: the Electron web build maps `@/providers` elsewhere.
 - The fallback desktop Today window route stays outside the `_auth` workspace layout and its runtime passes
   `backgroundWork: false`: it must not mount the sidebar, notifiers, badges or window-ownership election,

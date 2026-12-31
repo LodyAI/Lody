@@ -23,6 +23,11 @@ pub mod keys {
     pub const ELECTRON_RUN_AS_NODE: &str = "ELECTRON_RUN_AS_NODE";
     pub const LODY_DATA_DIR: &str = "LODY_DATA_DIR";
     pub const LODY_LOCKS_DIR: &str = "LODY_LOCKS_DIR";
+    pub const LODY_HOST_LEASE_INSTANCE_ID: &str = "LODY_HOST_LEASE_INSTANCE_ID";
+    pub const LODY_HOST_LEASE_PID: &str = "LODY_HOST_LEASE_PID";
+    pub const LODY_E2E: &str = "LODY_E2E";
+    pub const LODY_E2E_LOCAL_CLI_HOST_PORT: &str = "LODY_E2E_LOCAL_CLI_HOST_PORT";
+    pub const LODY_E2E_LOCAL_CLI_HOST_PIPE: &str = "LODY_E2E_LOCAL_CLI_HOST_PIPE";
     pub const LODY_PLATFORM: &str = "LODY_PLATFORM";
     pub const LODY_RUNTIME_BASE_URL: &str = "LODY_RUNTIME_BASE_URL";
     pub const LODY_LOG_LEVEL: &str = "LODY_LOG_LEVEL";
@@ -30,6 +35,9 @@ pub mod keys {
     pub const LODY_TRACE_EVENTS_PATH: &str = "LODY_TRACE_EVENTS_PATH";
     pub const LODY_SESSION_ID: &str = "LODY_SESSION_ID";
     pub const LODY_WORKSPACE_SESSION_ID: &str = "LODY_WORKSPACE_SESSION_ID";
+    pub const LODY_PARENT_SESSION_ID: &str = "LODY_PARENT_SESSION_ID";
+    pub const LODY_OPENED_BY_SESSION_ID: &str = "LODY_OPENED_BY_SESSION_ID";
+    pub const LODY_AGENT_ROLE_ID: &str = "LODY_AGENT_ROLE_ID";
     pub const LODY_AUTH_URL: &str = "LODY_AUTH_URL";
     pub const LODY_ELECTRON_SESSION_TOKEN: &str = "LODY_ELECTRON_SESSION_TOKEN";
     pub const LODY_AUTH_SITE_URL: &str = "LODY_AUTH_SITE_URL";
@@ -67,6 +75,7 @@ pub mod keys {
     pub const LODY_APP_SERVER_RUNNER_TOKEN: &str = "LODY_APP_SERVER_RUNNER_TOKEN";
     pub const LODY_APP_SERVER_SOCKET: &str = "LODY_APP_SERVER_SOCKET";
     pub const LODY_TEST_PERMISSION_TIMEOUT_MS: &str = "LODY_TEST_PERMISSION_TIMEOUT_MS";
+    pub const SORBET_DATA_DIR: &str = "SORBET_DATA_DIR";
     pub const LODY_E2EE_DEV_CUSTODY: &str = "LODY_E2EE_DEV_CUSTODY";
     pub const LODY_E2EE_OFFER: &str = "LODY_E2EE_OFFER";
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
@@ -147,6 +156,14 @@ pub struct RuntimeSupervisorIdentity {
     pub launch_mode: String,
 }
 
+/// Host lease holder that launched this process and lends it the lease. The process must still
+/// find this exact holder on the live Host endpoint before relying on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostLeaseLender {
+    pub instance_id: String,
+    pub pid: u32,
+}
+
 /// Mirrors `lody_ports::CHILD_CREDENTIAL_ENV_BLOCKLIST` (checked by a lody-entry test).
 pub const CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST: [&str; 14] = [
     keys::ELECTRON_RUN_AS_NODE,
@@ -177,6 +194,50 @@ pub fn is_blocked_child_env_key(key: &str) -> bool {
 
 pub fn strip_blocked_child_env(env: &mut BTreeMap<String, String>) {
     env.retain(|key, _| !is_blocked_child_env_key(key));
+}
+
+/// Lody Session metadata for a user agent, independent of the adapter's ACP session id.
+#[derive(Clone)]
+pub struct AgentSessionIdentity {
+    pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub opened_by_session_id: Option<String>,
+    pub agent_role_id: Option<String>,
+}
+
+impl AgentSessionIdentity {
+    pub fn independent(session_id: String) -> Self {
+        Self {
+            session_id,
+            parent_session_id: None,
+            opened_by_session_id: None,
+            agent_role_id: None,
+        }
+    }
+
+    /// Replace inherited and configured identity after launch environment resolution.
+    /// Only a Tab's parent owns its workspace. An opener need not be its parent.
+    pub fn apply(self, env: &mut BTreeMap<String, String>) {
+        let parent = self.parent_session_id.filter(|id| !id.trim().is_empty());
+        let owner = parent.as_ref().unwrap_or(&self.session_id).clone();
+        let fields = [
+            (keys::LODY_SESSION_ID, Some(self.session_id)),
+            (keys::LODY_WORKSPACE_SESSION_ID, Some(owner)),
+            (keys::LODY_PARENT_SESSION_ID, parent),
+            (keys::LODY_OPENED_BY_SESSION_ID, self.opened_by_session_id),
+            (keys::LODY_AGENT_ROLE_ID, self.agent_role_id),
+        ];
+        env.retain(|key, _| {
+            !fields
+                .iter()
+                .any(|(name, _)| key.eq_ignore_ascii_case(name))
+        });
+        for (key, value) in fields {
+            if let Some(id) = value.filter(|id| !id.trim().is_empty()) {
+                env.insert(key.to_owned(), id);
+            }
+        }
+    }
 }
 
 pub fn merge_loopback_no_proxy(upper: Option<&str>, lower: Option<&str>) -> String {
@@ -364,6 +425,10 @@ pub struct HostEnv {
     pub auth_url: Option<String>,
     pub auth_site_url: Option<String>,
     pub server_url: Option<String>,
+    /// True when the caller's environment explicitly set any server URL override
+    /// (`LODY_SERVER_URL`, `LODY_AUTH_URL`, `LODY_AUTH_SITE_URL`, or
+    /// `LODY_LORO_STREAMS_BASE_URL`), even if `InstallationPlatform::Local` dropped it.
+    pub has_explicit_server_env_override: bool,
     pub loro_streams_base_url: Option<String>,
     pub desktop_selfhost_origin: Option<String>,
     pub custom_ca_bundle_path: Option<PathBuf>,
@@ -410,6 +475,10 @@ impl std::fmt::Debug for HostEnv {
             .field("auth_url", &self.auth_url)
             .field("auth_site_url", &self.auth_site_url)
             .field("server_url", &self.server_url)
+            .field(
+                "has_explicit_server_env_override",
+                &self.has_explicit_server_env_override,
+            )
             .field("loro_streams_base_url", &self.loro_streams_base_url)
             .field("desktop_selfhost_origin", &self.desktop_selfhost_origin)
             .field("custom_ca_bundle_path", &self.custom_ca_bundle_path)
@@ -464,14 +533,27 @@ impl HostEnv {
     /// Resolves the host environment where `defaults` supply only the variables `lookup` leaves
     /// unset, so a deployer's environment always overrides what the binary was built with.
     pub fn from_lookup_with_build_defaults<F>(
-        lookup: F,
+        raw_lookup: F,
         defaults: &[(&str, &str)],
     ) -> Result<Self, String>
     where
         F: Fn(&str) -> Option<String>,
     {
+        let raw_trimmed = |key: &str| {
+            raw_lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let has_explicit_server_env_override = [
+            keys::LODY_SERVER_URL,
+            keys::LODY_AUTH_URL,
+            keys::LODY_AUTH_SITE_URL,
+            keys::LODY_LORO_STREAMS_BASE_URL,
+        ]
+        .into_iter()
+        .any(|key| raw_trimmed(key).is_some());
         let lookup = |key: &str| {
-            lookup(key).or_else(|| {
+            raw_lookup(key).or_else(|| {
                 defaults
                     .iter()
                     .find(|(name, _)| *name == key)
@@ -596,6 +678,7 @@ impl HostEnv {
             keys::ALL_PROXY_LOWER,
             keys::NO_PROXY,
             keys::NO_PROXY_LOWER,
+            keys::SORBET_DATA_DIR,
         ] {
             if let Some(val) = lookup(key) {
                 inherited_env.insert(key.to_string(), val);
@@ -620,6 +703,7 @@ impl HostEnv {
             auth_url,
             auth_site_url,
             server_url,
+            has_explicit_server_env_override,
             loro_streams_base_url,
             desktop_selfhost_origin,
             custom_ca_bundle_path,
@@ -673,6 +757,20 @@ impl HostEnv {
                 .to_string();
             (program, vec!["-l".to_string()])
         }
+    }
+
+    /// Sorbet resolves its own store location: `SORBET_DATA_DIR`, then `~/.sorbet`.
+    /// Lody never chooses a custom Sorbet data directory, so the user's Sorbet
+    /// state is shared across Lody workspaces and standalone Sorbet.
+    #[must_use]
+    pub fn sorbet_data_dir(&self) -> PathBuf {
+        if let Some(value) = self.inherited_env.get(keys::SORBET_DATA_DIR) {
+            return PathBuf::from(value);
+        }
+        self.home_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.clone())
+            .join(".sorbet")
     }
 
     pub fn agent_spawn_env(
@@ -741,6 +839,63 @@ impl HostEnv {
             pid,
             launch_mode: launch_mode.to_string(),
         })
+    }
+
+    /// The Host lease holder that launched this process: the supervisor when there is one, or
+    /// the desktop app passing its own lease to `lody-app-server`.
+    pub fn host_lease_lender(&self) -> Option<HostLeaseLender> {
+        if let Some(supervisor) = self.local_supervisor_identity() {
+            return Some(HostLeaseLender {
+                instance_id: supervisor.instance_id,
+                pid: supervisor.pid,
+            });
+        }
+        Some(HostLeaseLender {
+            instance_id: self.inherited_trimmed(keys::LODY_HOST_LEASE_INSTANCE_ID)?,
+            pid: self
+                .inherited_trimmed(keys::LODY_HOST_LEASE_PID)?
+                .parse()
+                .ok()
+                .filter(|&pid| pid > 0)?,
+        })
+    }
+
+    /// Loopback port replacing the Unix Host socket in isolated end-to-end runs.
+    pub fn e2e_host_port(&self) -> Option<u16> {
+        self.e2e_override(keys::LODY_E2E_LOCAL_CLI_HOST_PORT)?
+            .parse()
+            .ok()
+            .filter(|&port| port >= 1024)
+    }
+
+    /// Named pipe replacing the Windows Host pipe in isolated end-to-end runs.
+    pub fn e2e_host_pipe(&self) -> Option<String> {
+        self.e2e_override(keys::LODY_E2E_LOCAL_CLI_HOST_PIPE)
+            .filter(|pipe| pipe.starts_with(r"\\.\pipe\lody-e2e-"))
+    }
+
+    /// Input of the Windows Host pipe suffix, matching Node's `os.userInfo()` and `os.homedir()`:
+    /// `<uid>:<username>:<home>`, where Windows always reports uid `-1`.
+    pub fn windows_host_pipe_identity(&self) -> String {
+        format!(
+            "-1:{}:{}",
+            self.inherited_trimmed(keys::USERNAME).unwrap_or_default(),
+            self.inherited_trimmed(keys::USERPROFILE)
+                .unwrap_or_default()
+        )
+    }
+
+    fn e2e_override(&self, key: &str) -> Option<String> {
+        (self.inherited_trimmed(keys::LODY_E2E).as_deref() == Some("1"))
+            .then(|| self.inherited_trimmed(key))
+            .flatten()
+    }
+
+    fn inherited_trimmed(&self, key: &str) -> Option<String> {
+        self.inherited_env
+            .get(key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
     }
 
     /// Whether this process was launched by Electron's desktop bootstrap flow (`LODY_ELECTRON_BOOTSTRAP=1`).
@@ -962,48 +1117,6 @@ impl RuntimeTestEnv {
     }
 }
 
-/// Opt-in settings for the connected daemon Meta pressure benchmark.
-pub struct MetaPressureEnv {
-    pub sessions: usize,
-    pub updates: usize,
-    pub daemon_bin: Option<PathBuf>,
-    pub scripted_acp_bin: Option<PathBuf>,
-    pub enforce: bool,
-    pub max_cpu_ms: Option<u64>,
-}
-
-impl MetaPressureEnv {
-    pub fn from_process() -> Self {
-        let number = |key: &str| {
-            std::env::var_os(key).map(|raw| {
-                raw.to_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or_else(|| panic!("invalid {key}"))
-            })
-        };
-        let sessions = number("BENCH_SESSIONS").unwrap_or(4000);
-        let updates = number("BENCH_UPDATES").unwrap_or(12);
-        assert!(
-            (1..=50_000).contains(&sessions),
-            "BENCH_SESSIONS must be in 1..=50000"
-        );
-        assert!(
-            (1..=sessions).contains(&updates),
-            "BENCH_UPDATES must be in 1..=BENCH_SESSIONS"
-        );
-        let enforce = number("BENCH_ENFORCE").unwrap_or(0);
-        assert!(enforce <= 1, "BENCH_ENFORCE must be 0 or 1");
-        Self {
-            sessions: sessions as usize,
-            updates: updates as usize,
-            daemon_bin: std::env::var_os("BENCH_DAEMON_BIN").map(PathBuf::from),
-            scripted_acp_bin: std::env::var_os("BENCH_SCRIPTED_ACP_BIN").map(PathBuf::from),
-            enforce: enforce == 1,
-            max_cpu_ms: number("BENCH_MAX_CPU_MS"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConformanceEnv {
     pub single_bin: Option<String>,
@@ -1110,18 +1223,23 @@ impl TonboHoldEnv {
 
 /// Ordinary remote reads default on. An explicit value other than 1 disables them.
 pub fn code_collab_v3_streams_read_enabled() -> bool {
-    streams_read_enabled(std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_READ).as_deref())
+    streams_flag_enabled(std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_READ).as_deref())
 }
 
-fn streams_read_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+fn streams_flag_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|v| v == "1")
 }
 
-/// Saves additionally require an explicit opt-in on a read-enabled host.
+/// Ordinary remote saves default on only while ordinary remote reads are enabled.
 pub fn code_collab_v3_streams_save_enabled() -> bool {
-    code_collab_v3_streams_read_enabled()
-        && std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_SAVE).as_deref()
-            == Some(std::ffi::OsStr::new("1"))
+    streams_save_enabled(
+        code_collab_v3_streams_read_enabled(),
+        std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_SAVE).as_deref(),
+    )
+}
+
+fn streams_save_enabled(read_enabled: bool, save: Option<&std::ffi::OsStr>) -> bool {
+    read_enabled && streams_flag_enabled(save)
 }
 
 /// Managed hosts opt in explicitly. A cloud account or a Tonbo socket alone is insufficient.
@@ -1421,11 +1539,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordinary_streams_reads_default_on_but_respect_explicit_disable() {
-        assert!(streams_read_enabled(None));
-        assert!(streams_read_enabled(Some("1".as_ref())));
-        for value in ["0", "", " 1", "true", "invalid"] {
-            assert!(!streams_read_enabled(Some(value.as_ref())));
+    fn ordinary_streams_saves_default_on_and_cannot_override_disabled_reads() {
+        for enabled in [None, Some("1".as_ref())] {
+            assert!(streams_flag_enabled(enabled));
+            assert!(streams_save_enabled(true, enabled));
+            assert!(!streams_save_enabled(false, enabled));
+        }
+        for value in ["0", "", " 1", "1 ", "true", "invalid"] {
+            let disabled = Some(value.as_ref());
+            assert!(!streams_flag_enabled(disabled));
+            assert!(!streams_save_enabled(true, disabled));
         }
     }
 
@@ -1680,5 +1803,81 @@ mod tests {
         );
         assert_eq!(resolve_tonbo_hold_renew_interval_ms(60), 20_000);
         assert_eq!(resolve_tonbo_hold_renew_interval_ms(600), 60_000);
+    }
+
+    #[test]
+    fn explicit_server_env_override_tracks_raw_env_even_in_local_mode() {
+        let defaults = [
+            (keys::LODY_PLATFORM, "cloud"),
+            (keys::LODY_AUTH_URL, "https://auth.example.test"),
+            (keys::LODY_AUTH_SITE_URL, "https://site.example.test"),
+            (keys::LODY_SERVER_URL, "https://server.example.test"),
+        ];
+        let bare = HostEnv::from_lookup_with_build_defaults(|_| None, &defaults).unwrap();
+        assert!(!bare.has_explicit_server_env_override);
+        let bare_local = HostEnv::from_lookup(|_| None).unwrap();
+        assert!(!bare_local.has_explicit_server_env_override);
+
+        for key in [
+            keys::LODY_SERVER_URL,
+            keys::LODY_AUTH_URL,
+            keys::LODY_AUTH_SITE_URL,
+            keys::LODY_LORO_STREAMS_BASE_URL,
+        ] {
+            let blank = HostEnv::from_lookup(|k| (k == key).then(|| "   ".to_string())).unwrap();
+            assert!(
+                !blank.has_explicit_server_env_override,
+                "blank {key} must not count as explicit override"
+            );
+
+            for platform in [None, Some("local")] {
+                let env = HostEnv::from_lookup(|k| {
+                    if k == key {
+                        Some("https://override.example".to_string())
+                    } else if k == keys::LODY_PLATFORM {
+                        platform.map(ToOwned::to_owned)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+                assert_eq!(env.platform, InstallationPlatform::Local);
+                assert!(
+                    env.has_explicit_server_env_override,
+                    "raw {key} must set has_explicit_server_env_override even for platform={platform:?}"
+                );
+                assert_eq!(env.server_url, None);
+                assert_eq!(env.auth_url, None);
+                assert_eq!(env.auth_site_url, None);
+                assert_eq!(env.loro_streams_base_url, None);
+            }
+        }
+    }
+
+    #[test]
+    fn sorbet_data_dir_uses_sorbet_env_then_home() {
+        let lookup = |entries: &[(&str, &str)]| {
+            HostEnv::from_lookup(|key| {
+                entries
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).to_string())
+            })
+            .unwrap()
+        };
+        let home = lookup(&[(keys::HOME, "/home/tester")]);
+        assert_eq!(
+            home.sorbet_data_dir(),
+            PathBuf::from("/home/tester/.sorbet")
+        );
+
+        let overridden = lookup(&[
+            (keys::HOME, "/home/tester"),
+            (keys::SORBET_DATA_DIR, "/custom/sorbet"),
+        ]);
+        assert_eq!(
+            overridden.sorbet_data_dir(),
+            PathBuf::from("/custom/sorbet")
+        );
     }
 }

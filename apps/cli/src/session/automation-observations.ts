@@ -1,18 +1,15 @@
 import { createHash } from 'node:crypto';
 import type { RateLimitsSnapshot } from 'acp-extension-core';
-import type {
-  AcpCommandSummary,
-  SessionId,
-  SessionTurnInputConfig,
-  SessionContextWindowUsage,
-  SessionPromptCacheObservation,
+import {
+  supportsNativeCompact,
+  type SessionId,
+  type SessionMeta,
+  type SessionTurnInputConfig,
+  type SessionContextWindowUsage,
+  type SessionPromptCacheObservation,
 } from '@lody/shared';
 
-/** A same-named skill takes precedence when the client expands slash commands. */
-export function supportsNativeCompact(commands: readonly AcpCommandSummary[] | undefined): boolean {
-  const matches = commands?.filter(({ name }) => name === 'compact' || name === '/compact');
-  return !!matches?.length && matches.every(({ kind }) => kind !== 'skill');
-}
+export { supportsNativeCompact };
 
 export type ProviderBinding = { bindingId: string; fingerprint: string };
 
@@ -70,6 +67,15 @@ export type SessionAutomationObservation = {
   outcome: 'completed' | 'failed' | 'cancelled' | 'unknown';
   capacityFailure?: 'rate_limited' | 'quota_exhausted' | 'provider_overloaded';
   inputConfig: SessionTurnInputConfig;
+  /** Effective inherited selections for system turns; never changes the prompt's configuration. */
+  compactInputConfig?: SessionTurnInputConfig;
+  /** Frozen before Inbox release; omitted for staged observations written by older builds. */
+  compactRuntime?: Pick<SessionMeta, 'cliType' | 'agentType' | 'agentConfigId'>;
+  /** Frozen before Inbox wake so a successor cannot replace the source boundary. */
+  inputPointers?: {
+    latestUserMsgId: string | null;
+    lastHandledUserMsgId: string | null;
+  };
   released: boolean;
   finalized: boolean;
   capacity?: RateLimitsSnapshot;

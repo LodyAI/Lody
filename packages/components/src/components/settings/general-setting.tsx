@@ -1,26 +1,34 @@
-import { useId, useMemo, useState, useEffect, type ReactNode } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { useId, useMemo, useRef, useState, useEffect, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronRight, Trash2 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
+import { corner, duration, ease, focus, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import { Select } from '@lody/ui/select';
 import { toast } from '@/lib/toast';
 import {
+  botModeFeatureEnabledAtom,
   electronSuppressMobilePushWhenFocusedAtom,
+  hiddenSidebarNavItemsAtom,
   mobileKeyboardActionAtom,
   prLinkOpenDestinationAtom,
   prRemoteImagesEnabledAtom,
   queuedMessageBehaviorAtom,
   sessionSidebarCodeChangesOnlyAtom,
+  setSidebarNavItemVisibility,
   steerForceInterruptAtom,
+  type CustomizableSidebarNavItem,
   type PrLinkOpenDestination,
 } from '@/atoms';
-import { useAtom } from 'jotai';
+import { useAtom, useAtomValue } from 'jotai';
+import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { usePlatformCapability } from '@lody/platform/react';
 import { CompactRow, CompactSection } from './compact-layout';
+import { settingsMaterial as material } from './material.stylex';
 import { settingContainerClass } from '.';
 import { DesktopAppearanceSettings } from './appearance-setting';
 import { ConversationSearchSettingRow } from './conversation-search-setting-row';
@@ -38,6 +46,12 @@ import { GitCommitIdentitySection } from './git-commit-identity-setting';
 import { SettingsSubpageRow } from './settings-subpage-row';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { useElectronAutoLaunch } from '@/hooks/use-electron-auto-launch';
+import { useLodyQueryClient } from '@/lib/query-client';
+import {
+  electronCliAutoStartQueryOptions,
+  electronIpcQueryKeys,
+  electronPreventSleepQueryOptions,
+} from '@/queries/settings';
 
 const styles = stylex.create({
   /** A row a deep link can land on, clear of the sticky header above it. */
@@ -58,61 +72,99 @@ const styles = stylex.create({
   advancedToggle: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: '4px',
+    gap: space[1],
     alignSelf: 'flex-start',
     margin: 0,
-    padding: 0,
+    marginInlineStart: `calc(-1 * ${space[1.5]})`,
+    paddingBlock: space[1],
+    paddingInline: space[1.5],
     borderWidth: 0,
-    backgroundColor: 'transparent',
+    borderRadius: radius.small,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': `color-mix(in oklab, transparent, ${colors.label} 4%)`,
+    },
     fontFamily: 'inherit',
     fontSize: 'inherit',
     fontWeight: 500,
     color: { default: colors.secondaryLabel, ':hover': colors.label },
     cursor: 'pointer',
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
+    scrollMarginTop: space[4],
+    transitionProperty: 'background-color, color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
   advancedChevron: {
     width: '14px',
     height: '14px',
     flexShrink: 0,
     transitionProperty: 'transform',
-    transitionDuration: '120ms',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
   advancedChevronOpen: { transform: 'rotate(90deg)' },
+  advancedContent: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: material.pageGap,
+    minWidth: 0,
+  },
 });
 
-/**
- * Fetches a boolean "enabled" Electron setting from the main process on mount and
- * feeds it into local state. No-op outside Electron or before the preload bridge
- * exposes the getter. Shared by the prevent-sleep and run-local-agent toggles.
- */
-function useElectronEnabledSetting(
-  isElectron: boolean,
-  apiMethod: 'getPreventSleepEnabled' | 'getCliAutoStartEnabled',
-  setEnabled: (enabled: boolean) => void
-) {
-  useEffect(() => {
-    if (typeof window === 'undefined') {
-      return undefined;
+function findScrollContainer(element: HTMLElement): HTMLElement | null {
+  let parent = element.parentElement;
+  while (parent && parent !== document.body && parent !== document.documentElement) {
+    const { overflowY } = window.getComputedStyle(parent);
+    if (
+      (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') &&
+      parent.scrollHeight > parent.clientHeight
+    ) {
+      return parent;
     }
-    const services = getIpcServices();
-    if (!isElectron || !services) {
-      return undefined;
-    }
-    const getter =
-      apiMethod === 'getPreventSleepEnabled'
-        ? services.app.getPreventSleepEnabled.bind(services.app)
-        : services.cli.getAutoStartEnabled.bind(services.cli);
+    parent = parent.parentElement;
+  }
+  return null;
+}
 
-    let active = true;
-    void getter().then((result) => {
-      if (active && typeof result?.enabled === 'boolean') {
-        setEnabled(result.enabled);
+function scrollAdvancedIntoView(toggleEl: HTMLElement, contentEl: HTMLElement) {
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const behavior: ScrollBehavior = reducedMotion ? 'auto' : 'smooth';
+  const scroller = findScrollContainer(toggleEl);
+  if (scroller) {
+    const scrollerRect = scroller.getBoundingClientRect();
+    const toggleRect = toggleEl.getBoundingClientRect();
+    const contentRect = contentEl.getBoundingClientRect();
+    const topMargin = 16;
+    const bottomMargin = 24;
+    const maxScrollTop = Math.max(
+      0,
+      scroller.scrollTop + (toggleRect.top - scrollerRect.top) - topMargin
+    );
+    const overflowBottom = contentRect.bottom - (scrollerRect.bottom - bottomMargin);
+    if (overflowBottom > 0) {
+      const nextScrollTop = Math.min(scroller.scrollTop + overflowBottom, maxScrollTop);
+      if (nextScrollTop > scroller.scrollTop) {
+        if (typeof scroller.scrollTo === 'function') {
+          scroller.scrollTo({ top: nextScrollTop, behavior });
+        } else {
+          scroller.scrollTop = nextScrollTop;
+        }
       }
-    });
-    return () => {
-      active = false;
-    };
-  }, [isElectron, apiMethod, setEnabled]);
+    }
+    return;
+  }
+  if (typeof toggleEl.scrollIntoView === 'function') {
+    toggleEl.scrollIntoView({ behavior, block: 'start' });
+  }
 }
 
 /**
@@ -134,6 +186,20 @@ function DesktopGeneralSettings() {
   const prImagesHelperId = `${preferenceId}-pr-images-helper`;
   const notificationLabelId = `${preferenceId}-notification-label`;
   const notificationHelperId = `${preferenceId}-notification-helper`;
+  const sidebarBotLabelId = `${preferenceId}-sidebar-bot-label`;
+  const sidebarTodayLabelId = `${preferenceId}-sidebar-today-label`;
+  const sidebarPrsLabelId = `${preferenceId}-sidebar-prs-label`;
+  const sidebarSchedulesLabelId = `${preferenceId}-sidebar-schedules-label`;
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
+  const schedulesAllowed = useWorkspaceFeature('schedules');
+  const [hiddenSidebarNavItems, setHiddenSidebarNavItems] = useAtom(hiddenSidebarNavItemsAtom);
+  const hiddenSidebarNavSet = useMemo(
+    () => new Set(hiddenSidebarNavItems),
+    [hiddenSidebarNavItems]
+  );
+  const toggleSidebarNavItem = (item: CustomizableSidebarNavItem, visible: boolean) => {
+    setHiddenSidebarNavItems(setSidebarNavItemVisibility(hiddenSidebarNavItems, item, visible));
+  };
   const [suppressMobilePushWhenFocused, setSuppressMobilePushWhenFocused] = useAtom(
     electronSuppressMobilePushWhenFocusedAtom
   );
@@ -146,13 +212,18 @@ function DesktopGeneralSettings() {
   const [steerForceInterrupt, setSteerForceInterrupt] = useAtom(steerForceInterruptAtom);
   const [prLinkOpenDestination, setPrLinkOpenDestination] = useAtom(prLinkOpenDestinationAtom);
   const [prImagesEnabled, setPrImagesEnabled] = useAtom(prRemoteImagesEnabledAtom);
-  const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [cliAutoStartEnabled, setCliAutoStartEnabled] = useState(true);
+  const advancedToggleRef = useRef<HTMLButtonElement>(null);
+  const advancedContentRef = useRef<HTMLDivElement>(null);
   const [cliAutoStartLoading, setCliAutoStartLoading] = useState(false);
   const clearCache = useClearCache();
   const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const electronPlatform = isElectron ? window.__LODY_PLATFORM__?.os : 'unknown';
+  const queryClient = useLodyQueryClient();
+  const preventSleepQuery = useQuery(electronPreventSleepQueryOptions(isElectron), queryClient);
+  const cliAutoStartQuery = useQuery(electronCliAutoStartQueryOptions(isElectron), queryClient);
+  const preventSleepEnabled = preventSleepQuery.data ?? true;
+  const cliAutoStartEnabled = cliAutoStartQuery.data ?? true;
   const autoLaunch = useElectronAutoLaunch(isElectron);
   const isNative = !isElectron && isNativeAppShell();
   const showMobileInputSettings = isNative;
@@ -193,8 +264,21 @@ function DesktopGeneralSettings() {
     handleToggleNotifications,
   } = useNotificationSettings('settings');
 
-  useElectronEnabledSetting(isElectron, 'getPreventSleepEnabled', setPreventSleepEnabled);
-  useElectronEnabledSetting(isElectron, 'getCliAutoStartEnabled', setCliAutoStartEnabled);
+  useEffect(() => {
+    if (!advancedOpen || typeof window === 'undefined') {
+      return undefined;
+    }
+    const frameId = window.requestAnimationFrame(() => {
+      const toggleEl = advancedToggleRef.current;
+      const contentEl = advancedContentRef.current;
+      if (toggleEl && contentEl) {
+        scrollAdvancedIntoView(toggleEl, contentEl);
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(frameId);
+    };
+  }, [advancedOpen]);
 
   // The switch already says whether notifications are on. The helper speaks
   // only when something stops them from working, and says what to do about it.
@@ -242,25 +326,34 @@ function DesktopGeneralSettings() {
   ]);
 
   const handleToggleCliAutoStart = async (checked: boolean) => {
-    if (!isElectron || !getIpcServices()) {
+    const services = getIpcServices();
+    if (!isElectron || !services) {
       return;
     }
 
-    const previous = cliAutoStartEnabled;
-    setCliAutoStartEnabled(checked);
     setCliAutoStartLoading(true);
+    await queryClient.cancelQueries({ queryKey: electronIpcQueryKeys.cliAutoStart, exact: true });
+    queryClient.setQueryData<boolean>(electronIpcQueryKeys.cliAutoStart, checked);
     try {
-      const result = await getIpcServices()!.cli.setAutoStartEnabled(checked);
+      const result = await services.cli.setAutoStartEnabled(checked);
       if (result?.ok && typeof result.enabled === 'boolean') {
-        setCliAutoStartEnabled(result.enabled);
+        queryClient.setQueryData<boolean>(electronIpcQueryKeys.cliAutoStart, result.enabled);
       } else {
-        setCliAutoStartEnabled(previous);
+        queryClient.setQueryData<boolean>(electronIpcQueryKeys.cliAutoStart, !checked);
+        void queryClient.invalidateQueries({
+          queryKey: electronIpcQueryKeys.cliAutoStart,
+          exact: true,
+        });
         toast.error(
           t('settings.general.cliAutoStart.toggleFailed', 'Failed to update local agent setting')
         );
       }
     } catch {
-      setCliAutoStartEnabled(previous);
+      queryClient.setQueryData<boolean>(electronIpcQueryKeys.cliAutoStart, !checked);
+      void queryClient.invalidateQueries({
+        queryKey: electronIpcQueryKeys.cliAutoStart,
+        exact: true,
+      });
       toast.error(
         t('settings.general.cliAutoStart.toggleFailed', 'Failed to update local agent setting')
       );
@@ -422,6 +515,51 @@ function DesktopGeneralSettings() {
           )}
           <SettingsSubpageRow tabId="keyboard-shortcuts" />
         </CompactSection>
+
+        <CompactSection
+          title={t('settings.general.sections.sidebar', 'Sidebar')}
+          description={t(
+            'settings.general.sidebar.description',
+            'Choose which navigation items appear in the sidebar.'
+          )}
+        >
+          {botModeEnabled ? (
+            <CompactRow labelId={sidebarBotLabelId} label={t('bot.nav', 'Bot')}>
+              <Switch
+                id="sidebar-nav-bot-toggle"
+                aria-labelledby={sidebarBotLabelId}
+                checked={!hiddenSidebarNavSet.has('bot')}
+                onCheckedChange={(checked) => toggleSidebarNavItem('bot', checked)}
+              />
+            </CompactRow>
+          ) : null}
+          <CompactRow labelId={sidebarTodayLabelId} label={t('today.nav', 'Today')}>
+            <Switch
+              id="sidebar-nav-today-toggle"
+              aria-labelledby={sidebarTodayLabelId}
+              checked={!hiddenSidebarNavSet.has('today')}
+              onCheckedChange={(checked) => toggleSidebarNavItem('today', checked)}
+            />
+          </CompactRow>
+          <CompactRow labelId={sidebarPrsLabelId} label={t('prs.nav', 'Pull Requests')}>
+            <Switch
+              id="sidebar-nav-prs-toggle"
+              aria-labelledby={sidebarPrsLabelId}
+              checked={!hiddenSidebarNavSet.has('prs')}
+              onCheckedChange={(checked) => toggleSidebarNavItem('prs', checked)}
+            />
+          </CompactRow>
+          {schedulesAllowed ? (
+            <CompactRow labelId={sidebarSchedulesLabelId} label={t('schedules.title', 'Schedules')}>
+              <Switch
+                id="sidebar-nav-schedules-toggle"
+                aria-labelledby={sidebarSchedulesLabelId}
+                checked={!hiddenSidebarNavSet.has('schedules')}
+                onCheckedChange={(checked) => toggleSidebarNavItem('schedules', checked)}
+              />
+            </CompactRow>
+          ) : null}
+        </CompactSection>
         {isElectron && (
           <CompactSection title={t('settings.general.sections.thisComputer', 'This computer')}>
             <div id="cli-auto-start" {...stylex.props(styles.anchor)}>
@@ -455,6 +593,7 @@ function DesktopGeneralSettings() {
         )}
 
         <button
+          ref={advancedToggleRef}
           type="button"
           aria-expanded={advancedOpen}
           onClick={() => setAdvancedOpen((open) => !open)}
@@ -467,7 +606,7 @@ function DesktopGeneralSettings() {
           {t('settings.general.sections.advanced', 'Advanced')}
         </button>
         {advancedOpen ? (
-          <>
+          <div ref={advancedContentRef} {...stylex.props(styles.advancedContent)}>
             <DesktopAppearanceSettings part="display" />
             <CompactSection title={t('settings.general.sections.other', 'Other')}>
               <CompactRow
@@ -499,11 +638,38 @@ function DesktopGeneralSettings() {
                         checked={preventSleepEnabled}
                         onCheckedChange={(checked) => {
                           void (async () => {
-                            setPreventSleepEnabled(checked);
-                            const result =
-                              await getIpcServices()?.app.setPreventSleepEnabled(checked);
-                            if (typeof result?.enabled === 'boolean') {
-                              setPreventSleepEnabled(result.enabled);
+                            const services = getIpcServices();
+                            if (!services) return;
+                            await queryClient.cancelQueries({
+                              queryKey: electronIpcQueryKeys.preventSleep,
+                              exact: true,
+                            });
+                            queryClient.setQueryData<boolean>(
+                              electronIpcQueryKeys.preventSleep,
+                              checked
+                            );
+                            try {
+                              const result = await services.app.setPreventSleepEnabled(checked);
+                              if (typeof result?.enabled === 'boolean') {
+                                queryClient.setQueryData<boolean>(
+                                  electronIpcQueryKeys.preventSleep,
+                                  result.enabled
+                                );
+                              } else {
+                                void queryClient.invalidateQueries({
+                                  queryKey: electronIpcQueryKeys.preventSleep,
+                                  exact: true,
+                                });
+                              }
+                            } catch {
+                              queryClient.setQueryData<boolean>(
+                                electronIpcQueryKeys.preventSleep,
+                                !checked
+                              );
+                              void queryClient.invalidateQueries({
+                                queryKey: electronIpcQueryKeys.preventSleep,
+                                exact: true,
+                              });
                             }
                           })();
                         }}
@@ -545,7 +711,7 @@ function DesktopGeneralSettings() {
               </CompactRow>
             </CompactSection>
             <GitCommitIdentitySection />
-          </>
+          </div>
         ) : null}
       </div>
       <ClearCacheConfirmDialog

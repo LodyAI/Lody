@@ -63,6 +63,9 @@ export function ModeSelector({
   if (options.length === 0) {
     return null;
   }
+  const modeLabel = t('chat.runConfig.modeLabel', 'Mode');
+  const currentModeLabel = options.find((option) => option.value === value)?.label;
+  const triggerTitle = currentModeLabel ? `${modeLabel}: ${currentModeLabel}` : modeLabel;
 
   return (
     <AcpSessionSelect
@@ -71,15 +74,15 @@ export function ModeSelector({
       value={value}
       onChange={onChange}
       options={options}
-      placeholder={t('chat.runConfig.modeLabel', 'Mode')}
+      placeholder={modeLabel}
       disabled={disabled || options.length === 0}
       align="start"
       icon={getModeIcon(value)}
       // Icon only (every mode has one): the mode's name is the tooltip. A label
       // such as "Bypass permissions" otherwise took most of the control row.
       iconOnly
-      ariaLabel={t('chat.runConfig.modeLabel', 'Mode')}
-      triggerTitle={t('chat.runConfig.modeLabel', 'Mode')}
+      ariaLabel={modeLabel}
+      triggerTitle={triggerTitle}
     />
   );
 }
@@ -166,6 +169,8 @@ export function ConfigOptionSelectors({
 
 export interface BranchSelectorProps {
   value: string | null;
+  /** Display label for `value` when `options` does not currently include it. */
+  valueLabel?: string;
   onChange: (value: string) => void;
   options: AcpSessionSelectOption[];
   placeholder?: string;
@@ -192,6 +197,7 @@ export interface BranchSelectorProps {
  */
 export function BranchSelector({
   value,
+  valueLabel,
   onChange,
   options,
   placeholder: placeholderProp,
@@ -251,7 +257,9 @@ export function BranchSelector({
             <GitBranch {...stylex.props(composerSurface.glyph16)} aria-hidden="true" />
           )}
           <span {...stylex.props(composerSurface.truncate)}>
-            {showTriggerLoading ? loadingText : (option?.label ?? value ?? placeholder ?? '')}
+            {showTriggerLoading
+              ? loadingText
+              : (option?.label ?? valueLabel ?? value ?? placeholder ?? '')}
           </span>
         </>
       )}

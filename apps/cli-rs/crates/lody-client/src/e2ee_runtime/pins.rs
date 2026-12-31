@@ -17,13 +17,14 @@ use parking_lot::RwLock;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const WORKSPACE_MODE_PINS_FILE: &str = "workspace_mode_pins.json";
 const PINS_SCHEMA_VERSION: u32 = 1;
+#[cfg(test)]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Sealed token proving a workspace's security mode was verified before persisting (`R33`).
@@ -159,17 +160,23 @@ impl super::LoroE2eeRuntimeEngine {
         if self.workspace_security_mode(workspace_id) != WorkspaceSecurityMode::Unknown {
             return Ok(());
         }
-        let reply = self
-            .require_cloud_rpc()?
+        let (expected_server_id, cloud_rpc) = {
+            let backend = self.control_backend.read();
+            let server_id = backend.profile().server_id.clone();
+            let rpc = self.require_cloud_rpc()?;
+            (server_id, rpc)
+        };
+        let reply = cloud_rpc
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesDescribe {
                 workspace_id: workspace_id.0.clone(),
             })
             .await?;
-        self.commit_verified_pin(VerifiedPinProof::from_backend_workspace_describe(
+        let proof = VerifiedPinProof::from_backend_workspace_describe(
             workspace_id.clone(),
             &WorkspaceSecurityMode::Plaintext,
             &reply,
-        )?)
+        )?;
+        self.commit_verified_pin_for_server(&expected_server_id, proof)
     }
 }
 
@@ -530,19 +537,6 @@ fn persist_pins_atomically(
     pins: &BTreeMap<WorkspaceId, WorkspaceSecurityMode>,
     preserved_corrupt_entries: &BTreeMap<WorkspaceId, (Value, String)>,
 ) -> PortResult<()> {
-    let parent = target.parent().ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            format!("invalid workspace pin store path: {}", target.display()),
-        )
-    })?;
-    fs::create_dir_all(parent).map_err(|e| {
-        PortError::new(
-            PortErrorKind::Unavailable,
-            format!("create pin store dir {}: {e}", parent.display()),
-        )
-    })?;
-
     let mut serialized_pins: BTreeMap<String, Value> = BTreeMap::new();
     for (ws, (raw_val, _)) in preserved_corrupt_entries {
         serialized_pins.insert(ws.0.clone(), raw_val.clone());
@@ -567,60 +561,7 @@ fn persist_pins_atomically(
             format!("serialize workspace mode pins: {e}"),
         )
     })?;
-
-    let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        "{WORKSPACE_MODE_PINS_FILE}.tmp-{}-{nonce}",
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let write_res: std::io::Result<()> = (|| {
-        let mut file = options.open(&tmp_path)?;
-        file.write_all(&encoded)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        drop(fs::remove_file(&tmp_path));
-        return Err(PortError::new(
-            PortErrorKind::Unavailable,
-            format!("write temp pin file {}: {err}", tmp_path.display()),
-        ));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
-            drop(fs::remove_file(&tmp_path));
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                format!("chmod temp pin file {}: {err}", tmp_path.display()),
-            ));
-        }
-    }
-
-    fs::rename(&tmp_path, target).map_err(|err| {
-        drop(fs::remove_file(&tmp_path));
-        PortError::new(
-            PortErrorKind::Unavailable,
-            format!(
-                "rename pin file {} -> {}: {err}",
-                tmp_path.display(),
-                target.display()
-            ),
-        )
-    })?;
-    Ok(())
+    super::custody::write_atomic_0600(target, &encoded)
 }
 
 #[cfg(test)]

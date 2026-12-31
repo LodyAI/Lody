@@ -241,10 +241,14 @@ const MinimalSessionIdSchema = MinimalUuidIdSchema.transform((value) => value as
 const MinimalInstanceIdSchema = z
   .union([MinimalUuidIdSchema, MinimalBrowserInstanceIdSchema])
   .transform((value) => value as LodyPresenceInstanceId);
-// New installations use UUIDs; retained legacy machine identities may be SHA-256 hex.
+// New installations use UUIDs. Legacy machine IDs can be 32 or 64 lowercase hex characters.
 const MinimalMachineIdSchema = z
   .union([
     MinimalUuidIdSchema,
+    z
+      .string()
+      .length(32)
+      .regex(/^[0-9a-f]{32}$/),
     z
       .string()
       .length(64)

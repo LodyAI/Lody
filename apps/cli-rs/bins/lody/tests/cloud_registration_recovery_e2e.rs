@@ -284,16 +284,15 @@ async fn e2e_ds_get(
                 .into_response();
         }
     }
-    (
-        StatusCode::OK,
-        [("stream-next-offset", "0"), ("stream-up-to-date", "true")],
-        Vec::<u8>::new(),
-    )
-        .into_response()
+    if query.as_deref().is_some_and(|q| q.contains("ephemeral")) {
+        return (StatusCode::OK, Vec::<u8>::new()).into_response();
+    }
+    // No room has been written yet in a new workspace.
+    StatusCode::NOT_FOUND.into_response()
 }
 
 async fn e2e_ds_put() -> Response {
-    (StatusCode::CREATED, Vec::<u8>::new()).into_response()
+    (StatusCode::CREATED, [("stream-next-offset", "0")]).into_response()
 }
 
 async fn e2e_ds_post(

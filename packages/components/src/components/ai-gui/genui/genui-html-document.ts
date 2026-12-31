@@ -14,6 +14,12 @@ export const GENUI_HTML_MIN_HEIGHT = 120;
 export const GENUI_HTML_DEFAULT_HEIGHT = 280;
 export const GENUI_HTML_MAX_HEIGHT = 720;
 export const GENUI_HTML_EXPANDED_MAX_HEIGHT = 960;
+/**
+ * The viewport height a widget is told it has. The host sizes the frame from the
+ * widget's content, so content must never size itself from the frame: the two would
+ * push each other up to the maximum height and never shrink back.
+ */
+const NOMINAL_VIEWPORT_HEIGHT = GENUI_HTML_DEFAULT_HEIGHT;
 export const GENUI_HTML_SANDBOX = 'allow-scripts';
 export const GENUI_HTML_ALLOW =
   "accelerometer 'none'; autoplay 'none'; camera 'none'; clipboard-read 'none'; clipboard-write 'none'; display-capture 'none'; encrypted-media 'none'; fullscreen 'none'; geolocation 'none'; gyroscope 'none'; microphone 'none'; midi 'none'";
@@ -73,7 +79,9 @@ function readStylexVar(
   return value || fallback;
 }
 
-export function detectHostColorScheme(doc: Document | undefined = typeof document !== 'undefined' ? document : undefined): 'light' | 'dark' {
+export function detectHostColorScheme(
+  doc: Document | undefined = typeof document !== 'undefined' ? document : undefined
+): 'light' | 'dark' {
   if (!doc) return 'light';
   const root = doc.documentElement;
   if (root.classList.contains('dark') || root.getAttribute('data-theme') === 'dark') return 'dark';
@@ -87,10 +95,9 @@ export function detectHostColorScheme(doc: Document | undefined = typeof documen
   return 'light';
 }
 
-export function readHostThemeSnapshot(
-  hostElement?: HTMLElement | null
-): GenuiHtmlThemeSnapshot {
-  const doc = hostElement?.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined);
+export function readHostThemeSnapshot(hostElement?: HTMLElement | null): GenuiHtmlThemeSnapshot {
+  const doc =
+    hostElement?.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined);
   const colorScheme = detectHostColorScheme(doc);
   const base = colorScheme === 'dark' ? DARK_FALLBACK : LIGHT_FALLBACK;
   const target = hostElement ?? doc?.documentElement ?? null;
@@ -111,7 +118,11 @@ export function readHostThemeSnapshot(
         base['--lody-surface-secondary']
       ),
       '--lody-text': readStylexVar(computed, colors.label, base['--lody-text']),
-      '--lody-text-muted': readStylexVar(computed, colors.secondaryLabel, base['--lody-text-muted']),
+      '--lody-text-muted': readStylexVar(
+        computed,
+        colors.secondaryLabel,
+        base['--lody-text-muted']
+      ),
       '--lody-border': readStylexVar(computed, colors.separator, base['--lody-border']),
       '--lody-accent': readStylexVar(computed, colors.accent, base['--lody-accent']),
       '--lody-on-accent': readStylexVar(computed, colors.onAccent, base['--lody-on-accent']),
@@ -137,7 +148,26 @@ function formatThemeCss(theme: GenuiHtmlThemeSnapshot): string {
   const decls = Object.entries(theme.vars)
     .map(([k, v]) => `  ${k}: ${v};`)
     .join('\n');
-  return `:root {\n  color-scheme: ${theme.colorScheme};\n${decls}\n}\n*, *::before, *::after { box-sizing: border-box; }\nhtml, body {\n  margin: 0;\n  padding: 0;\n  background: transparent;\n  color: var(--lody-text);\n  font-family: var(--lody-font-sans);\n  font-size: 13px;\n  line-height: 1.5;\n  -webkit-font-smoothing: antialiased;\n}`;
+  return `:root {\n  color-scheme: ${theme.colorScheme};\n${decls}\n}\n*, *::before, *::after { box-sizing: border-box; }\nhtml, body {\n  margin: 0;\n  padding: 0;\n  background: transparent;\n  color: var(--lody-text);\n  font-family: var(--lody-font-sans);\n  font-size: 13px;\n  line-height: 1.5;\n  -webkit-font-smoothing: antialiased;\n}\nhtml {\n  height: ${NOMINAL_VIEWPORT_HEIGHT}px !important;\n  min-height: 0 !important;\n}\nbody { display: flow-root; }`;
+}
+
+const VIEWPORT_HEIGHT_LENGTH = /(-?(?:\d+\.?\d*|\.\d+))[sld]?v(h|b|min|max)\b/giu;
+const VIEWPORT_LENGTH_PREV = /[\w.-]/;
+
+/** Resolves CSS lengths that follow the frame height against the nominal viewport. */
+function pinViewportHeightUnits(css: string): string {
+  return css.replace(
+    VIEWPORT_HEIGHT_LENGTH,
+    (match, amount: string, unit: string, offset: number, source: string) => {
+      if (offset > 0 && VIEWPORT_LENGTH_PREV.test(source[offset - 1] ?? '')) return match;
+      const pinned = `${(Number(amount) * NOMINAL_VIEWPORT_HEIGHT) / 100}px`;
+      const kind = unit.toLowerCase();
+      if (kind === 'h' || kind === 'b') return pinned;
+      // A negative amount swaps which of the two lengths is the smaller one.
+      const pick = (kind === 'min') === Number(amount) >= 0 ? 'min' : 'max';
+      return `${pick}(${amount}vw, ${pinned})`;
+    }
+  );
 }
 
 function buildBridgeScript(nonce: string): string {
@@ -188,14 +218,33 @@ function buildBridgeScript(nonce: string): string {
     }
   });
 
+  try {
+    Object.defineProperty(window, 'innerHeight', { get: function() { return ${NOMINAL_VIEWPORT_HEIGHT}; } });
+  } catch (_) {}
+
+  // Bottom edge of the visible content. scrollHeight cannot be used: it is never
+  // smaller than the frame, so the frame could not shrink.
+  function contentBottom(element) {
+    var rect = element.getBoundingClientRect();
+    var style = getComputedStyle(element);
+    if (style.display === 'none' || style.position === 'fixed') return 0;
+    var bottom = rect.height > 0 ? rect.bottom : 0;
+    if (style.overflowY !== 'visible' && element !== document.body) return bottom;
+    if (element instanceof SVGElement) return bottom;
+    for (var i = 0; i < element.children.length; i++) {
+      bottom = Math.max(bottom, contentBottom(element.children[i]));
+    }
+    return bottom;
+  }
+
   var lastHeight = 0;
   var scheduled = false;
   function measureHeight() {
     scheduled = false;
     var body = document.body;
-    var docEl = document.documentElement;
-    if (!body || !docEl) return;
-    var h = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight, docEl.scrollHeight));
+    if (!body) return;
+    var margin = parseFloat(getComputedStyle(body).marginBottom) || 0;
+    var h = Math.ceil(contentBottom(body) + window.scrollY + margin);
     if (h > 0 && Math.abs(h - lastHeight) >= 2) {
       lastHeight = h;
       send({ type: 'resize', height: h });
@@ -246,6 +295,13 @@ export function buildGenuiHtmlDocument(
     ) {
       element.remove();
     }
+  });
+
+  doc.querySelectorAll('style').forEach((element) => {
+    element.textContent = pinViewportHeightUnits(element.textContent ?? '');
+  });
+  doc.querySelectorAll('[style]').forEach((element) => {
+    element.setAttribute('style', pinViewportHeightUnits(element.getAttribute('style') ?? ''));
   });
 
   const policy = doc.createElement('meta');

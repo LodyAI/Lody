@@ -1,24 +1,19 @@
-import { cn } from '@lody/views/lib/cn';
 import { memo, useCallback, useEffect, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { ArrowLeftRight } from 'lucide-react';
-import { space } from '@lody/ui/tokens/scales.stylex';
-import { themeColors } from '../../style/theme-colors.stylex';
-import {
-  themeFontSize,
-  themeFontWeight,
-  themeLineHeight,
-  themeSpace,
-  themeShadow,
-} from '../../style/theme-scale.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { themeFontSize, themeLineHeight, themeSpace } from '../../style/theme-scale.stylex';
 import { useTranslation } from 'react-i18next';
 import type { AgentConfigId, SessionContextWindowUsage } from '@lody/shared';
 import { Spinner } from '@lody/ui/spinner';
 
 import { Button } from '@lody/ui/button';
+import { CodexResetForecastDialogHost } from '@/components/codex-reset/codex-reset-forecast-dialog';
+import { CodexResetForecastUsageRow } from '@/components/codex-reset/codex-reset-forecast-entry';
 import { Popover } from '@lody/ui/popover';
 import { Progress } from '@lody/ui/progress';
 import { Separator } from '@lody/ui/separator';
+import { Tooltip } from '@lody/ui/tooltip';
 import { formatCompactNumber } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -48,6 +43,13 @@ export type SessionUsagePopoverProps = {
   modelLabel?: string | null;
   isContextCompacting?: boolean;
   showRateLimitWithoutContext?: boolean;
+  /**
+   * Eligibility for the third-party Codex reset forecast, decided by the caller
+   * from `canShowCodexResetForecast` with the provider's full config. False
+   * keeps the row unmounted, so a non-Codex composer makes no request and pays
+   * for no clock tick.
+   */
+  showCodexResetForecast?: boolean;
   /** `desktop-strip` shows explicit Ctx / 5h / Weekly rings side by side on desktop. */
   displayMode?: 'compact' | 'desktop-strip';
   /** Measured footer space for adaptive desktop-strip visibility. */
@@ -66,12 +68,14 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
   modelLabel,
   isContextCompacting = false,
   showRateLimitWithoutContext = false,
+  showCodexResetForecast = false,
   displayMode = 'compact',
   stripLayoutBudget,
   className,
   xstyle,
 }: SessionUsagePopoverProps) {
   const { t, i18n } = useTranslation();
+  const [isForecastOpen, setIsForecastOpen] = useState(false);
   const [pendingRefresh, setPendingRefresh] = useState<{
     promise: Promise<boolean>;
     trigger: NonNullable<SessionUsagePopoverProps['onRefreshQuota']>;
@@ -204,15 +208,35 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
       : t('sessions.usage.openWithUsed', 'Open usage details, {{percent}}% used', {
           percent: roundedTriggerValue,
         });
+  const refreshingLabel = t('sessions.usage.refreshing', 'Refreshing usage…');
+  // The slot outlives each refresh so starting or finishing one never moves the content.
+  const refreshStatus = onRefreshQuota ? (
+    <span role="status" {...stylex.props(styles.refreshSlot)}>
+      {showRefreshFeedback ? (
+        <Tooltip.Root>
+          <Tooltip.Trigger
+            delay={250}
+            render={<span {...stylex.props(styles.refreshHoverTarget)} />}
+          >
+            <Spinner diameter="calc(var(--spacing) * 3)" label={null} />
+            <span {...stylex.props(styles.srOnly)}>{refreshingLabel}</span>
+          </Tooltip.Trigger>
+          <Tooltip.Content>{refreshingLabel}</Tooltip.Content>
+        </Tooltip.Root>
+      ) : null}
+    </span>
+  ) : null;
+  const contextRefreshStatus = hasRateLimitDetails ? null : refreshStatus;
 
   return (
-    <Popover.Root
-      onOpenChange={(open) => {
-        if (open && onRefreshQuota) {
-          setPendingRefresh({ promise: onRefreshQuota(), trigger: onRefreshQuota });
-        }
-      }}
-    >
+    <>
+      <Popover.Root
+        onOpenChange={(open) => {
+          if (open && onRefreshQuota) {
+            setPendingRefresh({ promise: onRefreshQuota(), trigger: onRefreshQuota });
+          }
+        }}
+      >
       <Popover.Trigger
         render={
           <Button
@@ -297,13 +321,16 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
         side="top"
         align="start"
         sideOffset={8}
+        width="min(17rem, calc(100vw - 24px))"
         aria-label={t('sessions.usage.title', 'Usage')}
-        xstyle={styles.content}
       >
         {isContextCompacting ? (
-          <div>
-            <div {...stylex.props(styles.sectionLabel, styles.stack2)}>
-              {t('sessions.usage.context', 'Context')}
+          <div {...stylex.props(styles.section)}>
+            <div {...stylex.props(styles.sectionHeader)}>
+              <span {...stylex.props(styles.sectionLabel)}>
+                {t('sessions.usage.context', 'Context')}
+              </span>
+              {contextRefreshStatus}
             </div>
             <div {...stylex.props(styles.compacting)}>
               <Spinner
@@ -316,6 +343,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
         ) : context ? (
           <UsageMeter
             label={t('sessions.usage.context', 'Context')}
+            status={contextRefreshStatus}
             value={context.usedPercentage}
             detail={`${formatCompactNumber(context.usedTokens, intlLocale)} / ${formatCompactNumber(
               context.contextWindow,
@@ -324,42 +352,44 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
           />
         ) : null}
 
-        {(context || isContextCompacting) && (hasRateLimitDetails || showRefreshFeedback) ? (
-          <Separator {...stylex.props(styles.separator)} />
-        ) : null}
+        {(context || isContextCompacting) && hasRateLimitDetails ? <Separator /> : null}
 
         {hasRateLimitDetails ? (
-          <div>
-            <div {...stylex.props(styles.sectionLabel, styles.truncate, styles.stack25)}>
-              {resolvedModelLabel}
+          <div {...stylex.props(styles.section)}>
+            <div {...stylex.props(styles.sectionHeader)}>
+              <span {...stylex.props(styles.sectionLabel, styles.truncate)}>
+                {resolvedModelLabel}
+              </span>
+              {refreshStatus}
             </div>
             {hasRateLimit ? (
-              rateLimitWindows.map((window, index) => (
-                <UsageMeter
-                  key={`${window.windowDurationSeconds ?? 'unknown'}-${index}`}
-                  className={stylex.props(styles.stack25).className}
-                  label={formatAgentRateLimitWindowLabel(
-                    window,
-                    formatWindowLabel(window.windowDurationSeconds, Boolean(window.label)),
-                    t
-                  )}
-                  value={window.usedPercent}
-                  tone={window.tone}
-                  detail={
-                    window.resetsAtEpochSeconds ? (
-                      <ResetTime epochSeconds={window.resetsAtEpochSeconds} />
-                    ) : null
-                  }
-                />
-              ))
+              <div {...stylex.props(styles.meterList)}>
+                {rateLimitWindows.map((window, index) => (
+                  <UsageMeter
+                    key={`${window.windowDurationSeconds ?? 'unknown'}-${index}`}
+                    label={formatAgentRateLimitWindowLabel(
+                      window,
+                      formatWindowLabel(window.windowDurationSeconds, Boolean(window.label)),
+                      t
+                    )}
+                    value={window.usedPercent}
+                    tone={window.tone}
+                    detail={
+                      window.resetsAtEpochSeconds ? (
+                        <ResetTime epochSeconds={window.resetsAtEpochSeconds} />
+                      ) : null
+                    }
+                  />
+                ))}
+              </div>
             ) : (
-              <div {...stylex.props(styles.unavailable, styles.stack25)}>
+              <div {...stylex.props(styles.unavailable)}>
                 {t('sessions.usage.unavailable', 'The provider did not report usage for this plan')}
               </div>
             )}
             {wallet ? (
-              <div {...stylex.props(styles.wallet, styles.stack25)}>
-                <div {...stylex.props(styles.walletRow, styles.stack1)}>
+              <div {...stylex.props(styles.wallet)}>
+                <div {...stylex.props(styles.walletRow)}>
                   <span {...stylex.props(styles.muted)}>
                     {t('sessions.usage.extraBalance', 'Extra usage balance')}
                   </span>
@@ -367,7 +397,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
                     {formatMoney(wallet.balanceCents, wallet.currency, intlLocale)}
                   </span>
                 </div>
-                <div {...stylex.props(styles.walletRow, styles.stack1)}>
+                <div {...stylex.props(styles.walletRow)}>
                   <span {...stylex.props(styles.muted)}>
                     {t('sessions.usage.monthlySpend', 'Monthly spend')}
                   </span>
@@ -386,21 +416,24 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
             ) : null}
           </div>
         ) : null}
-        {showRefreshFeedback ? (
-          <div
-            role="status"
-            {...stylex.props(styles.refreshInline, hasRateLimitDetails && styles.refreshStatus)}
-          >
-            <Spinner
-              diameter="calc(var(--spacing) * 3)"
-              {...stylex.props(styles.spinnerMuted)}
-              aria-hidden="true"
-            />
-            <span>{t('sessions.usage.refreshing', 'Refreshing usage…')}</span>
-          </div>
+
+        {/* Codex only, and only while a forecast is in force: why the limits
+          above may reset sooner than their own countdown suggests. */}
+        {showCodexResetForecast ? (
+          <CodexResetForecastUsageRow enabled onOpen={() => setIsForecastOpen(true)} />
         ) : null}
       </Popover.Content>
     </Popover.Root>
+      {/* Hosted outside the popover on purpose: opening the dialog dismisses the
+          popover, which would unmount a dialog rendered inside its content. */}
+      {showCodexResetForecast ? (
+        <CodexResetForecastDialogHost
+          enabled
+          open={isForecastOpen}
+          onOpenChange={setIsForecastOpen}
+        />
+      ) : null}
+    </>
   );
 });
 
@@ -419,13 +452,13 @@ function UsageMeter({
   label,
   value,
   tone = 'normal',
+  status,
   detail,
-  className,
 }: {
-  className?: string;
   label: string;
   value: number;
   tone?: QuotaTone;
+  status?: ReactNode;
   detail?: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -436,14 +469,13 @@ function UsageMeter({
   const progressTone = tone === 'critical' ? 'danger' : tone === 'warning' ? 'warning' : 'neutral';
 
   return (
-    <div className={cn(stylex.props(styles.meter).className, className)} data-usage-tone={tone}>
+    <div {...stylex.props(styles.meter)} data-usage-tone={tone}>
       <div {...stylex.props(styles.meterRow)}>
         <span {...stylex.props(styles.meterLabel)}>{label}</span>
+        {status}
         <span
           {...stylex.props(
-            styles.shrink,
-            styles.mono,
-            styles.muted,
+            styles.meterValue,
             tone === 'warning' && styles.toneWarning,
             tone === 'critical' && styles.toneCritical
           )}
@@ -451,19 +483,14 @@ function UsageMeter({
           {valueLabel}
         </span>
       </div>
-      <Progress
-        value={value}
-        tone={progressTone}
-        aria-label={`${label}: ${valueLabel}`}
-        {...stylex.props(styles.progress)}
-      />
+      <Progress value={value} tone={progressTone} aria-label={`${label}: ${valueLabel}`} />
       {detail ? <div {...stylex.props(styles.detail)}>{detail}</div> : null}
     </div>
   );
 }
 
 const styles = stylex.create({
-  spinnerMuted: { color: 'hsl(var(--muted-foreground) / 1)' },
+  spinnerMuted: { color: colors.secondaryLabel },
   trigger: { userSelect: 'none', flexShrink: 0 },
   stripTrigger: {
     height: '24px',
@@ -474,8 +501,8 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: '10px',
     height: '20px',
-    fontSize: '11.5px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -491,8 +518,8 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'baseline',
     gap: '4px',
-    fontSize: '11.5px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
   },
   stripLabel: {
     color: colors.secondaryLabel,
@@ -510,90 +537,123 @@ const styles = stylex.create({
   },
   toneWarning: { color: colors.warning },
   toneCritical: { color: colors.destructive },
-  content: {
-    width: 'min(17rem, calc(100vw - 1rem))',
-    borderRadius: 'var(--radius-xl)',
-    padding: 'calc(var(--spacing) * 3)',
-    boxShadow: themeShadow.lg,
-  },
-  tiny: { fontSize: '11px' },
+  tiny: { fontSize: text.captionSize },
   mono: {
     fontFamily: 'var(--font-mono)',
     fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
     fontVariantNumeric: 'tabular-nums',
   },
-  muted: { color: themeColors.mutedForeground },
+  muted: { color: colors.secondaryLabel },
   truncate: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-  stack1: {
-    marginBlockStart: { default: null, ':not(:last-child)': 0 },
-    marginBlockEnd: { default: null, ':not(:last-child)': themeSpace[1] },
-  },
-  stack2: {
-    marginBlockStart: { default: null, ':not(:last-child)': 0 },
-    marginBlockEnd: { default: null, ':not(:last-child)': themeSpace[2] },
-  },
-  stack25: {
-    marginBlockStart: { default: null, ':not(:last-child)': 0 },
-    marginBlockEnd: { default: null, ':not(:last-child)': themeSpace[2.5] },
-  },
-  sectionLabel: {
-    fontSize: '11px',
-    fontWeight: themeFontWeight.medium,
-    color: themeColors.mutedForeground,
-  },
-  refreshInline: {
+  section: {
     display: 'flex',
-    alignItems: 'center',
-    gap: themeSpace[1.5],
-    fontSize: '11px',
-    color: themeColors.mutedForeground,
+    flexDirection: 'column',
+    gap: space[2],
     minWidth: 0,
   },
-  refreshStatus: {
-    marginTop: themeSpace[2],
+  meterList: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2.5],
+    minWidth: 0,
+  },
+  sectionHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    minWidth: 0,
+  },
+  sectionLabel: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 560,
+    color: colors.secondaryLabel,
+  },
+  refreshSlot: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    width: 'calc(var(--spacing) * 3)',
+    height: 'calc(var(--spacing) * 3)',
+    color: colors.secondaryLabel,
+  },
+  refreshHoverTarget: {
+    display: 'inline-flex',
+    position: 'relative',
+    padding: '4px',
+    margin: '-4px',
+  },
+  srOnly: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
   },
   compacting: {
     display: 'flex',
     alignItems: 'center',
-    gap: themeSpace[2],
+    gap: space[2],
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
-    color: themeColors.foreground,
+    color: colors.label,
   },
-  separator: { marginBlock: themeSpace[2.5] },
   unavailable: {
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
-    color: themeColors.mutedForeground,
+    color: colors.secondaryLabel,
   },
   wallet: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
-    borderTopColor: 'hsl(var(--border) / 0.6)',
-    paddingTop: themeSpace[2],
-    fontSize: '11px',
+    borderTopColor: colors.separator,
+    paddingTop: space[2],
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
   },
-  walletRow: { display: 'flex', justifyContent: 'space-between', gap: themeSpace[3] },
-  shrink: { flexShrink: 0 },
-  meter: { minWidth: 0 },
+  walletRow: { display: 'flex', justifyContent: 'space-between', gap: space[3] },
+  meter: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+    minWidth: 0,
+  },
   meterRow: {
     display: 'flex',
-    alignItems: 'baseline',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    gap: themeSpace[3],
-    fontSize: '11px',
-    lineHeight: themeSpace[4],
+    gap: space[3],
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
   },
-  meterLabel: { fontWeight: themeFontWeight.medium, color: 'hsl(var(--foreground) / 0.85)' },
-  progress: { marginTop: themeSpace[1] },
-  detail: {
-    marginTop: themeSpace[1],
+  meterLabel: {
+    flexGrow: 1,
+    fontWeight: 500,
+    color: colors.label,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '10px',
-    lineHeight: themeSpace[3.5],
-    color: 'hsl(var(--muted-foreground) / 0.75)',
+  },
+  meterValue: {
+    flexShrink: 0,
+    fontWeight: 500,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
+  },
+  detail: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
   },
 });
 const resetTimeStyles = stylex.create({
@@ -601,11 +661,19 @@ const resetTimeStyles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: space[1],
+    gap: space[1.5],
+    minHeight: '18px',
   },
   text: {
     minWidth: 0,
     whiteSpace: 'normal',
+  },
+  toggle: {
+    color: {
+      default: colors.tertiaryLabel,
+      ':hover': colors.label,
+      ':focus-visible': colors.label,
+    },
   },
 });
 
@@ -633,11 +701,14 @@ function ResetTime({ epochSeconds }: { epochSeconds: number }) {
         variant="ghost"
         size="mini"
         icon
+        width={18}
+        height={18}
+        xstyle={resetTimeStyles.toggle}
         aria-label={toggleLabel}
         title={toggleLabel}
         onClick={() => setAbsolute((value) => !value)}
       >
-        <ArrowLeftRight size={12} aria-hidden="true" />
+        <ArrowLeftRight size={11} aria-hidden="true" />
       </Button>
     </div>
   );

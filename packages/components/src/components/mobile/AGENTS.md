@@ -136,12 +136,11 @@ before touching gestures.
 
 ## Settings
 
-- In-card row dividers on `bg-card` surfaces must use full-strength
-  `border-border` (card outline stays `border-border/60`).
-  `MobileSettingsSection` puts `title` + `actions` on one header line and
-  `description` full-width below. `workspaceJoinRequestsSlot` owns its own card
-  frame: wrap it in `MobileSettingsSection noCard` plus the standard `mx-3`
-  inset.
+- Mobile settings/sheet cards use `@lody/ui` elevation (`raisedBackground` +
+  `shadow.card`) without `1px` borders or footer rules; sub-page rows separate
+  by spacing, Settings Home by label-inset hairlines. `MobileSettingsSection`
+  keeps `title` + `actions` above `description`; wrap
+  `workspaceJoinRequestsSlot` in `noCard` + `mx-3`.
 - Settings opened from mobile home carries its full in-app path in
   `from`. Nested Back returns to the list, a sub-page's to its parent page;
   top-level Back restores that validated source (with the Projects

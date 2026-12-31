@@ -1,12 +1,30 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { motion, useReducedMotion } from 'framer-motion';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { cn } from '@lody/views/lib/cn';
 import type { ImperativePanelHandle } from 'react-resizable-panels';
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/ui/resizable';
 import { FocusScope } from '@/ui/focus-scope';
 import { useIsCompactDesktop } from '@/hooks/use-mobile';
 import { WORKSPACE_FOCUS_SCOPES } from '@/atoms';
+import { useAtomValue } from 'jotai';
+import { navigationRailBesidePageAtom } from '@/atoms/layout-state';
+import {
+  RAIL_HEADER_STYLE,
+  useMacTrafficLightRowPadStyle,
+  useWindowsCaptionRowPadStyle,
+} from '@/ui/window-drag-region';
+
+/** Bot and Session conversations share one row with their docked panel. */
+export function useDesktopConversationHeaderStyle(): stylex.StyleXStyles {
+  const rail = useAtomValue(navigationRailBesidePageAtom);
+  const windows = useWindowsCaptionRowPadStyle();
+  const mac = useMacTrafficLightRowPadStyle({
+    insideWorkspaceFrame: true,
+    includeDesktopWeb: true,
+  });
+  return rail ? RAIL_HEADER_STYLE : [styles.header, mac, windows];
+}
 
 export type DesktopSessionDetailLayoutProps = {
   defaultSizes: {
@@ -19,6 +37,8 @@ export type DesktopSessionDetailLayoutProps = {
   terminalDock: ReactNode;
   secondaryPanel: ReactNode;
   sidebarOpen: boolean;
+  /** A host with its own navigation columns can run out of room before the window does. */
+  overlaySidebar?: boolean;
   onSidebarCollapse: () => void;
   deleteConfirmDialog: ReactNode;
   /**
@@ -50,6 +70,7 @@ export type DesktopSessionDetailLayoutProps = {
 const MAIN_COLUMN_MIN_WIDTH_PX = 500;
 
 const styles = stylex.create({
+  header: { height: 44, flexShrink: 0 },
   resizeIndicator: {
     pointerEvents: 'none',
     height: 'calc(var(--spacing) * 7)',
@@ -90,7 +111,7 @@ const styles = stylex.create({
     height: '100%',
   },
   chatPanel: {
-    minWidth: '280px',
+    minWidth: 'min(280px, 100%)',
   },
   conversation: {
     display: 'flex',
@@ -131,6 +152,9 @@ const styles = stylex.create({
   sidebarContent: {
     height: '100%',
   },
+  sidebarClosing: {
+    pointerEvents: 'none',
+  },
   sidebarHidden: {
     visibility: 'hidden',
     pointerEvents: 'none',
@@ -152,6 +176,7 @@ export function DesktopSessionDetailLayout({
   terminalDock,
   secondaryPanel,
   sidebarOpen,
+  overlaySidebar = false,
   onSidebarCollapse,
   deleteConfirmDialog,
   sidebarMinWidthRequest,
@@ -162,6 +187,7 @@ export function DesktopSessionDetailLayout({
   const lastSidebarSizeRef = useRef(defaultSizes.sidebar);
   const previousSidebarOpenRef = useRef(sidebarOpen);
   const lastConsumedSidebarRequestSeqRef = useRef(0);
+  const restoredRef = useRef(false);
   const [isResizing, setIsResizing] = useState(false);
   const shouldReduceMotion = useReducedMotion();
   const [appliedRestoreSeq, setAppliedRestoreSeq] = useState(sidebarRestoreSeq);
@@ -170,7 +196,7 @@ export function DesktopSessionDetailLayout({
      column, so the resizable split is parked: the panel stays collapsed and
      `sidebarOpen` remains true underneath, letting the split come back at its
      remembered size when the window widens again. */
-  const compact = useIsCompactDesktop();
+  const compact = useIsCompactDesktop() || overlaySidebar;
   const splitSidebarOpen = sidebarOpen && !compact;
 
   /** px → panel-group percent, or null when the window is too narrow to spare
@@ -187,9 +213,15 @@ export function DesktopSessionDetailLayout({
 
     const wasOpen = previousSidebarOpenRef.current;
     previousSidebarOpenRef.current = splitSidebarOpen;
+    // Every page shares one remembered width (`autoSaveId`), so the page before
+    // this one may have left it collapsed at 0% while this page's panel is open.
+    const restoredCollapsed =
+      !restoredRef.current &&
+      ((typeof panel.isCollapsed === 'function' && panel.isCollapsed()) || panel.getSize() === 0);
+    restoredRef.current = true;
 
     if (splitSidebarOpen) {
-      if (!wasOpen) {
+      if (!wasOpen || restoredCollapsed) {
         let target = lastSidebarSizeRef.current;
         // A pending min-width request raises the restored size — never lowers.
         if (
@@ -241,6 +273,28 @@ export function DesktopSessionDetailLayout({
 
   const animatesSidebar = !shouldReduceMotion && !isRestoringSidebar;
   const transitionDuration = animatesSidebar ? '220ms' : '0ms';
+  const [sidebarContentHidden, setSidebarContentHidden] = useState(!splitSidebarOpen);
+  if (splitSidebarOpen && sidebarContentHidden) {
+    setSidebarContentHidden(false);
+  } else if (!splitSidebarOpen && !animatesSidebar && !sidebarContentHidden) {
+    setSidebarContentHidden(true);
+  }
+
+  // Track compact-overlay exit so the split host never mounts a duplicate live
+  // `secondaryPanel` / `FocusScope` while the overlay is still animating out.
+  const compactOverlayActive = compact && sidebarOpen;
+  const [prevCompactOverlayActive, setPrevCompactOverlayActive] = useState(compactOverlayActive);
+  const [compactOverlayExiting, setCompactOverlayExiting] = useState(false);
+  if (compactOverlayActive !== prevCompactOverlayActive) {
+    setPrevCompactOverlayActive(compactOverlayActive);
+    if (compactOverlayActive) {
+      setCompactOverlayExiting(false);
+    } else if (compact && animatesSidebar) {
+      setCompactOverlayExiting(true);
+    } else {
+      setCompactOverlayExiting(false);
+    }
+  }
 
   return (
     <div ref={groupWrapperRef} {...stylex.props(styles.root)}>
@@ -266,30 +320,48 @@ export function DesktopSessionDetailLayout({
           >
             {topBar}
             <div {...stylex.props(styles.conversationBody)}>
-              <div {...stylex.props(styles.chatSurface)}>{chatSurfaces}</div>
+              <div inert={compactOverlayActive} {...stylex.props(styles.chatSurface)}>
+                {chatSurfaces}
+              </div>
               {terminalDock}
               {/* Compact desktop: the side panel takes over the region below
                   the top bar instead of splitting it — a 280px+280px split no
                   longer fits. The split panel above stays collapsed so the
                   open state (and its remembered width) survives un-compact. */}
-              {compact && sidebarOpen && (
-                <div {...stylex.props(styles.compactOverlay)}>
-                  <FocusScope
-                    id={WORKSPACE_FOCUS_SCOPES.sessionSidePanel}
-                    className={stylex.props(styles.fullHeight).className}
+              <AnimatePresence
+                initial={false}
+                presenceAffectsLayout={false}
+                onExitComplete={() => setCompactOverlayExiting(false)}
+              >
+                {compactOverlayActive ? (
+                  <motion.div
+                    key="compact-overlay"
+                    {...stylex.props(styles.compactOverlay)}
+                    initial={animatesSidebar ? { opacity: 0, x: 16 } : false}
+                    animate={{ opacity: 1, x: 0 }}
+                    exit={compact && animatesSidebar ? { opacity: 0, x: 16 } : { opacity: 0 }}
+                    transition={{
+                      duration: compact && animatesSidebar ? 0.12 : 0,
+                      ease: [0.2, 0, 0, 1],
+                    }}
                   >
-                    {secondaryPanel}
-                  </FocusScope>
-                </div>
-              )}
+                    <FocusScope
+                      id={WORKSPACE_FOCUS_SCOPES.sessionSidePanel}
+                      className={stylex.props(styles.fullHeight).className}
+                    >
+                      {secondaryPanel}
+                    </FocusScope>
+                  </motion.div>
+                ) : null}
+              </AnimatePresence>
             </div>
           </FocusScope>
         </ResizablePanel>
 
         <ResizableHandle
           disabled={!splitSidebarOpen}
-          // The seam is the side panel's own left hairline; the handle paints
-          // nothing at rest. Hover or keyboard focus reveals one small ink
+          // The handle paints nothing at rest, including in the borderless
+          // rail layout. Hover or keyboard focus reveals one small ink
           // block centred on the seam — focus is taller and darker than hover,
           // drag darkest — so the divider stays quiet until someone reaches
           // for it. The 12px hit-area margins (not a wide element) own the
@@ -316,7 +388,7 @@ export function DesktopSessionDetailLayout({
             // Only a user drag below the fold counts as a collapse request —
             // the compact overlay collapses this panel imperatively and must
             // not rewrite `sidebarOpen`.
-            if (splitSidebarOpen) onSidebarCollapse();
+            if (splitSidebarOpen && restoredRef.current) onSidebarCollapse();
           }}
           {...stylex.props(styles.panel, !isResizing && styles.panelTransition)}
           style={{
@@ -330,17 +402,23 @@ export function DesktopSessionDetailLayout({
         >
           {/* Compact + open renders the panel in the overlay above instead,
               so this host mounts it only when the split owns it — including
-              compact + closed, where the collapsed panel must stay mounted. */}
-          {(!compact || !sidebarOpen) && (
+              compact + closed, once any compact overlay exit has finished. */}
+          {!compactOverlayActive && !compactOverlayExiting && (
             <motion.div
               className={
-                stylex.props(styles.sidebarContent, !splitSidebarOpen && styles.sidebarHidden)
-                  .className
+                stylex.props(
+                  styles.sidebarContent,
+                  !splitSidebarOpen && styles.sidebarClosing,
+                  sidebarContentHidden && styles.sidebarHidden
+                ).className
               }
               initial={false}
               animate={{ x: splitSidebarOpen ? 0 : '100%' }}
               inert={!splitSidebarOpen}
               aria-hidden={!splitSidebarOpen}
+              onAnimationComplete={() => {
+                if (!splitSidebarOpen) setSidebarContentHidden(true);
+              }}
               transition={{
                 duration: animatesSidebar ? 0.22 : 0,
                 ease: [0.32, 0.72, 0, 1],

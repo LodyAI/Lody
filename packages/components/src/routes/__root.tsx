@@ -33,7 +33,11 @@ import { isMissingEmail } from '@lody/shared';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { ConvexProvider, useAuthClient } from '../providers/convex-provider';
 import type { RouterContext } from '../router';
-import { persistAuthToken, signOutWithoutRedirect } from '../lib/auth';
+import {
+  persistAuthToken,
+  signOutWithoutRedirect,
+  subscribeLocalAuthStateCleared,
+} from '../lib/auth';
 import { setLoginHintCookie } from '../lib/login-hint-cookie';
 import i18next from 'i18next';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
@@ -136,7 +140,7 @@ export const Route = createRootRouteWithContext<RouterContext>()({
   }),
 });
 
-function MachineRpcQueryCacheGuard() {
+export function MachineRpcQueryCacheGuard() {
   const queryClient = useQueryClient();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const previousWorkspaceIdRef = useRef<string | null>(null);
@@ -146,14 +150,27 @@ function MachineRpcQueryCacheGuard() {
     previousWorkspaceIdRef.current = workspaceId ?? null;
     if (previous && previous !== workspaceId) {
       queryClient.removeQueries({ queryKey: machineRpcKeys.workspace(previous) });
+      queryClient.removeQueries({ queryKey: ['pr-diff', previous] });
     }
   }, [queryClient, workspaceId]);
+
+  useEffect(
+    () =>
+      subscribeLocalAuthStateCleared(() => {
+        queryClient.clear();
+      }),
+    [queryClient]
+  );
 
   return null;
 }
 
 function useAppComposition() {
   const signInRequested = useStoreValue(signInRequestStore) !== 'none';
+  const [desktopSignedIn, setDesktopSignedIn] = useState(
+    () => typeof window !== 'undefined' && window.__LODY_DESKTOP_SIGNED_IN__ === true
+  );
+  useEffect(() => subscribeLocalAuthStateCleared(() => setDesktopSignedIn(false)), []);
   // The committed matches, not the pending location: the tree and the page it renders
   // change in one step.
   const pathname = useRouterState({
@@ -163,7 +180,7 @@ function useAppComposition() {
   if (!localWorkspacesSupported()) return 'cloud';
   return resolveAppComposition({
     pathname,
-    signedIn: readStoredAuthToken() !== null,
+    signedIn: readStoredAuthToken() !== null || desktopSignedIn,
     signInRequested,
     lastOpenedLocal: readLastLocalWorkspace() !== null,
   });

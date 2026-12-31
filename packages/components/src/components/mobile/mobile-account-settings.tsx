@@ -1,5 +1,5 @@
 import { useConfirmedForm } from '@/hooks/use-confirmed-form';
-import { control } from '@lody/ui/tokens/scales.stylex';
+import { control, text } from '@lody/ui/tokens/scales.stylex';
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -19,6 +19,7 @@ import {
   Pencil,
   X,
 } from 'lucide-react';
+import { Skeleton } from '@lody/ui/skeleton';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
@@ -32,6 +33,7 @@ import { AlertDialog } from '@/ui/dialog';
 import { MobileSettingsRow, MobileSettingsSection } from '@/components/mobile/mobile-settings-row';
 import { MobileDeleteWorkspaceSheet } from '@/components/mobile/mobile-delete-workspace-sheet';
 import { AvatarEditor } from '../settings/avatar-editor';
+import { MemberRowSkeleton } from '../settings/member-row-skeleton';
 import { ChangePasswordButton } from '../settings/change-password-button';
 import { LinkedAccountsList } from '../settings/linked-accounts-list';
 import {
@@ -52,11 +54,14 @@ import {
 } from '../../style/theme-scale.stylex';
 
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
+const TOUCH_BUTTON_HEIGHT = 'calc(var(--spacing) * 9)';
+const TOUCH_ICON_BUTTON_SIZE = 'calc(var(--spacing) * 10)';
 
 const styles = stylex.create({
   keyGroupTrigger: {
     display: 'flex',
     width: '100%',
+    minHeight: themeSpace[11],
     alignItems: 'center',
     gap: themeSpace[3],
     paddingInline: themeSpace[4],
@@ -166,13 +171,15 @@ const styles = stylex.create({
     display: 'flex',
     minWidth: 0,
     maxWidth: '60vw',
+    minHeight: themeSpace[9],
     alignItems: 'center',
     gap: themeSpace[1.5],
+    paddingInline: themeSpace[1.5],
     borderRadius: themeRadius.md,
     textAlign: 'right',
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     // The focus ring was a Tailwind `focus-visible:ring-*`, which painted
     // nothing and erased the app's global focus ring. The button keeps no
     // focus indicator, exactly as before.
@@ -207,6 +214,10 @@ const styles = stylex.create({
     fontSize: '0.95rem',
     color: themeColors.mutedForeground,
   },
+  /** Holds the height of the touch control that will answer the row. */
+  pendingControl: { display: 'flex', alignItems: 'center', height: TOUCH_BUTTON_HEIGHT },
+  /** Brings the shared placeholder to a touch row's height. */
+  pendingMember: { paddingBlock: themeSpace[1] },
   /** A list row inside a card: the member, the invitation, the API key. */
   listRow: {
     display: 'flex',
@@ -217,11 +228,9 @@ const styles = stylex.create({
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
   },
-  /** The rule between two rows of a card. */
+  /** Retained slot for peer list rows; vertical padding separates rows without 1px borders. */
   listRowDivider: {
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: themeColors.border,
+    minWidth: 0,
   },
   /** A list row stacked in a column, for a record with its own actions. */
   listStack: {
@@ -242,7 +251,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   /** A record's secondary line. */
   listMeta: {
@@ -250,13 +259,13 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.78rem',
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.mutedForeground,
   },
   /** The "(you)" beside the current user's own name. */
   listYou: {
     marginLeft: themeSpace[1.5],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: themeFontWeight.normal,
     color: themeColors.mutedForeground,
   },
@@ -281,7 +290,7 @@ const styles = stylex.create({
     wordBreak: 'break-all',
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   /** The line under an address: the role, and the invitation's state. */
   inviteMeta: {
@@ -290,6 +299,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: themeSpace[2],
     fontSize: '0.72rem',
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
   inviteMetaItem: { display: 'inline-flex', alignItems: 'center', gap: themeSpace[0.5] },
@@ -326,14 +336,15 @@ const styles = stylex.create({
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
   },
-  keyTime: { flexShrink: 0, fontSize: '0.72rem', color: themeColors.mutedForeground },
   keyDetails: {
     marginTop: themeSpace[1],
     display: 'flex',
     flexWrap: 'wrap',
+    alignItems: 'center',
     columnGap: themeSpace[3],
     rowGap: themeSpace[1],
     fontSize: '0.72rem',
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
   keyPreview: { fontFamily: MONO },
@@ -373,6 +384,7 @@ const EMPTY_MACHINE_NAMES: ReadonlyMap<string, string> = new Map();
 
 export function MobileAccountSettings({
   surface = 'account',
+  loading = false,
   encryptedWorkspace = false,
   currentUser,
   organization,
@@ -389,6 +401,8 @@ export function MobileAccountSettings({
   memberLimitReached = false,
   billingUiAvailable = true,
   seatPreview,
+  onRefreshSeatPreview,
+  refreshingSeatPreview = false,
   onSignOut,
   onInviteMember,
   onRemoveMember,
@@ -509,6 +523,7 @@ export function MobileAccountSettings({
                   type="button"
                   variant="link"
                   size="small"
+                  height={TOUCH_BUTTON_HEIGHT}
                   onClick={() => onOpenCliApiKeyMachine(linkedMachineId)}
                 >
                   {cliApiKeyMachineNames.get(linkedMachineId)}
@@ -524,6 +539,7 @@ export function MobileAccountSettings({
           <Button
             variant="secondary"
             size="small"
+            height={TOUCH_BUTTON_HEIGHT}
             xstyle={styles.destructiveOutline}
             onClick={() => setCliApiKeyToRevoke(apiKey)}
             disabled={revokingCliApiKeyId === apiKey.id}
@@ -836,24 +852,35 @@ export function MobileAccountSettings({
                 <MobileSettingsRow
                   label={t('settings.profile.password.label')}
                   helper={
-                    hasPasswordCredential
-                      ? t('settings.profile.password.helper')
-                      : t('settings.profile.password.setupHelper')
+                    isLoadingLinkedAccounts ? (
+                      <Skeleton inline width={160} height="0.75em" />
+                    ) : hasPasswordCredential ? (
+                      t('settings.profile.password.helper')
+                    ) : (
+                      t('settings.profile.password.setupHelper')
+                    )
                   }
                   hasDivider
                 >
-                  <ChangePasswordButton
-                    hasPassword={hasPasswordCredential}
-                    onChangePassword={onChangePassword}
-                    onVerifyCurrentPassword={onVerifyCurrentPassword}
-                    onSetupPassword={onSetupPassword}
-                  />
+                  {isLoadingLinkedAccounts ? (
+                    <span {...stylex.props(styles.pendingControl)}>
+                      <Skeleton width={72} height={12} />
+                    </span>
+                  ) : (
+                    <ChangePasswordButton
+                      hasPassword={hasPasswordCredential}
+                      onChangePassword={onChangePassword}
+                      onVerifyCurrentPassword={onVerifyCurrentPassword}
+                      onSetupPassword={onSetupPassword}
+                    />
+                  )}
                 </MobileSettingsRow>
               ) : null}
               <MobileSettingsRow label={t('settings.account.signOut')} hasDivider>
                 <Button
                   variant="secondary"
                   size="small"
+                  height={TOUCH_BUTTON_HEIGHT}
                   onClick={() => {
                     void onSignOut();
                   }}
@@ -871,7 +898,11 @@ export function MobileAccountSettings({
                 label={t('settings.account.workspaceName')}
                 stack={canRenameOrganization && isEditingWorkspaceName}
               >
-                {canRenameOrganization ? (
+                {loading ? (
+                  <span {...stylex.props(styles.pendingControl)}>
+                    <Skeleton width={96} height={12} />
+                  </span>
+                ) : canRenameOrganization ? (
                   isEditingWorkspaceName ? (
                     <Input
                       ref={workspaceNameInputRef}
@@ -912,13 +943,17 @@ export function MobileAccountSettings({
                 )}
               </MobileSettingsRow>
               <MobileSettingsRow label={t('settings.workspace.avatar.label')} hasDivider>
-                <AvatarEditor
-                  kind="workspace"
-                  name={workspaceNameBaseline}
-                  image={workspaceLogo}
-                  editable={canRenameOrganization && Boolean(onUploadAvatar)}
-                  onUpload={(file) => handleUploadAvatar('workspace', file)}
-                />
+                {loading ? (
+                  <Skeleton shape="block" width={32} height={32} />
+                ) : (
+                  <AvatarEditor
+                    kind="workspace"
+                    name={workspaceNameBaseline}
+                    image={workspaceLogo}
+                    editable={canRenameOrganization && Boolean(onUploadAvatar)}
+                    onUpload={(file) => handleUploadAvatar('workspace', file)}
+                  />
+                )}
               </MobileSettingsRow>
             </MobileSettingsSection>
           ) : null}
@@ -941,16 +976,25 @@ export function MobileAccountSettings({
                       <Button
                         size="small"
                         variant="secondary"
-                        height="calc(var(--spacing) * 8)"
+                        height={TOUCH_BUTTON_HEIGHT}
                         className={stylex.props(styles.actionSpacing).className}
                         onClick={() => setInviteDialogOpen(true)}
                       >
                         <UserPlus {...stylex.props(styles.buttonIcon)} />
                         {t('workspace.members.invite')}
                       </Button>
+                    ) : loading ? (
+                      <span {...stylex.props(styles.pendingControl)} />
                     ) : undefined
                   }
                 >
+                  {loading
+                    ? [0, 1, 2].map((index) => (
+                        <div key={index} {...stylex.props(styles.pendingMember)}>
+                          <MemberRowSkeleton />
+                        </div>
+                      ))
+                    : null}
                   {members.map((member, index) => {
                     const isEditable =
                       hasAdminPermission &&
@@ -988,6 +1032,7 @@ export function MobileAccountSettings({
                               type="button"
                               variant="link"
                               size="small"
+                              height={TOUCH_BUTTON_HEIGHT}
                               onClick={() => onOpenMachinesForOwner(member.userId)}
                             >
                               {t('workspace.members.machineCount', '{{count}} machines', {
@@ -997,7 +1042,15 @@ export function MobileAccountSettings({
                           ) : null}
                           {isEditable ? (
                             <Menu.Root>
-                              <Menu.Trigger render={<Button variant="ghost" size="mini" />}>
+                              <Menu.Trigger
+                                render={
+                                  <Button
+                                    variant="ghost"
+                                    size="small"
+                                    height={TOUCH_BUTTON_HEIGHT}
+                                  />
+                                }
+                              >
                                 {t(`organization.role.${member.role}`)}
                                 <ChevronDown {...stylex.props(styles.chevron)} />
                               </Menu.Trigger>
@@ -1027,8 +1080,8 @@ export function MobileAccountSettings({
                               variant="ghost"
                               icon
                               aria-label={t('workspace.removeMember.title')}
-                              height="calc(var(--spacing) * 9)"
-                              width="calc(var(--spacing) * 9)"
+                              height={TOUCH_ICON_BUTTON_SIZE}
+                              width={TOUCH_ICON_BUTTON_SIZE}
                               className={
                                 stylex.props(styles.workspaceDestructiveActionInk).className
                               }
@@ -1076,8 +1129,8 @@ export function MobileAccountSettings({
                         variant="ghost"
                         icon
                         aria-label={t('workspace.invitations.copyLink')}
-                        height="calc(var(--spacing) * 9)"
-                        width="calc(var(--spacing) * 9)"
+                        height={TOUCH_ICON_BUTTON_SIZE}
+                        width={TOUCH_ICON_BUTTON_SIZE}
                         className={stylex.props(styles.workspaceActionInk).className}
                         onClick={() => {
                           void onCopyInviteLink(getInviteLink(invitation));
@@ -1090,8 +1143,8 @@ export function MobileAccountSettings({
                           variant="ghost"
                           icon
                           aria-label={t('common.cancel')}
-                          height="calc(var(--spacing) * 9)"
-                          width="calc(var(--spacing) * 9)"
+                          height={TOUCH_ICON_BUTTON_SIZE}
+                          width={TOUCH_ICON_BUTTON_SIZE}
                           className={stylex.props(styles.workspaceDestructiveActionInk).className}
                           disabled={cancellingInvitationIds.has(invitation.id)}
                           onClick={() => {
@@ -1144,8 +1197,9 @@ export function MobileAccountSettings({
               description={t('settings.account.cliAuth.description')}
               actions={
                 <Button
+                  variant="secondary"
                   size="small"
-                  height="calc(var(--spacing) * 8)"
+                  height={TOUCH_BUTTON_HEIGHT}
                   className={stylex.props(styles.actionSpacing).className}
                   onClick={() => {
                     setCliApiKeyDialogOpen(true);
@@ -1219,7 +1273,8 @@ export function MobileAccountSettings({
             </MobileSettingsSection>
           ) : null}
 
-          {isWorkspaceSurface ? (
+          {/* Which rows this holds follows the person's role, so it waits for one. */}
+          {isWorkspaceSurface && !loading ? (
             <MobileSettingsSection title={t('workspace.danger.title')}>
               {role === 'owner' ? workspaceOwnershipSlot : null}
               {role !== 'owner' && (
@@ -1236,6 +1291,7 @@ export function MobileAccountSettings({
                     <Button
                       variant="secondary"
                       size="small"
+                      height={TOUCH_BUTTON_HEIGHT}
                       xstyle={styles.destructiveOutline}
                       onClick={() => setLeaveDialogOpen(true)}
                     >
@@ -1257,6 +1313,7 @@ export function MobileAccountSettings({
                   <Button
                     variant="secondary"
                     size="small"
+                    height={TOUCH_BUTTON_HEIGHT}
                     xstyle={styles.destructiveOutline}
                     onClick={() => {
                       // A live subscription blocks deletion; explain instead of
@@ -1285,6 +1342,7 @@ export function MobileAccountSettings({
                 <Button
                   variant="secondary"
                   size="small"
+                  height={TOUCH_BUTTON_HEIGHT}
                   data-testid="e2ee-account-recovery"
                   onClick={onOpenRecovery}
                 >
@@ -1294,7 +1352,7 @@ export function MobileAccountSettings({
             </MobileSettingsSection>
           ) : null}
 
-          {surface === 'account' && showAccountDeletion ? (
+          {surface === 'account' && showAccountDeletion && onDeleteAccount ? (
             <MobileSettingsSection title={t('settings.account.accountDeletion.title')}>
               <MobileSettingsRow
                 label={t('settings.account.accountDeletion.title')}
@@ -1304,6 +1362,7 @@ export function MobileAccountSettings({
                 <Button
                   variant="secondary"
                   size="small"
+                  height={TOUCH_BUTTON_HEIGHT}
                   xstyle={styles.destructiveOutline}
                   onClick={() => setDeleteAccountDialogOpen(true)}
                 >
@@ -1447,6 +1506,8 @@ export function MobileAccountSettings({
         billingUiAvailable={billingUiAvailable}
         hasAdminPermission={hasAdminPermission}
         seatPreview={seatPreview}
+        onRefreshSeatPreview={onRefreshSeatPreview}
+        refreshingSeatPreview={refreshingSeatPreview}
         initial={failedInvite}
         onInvite={handleInviteMember}
       />
@@ -1589,7 +1650,7 @@ export function MobileAccountSettings({
                 if (deleteAccountConfirmText !== currentUser?.email) return;
                 setDeleteAccountDialogOpen(false);
                 setDeleteAccountConfirmText('');
-                void onDeleteAccount();
+                void onDeleteAccount?.();
               }}
               disabled={!currentUser?.email || deleteAccountConfirmText !== currentUser?.email}
             >

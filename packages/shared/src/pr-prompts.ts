@@ -42,6 +42,13 @@ export function buildCreateDraftPrBasePrompt(provider?: PrPromptProvider): strin
 export const PR_BRANCH_UPKEEP_PROMPT =
   'After the PR exists, commit and push your changes to the PR branch at the end of every turn in this conversation.';
 
+export function buildPrBranchUpkeepPrompt(provider?: PrPromptProvider): string {
+  if (provider === 'gitlab') {
+    return 'After the MR exists, commit and push your changes to the MR branch at the end of every turn in this conversation.';
+  }
+  return PR_BRANCH_UPKEEP_PROMPT;
+}
+
 /** Joins a PR-creation prompt to the standing upkeep instruction. */
 export const withPrBranchUpkeep = (basePrompt: string, upkeep: string): string =>
   `${basePrompt}\n\n${upkeep}`;
@@ -65,6 +72,10 @@ export const withProjectGroupPrScope = (prompt: string): string =>
     'This conversation is a Project group: its directory is not a Git repository, and its member repositories are listed in this conversation.',
     'The request applies to each member repository with changes or unpublished commits.',
   ].join(' ')}`;
+
+/** Adds the Project group directory facts to a request targeting one specific PR/MR. */
+export const withProjectGroupTargetPrScope = (prompt: string): string =>
+  `${prompt}\n\nThis conversation is a Project group: its directory is not a Git repository, and its member repositories are listed in this conversation. This request applies only to the repository for the named request above.`;
 
 export const COMMIT_AND_PUSH_PROMPT = 'Commit the uncommitted changes and push the current branch.';
 
@@ -107,13 +118,19 @@ const mergeMethodPhrase = (method: MergePrMethod | undefined): string => {
 
 /** English text of the Fix CI request; the UI sends its localized copy. */
 export const buildFixCiRequest = (
-  target: PrPromptTarget & { mergeQueueFailure?: { commitSha?: string | null } }
+  target: PrPromptTarget & {
+    mergeQueueFailure?: { commitSha?: string | null; reason?: string | null };
+  }
 ): string => {
   if (target.mergeQueueFailure) {
-    const commitSuffix = target.mergeQueueFailure.commitSha
-      ? ` (merge queue commit ${target.mergeQueueFailure.commitSha})`
-      : '';
-    return `Fix the failing merge queue CI checks of ${prSubject(target)}${commitSuffix}`;
+    const queueLabel = target.provider === 'gitlab' ? 'merge train' : 'merge queue';
+    const commitSha = target.mergeQueueFailure.commitSha?.trim();
+    const reason = target.mergeQueueFailure.reason?.trim();
+    const details = [commitSha ? `${queueLabel} commit ${commitSha}` : null, reason || null].filter(
+      (part): part is string => Boolean(part)
+    );
+    const suffix = details.length > 0 ? ` (${details.join('; ')})` : '';
+    return `Fix the failing ${queueLabel} CI checks of ${prSubject(target)}${suffix}`;
   }
   return `Fix the failing CI checks of ${prSubject(target)}`;
 };
@@ -131,13 +148,30 @@ export const buildMarkReadyPrRequest = (target: PrPromptTarget): string =>
 
 /**
  * Auto delivery's merge request: the request plus the commit whose checks Lody
- * observed passing, which the agent cannot otherwise tie to this message.
+ * observed passing (or that none were reported), which the agent cannot
+ * otherwise tie to this message.
  */
 export const buildMergePrRequest = (
-  target: PrPromptTarget & { headSha: string; mergeMethod?: MergePrMethod }
-): string =>
-  `Merge ${prSubject(target)}${mergeMethodPhrase(target.mergeMethod)}. Its checks passed on head commit ${target.headSha}.${ghAuthSuffix(target.provider)}`;
+  target: PrPromptTarget & {
+    headSha: string;
+    mergeMethod?: MergePrMethod;
+    checks?: 'passed' | 'none';
+  }
+): string => {
+  const checksPhrase =
+    target.checks === 'none'
+      ? `No CI checks were reported on head commit ${target.headSha}.`
+      : `Its checks passed on head commit ${target.headSha}.`;
+  return `Merge ${prSubject(target)}${mergeMethodPhrase(target.mergeMethod)}. ${checksPhrase}${ghAuthSuffix(target.provider)}`;
+};
 
 /** Origin line of every request Auto delivery sends, like the Info Bar's button lines. */
 export const AUTO_DELIVERY_ORIGIN_PROMPT =
   '(Sent by **Auto delivery** in Lody, which the user turned on for this pull request.)';
+
+export function buildAutoDeliveryOriginPrompt(provider?: PrPromptProvider): string {
+  if (provider === 'gitlab') {
+    return '(Sent by **Auto delivery** in Lody, which the user turned on for this merge request.)';
+  }
+  return AUTO_DELIVERY_ORIGIN_PROMPT;
+}

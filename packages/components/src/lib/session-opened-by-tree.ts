@@ -110,6 +110,13 @@ export function resolveSidebarRowParentId(row: SidebarRowRelationFields): string
     : normalizeSessionRowId(row.openedBySessionId);
 }
 
+/** Apply the same rule to denormalized rows, including cached and folded lists. */
+export function sidebarRowHasUnreadMessages(
+  row: SidebarRowRelationFields & { hasUnreadMessages?: boolean }
+): boolean {
+  return row.hasUnreadMessages === true && !resolveSidebarRowParentId(row);
+}
+
 /**
  * Canonical reader for "Go to Opener Session" navigation. When `openerRootSessionId`
  * is provided (`string | null`, as every production row builder populates), it

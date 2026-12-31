@@ -1,13 +1,118 @@
-use lody_app::WorkspaceId;
+// Test doubles that do nothing, shared by the lib tests and (through `tests/support`) by the
+// integration tests. `super` must provide the runtime's public dependency types.
+
+use super::{DaemonDependencies, SystemClock, SystemIdGenerator};
+use lody_app::{MachineId, WorkspaceId};
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmittedTurnInput, HistoryPort,
-    HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord,
-    ManagedArtifactSource, PortError, PortErrorKind, PortResult, ProjectStorePort, SessionId,
-    TurnDiffSummary, TurnId, WorktreeLease, WorktreePort,
+    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmittedTurnInput, BackendPort,
+    BackendProfile, ControlPlanePort, EnginePort, HistoryPort, HistoryTurnRecord, InboxStorePort,
+    InstalledArtifact, LocalProjectId, LocalProjectRecord, MachineAccessCheck,
+    MachineAccessDecision, ManagedArtifactSource, PortError, PortErrorKind, PortResult,
+    ProjectStorePort, SessionId, SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode,
+    StreamsSyncToken, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
+    UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
+    UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, WorkspaceSecurityMode,
+    WorktreeLease, WorktreePort,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Dependencies of a daemon on `machine_id` with nothing behind them: override the parts a test
+/// cares about with struct update syntax.
+pub(crate) fn noop_deps(machine_id: MachineId) -> DaemonDependencies {
+    DaemonDependencies {
+        identity: Arc::new(StaticMachineIdentity(machine_id.clone())),
+        machine_id,
+        default_cwd: PathBuf::from("."),
+        shell_command: ("/bin/sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        engine: Arc::new(NoopEngine { connected: true }),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store: Arc::new(UnavailableAutomationStore),
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(UnavailablePrPollerStore),
+        github_poller: Arc::new(UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::new(NoopAcp),
+        pty: Arc::new(UnavailablePtyPort),
+        worktree: Arc::new(NoopWorktree),
+        backend: None,
+        clock: Arc::new(SystemClock::new()),
+        ids: Arc::new(SystemIdGenerator::new()),
+        storage_lease: None,
+    }
+}
+
+/// An engine with no sessions, in a plaintext workspace.
+pub(crate) struct NoopEngine {
+    pub(crate) connected: bool,
+}
+impl EnginePort for NoopEngine {
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+    fn read_workspace_security_mode(&self, _: &WorkspaceId) -> PortResult<WorkspaceSecurityMode> {
+        Ok(WorkspaceSecurityMode::Plaintext)
+    }
+    fn read_session_meta(
+        &self,
+        _: &WorkspaceId,
+        _: &SessionId,
+    ) -> PortResult<Option<SessionMetaSnapshot>> {
+        Ok(None)
+    }
+    fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
+        Ok(())
+    }
+    fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
+        Ok(())
+    }
+}
+
+/// Grants machine access and history reads; has no Streams.
+pub(crate) struct NoopControlPlane;
+impl ControlPlanePort for NoopControlPlane {
+    fn verify_machine_access(&self, _: &MachineAccessCheck) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+    fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+        Ok(())
+    }
+    fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
+    }
+    fn verify_session_history_read(
+        &self,
+        _: &WorkspaceId,
+        _: &MachineId,
+        _: &SessionId,
+        _: &str,
+    ) -> PortResult<bool> {
+        Ok(true)
+    }
+}
+
+/// A backend with a profile and a control plane, and no optional service.
+pub(crate) struct StaticBackend<C> {
+    pub(crate) profile: BackendProfile,
+    pub(crate) control: Arc<C>,
+}
+impl<C: ControlPlanePort> BackendPort for StaticBackend<C> {
+    fn profile(&self) -> &BackendProfile {
+        &self.profile
+    }
+    fn control_plane(&self) -> &dyn ControlPlanePort {
+        self.control.as_ref()
+    }
+}
 
 pub(crate) struct NoopHistory;
 impl HistoryPort for NoopHistory {
@@ -36,9 +141,6 @@ impl HistoryPort for NoopHistory {
 
 pub(crate) struct NoopInbox;
 impl InboxStorePort for NoopInbox {
-    fn store_name(&self) -> &'static str {
-        "noop"
-    }
     fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
         Ok(lody_ports::AdmissionVerdict::Admitted)
     }
@@ -112,6 +214,7 @@ impl lody_ports::DiffStorePort for NoopDiff {
     }
 }
 
+/// Resolves every agent config to `true`.
 pub(crate) struct NoopArtifacts(pub(crate) ManagedArtifactSource);
 impl lody_ports::ArtifactRegistryPort for NoopArtifacts {
     fn source(&self) -> &ManagedArtifactSource {
@@ -121,7 +224,7 @@ impl lody_ports::ArtifactRegistryPort for NoopArtifacts {
         &self,
         cfg: &lody_ports::AgentConfigRecord,
         cwd: &Path,
-        _: Vec<lody_ports::McpServerMount>,
+        mcp_mounts: Vec<lody_ports::McpServerMount>,
     ) -> PortResult<AcpSpawnSpec> {
         Ok(AcpSpawnSpec {
             adapter_id: cfg.agent_type.clone(),
@@ -129,7 +232,7 @@ impl lody_ports::ArtifactRegistryPort for NoopArtifacts {
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: cwd.to_path_buf(),
-            mcp_mounts: Vec::new(),
+            mcp_mounts,
             resume_session_id: None,
             session_config: None,
         })
@@ -175,5 +278,43 @@ impl WorktreePort for NoopWorktree {
     }
     fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
         Ok(())
+    }
+}
+
+/// Has a source but can neither install nor resolve a launch.
+pub(crate) struct UnresolvedArtifacts(pub(crate) ManagedArtifactSource);
+impl lody_ports::ArtifactRegistryPort for UnresolvedArtifacts {
+    fn source(&self) -> &ManagedArtifactSource {
+        &self.0
+    }
+    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
+    }
+}
+
+/// Refuses every write as an unavailable capability.
+pub(crate) struct DisabledInbox;
+impl InboxStorePort for DisabledInbox {
+    fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
+        Err(PortError::capability_unavailable("inbox"))
+    }
+    fn claim_next_runnable(
+        &self,
+        _: &WorkspaceId,
+        _: &SessionId,
+    ) -> PortResult<Option<AdmittedTurnInput>> {
+        Ok(None)
+    }
+    fn update_submission_stage(
+        &self,
+        _: &WorkspaceId,
+        _: &SessionId,
+        _: &TurnId,
+        _: lody_ports::SubmissionStage,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("inbox"))
+    }
+    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
+        Err(PortError::capability_unavailable("inbox"))
     }
 }

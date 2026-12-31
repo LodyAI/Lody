@@ -1,8 +1,6 @@
 //! Built-in provider management for ordinary workspace RPC.
 use super::*;
-use lody_ports::{
-    AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress, DataPlaneRoom,
-};
+use lody_ports::{AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress};
 
 // Remote configuration cannot supply a binary, loader, shell, home or plugin path.
 fn provider_variable(agent: &str, key: &str) -> bool {
@@ -64,6 +62,30 @@ fn required<'a>(p: &'a Value, k: &str) -> PortResult<&'a str> {
         .ok_or_else(invalid)
 }
 impl DaemonRuntime {
+    /// Whether launching this Agent would first download the runtime Lody manages for it.
+    fn launch_needs_download(&self, cfg: &AgentConfigRecord) -> PortResult<bool> {
+        if cfg.cli_type != "builtin" {
+            return Ok(false);
+        }
+        let Some(spec) = lody_agent::launch::builtin::find_builtin_spec(&cfg.agent_type) else {
+            return Ok(false);
+        };
+        // Pi's own path is the CLI behind Lody's downloaded adapter, not a replacement for it.
+        let uses_own_binary = spec.kind != "managed-adapter-node"
+            && spec.override_key.as_deref().is_some_and(|key| {
+                cfg.runtime_overrides
+                    .as_ref()
+                    .and_then(|o| o.get(key))
+                    .and_then(Value::as_str)
+                    .is_some_and(|path| !path.trim().is_empty())
+            });
+        if spec.runtime_name.is_none() || uses_own_binary {
+            return Ok(false);
+        }
+        let status = self.deps.artifacts.acp_binary_status(&cfg.agent_type)?;
+        Ok(status.status == "not-installed" && status.error.is_none())
+    }
+
     pub(super) fn probe_config(
         &self,
         request: &AcpCapabilityRefreshRequest,
@@ -72,6 +94,14 @@ impl DaemonRuntime {
         saved: Option<AgentConfigRecord>,
         profile: Option<&crate::managed_profile::ResolvedManagedProfile>,
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        // Only `force` is a person asking. An automatic refresh must not be what downloads a
+        // runtime the user has not run yet.
+        if !request.force && self.launch_needs_download(&cfg)? {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "The agent runtime is not downloaded yet; it downloads on first use",
+            ));
+        }
         let broker = self.start_codex_broker_if_api_key(profile, &mut cfg)?;
         let _lease = if let Some(p) = profile
             && p.uses_lease()
@@ -135,27 +165,26 @@ impl DaemonRuntime {
                     &entry,
                 )
                 .log_warn_if_err("runtime.write_acp_capabilities");
-                if lody_ports::is_empty_acp_capability_catalog(&entry)
-                    && dp
-                        .flock_get_value(
-                            &request.workspace_id,
-                            &DataPlaneRoom::FlockDoc {
-                                flock_doc_id: format!(
-                                    "{}:mf:{}",
-                                    request.workspace_id.0, self.deps.machine_id.0
-                                ),
-                            },
-                            &["acpCapability", &request.config_id],
-                        )
-                        .ok()
-                        .flatten()
-                        .is_some_and(|kept| !lody_ports::is_empty_acp_capability_catalog(&kept))
+                if let Some(kept) = crate::acp_helpers::read_cached_acp_capability(
+                    dp.as_ref(),
+                    &self.deps.machine_id.0,
+                    &request.workspace_id,
+                    &request.config_id,
+                ) && let Some(regression) = lody_ports::AcpCatalogSummary::from_json(&entry)
+                    .regression_from(lody_ports::AcpCatalogSummary::from_json(&kept))
                 {
                     // The write kept the earlier usable row; report this probe as failed.
                     outcome.success = false;
                     outcome.error = Some(
-                        "The agent reported no models, modes or options; kept the last known ones."
-                            .to_owned(),
+                        match regression {
+                            lody_ports::AcpCapabilityRegressionKind::EmptyCatalog => {
+                                "The agent reported no models, modes or options; kept the last known ones."
+                            }
+                            lody_ports::AcpCapabilityRegressionKind::MissingModelCatalog => {
+                                "The agent omitted its model catalog; kept the last known ones."
+                            }
+                        }
+                        .to_owned(),
                     );
                     return Ok(outcome);
                 }
@@ -315,6 +344,17 @@ impl DaemonRuntime {
             "machine/acp-capabilities-refresh" => {
                 let id = required(p, "configId")?;
                 let (cfg, saved, profile) = self.checked_provider(ws, id, host)?;
+                // Adding an Agent never downloads its runtime: the first real run does. A
+                // runtime that is not here yet cannot be probed, so setup publishes unverified.
+                if p["providerSetup"] == true && self.launch_needs_download(&cfg)? {
+                    let signed_in = match profile.as_ref() {
+                        Some(profile) => self.is_agent_profile_ready(profile)?,
+                        None => true,
+                    };
+                    return Ok(
+                        json!({"type":"machine/acp-capabilities-refresh_response","machineId":mid,"configId":id,"cliType":"builtin","agentType":cfg.agent_type,"success":signed_in,"authRequired":!signed_in}),
+                    );
+                }
                 let req = AcpCapabilityRefreshRequest {
                     workspace_id: ws.clone(),
                     config_id: id.to_owned(),

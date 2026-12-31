@@ -1,6 +1,7 @@
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useAtomValue } from 'jotai';
 import type { MachineViewMeta } from '@lody/shared';
 import { Bot, ChevronDown, ChevronRight, Folder, Laptop, LockKeyhole } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
@@ -10,6 +11,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, focus, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { duplicateMachineIdsAtom } from '@/atoms/presence';
 import { UserAvatar } from '@/components/user-avatar';
 import { withClassName } from '@/lib/stylex';
 import {
@@ -51,7 +53,9 @@ const styles = stylex.create({
     justifyContent: 'flex-end',
     gap: space[1.5],
     minWidth: 0,
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   /** In the row the summary shares one line with the name, and gives way first. */
@@ -112,7 +116,8 @@ const styles = stylex.create({
     backgroundColor: 'transparent',
     color: 'inherit',
     fontFamily: 'inherit',
-    fontSize: '1em',
+    fontSize: uiText.bodySize,
+    lineHeight: uiText.bodyLeading,
     textAlign: 'start',
     cursor: 'pointer',
     outlineStyle: 'none',
@@ -158,6 +163,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     fontWeight: 400,
     color: colors.label,
   },
@@ -175,12 +181,12 @@ const styles = stylex.create({
 
   /**
    * Fleet list: one records card per group, laid out as a table. The header
-   * line and every row share one grid, so the Owner and Status columns line up
-   * down the card and the name column takes whatever the panel leaves.
+   * line and every row are separate grids with the same tracks, so no track may
+   * size to its content: one long status would shift that row's Owner column.
    */
   fleetGrid: {
     display: 'grid',
-    gridTemplateColumns: '14px minmax(0, 1fr) minmax(96px, 160px) minmax(96px, auto) 14px',
+    gridTemplateColumns: '14px minmax(0, 1fr) clamp(76px, 24%, 140px) clamp(96px, 19%, 132px) 14px',
     alignItems: 'center',
     columnGap: space[3],
     paddingInline: space[4],
@@ -215,28 +221,38 @@ const styles = stylex.create({
   },
   fleetMain: {
     minWidth: 0,
+    overflow: 'hidden',
     display: 'flex',
     flexDirection: 'column',
     gap: '2px',
   },
   fleetNameLine: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: space[2],
+    columnGap: space[2],
+    rowGap: '2px',
     minWidth: 0,
   },
   fleetName: {
     minWidth: 0,
+    maxWidth: '100%',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
     fontWeight: 500,
     color: colors.label,
+  },
+  fleetBadge: {
+    maxWidth: '100%',
+    minWidth: 0,
   },
   fleetMeta: {
     minWidth: 0,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -244,13 +260,19 @@ const styles = stylex.create({
   },
   fleetMetaSep: { paddingInline: space[1], color: colors.tertiaryLabel },
   fleetMetaError: { color: colors.destructive },
-  fleetMono: { fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: '0.95em' },
+  fleetMono: {
+    fontFamily: 'var(--font-mono, ui-monospace, monospace)',
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
+  },
   fleetOwner: {
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
     minWidth: 0,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   fleetOwnerName: {
@@ -266,16 +288,22 @@ const styles = stylex.create({
     minWidth: 0,
   },
   fleetPingOk: {
-    color: colors.success,
+    color: {
+      default: `color-mix(in oklab, ${colors.success} 82%, ${colors.label})`,
+      ':hover': `color-mix(in oklab, ${colors.success} 82%, ${colors.label})`,
+    },
     fontVariantNumeric: 'tabular-nums',
   },
   /** Status text sits where a small button's label does, so the column has one edge. */
   fleetStatusText: {
     paddingInline: FLEET_STATUS_INSET,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.tertiaryLabel,
-    whiteSpace: 'nowrap',
+    textAlign: 'end',
+    textWrap: 'balance',
   },
+  fleetStatusLine: { display: 'block' },
   fleetChevron: {
     flexShrink: 0,
     width: '14px',
@@ -535,6 +563,7 @@ export function WorkspaceMachineFleetRow({
   const { t } = useTranslation();
   const machineName = meta.machine.name || meta.machine.id;
   const cloudDisplay = meta.cloudDisplay;
+  const hasDuplicate = useAtomValue(duplicateMachineIdsAtom).has(meta.machine.id);
   const statusLabel = cloudDisplay
     ? formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)
     : meta.isOnline
@@ -586,10 +615,19 @@ export function WorkspaceMachineFleetRow({
           <span {...stylex.props(styles.fleetName)}>{machineName}</span>
           {cloudDisplay ? <CloudMachineSpecBadge shape={cloudDisplay.shape} /> : null}
           {meta.isLocal ? (
-            <Badge>{t('workspace.machines.thisDevice', 'This machine')}</Badge>
+            <Badge className={stylex.props(styles.fleetBadge).className}>
+              {t('workspace.machines.thisDevice', 'This machine')}
+            </Badge>
+          ) : null}
+          {hasDuplicate ? (
+            <Badge tone="warning" className={stylex.props(styles.fleetBadge).className}>
+              {t('settings.machines.duplicateIdBadge', 'Running twice')}
+            </Badge>
           ) : null}
           {hasUpdate ? (
-            <Badge tone="warning">{t('settings.machines.updateBadge', 'Update')}</Badge>
+            <Badge tone="warning" className={stylex.props(styles.fleetBadge).className}>
+              {t('settings.machines.updateBadge', 'Update')}
+            </Badge>
           ) : null}
         </div>
         <div {...stylex.props(styles.fleetMeta)}>
@@ -689,7 +727,12 @@ export function WorkspaceMachineFleetRow({
               cloudDisplay?.displayState === 'error' && styles.fleetMetaError
             )}
           >
-            {statusLabel}
+            {/* A two-part status ("Sleeping · auto-wakes on use") stacks, so the column stays narrow. */}
+            {statusLabel.split(' · ').map((part) => (
+              <span key={part} {...stylex.props(styles.fleetStatusLine)}>
+                {part}
+              </span>
+            ))}
           </span>
         )}
       </div>

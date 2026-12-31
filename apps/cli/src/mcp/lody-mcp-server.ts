@@ -477,7 +477,7 @@ const SESSION_CREATE_EFFECTS_GUIDANCE = [
   'Prefer your own native subagent for quick, read-only local exploration; use lody_session_create for independent workspaces, remote machines, Roles, or tracked work.',
   'Inspect lody_session_create_options.current: workContext local worktree:true = project/session marked as worktree; absent = neither marks it. github/gitlab = repository worktree; chat = no project. local rootPath = original directory, not session worktree; git reports live branchName, headCommit, remoteBranch, aheadCount, dirty and open pullRequests. Discovery is not auto-injected into prompts.',
   'useCurrentSessionAsParent: explicitly false for sidebar conversations (recommended); true only for user-requested Tabs sharing actual directory/worktree + uncommitted files. Tabs require same machine, forbid workContext and nesting. Use standalone=true for an independent top-level conversation whose completion receipt you do not need (fire-and-forget; no automatic wake-up back to this conversation). Use parentConversationId to nest a new sub-conversation under a different existing conversation.',
-  'Independent workContext (target machine):\n- chat: separate directory, no project.\n- local + projectId, worktree:false/omitted: original directory, shared files/uncommitted changes if caller already there; does not select caller session worktree. branch omitted keeps checkout; explicit branch can switch it.\n- local + worktree:true: new isolated worktree; base = branch, else original current branch/default fallback.\n- github + repo: separate worktree; branch = base branch (not new branch name), must exist on origin (BRANCH_NOT_FOUND otherwise); omitted uses repo default.\n- gitlab + repo (+ optional baseUrl, default https://gitlab.com): separate worktree on a machine with that GitLab host configured; branch = base branch, omitted uses main/default.\nNew worktrees do not copy uncommitted files. Same-machine/project non-worktree callers need no Tab to share their original directory.',
+  'Independent workContext (target machine):\n- chat: separate directory, no project.\n- local + projectId, worktree:false/omitted: original directory, shared files/uncommitted changes if caller already there; does not select caller session worktree. branch omitted keeps checkout; explicit branch switches to an existing branch; newBranch creates a new branch.\n- local + worktree:true: new isolated worktree; base = existing branch (else original current/default branch); newBranch optionally names the new worktree branch instead of auto-allocating one.\n- github + repo: separate worktree; branch = existing base branch on origin (BRANCH_NOT_FOUND otherwise), omitted uses repo default and auto-creates session/<id>; newBranch optionally names the new branch to create from that base.\n- gitlab + repo (+ optional baseUrl, default https://gitlab.com): separate worktree on a machine with that GitLab host configured; branch = existing base branch on origin, omitted uses default; newBranch optionally names the new branch to create from that base.\nNew worktrees do not copy uncommitted files. Same-machine/project non-worktree callers need no Tab to share their original directory.',
   'workContext omitted: non-Role independent = chat. Role + GitHub/GitLab caller = caller repo/project base. Role + same-machine Local Project = shared Tab only if parent selector, standalone, and parentConversationId are all omitted; false yields chat. Role + remote Local Project = workspace-enabled linked GitHub repo (default base), else chat; no local branch/file transfer.',
   'Non-Role: default caller machine/config if applicable, else unique matching/sole target config; ambiguity needs agentConfigId. Omitted compatible mode/model/options inherit matching-provider caller history, else provider defaults. Role: overrides manual machineId/agentConfigId/all run selectors with frozen target/prompt/config; call directly without probing lody_catalog—single-machine Roles resolve automatically and multi-machine Roles return candidate machines if agentRoleMachineId is needed. workContext/mcpServerIds still apply. Omitted MCPs = target-project/workspace defaults, not caller selection; [] = none. Permissions grant access, not directory/file transfer; stay within user authorization.',
   'History is never copied, even for Tabs; the target sees only prompt and attachments. Agent-origin input names source Session for authorized lody_session_history reads. Single attachments transfer selected caller-workspace files, not mount/sync.',
@@ -499,7 +499,13 @@ const SessionWorkContextInputSchema = z
           .trim()
           .min(1)
           .optional()
-          .describe('Preferred GitHub base; fallback rules above.'),
+          .describe('Existing base branch on origin; omit for repo default.'),
+        newBranch: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Optional new branch name to create from the base instead of session/<id>.'),
       })
       .strict(),
     z
@@ -521,7 +527,13 @@ const SessionWorkContextInputSchema = z
           .trim()
           .min(1)
           .optional()
-          .describe('Preferred GitLab base; fallback rules above.'),
+          .describe('Existing base branch on origin; omit for repo default.'),
+        newBranch: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Optional new branch name to create from the base instead of session/<id>.'),
       })
       .strict(),
     z
@@ -537,7 +549,13 @@ const SessionWorkContextInputSchema = z
           .trim()
           .min(1)
           .optional()
-          .describe('Local worktree base/original-directory checkout; omission rules above.'),
+          .describe('Existing local/remote base branch; omission rules above.'),
+        newBranch: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Optional new branch name to create from branch (or current/default base).'),
         worktree: z
           .boolean()
           .optional()
@@ -945,7 +963,7 @@ const SessionChatToolInputSchema = z
       .max(MAX_CHAT_QUOTES)
       .optional()
       .describe(
-        'Messages to quote verbatim, e.g. the human instruction you are relaying. Lody appends each original text with its recorded author; sessionId defaults to the current Session. An unreadable message is marked unverified instead of failing the chat.'
+        `Quote messages with their recorded authors. The source defaults to this Session. Longer quotes show the first and last ${MAX_QUOTE_CHARS / 2} characters with a source reference. Unreadable messages are marked unverified.`
       ),
     attachments: InputAttachmentPathsSchema,
     wait: z
@@ -2295,6 +2313,7 @@ const buildMcpCreateOptions = (
     case 'github':
       options.repo = workContext.repo;
       options.branch = workContext.branch;
+      options.newBranch = workContext.newBranch;
       return options;
     case 'gitlab':
       options.gitlabRepo = workContext.repo;
@@ -2302,11 +2321,13 @@ const buildMcpCreateOptions = (
         options.gitlabBaseUrl = workContext.baseUrl;
       }
       options.branch = workContext.branch;
+      options.newBranch = workContext.newBranch;
       return options;
     case 'local':
       options.localProject = workContext.projectId;
       options.worktree = workContext.worktree;
       options.branch = workContext.branch;
+      options.newBranch = workContext.newBranch;
       return options;
     default: {
       const _exhaustive: never = workContext;
@@ -2325,6 +2346,7 @@ const summarizeProjectRefForMcp = (project: ProjectRef | undefined): SessionWork
         kind: 'github',
         repo: project.repoFullName,
         ...(project.branch ? { branch: project.branch } : {}),
+        ...(project.newBranch ? { newBranch: project.newBranch } : {}),
       };
     case 'gitlab':
       return {
@@ -2332,12 +2354,14 @@ const summarizeProjectRefForMcp = (project: ProjectRef | undefined): SessionWork
         repo: project.remoteRepo.repoPath,
         baseUrl: project.remoteRepo.baseUrl,
         ...(project.branch ? { branch: project.branch } : {}),
+        ...(project.newBranch ? { newBranch: project.newBranch } : {}),
       };
     case 'local':
       return {
         kind: 'local',
         projectId: project.localProjectId,
         ...(project.branch ? { branch: project.branch } : {}),
+        ...(project.newBranch ? { newBranch: project.newBranch } : {}),
         ...(project.useWorktree === true ? { worktree: true } : {}),
       };
     default: {
@@ -5007,12 +5031,24 @@ const appendQuotedMessages = async (
               ? formatExternalMessageAuthorName(author)
               : turn.role;
       const title = source?.title ? ` "${source.title}"` : '';
-      const body = Array.from(text).slice(0, MAX_QUOTE_CHARS).join('');
+      const chars = Array.from(text);
+      const half = MAX_QUOTE_CHARS / 2;
+      const quoted = (part: string) =>
+        part
+          .split('\n')
+          .map((line) => `> ${line}`)
+          .join('\n');
+      const omitted = chars.length - MAX_QUOTE_CHARS;
+      const body =
+        omitted > 0
+          ? [
+              quoted(chars.slice(0, half).join('')),
+              `[Lody] ${omitted} character${omitted === 1 ? '' : 's'} omitted from ${reference}.`,
+              quoted(chars.slice(-half).join('')),
+            ].join('\n')
+          : quoted(text);
       blocks.push(
-        [
-          `[Lody] Quoted from ${from}, Session${title} (${sourceId}), ${turn.timestamp}:`,
-          ...body.split('\n').map((line) => `> ${line}`),
-        ].join('\n')
+        `[Lody] Quoted from ${from}, Session${title} (${sourceId}), ${turn.timestamp}:\n${body}`
       );
     } catch {
       blocks.push(
@@ -5776,6 +5812,13 @@ const runSessionQueueTool = async (args: SessionQueueToolInput): Promise<unknown
     const session = await readCurrentSessionMeta(manager, sessionId);
     if (!session)
       throw await sessionResolver.buildNotFoundError(args.sessionId ?? requestedSessionId);
+    await assertSessionManagementAccess({
+      auth,
+      workspace,
+      manager,
+      sessionId,
+      delegatedRequester: { userId: requesterIdentity.userId },
+    });
     if (args.action === 'list')
       return await listQueuedSessionInputs(manager, session, ctx.sessionId, auth.machineId);
     // Act as the invoking Turn's user, never the daemon owner: a collaborator without
@@ -6707,7 +6750,7 @@ export const __lodyMcpServerInternals = {
 const SESSION_COLLABORATION_GUIDANCE = [
   'Send inter-session messages only when they advance the user task with actionable work, a necessary question, or material new information.',
   'Do not send acknowledgment-only, thank-you, goodbye, redundant status, or repeated completion messages; do not ask another agent to acknowledge receipt.',
-  'Delegated work returns its result automatically. Finish with your result in your own conversation instead of sending the same result back through a session tool. On receiving a completion, follow up only if substantive work remains; otherwise report to the user and stop.',
+  'Delegated work returns its result automatically. Finish with your result in your own conversation instead of sending the same result back through a session tool. Follow up with another Session only when substantive work remains.',
   'During a turn started by another Session, do not send a new chat back to that sender. REVERSE_CHAT_FORBIDDEN is not retryable; finish with your result instead.',
   `The causal delegation chain is limited to ${LODY_MAX_CHAIN_DEPTH} hops. If CHAIN_DEPTH_EXCEEDED is returned, stop delegating and report the remaining work to the user; do not retry or create another session to evade the limit.`,
   'Use standalone=true when spawning an independent conversation whose completion receipt you do not need.',
@@ -6715,7 +6758,7 @@ const SESSION_COLLABORATION_GUIDANCE = [
 ].join(' ');
 
 const SESSION_CHAT_EFFECTS_GUIDANCE = [
-  'Environment: continues the target Session in its existing machine/directory, using compatible configuration from its previous turns. It does not copy the sender directory, permissions, worktree or transcript. Omitted mcpServerIds keeps the target selection; [] selects none. Supply enough task context. Single chat supports workspace-contained file attachments and up to three quoted messages; quotes preserve recorded authorship and unreadable quotes are marked unverified. Batch chat has neither attachments nor quotes.',
+  'Environment: continues the target Session in its existing machine/directory, using compatible configuration from its previous turns. It does not copy the sender directory, permissions, worktree or transcript. Omitted mcpServerIds keeps the target selection; [] selects none. Supply enough task context. Single chat accepts explicit attachments and up to three quotes with recorded authorship. Batch chat accepts neither field. For Bots, omitted attachments inherit the current input files in both modes.',
   'Busy targets: deliveryMode="queue" (default) waits. "steer" redirects a supported turn, otherwise queues. Use "interrupt" only when authorized to stop a turn in another Session you own. It queues first, then asks to stop that exact turn if the machine confirms dispatch and can preserve the queue. delivery=interrupt_requested acknowledges a stop request, steered means handed to the active turn, queued means waiting (no confirmed stop), dispatched means idle. Receipts do not mean completion. Retries and uncertain outcomes may omit them.',
   'Lifecycle: the returned Operation snapshot acknowledges durable orchestration, not agent completion. Reuse operationId and identical input on retry. Do not resubmit accepted work under a new id. Results return automatically after a normal turn release or with a later user input; do not poll. Steered work completes with the running turn final reply. STEER_DELIVERY_UNKNOWN means the message may have been applied: inspect the target before deciding whether duplicate work is acceptable, rather than blindly retrying. Use lody_session_queue to inspect or withdraw your own not-yet-started input; withdrawal cannot undo a steer already applied. Use session_cancel for the target active turn or operation_cancel for one of your Operations.',
 ].join('\n\n');
@@ -7725,6 +7768,7 @@ export function buildSessionToolServer(
         const workspace = await resolveWorkspaceOrThrow(auth, getMcpWorkspaceId(ctx));
         const rawSessionId = resolveMcpSessionId(args.sessionId, ctx);
         const requester = await resolveMcpToolRequesterIdentity(ctx, auth);
+        const delegatedRequester: DelegatedSessionRequester = { userId: requester.userId };
         const environment = getSessionCommandEnvironment();
         if (environment) {
           const sessionId = await createMcpBoundSessionResolver(
@@ -7733,6 +7777,13 @@ export function buildSessionToolServer(
             auth,
             requester
           ).resolve(rawSessionId);
+          await assertSessionManagementAccess({
+            auth,
+            workspace,
+            manager: environment.manager,
+            sessionId,
+            delegatedRequester,
+          });
           const session = await readCurrentSessionMeta(environment.manager, sessionId);
           if (!session || session.machineId !== auth.machineId)
             throw new Error('Session not found on this machine');
@@ -7745,6 +7796,13 @@ export function buildSessionToolServer(
             auth,
             requester
           ).resolve(rawSessionId);
+          await assertSessionManagementAccess({
+            auth,
+            workspace,
+            manager,
+            sessionId,
+            delegatedRequester,
+          });
           return jsonTextResult(
             await cancelSessionTurn({
               auth,

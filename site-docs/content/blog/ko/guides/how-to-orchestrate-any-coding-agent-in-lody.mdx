@@ -3,10 +3,11 @@ title: 'Lody에서 원하는 코딩 에이전트에 작업을 분배하는 방�
 date: 2026-12-24
 description: '채팅 하나에서 에이전트 하나가 다른 에이전트에 일을 나눠 줍니다. 여러 에이전트를 조합하거나 같은 역할로 세션을 여러 개 열어 각자 별도의 Git 워크트리에서 동시에 작업할 수 있습니다.'
 tag: '가이드'
-aiWritten: true
 ---
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
+
+*마지막 확인: 2026년 12월.*
 
 <figure className="guide-media">
   <video
@@ -80,9 +81,12 @@ Lody는 MCP를 통해 [세션 제어 도구](/ko/docs/session-orchestration/)를
 
 작업끼리 의존 관계가 있다면 공통으로 필요한 변경부터 마무리하세요. 하던 작업을 다른 에이전트에 넘기기만 하려면 [현재 채팅에서 에이전트를 전환하세요](/ko/blog/guides/switch-claude-code-codex-antigravity/).
 
+PR 분류, 다중 저장소 수정, 리뷰 및 수정 루프를 포함한 더 많은 조율 템플릿은 [멀티 에이전트 협업](/ko/docs/agent-collaboration/)을 참고하세요.
+
 [Lody에서 해 보기](/ko/download/)
 
-<footer className="guide-note">
-  AI가 작성한 글입니다. 데모에서는 예제 결제 프로젝트를 사용하며 응답과 코드 변경은 스크립트로
-  재현했습니다.
-</footer>
+## 관련 가이드
+
+- [병렬 Git 워크트리를 위한 모바일 지원 Conductor 대안](/ko/blog/guides/mobile-conductor-alternative/) — macOS, Windows, Linux, iOS, Android 전반의 병렬 Git 워크트리 워크스페이스를 비교합니다.
+- [휴대폰으로 Claude Code와 Codex 원격 제어하기](/ko/blog/guides/remote-control-claude-code-codex-from-phone/) — 공식 앱, SSH + tmux, Happy, Lody의 모바일 Diff 리뷰와 권한 승인 방식을 비교합니다.
+- [팀과 Claude Code 세션 공유 및 인수인계하기](/ko/blog/handoff-claude-code-session/) — 진행 중인 대화, Diff, 워크트리에 팀원을 초대해 바로 이어서 작업하는 단계별 가이드.

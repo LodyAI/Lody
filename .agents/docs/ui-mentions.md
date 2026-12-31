@@ -27,6 +27,11 @@ lives in its `README.md`.
 5. **Before send.** One hook rewrites the ranges that need rewriting, and the
    resulting spans are frozen into the message.
 
+The Codex picker scans `~/.codex/skills` for user skills and
+`~/.codex/skills/.system` separately for built-in skills. For a Codex-Magpie
+profile, it keeps ordinary user skills and applies profile-local overrides to the
+two gateway-linked Magpie skills.
+
 ## Scheduled task prompts
 
 `ScheduleMentionForm` connects the shared mention input to `ScheduleForm`'s prompt
@@ -159,6 +164,21 @@ bill a mention aimed somewhere else. The fetch timestamp rides on the cached ent
 (like the file source's `fetchedAt`) so it survives the IndexedDB round trip;
 stored beside the entry instead, every reload would look unfetched and refetch on
 the first `@`.
+
+## Skills preload
+
+Skills do not wait for menu activation. A composer with a skill source, and the
+before-send expansion hook in the same tree, preload `useProjectSkills` as soon
+as the source is known. Hooks for one cache key share a single in-flight load,
+and a memory-cache hit seeds the first paint as `refreshing`, so the `$` menu
+shows cached skills while the fingerprint validation runs in the background.
+A cold cache still reports `loading` until the first RPC result arrives; the
+desktop settings tab and mobile skills sheet keep their own open-time loads.
+A successful validation stays fresh for 60 seconds, so rapid session or project
+switching reuses the cached entry instead of rescanning; an explicit refresh
+bypasses that window. This intentionally trades the old "no skills RPC until
+asked" rule for an instant `$` menu; coalescing keeps it to one validation per
+source rather than one per composer.
 
 ## Drafts, hydration, and the reasons behind them
 

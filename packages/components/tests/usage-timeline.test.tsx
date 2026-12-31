@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UsageStackedAreaChart } from '@lody/views/usage-stacked-area-chart';
 import { StatsSettingsView } from '../src/components/settings/stats-setting-pure';
 import { UsageCalendarVisualization } from '../src/components/settings/usage-calendar-visualization';
 import type { SettingsUsageTimelineData } from '../src/components/settings/settings-data-cache';
@@ -212,11 +213,11 @@ function SelectionHarness({ data }: { data: SettingsUsageTimelineData }) {
                   tokens: 500,
                   costUSD: 1,
                   unpricedModels: ['partial-day-model'],
-                  inputTokens: 500,
+                  inputTokens: 470,
                   outputTokens: 0,
                   cacheReadInputTokens: 0,
                   cacheCreationInputTokens: 0,
-                  reasoningOutputTokens: 0,
+                  reasoningOutputTokens: 30,
                   webSearchRequests: 0,
                 },
                 byModel: [],
@@ -286,6 +287,122 @@ describe('usage day selection across ranges', () => {
   function expectClosed() {
     expect(container.querySelector('output')!.textContent).toBe('closed');
   }
+
+  it.each(['day', 'week'] as const)(
+    'separates a quiet %s hour from the full UTC day',
+    async (range) => {
+      const data = timeline(range);
+      data.startMs += 15 * 60_000;
+      await show(data);
+      await selectRangeCell(range);
+      const localTime = createUsageTimelineFormatter('en');
+      const readout = container.querySelector('[data-usage-view="hourly"] [aria-live="polite"]')!;
+      const end = data.buckets[1]!.bucketStartMs;
+      expect(readout.textContent).toBe(
+        `${localTime.format(data.startMs)} – ${localTime.format(end)} · 0 workspace.usage.tokens`
+      );
+      const detail = container.querySelector('[aria-label="workspace.usage.skyline.dayDetail"]')!;
+      expect(detail.textContent).toContain('Wed, Sep 30, 2026 · UTC');
+      expect(detail.textContent).toContain('workspace.usage.breakdown.reasoning30 · 6%');
+      await selectCell(1, range);
+      expect(readout.textContent).toContain(localTime.format(end + HOUR_MS));
+    }
+  );
+
+  it('positions the detail caret relative to the full frame including the token ring', async () => {
+    await show(timeline('day'));
+    const frame = container.querySelector('[data-usage-view-frame]')!;
+    const cell = frame.querySelector<HTMLButtonElement>('[role="gridcell"]')!;
+    vi.spyOn(frame, 'getBoundingClientRect').mockReturnValue(new DOMRect(40, 0, 800, 300));
+    vi.spyOn(cell, 'getBoundingClientRect').mockReturnValue(new DOMRect(248, 0, 20, 148));
+    await act(async () => cell.click());
+    const detail = container.querySelector('[aria-label="workspace.usage.skyline.dayDetail"]')!;
+    expect(detail.previousElementSibling).toHaveProperty('style.left', '218px');
+  });
+
+  it('keeps token colors stable across missing categories and different daily shares', async () => {
+    const data = timeline('day');
+    data.totals.breakdown = {
+      inputTokens: 200,
+      cacheReadInputTokens: 50,
+      cacheCreationInputTokens: 50,
+      outputTokens: 100,
+      reasoningOutputTokens: 100,
+    };
+    await show(data);
+    await selectRangeCell('day');
+    const colors = (selector: string) =>
+      [...container.querySelectorAll<HTMLElement>(selector)].map(
+        (dot) => dot.style.backgroundColor
+      );
+    const ring = colors('[data-usage-view-frame] ul li > span[aria-hidden]');
+    expect(new Set(ring).size).toBe(4);
+    expect(
+      colors('[aria-label="workspace.usage.skyline.dayDetail"] ul li > span[aria-hidden]')
+    ).toEqual([ring[1], ring[3]]);
+  });
+
+  it('rounds token averages and keeps fractional dollar averages', async () => {
+    const data = timeline('day');
+    data.totals.costUSD = 3;
+    await show(data);
+    const average = () => container.querySelectorAll('dl dd')[1]!.textContent;
+    expect(average()).toBe('21');
+    await act(async () =>
+      container.querySelectorAll<HTMLButtonElement>('[role="tab"]')[1]!.click()
+    );
+    expect(average()).toBe('$0.125');
+  });
+
+  it('isolates a stacked series on keyboard focus and pointer hover without changing totals', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 600, 224)
+    );
+    const values = [
+      { id: 'a', label: 'Alpha', value: 30 },
+      { id: 'b', label: 'Beta', value: 10 },
+    ];
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <UsageStackedAreaChart
+            title="Models"
+            emptyText="Empty"
+            buckets={[
+              { label: 'First', values },
+              { label: 'Last', values },
+            ]}
+          />,
+          testI18n
+        )
+      )
+    );
+    const plot = container.querySelector<HTMLElement>('.recharts-wrapper')!;
+    Object.defineProperty(plot, 'offsetWidth', { value: 600 });
+    await act(async () => {
+      plot.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: 120, clientY: 60 }));
+    });
+    const tooltip = container.querySelector('.recharts-tooltip-wrapper')!;
+    expect(tooltip.textContent).toContain('30 · 75%');
+    expect(tooltip.textContent).toContain('10 · 25%');
+
+    const [first, second] = container.querySelectorAll('button');
+    const opacity = () =>
+      [...container.querySelectorAll('.recharts-area-area')].map((area) =>
+        area.getAttribute('opacity')
+      );
+    expect(opacity()).toEqual(['1', '1']);
+    await act(async () => first!.focus());
+    expect(opacity()).toEqual(['1', '0.22']);
+    await act(async () => second!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })));
+    expect(opacity()).toEqual(['0.22', '1']);
+    expect(first!.textContent).toContain('60');
+    expect(second!.textContent).toContain('20');
+    await act(async () => second!.dispatchEvent(new MouseEvent('mouseout', { bubbles: true })));
+    expect(opacity()).toEqual(['1', '0.22']);
+    await act(async () => first!.blur());
+    expect(opacity()).toEqual(['1', '1']);
+  });
 
   it.each(['day', 'week'] as const)(
     'does not report zero cost for unpriced %s usage in the chart or range summary',

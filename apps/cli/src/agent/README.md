@@ -9,15 +9,15 @@ Adapter source repositories and builtin provenance:
 [apps/cli/AGENTS.md](../../AGENTS.md). Where updates go after they arrive:
 [ACP update handling](../lib/acp/AGENTS.md). V2-native domain core, 1-RTT Detachable Stream Valve negotiation, P1 > P2 > P3 capability routing, and out-of-process `mcp/message` bridging: [ACP v2 dual-driver architecture](../../../../.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.md).
 
-| Boundary           | Owner                                                                    | Responsibility                                                                             |
-| ------------------ | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
-| ACP connection     | [AgentClient](agent-client.ts)                                           | Negotiates capabilities, tracks raw requests, and classifies steer evidence.               |
-| Session runtime    | [AgentSessionRuntime](runtime/session-runtime.ts), [Legacy facade](runtime/legacy-facade.ts) | Native Effect v4 L3 state, `SubscriptionRef` activity, `Clock` deadlines/retries, single-active-turn tracking, and atomic unblock-before-join shutdown. |
-| Protocol drivers   | [V2 driver](drivers/v2/v2-driver.ts), [V1 driver](drivers/v1/v1-driver.ts), [Negotiation valve](drivers/negotiate-connection.ts), [Extensions](drivers/extensions/lody-extensions.ts) | Isolates `@agentclientprotocol/sdk` V2/V1 wire connections, detachable stream negotiation with version caching, shared wire codecs, V1 quirks, and `_lody/*` / `ai.lody/*` extensions. |
-| Process startup    | [Runner](acp-runner.ts)                                                  | Spawns agents under the shared startup gate.                                               |
-| Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                             | Resolves pinned distributions and verifies their artifacts.                                |
-| Codex credentials  | [Profiles](codex-profile-store.ts), [vault](codex-credential-vault.ts), [broker](codex-credential-broker.ts) | Host-bound homes, owner-only private file vault generations, and redirect-denying user-side API requests. |
-| Managed profiles   | [Facade](managed-profile.ts), [storage](profile-storage.ts), [leases](profile-process-usage.ts), [agent store](agent-profile-store.ts), [shared assets](agent-profile-shared-assets.ts) | Unified profile resolution, session freeze, isolated env/assets (`claude`, `grok`, `minimax`, `codex`), and durable two-file process leases. |
+| Boundary           | Owner                                                                                                                                                                                   | Responsibility                                                                                                                                                                         |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ACP connection     | [AgentClient](agent-client.ts)                                                                                                                                                          | Negotiates capabilities, tracks raw requests, and classifies steer evidence.                                                                                                           |
+| Session runtime    | [AgentSessionRuntime](runtime/session-runtime.ts), [Legacy facade](runtime/legacy-facade.ts)                                                                                            | Native Effect v4 L3 state, `SubscriptionRef` activity, `Clock` deadlines/retries, single-active-turn tracking, and atomic unblock-before-join shutdown.                                |
+| Protocol drivers   | [V2 driver](drivers/v2/v2-driver.ts), [V1 driver](drivers/v1/v1-driver.ts), [Negotiation valve](drivers/negotiate-connection.ts), [Extensions](drivers/extensions/lody-extensions.ts)   | Isolates `@agentclientprotocol/sdk` V2/V1 wire connections, detachable stream negotiation with version caching, shared wire codecs, V1 quirks, and `_lody/*` / `ai.lody/*` extensions. |
+| Process startup    | [Runner](acp-runner.ts)                                                                                                                                                                 | Spawns agents under the shared startup gate.                                                                                                                                           |
+| Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                                                                                                                                            | Resolves pinned distributions and verifies their artifacts.                                                                                                                            |
+| Codex credentials  | [Profiles](codex-profile-store.ts), [vault](codex-credential-vault.ts), [broker](codex-credential-broker.ts)                                                                            | Host-bound homes, owner-only private file vault generations, and redirect-denying user-side API requests.                                                                              |
+| Managed profiles   | [Facade](managed-profile.ts), [storage](profile-storage.ts), [leases](profile-process-usage.ts), [agent store](agent-profile-store.ts), [shared assets](agent-profile-shared-assets.ts) | Unified profile resolution, session freeze, isolated env/assets (`claude`, `grok`, `minimax`, `codex`), and durable two-file process leases.                                           |
 
 ### ACP v2 terminal history
 
@@ -53,8 +53,11 @@ its first output or exit.
   Desktop packaging stages the target esbuild executable at its declared exact version;
   this is a build-time operation, never a launch-time download. ACP initialization,
   not the connector package version, identifies a reused running service; capabilities
-  are always probed. Execution and Control share `<LodyDataDir>/sorbet`; Sorbet owns
-  its format and migration, so Lody never parses or rewrites its stores.
+  are always probed. Execution and Control share Sorbet's own user-level data directory
+  (`SORBET_DATA_DIR`, then `~/.sorbet`) across Lody workspaces; Sorbet owns its format and
+  migration, so Lody never parses or rewrites its stores. A temporary one-release migration
+  moves a legacy `<LodyDataDir>/sorbet` store when the destination has no content; remove it
+  in the next release.
   The `dimcode acp` builtin is user-installed. Users manage Dimcode installation and versions; Lody disables
   upstream auto-update in its child process and never downloads a fallback. Credentials
   remain in Dimcode's own configuration or provider environment. Refresh capabilities
@@ -65,8 +68,8 @@ its first output or exit.
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
   sends interactive sign-in, credential metadata, logout, Provider reads, model refresh,
   model catalog reads, Host settings (including `locale`), and external/Pi plugin scanning and
-  `plugins.json` configuration directly through the pinned `@sorbetai/control` package against the same
-  `<LodyDataDir>/sorbet` directory. Creates, edits and removals use the shared service’s advertised
+  `plugins.json` configuration directly through the pinned `@sorbetai/control` package against
+  Sorbet's own data directory. Creates, edits and removals use the shared service’s advertised
   custom Provider extension so its live registry and stored definitions change together. Closing
   the management connection does not stop the service. Authentication prompts and progress use
   the protected Machine RPC interaction stream. The daemon verifies the local Provider identity and ignores
@@ -286,8 +289,15 @@ tool fields and text fallback remain authoritative. Consumer audit and limits:
 
 ### Managed Antigravity
 
-Builtin Antigravity launches the pinned official `agy acp --process-per-session
---disable-telemetry` directly, with `AGY_CLI_DISABLE_AUTO_UPDATE=true`. Its only
+Builtin Antigravity launches the pinned official `agy acp --disable-telemetry`
+directly, with `AGY_CLI_DISABLE_AUTO_UPDATE=true`. It intentionally omits
+`--process-per-session`: Lody already owns one `agy` process per session, and
+pinned `agy` supports HTTP MCP (`mcpCapabilities.http`) in single-process mode
+with per-conversation `TurnOverlay` mounting. Under `--process-per-session`,
+a worker booted with a session overlay skips `TurnOverlay`, leaving the injected
+`lody` MCP server only in the global `McpManager` where a mid-session backend
+rebind or global MCP reload drops it (`server name lody not found`) while
+keeping local `mcp_config.json` servers. Its only
 version/archive pins are in `antigravity-runtime-manifest.json`; downloads use the
 same public runtime channel, cache and verification as other managed agents.
 `runtimeOverrides.antigravityPath` selects a user-managed binary.
@@ -315,25 +325,21 @@ re-authenticating does not clear Google's account requirement. Lody does not
 read or persist provider verification URLs/tokens: the failure notice is
 code-only, never saved as assistant text, and never used as the session title.
 
-New Provider discovery omits `registry/antigravity-acp`. Persisted Providers retain
-the old fixed binary launch definition and show a Legacy label; neither Provider
-identity nor native session IDs are rewritten. Create a builtin Provider for new
-work. Compatibility of old server sessions with agy is not assumed.
+New Provider discovery omits `registry/antigravity-acp`; use the builtin
+Antigravity provider instead.
 
 Quota refresh runs the selected agy executable with `--print /usage
 --output-format json` and its launch environment. This command reports zero model
 turns; its model-group weekly and five-hour fractions become the existing Provider
-quota windows. The ACP `/usage` prompt belongs only to the legacy server reader:
-agy does not advertise it and would send that text to the model. The legacy reader
-deletes its scratch `/usage` session when the server advertises `session/delete`, within
-three seconds and without affecting the reading.
+quota windows.
 
 Capability probes and real new/load/resume session snapshots use the same
-normalizer to project the builtin and legacy Antigravity quota readers. Session
+normalizer to project the builtin Antigravity quota reader. Session
 startup must not erase that declaration while updating the Provider cache;
 native Core declarations remain authoritative. Builtin quota display accepts
-only audited proxy and locale environment overrides. Credential/home overrides,
-unknown environment keys, and Magpie routing remain ineligible.
+the updater opt-out and audited proxy and locale environment overrides. Disabled
+quota windows are omitted. Credential/home overrides, unknown environment keys,
+and Magpie routing remain ineligible.
 
 Native `ask_question` forms use each `qN.title` as the prompt, numbered option
 IDs with labels in `oneOf[].title` / `items.anyOf[].title`, and a `qN_other`
@@ -446,6 +452,10 @@ and a tools-free Responses probe. [Account profiles](../../../../specs/codex-acc
 owns isolation, generation rotation, concurrency and compatibility guarantees.
 Each new ChatGPT profile lets Codex use its native credential-storage default inside
 the profile's private `CODEX_HOME`; older ready profiles retain their keyring setting.
+Spawned authentication child processes suppress host OS browser launching
+(`BROWSER=none`, stripping Linux desktop display variables while keeping keyring D-Bus
+vars, and prepending a temporary no-op opener shim on Linux/macOS) so Lody's UI remains
+the sole owner of opening or pausing authorization pages.
 The host never moves a global `auth.json` to switch accounts.
 [Builtin agent account profiles](../../../../specs/agent-account-profiles.md) extends
 host-bound account isolation (`CLAUDE_CONFIG_DIR`, `GROK_HOME`, `MINIMAX_DATA_DIR`)
@@ -507,8 +517,9 @@ selectors. Registry/custom agents and builtin runtime overrides still need the a
 agent.
 
 `machine/acp-capabilities-refresh` resolves the pinned target, then the most recently
-installed reusable runtime, and blocks on `ensureCurrentRuntime()` only when no runtime is
-installed. `ManagedRuntimeUpdateCoordinator` serially downloads stale targets in the
+installed reusable runtime. When no runtime is installed, only a request with `force` (a
+person asked) blocks on `ensureCurrentRuntime()`; an automatic refresh fails without
+downloading ([decision](../../../../.agents/notes/implemented/architecture/2026-12-29-agent-runtime-download-on-first-use.md)). `ManagedRuntimeUpdateCoordinator` serially downloads stale targets in the
 background and never hot-swaps a running ACP process. Real session creation also normalizes
 its `NewSessionResponse` through `acp-capability-normalization.ts`; the session execution
 service schedules a non-blocking cache update before the first prompt. Adapters may publish
@@ -649,6 +660,13 @@ owner-approved standing guidance (writable for `chat`/`trigger`/`channel`, read-
 for `collab_request`), and the bootstrapped `SOUL.md` / `MEMORY.md` snapshot stays
 frozen for the lifetime of the resident ACP session to preserve prompt caching.
 
+The [reporting guidance](../../../../.agents/notes/implemented/feature/2026-12-29-bot-visible-replies.md)
+distinguishes a finished worker turn from the outcome the user requested.
+When no bubble is needed, a brief private status gives the provider a nonempty
+final response. Only explicit Bot messages can supply a
+[notification excerpt](../lib/notifications/AGENTS.md). External chats also need
+a short acknowledgment for longer work because recipients cannot see dispatch records.
+
 Support is read from `initialize`: an object at
 `agentCapabilities.sessionCapabilities.systemPrompt` means the agent accepts append mode.
 Without it, startup fails with `[ACP_SYSTEM_PROMPT_UNSUPPORTED]` before any session
@@ -700,7 +718,7 @@ five seconds. Unconfirmed process release retains its owner and prevents a secon
 
 [Ownership decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md).
 
-Provider quota refresh uses `queryLocalAcpRateLimits`: initialize a separately owned ACP process, verify Core `rateLimits.query`, query without a session, and await process-tree cleanup. The official registry Antigravity server uses `antigravity-quota.ts` instead when Core query support is absent: create a scratch session with no MCP servers, wait for its advertised `usage` command, and parse the official `/usage` reply into named weekly and five-hour windows. Its existing launcher and account environment are preserved; no separate CLI or credential reader is used. Missing commands, unavailable/malformed quota, cancellation and timeout preserve cached quota. The session execution service owns Provider coalescing and guarded Flock publication. See the [quota refresh decision](../../../../.agents/notes/implemented/architecture/2026-10-13-provider-quota-refresh.md).
+Provider quota refresh uses `queryLocalAcpRateLimits`: initialize a separately owned ACP process, verify Core `rateLimits.query`, query without a session, and await process-tree cleanup; builtin Antigravity instead runs `agy --print /usage --output-format json` with its launch environment. Missing commands, unavailable/malformed quota, cancellation and timeout preserve cached quota. The session execution service owns Provider coalescing and guarded Flock publication. See the [quota refresh decision](../../../../.agents/notes/implemented/architecture/2026-10-13-provider-quota-refresh.md).
 
 Account eligibility for both renderer display and daemon refresh lives in
 [`subscription-quota.ts`](../../../../packages/shared/src/subscription-quota.ts).

@@ -22,7 +22,7 @@
 //!   `codeCollabV3StreamsFiles: 1`), `v3-read` (requires `codeCollabV3StreamsFiles: 1`),
 //!   `v3-diff` (`path`/`paths`/`focusPath`/`comparisonId`/inline/encoding fields require
 //!   `codeCollabV3StreamsDiff: 1`), and `v3-diff-read` (requires `codeCollabV3StreamsDiff: 1`);
-//!   rejects `deltaFrom` and local-only `responseFormat`. Every opt-in `v3-save` requires
+//!   rejects `deltaFrom` and local-only `responseFormat`. Every `v3-save` requires
 //!   a separate machine write grant, encrypted parameters and an execution claim.
 
 mod cloud_auth;

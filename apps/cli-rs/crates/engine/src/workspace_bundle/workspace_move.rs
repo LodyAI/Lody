@@ -1,17 +1,19 @@
 //! Copies a local workspace into a cloud workspace and uploads the copy.
 //! The rules are in `specs/local-workspaces.zh.md`.
 
+use std::sync::Arc;
+
 use lody_ports::{
-    RoostSyncScope, WorkspaceMove, WorkspaceMovePort, WorkspaceMoveProgress, encode_uri_component,
+    DataPlanePushSink, WorkspaceMove, WorkspaceMovePort, WorkspaceMoveProgress,
+    encode_uri_component,
 };
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::roost_transport::{self, roost_import_remote_frames};
 use crate::schedules;
+use crate::session_loro::roost_copy_history;
 
 const UPLOAD_TIMEOUT_MS: u64 = 120_000;
-const ROOST_COPY_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 impl LoroEngineHub {
     /// Rooms listed in Meta and their codecs: conversations first, the newest at the top.
@@ -36,12 +38,15 @@ impl LoroEngineHub {
             .collect())
     }
 
+    fn cloud(&self) -> PortResult<Arc<dyn DataPlanePushSink>> {
+        self.push_sink()
+            .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "cloud sync is not running"))
+    }
+
     /// Waits until everything `room` holds locally is on the server.
     fn upload(&self, workspace: &WorkspaceId, room: DataPlaneRoom) -> PortResult<()> {
-        let sink = self.push_sink().ok_or_else(|| {
-            PortError::new(PortErrorKind::Unavailable, "cloud sync is not running")
-        })?;
-        sink.push_room_blocking(&workspace.0, room, UPLOAD_TIMEOUT_MS)
+        self.cloud()?
+            .push_room_blocking(&workspace.0, room, UPLOAD_TIMEOUT_MS)
     }
 
     fn move_document(
@@ -94,36 +99,13 @@ impl LoroEngineHub {
             .uploaded(&key)
             .and_then(|cursor| cursor.parse().ok())
             .unwrap_or(0);
-        let scope = match self.workspace_security_mode(&request.target) {
-            WorkspaceSecurityMode::Encrypted { .. } => RoostSyncScope::Encrypted(&request.target),
-            _ => RoostSyncScope::Plaintext(&request.target),
-        };
-        let mut cursor = from;
-        let mut copied = false;
-        loop {
-            let batch = roost_transport::roost_export_all_frames(
-                self,
-                &request.source,
-                session_id,
-                cursor,
-                ROOST_COPY_BATCH_BYTES,
-            )?;
-            if !batch.frames.is_empty() {
-                roost_import_remote_frames(self, scope, session_id, &batch.frames)?;
-                copied = true;
-            }
-            cursor = batch.next_cursor;
-            if !batch.has_more {
-                break;
-            }
-        }
-        if !copied {
+        let copied = roost_copy_history(self, &request.source, &request.target, session_id, from)?;
+        if copied == from {
             return Ok(false);
         }
-        roost_transport::roost_mark_history_as_local(self, scope, session_id)?;
         let session_id = session_id.to_string();
         self.upload(&request.target, DataPlaneRoom::RoostStream { session_id })?;
-        progress.set_uploaded(&key, cursor.to_string())?;
+        progress.set_uploaded(&key, copied.to_string())?;
         Ok(true)
     }
 
@@ -274,6 +256,16 @@ impl WorkspaceMovePort for LoroEngineHub {
             moved += usize::from(changed);
         }
         Ok(moved)
+    }
+
+    fn check_target(&self, target: &WorkspaceId) -> PortResult<()> {
+        self.require_bundle_import_ready(target)?;
+        // An upload with nothing to send would not ask the server.
+        self.cloud()?.sync_bundle_room_for_read_blocking(
+            &target.0,
+            DataPlaneRoom::Meta,
+            UPLOAD_TIMEOUT_MS,
+        )
     }
 
     fn move_catalog(&self, request: &WorkspaceMove) -> PortResult<()> {

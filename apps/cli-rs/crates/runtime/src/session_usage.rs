@@ -1,3 +1,4 @@
+use crate::text::non_empty_str;
 use lody_ports::{
     BackendPort, ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, EnginePort,
     LoroSessionDocMutation, PortError, PortErrorKind, SessionUsageReport, WorkspaceId,
@@ -58,12 +59,6 @@ fn lookup_price(model_name: &str) -> Option<ModelPrice> {
         output,
         cache_read,
     })
-}
-
-fn non_empty_str(v: Option<&Value>) -> Option<&str> {
-    v.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
 }
 
 fn count_u64(v: Option<&Value>) -> u64 {
@@ -1102,25 +1097,11 @@ mod tests {
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[lody_ports::EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }
@@ -1510,25 +1491,11 @@ mod tests {
             fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
                 Ok(())
             }
-            fn promote_next_queued_draft(
-                &self,
-                _: &WorkspaceId,
-                _: &SessionId,
-            ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-                Ok(None)
-            }
             fn set_message_queue_paused(
                 &self,
                 _: &WorkspaceId,
                 _: &SessionId,
                 _: bool,
-            ) -> PortResult<()> {
-                Ok(())
-            }
-            fn install_workspace_epoch_keys(
-                &self,
-                _: &WorkspaceId,
-                _: &[lody_ports::EpochKeyMaterial],
             ) -> PortResult<()> {
                 Ok(())
             }

@@ -13,40 +13,38 @@
 //!   clean Account Pairing / Recovery Restore for fresh devices.
 //! - Zero private key material crosses the JSON-RPC boundary.
 
-use super::custody::unseal_custody_blob;
+use super::custody::{LocalOnlyOfflineBackend, unseal_custody_blob, write_atomic_0600};
 use super::lifecycle::map_runtime_err;
 use super::pins::VerifiedPinProof;
 use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine};
 use crate::e2ee::ClientE2eeEngine;
 use crate::util::{decode_hex_32, optional_str, random_bytes, random_uuid_v4, require_str};
 use lody_core::GenesisHash;
-use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use lody_ports::{
+    E2eeAction, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
+};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes;
-use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{
     DeviceKind, LedgerErrorCode, LedgerTip, Role,
 };
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{
     CustodyContainer, CustodyScope, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig, GroupLocalState,
-    LedgerCheckpointPayload, RuntimeError, SimControlCloud, StoreError, UpgradeHalt, WipeReason,
+    LedgerCheckpointPayload, RuntimeError, StoreError, UpgradeHalt, WipeReason,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex as AsyncMutex;
 
 const DESKTOP_CREATIONS_FILE: &str = "e2ee_desktop_creations.json";
 const DESKTOP_RECORDS_DIR: &str = "e2ee_ledger_records";
 const MAX_HISTORY_PAGE_RECORDS: usize = 512;
 const MAX_RECORD_HEX_CHARS: usize = 16_384;
-pub(super) static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Durable progress stage of a Desktop workspace creation across crashes/restarts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,45 +172,9 @@ pub(super) fn validate_uuid_v4_like(raw: &str) -> PortResult<()> {
 }
 
 pub(super) fn write_private_json_atomic<T: Serialize>(path: &Path, value: &T) -> PortResult<()> {
-    let parent = path.parent().ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::Internal,
-            format!("invalid path: {}", path.display()),
-        )
-    })?;
-    fs::create_dir_all(parent)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("mkdir failed: {e}")))?;
     let bytes = serde_json::to_vec(value)
         .map_err(|e| PortError::new(PortErrorKind::Internal, format!("serialize failed: {e}")))?;
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".{}.tmp.{}.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("e2ee"),
-        std::process::id(),
-        seq
-    ));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        drop(fs::remove_file(&tmp));
-        return Err(PortError::new(
-            PortErrorKind::Internal,
-            format!("write {} failed: {err}", path.display()),
-        ));
-    }
-    Ok(())
+    write_atomic_0600(path, &bytes)
 }
 
 pub(super) fn workspace_records_path(scoped_dir: &Path, workspace_id: &WorkspaceId) -> PathBuf {
@@ -378,12 +340,17 @@ impl LoroE2eeRuntimeEngine {
                 self.desktop_ledger_records
                     .write()
                     .insert(workspace_id.clone(), parsed.records.clone());
-                if let Some(ref pos) = parsed.position {
+                // Older desktop joins invented a position. Keep every original and let
+                // the control page fetch from genesis to recover the actual offset.
+                let position = parsed.position.filter(|p| {
+                    *p != format!("p1:{}:{}:pair", workspace_id.0, parsed.records.len())
+                });
+                if let Some(ref pos) = position {
                     self.desktop_ledger_positions
                         .write()
                         .insert(workspace_id.clone(), pos.clone());
                 }
-                return (parsed.records, parsed.position);
+                return (parsed.records, position);
             }
         }
         (BTreeMap::new(), cached_pos)
@@ -409,21 +376,18 @@ impl LoroE2eeRuntimeEngine {
         self.desktop_ledger_records
             .write()
             .insert(workspace_id.clone(), records);
+        let mut positions = self.desktop_ledger_positions.write();
         if let Some(pos) = position {
-            self.desktop_ledger_positions
-                .write()
-                .insert(workspace_id.clone(), pos);
+            positions.insert(workspace_id.clone(), pos);
+        } else {
+            positions.remove(workspace_id);
         }
         Ok(())
     }
 
     pub(super) async fn resolve_account(&self) -> AccountResolution {
-        match self
-            .control_backend
-            .auth_and_access()
-            .current_user_id()
-            .await
-        {
+        let backend = self.control_backend();
+        match backend.auth_and_access().current_user_id().await {
             Ok(Some(uid)) => {
                 let trimmed = uid.0.trim();
                 if !trimmed.is_empty() {
@@ -444,7 +408,7 @@ impl LoroE2eeRuntimeEngine {
                 );
             }
         }
-        if let Some(uid) = self.control_backend.auth_and_access().cached_user_id() {
+        if let Some(uid) = backend.auth_and_access().cached_user_id() {
             let trimmed = uid.0.trim();
             if !trimmed.is_empty() {
                 return AccountResolution::OfflineCached(trimmed.to_string());
@@ -503,8 +467,12 @@ impl LoroE2eeRuntimeEngine {
         match resolution {
             AccountResolution::Confirmed(current) => {
                 if container.user_id != Self::account_user_id_bytes(current) {
-                    self.desktop_readers.write().remove(workspace_id);
+                    let removed = self.desktop_readers.write().remove(workspace_id);
+                    self.unsealed_deks.write().evict_workspace(workspace_id);
                     self.open_key_rounds.cancel_workspace(workspace_id);
+                    if removed.is_some_and(|m| !m.is_empty()) {
+                        self.notify_desktop_readers_closed(workspace_id);
+                    }
                     return Err(PortError::new(
                         PortErrorKind::NotFound,
                         "e2ee_missing-binding",
@@ -538,13 +506,9 @@ impl LoroE2eeRuntimeEngine {
     }
 
     pub(super) fn custody_scope(&self, group_id: GroupId) -> CustodyScope {
+        let backend = self.control_backend();
         CustodyScope {
-            server_id: self
-                .control_backend
-                .profile()
-                .server_id
-                .as_str()
-                .to_string(),
+            server_id: backend.profile().server_id.as_str().to_string(),
             group_id,
         }
     }
@@ -630,19 +594,7 @@ impl LoroE2eeRuntimeEngine {
 
         let ledger_snap = rt.inspect_verified_ledger().await.ok().or_else(|| {
             ckpt.as_ref().and_then(|c| {
-                let expected = RetainedStateExpectation {
-                    genesis: c.genesis,
-                    position: c.length.saturating_sub(1),
-                    head: c.head,
-                    state_digest: Some(c.state_digest),
-                    supported_capabilities: None,
-                };
-                self.verifier
-                    .restore_retained_state(
-                        &c.retained_state_v7,
-                        &expected,
-                        &ProtocolProfile::LODY_V1,
-                    )
+                self.restore_retained_runtime(c)
                     .ok()
                     .map(|view| view.inspect_state())
             })
@@ -837,9 +789,9 @@ impl LoroE2eeRuntimeEngine {
 
         let temp_nonce = hex::encode(random_bytes::<8>()?);
         let temp_ws = WorkspaceId(format!("create-{request_id}-{temp_nonce}"));
-        let setup_cloud = Arc::new(SimControlCloud::default());
+        let setup_cloud = Arc::new(LocalOnlyOfflineBackend::local_create_capture());
         let setup_cfg = E2eeRuntimeConfig::new(
-            self.control_backend.profile().server_id.as_str(),
+            self.control_backend().profile().server_id.as_str(),
             temp_ws.0.clone(),
             Arc::clone(&setup_cloud) as Arc<dyn E2eeBackend>,
             Arc::clone(&self.store),
@@ -1072,9 +1024,9 @@ impl LoroE2eeRuntimeEngine {
         if !already_rebound {
             let temp_ws = WorkspaceId(entry.temp_workspace_id.clone());
             let temp_cfg = E2eeRuntimeConfig::new(
-                self.control_backend.profile().server_id.as_str(),
+                self.control_backend().profile().server_id.as_str(),
                 temp_ws.0.clone(),
-                Arc::new(SimControlCloud::default()) as Arc<dyn E2eeBackend>,
+                Arc::new(LocalOnlyOfflineBackend::offline()) as Arc<dyn E2eeBackend>,
                 Arc::clone(&self.store),
                 Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
                 Arc::new(loro_e2ee::DirectKeyringSync::new()),
@@ -1128,12 +1080,15 @@ impl LoroE2eeRuntimeEngine {
             .resolve_desktop_runtime_for_command(&real_ws, Some(gid))
             .await?;
         if real_rt.is_locked().await || !self.is_workspace_unlocked(&real_ws) {
-            Box::pin(real_rt.unlock()).await.map_err(|e| {
-                let mapped = map_desktop_runtime_err(&e);
-                drop(self.handle_runtime_err(&real_ws, e));
-                mapped
-            })?;
-            self.finish_workspace_unlock(&real_ws).await?;
+            let guard = Box::pin(self.unlock_runtime_with_at_rest_key(&real_ws, &real_rt))
+                .await
+                .map_err(|e| {
+                    let mapped = map_desktop_runtime_err(&e);
+                    drop(self.handle_runtime_err(&real_ws, e));
+                    mapped
+                })?;
+            self.finish_workspace_unlock_with_guard(&real_ws, guard)
+                .await?;
             self.refresh_bound_account_id();
         }
 
@@ -1161,6 +1116,7 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         payload: &Value,
     ) -> PortResult<Value> {
+        let start_ms = self.clock.now_epoch_ms().as_i64();
         validate_workspace_id(&workspace_id.0)?;
         let ws_lock = self.desktop_workspace_lock(workspace_id);
         let _ws_guard = ws_lock.lock().await;
@@ -1182,6 +1138,11 @@ impl LoroE2eeRuntimeEngine {
                 genesis_hash
             }
             Some(WorkspaceSecurityMode::Plaintext) => {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %workspace_id.0,
+                    reason = "pinned_mode_plaintext",
+                    "e2ee desktop_open missing binding"
+                );
                 return Err(PortError::new(
                     PortErrorKind::NotFound,
                     "e2ee_missing-binding",
@@ -1190,6 +1151,11 @@ impl LoroE2eeRuntimeEngine {
             Some(WorkspaceSecurityMode::Unknown) | None => {
                 // Never treat legacy TS `<dataDir>/e2ee/` markers as `local_data_incompatible`
                 // on desktop full mode; missing app-server custody is a fresh device (`missing-binding`).
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %workspace_id.0,
+                    reason = "pinned_mode_missing",
+                    "e2ee desktop_open missing binding"
+                );
                 return Err(PortError::new(
                     PortErrorKind::NotFound,
                     "e2ee_missing-binding",
@@ -1204,7 +1170,14 @@ impl LoroE2eeRuntimeEngine {
             .load(&scope)
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+            .ok_or_else(|| {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %workspace_id.0,
+                    reason = "missing_store_row",
+                    "e2ee desktop_open missing binding"
+                );
+                PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding")
+            })?;
         if let Some(wipe) = stored.safety_flags.effective_wipe_reason() {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
@@ -1212,6 +1185,11 @@ impl LoroE2eeRuntimeEngine {
             ));
         }
         if stored.custody_blob.is_empty() {
+            lody_telemetry::tracing::debug!(
+                workspace_id = %workspace_id.0,
+                reason = "empty_custody_blob",
+                "e2ee desktop_open missing binding"
+            );
             return Err(PortError::new(
                 PortErrorKind::NotFound,
                 "e2ee_missing-binding",
@@ -1250,15 +1228,33 @@ impl LoroE2eeRuntimeEngine {
         let rt = self
             .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
             .await?;
+        let mut did_unlock = false;
+        let unlock_start_ms = self.clock.now_epoch_ms().as_i64();
         if rt.is_locked().await || !self.is_workspace_unlocked(workspace_id) {
-            Box::pin(rt.unlock()).await.map_err(|e| {
-                let mapped = map_desktop_runtime_err(&e);
-                drop(self.handle_runtime_err(workspace_id, e));
-                mapped
-            })?;
-            self.finish_workspace_unlock(workspace_id).await?;
+            did_unlock = true;
+            let guard = Box::pin(self.unlock_runtime_with_at_rest_key(workspace_id, &rt))
+                .await
+                .map_err(|e| {
+                    let mapped = map_desktop_runtime_err(&e);
+                    drop(self.handle_runtime_err(workspace_id, e));
+                    mapped
+                })?;
+            self.finish_workspace_unlock_with_guard(workspace_id, guard)
+                .await?;
             self.refresh_bound_account_id();
         }
+        let unlock_ms = if did_unlock {
+            u64::try_from(
+                self.clock
+                    .now_epoch_ms()
+                    .as_i64()
+                    .saturating_sub(unlock_start_ms)
+                    .max(0),
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
 
         let reader_owner = match optional_str(payload, "readerOwner") {
             Some(owner) => owner.to_owned(),
@@ -1278,6 +1274,7 @@ impl LoroE2eeRuntimeEngine {
             .or_default()
             .insert(reader_owner.clone(), reader_account.clone());
 
+        let status_start_ms = self.clock.now_epoch_ms().as_i64();
         let status = self
             .build_desktop_runtime_status(
                 workspace_id,
@@ -1286,8 +1283,62 @@ impl LoroE2eeRuntimeEngine {
                 Some(&acct_res),
             )
             .await?;
+        let now_ms = self.clock.now_epoch_ms().as_i64();
+        let status_ms = u64::try_from(now_ms.saturating_sub(status_start_ms).max(0)).unwrap_or(0);
+        let duration_ms = u64::try_from(now_ms.saturating_sub(start_ms).max(0)).unwrap_or(0);
+        let status_state = status.get("state").and_then(Value::as_str).unwrap_or("");
+        let can_seal_writes = status
+            .get("canSealWrites")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let active_epoch = status
+            .get("activeEpoch")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        lody_telemetry::tracing::debug!(
+            workspace_id = %workspace_id.0,
+            did_unlock,
+            unlock_ms,
+            status_ms,
+            duration_ms,
+            state = status_state,
+            can_seal_writes,
+            active_epoch,
+            "e2ee desktop_open completed"
+        );
         self.maybe_spawn_open_key_round(workspace_id, reader_account.as_deref(), &status);
         Ok(status)
+    }
+
+    pub(super) fn release_desktop_reader_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        reader_owner: Option<&str>,
+    ) {
+        let closed = {
+            let mut readers_map = self.desktop_readers.write();
+            if let Some(entries) = readers_map.get_mut(workspace_id) {
+                if let Some(owner) = reader_owner {
+                    entries.remove(owner);
+                } else {
+                    entries.clear();
+                }
+                if entries.is_empty() {
+                    readers_map.remove(workspace_id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if closed {
+            self.unsealed_deks.write().evict_workspace(workspace_id);
+            self.open_key_rounds.cancel_workspace(workspace_id);
+            self.prune_expired_feature_originals(workspace_id);
+            self.notify_desktop_readers_closed(workspace_id);
+        }
     }
 
     pub(super) async fn handle_desktop_close(
@@ -1305,25 +1356,46 @@ impl LoroE2eeRuntimeEngine {
         }
 
         let reader_owner = optional_str(payload, "readerOwner");
-        let mut readers_map = self.desktop_readers.write();
-        if let Some(entries) = readers_map.get_mut(workspace_id) {
-            if let Some(owner) = reader_owner {
-                entries.remove(owner);
-            } else {
-                entries.clear();
-            }
-            if entries.is_empty() {
-                readers_map.remove(workspace_id);
-                drop(readers_map);
-                self.open_key_rounds.cancel_workspace(workspace_id);
-            } else {
-                drop(readers_map);
-            }
-        } else {
-            drop(readers_map);
-        }
+        self.release_desktop_reader_lease(workspace_id, reader_owner);
+        lody_telemetry::tracing::debug!(
+            workspace_id = %workspace_id.0,
+            has_reader_owner = reader_owner.is_some(),
+            "e2ee desktop_close completed"
+        );
 
         Ok(json!({ "workspaceId": workspace_id.0, "closed": true }))
+    }
+
+    fn has_matching_desktop_reader(
+        &self,
+        workspace_id: &WorkspaceId,
+        expected_account: Option<&str>,
+        acct_res: &AccountResolution,
+    ) -> bool {
+        let (matched, closed) = {
+            let mut readers_map = self.desktop_readers.write();
+            if let Some(entries) = readers_map.get_mut(workspace_id) {
+                if let AccountResolution::Confirmed(ref curr) = *acct_res {
+                    entries.retain(|_, acct| acct.as_deref().is_none_or(|a| a == curr));
+                }
+                if let Some(exp) = expected_account.map(str::trim).filter(|s| !s.is_empty()) {
+                    entries.retain(|_, acct| acct.as_deref().is_none_or(|a| a == exp));
+                }
+                let matched = !entries.is_empty();
+                if !matched {
+                    readers_map.remove(workspace_id);
+                }
+                (matched, !matched)
+            } else {
+                (false, false)
+            }
+        };
+        if closed {
+            self.unsealed_deks.write().evict_workspace(workspace_id);
+            self.open_key_rounds.cancel_workspace(workspace_id);
+            self.notify_desktop_readers_closed(workspace_id);
+        }
+        matched
     }
 
     pub(super) async fn handle_desktop_status(
@@ -1335,26 +1407,9 @@ impl LoroE2eeRuntimeEngine {
         let expected_account = optional_str(payload, "expectedAccountId");
         let acct_res = self.check_expected_account(expected_account).await?;
 
-        let has_matching_reader = {
-            let mut readers_map = self.desktop_readers.write();
-            if let Some(entries) = readers_map.get_mut(workspace_id) {
-                if let AccountResolution::Confirmed(ref curr) = acct_res {
-                    entries.retain(|_, acct| acct.as_deref().is_none_or(|a| a == curr));
-                }
-                if let Some(exp) = expected_account.map(str::trim).filter(|s| !s.is_empty()) {
-                    entries.retain(|_, acct| acct.as_deref().is_none_or(|a| a == exp));
-                }
-                let matched = !entries.is_empty();
-                if !matched {
-                    readers_map.remove(workspace_id);
-                    self.open_key_rounds.cancel_workspace(workspace_id);
-                }
-                matched
-            } else {
-                false
-            }
-        };
-        if !has_matching_reader && !self.is_workspace_unlocked(workspace_id) {
+        let has_matching_reader =
+            self.has_matching_desktop_reader(workspace_id, expected_account, &acct_res);
+        if !has_matching_reader {
             return match self.pinned_mode(workspace_id) {
                 Some(WorkspaceSecurityMode::Encrypted { .. }) => {
                     Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"))
@@ -1380,59 +1435,180 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         payload: &Value,
     ) -> PortResult<Value> {
+        let start_ms = self.clock.now_epoch_ms().as_i64();
         validate_workspace_id(&workspace_id.0)?;
+        let key_mode = optional_str(payload, "keyMode").unwrap_or("full");
+        if !matches!(key_mode, "full" | "receive" | "distribute" | "none") {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "e2ee_invalid-input",
+            ));
+        }
+        let expected_account = optional_str(payload, "expectedAccountId");
+        let acct_res = self.check_expected_account(expected_account).await?;
+
         let ws_lock = self.desktop_workspace_lock(workspace_id);
         let _ws_guard = ws_lock.lock().await;
-        let key_mode = optional_str(payload, "keyMode").unwrap_or("full");
-        if let Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) =
+        let Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) =
             self.pinned_mode(workspace_id)
-        {
-            let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
-            let rt = self
-                .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
-                .await?;
-            match rt.sync_ledger().await {
+        else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "e2ee_missing-binding",
+            ));
+        };
+        let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
+        let has_matching_reader =
+            self.has_matching_desktop_reader(workspace_id, expected_account, &acct_res);
+        if !has_matching_reader {
+            if let Some(stored) = self
+                .store
+                .load(&self.custody_scope(gid))
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, format!("{e}")))?
+                && let Some(wipe) = stored.safety_flags.effective_wipe_reason()
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    wipe_reason_code(wipe),
+                ));
+            }
+            return Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"));
+        }
+
+        let rt = self
+            .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
+            .await?;
+        if rt.is_locked().await {
+            self.mark_workspace_unlocked(workspace_id, false);
+            if let Ok(snap) = rt.status_snapshot().await
+                && let Some(wipe) = snap.wiped_reason.or(snap.pending_wipe)
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    wipe_reason_code(wipe),
+                ));
+            }
+            return Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"));
+        }
+
+        let ledger_start_ms = self.clock.now_epoch_ms().as_i64();
+        match rt.sync_ledger().await {
+            Ok(_) => {
+                drop(self.refresh_and_emit_status(workspace_id).await);
+            }
+            Err(err @ RuntimeError::PendingWipe { .. }) => {
+                let removed = self.desktop_readers.write().remove(workspace_id);
+                self.open_key_rounds.cancel_workspace(workspace_id);
+                if removed.is_some_and(|m| !m.is_empty()) {
+                    self.notify_desktop_readers_closed(workspace_id);
+                }
+                let mapped = map_desktop_runtime_err(&err);
+                drop(self.handle_runtime_err(workspace_id, err));
+                return Err(mapped);
+            }
+            Err(err @ RuntimeError::UpgradeRequired { .. }) => {
+                let mapped = map_desktop_runtime_err(&err);
+                drop(self.handle_runtime_err(workspace_id, err));
+                return Err(mapped);
+            }
+            Err(err @ (RuntimeError::Locked | RuntimeError::NotInitialized)) => {
+                drop(self.handle_runtime_err(workspace_id, err));
+                return Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"));
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    error = %err,
+                    "desktop_refresh ledger sync error"
+                );
+                return Err(map_desktop_runtime_err(&err));
+            }
+        }
+        let ledger_sync_ms = u64::try_from(
+            self.clock
+                .now_epoch_ms()
+                .as_i64()
+                .saturating_sub(ledger_start_ms)
+                .max(0),
+        )
+        .unwrap_or(0);
+        let envelope_start_ms = self.clock.now_epoch_ms().as_i64();
+        if key_mode != "none" {
+            match rt.sync_envelopes().await {
                 Ok(_) => {
                     drop(self.refresh_and_emit_status(workspace_id).await);
                 }
-                Err(
-                    err @ (RuntimeError::PendingWipe { .. } | RuntimeError::UpgradeRequired { .. }),
-                ) => {
+                Err(err @ RuntimeError::PendingWipe { .. }) => {
+                    let removed = self.desktop_readers.write().remove(workspace_id);
+                    self.open_key_rounds.cancel_workspace(workspace_id);
+                    if removed.is_some_and(|m| !m.is_empty()) {
+                        self.notify_desktop_readers_closed(workspace_id);
+                    }
                     let mapped = map_desktop_runtime_err(&err);
                     drop(self.handle_runtime_err(workspace_id, err));
                     return Err(mapped);
                 }
+                Err(err @ RuntimeError::UpgradeRequired { .. }) => {
+                    let mapped = map_desktop_runtime_err(&err);
+                    drop(self.handle_runtime_err(workspace_id, err));
+                    return Err(mapped);
+                }
+                Err(err @ (RuntimeError::Locked | RuntimeError::NotInitialized)) => {
+                    drop(self.handle_runtime_err(workspace_id, err));
+                    return Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"));
+                }
                 Err(err) => {
-                    // Availability first: transient offline/sync errors preserve local status.
-                    lody_telemetry::tracing::debug!(
+                    lody_telemetry::tracing::warn!(
                         workspace_id = %workspace_id.0,
                         error = %err,
-                        "desktop_refresh transient ledger sync error"
+                        "desktop_refresh envelope sync error"
                     );
-                }
-            }
-            if key_mode != "none" {
-                match rt.sync_envelopes().await {
-                    Ok(_) => {
-                        drop(self.refresh_and_emit_status(workspace_id).await);
-                    }
-                    Err(err @ RuntimeError::PendingWipe { .. }) => {
-                        let mapped = map_desktop_runtime_err(&err);
-                        drop(self.handle_runtime_err(workspace_id, err));
-                        return Err(mapped);
-                    }
-                    Err(err) => {
-                        lody_telemetry::tracing::debug!(
-                            workspace_id = %workspace_id.0,
-                            error = %err,
-                            "desktop_refresh transient envelope sync error"
-                        );
-                    }
+                    return Err(map_desktop_runtime_err(&err));
                 }
             }
         }
-        self.build_desktop_runtime_status(workspace_id, None, None, None)
-            .await
+        let envelope_sync_ms = if key_mode != "none" {
+            u64::try_from(
+                self.clock
+                    .now_epoch_ms()
+                    .as_i64()
+                    .saturating_sub(envelope_start_ms)
+                    .max(0),
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        let status_start_ms = self.clock.now_epoch_ms().as_i64();
+        let status = self
+            .build_desktop_runtime_status(workspace_id, None, expected_account, Some(&acct_res))
+            .await?;
+        let now_ms = self.clock.now_epoch_ms().as_i64();
+        let status_ms = u64::try_from(now_ms.saturating_sub(status_start_ms).max(0)).unwrap_or(0);
+        let duration_ms = u64::try_from(now_ms.saturating_sub(start_ms).max(0)).unwrap_or(0);
+        let status_state = status.get("state").and_then(Value::as_str).unwrap_or("");
+        let can_seal_writes = status
+            .get("canSealWrites")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let active_epoch = status
+            .get("activeEpoch")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        lody_telemetry::tracing::debug!(
+            workspace_id = %workspace_id.0,
+            key_mode,
+            ledger_sync_ms,
+            envelope_sync_ms,
+            status_ms,
+            duration_ms,
+            state = status_state,
+            can_seal_writes,
+            active_epoch,
+            "e2ee desktop_refresh completed"
+        );
+        Ok(status)
     }
 
     pub(super) async fn handle_desktop_read_identity(
@@ -1651,21 +1827,7 @@ impl LoroE2eeRuntimeEngine {
             ));
         }
 
-        let expected = RetainedStateExpectation {
-            genesis: ckpt.genesis,
-            position: ckpt.length.saturating_sub(1),
-            head: ckpt.head,
-            state_digest: Some(ckpt.state_digest),
-            supported_capabilities: None,
-        };
-        let current_view = self
-            .verifier
-            .restore_retained_state(
-                &ckpt.retained_state_v7,
-                &expected,
-                &ProtocolProfile::LODY_V1,
-            )
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let current_view = self.restore_retained_runtime(&ckpt)?;
 
         let (mut known_records, existing_pos) =
             self.load_workspace_records_and_position(workspace_id);
@@ -1775,6 +1937,14 @@ impl LoroE2eeRuntimeEngine {
         stored.ledger_checkpoint_cbor = next_ckpt
             .encode()
             .map_err(|e| map_desktop_runtime_err(&e))?;
+        // Records an older version could not read are verified now.
+        stored.safety_flags.upgrade_halts.retain(|halt| {
+            !new_view.has_verified_tip(LedgerTip {
+                head: halt.head,
+                length: halt.position + 1,
+            })
+        });
+        stored.upgrade_required = !stored.safety_flags.upgrade_halts.is_empty();
         match self
             .store
             .save_atomic(&scope, Some(expected_rev), &stored)
@@ -1798,7 +1968,12 @@ impl LoroE2eeRuntimeEngine {
         let rt = self
             .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
             .await?;
-        drop(rt.unlock().await);
+        if let Ok(guard) = Box::pin(self.unlock_runtime_with_at_rest_key(workspace_id, &rt)).await {
+            drop(
+                self.finish_workspace_unlock_with_guard(workspace_id, guard)
+                    .await,
+            );
+        }
         self.build_desktop_runtime_status(workspace_id, None, None, None)
             .await
     }
@@ -1843,236 +2018,278 @@ impl LoroE2eeRuntimeEngine {
     pub(super) async fn handle_desktop_e2ee_action(
         &self,
         workspace_id: &WorkspaceId,
-        action: &str,
+        action: E2eeAction,
         payload: &Value,
     ) -> PortResult<Value> {
         match action {
-            "desktop_prepare_creation" => self.handle_desktop_prepare_creation(payload).await,
-            "desktop_record_created" => {
+            E2eeAction::DesktopPrepareCreation => {
+                self.handle_desktop_prepare_creation(payload).await
+            }
+            E2eeAction::DesktopRecordCreated => {
                 Box::pin(self.handle_desktop_record_created(workspace_id, payload)).await
             }
-            "desktop_open" => self.handle_desktop_open(workspace_id, payload).await,
-            "desktop_close" => self.handle_desktop_close(workspace_id, payload).await,
-            "desktop_status" => self.handle_desktop_status(workspace_id, payload).await,
-            "desktop_refresh" => self.handle_desktop_refresh(workspace_id, payload).await,
-            "desktop_read_identity" => {
+            E2eeAction::DesktopOpen => self.handle_desktop_open(workspace_id, payload).await,
+            E2eeAction::DesktopClose => self.handle_desktop_close(workspace_id, payload).await,
+            E2eeAction::DesktopStatus => self.handle_desktop_status(workspace_id, payload).await,
+            E2eeAction::DesktopRefresh => self.handle_desktop_refresh(workspace_id, payload).await,
+            E2eeAction::DesktopReadIdentity => {
                 self.handle_desktop_read_identity(workspace_id, payload)
                     .await
             }
-            "desktop_upgrade_halt" => self.handle_desktop_upgrade_halt(workspace_id).await,
-            "desktop_ingest_ledger_records" => {
+            E2eeAction::DesktopUpgradeHalt => self.handle_desktop_upgrade_halt(workspace_id).await,
+            E2eeAction::DesktopIngestLedgerRecords => {
                 Box::pin(self.handle_desktop_ingest_ledger_records(workspace_id, payload)).await
             }
-            "desktop_ledger_view" => self.handle_desktop_ledger_view(workspace_id).await,
-            "desktop_reset_identity" => {
+            E2eeAction::DesktopLedgerView => self.handle_desktop_ledger_view(workspace_id).await,
+            E2eeAction::DesktopResetIdentity => {
                 self.handle_desktop_reset_identity(workspace_id, payload)
                     .await
             }
-            "desktop_content_streams_token" => {
+            E2eeAction::DesktopContentStreamsToken => {
                 self.handle_desktop_content_streams_token(workspace_id, payload)
                     .await
             }
-            "desktop_private" => Box::pin(self.desktop_private(workspace_id, payload)).await,
-            "desktop_seal" => self.handle_desktop_seal(workspace_id, payload).await,
-            "desktop_open_content" => {
+            E2eeAction::DesktopPrivate => {
+                Box::pin(self.desktop_private(workspace_id, payload)).await
+            }
+            E2eeAction::DesktopSeal => self.handle_desktop_seal(workspace_id, payload).await,
+            E2eeAction::DesktopOpenContent => {
                 self.handle_desktop_open_content(workspace_id, payload)
                     .await
             }
-            "desktop_prepare_dispatch" => {
+            E2eeAction::DesktopPrepareDispatch => {
                 self.handle_desktop_prepare_dispatch(workspace_id, payload)
                     .await
             }
-            "desktop_accept_dispatch_response" => {
+            E2eeAction::DesktopAcceptDispatchResponse => {
                 self.handle_desktop_accept_dispatch_response(workspace_id, payload)
                     .await
             }
-            "desktop_prepare_feature_rpc" => {
+            E2eeAction::DesktopPrepareFeatureRpc => {
                 self.handle_desktop_prepare_feature_rpc(workspace_id, payload)
                     .await
             }
-            "desktop_accept_feature_rpc_response" => {
+            E2eeAction::DesktopAcceptFeatureRpcResponse => {
                 self.handle_desktop_accept_feature_rpc_response(workspace_id, payload)
                     .await
             }
-            "desktop_sign_permission_response" => {
+            E2eeAction::DesktopSignPermissionResponse => {
                 self.handle_desktop_sign_permission_response(workspace_id, payload)
                     .await
             }
-            "desktop_sign_schedule_declaration" => {
+            E2eeAction::DesktopSignScheduleDeclaration => {
                 self.handle_desktop_sign_schedule_declaration(workspace_id, payload)
                     .await
             }
-            "desktop_sign_fork_claim_resolution" => {
+            E2eeAction::DesktopSignForkClaimResolution => {
                 self.handle_desktop_sign_fork_claim_resolution(workspace_id, payload)
                     .await
             }
-            "desktop_prepare_local_agent" => {
+            E2eeAction::DesktopPrepareLocalAgent => {
                 self.handle_desktop_prepare_local_agent(workspace_id).await
             }
-            "desktop_admit_local_agent" => {
+            E2eeAction::DesktopAdmitLocalAgent => {
                 self.handle_desktop_admit_local_agent(workspace_id, payload)
                     .await
             }
-            "desktop_reset_local_agent" => {
+            E2eeAction::DesktopResetLocalAgent => {
                 self.handle_desktop_reset_local_agent(workspace_id, payload)
                     .await
             }
-            "desktop_request_account_pairing" => {
+            E2eeAction::DesktopRequestAccountPairing => {
                 self.handle_desktop_request_account_pairing(payload).await
             }
-            "desktop_account_pairing_request" => {
+            E2eeAction::DesktopAccountPairingRequest => {
                 self.handle_desktop_account_pairing_request(payload).await
             }
-            "desktop_cancel_account_pairing" => {
+            E2eeAction::DesktopCancelAccountPairing => {
                 self.handle_desktop_cancel_account_pairing(payload).await
             }
-            "desktop_account_pairing_code" => self.handle_desktop_account_pairing_code().await,
-            "desktop_inspect_account_pairing" => {
+            E2eeAction::DesktopAccountPairingCode => {
+                self.handle_desktop_account_pairing_code().await
+            }
+            E2eeAction::DesktopInspectAccountPairing => {
                 self.handle_desktop_inspect_account_pairing(payload).await
             }
-            "desktop_approve_account_pairing" => {
+            E2eeAction::DesktopApproveAccountPairing => {
                 self.handle_desktop_approve_account_pairing(payload).await
             }
-            "desktop_decline_account_pairing" => {
+            E2eeAction::DesktopDeclineAccountPairing => {
                 self.handle_desktop_decline_account_pairing(payload).await
             }
-            "desktop_management_state" => self.handle_desktop_management_state(workspace_id).await,
-            "desktop_update_keys" => self.handle_desktop_update_keys(workspace_id).await,
-            "desktop_revoke_device" => {
+            E2eeAction::DesktopManagementState => {
+                self.handle_desktop_management_state(workspace_id).await
+            }
+            E2eeAction::DesktopUpdateKeys => self.handle_desktop_update_keys(workspace_id).await,
+            E2eeAction::DesktopRevokeDevice => {
                 self.handle_desktop_revoke_device(workspace_id, payload)
                     .await
             }
-            "desktop_revoke_device_and_rotate" => {
+            E2eeAction::DesktopRevokeDeviceAndRotate => {
                 self.handle_desktop_revoke_device_and_rotate(workspace_id, payload)
                     .await
             }
-            "desktop_create_member_invitation" => {
+            E2eeAction::DesktopCreateMemberInvitation => {
                 Box::pin(self.handle_desktop_create_member_invitation(workspace_id, payload)).await
             }
-            "desktop_revoke_member_invitation" => {
+            E2eeAction::DesktopRevokeMemberInvitation => {
                 Box::pin(self.handle_desktop_revoke_member_invitation(workspace_id, payload)).await
             }
-            "desktop_prepare_member_join" => {
+            E2eeAction::DesktopPrepareMemberJoin => {
                 Box::pin(self.handle_desktop_prepare_member_join(workspace_id, payload)).await
             }
-            "desktop_claim_member_join" => {
+            E2eeAction::DesktopClaimMemberJoin => {
                 Box::pin(self.handle_desktop_claim_member_join(workspace_id, payload)).await
             }
-            "desktop_cancel_pending_member_join" => {
+            E2eeAction::DesktopCancelPendingMemberJoin => {
                 Box::pin(self.handle_desktop_cancel_pending_member_join(workspace_id, payload))
                     .await
             }
-            "desktop_approve_member_join" => {
+            E2eeAction::DesktopApproveMemberJoin => {
                 Box::pin(self.handle_desktop_approve_member_join(workspace_id, payload)).await
             }
-            "desktop_reject_member_join" => {
+            E2eeAction::DesktopRejectMemberJoin => {
                 Box::pin(self.handle_desktop_reject_member_join(workspace_id, payload)).await
             }
-            "desktop_retry_member_key_delivery" => {
+            E2eeAction::DesktopRetryMemberKeyDelivery => {
                 Box::pin(self.handle_desktop_retry_member_key_delivery(workspace_id, payload)).await
             }
-            "desktop_remove_member" => {
+            E2eeAction::DesktopRemoveMember => {
                 Box::pin(self.handle_desktop_remove_member(workspace_id, payload)).await
             }
-            "desktop_set_member_role" => {
+            E2eeAction::DesktopSetMemberRole => {
                 Box::pin(self.handle_desktop_set_member_role(workspace_id, payload)).await
             }
-            "desktop_transfer_ownership" => {
+            E2eeAction::DesktopTransferOwnership => {
                 Box::pin(self.handle_desktop_transfer_ownership(workspace_id, payload)).await
             }
-            "desktop_read_machine_sharing" => {
+            E2eeAction::DesktopReadMachineSharing => {
                 Box::pin(self.handle_desktop_read_machine_sharing(workspace_id, payload)).await
             }
-            "desktop_update_machine_sharing" => {
+            E2eeAction::DesktopUpdateMachineSharing => {
                 Box::pin(self.handle_desktop_update_machine_sharing(workspace_id, payload)).await
             }
-            "desktop_begin_remote_machine_pairing" => {
+            E2eeAction::DesktopBeginRemoteMachinePairing => {
                 Box::pin(self.handle_desktop_begin_remote_machine_pairing(workspace_id, payload))
                     .await
             }
-            "desktop_inspect_remote_machine_pairing" => {
+            E2eeAction::DesktopInspectRemoteMachinePairing => {
                 Box::pin(self.handle_desktop_inspect_remote_machine_pairing(workspace_id, payload))
                     .await
             }
-            "desktop_approve_remote_machine_pairing" => {
+            E2eeAction::DesktopApproveRemoteMachinePairing => {
                 Box::pin(self.handle_desktop_approve_remote_machine_pairing(workspace_id, payload))
                     .await
             }
-            "desktop_cancel_remote_machine_pairing" => {
+            E2eeAction::DesktopCancelRemoteMachinePairing => {
                 Box::pin(self.handle_desktop_cancel_remote_machine_pairing(workspace_id, payload))
                     .await
             }
-            "desktop_pending_member_join" => {
+            E2eeAction::DesktopPendingMemberJoin => {
                 Box::pin(self.handle_desktop_pending_member_join(workspace_id)).await
             }
-            "desktop_member_join_requests" => {
+            E2eeAction::DesktopMemberJoinRequests => {
                 Box::pin(self.handle_desktop_member_join_requests(workspace_id)).await
             }
-            "desktop_member_key_deliveries" => {
+            E2eeAction::DesktopMemberKeyDeliveries => {
                 Box::pin(self.handle_desktop_member_key_deliveries(workspace_id)).await
             }
-            "desktop_recovery_replacement_plan" => {
+            E2eeAction::DesktopRecoveryReplacementPlan => {
                 self.handle_desktop_recovery_replacement_plan().await
             }
-            "desktop_recent_account_security_events" => {
+            E2eeAction::DesktopRecentAccountSecurityEvents => {
                 self.handle_desktop_recent_account_security_events().await
             }
-            "desktop_recovery_passkey_available" => {
+            E2eeAction::DesktopRecoveryPasskeyAvailable => {
                 self.handle_desktop_recovery_passkey_available().await
             }
-            "desktop_recovery_passkey_default_label" => {
+            E2eeAction::DesktopRecoveryPasskeyDefaultLabel => {
                 self.handle_desktop_recovery_passkey_default_label().await
             }
-            "desktop_create_recovery_vault" => {
+            E2eeAction::DesktopCreateRecoveryVault => {
                 self.handle_desktop_create_recovery_vault(payload).await
             }
-            "desktop_save_recovery_vault_file" => {
+            E2eeAction::DesktopSaveRecoveryVaultFile => {
                 self.handle_desktop_save_recovery_vault_file(payload).await
             }
-            "desktop_set_recovery_password" => {
+            E2eeAction::DesktopSetRecoveryPassword => {
                 self.handle_desktop_set_recovery_password(payload).await
             }
-            "desktop_remove_recovery_password" => {
+            E2eeAction::DesktopRemoveRecoveryPassword => {
                 self.handle_desktop_remove_recovery_password(payload).await
             }
-            "desktop_setup_workspace_recovery" => {
+            E2eeAction::DesktopSetupWorkspaceRecovery => {
                 self.handle_desktop_setup_workspace_recovery(workspace_id, payload)
                     .await
             }
-            "desktop_setup_recovery_for_workspaces" => {
+            E2eeAction::DesktopSetupRecoveryForWorkspaces => {
                 self.handle_desktop_setup_recovery_for_workspaces(payload)
                     .await
             }
-            "desktop_list_recovery_passkeys" => {
+            E2eeAction::DesktopListRecoveryPasskeys => {
                 self.handle_desktop_list_recovery_passkeys(payload).await
             }
-            "desktop_add_recovery_passkey" => {
+            E2eeAction::DesktopAddRecoveryPasskey => {
                 self.handle_desktop_add_recovery_passkey(payload).await
             }
-            "desktop_remove_recovery_passkey" => {
+            E2eeAction::DesktopRemoveRecoveryPasskey => {
                 self.handle_desktop_remove_recovery_passkey(payload).await
             }
-            "desktop_begin_recovery_replacement" => {
+            E2eeAction::DesktopBeginRecoveryReplacement => {
                 self.handle_desktop_begin_recovery_replacement().await
             }
-            "desktop_replace_recovery_vault" => {
+            E2eeAction::DesktopReplaceRecoveryVault => {
                 self.handle_desktop_replace_recovery_vault(payload).await
             }
-            "desktop_continue_recovery_replacement" => {
+            E2eeAction::DesktopContinueRecoveryReplacement => {
                 self.handle_desktop_continue_recovery_replacement(payload)
                     .await
             }
-            "desktop_abandon_recovery_replacement" => {
+            E2eeAction::DesktopAbandonRecoveryReplacement => {
                 self.handle_desktop_abandon_recovery_replacement().await
             }
-            "desktop_inspect_recovery_file" => self.handle_desktop_inspect_recovery_file().await,
-            "desktop_restore_from_recovery_file" => {
+            E2eeAction::DesktopInspectRecoveryFile => {
+                self.handle_desktop_inspect_recovery_file().await
+            }
+            E2eeAction::DesktopRestoreFromRecoveryFile => {
                 self.handle_desktop_restore_from_recovery_file(payload)
                     .await
             }
-            other => Err(PortError::new(
+            E2eeAction::PinSecurityMode
+            | E2eeAction::Status
+            | E2eeAction::GetState
+            | E2eeAction::CreateGroup
+            | E2eeAction::SyncLedger
+            | E2eeAction::SyncEnvelopes
+            | E2eeAction::PairInitiate
+            | E2eeAction::PairApprove
+            | E2eeAction::PairComplete
+            | E2eeAction::PairListPending
+            | E2eeAction::PairWithdraw
+            | E2eeAction::PairDecline
+            | E2eeAction::InviteMember
+            | E2eeAction::AdmitMember
+            | E2eeAction::RotateEpoch
+            | E2eeAction::ResumePendingRotations
+            | E2eeAction::RevokeDevice
+            | E2eeAction::RemoveMember
+            | E2eeAction::ListDevices
+            | E2eeAction::WriteDeviceNote
+            | E2eeAction::ExportNotificationKeys
+            | E2eeAction::RpcSecretSend
+            | E2eeAction::AgentConfig
+            | E2eeAction::VaultCreate
+            | E2eeAction::VaultUnlock
+            | E2eeAction::VaultAddSlot
+            | E2eeAction::VaultRemoveSlot
+            | E2eeAction::RewrapKek
+            | E2eeAction::Lock
+            | E2eeAction::Unlock
+            | E2eeAction::CompletePendingWipe
+            | E2eeAction::ResetRevokedIdentity
+            | E2eeAction::SecurityCode => Err(PortError::new(
                 PortErrorKind::InvalidInput,
-                format!("unsupported e2ee action '{other}'"),
+                format!("unsupported e2ee action '{}'", action.as_str()),
             )),
         }
     }

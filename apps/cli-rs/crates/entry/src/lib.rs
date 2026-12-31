@@ -15,6 +15,7 @@ mod e2ee_pairing_ipc;
 pub mod error_map;
 mod history_ipc;
 pub mod host;
+pub mod host_lease;
 pub mod ipc;
 mod local_workspaces_ipc;
 mod machine_agent_config_ipc;
@@ -34,6 +35,7 @@ mod plaintext_streams_parity;
 mod preview_ipc;
 mod project_history_ipc;
 mod project_ipc;
+mod remote_attach;
 mod remote_automation;
 pub mod runner;
 mod session_call_tool;
@@ -42,6 +44,8 @@ mod session_fork_ipc;
 mod session_inbox_ipc;
 mod session_title_goal_ipc;
 mod socket_paths;
+#[cfg(unix)]
+pub use socket_paths::resolve_private_short_socket_dir;
 mod startup_workspaces;
 pub mod terminal;
 mod today_assets_ipc;
@@ -65,11 +69,10 @@ pub use host::{
     dispatch_machine_rpc_value, prepare_daemon_host_context, read_daemon_update_status,
 };
 pub use ipc::{
-    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, DeferredRemoteSyncResolver,
-    LocalDaemonOptions, format_history_json, probe_live_daemon, query_live_daemon_machine_id,
-    resolve_local_machine_name, send_unix_http, send_unix_http_with_headers, serve_local_daemon,
-    serve_local_daemon_with_data_plane, serve_local_daemon_with_options,
-    serve_local_daemon_with_remote_sync,
+    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, DeferredRemoteSyncOutcome,
+    DeferredRemoteSyncResolver, LocalDaemonOptions, format_history_json, probe_live_daemon,
+    query_live_daemon_machine_id, resolve_local_machine_name, send_unix_http,
+    send_unix_http_with_headers, serve_local_daemon,
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort, ErrorCode,
@@ -1417,15 +1420,11 @@ pub fn execute_offline_oneshot_with_data_dir(
             path, workspace, ..
         } => {
             let (workspace_id, _) = resolve_project_workspace(service, &caller, workspace)?;
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "project".to_string());
             let resp = service.execute(
                 &caller,
                 AppCommand::RegisterWorkspaceProject {
                     workspace_id: workspace_id.clone(),
-                    name,
+                    name: None,
                     root_path: path,
                 },
             )?;

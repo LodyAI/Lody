@@ -1136,6 +1136,123 @@ Host corp-gl
       })?.queuedForMerge
     ).toBe(true);
 
+    // Failing merge train pipeline surfaces `mergeQueueFailure` and clears `queuedForMerge`.
+    const failedTrain = parseGraphQlMrNode({
+      iid: '27',
+      webUrl: 'https://gitlab.com/org/app/-/merge_requests/27',
+      state: 'opened',
+      draft: false,
+      sourceBranch: 'feat/train-fail',
+      updatedAt: '2026-01-01T00:00:00Z',
+      diffHeadSha: 'bbb',
+      conflicts: false,
+      autoMergeEnabled: true,
+      autoMergeStrategy: 'merge_train',
+      detailedMergeStatus: 'mergeable',
+      headPipeline: {
+        status: 'FAILED',
+        sha: 'train-sha',
+        ref: 'refs/merge-requests/27/train',
+        mergeRequestEventType: 'merge_train',
+      },
+    });
+    expect(failedTrain).toMatchObject({
+      ciState: 'f',
+      headCiState: 'p',
+      mergeQueueFailure: { commitSha: 'train-sha' },
+    });
+    expect(failedTrain?.queuedForMerge).toBeUndefined();
+
+    // Explicitly disabled autoMerge overrides a lingering merge_train strategy.
+    const disabledTrain = parseGraphQlMrNode({
+      iid: '27b',
+      webUrl: 'https://gitlab.com/org/app/-/merge_requests/27',
+      state: 'opened',
+      draft: false,
+      sourceBranch: 'feat/train-off',
+      updatedAt: '2026-01-01T00:00:00Z',
+      diffHeadSha: 'bbb2',
+      conflicts: false,
+      autoMergeEnabled: false,
+      autoMergeStrategy: 'merge_train',
+      detailedMergeStatus: 'mergeable',
+      headPipeline: { status: 'SUCCESS', sha: 'bbb2', ref: 'feat/train-off' },
+    });
+    expect(disabledTrain?.queuedForMerge).toBeUndefined();
+
+    // Non-conflict `mergeError` maps to `mergeQueueFailure`; conflict `mergeError` maps to dirty.
+    const mergeErr = parseGraphQlMrNode({
+      iid: '28',
+      webUrl: 'https://gitlab.com/org/app/-/merge_requests/28',
+      state: 'opened',
+      draft: false,
+      sourceBranch: 'feat/merge-err',
+      updatedAt: '2026-01-01T00:00:00Z',
+      diffHeadSha: 'ccc',
+      conflicts: false,
+      autoMergeEnabled: true,
+      autoMergeStrategy: 'add_to_merge_train_when_checks_pass',
+      mergeError: 'Pipeline failed in merge train',
+      detailedMergeStatus: 'mergeable',
+      headPipeline: { status: 'SUCCESS', sha: 'ccc', ref: 'feat/merge-err' },
+    });
+    expect(mergeErr).toMatchObject({
+      ciState: 'f',
+      headCiState: 's',
+      mergeQueueFailure: { reason: 'Pipeline failed in merge train' },
+    });
+    expect(mergeErr?.queuedForMerge).toBeUndefined();
+
+    const conflictErr = parseGraphQlMrNode({
+      iid: '29',
+      webUrl: 'https://gitlab.com/org/app/-/merge_requests/29',
+      state: 'opened',
+      draft: false,
+      sourceBranch: 'feat/conflict-err',
+      updatedAt: '2026-01-01T00:00:00Z',
+      diffHeadSha: 'ddd',
+      conflicts: false,
+      autoMergeEnabled: true,
+      mergeError: 'Branch cannot be merged due to merge conflict',
+      detailedMergeStatus: 'mergeable',
+      headPipeline: { status: 'SUCCESS', sha: 'ddd', ref: 'feat/conflict-err' },
+    });
+    expect(conflictErr).toMatchObject({ mergeState: 'd' });
+    expect(conflictErr?.queuedForMerge).toBeUndefined();
+
+    expect(
+      parseGraphQlMrNode({
+        iid: '30',
+        webUrl: 'https://gitlab.com/org/app/-/merge_requests/30',
+        state: 'opened',
+        draft: false,
+        sourceBranch: 'feat/train-checks',
+        updatedAt: '2026-01-01T00:00:00Z',
+        diffHeadSha: 'eee',
+        conflicts: false,
+        autoMergeEnabled: true,
+        autoMergeStrategy: 'add_to_merge_train_when_checks_pass',
+        detailedMergeStatus: 'mergeable',
+        headPipeline: { status: 'RUNNING', sha: 'eee', ref: 'feat/train-checks' },
+      })?.queuedForMerge
+    ).toBe(true);
+    expect(
+      parseGraphQlMrNode({
+        iid: '31',
+        webUrl: 'https://gitlab.com/org/app/-/merge_requests/31',
+        state: 'opened',
+        draft: false,
+        sourceBranch: 'feat/train-behind',
+        updatedAt: '2026-01-01T00:00:00Z',
+        diffHeadSha: 'fff',
+        conflicts: false,
+        autoMergeEnabled: true,
+        autoMergeStrategy: 'add_to_merge_train_when_checks_pass',
+        detailedMergeStatus: 'need_rebase',
+        headPipeline: { status: 'SUCCESS', sha: 'fff', ref: 'feat/train-behind' },
+      })?.queuedForMerge
+    ).toBeUndefined();
+
     // `Retry-After` takes precedence over `RateLimit-Reset` to resist clock skew.
     const now = 1_700_000_000_000;
     const headers = new Headers({
@@ -1735,6 +1852,193 @@ Host corp-gl
     ]);
     expect(byUrl.get('https://git.corp.internal')?.probeStatus).toBe('gitlab-auth-required');
     expect(byUrl.get('https://misconfigured-env.internal')?.probeStatus).toBe('unreachable');
+  });
+
+  it('resolves SSH aliases and SSH remotes onto configured manual HTTP, custom-port, and sshHosts instances instead of fabricating unreachable HTTPS duplicates', async () => {
+    const probedUrls: string[] = [];
+    const service = track(
+      new GitHostService({
+        dataDir: createTempDir(),
+        env: {},
+        store: {
+          readGlabConfigText: () => null,
+          fetchGlabCliToken: async () => ({ outcome: 'missing' }),
+        },
+        discovery: {
+          readSshConfigText: () => `
+Host gitlab-corp
+  HostName git.example.test
+Host gitlab-ssh-alias
+  HostName gitlab-ssh.corp.internal
+`,
+          readRemoteUrls: async (rootPath) => {
+            if (rootPath === '/repos/app') return ['git@git.example.test:team/app.git'];
+            if (rootPath === '/repos/web') return ['git@gitlab-corp:team/web.git'];
+            if (rootPath === '/repos/port')
+              return ['ssh://git@git-port.example.test:2222/team/port.git'];
+            if (rootPath === '/repos/core') return ['git@gitlab-ssh.corp.internal:team/core.git'];
+            return [];
+          },
+        },
+        transport: {
+          fetchImpl: (async (url: string | URL | Request) => {
+            const href = String(url);
+            probedUrls.push(href);
+            if (
+              href.startsWith('http://git.example.test/') ||
+              href.startsWith('http://git-port.example.test:8080/gitlab/') ||
+              href.startsWith('https://git-web.corp.internal/')
+            ) {
+              return makeGitLabProbeFetch({ version: '17.8.0', id: 9, username: 'alice' })(url);
+            }
+            throw new TypeError(`unexpected probe for ${href}`);
+          }) as typeof fetch,
+        },
+      })
+    );
+
+    await service.upsertInstance({
+      kind: 'gitlab',
+      baseUrl: 'http://git.example.test',
+      token: 'glpat-http-only',
+    });
+    await service.upsertInstance({
+      kind: 'gitlab',
+      baseUrl: 'http://git-port.example.test:8080/gitlab',
+      token: 'glpat-http-port',
+    });
+    await service.upsertInstance({
+      kind: 'gitlab',
+      baseUrl: 'https://git-web.corp.internal',
+      sshHosts: ['gitlab-ssh.corp.internal'],
+      token: 'glpat-separate-ssh',
+    });
+
+    const localProjects = [
+      { name: 'app', rootPath: '/repos/app' },
+      { name: 'web', rootPath: '/repos/web' },
+      { name: 'port', rootPath: '/repos/port' },
+      { name: 'core', rootPath: '/repos/core' },
+    ];
+    probedUrls.length = 0;
+
+    const discovered = await handleMachineGitHostControl(
+      { action: 'discover', probe: true },
+      service,
+      { listLocalProjects: async () => localProjects }
+    );
+    expect(discovered.ok).toBe(true);
+    if (!discovered.ok) return;
+
+    const byUrl = new Map((discovered.discovered ?? []).map((item) => [item.baseUrl, item]));
+    expect([...byUrl.keys()].sort()).toEqual([
+      'http://git-port.example.test:8080/gitlab',
+      'http://git.example.test',
+      'https://git-web.corp.internal',
+    ]);
+    expect(probedUrls.some((u) => u.startsWith('https://git.example.test/'))).toBe(false);
+    expect(probedUrls.some((u) => u.startsWith('https://git-port.example.test/'))).toBe(false);
+    expect(probedUrls.some((u) => u.startsWith('https://gitlab-ssh.corp.internal/'))).toBe(false);
+
+    expect(byUrl.get('http://git.example.test')).toMatchObject({
+      id: 'gitlab:http://git.example.test',
+      alreadyConfigured: true,
+      probeStatus: 'gitlab-ready',
+      sshHosts: ['gitlab-corp'],
+      projectNames: ['app', 'web'],
+    });
+    expect(byUrl.get('http://git-port.example.test:8080/gitlab')).toMatchObject({
+      id: 'gitlab:http://git-port.example.test:8080/gitlab',
+      alreadyConfigured: true,
+      probeStatus: 'gitlab-ready',
+      sshHosts: [],
+      projectNames: ['port'],
+    });
+    expect(byUrl.get('https://git-web.corp.internal')).toMatchObject({
+      id: 'gitlab:git-web.corp.internal',
+      alreadyConfigured: true,
+      probeStatus: 'gitlab-ready',
+      sshHosts: ['gitlab-ssh-alias', 'gitlab-ssh.corp.internal'],
+      projectNames: ['core'],
+    });
+
+    // Adding and then removing an explicit HTTPS entry for the same host must not cause
+    // SSH discovery to re-fabricate https://git.example.test on subsequent rescans.
+    await handleMachineGitHostControl(
+      { action: 'upsert', input: { kind: 'gitlab', baseUrl: 'https://git.example.test' } },
+      service
+    );
+    await handleMachineGitHostControl(
+      { action: 'remove', instanceId: 'gitlab:git.example.test' },
+      service
+    );
+    const afterRemove = await handleMachineGitHostControl(
+      { action: 'discover', probe: true },
+      service,
+      { listLocalProjects: async () => localProjects }
+    );
+    expect(afterRemove.ok).toBe(true);
+    if (!afterRemove.ok) return;
+    expect(
+      afterRemove.discovered?.some((item) => item.baseUrl === 'https://git.example.test')
+    ).toBe(false);
+  });
+
+  it('reuses explicit HTTP discovery sources for scheme-less SSH references while preserving explicit dual-protocol remotes', async () => {
+    const service = track(
+      new GitHostService({
+        dataDir: createTempDir(),
+        env: {},
+        store: {
+          readGlabConfigText: () => null,
+          fetchGlabCliToken: async () => ({ outcome: 'missing' }),
+        },
+        discovery: {
+          readSshConfigText: () => `
+Host gitlab-http
+  HostName http-only.example.test
+`,
+          readRemoteUrls: async (rootPath) => {
+            if (rootPath === '/repos/http-repo')
+              return ['http://http-only.example.test/team/a.git'];
+            if (rootPath === '/repos/ssh-repo') return ['git@http-only.example.test:team/b.git'];
+            if (rootPath === '/repos/dual-http') return ['http://dual.example.test/team/c.git'];
+            if (rootPath === '/repos/dual-https') return ['https://dual.example.test/team/d.git'];
+            return [];
+          },
+        },
+        transport: {
+          fetchImpl: (async () =>
+            new Response(JSON.stringify({ version: '17.8.0' }), { status: 200 })) as typeof fetch,
+        },
+      })
+    );
+
+    const discovered = await handleMachineGitHostControl(
+      { action: 'discover', probe: false },
+      service,
+      {
+        listLocalProjects: async () => [
+          { name: 'http-repo', rootPath: '/repos/http-repo' },
+          { name: 'ssh-repo', rootPath: '/repos/ssh-repo' },
+          { name: 'dual-http', rootPath: '/repos/dual-http' },
+          { name: 'dual-https', rootPath: '/repos/dual-https' },
+        ],
+      }
+    );
+    expect(discovered.ok).toBe(true);
+    if (!discovered.ok) return;
+
+    const byUrl = new Map((discovered.discovered ?? []).map((item) => [item.baseUrl, item]));
+    expect([...byUrl.keys()].sort()).toEqual([
+      'http://dual.example.test',
+      'http://http-only.example.test',
+      'https://dual.example.test',
+    ]);
+    expect(byUrl.get('http://http-only.example.test')).toMatchObject({
+      projectNames: ['http-repo', 'ssh-repo'],
+      sshHosts: ['gitlab-http'],
+    });
   });
 
   it('extracts active GitLab environment URLs for an MR, filters stopped/unsafe URLs, degrades on 403, and rethrows 401', async () => {

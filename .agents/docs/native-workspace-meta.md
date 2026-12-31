@@ -243,7 +243,10 @@ ids instead of opening a replica.
   whose items expose `$cid`. A test compares the containers and JSON with what the
   HistoryWriter and the Mirror write. Control changes (queue rows by `$cid`,
   receipts, Stop) commit in order: each is diffed from the state the previous one's
-  reload confirmed and applied at the head that state was read at (`rebase`). The
+  reload confirmed and applied at the head that state was read at (`rebase`).
+  Compaction can retire that head even when only another root changed. On an
+  explicit version conflict, the renderer re-reads the affected root and recomputes
+  its patch with bounded retries, keeping later writes in order. The
   optimistic state replays the writes not yet settled over the confirmed one, so a
   refused write simply drops out. History commands the renderer uses
   (`appendTurn`, `replaceTurn`, `respondPermission`, `user-status`) reuse the

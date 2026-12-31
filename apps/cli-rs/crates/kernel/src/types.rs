@@ -192,6 +192,15 @@ pub struct DelegatedReceipt {
     pub succeeded: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WarmAgentReusePolicy {
+    #[default]
+    Reusable,
+    /// Quarantined agent (for example, degraded ACP startup): finishes the current turn,
+    /// then `SettlingCompleted` emits `KernelAction::RetireAgent` and clears `Idle.warm_agent`.
+    RetireAfterTurn,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WarmAgentHandle {
     pub agent_instance_id: String,
@@ -199,11 +208,14 @@ pub struct WarmAgentHandle {
     pub mcp_selection_digest: String,
     pub owner_user_id: String,
     pub advertises_session_activity: bool,
+    #[serde(default)]
+    pub reuse_policy: WarmAgentReusePolicy,
 }
 
 impl WarmAgentHandle {
     pub fn compatible_with(&self, invocation: &FrozenTurnInvocation) -> bool {
-        self.adapter_id == invocation.adapter_id
+        self.reuse_policy == WarmAgentReusePolicy::Reusable
+            && self.adapter_id == invocation.adapter_id
             && self.mcp_selection_digest == invocation.mcp_selection_digest
             && self.owner_user_id == invocation.requester_user_id
     }

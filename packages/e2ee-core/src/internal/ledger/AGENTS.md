@@ -86,7 +86,7 @@ it never clears pins or workflow journals. Verification provenance is never upgr
   Current-only, no legacy
   machine record reader. Snapshot/retained/digest v7 preserve every historical binding.
 
-- Capability 2 enables Owner-personal tag11 abandonment and per-membership 32-active/128-lifetime device limits; a Guest may then admit personal and recovery devices, never machines. Preserve earlier replay rules; retain abandoned keys and author history, but refuse new seals in abandoned epochs. Snapshot/retained/digest v7 retain every explicit base-epoch link.
+- Capability 2 enables Owner-personal tag11 abandonment and the per-membership 32-active device limit (admissions over time are unlimited); a Guest may then admit personal and recovery devices, never machines. Preserve earlier replay rules; retain abandoned keys and author history, but refuse new seals in abandoned epochs. Snapshot/retained/digest v7 retain every explicit base-epoch link.
 - `LedgerState.devices` and records are keyed by deviceId; map a record signer to its
   envelope key only through `deviceTransportKey` on a genuine view. Restored states keep
   only the digest of a retired device's transport key, so a caller already holding a

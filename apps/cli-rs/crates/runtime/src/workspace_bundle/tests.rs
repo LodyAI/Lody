@@ -107,6 +107,7 @@ fn seed_session(hub: &Arc<LoroEngineHub>, ws: &WorkspaceId, sid: &str, title: &s
                 new_turn_id: turn_id.clone(),
                 timestamp: "2026-11-19T00:00:00.000Z".to_string(),
                 now_ms: Some(1_795_046_400_000),
+                expected_user_turn_id: None,
             },
         )
         .expect("promote turn");
@@ -940,6 +941,7 @@ fn exports_and_restores_local_session_file_blobs() {
             new_turn_id: "u-file-1".to_string(),
             timestamp: "2026-11-19T00:00:00.000Z".to_string(),
             now_ms: Some(1_795_046_400_000),
+            expected_user_turn_id: None,
         },
     )
     .expect("promote");

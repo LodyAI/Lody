@@ -10,8 +10,9 @@ exclamation mark to see the context warning or undo the selection before sending
 
 Conversation rows summarize activity in their internal Tabs, so running work,
 permission requests, failures, and unread replies remain visible from the list.
-Tabs stay inside their conversation; independently opened child conversations
-retain their own status.
+Attached sub-conversations show running work, permission requests and failures.
+Only the parent shows unread replies. Creating a standalone conversation or
+detaching a child gives it its own unread indicator.
 
 In Archived, choose Select in the Chats view menu or long-press a row and choose
 Select to start with that conversation checked. iOS also supports two-finger
@@ -23,6 +24,10 @@ full-width list. Tap or slide through its icons to jump between visible groups;
 it hides after scrolling and interaction stop. An opaque capsule keeps the icons
 legible over conversation rows. Time/status grouping, search, and conversation
 pages keep their existing scrolling.
+
+The native iOS client provides small and medium Home Screen widgets for
+[conversation progress, token usage and agent limits](ios/README.md#home-screen-widgets).
+They work independently of Live Activities.
 
 iOS keeps application icon selection under Settings → Preferences. Both native
 settings homes follow the desktop and Web groups in their order: the account,
@@ -144,7 +149,14 @@ permitted exactly as its HTTP request would be.
 Use your local stack's public TLS endpoints and configure device trust for its
 CA; certificate verification is not bypassed. The host must be reachable from
 the selected simulator/device. A limited Worker ingress relay does not replace
-Worker upload/R2 routes. Streams endpoints still come from backend grants.
+Worker upload/R2 routes.
+
+For iOS Rust builds with a separate Streams gateway, set all three self-host
+origins above and set `LODY_MOBILE_STREAMS_URL` to the gateway's HTTPS origin.
+Keep `CF_WORKER_URL` pointed at the Worker for pairing and attachments.
+Omit the gateway when the Worker serves Streams too. A separate gateway
+selects an isolated storage namespace. Clients using the grant's Streams
+endpoint continue to use that endpoint.
 
 After changes, regenerate/build iOS (`pnpm prebuild` from `ios/`) or rebuild
 Android with Gradle. Endpoint tuples select separate credential/cache namespaces;

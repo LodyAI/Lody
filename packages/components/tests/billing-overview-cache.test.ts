@@ -247,5 +247,42 @@ describe('billing-checkout-return', () => {
       expect(isBillingActivationSettled({ ...base, effectivePlanTier: 'enterprise' })).toBe(true);
       expect(isBillingActivationSettled(null)).toBe(false);
     });
+
+    it('detects pendingUpdate add/replace/clear and hasOpenCheckout transitions instead of keeping stale cached overview', () => {
+      const paid = {
+        ...base,
+        effectivePlanTier: 'plus' as const,
+        entitlementSource: 'stripe' as const,
+        billingInterval: 'month' as const,
+        subscriptionStatus: 'active',
+        pendingUpdate: null,
+      };
+      const withPending = {
+        ...paid,
+        pendingUpdate: {
+          expiresAt: Date.UTC(2026, 11, 25),
+          targetInterval: 'year' as const,
+          invoiceId: 'in_switch_1',
+        },
+      };
+      const withReplacedPending = {
+        ...paid,
+        pendingUpdate: {
+          expiresAt: Date.UTC(2026, 11, 26),
+          targetInterval: 'year' as const,
+          invoiceId: 'in_switch_2',
+        },
+      };
+      expect(reconcileBillingOverview(paid, withPending)).toBe(withPending);
+      expect(reconcileBillingOverview(withPending, withReplacedPending)).toBe(withReplacedPending);
+      expect(reconcileBillingOverview(withReplacedPending, paid)).toBe(paid);
+
+      const freeOpenCheckout = { ...base, hasOpenCheckout: true };
+      const freeClosedCheckout = { ...base, hasOpenCheckout: false };
+      expect(reconcileBillingOverview(base, freeOpenCheckout)).toBe(freeOpenCheckout);
+      expect(reconcileBillingOverview(freeOpenCheckout, freeClosedCheckout)).toBe(
+        freeClosedCheckout
+      );
+    });
   });
 });

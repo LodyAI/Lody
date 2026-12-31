@@ -5,14 +5,16 @@ import * as stylex from '@stylexjs/stylex';
 import type { Invitation } from 'better-auth/plugins';
 import type { AvatarKind, CliApiKeyRecord } from '@lody/shared';
 import { Copy, Trash2, ChevronDown, Check, Pencil, X } from 'lucide-react';
+import { Skeleton } from '@lody/ui/skeleton';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
 import { Alert } from '@lody/ui/alert';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { duration, space } from '@lody/ui/tokens/scales.stylex';
+import { control, duration, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Menu } from '@/ui/menu';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import type { OrganizationMemberRef, OrganizationMemberRole } from '@/lib/organization-member-role';
 import { Dialog } from '@/ui/dialog';
 import { AlertDialog } from '@/ui/dialog';
@@ -24,24 +26,21 @@ import {
   type SeatInvitePreview,
 } from './invite-member-dialog';
 import { AvatarEditor } from './avatar-editor';
+import { MemberRowSkeleton } from './member-row-skeleton';
 import { ChangePasswordButton } from './change-password-button';
 import { LinkedAccountsList, type LinkedAccountInfo } from './linked-accounts-list';
 import { MobileAccountSettings } from '@/components/mobile/mobile-account-settings';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { UserAvatar } from '@/components/user-avatar';
-import { settingsSurface } from './surface';
+import { settingsCatalog, settingsSurface } from './surface';
 import { describeCliApiKey, partitionCliApiKeys } from './cli-api-key-display';
 import { Collapsible } from '@lody/ui/collapsible';
 import { Badge } from '@lody/ui/badge';
 import { SettingsSubpageRow, useAvailableSettingsSubpages } from './settings-subpage-row';
 
 const styles = stylex.create({
-  loading: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingBlock: space[8],
-  },
+  /** Holds the height of the control that will answer the row. */
+  valuePending: { display: 'flex', alignItems: 'center', height: control.small },
   /** An editable value is a ghost button holding it; it may shrink to the row. */
   valueButton: { maxWidth: '100%', minWidth: 0 },
   value: {
@@ -78,7 +77,12 @@ const styles = stylex.create({
   dialogBody: { display: 'flex', flexDirection: 'column', gap: space[3] },
   dialogForm: { display: 'flex', flexDirection: 'column', gap: space[4] },
   field: { display: 'flex', flexDirection: 'column', gap: space[1.5] },
-  prose: { margin: 0, fontSize: '13px', lineHeight: 1.5, color: colors.secondaryLabel },
+  prose: {
+    margin: 0,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: colors.secondaryLabel,
+  },
   alignSelfStart: { alignSelf: 'flex-start' },
 });
 
@@ -126,7 +130,8 @@ export type WorkspaceDeleteBillingOverview = {
  */
 export function deriveWorkspaceDeleteBillingGuard(
   overview: WorkspaceDeleteBillingOverview | null | undefined,
-  now: number
+  now: number,
+  locale?: string
 ): WorkspaceDeleteBillingGuard | null {
   if (
     !overview ||
@@ -142,7 +147,9 @@ export function deriveWorkspaceDeleteBillingGuard(
   return {
     kind: 'cancel-scheduled',
     formattedPeriodEnd: entitlementEnd
-      ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(new Date(entitlementEnd))
+      ? new Intl.DateTimeFormat(locale ? toIntlLocaleOrEn(locale) : undefined, {
+          dateStyle: 'medium',
+        }).format(new Date(entitlementEnd))
       : null,
   };
 }
@@ -165,6 +172,7 @@ export interface AccountSettingsPureProps {
   };
   role: 'owner' | 'admin' | 'member';
   hasAdminPermission: boolean;
+  initialInviteOpen?: boolean;
   members: AccountMember[];
   pendingInvitations: Invitation[];
   workspaceJoinRequestsSlot?: ReactNode;
@@ -190,6 +198,9 @@ export interface AccountSettingsPureProps {
    * while loading; `null` when unavailable.
    */
   seatPreview?: SeatInvitePreview | null;
+  onRefreshSeatPreview?: () => void;
+  refreshingSeatPreview?: boolean;
+  /** The workspace is not known yet: its values hold their place and its actions wait. */
   loading?: boolean;
   onSignOut: () => void | Promise<void>;
   onInviteMember: (email: string, role: 'member' | 'admin') => Promise<Invitation | null>;
@@ -201,7 +212,8 @@ export interface AccountSettingsPureProps {
   onDeleteOrganization: () => Promise<void>;
   /** Billing state gating workspace deletion (see WorkspaceDeleteBillingGuard). */
   deleteBillingGuard?: WorkspaceDeleteBillingGuard | null;
-  onDeleteAccount: () => Promise<void>;
+  /** Absent until the workspaces to delete with the account are known. */
+  onDeleteAccount?: () => Promise<void>;
   onRenameOrganization?: (name: string) => Promise<void>;
   onOpenBilling?: () => void;
   onOpenRecovery?: () => void;
@@ -244,6 +256,7 @@ export function AccountSettingsPure({
   organization,
   role,
   hasAdminPermission,
+  initialInviteOpen = false,
   members,
   pendingInvitations: initialPendingInvitations,
   workspaceJoinRequestsSlot,
@@ -257,7 +270,9 @@ export function AccountSettingsPure({
   memberLimitReached = false,
   billingUiAvailable = true,
   seatPreview,
-  loading,
+  onRefreshSeatPreview,
+  refreshingSeatPreview = false,
+  loading = false,
   onSignOut,
   onInviteMember,
   onRemoveMember,
@@ -304,6 +319,9 @@ export function AccountSettingsPure({
   const isMembersSurface = surface === 'members';
   const workspaceSubpages = useAvailableSettingsSubpages(['shares', 'data']);
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
+  useEffect(() => {
+    if (initialInviteOpen && isMembersSurface && hasAdminPermission) setInviteDialogOpen(true);
+  }, [initialInviteOpen, isMembersSurface, hasAdminPermission]);
   const inviteDialogOpenRef = useRef(inviteDialogOpen);
   inviteDialogOpenRef.current = inviteDialogOpen;
   const [failedInvite, setFailedInvite] = useState<InviteDraft | null>(null);
@@ -318,8 +336,10 @@ export function AccountSettingsPure({
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleteBlockedDialogOpen, setDeleteBlockedDialogOpen] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deleteConfirmTouched, setDeleteConfirmTouched] = useState(false);
   const [deleteAccountDialogOpen, setDeleteAccountDialogOpen] = useState(false);
   const [deleteAccountConfirmText, setDeleteAccountConfirmText] = useState('');
+  const [deleteAccountConfirmTouched, setDeleteAccountConfirmTouched] = useState(false);
   const [workspaceNameDraft, setWorkspaceNameDraft] = useState(organization.name);
   const [workspaceNameBaseline, setWorkspaceNameBaseline] = useState(organization.name);
   const [isEditingWorkspaceName, setIsEditingWorkspaceName] = useState(false);
@@ -621,28 +641,53 @@ export function AccountSettingsPure({
     }
   };
 
+  const handleDeleteOrganizationConfirm = () => {
+    if (deleteConfirmText !== organization.name) {
+      return;
+    }
+    setDeleteDialogOpen(false);
+    setDeleteConfirmText('');
+    setDeleteConfirmTouched(false);
+    void onDeleteOrganization();
+  };
+
+  const handleDeleteAccountConfirm = () => {
+    if (!currentUser?.email || deleteAccountConfirmText !== currentUser.email) {
+      return;
+    }
+    setDeleteAccountDialogOpen(false);
+    setDeleteAccountConfirmText('');
+    setDeleteAccountConfirmTouched(false);
+    void onDeleteAccount?.();
+  };
+
+  const showDeleteWorkspaceMismatch =
+    deleteConfirmTouched && deleteConfirmText.length > 0 && deleteConfirmText !== organization.name;
+  const showDeleteAccountMismatch =
+    deleteAccountConfirmTouched &&
+    deleteAccountConfirmText.length > 0 &&
+    Boolean(currentUser?.email) &&
+    deleteAccountConfirmText !== currentUser?.email;
+
   const securitySlot = surface === 'workspace' ? workspaceSecuritySlot : undefined;
   const membersView = encryptedMembersSlot ?? ((accountList: ReactNode) => accountList);
 
-  if (loading) {
-    return (
-      <>
-        {securitySlot ? (
-          <div {...stylex.props(settingsSurface.container)}>{securitySlot}</div>
-        ) : null}
-        <div {...stylex.props(styles.loading)}>
-          <Spinner size="large" />
-        </div>
-      </>
-    );
-  }
+  // The placeholders are silent; Account shows its known values and announces its own reads.
+  const loadingStatus =
+    loading && surface !== 'account' ? (
+      <span role="status" {...stylex.props(settingsCatalog.srOnly)}>
+        {t('common.loading')}
+      </span>
+    ) : null;
 
   if (isMobile) {
     return (
       <>
         {securitySlot}
+        {loadingStatus}
         <MobileAccountSettings
           surface={surface}
+          loading={loading}
           encryptedWorkspace={encryptedWorkspace}
           currentUser={currentUser}
           organization={organization}
@@ -657,6 +702,8 @@ export function AccountSettingsPure({
           memberLimitReached={memberLimitReached}
           billingUiAvailable={billingUiAvailable}
           seatPreview={seatPreview}
+          onRefreshSeatPreview={onRefreshSeatPreview}
+          refreshingSeatPreview={refreshingSeatPreview}
           onSignOut={onSignOut}
           onInviteMember={onInviteMember}
           onRemoveMember={onRemoveMember}
@@ -705,6 +752,7 @@ export function AccountSettingsPure({
   return (
     <div {...stylex.props(settingsSurface.container)}>
       {securitySlot}
+      {loadingStatus}
       {/* Profile: who the person is — email, display name, avatar, connected accounts. */}
       {surface === 'account' ? (
         <CompactSection title={t('settings.profile.title')}>
@@ -786,9 +834,13 @@ export function AccountSettingsPure({
 
       {/* Workspace: name + logo. */}
       {isWorkspaceSurface ? (
-        <CompactSection title={t('settings.workspace.title')}>
+        <CompactSection title={t('settings.workspace.title')} ariaBusy={loading}>
           <CompactRow label={t('settings.account.workspaceName')}>
-            {canRenameOrganization ? (
+            {loading ? (
+              <span {...stylex.props(styles.valuePending)}>
+                <Skeleton width={96} height={12} />
+              </span>
+            ) : canRenameOrganization ? (
               isEditingWorkspaceName ? (
                 <Input
                   ref={workspaceNameInputRef}
@@ -826,13 +878,17 @@ export function AccountSettingsPure({
             )}
           </CompactRow>
           <CompactRow label={t('settings.workspace.avatar.label')}>
-            <AvatarEditor
-              kind="workspace"
-              name={workspaceNameBaseline}
-              image={workspaceLogo}
-              editable={canRenameOrganization && Boolean(onUploadAvatar)}
-              onUpload={(file) => handleUploadAvatar('workspace', file)}
-            />
+            {loading ? (
+              <Skeleton shape="block" width={32} height={32} />
+            ) : (
+              <AvatarEditor
+                kind="workspace"
+                name={workspaceNameBaseline}
+                image={workspaceLogo}
+                editable={canRenameOrganization && Boolean(onUploadAvatar)}
+                onUpload={(file) => handleUploadAvatar('workspace', file)}
+              />
+            )}
           </CompactRow>
         </CompactSection>
       ) : null}
@@ -955,6 +1011,9 @@ export function AccountSettingsPure({
         ? membersView(
             <CompactSection
               title={t('workspace.members.title')}
+              ariaBusy={loading}
+              // The header is as tall as the invite button most people will get.
+              headerRight={loading ? <span {...stylex.props(styles.valuePending)} /> : undefined}
               actions={
                 hasAdminPermission && (
                   <Button variant="ghost" icon={false} onClick={() => setInviteDialogOpen(true)}>
@@ -963,6 +1022,7 @@ export function AccountSettingsPure({
                 )
               }
             >
+              {loading ? [0, 1, 2].map((index) => <MemberRowSkeleton key={index} />) : null}
               {members.map((member) => {
                 const isEditable =
                   hasAdminPermission &&
@@ -1209,17 +1269,28 @@ export function AccountSettingsPure({
             <CompactRow
               label={t('settings.profile.password.label')}
               helper={
-                hasPasswordCredential
-                  ? t('settings.profile.password.helper')
-                  : t('settings.profile.password.setupHelper')
+                isLoadingLinkedAccounts ? (
+                  <Skeleton inline width={192} height="0.75em" />
+                ) : hasPasswordCredential ? (
+                  t('settings.profile.password.helper')
+                ) : (
+                  t('settings.profile.password.setupHelper')
+                )
               }
+              helperBlock={isLoadingLinkedAccounts}
             >
-              <ChangePasswordButton
-                hasPassword={hasPasswordCredential}
-                onChangePassword={onChangePassword}
-                onVerifyCurrentPassword={onVerifyCurrentPassword}
-                onSetupPassword={onSetupPassword}
-              />
+              {isLoadingLinkedAccounts ? (
+                <span {...stylex.props(styles.valuePending)}>
+                  <Skeleton width={72} height={12} />
+                </span>
+              ) : (
+                <ChangePasswordButton
+                  hasPassword={hasPasswordCredential}
+                  onChangePassword={onChangePassword}
+                  onVerifyCurrentPassword={onVerifyCurrentPassword}
+                  onSetupPassword={onSetupPassword}
+                />
+              )}
             </CompactRow>
           ) : null}
           <CompactRow label={t('settings.account.signOut')}>
@@ -1244,8 +1315,8 @@ export function AccountSettingsPure({
         </CompactSection>
       ) : null}
 
-      {/* Danger Zone */}
-      {isWorkspaceSurface ? (
+      {/* Danger Zone: which rows it holds follows the person's role, so it waits for one. */}
+      {isWorkspaceSurface && !loading ? (
         <CompactSection title={t('workspace.danger.title')} tone="danger">
           {role === 'owner' ? workspaceOwnershipSlot : null}
           {role !== 'owner' && (
@@ -1313,6 +1384,8 @@ export function AccountSettingsPure({
         billingUiAvailable={billingUiAvailable}
         hasAdminPermission={hasAdminPermission}
         seatPreview={seatPreview}
+        onRefreshSeatPreview={onRefreshSeatPreview}
+        refreshingSeatPreview={refreshingSeatPreview}
         initial={failedInvite}
         onInvite={handleInviteMember}
         {...(onOpenBilling ? { onOpenBilling } : {})}
@@ -1407,7 +1480,16 @@ export function AccountSettingsPure({
       </AlertDialog.Root>
 
       {/* Delete Workspace Dialog.Root */}
-      <Dialog.Root open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+      <Dialog.Root
+        open={deleteDialogOpen}
+        onOpenChange={(open) => {
+          setDeleteDialogOpen(open);
+          if (!open) {
+            setDeleteConfirmText('');
+            setDeleteConfirmTouched(false);
+          }
+        }}
+      >
         <Dialog.Content>
           <Dialog.Header>
             <Dialog.Title>{t('workspace.danger.deleteWorkspace.confirmTitle')}</Dialog.Title>
@@ -1450,9 +1532,30 @@ export function AccountSettingsPure({
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
+                autoComplete="off"
+                aria-describedby={showDeleteWorkspaceMismatch ? 'confirmText-hint' : undefined}
                 onChange={(e) => setDeleteConfirmText(e.target.value)}
-                placeholder={t('workspace.danger.deleteWorkspace.inputPlaceholder')}
+                onBlur={() => {
+                  if (deleteConfirmText.length > 0) setDeleteConfirmTouched(true);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  if (deleteConfirmText === organization.name) {
+                    handleDeleteOrganizationConfirm();
+                  } else if (deleteConfirmText.length > 0) {
+                    setDeleteConfirmTouched(true);
+                  }
+                }}
+                placeholder={organization.name}
               />
+              {showDeleteWorkspaceMismatch ? (
+                <UiField.Description id="confirmText-hint" role="status">
+                  {t('workspace.danger.deleteWorkspace.confirmMismatch', {
+                    workspace: organization.name,
+                  })}
+                </UiField.Description>
+              ) : null}
             </div>
           </div>
           <Dialog.Footer>
@@ -1461,18 +1564,14 @@ export function AccountSettingsPure({
               onClick={() => {
                 setDeleteDialogOpen(false);
                 setDeleteConfirmText('');
+                setDeleteConfirmTouched(false);
               }}
             >
               {t('common.cancel')}
             </Button>
             <Button
               variant="destructive"
-              onClick={() => {
-                if (deleteConfirmText !== organization.name) return;
-                setDeleteDialogOpen(false);
-                setDeleteConfirmText('');
-                void onDeleteOrganization();
-              }}
+              onClick={handleDeleteOrganizationConfirm}
               disabled={deleteConfirmText !== organization.name}
             >
               {t('workspace.danger.deleteWorkspace.confirmButton')}
@@ -1488,6 +1587,7 @@ export function AccountSettingsPure({
           setDeleteAccountDialogOpen(open);
           if (!open) {
             setDeleteAccountConfirmText('');
+            setDeleteAccountConfirmTouched(false);
           }
         }}
       >
@@ -1509,13 +1609,37 @@ export function AccountSettingsPure({
                 id="deleteAccountConfirmText"
                 value={deleteAccountConfirmText}
                 onChange={(e) => setDeleteAccountConfirmText(e.target.value)}
-                placeholder={t('settings.account.accountDeletion.inputPlaceholder')}
+                onBlur={() => {
+                  if (deleteAccountConfirmText.length > 0) setDeleteAccountConfirmTouched(true);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  if (currentUser?.email && deleteAccountConfirmText === currentUser.email) {
+                    handleDeleteAccountConfirm();
+                  } else if (deleteAccountConfirmText.length > 0) {
+                    setDeleteAccountConfirmTouched(true);
+                  }
+                }}
+                placeholder={
+                  currentUser?.email ?? t('settings.account.accountDeletion.inputPlaceholder')
+                }
                 type="email"
                 autoComplete="email"
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
+                aria-describedby={
+                  showDeleteAccountMismatch ? 'deleteAccountConfirmText-hint' : undefined
+                }
               />
+              {showDeleteAccountMismatch && currentUser?.email ? (
+                <UiField.Description id="deleteAccountConfirmText-hint" role="status">
+                  {t('settings.account.accountDeletion.confirmMismatch', {
+                    email: currentUser.email,
+                  })}
+                </UiField.Description>
+              ) : null}
             </div>
           </div>
           <Dialog.Footer>
@@ -1524,18 +1648,14 @@ export function AccountSettingsPure({
               onClick={() => {
                 setDeleteAccountDialogOpen(false);
                 setDeleteAccountConfirmText('');
+                setDeleteAccountConfirmTouched(false);
               }}
             >
               {t('common.cancel')}
             </Button>
             <Button
               variant="destructive"
-              onClick={() => {
-                if (deleteAccountConfirmText !== currentUser?.email) return;
-                setDeleteAccountDialogOpen(false);
-                setDeleteAccountConfirmText('');
-                void onDeleteAccount();
-              }}
+              onClick={handleDeleteAccountConfirm}
               disabled={!currentUser?.email || deleteAccountConfirmText !== currentUser?.email}
             >
               {t('settings.account.accountDeletion.confirmButton')}

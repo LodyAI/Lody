@@ -25,6 +25,7 @@ import {
   resolveWorkspaceLocalProjectRootPathWithRetry,
   resolveWorkspaceLocalProjectWithSyncOnMiss,
   shouldApplyMachineDeleteLocalProjectCommand,
+  renameMachineLocalProject,
   upsertMachineLocalProject,
 } from './local-project-meta';
 
@@ -131,6 +132,39 @@ describe('local project root path publishing', () => {
     expect((await read())?.standaloneVisible).toBe(true);
   });
 
+  it('keeps a given name through re-adds and stale catalog writers', async () => {
+    const { repo } = createRepo(new FakeMachineFlock());
+    const sync = { markMachineFlockDocDirty() {} };
+    const read = async () =>
+      (await readMachineLocalProjects(repo, workspaceId, machineId))[projectMeta.id];
+    const rename = (name: string) =>
+      renameMachineLocalProject(repo, workspaceId, machineId, projectMeta.id, name, sync);
+    expect(await rename('Too early')).toBeNull();
+    expect(await read()).toBeUndefined();
+
+    const history = { codex: { lastListedAt: 1, sessions: {} } };
+    await upsertMachineLocalProject(repo, workspaceId, machineId, { ...projectMeta, history }, 1, {
+      sync,
+    });
+    await rename('My app');
+    expect(await read()).toMatchObject({ name: 'My app', rootPath: '/local/repo', history });
+    // A re-add carries the folder name; a catalog writer carries what it read earlier.
+    const stored = await upsertMachineLocalProject(
+      repo,
+      workspaceId,
+      machineId,
+      projectMeta,
+      undefined,
+      { sync, standaloneVisible: true }
+    );
+    expect(stored.name).toBe('My app');
+    await upsertMachineLocalProject(repo, workspaceId, machineId, projectMeta, undefined, {
+      sync,
+      name: 'Named on add',
+    });
+    expect((await read())?.name).toBe('Named on add');
+  });
+
   it('publishes, refreshes and removes GitHub identity without losing it on other row writes', async () => {
     const rootPath = mkdtempSync(join(tmpdir(), 'local-remote-'));
     const git = (args: string[]) =>
@@ -149,14 +183,7 @@ describe('local project root path publishing', () => {
         refreshGitHubRemote: true,
       });
       expect((await read())?.githubRepoFullName).toBe('example/first');
-      await upsertMachineLocalProject(
-        repo,
-        workspaceId,
-        machineId,
-        { ...project, name: 'Renamed' },
-        2,
-        { sync }
-      );
+      await renameMachineLocalProject(repo, workspaceId, machineId, project.id, 'Renamed', sync);
       expect((await read())?.githubRepoFullName).toBe('example/first');
       git(['remote', 'set-url', 'origin', 'git@github.com:example/second.git']);
       await reconcileMachineLocalProjectRootPaths(repo, workspaceId, machineId, sync);

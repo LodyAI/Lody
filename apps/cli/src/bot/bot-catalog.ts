@@ -1,73 +1,107 @@
 import {
   BOT_COLLAB_REQUEST_RETENTION_LIMIT,
+  BOT_GENERAL_WORK_ITEMS_RETENTION_LIMIT,
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
-  CONNECTOR_PLUGIN_CATALOG,
   canAccessBotSessionForUser,
-  deleteWorkspaceBotConnectionFromFlock,
-  deleteWorkspaceBotRequestFromFlock,
-  deleteWorkspaceBotTriggerFromFlock,
-  deleteWorkspaceBotWorkItemFromFlock,
+  canManageWorkspaceBot,
+  deleteBotRequestFromFlock,
+  deleteBotWorkItemFromBotFlock,
   findWorkspaceBotBySessionId,
+  getBotRequestsFlockDocId,
+  getBotStateFlockDocId,
   getSessionRoomId,
   getWorkspaceFlockDocId,
   isBotSession,
   isLodyMemoryBinding,
   isSupportedBotAgentConfig,
-  listWorkspaceBots,
+  isVerifiedSpecialistBot,
   normalizeBotWorkItemsMap,
-  readAllWorkspaceBotRequestsFromFlock,
+  readAllBotRequestsFromFlock,
+  readBotRequestFromFlock,
+  readBotRequestsForBotFromFlock,
+  readBotWorkItemsFromBotFlock,
   readSessionBotContextKind,
   readSessionBotId,
   readSessionBotKind,
-  readWorkspaceBotConnectionsFromFlock,
   readWorkspaceBotFromFlock,
-  readWorkspaceBotRequestFromFlock,
-  readWorkspaceBotRequestsFromFlock,
-  readWorkspaceBotWorkItemsFromFlock,
-  readWorkspaceFlockRowsFromFlock,
+  readWorkspaceBotsFromFlock,
+  resolveBotChildSessionScope,
+  resolveBotWorkItemsFlockBotId,
   selectPrunableCollabRequestIds,
+  selectPrunableGeneralWorkItemIds,
   selectPrunableTriggerWorkItemIds,
+  serializeWorkspaceBotRow,
   toBotProfile,
   verifyWorkspaceBot,
-  writeWorkspaceBotConnectionToFlock,
-  writeWorkspaceBotRequestToFlock,
-  writeWorkspaceBotTriggerToFlock,
-  writeWorkspaceBotWorkItemToFlock,
+  writeBotRequestToFlock,
+  writeBotWorkItemToBotFlock,
+  writeWorkspaceBotToFlock,
+  type BotChildSessionScope,
   type BotCollabRequestDoc,
-  type BotConnectionDoc,
+  type BotFlockReadable,
+  type BotFlockWritable,
   type BotId,
   type BotProfile,
-  type BotTriggerDoc,
+  type BotRequestsFlockKey,
+  type BotStateWorkItemKey,
   type BotWorkItemDoc,
+  type MachineId,
   type McpServerId,
   type MemoryBinding,
   type SessionId,
   type SessionMeta,
+  type VerifiedSpecialistBot,
   type VerifiedWorkspaceBot,
   type WorkspaceBot,
   type WorkspaceFlockReadableFlock,
-  type WorkspaceFlockWritableFlock,
   type WorkspaceId,
 } from '@lody/shared';
+import type { RepoRoomSubscription } from 'loro-repo';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
+import { computeLoroReconnectDelayMs } from '@/lib/loro/connection-recovery';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
+import {
+  isRecoverableStreamsRoomStatus,
+  streamsRoomBinding,
+} from '@/lib/loro/streams-room-binding';
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
+import { commitWorkspaceFlockChange, type McpCatalogWriteResult } from '@/lib/workspace-mcp-store';
 import type { BotToolsExposure } from '@/mcp/lody-mcp-http-protocol';
+import { formatErrorMessage } from '@/utils/format-error';
+import type { Logger } from '@/utils/logger';
 import { resolveBotSystemPrompt, type MemoryPromptBootstrap } from './bot-system-prompt';
 import { resolveBotToolsExposureForSession } from './bot-tools-policy';
 
-type WorkspaceFlockRepoLike = {
-  openFlockDoc?: (docId: string) => Promise<{ flock: WorkspaceFlockReadableFlock }>;
+type ReadableFlockDoc = WorkspaceFlockReadableFlock & BotFlockReadable;
+
+type FlockDocHandleLike<TFlock> = {
+  readonly flock: TFlock;
+  readonly joinRoom?: () => Promise<RepoRoomSubscription>;
+  readonly syncOnce?: (options?: { skipHealthyLive?: boolean }) => Promise<unknown>;
 };
 
-type WorkspaceFlockWritableRepoLike = {
-  openFlockDoc?: (docId: string) => Promise<{ flock: WorkspaceFlockWritableFlock }>;
+type WorkspaceFlockRepoLike = {
+  openFlockDoc?: (docId: string) => Promise<FlockDocHandleLike<ReadableFlockDoc>>;
+  sync?: (options: { scope: 'doc'; flockDocIds: string[] }) => Promise<unknown>;
 };
+
+type BotWritableFlockDoc = BotFlockWritable<BotStateWorkItemKey> &
+  BotFlockWritable<BotRequestsFlockKey>;
+
+type WorkspaceFlockWritableRepoLike = {
+  openFlockDoc?: (docId: string) => Promise<FlockDocHandleLike<BotWritableFlockDoc>>;
+  flush?: () => Promise<void>;
+};
+
+export const BOT_COLLAB_REQUEST_SYNC_TIMEOUT_MS = 10_000;
+const BOT_FLOCK_WRITE_SYNC_TIMEOUT_MS = 5_000;
 
 export type MemoryBootstrapReader = (
   binding: MemoryBinding,
   requesterUserId: string
 ) => Promise<MemoryPromptBootstrap | null>;
+
+export type BotConnectedChannelsReader = (botId: BotId) => readonly string[];
 
 export interface BotSessionBootstrap {
   readonly systemPrompt?: string;
@@ -91,16 +125,27 @@ export type StrictWorkspaceBotReadResult =
   | { readonly ok: true; readonly bot: WorkspaceBot | null }
   | { readonly ok: false; readonly error: unknown };
 
-/** Opens Workspace Flock once for a read, reporting WASM faults and returning `fallback` on error. */
-export async function withWorkspaceFlockRead<T>(
+export type StrictVerifiedWorkspaceBotReadResult =
+  | { readonly status: 'ok'; readonly bot: VerifiedWorkspaceBot }
+  | { readonly status: 'not_found' }
+  | { readonly status: 'unverified' }
+  | { readonly status: 'read_error'; readonly error: unknown };
+
+export type StrictSessionBotReadResult =
+  | { readonly status: 'ok'; readonly bot: VerifiedWorkspaceBot | null }
+  | { readonly status: 'missing_explicit' }
+  | { readonly status: 'unverified' }
+  | { readonly status: 'read_error'; readonly error: unknown };
+
+async function withFlockDocRead<T>(
   repo: WorkspaceFlockRepoLike | null | undefined,
-  workspaceId: WorkspaceId | null | undefined,
-  fn: (flock: WorkspaceFlockReadableFlock) => T,
+  docId: string | null | undefined,
+  fn: (flock: ReadableFlockDoc) => T,
   fallback: T
 ): Promise<T> {
-  if (!workspaceId || typeof repo?.openFlockDoc !== 'function') return fallback;
+  if (!docId || typeof repo?.openFlockDoc !== 'function') return fallback;
   try {
-    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    const handle = await repo.openFlockDoc(docId);
     return fn(handle.flock);
   } catch (error) {
     reportIfWasmFault(error);
@@ -108,19 +153,54 @@ export async function withWorkspaceFlockRead<T>(
   }
 }
 
-async function withWorkspaceFlockWrite<T>(
+async function flushAndSyncFlockWrite(
   repo: WorkspaceFlockWritableRepoLike | null | undefined,
-  workspaceId: WorkspaceId,
-  fn: (flock: WorkspaceFlockWritableFlock) => T,
-  onUnavailableOrError?: { readonly fallback: T; readonly catchErrors?: boolean }
+  handle: FlockDocHandleLike<BotWritableFlockDoc>
+): Promise<void> {
+  if (typeof repo?.flush === 'function') {
+    await repo.flush();
+  }
+  if (typeof handle.syncOnce !== 'function') return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      handle.syncOnce({ skipHealthyLive: true }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, BOT_FLOCK_WRITE_SYNC_TIMEOUT_MS);
+        timer.unref?.();
+      }),
+    ]);
+  } catch (error) {
+    reportIfWasmFault(error);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function withFlockDocWrite<T>(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  docId: string,
+  fn: (flock: BotWritableFlockDoc) => T,
+  onUnavailableOrError?: {
+    readonly fallback: T;
+    readonly catchErrors?: boolean;
+    readonly shouldSync?: (result: T) => boolean;
+  }
 ): Promise<T> {
   if (typeof repo?.openFlockDoc !== 'function') {
     if (onUnavailableOrError) return onUnavailableOrError.fallback;
-    throw new Error('Workspace Flock repository unavailable');
+    throw new Error('Flock repository unavailable');
   }
   try {
-    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
-    return fn(handle.flock);
+    const handle = await repo.openFlockDoc(docId);
+    const result = fn(handle.flock);
+    const shouldSync = onUnavailableOrError?.shouldSync
+      ? onUnavailableOrError.shouldSync(result)
+      : true;
+    if (shouldSync) {
+      await flushAndSyncFlockWrite(repo, handle);
+    }
+    return result;
   } catch (error) {
     if (onUnavailableOrError?.catchErrors) {
       reportIfWasmFault(error);
@@ -130,23 +210,44 @@ async function withWorkspaceFlockWrite<T>(
   }
 }
 
-async function pruneWorkspaceFlockEntries<TMap>(
-  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+/**
+ * Bounded on-demand pull/sync for `{workspaceId}:br` before concluding a
+ * collaboration request does not exist locally.
+ */
+export async function syncBotRequestsFlock(
+  manager: {
+    readonly repo?: WorkspaceFlockRepoLike | null;
+    syncFlockDocOrThrow?: (
+      flockDocId: string,
+      options?: { timeoutMs?: number; reason?: string }
+    ) => Promise<void>;
+  },
   workspaceId: WorkspaceId,
-  botId: BotId,
-  maxRetained: number,
-  ops: {
-    read: (flock: WorkspaceFlockWritableFlock, botId: BotId) => TMap;
-    select: (current: TMap, maxRetained: number) => readonly string[];
-    remove: (flock: WorkspaceFlockWritableFlock, botId: BotId, id: string) => boolean;
+  reason: string,
+  timeoutMs: number = BOT_COLLAB_REQUEST_SYNC_TIMEOUT_MS
+): Promise<void> {
+  const docId = getBotRequestsFlockDocId(workspaceId);
+  if (typeof manager.syncFlockDocOrThrow === 'function') {
+    await manager.syncFlockDocOrThrow(docId, { timeoutMs, reason });
+    return;
   }
-): Promise<string[]> {
-  return withWorkspaceFlockWrite(
+  if (typeof manager.repo?.sync === 'function') {
+    await manager.repo.sync({ scope: 'doc', flockDocIds: [docId] });
+  }
+}
+
+/** Opens Workspace Flock once for a read, reporting WASM faults and returning `fallback` on error. */
+export async function withWorkspaceFlockRead<T>(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  fn: (flock: WorkspaceFlockReadableFlock) => T,
+  fallback: T
+): Promise<T> {
+  return await withFlockDocRead(
     repo,
-    workspaceId,
-    (flock) =>
-      ops.select(ops.read(flock, botId), maxRetained).filter((id) => ops.remove(flock, botId, id)),
-    { fallback: [], catchErrors: true }
+    workspaceId ? getWorkspaceFlockDocId(workspaceId) : null,
+    fn,
+    fallback
   );
 }
 
@@ -161,7 +262,7 @@ export function readWorkspaceBotForSessionFromFlock(
     const direct = readWorkspaceBotFromFlock(flock, botId);
     if (direct) return direct;
   }
-  const bots = listWorkspaceBots(readWorkspaceFlockRowsFromFlock(flock));
+  const bots = readWorkspaceBotsFromFlock(flock);
   return bots.length > 0 ? findWorkspaceBotBySessionId(bots, meta.id) : null;
 }
 
@@ -170,12 +271,7 @@ export async function readWorkspaceBotsFromRepo(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined
 ): Promise<WorkspaceBot[]> {
-  return await withWorkspaceFlockRead(
-    repo,
-    workspaceId,
-    (flock) => listWorkspaceBots(readWorkspaceFlockRowsFromFlock(flock)),
-    []
-  );
+  return await withWorkspaceFlockRead(repo, workspaceId, readWorkspaceBotsFromFlock, []);
 }
 
 /**
@@ -197,6 +293,379 @@ export async function readWorkspaceBotByIdStrict(
     reportIfWasmFault(error);
     return { ok: false, error };
   }
+}
+
+/** Reads every ownership-verified `WorkspaceBot` entity from the workspace Flock catalog. */
+export async function readVerifiedWorkspaceBotsFromRepo(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined
+): Promise<VerifiedWorkspaceBot[]> {
+  if (!workspaceId) return [];
+  const raw = await readWorkspaceBotsFromRepo(repo, workspaceId);
+  const verified: VerifiedWorkspaceBot[] = [];
+  for (const bot of raw) {
+    const checked = verifyWorkspaceBot(bot, workspaceId);
+    if (checked) verified.push(checked);
+  }
+  return verified;
+}
+
+/**
+ * Fail-closed single-row read + ownership verification by `botId`.
+ * Distinguishes absent rows, failed ownership verification, and repository read errors.
+ */
+export async function readVerifiedWorkspaceBotByIdStrict(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  botId: BotId
+): Promise<StrictVerifiedWorkspaceBotReadResult> {
+  const read = await readWorkspaceBotByIdStrict(repo, workspaceId, botId);
+  if (!read.ok) return { status: 'read_error', error: read.error };
+  if (!read.bot) return { status: 'not_found' };
+  const verified = workspaceId ? verifyWorkspaceBot(read.bot, workspaceId) : null;
+  if (!verified) return { status: 'unverified' };
+  return { status: 'ok', bot: verified };
+}
+
+/**
+ * Resolves and verifies the `WorkspaceBot` backing `meta`.
+ * Explicit `meta.bot.botId` pointers use single-row fail-closed lookup;
+ * legacy `botId`-less sessions fall back to scanning by `activeSessionId`.
+ */
+export async function readVerifiedWorkspaceBotForSessionStrict(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined
+): Promise<StrictSessionBotReadResult> {
+  if (!meta) return { status: 'ok', bot: null };
+  const botId = readSessionBotId(meta);
+  if (botId) {
+    const read = await readVerifiedWorkspaceBotByIdStrict(repo, workspaceId, botId);
+    switch (read.status) {
+      case 'ok':
+        return { status: 'ok', bot: read.bot };
+      case 'not_found':
+        return { status: 'missing_explicit' };
+      case 'unverified':
+        return { status: 'unverified' };
+      case 'read_error':
+        return { status: 'read_error', error: read.error };
+    }
+  }
+  if (!workspaceId || typeof repo?.openFlockDoc !== 'function') {
+    return { status: 'read_error', error: new Error('Workspace Flock repository unavailable') };
+  }
+  let rawBot: WorkspaceBot | null;
+  try {
+    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    rawBot = readWorkspaceBotForSessionFromFlock(handle.flock, meta);
+  } catch (error) {
+    reportIfWasmFault(error);
+    return { status: 'read_error', error };
+  }
+  if (!rawBot) return { status: 'ok', bot: null };
+  const verified = verifyWorkspaceBot(rawBot, workspaceId);
+  if (!verified) return { status: 'unverified' };
+  return { status: 'ok', bot: verified };
+}
+
+/** Reads an ownership-verified Bot owned by `requesterUserId`, failing closed on every check. */
+export async function readOwnedWorkspaceBotStrict(args: {
+  readonly repo: WorkspaceFlockRepoLike | null | undefined;
+  readonly workspaceId: WorkspaceId;
+  readonly botId: BotId;
+  readonly requesterUserId: string;
+  readonly kind: 'specialist';
+  readonly allowArchived?: boolean;
+}): Promise<VerifiedSpecialistBot>;
+export async function readOwnedWorkspaceBotStrict(args: {
+  readonly repo: WorkspaceFlockRepoLike | null | undefined;
+  readonly workspaceId: WorkspaceId;
+  readonly botId: BotId;
+  readonly requesterUserId: string;
+  readonly kind?: 'any';
+  readonly allowArchived?: boolean;
+}): Promise<VerifiedWorkspaceBot>;
+export async function readOwnedWorkspaceBotStrict(args: {
+  readonly repo: WorkspaceFlockRepoLike | null | undefined;
+  readonly workspaceId: WorkspaceId;
+  readonly botId: BotId;
+  readonly requesterUserId: string;
+  readonly kind?: 'any' | 'specialist';
+  readonly allowArchived?: boolean;
+}): Promise<VerifiedWorkspaceBot> {
+  const { repo, workspaceId, botId, requesterUserId, kind = 'any', allowArchived = false } = args;
+  const read = await readVerifiedWorkspaceBotByIdStrict(repo, workspaceId, botId);
+  if (read.status === 'read_error') {
+    throw new Error('Unable to read Bot from workspace catalog');
+  }
+  if (read.status !== 'ok' || !canManageWorkspaceBot(read.bot, requesterUserId)) {
+    throw new Error(
+      kind === 'specialist'
+        ? `Specialist Bot not found or not managed by you: ${botId}`
+        : `Target Bot not found or not owned by you: ${botId}`
+    );
+  }
+  if (kind === 'specialist' && !isVerifiedSpecialistBot(read.bot)) {
+    throw new Error(
+      'Only Specialist Bots can be modified, reset, or archived with lody_bot_manage'
+    );
+  }
+  if (!allowArchived && read.bot.isArchived) {
+    throw new Error(
+      kind === 'specialist'
+        ? `Specialist Bot is already archived: ${botId}`
+        : `Target Bot not found or not owned by you: ${botId}`
+    );
+  }
+  return read.bot;
+}
+
+/** Persists a verified `WorkspaceBot` row into Workspace Flock with local durability and best-effort sync. */
+export async function writeVerifiedWorkspaceBot(
+  repo: Parameters<typeof commitWorkspaceFlockChange>[0],
+  workspaceId: WorkspaceId,
+  bot: VerifiedWorkspaceBot,
+  options: { readonly sync?: boolean } = {}
+): Promise<McpCatalogWriteResult> {
+  const serialized = serializeWorkspaceBotRow(bot);
+  return await commitWorkspaceFlockChange(repo, workspaceId, options, (flock) =>
+    writeWorkspaceBotToFlock(flock, serialized)
+  );
+}
+
+export type FlockChangeBatch = {
+  readonly events?: ReadonlyArray<{ readonly key?: readonly unknown[] }>;
+};
+
+export interface FlockPrefixWatcher {
+  readonly dispose: () => void;
+}
+
+/** Opens `docId`, coalesces `keyPrefix` changes on a microtask, and disposes idempotently. */
+export async function watchFlockKeyPrefix(options: {
+  readonly repo: WorkspaceFlockRepoLike | null | undefined;
+  readonly docId: string;
+  readonly keyPrefix: 'bot' | 'request';
+  readonly isDisposed: () => boolean;
+  readonly onChange: () => void;
+  /** Join the Flock doc's live sync room and rejoin on recoverable room errors (never on `detached`). */
+  readonly joinRoom?: boolean;
+  readonly onSynced?: () => void;
+  readonly logger?: Logger;
+}): Promise<FlockPrefixWatcher> {
+  if (typeof options.repo?.openFlockDoc !== 'function') return { dispose: () => {} };
+  const handle = await options.repo.openFlockDoc(options.docId);
+  if (options.isDisposed()) return { dispose: () => {} };
+
+  const subscribe = (
+    handle.flock as ReadableFlockDoc & {
+      readonly subscribe?: (listener: (batch?: FlockChangeBatch) => void) => () => void;
+    }
+  ).subscribe;
+  let disposed = false;
+  let changeScheduled = false;
+  let syncedScheduled = false;
+  const scheduleChange = () => {
+    if (disposed || options.isDisposed() || changeScheduled) return;
+    changeScheduled = true;
+    queueMicrotask(() => {
+      changeScheduled = false;
+      if (!disposed && !options.isDisposed()) options.onChange();
+    });
+  };
+  const scheduleSynced = () => {
+    const callback = options.onSynced;
+    if (!callback) {
+      scheduleChange();
+      return;
+    }
+    if (disposed || options.isDisposed() || syncedScheduled) return;
+    syncedScheduled = true;
+    queueMicrotask(() => {
+      syncedScheduled = false;
+      if (!disposed && !options.isDisposed()) callback();
+    });
+  };
+
+  const rawUnsub =
+    typeof subscribe === 'function'
+      ? subscribe.call(handle.flock, (batch) => {
+          if (disposed || options.isDisposed()) return;
+          const events = batch?.events;
+          if (
+            Array.isArray(events) &&
+            events.length > 0 &&
+            events.every((e) => Array.isArray(e?.key) && e.key[0] !== options.keyPrefix)
+          ) {
+            return;
+          }
+          scheduleChange();
+        })
+      : null;
+
+  let roomSub: RepoRoomSubscription | null = null;
+  let unsubRoomStatus: (() => void) | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryAttempt = 0;
+  let joinInFlight = false;
+
+  const releaseRoom = (target: RepoRoomSubscription | null) => {
+    if (!target || roomSub !== target) return;
+    const stopStatus = unsubRoomStatus;
+    unsubRoomStatus = null;
+    roomSub = null;
+    if (stopStatus) {
+      try {
+        stopStatus();
+      } catch (error) {
+        reportIfWasmFault(error);
+      }
+    }
+    try {
+      target.unsubscribe();
+    } catch (error) {
+      reportIfWasmFault(error);
+    }
+  };
+
+  const scheduleRejoin = () => {
+    if (disposed || options.isDisposed() || retryTimer) return;
+    const delayMs = computeLoroReconnectDelayMs(retryAttempt);
+    retryAttempt += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (disposed || options.isDisposed()) return;
+      void joinLiveRoom();
+    }, delayMs);
+    retryTimer.unref?.();
+  };
+
+  const failRoom = (target: RepoRoomSubscription, reason: string) => {
+    if (disposed || options.isDisposed() || roomSub !== target) return;
+    options.logger?.debug(
+      `[bot-flock] Room ${options.docId} ${reason}; scheduling rejoin (attempt=${retryAttempt + 1})`
+    );
+    releaseRoom(target);
+    scheduleRejoin();
+  };
+
+  const joinLiveRoom = async (): Promise<void> => {
+    if (
+      disposed ||
+      options.isDisposed() ||
+      roomSub ||
+      joinInFlight ||
+      typeof handle.joinRoom !== 'function'
+    ) {
+      return;
+    }
+    joinInFlight = true;
+    try {
+      const sub = await handle.joinRoom();
+      if (disposed || options.isDisposed()) {
+        try {
+          sub.unsubscribe();
+        } catch (error) {
+          reportIfWasmFault(error);
+        }
+        return;
+      }
+      roomSub = sub;
+      if (typeof sub.subscription === 'function') {
+        const binding = streamsRoomBinding(sub);
+        unsubRoomStatus = binding.onStatusChange((status) => {
+          if (!isRecoverableStreamsRoomStatus(status)) return;
+          failRoom(sub, `became ${status}`);
+        });
+        if (isRecoverableStreamsRoomStatus(binding.status)) {
+          failRoom(sub, `joined as ${binding.status}`);
+          return;
+        }
+        void binding.firstSyncedWithRemote.then(
+          () => {
+            if (disposed || options.isDisposed() || roomSub !== sub) return;
+            retryAttempt = 0;
+            scheduleSynced();
+          },
+          (error: unknown) => {
+            reportIfWasmFault(error);
+            failRoom(sub, `initial sync failed: ${formatErrorMessage(error)}`);
+          }
+        );
+      } else if (sub.firstSyncedWithRemote) {
+        void sub.firstSyncedWithRemote.then(
+          () => {
+            if (disposed || options.isDisposed() || roomSub !== sub) return;
+            retryAttempt = 0;
+            scheduleSynced();
+          },
+          (error: unknown) => {
+            reportIfWasmFault(error);
+            failRoom(sub, `initial sync failed: ${formatErrorMessage(error)}`);
+          }
+        );
+      }
+    } catch (error) {
+      reportIfWasmFault(error);
+      if (!disposed && !options.isDisposed()) {
+        options.logger?.debug(
+          `[bot-flock] Failed joining room ${options.docId}: ${formatErrorMessage(error)}`
+        );
+        scheduleRejoin();
+      }
+    } finally {
+      joinInFlight = false;
+    }
+  };
+
+  if (options.joinRoom) {
+    await joinLiveRoom();
+  }
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    changeScheduled = false;
+    syncedScheduled = false;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    releaseRoom(roomSub);
+    if (typeof rawUnsub === 'function') {
+      try {
+        rawUnsub();
+      } catch (error) {
+        reportIfWasmFault(error);
+      }
+    }
+  };
+  if (options.isDisposed()) dispose();
+  return { dispose };
+}
+
+export type BotHostStatus =
+  | { readonly kind: 'hosted'; readonly bot: VerifiedWorkspaceBot | null }
+  | { readonly kind: 'moved'; readonly bot: VerifiedWorkspaceBot }
+  | { readonly kind: 'unavailable'; readonly transient: boolean };
+
+/** Authoritative, fail-closed host check for a `WorkspaceBot` on `machineId`. */
+export async function resolveBotHostStatus(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  machineId: MachineId,
+  botId: BotId | null | undefined
+): Promise<BotHostStatus> {
+  if (!botId) return { kind: 'hosted', bot: null };
+  const read = await readVerifiedWorkspaceBotByIdStrict(repo, workspaceId, botId);
+  if (read.status === 'read_error') return { kind: 'unavailable', transient: true };
+  if (read.status !== 'ok' || read.bot.isArchived) {
+    return { kind: 'unavailable', transient: false };
+  }
+  return read.bot.machineId === machineId
+    ? { kind: 'hosted', bot: read.bot }
+    : { kind: 'moved', bot: read.bot };
 }
 
 /** Reads a single `WorkspaceBot` entity by `botId` from Workspace Flock. */
@@ -237,17 +706,17 @@ export async function resolveSessionBotIdFromRepo(
   return bot?.id ?? null;
 }
 
-/** Reads all `BotWorkItemDoc` entries owned by `botId` from Workspace Flock. */
+/** Reads all `BotWorkItemDoc` entries owned by `botId` from its lazy per-Bot state Flock (`{workspaceId}:bot:{botKey}`). */
 export async function readBotWorkItemsFromRepo(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
   botId: BotId | null | undefined
 ): Promise<Record<string, BotWorkItemDoc>> {
-  if (!botId) return {};
-  return await withWorkspaceFlockRead(
+  if (!workspaceId || !botId) return {};
+  return await withFlockDocRead(
     repo,
-    workspaceId,
-    (flock) => readWorkspaceBotWorkItemsFromFlock(flock, botId),
+    getBotStateFlockDocId(workspaceId, botId),
+    readBotWorkItemsFromBotFlock,
     {}
   );
 }
@@ -255,55 +724,84 @@ export async function readBotWorkItemsFromRepo(
 /**
  * Reads the effective WorkItem map for a Bot session.
  *
- * For a teammate chatting in their own per-member session of a shared
- * Specialist Bot, returns ONLY their session-local `SessionDoc.workItems` so
- * the owner's private WorkItems never leak. For the Bot's owner, returns
- * strictly Workspace Flock WorkItems (`['botWorkItem', botId, workItemId]`).
- * Falls back to `sessionWorkItems` only when no `botId` can be resolved
- * (legacy `botId`-less sessions/harnesses).
+ * Returns the Bot's shared per-Bot state Flock WorkItems
+ * (`{workspaceId}:bot:{botKey}`) for the Bot's active thread (including shared
+ * Team Bot threads used by all workspace members) and owner-owned contexts.
+ * Falls back to `sessionWorkItems` only when no `botId` can be resolved or for
+ * legacy non-active non-owner sessions.
  */
 export async function readMergedBotWorkItems(args: {
   repo: WorkspaceFlockRepoLike | null | undefined;
   workspaceId: WorkspaceId | null | undefined;
   meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined;
+  /** Optional pre-resolved Bot row to avoid re-opening Workspace Flock. */
+  bot?: WorkspaceBot | null;
   sessionWorkItems?: unknown;
 }): Promise<Record<string, BotWorkItemDoc>> {
   const readSessionItems = () => normalizeBotWorkItemsMap(args.sessionWorkItems);
   if (!args.meta) return readSessionItems();
-  const explicitBotId = readSessionBotId(args.meta);
-  return await withWorkspaceFlockRead(
-    args.repo,
-    args.workspaceId,
-    (flock) => {
-      const bot = readWorkspaceBotForSessionFromFlock(flock, args.meta);
-      const isSharedMemberSession = Boolean(
-        bot && args.meta?.userId && bot.ownerUserId !== args.meta.userId
-      );
-      if (isSharedMemberSession) return readSessionItems();
-      const botId = bot?.id ?? explicitBotId;
-      return botId ? readWorkspaceBotWorkItemsFromFlock(flock, botId) : readSessionItems();
-    },
-    explicitBotId ? {} : readSessionItems()
-  );
+  const bot =
+    args.bot !== undefined
+      ? args.bot
+      : await readWorkspaceBotForSession(args.repo, args.workspaceId, args.meta);
+  const botId = resolveBotWorkItemsFlockBotId(bot, args.meta);
+  if (!botId) return readSessionItems();
+  return await readBotWorkItemsFromRepo(args.repo, args.workspaceId, botId);
 }
 
-/** Reads the effective WorkItem map for a session from alive metadata and Workspace Flock. */
+export interface BotCoordinatorWorkContext {
+  readonly bot: VerifiedWorkspaceBot | null;
+  readonly botId: BotId | null;
+  readonly workItems: Record<string, BotWorkItemDoc>;
+  readonly childScope: BotChildSessionScope | null;
+}
+
+/**
+ * Single-pass coordinator work context reader for Watchdog, `<project_facts_delta>`,
+ * and `bot.workItems` watches: resolves the verified `WorkspaceBot` once, derives
+ * its authoritative `BotChildSessionScope` (failing closed to `owner_only` when
+ * the Bot row is missing, unverified, or unreadable), and reads the matching
+ * WorkItems store.
+ */
+export async function readBotCoordinatorWorkContext(
+  manager: Pick<LoroDocumentManager, 'repo' | 'getOrCreateSessionDoc'>,
+  workspaceId: WorkspaceId,
+  coordinatorMeta: SessionMeta
+): Promise<BotCoordinatorWorkContext> {
+  const botRead = await readVerifiedWorkspaceBotForSessionStrict(
+    manager.repo,
+    workspaceId,
+    coordinatorMeta
+  );
+  const bot = botRead.status === 'ok' ? botRead.bot : null;
+  const botId = resolveBotWorkItemsFlockBotId(bot, coordinatorMeta);
+  const workItems = botId
+    ? await readBotWorkItemsFromRepo(manager.repo, workspaceId, botId)
+    : normalizeBotWorkItemsMap(
+        (await (await manager.getOrCreateSessionDoc(coordinatorMeta.id)).getDocState())?.workItems
+      );
+  return {
+    bot,
+    botId: bot?.id ?? readSessionBotId(coordinatorMeta),
+    workItems,
+    childScope: resolveBotChildSessionScope(bot, coordinatorMeta),
+  };
+}
+
+/** Reads the effective WorkItem map for a session from alive metadata and per-Bot state Flock. */
 export async function readBotWorkItemsForSession(
   manager: Pick<LoroDocumentManager, 'repo' | 'getOrCreateSessionDoc'>,
   workspaceId: WorkspaceId,
   sessionId: SessionId
 ): Promise<Record<string, BotWorkItemDoc>> {
-  const [meta, doc] = await Promise.all([
-    getAliveDocMeta<SessionMeta>(manager, getSessionRoomId(sessionId)).catch(() => undefined),
-    manager.getOrCreateSessionDoc(sessionId),
-  ]);
-  const state = await doc.getDocState();
-  return await readMergedBotWorkItems({
-    repo: manager.repo,
-    workspaceId,
-    meta,
-    sessionWorkItems: state?.workItems,
-  });
+  const meta = await getAliveDocMeta<SessionMeta>(manager, getSessionRoomId(sessionId)).catch(
+    () => undefined
+  );
+  if (meta) {
+    return (await readBotCoordinatorWorkContext(manager, workspaceId, meta)).workItems;
+  }
+  const doc = await manager.getOrCreateSessionDoc(sessionId);
+  return normalizeBotWorkItemsMap((await doc.getDocState())?.workItems);
 }
 
 /**
@@ -339,32 +837,20 @@ export async function assertBotSessionExecutionAccess(
   agent?: Partial<Pick<SessionMeta, 'cliType' | 'agentType'>>
 ): Promise<VerifiedWorkspaceBot | null> {
   if (!meta || !isBotSession(meta)) return null;
-  const botId = readSessionBotId(meta);
+  const botRead = await readVerifiedWorkspaceBotForSessionStrict(repo, workspaceId, meta);
   let verifiedBot: VerifiedWorkspaceBot | null;
-  if (botId) {
-    const read = await readWorkspaceBotByIdStrict(repo, workspaceId, botId);
-    if (!read.ok) {
+  switch (botRead.status) {
+    case 'ok':
+      verifiedBot = botRead.bot;
+      break;
+    case 'read_error':
       throw new Error(
         '[BOT_ACCESS_REVOKED] Unable to verify Bot access from the workspace catalog.'
       );
-    }
-    if (!read.bot) {
+    case 'missing_explicit':
       throw new Error('[BOT_ACCESS_REVOKED] This Bot is no longer present in the workspace.');
-    }
-    verifiedBot = workspaceId ? verifyWorkspaceBot(read.bot, workspaceId) : null;
-    if (!verifiedBot) {
+    case 'unverified':
       throw new Error('[BOT_ACCESS_REVOKED] Bot ownership verification failed.');
-    }
-  } else {
-    const rawBot = await readWorkspaceBotForSession(repo, workspaceId, meta);
-    if (rawBot) {
-      verifiedBot = workspaceId ? verifyWorkspaceBot(rawBot, workspaceId) : null;
-      if (!verifiedBot) {
-        throw new Error('[BOT_ACCESS_REVOKED] Bot ownership verification failed.');
-      }
-    } else {
-      verifiedBot = null;
-    }
   }
   const verdict = canAccessBotSessionForUser(verifiedBot, meta, requesterUserId);
   if (!verdict.allowed) {
@@ -389,7 +875,11 @@ export async function assertBotSessionExecutionAccess(
   return verifiedBot;
 }
 
-/** Atomically upserts one Bot-owned WorkItem in Workspace Flock (`['botWorkItem', botId, workItemId]`). */
+/**
+ * Atomically upserts one Bot-owned WorkItem in its lazy per-Bot state Flock
+ * (`{workspaceId}:bot:{botKey}`) and enforces bounded retention for settled
+ * chat/channel WorkItems.
+ */
 export async function upsertBotWorkItemInRepo(
   repo: WorkspaceFlockWritableRepoLike | null | undefined,
   workspaceId: WorkspaceId,
@@ -397,18 +887,26 @@ export async function upsertBotWorkItemInRepo(
   workItemId: string,
   updater: (existing: BotWorkItemDoc | undefined) => BotWorkItemDoc
 ): Promise<BotWorkItemDoc> {
-  return await withWorkspaceFlockWrite(repo, workspaceId, (flock) => {
-    const current = readWorkspaceBotWorkItemsFromFlock(flock, botId);
+  return await withFlockDocWrite(repo, getBotStateFlockDocId(workspaceId, botId), (flock) => {
+    const current = readBotWorkItemsFromBotFlock(flock);
     const next = updater(current[workItemId]);
-    writeWorkspaceBotWorkItemToFlock(flock, botId, next);
+    writeBotWorkItemToBotFlock(flock, next);
+    const prunable = selectPrunableGeneralWorkItemIds(
+      { ...current, [next.id]: next },
+      BOT_GENERAL_WORK_ITEMS_RETENTION_LIMIT
+    );
+    for (const staleId of prunable) {
+      if (staleId !== next.id) {
+        deleteBotWorkItemFromBotFlock(flock, staleId);
+      }
+    }
     return next;
   });
 }
 
 /**
  * Prunes the oldest settled (`done`, accepted, or archived) `origin === 'trigger'`
- * WorkItems for `botId` in Workspace Flock beyond `maxRetained` so recurring
- * connectors never bloat the shared workspace catalog.
+ * WorkItems for `botId` in its per-Bot state Flock beyond `maxRetained`.
  */
 export async function pruneCompletedTriggerWorkItemsInRepo(
   repo: WorkspaceFlockWritableRepoLike | null | undefined,
@@ -416,139 +914,95 @@ export async function pruneCompletedTriggerWorkItemsInRepo(
   botId: BotId,
   maxRetained: number = BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT
 ): Promise<string[]> {
-  return await pruneWorkspaceFlockEntries(repo, workspaceId, botId, maxRetained, {
-    read: readWorkspaceBotWorkItemsFromFlock,
-    select: selectPrunableTriggerWorkItemIds,
-    remove: deleteWorkspaceBotWorkItemFromFlock,
-  });
-}
-
-/** Projects one Bot-owned trigger into Workspace Flock (`['botTrigger', botId, triggerId]`). */
-export function writeBotTriggerInRepo(
-  repo: WorkspaceFlockWritableRepoLike | null | undefined,
-  workspaceId: WorkspaceId,
-  botId: BotId,
-  trigger: BotTriggerDoc
-): Promise<boolean> {
-  return withWorkspaceFlockWrite(
+  return await withFlockDocWrite(
     repo,
-    workspaceId,
-    (flock) => writeWorkspaceBotTriggerToFlock(flock, botId, trigger),
-    { fallback: false }
+    getBotStateFlockDocId(workspaceId, botId),
+    (flock) =>
+      selectPrunableTriggerWorkItemIds(readBotWorkItemsFromBotFlock(flock), maxRetained).filter(
+        (id) => deleteBotWorkItemFromBotFlock(flock, id)
+      ),
+    { fallback: [], catchErrors: true, shouldSync: (pruned) => pruned.length > 0 }
   );
 }
 
-/** Removes one Bot-owned trigger projection from Workspace Flock. */
-export function deleteBotTriggerInRepo(
-  repo: WorkspaceFlockWritableRepoLike | null | undefined,
-  workspaceId: WorkspaceId,
-  botId: BotId,
-  triggerId: string
-): Promise<boolean> {
-  return withWorkspaceFlockWrite(
-    repo,
-    workspaceId,
-    (flock) => deleteWorkspaceBotTriggerFromFlock(flock, botId, triggerId),
-    { fallback: false, catchErrors: true }
-  );
-}
-
-/** Projects one non-sensitive Bot connection summary into Workspace Flock (`['botConnection', botId, connectionId]`). */
-export function writeBotConnectionInRepo(
-  repo: WorkspaceFlockWritableRepoLike | null | undefined,
-  workspaceId: WorkspaceId,
-  botId: BotId,
-  connection: BotConnectionDoc
-): Promise<boolean> {
-  return withWorkspaceFlockWrite(
-    repo,
-    workspaceId,
-    (flock) => writeWorkspaceBotConnectionToFlock(flock, botId, connection),
-    { fallback: false }
-  );
-}
-
-/** Removes one Bot connection projection from Workspace Flock. */
-export function deleteBotConnectionInRepo(
-  repo: WorkspaceFlockWritableRepoLike | null | undefined,
-  workspaceId: WorkspaceId,
-  botId: BotId,
-  connectionId: string
-): Promise<boolean> {
-  return withWorkspaceFlockWrite(
-    repo,
-    workspaceId,
-    (flock) => deleteWorkspaceBotConnectionFromFlock(flock, botId, connectionId),
-    { fallback: false, catchErrors: true }
-  );
-}
-
-/** Reads all collaboration requests across every Bot from Workspace Flock (`['botRequest', ...]`). */
+/** Reads all collaboration requests across every Bot from `{workspaceId}:br`. */
 export async function readAllBotCollabRequestsFromRepo(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined
 ): Promise<BotCollabRequestDoc[]> {
-  return await withWorkspaceFlockRead(repo, workspaceId, readAllWorkspaceBotRequestsFromFlock, []);
+  return await withFlockDocRead(
+    repo,
+    workspaceId ? getBotRequestsFlockDocId(workspaceId) : null,
+    readAllBotRequestsFromFlock,
+    []
+  );
 }
 
-/** Reads all collaboration requests targeting `botId` from Workspace Flock (`['botRequest', botId, requestId]`). */
+/** Reads all collaboration requests targeting `botId` from `{workspaceId}:br`. */
 export async function readBotCollabRequestsFromRepo(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
   botId: BotId | null | undefined
 ): Promise<Record<string, BotCollabRequestDoc>> {
-  if (!botId) return {};
-  return await withWorkspaceFlockRead(
+  if (!workspaceId || !botId) return {};
+  return await withFlockDocRead(
     repo,
-    workspaceId,
-    (flock) => readWorkspaceBotRequestsFromFlock(flock, botId),
+    getBotRequestsFlockDocId(workspaceId),
+    (flock) => readBotRequestsForBotFromFlock(flock, botId),
     {}
   );
 }
 
-/** Reads a single collaboration request by `(botId, requestId)` from Workspace Flock. */
+/** Reads a single collaboration request by `(botId, requestId)` from `{workspaceId}:br`. */
 export async function readBotCollabRequestByIdFromRepo(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
   botId: BotId | null | undefined,
   requestId: string | null | undefined
 ): Promise<BotCollabRequestDoc | null> {
-  if (!botId || !requestId) return null;
-  return await withWorkspaceFlockRead(
+  if (!workspaceId || !botId || !requestId) return null;
+  return await withFlockDocRead(
     repo,
-    workspaceId,
-    (flock) => readWorkspaceBotRequestFromFlock(flock, botId, requestId) ?? null,
+    getBotRequestsFlockDocId(workspaceId),
+    (flock) => readBotRequestFromFlock(flock, botId, requestId) ?? null,
     null
   );
 }
 
-/** Writes one collaboration request row into Workspace Flock (`['botRequest', botId, requestId]`). */
+/** Writes one collaboration request row into `{workspaceId}:br`. */
 export function writeBotCollabRequestInRepo(
   repo: WorkspaceFlockWritableRepoLike | null | undefined,
   workspaceId: WorkspaceId,
-  botId: BotId,
+  _botId: BotId,
   request: BotCollabRequestDoc
 ): Promise<boolean> {
-  return withWorkspaceFlockWrite(
+  return withFlockDocWrite(
     repo,
-    workspaceId,
-    (flock) => writeWorkspaceBotRequestToFlock(flock, botId, request),
-    { fallback: false }
+    getBotRequestsFlockDocId(workspaceId),
+    (flock) => writeBotRequestToFlock(flock, request),
+    { fallback: false, shouldSync: (changed) => changed }
   );
 }
 
-/** Prunes oldest settled collaboration requests for `botId` beyond `maxRetained`. */
+/** Prunes oldest or expired settled collaboration requests for `botId` in `{workspaceId}:br`. */
 export async function pruneSettledCollabRequestsInRepo(
   repo: WorkspaceFlockWritableRepoLike | null | undefined,
   workspaceId: WorkspaceId,
   botId: BotId,
-  maxRetained: number = BOT_COLLAB_REQUEST_RETENTION_LIMIT
+  maxRetained: number = BOT_COLLAB_REQUEST_RETENTION_LIMIT,
+  now?: number
 ): Promise<string[]> {
-  return await pruneWorkspaceFlockEntries(repo, workspaceId, botId, maxRetained, {
-    read: readWorkspaceBotRequestsFromFlock,
-    select: selectPrunableCollabRequestIds,
-    remove: deleteWorkspaceBotRequestFromFlock,
-  });
+  return await withFlockDocWrite(
+    repo,
+    getBotRequestsFlockDocId(workspaceId),
+    (flock) =>
+      selectPrunableCollabRequestIds(
+        readBotRequestsForBotFromFlock(flock, botId),
+        maxRetained,
+        now
+      ).filter((id) => deleteBotRequestFromFlock(flock, botId, id)),
+    { fallback: [], catchErrors: true, shouldSync: (pruned) => pruned.length > 0 }
+  );
 }
 
 /** Resolves the effective memory binding for a session turn, scoping Lody Memory to Bots only. */
@@ -583,6 +1037,7 @@ export async function resolveBotSessionBootstrap(
   meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined,
   options?: {
     readonly readMemoryBootstrap?: MemoryBootstrapReader;
+    readonly listConnectedChannels?: BotConnectedChannelsReader;
     readonly requesterUserId?: string;
     readonly explicitMemory?: MemoryBinding;
   }
@@ -594,44 +1049,16 @@ export async function resolveBotSessionBootstrap(
   if (botKind === 'unsupported') {
     resolveBotSystemPrompt('unsupported', null);
   }
-  const botId = readSessionBotId(meta);
   const contextKind = readSessionBotContextKind(meta);
   const isCollabRequest = contextKind === 'collab_request';
   const includeChannels = !isCollabRequest && contextKind !== 'channel';
-  const { bot, botConnections } = await withWorkspaceFlockRead<{
-    bot: VerifiedWorkspaceBot | null;
-    botConnections: Record<string, BotConnectionDoc>;
-  }>(
-    repo,
-    workspaceId,
-    (flock) => {
-      const candidate = botId
-        ? (readWorkspaceBotFromFlock(flock, botId) ?? null)
-        : readWorkspaceBotForSessionFromFlock(flock, meta);
-      const verified = candidate && workspaceId ? verifyWorkspaceBot(candidate, workspaceId) : null;
-      let connections: Record<string, BotConnectionDoc> = {};
-      if (verified && includeChannels) {
-        try {
-          connections = readWorkspaceBotConnectionsFromFlock(flock, verified.id);
-        } catch (error) {
-          reportIfWasmFault(error);
-        }
-      }
-      return { bot: verified, botConnections: connections };
-    },
-    { bot: null, botConnections: {} }
-  );
+  const botRead = await readVerifiedWorkspaceBotForSessionStrict(repo, workspaceId, meta);
+  const bot = botRead.status === 'ok' ? botRead.bot : null;
   const profile = bot ? toBotProfile(bot) : null;
-  const connectedChannels = [
-    ...new Set(
-      Object.values(botConnections).flatMap((conn) => {
-        if (!conn.enabled) return [];
-        const manifest = CONNECTOR_PLUGIN_CATALOG.find((item) => item.id === conn.pluginId);
-        if (manifest && !manifest.capabilities.includes('channel')) return [];
-        return [manifest?.defaultTitle || conn.pluginId];
-      })
-    ),
-  ];
+  const connectedChannels =
+    bot && includeChannels && options?.listConnectedChannels
+      ? [...new Set(options.listConnectedChannels(bot.id))]
+      : [];
   const defaultMemory = isCollabRequest
     ? isLodyMemoryBinding(bot?.memory)
       ? bot.memory
@@ -643,29 +1070,25 @@ export async function resolveBotSessionBootstrap(
     explicitMemory: options?.explicitMemory,
     defaultMemory,
   });
-  const effectiveRequester = options?.requesterUserId?.trim() || meta?.userId?.trim() || '';
+  const effectiveRequester = isCollabRequest
+    ? bot?.ownerUserId
+    : (options?.requesterUserId ?? meta?.userId);
   let memoryBootstrap: MemoryPromptBootstrap | null = null;
   if (options?.readMemoryBootstrap && isLodyMemoryBinding(effectiveMemory) && effectiveRequester) {
     try {
       memoryBootstrap = await options.readMemoryBootstrap(effectiveMemory, effectiveRequester);
-    } catch (error) {
-      reportIfWasmFault(error);
+    } catch {
       memoryBootstrap = null;
     }
   }
   return {
-    systemPrompt: resolveBotSystemPrompt('v1', profile, {
+    systemPrompt: resolveBotSystemPrompt(botKind, profile, {
+      memoryBootstrap,
       contextKind,
       ...(connectedChannels.length > 0 ? { connectedChannels } : {}),
-      memoryBootstrap,
-      hasMountedMemory: memoryBootstrap !== null,
     }),
-    exposeBotTools: resolveBotToolsExposureForSession(meta, bot, meta?.userId),
-    defaultMcpServerIds: isCollabRequest
-      ? []
-      : profile?.mcpServerIds
-        ? [...profile.mcpServerIds]
-        : [],
+    exposeBotTools: resolveBotToolsExposureForSession(meta, bot, options?.requesterUserId),
+    defaultMcpServerIds: isCollabRequest ? [] : (bot?.mcpServerIds ?? []),
     defaultMemory,
     bot,
     profile,

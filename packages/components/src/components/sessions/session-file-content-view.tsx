@@ -69,11 +69,7 @@ import {
   resolveSessionLocalProjectRootPath,
 } from '@/lib/session-local-file-source';
 import { useSessionFileActions } from '@/hooks/use-session-file-actions';
-import {
-  LocalHtmlPreviewConsentDialog,
-  LocalHtmlPreviewFrame,
-  useLocalHtmlPreview,
-} from './local-html-preview';
+import { LocalHtmlPreviewFrame, useLocalHtmlPreview } from './local-html-preview';
 import { chooseSessionFileSurfaceSource } from '@/lib/session-file-source-selection';
 import { resolveEffectiveCodeCollabWorkspaceId } from '@/lib/code-collab-workspace-id';
 import {
@@ -264,8 +260,8 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   toolbarActions: {
@@ -372,7 +368,7 @@ const styles = stylex.create({
     borderTopColor: 'hsl(var(--border) / 0.5)',
     backgroundColor: 'hsl(var(--background))',
     paddingInline: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: text.captionLeading,
     color: 'hsl(var(--muted-foreground))',
   },
@@ -423,7 +419,7 @@ const styles = stylex.create({
     backgroundColor: 'rgb(245 158 11 / 0.1)',
     paddingBlock: '4px',
     paddingInline: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: {
       default: '#92400e',
       ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
@@ -1499,8 +1495,8 @@ function SessionFileContentViewImpl({
   const supportsHtmlPreview =
     htmlScriptSupport === 'automatic' || (htmlScriptSupport === 'opt-in' && htmlScriptsOptedIn);
   // Desktop + file on this machine: serve the real file from its own isolated
-  // origin so relative assets load, after a per-entry consent that decides
-  // JavaScript. Everything else keeps the inline srcdoc preview below.
+  // origin with scripts enabled so relative assets load directly. Everything
+  // else keeps the inline srcdoc preview below.
   const [localHtmlUnavailablePath, setLocalHtmlUnavailablePath] = useState<string | null>(null);
   const localHtmlHostPath =
     localHtmlUnavailablePath !== normalizedPath && sessionFileActions.localHost
@@ -1514,7 +1510,6 @@ function SessionFileContentViewImpl({
       data.snapshot.kind === 'paged-text');
   const showHtmlRendered =
     !fileEditor && isActiveSurface && canPreviewHtml && htmlRenderMode === 'rendered';
-  const handleLocalHtmlCancel = useCallback(() => setHtmlRenderMode('code'), []);
   const handleLocalHtmlUnavailable = useCallback(
     () => setLocalHtmlUnavailablePath(normalizedPath),
     [normalizedPath]
@@ -1523,7 +1518,6 @@ function SessionFileContentViewImpl({
     active: showHtmlRendered,
     machineId: session.machineId,
     hostPath: localHtmlHostPath,
-    onCancel: handleLocalHtmlCancel,
     onUnavailable: handleLocalHtmlUnavailable,
   });
   const useLocalHtml = localHtmlPreview.enabled;
@@ -2419,8 +2413,7 @@ function SessionFileContentViewImpl({
                 showLabel={
                   !fileEditor &&
                   canPreviewHtml &&
-                  !localHtmlHostPath &&
-                  htmlScriptSupport === 'automatic'
+                  (localHtmlHostPath !== null || htmlScriptSupport === 'automatic')
                     ? t('sessions.fileViewer.htmlPreview.show', 'Preview HTML (runs scripts)')
                     : t('sessions.fileViewer.preview.show', 'Preview')
                 }
@@ -2656,15 +2649,6 @@ function SessionFileContentViewImpl({
               : false
           }
           t={t}
-        />
-      ) : null}
-      {useLocalHtml && localHtmlPreview.state.status === 'confirming' ? (
-        <LocalHtmlPreviewConsentDialog
-          key={localHtmlHostPath}
-          open
-          fileName={normalizedPath.split('/').pop() ?? normalizedPath}
-          onConfirm={localHtmlPreview.confirm}
-          onCancel={localHtmlPreview.cancel}
         />
       ) : null}
     </div>

@@ -2139,3 +2139,49 @@ it('lists unread completed operations and auto-acknowledges unclaimed results wi
   expect(reopened.inbox.unreadCompleted(f.input)).toEqual({ members: [], total: 0 });
   expect(reopened.get('A' as SessionId, 'op-direct').state).toBe('finished');
 });
+
+it('clears active_input on withdraw and self-heals stranded prepared claims across restart', () => {
+  const f = fixture();
+  const target = { sessionId: 'B' as SessionId, userTurnId: 'b-withdraw' };
+  f.add('op-withdraw', 0, [
+    { status: 'succeeded', target, assistantTurnId: 'assistant:b-withdraw' },
+  ]);
+
+  // Accept & claim a prepared batch on user-1, start & withdraw execution-1, then call abandonInput(unlessActive=true).
+  expect(f.sql.accept(f.input)).toBe(true);
+  const batch1 = f.sql.prepare(f.input, 'owner')!;
+  expect(batch1).toBeTruthy();
+  expect(f.sql.begin(f.input, 'execution-1')).toBe(true);
+  expect(f.sql.withdraw(f.input, 'execution-1')).toBe(true);
+
+  // Because execution was withdrawn, abandonInput(..., true) must cancel the input and release claim!
+  f.sql.abandonInput(f.input.workspaceId, f.input.sessionId, f.input.inputId, true);
+  expect(f.sql.unreadCompleted(f.input).members.map((m) => m.operationId)).toEqual(['op-withdraw']);
+
+  // Also verify cross-restart self-healing of legacy stranded active_input / orphan prepared batch.
+  const input2: InboxInput = { ...f.input, inputId: 'user-2' };
+  expect(f.sql.accept(input2)).toBe(true);
+  const batch2 = f.sql.prepare(input2, 'owner')!;
+  expect(batch2).toBeTruthy();
+  const db = new Database(f.filename);
+  try {
+    db.prepare(
+      `UPDATE inbox_inputs SET canceled=1 WHERE workspace_id=? AND session_id=? AND input_id=?`
+    ).run(input2.workspaceId, input2.sessionId, input2.inputId);
+    db.prepare(
+      `UPDATE inbox_sessions SET active_execution=NULL, active_input=? WHERE workspace_id=? AND session_id=?`
+    ).run(input2.inputId, input2.workspaceId, input2.sessionId);
+  } finally {
+    db.close();
+  }
+
+  const reopened = new LodyOperationStore(f.filename);
+  stores.push(reopened);
+  reopened.inbox.activate(input2.workspaceId, 'owner-2');
+
+  const input3: InboxInput = { ...f.input, inputId: 'user-3' };
+  expect(reopened.inbox.accept(input3)).toBe(true);
+  const reclaimed = reopened.inbox.prepare(input3, 'owner-2');
+  expect(reclaimed).toBeTruthy();
+  expect(reopened.inbox.members(reclaimed!).map((m) => m.operationId)).toEqual(['op-withdraw']);
+});

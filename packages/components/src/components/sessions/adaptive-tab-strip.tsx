@@ -304,6 +304,12 @@ function captureStripGeometry(
 const AdaptiveTabStripContext = createContext<AdaptiveTabStripContextValue | null>(null);
 
 export type AdaptiveTabStripProps = Omit<ComponentPropsWithoutRef<'div'>, 'children'> & {
+  /**
+   * Identity of the owning scope (e.g. root session id). Changing `scopeKey`
+   * remounts the strip so captured widths, rapid-close freeze state, and tab
+   * DOM nodes never carry across unrelated scopes.
+   */
+  scopeKey: string;
   itemIds: readonly string[];
   activeItemId: string | null;
   children: ReactNode;
@@ -316,7 +322,11 @@ export type AdaptiveTabStripProps = Omit<ComponentPropsWithoutRef<'div'>, 'child
   activeMinWidth?: number;
 };
 
-export function AdaptiveTabStrip({
+export function AdaptiveTabStrip({ scopeKey, ...props }: AdaptiveTabStripProps) {
+  return <AdaptiveTabStripBody key={scopeKey} {...props} />;
+}
+
+function AdaptiveTabStripBody({
   itemIds,
   activeItemId,
   children,
@@ -330,7 +340,7 @@ export function AdaptiveTabStrip({
   className,
   style,
   ...props
-}: AdaptiveTabStripProps) {
+}: Omit<AdaptiveTabStripProps, 'scopeKey'>) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const stripRef = useRef<HTMLDivElement>(null);
   const armedAtRef = useRef<number | null>(null);

@@ -5,22 +5,30 @@ use crate::loro_cancel::{
 };
 use crate::loro_local_project_delete::process_delete_local_project_commands;
 use crate::loro_session_lifecycle::{
-    clear_archive_tombstone, dp_discard_legacy_flock_commands, dp_list_machine_sessions_checked,
-    dp_read_session_meta_entry, dp_scan_machine_session_lifecycle, evict_archived_idle_slot,
-    evict_slot_and_take_rescan, wait_for_slot_drain_finish, workspace_slot_session_ids,
+    clear_archive_tombstone, dp_discard_legacy_flock_commands, dp_read_session_meta_entry,
+    dp_scan_machine_session_lifecycle, evict_archived_idle_slot, evict_slot_and_take_rescan,
+    wait_for_slot_drain_finish, workspace_slot_session_ids,
 };
 use crate::session_history_sink::active_turn_id;
 use crate::worktree_archive::is_safe_worktree_segment;
 use lody_kernel::{KernelEvent, SessionPhase};
 use lody_ports::{
-    DataPlaneRoom, LocalProjectId, LoroMetaSessionInfo, SessionId, WorkspaceId, WorktreeLease,
+    DataPlaneRoom, LocalProjectId, LoroMetaSessionInfo, MachineSessionLifecycleScan, SessionId,
+    WorkspaceId, WorktreeLease,
 };
 use lody_telemetry::ResultObserveExt as _;
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::sync::Notify;
+
+#[derive(Default)]
+pub(crate) struct AgentRepublishWorkerSignal {
+    pub(crate) dirty: AtomicBool,
+    pub(crate) notify: Notify,
+}
 
 impl LoroSessionRunner {
     pub(crate) async fn archive_session(&self, workspace_id: &WorkspaceId, session_id: &str) {
@@ -55,6 +63,9 @@ impl LoroSessionRunner {
                 guard.turn_cancel.cancel();
                 guard.resolve_cancel_waiters();
                 guard.drain_wake.notify_one();
+                guard
+                    .history_sync_tx
+                    .send_modify(|seq| *seq = seq.wrapping_add(1));
                 guard.resolved_workdir = None;
                 (
                     guard.is_roost,
@@ -179,6 +190,9 @@ impl LoroSessionRunner {
                 guard.turn_cancel.cancel();
                 guard.resolve_cancel_waiters();
                 guard.drain_wake.notify_one();
+                guard
+                    .history_sync_tx
+                    .send_modify(|seq| *seq = seq.wrapping_add(1));
                 guard.resolved_workdir = None;
                 Arc::clone(&guard.retire_lock)
             };
@@ -217,6 +231,121 @@ impl LoroSessionRunner {
             .retain(|(ws, sid, _)| !(ws == workspace_id && sid == session_id));
     }
 
+    pub(crate) fn schedule_coalesced_machine_agent_republish(
+        &self,
+        workspace_id: WorkspaceId,
+        expected_mf: String,
+    ) {
+        if self.shutdown_token.is_cancelled() {
+            return;
+        }
+        let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let ws_key = workspace_id.0.clone();
+        let (signal, is_new) = {
+            let mut workers = self.agent_republish_workers.lock();
+            if let Some(existing) = workers.get(&ws_key) {
+                (Arc::clone(existing), false)
+            } else {
+                let created = Arc::new(AgentRepublishWorkerSignal::default());
+                workers.insert(ws_key.clone(), Arc::clone(&created));
+                (created, true)
+            }
+        };
+        signal.dirty.store(true, Ordering::Release);
+        signal.notify.notify_one();
+        if !is_new {
+            return;
+        }
+        let runner = self.clone();
+        let cancel = self.shutdown_token.clone();
+        self.spawn_tracked_task(&rt_handle, async move {
+            const COALESCE_DELAY_MS: u64 = 1_000;
+            const ERROR_RETRY_DELAY_MS: u64 = 30_000;
+            let mut coalesce_deadline_ms: Option<u64> = None;
+            let mut probe_deadline_ms: Option<u64> = None;
+
+            loop {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let now_ms = runner.deps.clock.now_monotonic_ms().as_u64();
+                if signal.dirty.swap(false, Ordering::AcqRel) && coalesce_deadline_ms.is_none() {
+                    // Fixed 1s coalesce window from the first event; later events do not reset it.
+                    coalesce_deadline_ms = Some(now_ms.saturating_add(COALESCE_DELAY_MS));
+                }
+                let next_deadline_ms = match (coalesce_deadline_ms, probe_deadline_ms) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                match next_deadline_ms {
+                    Some(deadline_ms) => {
+                        let remaining_ms = deadline_ms.saturating_sub(now_ms);
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break,
+                            () = signal.notify.notified() => continue,
+                            () = tokio::time::sleep(Duration::from_millis(remaining_ms)) => {}
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break,
+                            () = signal.notify.notified() => continue,
+                        }
+                    }
+                }
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let fired_ms = runner
+                    .deps
+                    .clock
+                    .now_monotonic_ms()
+                    .as_u64()
+                    .max(next_deadline_ms.unwrap_or(0));
+                if coalesce_deadline_ms.is_some_and(|d| fired_ms >= d) {
+                    coalesce_deadline_ms = None;
+                }
+                if probe_deadline_ms.is_some_and(|d| fired_ms >= d) {
+                    probe_deadline_ms = None;
+                }
+                let dp_a = Arc::clone(&runner.data_plane);
+                let ws_a = workspace_id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    dp_a.republish_machine_agents_scheduled(&ws_a)
+                })
+                .await;
+                let after_ms = runner.deps.clock.now_monotonic_ms().as_u64();
+                match res {
+                    Ok(Ok(step)) => {
+                        if step.published && !cancel.is_cancelled() {
+                            runner.notify_room(
+                                &workspace_id.0,
+                                DataPlaneRoom::FlockDoc {
+                                    flock_doc_id: expected_mf.clone(),
+                                },
+                            );
+                        }
+                        probe_deadline_ms =
+                            step.next_timer_ms.map(|ms| after_ms.saturating_add(ms));
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        // Preserve/re-arm probe retry on transient errors so OPEN/HALF_OPEN never stalls.
+                        if probe_deadline_ms.is_none() {
+                            probe_deadline_ms = Some(after_ms.saturating_add(ERROR_RETRY_DELAY_MS));
+                        }
+                    }
+                }
+            }
+            runner.agent_republish_workers.lock().remove(&ws_key);
+        });
+    }
+
     pub(crate) async fn handle_room_changed(&self, workspace_id: WorkspaceId, room: DataPlaneRoom) {
         if self.shutdown_token.is_cancelled() {
             return;
@@ -241,22 +370,10 @@ impl LoroSessionRunner {
                             },
                         );
                     }
-                    {
-                        let dp_a = Arc::clone(&self.data_plane);
-                        let ws_a = workspace_id.clone();
-                        if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
-                            dp_a.republish_machine_agents(&ws_a)
-                        })
-                        .await
-                        {
-                            self.notify_room(
-                                &workspace_id.0,
-                                DataPlaneRoom::FlockDoc {
-                                    flock_doc_id: expected_mf,
-                                },
-                            );
-                        }
-                    }
+                    self.schedule_coalesced_machine_agent_republish(
+                        workspace_id.clone(),
+                        expected_mf,
+                    );
                     process_delete_local_project_commands(self, &workspace_id).await;
                     {
                         let deps_p = Arc::clone(&self.deps);
@@ -325,27 +442,17 @@ impl LoroSessionRunner {
                         );
                     }
                 }
-                let (sessions, tombstoned_opt) = match dp_scan_machine_session_lifecycle(
+                let Ok(MachineSessionLifecycleScan {
+                    active: sessions,
+                    tombstoned,
+                }) = dp_scan_machine_session_lifecycle(
                     Arc::clone(&self.data_plane),
                     workspace_id.clone(),
                     mid.clone(),
                 )
                 .await
-                {
-                    Ok(Some(scan)) => (scan.active, Some(scan.tombstoned)),
-                    Ok(None) => {
-                        let Ok(sessions) = dp_list_machine_sessions_checked(
-                            Arc::clone(&self.data_plane),
-                            workspace_id.clone(),
-                            mid.clone(),
-                        )
-                        .await
-                        else {
-                            return;
-                        };
-                        (sessions, None)
-                    }
-                    Err(_) => return,
+                else {
+                    return;
                 };
 
                 let owned_ids: BTreeSet<&str> = sessions
@@ -402,15 +509,34 @@ impl LoroSessionRunner {
                     if owned_ids.contains(sid.as_str()) {
                         continue;
                     }
-                    if let Ok(Some(info)) = dp_read_session_meta_entry(
+                    match dp_read_session_meta_entry(
                         Arc::clone(&self.data_plane),
                         workspace_id.clone(),
                         sid.clone(),
                     )
                     .await
-                        && (info.machine_id != mid || info.is_archived || info.is_deleted)
                     {
-                        self.clear_all_rpc_pending_turns(&workspace_id.0, &sid);
+                        Ok(Some(info))
+                            if info.machine_id != mid || info.is_archived || info.is_deleted =>
+                        {
+                            self.clear_all_rpc_pending_turns(&workspace_id.0, &sid);
+                        }
+                        Ok(None) => {
+                            let dp_del = Arc::clone(&self.data_plane);
+                            let ws_del = workspace_id.clone();
+                            let doc_id = format!("session-{sid}");
+                            if tokio::task::spawn_blocking(move || {
+                                dp_del.is_meta_doc_deleted(&ws_del, &doc_id)
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                                == Some(true)
+                            {
+                                self.clear_all_rpc_pending_turns(&workspace_id.0, &sid);
+                            }
+                        }
+                        _ => {}
                     }
                 }
 
@@ -511,13 +637,8 @@ impl LoroSessionRunner {
                     self.wake_history_sync_slot(&workspace_id, &info.session_id);
                 }
                 self.reconcile_collaboration_stops(&workspace_id).await;
-                if let Some(tombstoned) = tombstoned_opt {
-                    self.apply_tombstoned_deleted_sessions(&workspace_id, tombstoned, &sessions)
-                        .await;
-                } else {
-                    self.reconcile_tombstoned_deleted_sessions(&workspace_id, &mid, &sessions)
-                        .await;
-                }
+                self.apply_tombstoned_deleted_sessions(&workspace_id, tombstoned, &sessions)
+                    .await;
                 self.worktree_archive
                     .mark_initial_meta_sync_done(&workspace_id.0);
                 drop(_meta_guard);
@@ -710,6 +831,7 @@ impl LoroSessionRunner {
                     session_id,
                     &decision,
                     Some((&owner, &tool)),
+                    None,
                 )
                 .await;
             }
@@ -736,68 +858,6 @@ impl LoroSessionRunner {
         }
     }
 
-    /// Scans Flock Meta for sessions owned by `mid` whose existence flag (`e["session-<id>"]`)
-    /// was removed or set to `false` by permanent deletion (`deleteDoc`), ensuring their runtime
-    /// state and owned git worktrees are cleaned up even if they were previously archived.
-    async fn reconcile_tombstoned_deleted_sessions(
-        &self,
-        workspace_id: &WorkspaceId,
-        mid: &str,
-        scanned_sessions: &[LoroMetaSessionInfo],
-    ) {
-        let dp = Arc::clone(&self.data_plane);
-        let ws = workspace_id.clone();
-        let mid_owned = mid.to_string();
-        let Ok(Ok(tombstoned)) = tokio::task::spawn_blocking(move || {
-            let existence_rows = dp.flock_scan_prefix(&ws, &DataPlaneRoom::Meta, &["e"])?;
-            let mut active_rooms: BTreeSet<String> = BTreeSet::new();
-            for (mut key, val) in existence_rows {
-                if key.len() == 2 && key[1].starts_with("session-") && val.as_bool() == Some(true) {
-                    active_rooms.insert(key.swap_remove(1));
-                }
-            }
-            let meta_rows = dp.flock_scan_prefix(&ws, &DataPlaneRoom::Meta, &["m"])?;
-            let mut deleted_fields: BTreeMap<String, serde_json::Map<String, Value>> =
-                BTreeMap::new();
-            for (key, val) in meta_rows {
-                if key.len() < 2
-                    || !key[1].starts_with("session-")
-                    || active_rooms.contains(&key[1])
-                {
-                    continue;
-                }
-                let fields = deleted_fields.entry(key[1].clone()).or_default();
-                if key.len() == 2
-                    && let Some(obj) = val.as_object()
-                {
-                    for (k, v) in obj {
-                        fields.insert(k.clone(), v.clone());
-                    }
-                } else if key.len() >= 3 {
-                    fields.insert(key[2].clone(), val);
-                }
-            }
-            let mut out = Vec::new();
-            for (room_id, fields) in deleted_fields {
-                let Some(sid) = room_id.strip_prefix("session-") else {
-                    continue;
-                };
-                let info = parse_deleted_meta_info(sid, &fields);
-                if info.machine_id == mid_owned {
-                    out.push(info);
-                }
-            }
-            Ok::<_, lody_ports::PortError>(out)
-        })
-        .await
-        else {
-            return;
-        };
-
-        self.apply_tombstoned_deleted_sessions(workspace_id, tombstoned, scanned_sessions)
-            .await;
-    }
-
     async fn apply_tombstoned_deleted_sessions(
         &self,
         workspace_id: &WorkspaceId,
@@ -805,6 +865,7 @@ impl LoroSessionRunner {
         scanned_sessions: &[LoroMetaSessionInfo],
     ) {
         for info in tombstoned {
+            self.clear_all_rpc_pending_turns(&workspace_id.0, &info.session_id);
             if self.needs_session_cleanup(&workspace_id.0, &info.session_id) {
                 self.close_session_all_resources_with_sessions(
                     workspace_id,
@@ -974,173 +1035,26 @@ impl LoroSessionRunner {
     }
 }
 
-fn non_empty_trimmed_str(val: Option<&Value>) -> Option<String> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-}
-
-fn parse_deleted_meta_info(
-    session_id: &str,
-    fields: &serde_json::Map<String, Value>,
-) -> LoroMetaSessionInfo {
-    let project_obj = fields.get("project").and_then(Value::as_object);
-    let project_kind = project_obj
-        .and_then(|p| non_empty_trimmed_str(p.get("kind")))
-        .or_else(|| non_empty_trimmed_str(fields.get("projectKind")));
-    let local_project_id = project_obj
-        .and_then(|p| non_empty_trimmed_str(p.get("localProjectId")))
-        .or_else(|| non_empty_trimmed_str(fields.get("localProjectId")));
-    let local_project_path = project_obj
-        .and_then(|p| non_empty_trimmed_str(p.get("path")))
-        .or_else(|| non_empty_trimmed_str(fields.get("localProjectPath")));
-    let use_worktree = project_obj
-        .and_then(|p| p.get("useWorktree").and_then(Value::as_bool))
-        .or_else(|| fields.get("useWorktree").and_then(Value::as_bool))
-        .unwrap_or(false);
-    let is_worktree = fields
-        .get("isWorktree")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let project_branch = project_obj.and_then(|p| non_empty_trimmed_str(p.get("branch")));
-    let base_branch = non_empty_trimmed_str(fields.get("baseBranch"));
-    let branch_name = non_empty_trimmed_str(fields.get("branchName"));
-    let parent_session_id = non_empty_trimmed_str(fields.get("parentSessionId"));
-    let is_gitlab_project = project_kind.as_deref() == Some("gitlab");
-    let repo_full_name = if is_gitlab_project {
-        None
-    } else {
-        project_obj
-            .and_then(|p| non_empty_trimmed_str(p.get("repoFullName")))
-            .or_else(|| non_empty_trimmed_str(fields.get("repoFullName")))
-    };
-    let gitlab_remote = is_gitlab_project
-        .then(|| {
-            project_obj
-                .and_then(|p| p.get("remoteRepo"))
-                .and_then(Value::as_object)
-        })
-        .flatten();
-    let gitlab_base_url = gitlab_remote.and_then(|r| non_empty_trimmed_str(r.get("baseUrl")));
-    let gitlab_repo_path = gitlab_remote.and_then(|r| non_empty_trimmed_str(r.get("repoPath")));
-    LoroMetaSessionInfo {
-        session_id: session_id.to_string(),
-        machine_id: fields
-            .get("machineId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        owner_user_id: non_empty_trimmed_str(fields.get("userId")),
-        agent_config_id: non_empty_trimmed_str(fields.get("agentConfigId")),
-        cli_type: fields
-            .get("cliType")
-            .and_then(Value::as_str)
-            .unwrap_or("builtin")
-            .to_string(),
-        agent_type: fields
-            .get("agentType")
-            .and_then(Value::as_str)
-            .unwrap_or("codex")
-            .to_string(),
-        project_kind,
-        local_project_id,
-        local_project_path,
-        use_worktree,
-        is_worktree,
-        project_branch,
-        base_branch,
-        branch_name,
-        parent_session_id,
-        repo_full_name,
-        gitlab_base_url,
-        gitlab_repo_path,
-        acp_session_id: None,
-        history_backend: non_empty_trimmed_str(fields.get("historyBackend")),
-        message_queue_updated_at: None,
-        latest_user_msg_id: None,
-        last_handled_user_msg_id: None,
-        processing_user_msg_id: None,
-        last_canceled_turn: None,
-        is_archived: true,
-        is_deleted: true,
-    }
-}
-
 #[cfg(test)]
 mod deleted_row_cleanup_tests {
     use super::*;
     use crate::DaemonDependencies;
     use crate::attachments::LocalSessionAttachmentStore;
-    use crate::test_support::{
-        NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopProjects, NoopWorktree,
-    };
+
     use crate::{SystemClock, SystemIdGenerator};
     use lody_ports::{
-        ClockPort, DataPlaneDelta, DataPlaneSyncPort, DataPlaneSyncResult, EnginePort,
-        EpochKeyMaterial, IdGeneratorPort, InboxStorePort, MachineId, ManagedArtifactSource,
-        PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionAttachmentPort,
-        SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
-        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo,
-        WorkspaceSecurityMode,
+        ClockPort, DataPlaneDelta, DataPlaneSyncPort, DataPlaneSyncResult, IdGeneratorPort,
+        InboxStorePort, MachineId, PortError, PortErrorKind, PortResult, SessionAttachmentPort,
     };
     use parking_lot::RwLock;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    struct StubEngine;
-    impl EnginePort for StubEngine {
-        fn is_connected(&self) -> bool {
-            false
-        }
-        fn read_workspace_security_mode(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(WorkspaceSecurityMode::Plaintext)
-        }
-        fn read_session_meta(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<SessionMetaSnapshot>> {
-            Ok(None)
-        }
-        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-            Ok(())
-        }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
-        fn set_message_queue_paused(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct CountingInbox {
         calls: AtomicUsize,
         fail_next: AtomicBool,
     }
     impl InboxStorePort for CountingInbox {
-        fn store_name(&self) -> &'static str {
-            "counting"
-        }
         fn admit_turn(
             &self,
             _: &lody_ports::AdmittedTurnInput,
@@ -1238,32 +1152,11 @@ mod deleted_row_cleanup_tests {
                 Arc::clone(&ids),
             ));
         let deps = Arc::new(DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: dir.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(NoopHistory),
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
-            projects: Arc::new(NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
-            backend: None,
             clock,
             ids,
+            ..crate::test_support::noop_deps(mid.clone())
         });
         let runner = LoroSessionRunner::new(
             deps,
@@ -1306,5 +1199,167 @@ mod deleted_row_cleanup_tests {
             .await;
         assert_eq!(inbox.calls.load(Ordering::SeqCst), 3);
         assert_eq!(dp.calls.load(Ordering::SeqCst), 3);
+    }
+
+    struct ScriptedRepublishDataPlane {
+        calls: AtomicUsize,
+        script: parking_lot::Mutex<
+            std::collections::VecDeque<PortResult<lody_ports::AgentRepublishStep>>,
+        >,
+    }
+    impl DataPlaneSyncPort for ScriptedRepublishDataPlane {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn republish_machine_agents_scheduled(
+            &self,
+            _: &WorkspaceId,
+        ) -> PortResult<lody_ports::AgentRepublishStep> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.script
+                .lock()
+                .pop_front()
+                .unwrap_or_else(|| Ok(lody_ports::AgentRepublishStep::default()))
+        }
+    }
+
+    fn make_republish_test_runner(
+        dp: Arc<ScriptedRepublishDataPlane>,
+        clock: Arc<lody_ports::VirtualClock>,
+    ) -> (tempfile::TempDir, LoroSessionRunner) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock_port: Arc<dyn ClockPort> = clock;
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+        let mid = MachineId("m-repub".to_string());
+        let attachments: Arc<dyn SessionAttachmentPort> =
+            Arc::new(LocalSessionAttachmentStore::new(
+                mid.0.clone(),
+                dir.path().to_path_buf(),
+                Arc::clone(&clock_port),
+                Arc::clone(&ids),
+            ));
+        let deps = Arc::new(DaemonDependencies {
+            default_cwd: dir.path().to_path_buf(),
+            clock: clock_port,
+            ids,
+            ..crate::test_support::noop_deps(mid)
+        });
+        let runner = LoroSessionRunner::new(
+            deps,
+            dp as Arc<dyn DataPlaneSyncPort>,
+            attachments,
+            Arc::new(RwLock::new(None)),
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        (dir, runner)
+    }
+
+    async fn advance_both(clock: &lody_ports::VirtualClock, dur: Duration) {
+        clock.advance_ms(dur.as_millis() as u64);
+        tokio::time::advance(dur).await;
+    }
+
+    async fn wait_for_calls(
+        clock: &lody_ports::VirtualClock,
+        dp: &ScriptedRepublishDataPlane,
+        expected: usize,
+    ) {
+        for _ in 0..100 {
+            if dp.calls.load(Ordering::SeqCst) >= expected {
+                // Allow the worker task to resume from `spawn_blocking` and arm its next sleep.
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+                return;
+            }
+            tokio::task::yield_now().await;
+            advance_both(clock, Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn machine_agent_republish_worker_coalesces_probes_retries_errors_and_stops_on_shutdown()
+    {
+        use lody_ports::{AgentRepublishStep, VirtualClock};
+        use std::collections::VecDeque;
+
+        let clock = Arc::new(VirtualClock::new(1_000_000));
+        let dp = Arc::new(ScriptedRepublishDataPlane {
+            calls: AtomicUsize::new(0),
+            script: parking_lot::Mutex::new(VecDeque::from([
+                // 1) Coalesced burst executes once and returns OPEN probe delay (5m).
+                Ok(AgentRepublishStep {
+                    published: false,
+                    next_timer_ms: Some(5 * 60 * 1_000),
+                }),
+                // 2) Probe hits a transient error -> worker re-arms retry timer (30s) instead of stalling.
+                Err(PortError::new(PortErrorKind::Unavailable, "transient")),
+                // 3) Retry probe succeeds in HALF_OPEN -> returns 10m settle delay.
+                Ok(AgentRepublishStep {
+                    published: true,
+                    next_timer_ms: Some(10 * 60 * 1_000),
+                }),
+                // 4) Settle timer fires -> transitions to CLOSED (next_timer_ms = None).
+                Ok(AgentRepublishStep {
+                    published: false,
+                    next_timer_ms: None,
+                }),
+            ])),
+        });
+        let (_dir, runner) = make_republish_test_runner(Arc::clone(&dp), Arc::clone(&clock));
+        let ws = WorkspaceId("ws-timer".to_string());
+        let mf = "ws-timer:mf:m-repub".to_string();
+
+        // 1) Burst of 5 events within 1s coalesces into ONE execution.
+        for _ in 0..5 {
+            runner.schedule_coalesced_machine_agent_republish(ws.clone(), mf.clone());
+            advance_both(&clock, Duration::from_millis(100)).await;
+        }
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 0);
+        advance_both(&clock, Duration::from_millis(600)).await;
+        wait_for_calls(&clock, &dp, 1).await;
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 1);
+
+        // 2) Timer-only OPEN -> 5m probe fires and encounters transient error.
+        advance_both(&clock, Duration::from_secs(5 * 60)).await;
+        wait_for_calls(&clock, &dp, 2).await;
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 2);
+
+        // 3) Error retry timer (30s) fires -> HALF_OPEN recovery executes.
+        advance_both(&clock, Duration::from_secs(30)).await;
+        wait_for_calls(&clock, &dp, 3).await;
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 3);
+
+        // 4) 10m settle timer fires -> CLOSED, no further timer calls.
+        advance_both(&clock, Duration::from_secs(10 * 60)).await;
+        wait_for_calls(&clock, &dp, 4).await;
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 4);
+
+        // 5) After shutdown, scheduling new events performs zero writes.
+        runner.shutdown_token.cancel();
+        tokio::task::yield_now().await;
+        runner.schedule_coalesced_machine_agent_republish(ws, mf);
+        advance_both(&clock, Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 4);
     }
 }

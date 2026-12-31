@@ -47,6 +47,7 @@ import {
   isShortIntervalForCloudRecurrence,
   useCloudMachineScheduleAlarms,
 } from '@/hooks/use-cloud-machine-schedule-alarms';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Tabs } from '@lody/ui/tabs';
@@ -89,7 +90,8 @@ const styles = stylex.create({
     },
     paddingInline: 'calc(var(--spacing) * 3)',
     paddingBlock: 'calc(var(--spacing) * 2)',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     color: 'hsl(var(--muted-foreground) / 1)',
     boxShadow: {
       default: '0 0.5px 1px 1px rgba(0, 0, 0, 0.03)',
@@ -120,7 +122,8 @@ const styles = stylex.create({
     borderRadius: 'var(--radius-lg)',
     paddingInline: 'calc(var(--spacing) * 3)',
     paddingBlock: 'calc(var(--spacing) * 2)',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     color: 'hsl(var(--muted-foreground) / 1)',
   },
   dismissedTitle: {
@@ -142,7 +145,8 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: 'calc(var(--spacing) * 2)',
-    fontSize: '0.8em',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground) / 1)',
   },
   proposedBy: {
@@ -151,7 +155,13 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
-  proposalTitle: { margin: 0, fontSize: '1em', fontWeight: 400 },
+  proposalTitle: {
+    margin: 0,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    fontWeight: 500,
+    overflowWrap: 'anywhere',
+  },
   promptPreview: {
     maxHeight: 'calc(var(--spacing) * 40)',
     overflowY: 'auto',
@@ -173,7 +183,8 @@ const styles = stylex.create({
     alignItems: 'baseline',
     columnGap: 'calc(var(--spacing) * 3)',
     rowGap: 'calc(var(--spacing) * 1)',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
   },
   proposalLabel: { color: 'hsl(var(--muted-foreground) / 1)' },
   proposalValue: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
@@ -201,7 +212,8 @@ const styles = stylex.create({
     margin: 0,
     padding: 0,
     listStyleType: 'none',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     color: 'hsl(var(--status-warning) / 1)',
   },
   reason: { marginBlockEnd: { default: 'calc(var(--spacing) * 0.5)', ':last-child': 0 } },
@@ -222,7 +234,8 @@ const styles = stylex.create({
     display: 'block',
     whiteSpace: 'pre-wrap',
     overflowWrap: 'anywhere',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     textDecorationLine: 'none',
   },
   add: { backgroundColor: 'hsl(var(--status-success) / 0.16)' },
@@ -391,7 +404,9 @@ export function ScheduleProposalNotice({
       ? (destination.sessionId as SessionId)
       : null;
   const destinationSession = useAtomValue(
-    destinationSessionId ? sessionMetaAtomFamily(getSessionRoomId(destinationSessionId)) : noSessionMeta
+    destinationSessionId
+      ? sessionMetaAtomFamily(getSessionRoomId(destinationSessionId))
+      : noSessionMeta
   );
   const machine = target ? machines.get(target.agentConfig.machineId) : undefined;
   // A rule the agent proposed without a zone runs on the target machine's clock.
@@ -658,7 +673,8 @@ export function ScheduleProposalNotice({
         return t('schedules.destination.currentChat', 'Current chat');
       }
       const chatTitle =
-        destinationSession?.title?.trim() || t('schedules.destination.untitledChat', 'Untitled chat');
+        destinationSession?.title?.trim() ||
+        t('schedules.destination.untitledChat', 'Untitled chat');
       if (onNavigateSession || slug) {
         return (
           <Button

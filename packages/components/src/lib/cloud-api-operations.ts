@@ -320,10 +320,14 @@ const MachineSessionAccessSchema = z
   .object({
     machineId: z.string().min(1),
     readSharedSessionIds: z.array(z.string()),
-    // Keep malformed advertisements distinct from an older Host that omitted the field.
-    codeCollabV3StreamsContext: CodeCollabV3TrustedRemoteContextSchema.nullable()
-      .optional()
-      .catch(null),
+    // Treat omitted and explicit null as an older Host without v3; map malformed
+    // advertisements to `null` so the adapter blocks legacy fallback.
+    codeCollabV3StreamsContext: z
+      .preprocess(
+        (value) => (value === null ? undefined : value),
+        CodeCollabV3TrustedRemoteContextSchema.nullable().optional().catch(null)
+      )
+      .optional(),
     canManage: z.boolean(),
   })
   .passthrough();
@@ -693,8 +697,17 @@ export const cloudOperations = {
     purchaseWorkspaceMemberSeat: action<ConvexApi['billing']['purchaseWorkspaceMemberSeat']>(
       'billing:purchaseWorkspaceMemberSeat'
     ),
+    refreshWorkspaceSeatInvitePreview: action<
+      ConvexApi['billing']['refreshWorkspaceSeatInvitePreview']
+    >('billing:refreshWorkspaceSeatInvitePreview'),
     getBillingInvoice: action<ConvexApi['billing']['getBillingInvoice']>(
       'billing:getBillingInvoice'
+    ),
+    cancelBillingInvoice: action<ConvexApi['billing']['cancelBillingInvoice']>(
+      'billing:cancelBillingInvoice'
+    ),
+    cancelOpenCheckoutSession: action<ConvexApi['billing']['cancelOpenCheckoutSession']>(
+      'billing:cancelOpenCheckoutSession'
     ),
     cancelPendingSeatInvoice: action<ConvexApi['billing']['cancelPendingSeatInvoice']>(
       'billing:cancelPendingSeatInvoice'

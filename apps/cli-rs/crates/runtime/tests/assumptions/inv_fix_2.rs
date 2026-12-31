@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::NoopArtifacts;
 use lody_app::ApplicationService as _;
 use lody_ports::{
     AcpInboundEvent, ClockPort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort,
@@ -226,6 +227,7 @@ impl ControlledDataPlane {
                 use_worktree: false,
                 is_worktree: false,
                 project_branch: None,
+                project_new_branch: None,
                 base_branch: None,
                 branch_name: None,
                 parent_session_id: None,
@@ -387,6 +389,17 @@ impl DataPlaneSyncPort for ControlledDataPlane {
             .filter(|((w, _), m)| w == &ws.0 && m.machine_id == machine_id)
             .map(|(_, m)| m.clone())
             .collect())
+    }
+
+    fn scan_machine_session_lifecycle(
+        &self,
+        ws: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
+        Ok(lody_ports::MachineSessionLifecycleScan {
+            active: self.list_machine_sessions_needing_dispatch(ws, machine_id)?,
+            tombstoned: Vec::new(),
+        })
     }
 
     fn read_session_meta_entry(
@@ -576,35 +589,6 @@ impl DataPlaneSyncPort for ControlledDataPlane {
     }
 }
 
-struct Inv2Artifacts;
-impl ArtifactRegistryPort for Inv2Artifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &ManagedArtifactSource::Disabled
-    }
-
-    fn resolve_acp_launch_spec(
-        &self,
-        cfg: &lody_ports::AgentConfigRecord,
-        cwd: &Path,
-        _: Vec<lody_ports::McpServerMount>,
-    ) -> PortResult<AcpSpawnSpec> {
-        Ok(AcpSpawnSpec {
-            adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: cwd.to_path_buf(),
-            mcp_mounts: Vec::new(),
-            resume_session_id: None,
-            session_config: None,
-        })
-    }
-
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "stub"))
-    }
-}
-
 struct ToggleEngine {
     connected: AtomicBool,
     sessions: Mutex<HashMap<(WorkspaceId, SessionId), SessionMetaSnapshot>>,
@@ -651,21 +635,7 @@ impl EnginePort for ToggleEngine {
         );
         Ok(())
     }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
     fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
 }
@@ -732,32 +702,16 @@ fn build_deps(
 ) -> DaemonDependencies {
     let mid = MachineId("m_inv2".to_string());
     DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine,
         history,
         inbox,
         projects: Arc::new(FixedProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
         diff_store,
-        artifacts: Arc::new(Inv2Artifacts),
+        artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
         acp,
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
         worktree: Arc::new(RecordingWorktree::default()),
-        backend: None,
         clock,
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::support::noop_deps(mid.clone())
     }
 }
 
@@ -909,6 +863,7 @@ async fn l02_actor_steer_applied_persists_assistant_output_to_replacement_turn()
                 turn_id: TurnId("t_base".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
@@ -1151,6 +1106,7 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
                 turn_id: TurnId("t_l04_cancel".to_string()),
                 local_project_id: Some(LocalProjectId("p1".to_string())),
                 base_branch: None,
+                new_branch: None,
                 use_worktree: true,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
@@ -1299,6 +1255,7 @@ async fn l05_archive_tombstone_persists_when_engine_disconnected_and_blocks_revi
                 turn_id: TurnId("t_l05_1".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
@@ -1364,6 +1321,7 @@ async fn l05_archive_tombstone_persists_when_engine_disconnected_and_blocks_revi
                 turn_id: TurnId("t_l05_revive_2".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
@@ -1413,6 +1371,7 @@ async fn l07_failed_history_persistence_does_not_mark_user_turn_durable() {
                 turn_id: TurnId("t_l07_fail".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
@@ -1572,6 +1531,7 @@ async fn c01_session_handle_concurrent_evict_preserves_rebuilt_live_actor() {
                 turn_id: TurnId("t_c01_panic".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
@@ -1939,6 +1899,7 @@ async fn p0_roost_write_failure_retains_dirty_blocks_inbox_settlement_and_bounds
                     turn_id: tid.clone(),
                     local_project_id: None,
                     base_branch: None,
+                    new_branch: None,
                     use_worktree: false,
                     adapter_id: "ok".to_string(),
                     custom_acp: None,
@@ -2073,6 +2034,7 @@ async fn p0_roost_write_failure_retains_dirty_blocks_inbox_settlement_and_bounds
                 turn_id: tid.clone(),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
@@ -2174,6 +2136,7 @@ async fn create_session_persists_title_and_forwards_mode_and_model_to_acp_launch
                 turn_id: TurnId("t_opts".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
@@ -2254,6 +2217,7 @@ async fn cancel_active_turns_for_workspace_stops_only_revoked_workspace_turns() 
                 turn_id: TurnId("t_revoked".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
@@ -2280,6 +2244,7 @@ async fn cancel_active_turns_for_workspace_stops_only_revoked_workspace_turns() 
                 turn_id: TurnId("t_other".to_string()),
                 local_project_id: None,
                 base_branch: None,
+                new_branch: None,
                 use_worktree: false,
                 adapter_id: "ok".to_string(),
                 custom_acp: None,

@@ -15,6 +15,12 @@ import test from 'node:test'
 
 import { prepareAndVerifyPackagedRustCli } from './eb-after-pack.mjs'
 import {
+  assertPackagedRustBinary,
+  buildAndStageRustBinaryForMatrix,
+  parseBuildStageCliArgs,
+  resolveRustBinarySource
+} from './rust-binary-packaging-core.mjs'
+import {
   assertLinuxGlibcFloor,
   assertPackagedRustCliBinary,
   defaultInheritEntitlementsPath,
@@ -38,24 +44,17 @@ function writeBinaryFile(filePath, content = 'synthetic-rust-cli-binary', mode =
 }
 
 void test('resolveRustBuildTargets maps all CI Electron matrix targets and fails closed on unknown ones', () => {
-  assert.deepEqual(resolveRustBuildTargets({ target: 'mac', buildScript: 'build:mac:release' }), [
-    { platform: 'darwin', arch: 'arm64', triple: 'aarch64-apple-darwin' },
-    { platform: 'darwin', arch: 'x64', triple: 'x86_64-apple-darwin' }
-  ])
-  assert.deepEqual(
-    resolveRustBuildTargets({
-      target: 'mac',
-      buildScript: 'build:mac:staging',
-      hostArch: 'x64'
-    }),
-    [{ platform: 'darwin', arch: 'x64', triple: 'x86_64-apple-darwin' }]
-  )
+  for (const buildScript of ['build:mac:arm64:release', 'build:mac:staging'])
+    assert.deepEqual(resolveRustBuildTargets({ target: 'mac', buildScript }), [
+      { platform: 'darwin', arch: 'arm64', triple: 'aarch64-apple-darwin' }
+    ])
   assert.deepEqual(resolveRustBuildTargets({ target: 'mac-arm64' }), [
     { platform: 'darwin', arch: 'arm64', triple: 'aarch64-apple-darwin' }
   ])
-  assert.deepEqual(resolveRustBuildTargets({ target: 'mac-x64' }), [
-    { platform: 'darwin', arch: 'x64', triple: 'x86_64-apple-darwin' }
-  ])
+  assert.throws(
+    () => resolveRustBuildTargets({ target: 'mac-x64', buildScript: 'build:mac:x64:release' }),
+    /Unsupported Electron build target/
+  )
   assert.deepEqual(resolveRustBuildTargets({ target: 'win', buildScript: 'build:win:release' }), [
     { platform: 'win32', arch: 'x64', triple: 'x86_64-pc-windows-msvc' }
   ])
@@ -240,11 +239,48 @@ void test('syncCliDist stages Node CLI and optional host Rust lody with executab
     assert.equal(existsSync(path.join(destDir, 'index.js')), true)
     assert.equal(existsSync(path.join(destDir, 'index.js.map')), false)
     assert.equal(existsSync(path.join(destDir, 'package.json')), true)
+    assert.equal(
+      JSON.parse(readFileSync(path.join(destDir, 'package.json'), 'utf8')).version,
+      '1.2.3'
+    )
     assert.equal(result.rustResult.staged, true)
     assert.equal(existsSync(path.join(destDir, rustBinName)), true)
     if (process.platform !== 'win32') {
       assert.equal(statSync(path.join(destDir, rustBinName)).mode & 0o777, 0o755)
     }
+
+    // Nightly desktop provenance overrides the fallback apps/cli/package.json version.
+    writeFileSync(
+      path.join(sourceDir, 'lody-desktop-build.json'),
+      JSON.stringify({ channel: 'nightly', version: '0.125.0-nightly.9' })
+    )
+    await syncCliDist({
+      sourceDir,
+      destDir,
+      cliPackagePath,
+      env: {},
+      skipNativeDeps: true
+    })
+    assert.equal(
+      JSON.parse(readFileSync(path.join(destDir, 'package.json'), 'utf8')).version,
+      '0.125.0-nightly.9'
+    )
+
+    writeFileSync(
+      path.join(sourceDir, 'lody-desktop-build.json'),
+      JSON.stringify({ channel: 'nightly' })
+    )
+    await assert.rejects(
+      () =>
+        syncCliDist({
+          sourceDir,
+          destDir,
+          cliPackagePath,
+          env: {},
+          skipNativeDeps: true
+        }),
+      /Invalid lody-desktop-build\.json.*missing version/
+    )
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -406,6 +442,210 @@ void test('signMacPackagedRustCliBinary and prepareAndVerifyPackagedRustCli invo
       ['--verify', '--strict', '--verbose=2', packedBin]
     ])
     assert.deepEqual(afterPackCalls[3], ['codesign', ['-dvv', packedBin]])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+void test('shared core resolves binary source precedence and ignores empty files', () => {
+  const root = makeTempDir('lody-rust-core-source-')
+  try {
+    const stageDir = path.join(root, 'stage')
+    const explicit = writeBinaryFile(path.join(root, 'override', 'lody'), 'override')
+    const stagedEmpty = writeBinaryFile(path.join(stageDir, 'linux-x64', 'lody'), '')
+    const archFallback = writeBinaryFile(path.join(stageDir, 'x64', 'lody'), 'arch-bin')
+
+    const fromStage = resolveRustBinarySource({
+      baseName: 'lody',
+      stageDirEnvVar: 'TEST_STAGE_DIR',
+      explicitBinEnvVar: 'TEST_BIN',
+      platform: 'linux',
+      arch: 'x64',
+      env: { TEST_STAGE_DIR: stageDir, TEST_BIN: explicit },
+      repoRoot: root,
+      hostPlatform: 'linux',
+      hostArch: 'x64'
+    })
+    assert.equal(fromStage.found, archFallback)
+    assert.equal(fromStage.searched[0], stagedEmpty)
+
+    const targetRelease = writeBinaryFile(
+      path.join(root, 'apps', 'cli-rs', 'target', 'x86_64-unknown-linux-gnu', 'release', 'lody'),
+      'target-release'
+    )
+    const fromTarget = resolveRustBinarySource({
+      baseName: 'lody',
+      stageDirEnvVar: 'TEST_STAGE_DIR',
+      explicitBinEnvVar: 'TEST_BIN',
+      platform: 'linux',
+      arch: 'x64',
+      env: {},
+      repoRoot: root,
+      hostPlatform: 'darwin',
+      hostArch: 'arm64'
+    })
+    assert.equal(fromTarget.found, targetRelease)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+void test('shared core matrix build checks toolchain, installs missing targets, enforces glibc floor, and rejects failed cargo', () => {
+  const repo = makeTempDir('lody-rust-core-build-')
+  try {
+    const stageDir = path.join(repo, 'stage')
+    assert.throws(
+      () =>
+        buildAndStageRustBinaryForMatrix({
+          target: 'linux',
+          stageDir,
+          baseName: 'lody',
+          features: 'connected',
+          logPrefix: 'rust-cli',
+          repoRoot: repo,
+          env: {},
+          spawn: (cmd) =>
+            cmd === 'cargo-zigbuild'
+              ? { status: 1, stderr: 'not found' }
+              : { status: 0, stdout: 'x86_64-unknown-linux-gnu\n' }
+        }),
+      /cargo-zigbuild is required/
+    )
+
+    const makeSpawn = ({ glibc = '2.17', cargoStatus = 0, installed = '' } = {}) => {
+      const invoked = []
+      const spawn = (cmd, args = []) => {
+        invoked.push([cmd, args])
+        if (cmd === 'rustup' && args[0] === 'target' && args[1] === 'list') {
+          return { status: 0, stdout: installed }
+        }
+        if (cmd === 'cargo' && (args[0] === 'build' || args[0] === 'zigbuild')) {
+          const triple = args[args.indexOf('--target') + 1].replace(/\.2\.28$/, '')
+          writeBinaryFile(
+            path.join(repo, 'apps', 'cli-rs', 'target', triple, 'release', 'lody'),
+            'built-lody'
+          )
+          return { status: cargoStatus }
+        }
+        if (cmd === 'readelf') {
+          return { status: 0, stdout: `Name: GLIBC_${glibc}\nName: GLIBCXX_3.4.20\n` }
+        }
+        return { status: 0, stdout: '' }
+      }
+      return { spawn, invoked }
+    }
+
+    const ok = makeSpawn()
+    const staged = buildAndStageRustBinaryForMatrix({
+      target: 'linux',
+      stageDir,
+      baseName: 'lody',
+      features: 'connected',
+      logPrefix: 'rust-cli',
+      repoRoot: repo,
+      env: {},
+      spawn: ok.spawn
+    })
+    assert.equal(staged.length, 1)
+    assert.ok(
+      ok.invoked.some(
+        ([cmd, args]) =>
+          cmd === 'rustup' && args[0] === 'target' && args[2] === 'x86_64-unknown-linux-gnu'
+      )
+    )
+    assert.equal(readFileSync(path.join(stageDir, 'linux-x64', 'lody'), 'utf8'), 'built-lody')
+
+    const failedStageDir = path.join(repo, 'failed-stage')
+    assert.throws(
+      () =>
+        buildAndStageRustBinaryForMatrix({
+          target: 'linux',
+          stageDir: failedStageDir,
+          baseName: 'lody',
+          features: 'connected',
+          logPrefix: 'rust-cli',
+          repoRoot: repo,
+          env: {},
+          spawn: makeSpawn({ cargoStatus: 101 }).spawn
+        }),
+      /cargo build failed/
+    )
+    assert.equal(existsSync(path.join(failedStageDir, 'linux-x64', 'lody')), false)
+
+    assert.throws(
+      () =>
+        buildAndStageRustBinaryForMatrix({
+          target: 'linux',
+          stageDir: failedStageDir,
+          baseName: 'lody',
+          features: 'connected',
+          logPrefix: 'rust-cli',
+          repoRoot: repo,
+          env: {},
+          spawn: makeSpawn({ glibc: '2.35' }).spawn
+        }),
+      /requires GLIBC_2\.35, above the Linux floor GLIBC_2\.28/
+    )
+    assert.equal(existsSync(path.join(failedStageDir, 'linux-x64', 'lody')), false)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+void test('shared core --version smoke check is fatal and CLI parser supports env fallback', () => {
+  const root = makeTempDir('lody-rust-core-smoke-')
+  try {
+    const resourcesDir = path.join(root, 'Resources')
+    const packedCliDir = path.join(resourcesDir, 'app.asar.unpacked', 'resources', 'cli')
+    writeBinaryFile(path.join(packedCliDir, 'lody'), 'bin')
+
+    assert.throws(
+      () =>
+        assertPackagedRustBinary({
+          baseName: 'lody',
+          label: 'Rust CLI',
+          logPrefix: 'embedded-cli',
+          packedCliDir,
+          resourcesDir,
+          platform: 'linux',
+          arch: 'x64',
+          required: true,
+          verifyVersion: true,
+          hostPlatform: 'linux',
+          spawn: () => ({ status: 1, stderr: 'missing libfoo.so' })
+        }),
+      /failed --version.*missing libfoo\.so/s
+    )
+
+    assert.deepEqual(
+      parseBuildStageCliArgs(
+        [
+          'build-stage',
+          '--target',
+          'linux',
+          '--build-script',
+          'build:linux:release',
+          '--version',
+          '1.2.3'
+        ],
+        {
+          usage: 'Usage: test',
+          stageDirEnvVar: 'STAGE_DIR',
+          includeVersion: true,
+          env: { STAGE_DIR: '/tmp/stage' }
+        }
+      ),
+      {
+        target: 'linux',
+        buildScript: 'build:linux:release',
+        stageDir: '/tmp/stage',
+        version: '1.2.3'
+      }
+    )
+    assert.throws(
+      () => parseBuildStageCliArgs(['invalid'], { usage: 'Usage: test' }),
+      /Usage: test/
+    )
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

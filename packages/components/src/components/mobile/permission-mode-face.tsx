@@ -3,13 +3,14 @@ import { useTranslation } from 'react-i18next';
 import { Compass, Eye, PenLine, ShieldAlert, ShieldOff, type LucideIcon } from 'lucide-react';
 import { classifyPermissionModeFace, type PermissionModeFaceKind } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
 import { withClassName } from '@/lib/stylex';
 
 const styles = stylex.create({
   label: {
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: themeFontWeight.medium,
     lineHeight: 1,
     color: themeColors.mutedForeground,

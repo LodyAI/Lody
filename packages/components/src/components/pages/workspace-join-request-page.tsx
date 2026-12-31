@@ -1,12 +1,12 @@
 import * as stylex from '@stylexjs/stylex';
+import { Building2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { Alert } from '@lody/ui/alert';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { Textarea } from '@lody/ui/textarea';
 import { SecondaryPage, type SecondaryPageState } from '@/components/pages/secondary-page';
-// Placeholder workspace avatar until per-workspace avatars are supported.
-import workspaceAvatarPlaceholder from '@/assets/icon-transparent.png';
 
 export type WorkspaceJoinPageState =
   | 'loading'
@@ -27,6 +27,8 @@ export interface WorkspaceJoinRequestPageProps {
   currentEmail?: string | null;
   reason: string;
   errorMessage?: string | null;
+  /** Inline submission error rendered beside the form without discarding user input. */
+  submitError?: string | null;
   onReasonChange: (reason: string) => void;
   onContinue: () => void;
   onVerifyEmail: () => void;
@@ -36,15 +38,21 @@ export interface WorkspaceJoinRequestPageProps {
   onBackHome: () => void;
 }
 
+const MAX_REASON_LENGTH = 1000;
+
 const styles = stylex.create({
-  avatar: {
-    width: 26,
-    height: 26,
-    objectFit: 'contain',
+  workspaceIcon: {
+    color: colors.secondaryLabel,
   },
   field: {
     display: 'flex',
     flexDirection: 'column',
+    gap: space[2],
+  },
+  labelRow: {
+    display: 'flex',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
     gap: space[2],
   },
   label: {
@@ -52,6 +60,16 @@ const styles = stylex.create({
     lineHeight: text.subheadlineLeading,
     fontWeight: 500,
     color: colors.label,
+  },
+  charCount: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.tertiaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+    flexShrink: 0,
+  },
+  charCountLimit: {
+    color: colors.secondaryLabel,
   },
 });
 
@@ -70,6 +88,7 @@ const PAGE_STATE: Record<WorkspaceJoinPageState, SecondaryPageState> = {
 };
 
 const HEADING_ID = 'join-request-title';
+const ERROR_ID = 'join-request-submit-error';
 
 export function WorkspaceJoinRequestPage({
   state,
@@ -77,6 +96,7 @@ export function WorkspaceJoinRequestPage({
   currentEmail,
   reason,
   errorMessage,
+  submitError,
   onReasonChange,
   onContinue,
   onVerifyEmail,
@@ -87,18 +107,17 @@ export function WorkspaceJoinRequestPage({
 }: WorkspaceJoinRequestPageProps) {
   const { t } = useTranslation();
   const name = workspaceName?.trim() || t('joinRequest.workspaceFallback', 'Workspace');
-  const avatar = (
-    <img
-      src={workspaceAvatarPlaceholder}
-      alt=""
+  const workspaceMark = (
+    <Building2
+      size={20}
+      strokeWidth={1.6}
       aria-hidden="true"
-      draggable={false}
-      {...stylex.props(styles.avatar)}
+      {...stylex.props(styles.workspaceIcon)}
     />
   );
   const common = {
     state: PAGE_STATE[state],
-    from: avatar,
+    from: workspaceMark,
     markLabel: t('invite.markLabel', 'Workspace and Lody'),
   };
   const backHome = (
@@ -136,12 +155,12 @@ export function WorkspaceJoinRequestPage({
         description={errorMessage || t('common.tryAgain')}
         actions={
           <>
+            {backHome}
             {onRetry && (
               <Button size="large" onClick={onRetry}>
                 {t('common.retry', 'Retry')}
               </Button>
             )}
-            {backHome}
           </>
         }
       />
@@ -189,6 +208,7 @@ export function WorkspaceJoinRequestPage({
         {...common}
         title={name}
         description={t('joinRequest.pending', 'Request sent. The workspace owner will review it.')}
+        actions={backHome}
       />
     );
   }
@@ -214,6 +234,7 @@ export function WorkspaceJoinRequestPage({
 
   // form, submitting, rejected
   const submitting = state === 'submitting';
+  const hasSubmitError = Boolean(submitError);
   return (
     <form
       aria-labelledby={HEADING_ID}
@@ -252,21 +273,45 @@ export function WorkspaceJoinRequestPage({
         }
       >
         <div {...stylex.props(styles.field)}>
-          <label htmlFor="join-request-reason" {...stylex.props(styles.label)}>
-            {t('joinRequest.reasonLabel', 'Why do you want to join?')}
-          </label>
+          <div {...stylex.props(styles.labelRow)}>
+            <label htmlFor="join-request-reason" {...stylex.props(styles.label)}>
+              {t('joinRequest.reasonLabel', 'Why do you want to join?')}
+            </label>
+            <span
+              aria-hidden="true"
+              {...stylex.props(
+                styles.charCount,
+                reason.length >= MAX_REASON_LENGTH && styles.charCountLimit
+              )}
+            >
+              {reason.length} / {MAX_REASON_LENGTH}
+            </span>
+          </div>
           <Textarea
             id="join-request-reason"
             rows={4}
             value={reason}
-            maxLength={1000}
+            maxLength={MAX_REASON_LENGTH}
             disabled={submitting}
+            aria-invalid={hasSubmitError || undefined}
+            aria-describedby={hasSubmitError ? ERROR_ID : undefined}
             placeholder={t(
               'joinRequest.reasonPlaceholder',
               'Share context for the workspace owner…'
             )}
+            onKeyDown={(event) => {
+              if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                event.preventDefault();
+                if (reason.trim() && !submitting) onSubmit();
+              }
+            }}
             onChange={(event) => onReasonChange(event.target.value)}
           />
+          {submitError ? (
+            <Alert.Root tone="danger" id={ERROR_ID}>
+              <Alert.Description>{submitError}</Alert.Description>
+            </Alert.Root>
+          ) : null}
         </div>
       </SecondaryPage>
     </form>

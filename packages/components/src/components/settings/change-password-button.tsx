@@ -1,10 +1,10 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AnimatePresence, motion } from 'framer-motion';
 import { ArrowLeft } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { toast } from '@/lib/toast';
 import { describeAccountActionError } from '@/lib/account-action-error';
@@ -39,7 +39,7 @@ const styles = stylex.create({
   steps: { position: 'relative', overflow: 'hidden', paddingBlock: space[1] },
   field: { display: 'flex', flexDirection: 'column', gap: space[1.5] },
   fields: { display: 'flex', flexDirection: 'column', gap: space[3] },
-  error: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.destructive },
+  error: { margin: 0, fontSize: text.footnoteSize, lineHeight: 1.375, color: colors.destructive },
   icon: { width: '14px', height: '14px', flexShrink: 0 },
 });
 
@@ -68,7 +68,12 @@ export function ChangePasswordButton({
   const [isVerifying, setIsVerifying] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  // Closing retires the attempt: its late answer must not reach the next form.
+  const attempt = useRef(0);
+
   const reset = () => {
+    attempt.current += 1;
+    setIsVerifying(false);
     setStep(0);
     setDirection(1);
     setCurrentPassword('');
@@ -78,17 +83,16 @@ export function ChangePasswordButton({
   };
 
   const handleOpenChange = (next: boolean) => {
-    if (isSubmitting || isVerifying) return;
     setOpen(next);
     if (!next) reset();
   };
 
   const handleSetup = async () => {
+    setOpen(false);
     setIsSubmitting(true);
     try {
       await onSetupPassword();
       toast.success(t('settings.profile.password.setupSent'));
-      setOpen(false);
     } catch (err) {
       toast.error(t('settings.profile.password.setupFailed'), {
         description: describeAccountActionError(err, t),
@@ -105,19 +109,21 @@ export function ChangePasswordButton({
       return;
     }
     if (onVerifyCurrentPassword) {
+      const own = attempt.current;
       setIsVerifying(true);
       setError(null);
       try {
         const valid = await onVerifyCurrentPassword(currentPassword);
+        if (attempt.current !== own) return;
         if (!valid) {
           setError(t('settings.profile.password.currentIncorrect'));
           return;
         }
       } catch {
-        setError(t('settings.profile.password.verifyFailed'));
+        if (attempt.current === own) setError(t('settings.profile.password.verifyFailed'));
         return;
       } finally {
-        setIsVerifying(false);
+        if (attempt.current === own) setIsVerifying(false);
       }
     }
     setError(null);
@@ -143,13 +149,16 @@ export function ChangePasswordButton({
       return;
     }
     setError(null);
+    const own = attempt.current;
     setIsSubmitting(true);
     try {
       await onChangePassword({ currentPassword, newPassword });
       // Success: the account is signing out; just close the dialog.
       setOpen(false);
     } catch {
-      setError(t('common.error') + ' ' + t('common.tryAgain'));
+      const message = t('common.error') + ' ' + t('common.tryAgain');
+      if (attempt.current === own) setError(message);
+      else toast.error(message);
     } finally {
       setIsSubmitting(false);
     }
@@ -324,12 +333,7 @@ export function ChangePasswordButton({
                 </Dialog.Description>
               </Dialog.Header>
               <Dialog.Footer>
-                <Button
-                  variant="secondary"
-                  size="small"
-                  onClick={() => handleOpenChange(false)}
-                  disabled={isSubmitting}
-                >
+                <Button variant="secondary" size="small" onClick={() => handleOpenChange(false)}>
                   {t('common.cancel')}
                 </Button>
                 <Button

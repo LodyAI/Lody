@@ -8,6 +8,8 @@ import {
   isTouchInput,
   recordInputBottom,
   shouldAbsorbPendingShift,
+  stepPointerHeld,
+  stepPointerScrollEnd,
   withInputGesture,
   type InputState,
   type MomentumStats,
@@ -59,7 +61,7 @@ export class ConversationScrollUpdateLoopError extends Error {
   }
 }
 /** A downward scroll that ends this close to the real bottom re-arms follow. */
-const REARM_DISTANCE_PX = 4;
+const REARM_DISTANCE_PX = 20;
 /** Scroll ranges remembered per scroll sequence (see {@link ScrollGesture}). */
 const MAX_GESTURE_BOTTOMS = 32;
 /** How long a send (or a smooth jump) takes to glide to its target. */
@@ -99,7 +101,7 @@ export interface ScrollHost {
   /** Signed origin shift (up for growth, down for shrinkage); needs reliable native scrollend. */
   setContentShift?(px: number): void;
   setExtent(px: number): void;
-  setReplyRoom(px: number): void;
+  setReplyRoom(px: number, disclosureSpace?: boolean): void;
   writeScrollTop(value: number): void;
   scrollBy(delta: number): void;
   /**
@@ -199,8 +201,10 @@ export class ScrollController {
   private viewportKnown = false;
   private extent = 0;
   private replyRoom = 0;
-  /** Temporary room below a manually toggled disclosure, released by reader movement. */
+  /** Temporary room below a manually toggled disclosure, grown only before reader movement. */
   private disclosureSpace = false;
+  /** Whether current non-zero `replyRoom` originated from a disclosure collapse. */
+  private disclosureReplyRoom = false;
   private lastObserved: Observed | null = null;
   private pendingExternalMove = false;
   private tx: Transaction | null = null;
@@ -242,7 +246,10 @@ export class ScrollController {
       this.entryAnchorToken = initialEntry.token;
       this.pendingEntryAnchor = initialEntry;
     }
-    if (!hasEntryAnchor && saved?.intent.kind === 'read') {
+    if (
+      saved?.intent.kind === 'read' &&
+      (!hasEntryAnchor || initialEntry?.preserveReadIntent === true)
+    ) {
       const { anchor, screenY, replyRoom, disclosureSpace } = saved.intent;
       this.intent = { kind: 'read', anchor, screenY };
       this.replyRoom =
@@ -250,6 +257,7 @@ export class ScrollController {
           ? replyRoom
           : 0;
       this.disclosureSpace = disclosureSpace === true;
+      this.disclosureReplyRoom = this.disclosureSpace && this.replyRoom > 0;
     } else {
       this.intent = { kind: 'follow' };
     }
@@ -297,14 +305,19 @@ export class ScrollController {
       return;
     }
     if (request.mode === 'follow') {
-      if (this.rows.length > 0 && this.intent.kind === 'follow') {
+      if (
+        this.rows.length > 0 &&
+        (this.intent.kind === 'follow' ||
+          (request.preserveReadIntent && this.intent.kind === 'read'))
+      ) {
         this.completedEntryToken = request.token;
         this.pendingEntryAnchor = null;
         this.appliedEntryAnchor = null;
       } else {
         if (
           this.pendingEntryAnchor?.token !== request.token ||
-          this.pendingEntryAnchor.mode !== 'follow'
+          this.pendingEntryAnchor.mode !== 'follow' ||
+          this.pendingEntryAnchor.preserveReadIntent !== request.preserveReadIntent
         ) {
           this.tx = null;
         }
@@ -556,16 +569,14 @@ export class ScrollController {
     if (held) {
       this.cancelEntryAnchor();
       this.cancelDiscreteFrame();
-      this.input = {
-        kind: 'pointer',
-        gesture: this.input.kind === 'pointer' ? this.input.gesture : null,
-      };
+      this.input = stepPointerHeld(this.input, true).state;
       return;
     }
-    if (this.input.kind === 'pointer') {
-      this.input = this.input.gesture
-        ? { kind: 'settling', gesture: this.input.gesture }
-        : IDLE_INPUT;
+    const { state, settledGesture } = stepPointerHeld(this.input, false);
+    this.input = state;
+    if (settledGesture) {
+      this.rearmAtGestureBottom(settledGesture);
+      if (this.contentShift !== 0) this.run('origin-settle', true);
     }
   }
 
@@ -659,7 +670,7 @@ export class ScrollController {
       return;
     }
     if (previous.kind === 'pointer') {
-      this.input = { kind: 'pointer', gesture: null };
+      this.input = stepPointerScrollEnd(previous);
       return;
     }
     this.cancelDiscreteFrame();
@@ -697,8 +708,10 @@ export class ScrollController {
     this.cancelEntryAnchor();
     this.resetReaderInput();
     this.cancelGlide();
-    this.setIntent({ kind: 'read', anchor: anchorOfRow(row, offsetPx), screenY });
+    this.setIntent({ kind: 'read', anchor: anchorOfRow(row, offsetPx), screenY }, false, true);
     this.disclosureSpace = true;
+    this.disclosureReplyRoom = true;
+    if (this.replyRoom > 0) this.syncReplyRoom(this.replyRoom);
     // The click's state update and this commit are batched; measure the new body.
     this.host.requestCommit(false);
   }
@@ -708,24 +721,34 @@ export class ScrollController {
     this.cancelEntryAnchor();
     this.resetReaderInput();
     this.cancelGlide();
-    this.setIntent({ kind: 'follow' });
+    if (this.host.isSuppressed() && !this.hidden && this.rows.length > 0 && !this.tx) {
+      this.clearDisclosureSpace();
+      this.disclosureReplyRoom = false;
+      this.intent = { kind: 'follow' };
+    } else {
+      this.setIntent({ kind: 'follow' });
+    }
     this.run('scroll-to-bottom', true);
   }
 
-  /** Put row `index` at the viewport's top edge (outline and search jumps). */
-  jumpToIndex(index: number, smooth = false): void {
-    if (this.disposed) return;
+  /** Put row `index` at `screenY` from the viewport's top edge (outline and search jumps). */
+  jumpToIndex(index: number, smooth = false, screenY = 0): void {
     const row = this.rows[index];
+    if (row) this.jumpToRow(row.key, 0, smooth, screenY);
+  }
+
+  /** Put the point `offsetPx` into a row, or above it when negative, at `screenY`. */
+  jumpToRow(rowKey: string, offsetPx: number, smooth = false, screenY = 0): void {
+    if (this.disposed) return;
+    const row = this.rows[this.geometry.indexOfKey(rowKey)];
     if (!row) return;
     this.cancelEntryAnchor();
     this.resetReaderInput();
     this.cancelGlide();
-    const anchor = this.anchorForRow(index);
-    if (!anchor) return;
-    const settle: Intent = { kind: 'read', anchor, screenY: 0 };
+    const settle: Intent = { kind: 'read', anchor: anchorOfRow(row, offsetPx), screenY };
     this.setIntent(settle);
     if (smooth && !this.host.prefersReducedMotion()) {
-      this.startGlide(row.key, 0, settle);
+      this.startGlide(rowKey, screenY - offsetPx, settle);
       return;
     }
     this.run('jump', true);
@@ -869,12 +892,14 @@ export class ScrollController {
     if (this.intent.kind !== 'read') {
       return { formatVersion: 1, intent: { kind: 'follow' }, sizes };
     }
+    const persistDisclosureSpace =
+      this.disclosureSpace || (this.disclosureReplyRoom && this.replyRoom > 0);
     return {
       formatVersion: 1,
       intent: {
         ...this.intent,
         ...(this.replyRoom > 0 ? { replyRoom: this.replyRoom } : {}),
-        ...(this.disclosureSpace ? { disclosureSpace: true } : {}),
+        ...(persistDisclosureSpace ? { disclosureSpace: true } : {}),
       },
       sizes,
     };
@@ -933,7 +958,13 @@ export class ScrollController {
     this.reshown = false;
     this.refreshViewport(reshown || !this.viewportKnown);
     const appliedEntry = this.applyPendingEntryAnchor();
-    if (this.host.isSuppressed() && this.intent.kind === 'follow') this.release('suppressed');
+    if (
+      reason !== 'scroll-to-bottom' &&
+      this.host.isSuppressed() &&
+      this.intent.kind === 'follow'
+    ) {
+      this.release('suppressed');
+    }
     const sampled = this.readScrollTop();
     let movement: MovementClass = 'none';
     if (
@@ -968,6 +999,7 @@ export class ScrollController {
   private hasApplicablePendingEntryAnchor(): boolean {
     const pending = this.pendingEntryAnchor;
     if (!pending || pending.token <= this.completedEntryToken) return false;
+    if (pending.preserveReadIntent && this.intent.kind === 'read') return this.rows.length > 0;
     if (pending.mode === 'follow') return this.rows.length > 0;
     if (pending.rowKey === null) return pending.synced && this.rows.length > 0;
     return this.geometry.indexOfKey(pending.rowKey) >= 0;
@@ -977,6 +1009,13 @@ export class ScrollController {
     const pending = this.pendingEntryAnchor;
     if (!pending || pending.token <= this.completedEntryToken) {
       this.pendingEntryAnchor = null;
+      return false;
+    }
+    if (pending.preserveReadIntent && this.intent.kind === 'read') {
+      if (this.rows.length === 0) return false;
+      this.completedEntryToken = pending.token;
+      this.pendingEntryAnchor = null;
+      this.appliedEntryAnchor = null;
       return false;
     }
     if (pending.mode === 'follow') {
@@ -1057,23 +1096,34 @@ export class ScrollController {
       const screenY =
         index < 0 ? this.contentTop : this.contentTop + this.geometry.offset(index) - destination;
       const usable = this.viewportHeight - screenY - this.paddingBottom;
+      const handoffSent = () => {
+        this.cancelGlide();
+        if (this.host.isSuppressed()) {
+          const anchor = this.anchorAt(tx.logicalSampled, this.committedPlan);
+          if (anchor) {
+            this.setIntent({ kind: 'read', anchor, screenY: 0 });
+            return;
+          }
+        }
+        this.setIntent({ kind: 'follow' });
+      };
       if (index < 0) {
-        this.cancelGlide();
-        this.setIntent({ kind: 'follow' });
+        handoffSent();
       } else if (this.geometry.size(index) > usable) {
-        this.cancelGlide();
-        this.setIntent({ kind: 'follow' });
+        handoffSent();
       } else {
         const needed = destination + this.viewportHeight - this.paddingBottom - bottomLimit;
         if (needed <= 0) {
-          this.cancelGlide();
-          this.setIntent({ kind: 'follow' });
+          handoffSent();
         } else {
           room = needed;
         }
       }
     }
-    if (this.intent.kind === 'follow') room = 0;
+    if (this.intent.kind === 'follow') {
+      room = 0;
+      this.disclosureReplyRoom = false;
+    }
     if (this.intent.kind === 'read' && this.disclosureSpace) {
       const position = this.readTargetScrollTop(this.intent);
       if (position !== null) {
@@ -1083,6 +1133,7 @@ export class ScrollController {
           this.viewportHeight,
           Math.max(0, position + this.viewportHeight - this.paddingBottom - bottomLimit)
         );
+        if (room > 0) this.disclosureReplyRoom = true;
       }
     }
 
@@ -1102,7 +1153,7 @@ export class ScrollController {
     // 1. grow, 2. write, 3. shrink, 4. read back (extent ownership).
     this.recordBottom(Math.max(0, this.host.readScrollHeight() - this.viewportHeight));
     this.host.setExtent(Math.max(extentBefore, total));
-    this.host.setReplyRoom(Math.max(roomBefore, room));
+    this.syncReplyRoom(Math.max(roomBefore, room));
     // Layout changes above a touch reader must not write the native offset:
     // WebKit ends its fling on compensation and discards writes while
     // overscrolled. Shift the content origin instead until the gesture ends in
@@ -1162,7 +1213,7 @@ export class ScrollController {
     }
     if (releasedShift && this.contentShift === 0) this.host.setContentShift?.(0);
     this.host.setExtent(total);
-    this.host.setReplyRoom(room);
+    this.syncReplyRoom(room);
     this.extent = total;
     const actual = this.readScrollTop();
     const maxNow = Math.max(0, this.host.readScrollHeight() - this.viewportHeight);
@@ -1238,6 +1289,13 @@ export class ScrollController {
     accepted: boolean
   ): void {
     this.tx = null;
+    if (
+      tx.reason === 'scroll-to-bottom' &&
+      this.host.isSuppressed() &&
+      this.intent.kind === 'follow'
+    ) {
+      this.release('suppressed');
+    }
     const covered = this.isCovered(actual, this.committedPlan);
     this.callbacks.onDiagnostic?.({
       reason: tx.reason,
@@ -1538,7 +1596,7 @@ export class ScrollController {
     const last = this.lastObserved;
     if (movement === 'reader') {
       this.cancelEntryAnchor();
-      this.disclosureSpace = false;
+      this.clearDisclosureSpace();
       // Scroll steps precede animation callbacks. Actual movement confirms the
       // input for this sequence; a no-op input expires without needing scrollend.
       this.cancelDiscreteFrame();
@@ -1649,12 +1707,26 @@ export class ScrollController {
     const next = Math.min(this.replyRoom, Math.max(0, needed));
     if (next !== this.replyRoom) {
       this.replyRoom = next;
-      this.host.setReplyRoom(next);
+      this.syncReplyRoom(next);
     }
   }
 
-  private setIntent(intent: Intent, preserveInput = false): void {
+  private syncReplyRoom(px: number): void {
+    if (px <= 0) this.disclosureReplyRoom = false;
+    this.host.setReplyRoom(px, (this.disclosureSpace || this.disclosureReplyRoom) && px > 0);
+  }
+
+  private clearDisclosureSpace(): void {
+    if (!this.disclosureSpace) return;
     this.disclosureSpace = false;
+    if (this.replyRoom > 0) this.syncReplyRoom(this.replyRoom);
+  }
+
+  private setIntent(intent: Intent, preserveInput = false, preserveDisclosureSpace = false): void {
+    if (!preserveDisclosureSpace) {
+      this.clearDisclosureSpace();
+      if (intent.kind !== 'read') this.disclosureReplyRoom = false;
+    }
     this.intent = intent;
     if (intent.kind !== 'read' && !preserveInput) this.resetReaderInput();
     const sticky = intent.kind !== 'read';

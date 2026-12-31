@@ -26,6 +26,10 @@ import {
   SessionHistoryView,
 } from '../src/components/sessions/session-history-reader';
 import { WINDOW_DRAG_REGION_CLASS, WINDOWS_CAPTION_PAD_CLASS } from '../src/ui/window-drag-region';
+import {
+  AuthenticatedConvexContext,
+  type AuthenticatedConvexContextValue,
+} from '../src/hooks/use-authenticated-convex';
 import { initI18n } from '../src/i18n';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 
@@ -94,6 +98,25 @@ const platform: PlatformProvider = {
     ...TEST_CLOUD_PLATFORM.identity,
     session: createStaticStore({ status: 'authenticated', user: { id: 'member' } }),
   },
+  cloudApi: {
+    ...TEST_CLOUD_PLATFORM.cloudApi,
+    useQuery: () => undefined,
+    useMutation: () => async () => {
+      throw new Error('Reading history must not write to the cloud');
+    },
+    useAction: () => async () => {
+      throw new Error('Reading history must not run a cloud action');
+    },
+  },
+};
+const authenticatedConvex: AuthenticatedConvexContextValue = {
+  authSessionId: 'member-auth-session',
+  isAuthenticated: true,
+  isLoading: false,
+  isRecovering: false,
+  confirmedUnauthenticated: false,
+  claimAutomaticCommand: () => false,
+  requestAuthRecovery: () => {},
 };
 beforeEach(async () => {
   await initI18n('en');
@@ -209,15 +232,17 @@ afterEach(async () => {
 async function render(onBack?: () => void) {
   await act(async () =>
     root.render(
-      <PlatformContext.Provider value={platform}>
-        <Provider store={store}>
-          <SessionHistoryReader
-            rootSessionId={sessionId}
-            sessionId={sessionId}
-            onMobileBack={onBack}
-          />
-        </Provider>
-      </PlatformContext.Provider>
+      <AuthenticatedConvexContext.Provider value={authenticatedConvex}>
+        <PlatformContext.Provider value={platform}>
+          <Provider store={store}>
+            <SessionHistoryReader
+              rootSessionId={sessionId}
+              sessionId={sessionId}
+              onMobileBack={onBack}
+            />
+          </Provider>
+        </PlatformContext.Provider>
+      </AuthenticatedConvexContext.Provider>
     )
   );
 }
@@ -238,6 +263,40 @@ async function selectCopy() {
       .click()
   );
 }
+
+it.each([
+  { role: 'admin', offered: true },
+  { role: 'member', offered: false },
+  { role: null, offered: false },
+] as const)(
+  'offers permanent deletion of an archived conversation only to a verified admin; role=$role',
+  async ({ role, offered }) => {
+    store.set(runtimeAtom, {
+      ...store.get(runtimeAtom)!,
+      protectedMemberRole: { get: () => role, subscribe: () => () => {} },
+    });
+    const cached = store.get(sessionMetaCacheAtom);
+    const roomId = getSessionRoomId(sessionId);
+    store.set(sessionMetaCacheAtom, {
+      ...cached,
+      [roomId]: { ...cached[roomId]!, isArchived: true },
+    });
+    await render();
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click()
+    );
+    const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    expect(items.some((item) => item.textContent === 'Copy')).toBe(true);
+    const remove = items.find((item) => item.textContent === 'Delete permanently');
+    expect(Boolean(remove)).toBe(offered);
+    if (remove) {
+      await act(async () => remove.click());
+      expect(document.body.textContent).toContain('Delete permanently?');
+    }
+    // Opening the entry only asks for confirmation.
+    expect(machineOperations).toBe(0);
+  }
+);
 
 it('opens published read-only Roost history with an offline owner', async () => {
   const runtime = store.get(runtimeAtom)!;

@@ -1295,13 +1295,9 @@ pub(crate) fn write_remote_workspace_catalog(
         .collect();
 
     for ws in &bootstrap.workspaces {
-        let existing = workspaces.get(&ws.workspace_id).filter(|workspace| {
-            has_e2ee_evidence(workspace)
-                || workspace
-                    .get("contentMode")
-                    .and_then(Value::as_str)
-                    .is_some_and(|mode| mode != "plaintext")
-        });
+        let existing = workspaces
+            .get(&ws.workspace_id)
+            .filter(|workspace| !lody_ports::is_cached_plaintext_catalog_workspace(workspace));
         if existing.is_some() {
             lody_telemetry::tracing::warn!(
                 workspace_id = %ws.workspace_id,
@@ -1350,7 +1346,7 @@ pub(crate) fn write_remote_workspace_catalog(
     }
 
     for (workspace_id, workspace) in &mut workspaces {
-        let is_local_workspace = workspace_id.starts_with("lw_")
+        let is_local_workspace = lody_ports::is_local_workspace_id(workspace_id)
             || workspace.get("slug").and_then(Value::as_str) == Some("local");
         if remote_ids.contains(workspace_id.as_str())
             || has_e2ee_evidence(workspace)
@@ -1414,14 +1410,7 @@ pub(crate) fn write_remote_workspace_catalog(
 }
 
 pub(crate) fn has_e2ee_evidence(workspace: &Value) -> bool {
-    workspace.get("contentMode").and_then(Value::as_str) == Some("e2ee")
-        || workspace
-            .get("genesisHash")
-            .and_then(Value::as_str)
-            .is_some_and(|hash| !hash.trim().is_empty())
-        || ["e2eeBinding", "e2ee", "encryption"]
-            .iter()
-            .any(|key| workspace.get(*key).is_some_and(|value| !value.is_null()))
+    lody_ports::has_e2ee_catalog_evidence(workspace)
 }
 
 pub(crate) fn read_cached_remote_workspace_catalog(
@@ -1447,8 +1436,30 @@ pub(crate) fn read_cached_remote_workspace_catalog(
                 .and_then(Value::as_str)
                 .unwrap_or("active")
                 == "active"
-                && workspace.get("contentMode").and_then(Value::as_str) == Some("plaintext")
-                && !has_e2ee_evidence(workspace)
+                && lody_ports::is_cached_plaintext_catalog_workspace(workspace)
+                && workspace
+                    .get("workspaceId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|ws_id| {
+                        let disk_evidence = if lody_ports::names_local_workspace(ws_id) {
+                            lody_ports::CatalogE2eeEvidence::None
+                        } else {
+                            catalog_path.parent().map_or(
+                                lody_ports::CatalogE2eeEvidence::None,
+                                |dir| {
+                                    crate::startup_workspaces::classify_disk_e2ee_catalog_or_binding(
+                                        dir, ws_id,
+                                    )
+                                },
+                            )
+                        };
+                        lody_ports::allows_cached_plaintext_catalog_workspace(
+                            &catalog,
+                            workspace,
+                            ws_id,
+                            disk_evidence,
+                        )
+                    })
         })
         .filter_map(|workspace| {
             Some(lody_app::RemoteCatalogWorkspace {
@@ -1473,57 +1484,6 @@ pub(crate) fn read_cached_remote_workspace_catalog(
         machine_name,
         workspaces,
     })
-}
-
-pub(crate) fn ensure_local_catalog(
-    data_dir: &Path,
-    catalog_path: &Path,
-    machine_id: &str,
-    default_machine_name: &str,
-    uid: &str,
-    derived_workspace_id: &str,
-    now_ms: u64,
-) {
-    if !catalog_path.exists() {
-        let tmp_catalog = data_dir.join("workspace-catalog.json.tmp");
-        let default_catalog = json!({
-            "version": 1,
-            "identity": { "userId": uid },
-            "machine": {
-                "machineId": machine_id,
-                "machineName": default_machine_name
-            },
-            "workspaces": [
-                {
-                    "workspaceId": derived_workspace_id,
-                    "name": "Lody",
-                    "slug": "local",
-                    "role": "owner",
-                    "contentMode": "plaintext",
-                    "state": "active",
-                    "cachedAt": now_ms,
-                    "machine": {
-                        "machineId": machine_id,
-                        "machineName": default_machine_name,
-                        "cachedAt": now_ms
-                    }
-                }
-            ],
-            "sessions": []
-        });
-        if let Ok(raw_cat) = serde_json::to_vec_pretty(&default_catalog)
-            && fs::write(&tmp_catalog, raw_cat).is_ok()
-        {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600))
-                    .log_debug_if_err("data_plane.chmod_default_catalog");
-            }
-            fs::rename(&tmp_catalog, catalog_path)
-                .log_warn_if_err("data_plane.rename_default_catalog");
-        }
-    }
 }
 
 const DATA_PLANE_PAYLOAD_WRAPPER_OVERHEAD_BYTES: usize = 256;
@@ -1704,14 +1664,6 @@ fn encode_delta_payloads(
                 out.push(encoded);
             }
             Ok(out)
-        }
-        DataPlaneDelta::FlockBinary { data_base64 } => {
-            if data_base64.len() > max_payload_bytes {
-                return Err(LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
-            }
-            let encoded = serde_json::to_value(DataPlaneDelta::FlockBinary { data_base64 })
-                .map_err(|_| LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE)?;
-            Ok(vec![encoded])
         }
     }
 }
@@ -2300,27 +2252,6 @@ async fn handle_client_line(
                         return;
                     }
                     DataPlaneDelta::FlockJson { bundle }
-                }
-                "flock-binary" => {
-                    let Some(b64) = payload_val.get("dataBase64").and_then(Value::as_str) else {
-                        return;
-                    };
-                    if b64.len() > hub.limits.max_payload_bytes {
-                        send_room_error(
-                            tx,
-                            workspace_id,
-                            peer_id,
-                            None,
-                            &room_val,
-                            LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE,
-                            "Flock binary payload exceeded local data-plane budget",
-                            true,
-                        );
-                        return;
-                    }
-                    DataPlaneDelta::FlockBinary {
-                        data_base64: b64.to_string(),
-                    }
                 }
                 _ => return,
             };

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Effect } from 'effect';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { LocalProjectControlRequest, LocalProjectId } from '@lody/shared';
+import type { LocalProjectControlRequest, LocalProjectId, WorkspaceId } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   handleLocalProjectWorktreeConfigRequest,
@@ -213,6 +213,63 @@ describe('project worktree', () => {
     expect(await readLocalProjectWorktreeCleanup(projectId)).toEqual({
       scripts: { bash: 'keep' },
       timeoutMs: 1234,
+    });
+  });
+});
+
+const registeredProject = (workspace: string, id: string, name: string, rootPath: string) => ({
+  workspaceId: `ws-${workspace}` as WorkspaceId,
+  workspaceName: workspace,
+  localProjectId: id as LocalProjectId,
+  name,
+  rootPath,
+});
+const appInOne = registeredProject('One', 'lp-app', 'app', '/work/app');
+const appInTwo = registeredProject('Two', 'lp-app', 'Site', '/work/app');
+const otherApp = registeredProject('One', 'lp-other', 'app', '/old/app');
+const cwd = '/work';
+
+describe('selectProjectsToRename', () => {
+  // Import after the worktree suite's vi.resetModules(), and not as a static binding.
+  async function selectProjectsToRename(
+    ...args: Parameters<(typeof import('./project'))['selectProjectsToRename']>
+  ) {
+    const projectModule = await import('./project');
+    return projectModule.selectProjectsToRename(...args);
+  }
+
+  it('finds a project by id, name or path', async () => {
+    for (const selector of ['lp-app', 'app', '/work/app', './app']) {
+      expect(await selectProjectsToRename([appInOne], selector, { cwd })).toEqual({
+        ok: true,
+        projects: [appInOne],
+      });
+    }
+  });
+
+  it('never guesses between projects that share a name', async () => {
+    const projects = [appInOne, otherApp];
+    expect((await selectProjectsToRename(projects, 'app', { cwd, allWorkspaces: true })).ok).toBe(
+      false
+    );
+    expect(await selectProjectsToRename(projects, '/old/app', { cwd })).toEqual({
+      ok: true,
+      projects: [otherApp],
+    });
+  });
+
+  it('asks which workspace when one folder is registered in several', async () => {
+    const projects = [appInOne, appInTwo];
+    expect((await selectProjectsToRename(projects, '/work/app', { cwd })).ok).toBe(false);
+    expect(await selectProjectsToRename(projects, '/work/app', { cwd, workspace: 'two' })).toEqual({
+      ok: true,
+      projects: [appInTwo],
+    });
+    expect(
+      await selectProjectsToRename(projects, '/work/app', { cwd, allWorkspaces: true })
+    ).toEqual({
+      ok: true,
+      projects,
     });
   });
 });

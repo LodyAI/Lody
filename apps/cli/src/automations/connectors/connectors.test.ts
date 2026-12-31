@@ -1,15 +1,18 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   formatConnectorTriggerSummary,
+  getWorkspaceFlockDocId,
   isBotBackgroundContextSession,
   parseBotTriggerWakePrompt,
+  readBotWorkItemsFromBotFlock,
   readSessionPendingDecision,
-  readWorkspaceBotTriggersFromFlock,
-  readWorkspaceBotWorkItemsFromFlock,
+  readWorkspaceBotFromFlock,
   resolveGitHubTriggerRepos,
   schedulePolicyTriggerId,
-  writeWorkspaceBotWorkItemToFlock,
+  writeBotWorkItemToBotFlock,
+  writeWorkspaceBotToFlock,
   type BotTriggerReceiptMeta,
+  type MachineId,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -20,6 +23,13 @@ import {
   disposeTrackedServices,
 } from './connector-test-harness.test-support';
 import { githubConnectorPlugin, type GitHubConnectorCursor } from './github';
+import { createDefaultConnectorRegistry } from './registry';
+import {
+  buildConnectorSetupRenderContext,
+  defineConnectorSetupKit,
+  getConnectorSetupStep,
+  renderConnectorSetupStepGenui,
+} from './setup-kit';
 
 const json = (body: unknown, init?: ResponseInit) =>
   new Response(JSON.stringify(body), { status: 200, ...init });
@@ -125,7 +135,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
     expect(upsertRes.ok).toBe(true);
 
-    expect(readWorkspaceBotTriggersFromFlock(h.flock, h.botId).trg_gh_bugs).toMatchObject({
+    expect(upsertRes.triggers?.find((item) => item.id === 'trg_gh_bugs')).toMatchObject({
       id: 'trg_gh_bugs',
       pluginId: 'github',
       title: 'GitHub Bug Monitor',
@@ -169,7 +179,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       ],
     });
 
-    const workingItems = Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId));
+    const workingItems = Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()));
     expect(workingItems).toHaveLength(1);
     expect(workingItems[0]).toMatchObject({
       origin: 'trigger',
@@ -196,7 +206,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
     expect(settled).toBe(true);
 
-    expect(Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId))[0]?.stage).toBe(
+    expect(Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()))[0]?.stage).toBe(
       'done'
     );
     expect(readSessionPendingDecision(h.metaMap.get(h.coordinatorId))).toBeNull();
@@ -291,7 +301,9 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(readSessionPendingDecision(h.metaMap.get(h.coordinatorId))).toMatchObject({
       title: '是否派发回滚任务？',
     });
-    expect(Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId))[0]).toMatchObject({
+    expect(
+      Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()))[0]
+    ).toMatchObject({
       origin: 'trigger',
       pluginId: 'github',
       stage: 'blocked',
@@ -335,7 +347,13 @@ describe('BotTriggerService & pluggable connectors', () => {
     await h.service.runPass();
 
     const contextMeta = h.findTriggerContextSession('trg_auto')!;
-    const wakeTurnId = (await h.getQueue(contextMeta.id))[0]!.userTurnId;
+    const wake = (await h.getQueue(contextMeta.id))[0]!;
+    const wakeTurnId = wake.userTurnId;
+    expect(parseBotTriggerWakePrompt(wake.acpSessionConfig.prompt)).toMatchObject({
+      policyMode: 'auto_delegate',
+      allowedRoleIds: ['role-triage'],
+      maxChildrenPerRun: 2,
+    });
 
     await expect(
       h.service.assertDelegationAllowed({
@@ -439,8 +457,9 @@ describe('BotTriggerService & pluggable connectors', () => {
       },
     });
     expect(upsertRes.ok).toBe(true);
-    expect(readWorkspaceBotTriggersFromFlock(h.flock, h.botId)).toMatchObject({
-      trg_bot_survives_reset: { id: 'trg_bot_survives_reset', title: 'Bot Issue Watch' },
+    expect(upsertRes.triggers?.find((item) => item.id === 'trg_bot_survives_reset')).toMatchObject({
+      id: 'trg_bot_survives_reset',
+      title: 'Bot Issue Watch',
     });
 
     h.resetPrimarySession(newSessionId, h.now() + 1_000);
@@ -462,7 +481,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     const contextQueue = await h.getQueue(contextMeta.id);
     expect(contextQueue).toHaveLength(1);
 
-    const flockItems = Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId));
+    const flockItems = Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()));
     expect(flockItems).toHaveLength(1);
     expect(flockItems[0]).toMatchObject({
       origin: 'trigger',
@@ -486,7 +505,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         )
       )
     ).toBe(true);
-    expect(Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId))[0]?.stage).toBe(
+    expect(Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()))[0]?.stage).toBe(
       'done'
     );
 
@@ -495,11 +514,11 @@ describe('BotTriggerService & pluggable connectors', () => {
       triggerId: 'trg_bot_survives_reset',
     });
     expect(deleteRes.ok).toBe(true);
-    expect(readWorkspaceBotTriggersFromFlock(h.flock, h.botId)).toEqual({});
+    expect(deleteRes.triggers).toEqual([]);
     expect(h.metaMap.get(contextMeta.id)?.isArchived).toBe(true);
   });
 
-  it('avoids Workspace Flock writes on no-op polls and repeated errors while serving live lastCheckAt via status', async () => {
+  it('keeps triggers completely out of Workspace Flock across upserts, polls, errors, and recovery while serving live snapshots via status', async () => {
     let failMode: string | null = null;
     const h = await createTriggerHarness({
       workspaceId: 'workspace-flock-quiet' as WorkspaceId,
@@ -521,42 +540,38 @@ describe('BotTriggerService & pluggable connectors', () => {
         policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
       },
     });
-    expect(h.getFlockWriteCount()).toBe(1);
+    expect(h.getFlockWriteCount()).toBe(0);
 
     for (let i = 0; i < 3; i += 1) {
       h.advanceBy(61_000);
       await h.service.runPass();
     }
-    expect(h.getFlockWriteCount()).toBe(1);
-    expect(
-      readWorkspaceBotTriggersFromFlock(h.flock, h.botId).trg_quiet?.lastCheckAt
-    ).toBeUndefined();
+    expect(h.getFlockWriteCount()).toBe(0);
 
     const statusRes = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
     expect(statusRes.ok).toBe(true);
     expect(statusRes.lastCheckAtByTriggerId?.trg_quiet).toBe(h.now());
+    expect(statusRes.triggers?.find((item) => item.id === 'trg_quiet')?.lastCheckAt).toBe(h.now());
 
     failMode = 'upstream unavailable';
     h.advanceBy(61_000);
     await h.service.runPass();
-    expect(h.getFlockWriteCount()).toBe(2);
-    expect(readWorkspaceBotTriggersFromFlock(h.flock, h.botId).trg_quiet?.lastError).toBeTruthy();
+    expect(h.getFlockWriteCount()).toBe(0);
+    const errStatus = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
+    expect(errStatus.triggers?.find((item) => item.id === 'trg_quiet')?.lastError).toBeTruthy();
 
     h.advanceBy(61_000);
     await h.service.runPass();
-    expect(h.getFlockWriteCount()).toBe(2);
+    expect(h.getFlockWriteCount()).toBe(0);
 
     failMode = null;
     h.advanceBy(61_000);
     await h.service.runPass();
-    expect(h.getFlockWriteCount()).toBe(3);
+    expect(h.getFlockWriteCount()).toBe(0);
+    const recoveredStatus = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
     expect(
-      readWorkspaceBotTriggersFromFlock(h.flock, h.botId).trg_quiet?.lastError
+      recoveredStatus.triggers?.find((item) => item.id === 'trg_quiet')?.lastError
     ).toBeUndefined();
-
-    h.advanceBy(61_000);
-    await h.service.runPass();
-    expect(h.getFlockWriteCount()).toBe(3);
   });
 
   it('rotates the trigger background context session when turn count or age cap is reached and archives the old context', async () => {
@@ -654,7 +669,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         offset: 7_000,
       },
     ]) {
-      writeWorkspaceBotWorkItemToFlock(h.flock, h.botId, {
+      writeBotWorkItemToBotFlock(await h.getBotStateFlock(), {
         id: item.id,
         title: item.title,
         stage: item.stage,
@@ -696,7 +711,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       advanceBeforeOutcomeMs: 5_000,
     });
 
-    const remaining = readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId);
+    const remaining = readBotWorkItemsFromBotFlock(await h.getBotStateFlock());
     expect(remaining['chat-done-keep']).toBeDefined();
     expect(remaining['trg-blocked-keep']).toBeDefined();
     expect(remaining['trg-done-old-1']).toBeUndefined();
@@ -783,7 +798,9 @@ describe('BotTriggerService & pluggable connectors', () => {
         )
       )
     ).toHaveLength(1);
-    expect(Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId))[0]).toMatchObject({
+    expect(
+      Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()))[0]
+    ).toMatchObject({
       origin: 'trigger',
       pluginId: 'schedule',
       stage: 'done',
@@ -797,7 +814,24 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(runNowRes.ok).toBe(true);
     expect(runNowRes.matchedCount).toBe(1);
     expect(scheduleContexts()).toHaveLength(2);
-    expect(scheduleContexts().find((m) => m.id !== firstRunCtx.id)?.isArchived).toBe(false);
+    const secondRunCtx = scheduleContexts().find((m) => m.id !== firstRunCtx.id)!;
+    expect(secondRunCtx.isArchived).toBe(false);
+
+    // A missing assistant entry is a failed read, not an intentional silent result.
+    await h.service.handleTurnOutcome({
+      sessionId: secondRunCtx.id,
+      turnId: (await h.getQueue(secondRunCtx.id))[0]!.userTurnId!,
+      outcomeKind: 'succeeded',
+    });
+    expect(
+      Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock())).find(
+        (wi) => wi.contextSessionId === secondRunCtx.id
+      )
+    ).toMatchObject({ stage: 'blocked' });
+    expect((await h.getHistory(newSessionId)).at(-1)?.items?.[0]).toMatchObject({
+      name: 'bot_trigger_receipt',
+      meta: { outcome: 'failed' },
+    });
 
     h.setNow(Date.parse('2026-12-13T12:00:00.000Z'));
     await h.service.runPass();
@@ -1089,5 +1123,195 @@ describe('BotTriggerService & pluggable connectors', () => {
     );
     expect(delta.events.map((e) => e.dedupKey)).toEqual(['github:acme/healthy:issue.opened:9']);
     expect(delta.nextCursor.repoStreamSince?.['acme/newrepo:issue.opened']).toBe(t1);
+  });
+
+  it('enforces setupKit invariants, scopes non-secret context strictly, and renders fence-safe GenUI cards', () => {
+    // defineConnectorSetupKit fails closed on duplicate step IDs, empty/fence-breaking templates, and unsafe reference keys.
+    expect(() =>
+      defineConnectorSetupKit('test-plugin', {
+        skillMarkdown: '# Guide',
+        steps: [
+          { id: 'portal', title: 'A', summary: 'a', genuiTemplate: '<Card />' },
+          { id: 'portal', title: 'B', summary: 'b', genuiTemplate: '<Card />' },
+        ],
+      })
+    ).toThrow(/duplicate setup step id/);
+    expect(() =>
+      defineConnectorSetupKit('test-plugin', {
+        skillMarkdown: '# Guide',
+        steps: [{ id: 'portal', title: 'A', summary: 'a', genuiTemplate: '```evil```' }],
+      })
+    ).toThrow(/triple backticks/);
+    expect(() =>
+      defineConnectorSetupKit('test-plugin', {
+        skillMarkdown: '# Guide',
+        steps: [{ id: 'portal', title: 'A', summary: 'a', genuiTemplate: '<Card />' }],
+        references: { 'skill.md': 'collision' },
+      })
+    ).toThrow(/invalid setupKit reference path/);
+    expect(() =>
+      defineConnectorSetupKit('test-plugin', {
+        skillMarkdown: '# Guide',
+        steps: [{ id: 'portal', title: 'A', summary: 'a', genuiTemplate: '<Card />' }],
+        references: { '../escape.md': 'bad' },
+      })
+    ).toThrow(/invalid setupKit reference path/);
+
+    const registry = createDefaultConnectorRegistry();
+    const github = registry.get('github')!;
+    const githubCtx = buildConnectorSetupRenderContext({
+      plugin: github,
+      pluginStatus: {
+        status: 'local_cli',
+        source: 'gh',
+        hints: { suggestedRepos: ['LodyAI/Lody'] },
+      },
+    });
+    expect(githubCtx.pluginKind).toBe('trigger');
+    expect(githubCtx.connected).toBe(true);
+    expect(githubCtx.authStatus).toBe('local_cli');
+    expect(githubCtx.suggestedRepos).toEqual(['LodyAI/Lody']);
+    const githubFenced = renderConnectorSetupStepGenui(
+      getConnectorSetupStep(github, 'trigger')!,
+      githubCtx
+    );
+    expect(githubFenced.startsWith('```genui\nconst CTX = ')).toBe(true);
+    expect(githubFenced).toContain('LodyAI/Lody');
+
+    const discord = registry.get('discord')!;
+    // Unconnected channel context never leaks knownGroups belonging to other connections.
+    const unconnectedCtx = buildConnectorSetupRenderContext({
+      plugin: discord,
+      knownGroups: [
+        { connectionId: 'conn_other', chatId: 'ch_foreign', title: 'Foreign', lastSeenAt: 10 },
+      ],
+    });
+    expect(unconnectedCtx.pluginKind).toBe('channel');
+    if (unconnectedCtx.pluginKind === 'channel') {
+      expect(unconnectedCtx.knownGroups).toEqual([]);
+      expect(unconnectedCtx.supportsThreads).toBe(true);
+    }
+
+    const ctx = buildConnectorSetupRenderContext({
+      plugin: discord,
+      connection: {
+        id: 'conn_dc_1',
+        pluginId: 'discord',
+        title: 'Discord · Lody',
+        enabled: true,
+        machineId: 'm1' as import('@lody/shared').MachineId,
+        remoteBotId: '123456789012345678',
+        remoteBotName: 'LodyBot',
+        config: {
+          pluginId: 'discord',
+          // Undeclared keys and secret keys are stripped defensively by allowlist + secret exclusion.
+          settings: {
+            applicationId: '123456789012345678',
+            botToken: 'MUST_NEVER_LEAK',
+            undeclaredKey: 'SHOULD_BE_STRIPPED',
+          },
+          channel: {
+            enableDm: true,
+            enableGroupAt: true,
+            replyToMessage: true,
+            accessPolicy: 'owner_only',
+            groupSessionScope: 'per_thread',
+            allowedGroupIds: ['ch_1'],
+          },
+        },
+        boundIdentities: [],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      knownGroups: [
+        {
+          connectionId: 'conn_dc_1',
+          chatId: 'ch_1',
+          title: 'eng ```</script>',
+          lastSeenAt: 10,
+        },
+        {
+          connectionId: 'conn_other',
+          chatId: 'ch_2',
+          title: 'Other Connection Group',
+          lastSeenAt: 20,
+        },
+      ],
+      targetBotId: 'bot:specialist:u1:discord' as import('@lody/shared').BotId,
+      targetBotName: 'Discord Ops ```</script>',
+    });
+
+    expect(ctx.pluginKind).toBe('channel');
+    if (ctx.pluginKind !== 'channel') throw new Error('expected channel context');
+    expect(ctx.targetBotId).toBe('bot:specialist:u1:discord');
+    expect(ctx.targetBotName).toBe('Discord Ops ```</script>');
+    expect(ctx.settings).toEqual({ applicationId: '123456789012345678' });
+    expect(ctx.knownGroups).toEqual([{ chatId: 'ch_1', title: 'eng ```</script>', allowed: true }]);
+    const inviteStep = getConnectorSetupStep(discord, 'invite')!;
+    const fenced = renderConnectorSetupStepGenui(inviteStep, ctx);
+    expect(fenced.startsWith('```genui\nconst CTX = ')).toBe(true);
+    expect(fenced.endsWith('\n```')).toBe(true);
+    expect(fenced).toContain('"targetBotId":"bot:specialist:u1:discord"');
+    expect(fenced).not.toContain('MUST_NEVER_LEAK');
+    expect(fenced).not.toContain('SHOULD_BE_STRIPPED');
+    // Untrusted group title backticks/brackets are escaped so they cannot break out of the fence.
+    const inner = fenced.slice('```genui\n'.length, -'\n```'.length);
+    expect(inner).not.toContain('```');
+    expect(inner).not.toContain('</script>');
+  });
+
+  it('fences due trigger polls without spinning when the Bot moves or is archived', async () => {
+    const h = await createTriggerHarness({
+      workspaceId: 'ws-trg-fence' as WorkspaceId,
+      machineId: 'machine-old' as MachineId,
+      project: { kind: 'github', repoFullName: 'LodyAI/Lody', branch: 'main' },
+    });
+    let pollCalls = 0;
+    h.responses.set('/repos/LodyAI/Lody/issues', () => {
+      pollCalls += 1;
+      return json([]);
+    });
+
+    await h.service.handleAction(h.coordinatorId, {
+      kind: 'upsert',
+      payload: {
+        triggerId: 'trg_fence_1',
+        title: 'Issue Watch',
+        enabled: true,
+        config: { ...SAMPLE_GITHUB_TRIGGER_CONFIG, pollIntervalSec: 60 },
+        instruction: 'Watch issues',
+        policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 1 },
+      },
+    });
+    pollCalls = 0;
+
+    // Move Bot away: due poll must NOT call GitHub and must advance next_poll_at (no spin-loop).
+    const flockHandle = await h.manager.repo.openFlockDoc!(
+      getWorkspaceFlockDocId('ws-trg-fence' as WorkspaceId)
+    );
+    const bot = readWorkspaceBotFromFlock(flockHandle.flock, h.botId)!;
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      ...bot,
+      machineId: 'machine-new' as MachineId,
+      revision: bot.revision + 1,
+    });
+    h.advanceBy(120_000);
+    await h.service.runPass();
+    expect(pollCalls).toBe(0);
+
+    // Archive Bot: next due pass disables the trigger cleanly instead of spinning.
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      ...bot,
+      machineId: 'machine-old' as MachineId,
+      isArchived: true,
+      revision: bot.revision + 2,
+    });
+    h.advanceBy(120_000);
+    await h.service.runPass();
+    expect(pollCalls).toBe(0);
+    expect(
+      h.service.listForSession(h.coordinatorId, h.botId).find((t) => t.id === 'trg_fence_1')
+        ?.enabled
+    ).toBe(false);
   });
 });

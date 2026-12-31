@@ -13,7 +13,7 @@ import { Checkbox } from '@lody/ui/checkbox';
 import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { control, corner, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { control, corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { CollapsibleSection, FormMessage } from './form-primitives';
 
 const ABSOLUTE_PATH_PATTERN = /^(?:\/|~(?:[/\\]|$)|[a-zA-Z]:[\\/]|\\\\)/;
@@ -23,13 +23,13 @@ const styles = stylex.create({
   group: { display: 'flex', flexDirection: 'column', gap: space[3] },
   consent: {
     margin: 0,
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.5,
     color: colors.secondaryLabel,
   },
   hint: {
     margin: 0,
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: 1.375,
     color: colors.secondaryLabel,
   },
@@ -71,11 +71,11 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     fontWeight: 500,
     color: colors.label,
   },
-  stale: { flexShrink: 0, fontSize: '10px', color: colors.warning },
+  stale: { flexShrink: 0, fontSize: text.captionSize, color: colors.warning },
   rowPath: {
     display: 'block',
     minWidth: 0,
@@ -83,7 +83,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontFamily: MONO,
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: colors.secondaryLabel,
   },
   inputRow: { display: 'flex', gap: space[2] },

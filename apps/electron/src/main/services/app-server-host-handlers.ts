@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-passkey'
 import { AppServerRpcError } from '@lody/shared/node/app-server-pipe'
 import { z } from 'zod'
-import { JSONRPC_ERROR_CODES } from '../../shared/app-server-wire'
+import { JSONRPC_ERROR_CODES } from '@lody/shared/app-server-wire'
 import type { DesktopSafeStorage } from '../e2ee-custody.mjs'
 import { base64url, desktopPasskeyPort } from './e2ee-passkey-macos.mjs'
 import type { HostControlRequestHandler } from './app-server-host-control'
@@ -617,7 +617,14 @@ export function createHostRequestHandlers(
       const before = source.getCachedSessionIdentity()
       let token: string | null = null
       let verifiedUserId: string | null = null
-      if (source.getBootstrapSession) {
+      const cachedBootstrap =
+        credentialKind === 'session' && !p.forceRefresh
+          ? source.getCachedBootstrapSession?.()
+          : null
+      if (cachedBootstrap?.token && cachedBootstrap.userId) {
+        token = cachedBootstrap.token
+        verifiedUserId = cachedBootstrap.userId
+      } else if (source.getBootstrapSession) {
         const bootstrap = await source.getBootstrapSession()
         token = bootstrap?.token ?? null
         verifiedUserId = bootstrap?.userId ?? null
