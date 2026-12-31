@@ -23,8 +23,10 @@ Internal extension UI and discovery require Developer mode and the Internal exte
 - Confirming dialogs follow the root [interaction rule](../../AGENTS.md#interaction):
   close first, then run the write through `src/lib/run-confirmed-action.ts`. A form uses
   `useConfirmedForm`, whose failure toast reopens it with the typed input; an
-  irreversible action sets `offerRetry: false`. Show the pending or optimistic state on the affected row or
-  control, and disable only that control against a duplicate.
+  irreversible action sets `offerRetry: false`. Answers to join requests do not use it
+  (`src/hooks/use-answer-member-join.ts`): who waits and what a seat costs may have changed,
+  so their failure toast leads back to the question. Show the pending or optimistic state on
+  the affected row or control, and disable only that control against a duplicate.
 - Add Storybook coverage for new presentational components and meaningful states.
 - All user-visible copy must go through i18n.
 - Compact number units (K/M/B vs 万/亿) follow the product language via

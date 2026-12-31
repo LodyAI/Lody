@@ -59,9 +59,11 @@ The plan-usage Provider picker in [`home/tiles.tsx`](home/tiles.tsx) closes when
 Provider is selected, including the current selection. Its radio items explicitly
 set `closeOnClick`; Base UI otherwise keeps radio menus open.
 
-The stage also tells its group how tall it is: [`landing-stage.ts`](landing-stage.ts) provides
-the stage and group elements, and `useLandingRoom` turns them into the height the dashboard may
-take (the stage less the rest of the group, independent of the dashboard's own height). The
+Home notices scroll with the greeting and boards above the docked composer. Only the centred
+group waits for the first encrypted workspace notices to settle. The composer and notices have
+separate retry boundaries so a failure in one does not unmount the other.
+[`useLandingRoom`](landing-stage.ts) subtracts the notices and the rest of the group from the
+stage height, independent of the dashboard's own height. The
 dashboard converts that to rows for `layoutHomeNow`, folds the "now" board when one row per list
 does not fit, and `now-board.tsx` opens a whole list by growing the pressed tile over the board
 while the rest steps back (`home/focus-motion.ts`). [Why](../../../../../.agents/notes/implemented/feature/2026-10-16-home-week-tiles.md#fitting-the-window-2026-10-18).

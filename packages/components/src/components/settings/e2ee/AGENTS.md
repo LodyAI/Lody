@@ -14,9 +14,11 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   invitations, join requests). Each renders `E2eeWorkspaceConsole`, which owns one control
   reader while mounted (route rules apply). No other settings page opens management ports;
   General and Account only link there, through `openSettings` and its `encryptionSection`.
-  Never add a second place to manage members or a dialog over Settings. Scope probes and
-  late results by account/workspace; notify only the corresponding provider after
-  verified refresh.
+  Never add a second place to manage members. The only dialog over Settings is the question
+  about a join request, which `E2eeJoinRequests` opens on any page of the workspace. It reads
+  who waits for Home, the gear and the settings list; only Members reads the list itself,
+  because it also needs the invitations and the seat price. Scope probes and late results by
+  account/workspace; notify only the corresponding provider after verified refresh.
 - Pure panel stories use synthetic states; the hook/wrapper own the real entry.
   [Decision](../../../../../../.agents/notes/implemented/architecture/2026-10-27-e2ee-manual-key-management.md).
 - Machine sharing uses only the native read/update ports, scoped by account,
@@ -40,22 +42,32 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   or missing results stay unfinished, and a saved but unverified workspace keeps its
   continue action.
   It shows this workspace first, then the ways to open the backup, marked as shared by
-  all of the person's encrypted workspaces, then a summary of the other workspaces that
-  expands to each name and status. Only a `verified` status reads as backed up. A
-  `revoked` status reads as not backed up, and its next step is replacing the backup,
-  because that backup can never cover the workspace again.
+  all encrypted workspaces, then a summary of the others that expands to each name and
+  status. Only a `verified` status reads as backed up. The account's own recovery device in
+  the open workspace's verified ledger reads as unconfirmed, because a replacement made
+  elsewhere may not cover this workspace; a missing local record alone never
+  reads as not backed up. A `revoked` status reads as not backed up and leads to replacing
+  the backup, which can never cover the workspace again.
   Keep at most one primary action in the section, and exactly one whenever this host has
   a next step to offer. Give every failure card one next step that does something,
   with diagnostics secondary.
   Authorizing this device always opens pairing, never the device list.
-- The encrypted chat landing shows one setup prompt at a time: the recovery reminder leads,
-  and the next prompt is its child. Nothing shows until the first recovery read answers, so
-  a prompt is never replaced while someone uses it.
+- The encrypted Home shows a device the person may not know and, below it, one more prompt:
+  their own new device, someone who wants to join, a workspace this device cannot open, and
+  last the setup card. Each takes the next as its child and holds it back until its own first
+  answer. After 5 seconds (`E2eeFirstAnswers`) a read without an
+  answer counts as unknown and hides nothing. The setup card reads every row from
+  the host, never from what was clicked. An embedded landing shows only the offer to run
+  agents.
 - `RecoveryVaultSection` runs over `RecoveryPort` (`recovery-port.ts`) in Settings, on
   `/recovery` and on the page for a workspace that cannot be opened. The last one passes
   `restoreOnly`: restoring leads in every state, including an unreadable plan, with no backup
   setup, replacement or other workspaces' backups. When no way this device supports opens
-  the backup, it says so and names another device instead of showing nothing. Browser-shaped
+  the backup, it says so and names another device instead of showing nothing.
+  `E2eeRecoverySetup` runs over the same port after creating a workspace and from
+  Home's setup card. Both create vaults and back up workspaces through
+  `create-recovery-vault.ts` and `back-up-workspace.ts`. The setup step counts a replacement as done only when the host names
+  its workspace in `proven`. Browser-shaped
   hosts supply a port via `E2eeRecoveryHostContext`; desktop wraps main in
   `recovery-desktop-port.ts`. Never call IPC directly. The port returns outcomes only:
   the host owns unlocks, file pickers, passkey ceremonies and Argon2id password derivation.
@@ -64,11 +76,12 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   with a passkey from This workspace passes that workspace to `createWithPasskey`; a host
   that returns `backup` set it up from the vault it just opened, so the person sees two
   passkey prompts instead of three, and the section skips its own setup. Web, mobile and
-  desktop main all do this; a `Failed` backup leaves This workspace to back up. The naming
-  dialog says how many passkey confirmations follow before any system sheet appears.
+  desktop main all do this; a `Failed` backup leaves This workspace to back up. The
+  naming dialog in Settings and the setup step say how many passkey confirmations follow
+  before any system sheet appears.
   If macOS reports that local passkey creation is not configured, keep the target workspace
   when offering a password, a file or a phone. Only open the nearby-device picker on request.
-  Dismissing a system prompt must not trigger another prompt.
+  Dismissing a system prompt must not trigger another.
 - A host that cannot create, check or replace a recovery file sets that operation to
   null, and the section hides the action rather than offering one that dead-ends. A
   replacement such a host cannot continue is shown as one to finish on the device that
@@ -76,18 +89,19 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   and something can be restored. A passkey removal that settled keeps its outcome even when the host cannot read
   the list again; the section then drops the stale list instead of reporting a failure. A host-owned `Section` is accepted only
   while hosts move to the port. A host with neither, or with the renderer recovery switch
-  off, composes no section: the page says recovery is unavailable on this device,
-  never an empty section, and offers no recovery shortcut. The section shows loading until
+  off, composes no section: the page says recovery is unavailable on this device
+  and offers no recovery shortcut. The section shows loading until
   its first plan answers; a host's `e2ee_recovery_disabled` refusal shows recovery as
-  off with no actions. The switch never enables main's vault.
+  off without actions. The switch never enables main's vault.
 
 - Restore progress is observational: show each adopted result while peers wait, keep
   partial key recovery distinct, and key rows by workspace id because names repeat.
   Scope observers and final results to the originating account, port and operation;
   leaving the section detaches observation, never cancels the producer or its journal.
-- After a restore, the lost-access page offers the step towards deleting only when the backup
-  does not cover this workspace; before one, "no backup" leads there. Leaving an encrypted
-  workspace is not offered (`canLeave: false`): members ask an owner or admin to remove them.
+- After a restore, the lost-access page offers “See who can help” only when the backup does
+  not cover this workspace; before one, “None of these” leads there. Deleting is behind it,
+  for an Owner only. Nobody can leave an encrypted workspace: members ask an owner or admin
+  to remove them and invite them again.
   A `Pending`, `Unconfirmed` or failed row is checked or retried instead. A partial key
   restore of this workspace still opens it, marked partial.
 - Settings > Account shows its recovery row only in encrypted workspaces and opens the
