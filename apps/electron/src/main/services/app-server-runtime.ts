@@ -341,9 +341,14 @@ export type RuntimeState =
       readonly kind: 'starting'
       readonly generation: number
       readonly promise: Promise<boolean>
+      releaseSpawn?: () => Promise<void>
     }
   | ActiveRuntimeState
-  | { readonly kind: 'shutting_down'; readonly generation: number }
+  | {
+      readonly kind: 'shutting_down'
+      readonly generation: number
+      readonly startupRelease?: Promise<boolean>
+    }
 
 export type AgentSubsystemState =
   | {
@@ -617,9 +622,11 @@ export class AppServerRuntime {
     this.spawnAppServer =
       options.spawnAppServer ??
       (async ({ binaryPath, dataDir, onOutput, onExit }) => {
+        const generation = this.startGeneration
         const hostSecret = randomBytes(32).toString('hex')
         const runId = randomUUID()
         const spawnEnv = (await options.resolveUserProcessEnv?.()) ?? { ...process.env }
+        if (generation !== this.startGeneration) throw new Error('app_server_start_cancelled')
         // Strip inherited platform/endpoint overrides so untrusted shell vars cannot
         // redirect lody-app-server away from Electron's logged-in target.
         for (const key of [
@@ -919,16 +926,38 @@ export class AppServerRuntime {
     gen: number
   ): Promise<SpawnedAppServerHandle> {
     let spawnedRef: SpawnedAppServerHandle | null = null
-    const spawned = await this.spawnAppServer({
+    const starting =
+      this.state.kind === 'starting' && this.state.generation === gen ? this.state : null
+    const pending = this.spawnAppServer({
       binaryPath,
       dataDir,
       onOutput: (event) => this.recordOutput(event),
       onExit: ({ code, signal }) => {
         this.handleSpawnedServerExit(gen, spawnedRef, code, signal)
       }
+    }).then((handle) => {
+      if (!starting) {
+        spawnedRef = handle
+        return handle
+      }
+      // Quit can race both readiness and the host handshake. Share exactly
+      // this child's release with the stale-generation branch of startInternal.
+      let stopped: Promise<void> | undefined
+      spawnedRef = {
+        ...handle,
+        stop: () => (stopped ??= handle.stop())
+      }
+      return spawnedRef
     })
-    spawnedRef = spawned
-    return spawned
+    if (starting) {
+      starting.releaseSpawn = async () => {
+        const child = await pending.catch(() => null)
+        if (!child) return
+        await child.stop()
+        await child.exited
+      }
+    }
+    return await pending
   }
 
   private handleSpawnedServerExit(
@@ -1603,6 +1632,7 @@ export class AppServerRuntime {
    * When disabled (default Stable), performs zero work and spawns zero processes.
    */
   async start(): Promise<boolean> {
+    if (this.state.kind === 'shutting_down' && this.state.startupRelease) return false
     if (this.state.kind === 'active') return true
     if (this.state.kind === 'starting') {
       return await this.state.promise
@@ -3130,7 +3160,27 @@ export class AppServerRuntime {
     }
   }
 
+  private async drainStartingServer(released: Promise<boolean>): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      // A timeout ends the wait, never the cleanup. A late spawn is still
+      // stopped and can never become an active host in this generation.
+      const done = await Promise.race([
+        released,
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), this.shutdownHandoffTimeoutMs)
+        })
+      ])
+      if (!done) throw new Error('app_server_start_cleanup_unconfirmed')
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
   async shutdown(reason = 'runtime_shutdown'): Promise<void> {
+    if (this.state.kind === 'shutting_down' && this.state.startupRelease) {
+      return this.drainStartingServer(this.state.startupRelease)
+    }
     const gen = ++this.startGeneration
     const previousState = this.state
     const active = previousState.kind === 'active' ? previousState : null
@@ -3139,7 +3189,14 @@ export class AppServerRuntime {
     }
     this.clearEarlyPortBroker()
     this.serverCrashTracker.reset()
-    this.state = { kind: 'shutting_down', generation: gen }
+    const startupRelease =
+      reason === 'app_quit' && previousState.kind === 'starting' && previousState.releaseSpawn
+        ? previousState.releaseSpawn().then(
+            () => true,
+            () => false
+          )
+        : undefined
+    this.state = { kind: 'shutting_down', generation: gen, startupRelease }
 
     try {
       if (active && active.recoveryRequired !== null) {
@@ -3189,7 +3246,10 @@ export class AppServerRuntime {
         })
       }
 
-      if (!active) return
+      if (!active) {
+        if (startupRelease) await this.drainStartingServer(startupRelease)
+        return
+      }
 
       const manager = active.manager
       const hostControl = getHostControl(active)
@@ -3235,9 +3295,14 @@ export class AppServerRuntime {
         }
       }
     } finally {
-      if (this.state.kind === 'shutting_down' && this.state.generation === gen) {
-        this.state = { kind: 'stopped' }
+      const finish = (confirmed: boolean) => {
+        if (confirmed && this.state.kind === 'shutting_down' && this.state.generation === gen) {
+          this.state = { kind: 'stopped' }
+        }
       }
+      // A deadline cannot release an outstanding writer for reuse.
+      if (startupRelease) void startupRelease.then(finish)
+      else finish(true)
     }
   }
 

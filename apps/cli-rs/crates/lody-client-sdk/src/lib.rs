@@ -34,7 +34,7 @@ use lody_app_protocol::next::{
     Ack, CONTROL_BYTES, Call, Capabilities, Change, Changed, CommandReply, Error, InputKey,
     Invalidation, MESSAGE_BYTES, Notice, Page, PageRequest, Patch, PointQuery, PointRead, Read,
     Receipt, Refresh, Reply, Request, ScopeId, Snapshot, StopOutcome, StopTurn, Submit, Watch,
-    WatchId, Window, check_size,
+    WatchId, Window, check_size, encoded_len, validate_page,
 };
 
 #[cfg(not(feature = "atomic-ids"))]
@@ -104,6 +104,7 @@ impl Connection {
             id: WatchId(call.id),
             watch,
             baseline: None,
+            baseline_bytes: 0,
             state: State::Waiting(call.id),
             applied: 0,
             acknowledged: 0,
@@ -288,6 +289,7 @@ pub struct View {
     id: WatchId,
     watch: Watch,
     baseline: Option<Snapshot>,
+    baseline_bytes: u32,
     state: State,
     applied: u32,
     acknowledged: u32,
@@ -307,6 +309,10 @@ pub enum Update {
 pub enum Retry {
     Backoff(u8),
     AwaitAccess(ScopeId),
+}
+
+fn u32_digits(n: u32) -> i64 {
+    i64::from(n.max(1).ilog10()) + 1
 }
 
 impl View {
@@ -348,11 +354,24 @@ impl View {
             self.close();
             return Err(Error::InvalidRequest);
         }
-        if let Err(reason) = next.validate(id, &self.watch.window) {
-            self.close();
-            return Err(reason);
-        }
+        let reply_bytes = match next.validated_len(id, &self.watch.window) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                self.close();
+                return Err(reason);
+            }
+        };
+        let limit = self.watch.window.bytes.min(MESSAGE_BYTES);
+        let adjusted = i64::from(reply_bytes) + u32_digits(self.id.0) - u32_digits(id);
+        let baseline_bytes = match u32::try_from(adjusted).ok().filter(|&n| n <= limit) {
+            Some(bytes) => bytes,
+            None => {
+                self.close();
+                return Err(Error::BudgetTooSmall);
+            }
+        };
         self.baseline = Some(next);
+        self.baseline_bytes = baseline_bytes;
         self.applied = covered;
         self.acknowledged = covered;
         self.state = State::Live;
@@ -432,6 +451,21 @@ impl View {
                 {
                     return Err(Error::Gap);
                 }
+                let win_limit = self.watch.window.bytes.min(MESSAGE_BYTES);
+                let text_delta = encoded_len(&append_text.text, win_limit)?
+                    .checked_sub(2)
+                    .ok_or(Error::InvalidRequest)?;
+                let old_info_bytes = encoded_len(&current.page.info, win_limit)?;
+                let new_info_bytes = encoded_len(&meta.info, win_limit)?;
+                let next_bytes = i64::from(self.baseline_bytes)
+                    + i64::from(text_delta)
+                    + (i64::from(new_info_bytes) - i64::from(old_info_bytes))
+                    + (u32_digits(revision.0) - u32_digits(current.page.revision.0))
+                    + (u32_digits(meta.row_version.0) - u32_digits(row.version.0));
+                let next_bytes = u32::try_from(next_bytes)
+                    .ok()
+                    .filter(|&n| n <= win_limit)
+                    .ok_or(Error::BudgetTooSmall)?;
                 row.body
                     .try_reserve(append_text.text.len())
                     .map_err(|_| Error::Busy)?;
@@ -439,7 +473,8 @@ impl View {
                 row.version = meta.row_version;
                 current.page.info = meta.info;
                 current.page.revision = revision;
-                current.validate(self.id.0, &self.watch.window)?;
+                validate_page(&current.page, &self.watch.window)?;
+                self.baseline_bytes = next_bytes;
                 self.applied = seq;
                 Ok(Update::Applied)
             }
@@ -452,8 +487,9 @@ impl View {
                     push: current.push,
                     page,
                 };
-                replacement.validate(self.id.0, &self.watch.window)?;
+                let next_bytes = replacement.validated_len(self.id.0, &self.watch.window)?;
                 *current = replacement;
+                self.baseline_bytes = next_bytes;
                 self.applied = seq;
                 Ok(Update::Applied)
             }
@@ -562,6 +598,7 @@ impl View {
     fn revoke(&mut self) {
         self.state = State::Revoked;
         self.baseline = None;
+        self.baseline_bytes = 0;
     }
 
     /// Closing a read for a local fault never revokes the user's draft.
@@ -570,6 +607,7 @@ impl View {
             self.state = State::Closed;
         }
         self.baseline = None;
+        self.baseline_bytes = 0;
     }
 }
 
@@ -659,8 +697,8 @@ mod tests {
     use super::*;
     use alloc::string::ToString;
     use lody_app_protocol::next::{
-        ClientRole, Consistency, Coverage, Message, PageInfo, Projection, Push, Query, Revision,
-        SessionId, Sync, TurnId, WorkspaceId,
+        AppendText, ClientRole, Consistency, Coverage, Field, Message, Meta, PageInfo, Projection,
+        Push, Query, Revision, SessionId, Sync, TurnId, WorkspaceId,
     };
 
     const SCOPE: ScopeId = ScopeId(7);
@@ -945,6 +983,86 @@ mod tests {
             Err(Error::Closed)
         );
         assert!(revoked.page().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn patch_incremental_byte_accounting_matches_full_encoding_and_rejects_overflow()
+    -> Result<(), Error> {
+        let full_len = |v: &View| {
+            encoded_len(
+                &Reply {
+                    id: v.id().0,
+                    result: v.baseline.as_ref().unwrap(),
+                },
+                MESSAGE_BYTES,
+            )
+            .unwrap()
+        };
+        let patch_frame = |v: &View, seq: u32, rev: u32, text: &str, info: PageInfo| {
+            let page = v.page().unwrap();
+            Changed {
+                watch_id: v.id(),
+                seq,
+                change: Change::Patch {
+                    revision: Revision(rev),
+                    patch: Patch {
+                        base: page.revision,
+                        append_text: AppendText {
+                            id: TurnId("m1".into()),
+                            field: Field::Body,
+                            offset: page.items[0].body.len() as u32,
+                            text: text.into(),
+                        },
+                        meta: Meta {
+                            row_version: Revision(rev),
+                            info,
+                        },
+                    },
+                },
+            }
+        };
+
+        let conn = Connection::new(CAPS);
+        let (mut view, call) = conn.observe(SCOPE, make_watch(2, 1_024, 1_024, true))?;
+        view.receive(Reply {
+            id: call.id,
+            result: Snapshot {
+                scope_id: SCOPE,
+                push: Some(Push {
+                    frames: 2,
+                    bytes: 1_024,
+                    replace: true,
+                }),
+                page: make_page(9, &[("m1", "好")]),
+            },
+        })?;
+        assert_eq!(view.baseline_bytes, full_len(&view));
+
+        let mut info = view.page().unwrap().info.clone();
+        info.before = Some("cursor-001".into());
+        for (seq, rev, text) in [(1, 10, "\"\n\\\u{0007}呀"), (2, 11, "界")] {
+            let frame = patch_frame(&view, seq, rev, text, info.clone());
+            assert_eq!(view.change(frame)?, Update::Applied);
+            assert_eq!(view.baseline_bytes, full_len(&view));
+            assert!(view.acknowledge().is_some());
+        }
+
+        // Open a real window sized to fit exactly +4 bytes; next escaped quote overflows.
+        let probe = open_view(&conn, true, true, 1, 1_024, 1_024)?;
+        let tight_limit = full_len(&probe) + 4;
+        let mut tight = open_view(&conn, true, true, 1, 1_024, tight_limit)?;
+        assert_eq!(full_len(&tight) + 4, tight_limit);
+        let base_info = tight.page().unwrap().info.clone();
+        let fit = patch_frame(&tight, 1, 2, "abcd", base_info.clone());
+        assert_eq!(tight.change(fit)?, Update::Applied);
+        assert_eq!(tight.baseline_bytes, full_len(&tight));
+        assert!(tight.acknowledge().is_some());
+
+        let overflow = patch_frame(&tight, 2, 3, "\"", base_info);
+        assert_eq!(tight.change(overflow), Err(Error::BudgetTooSmall));
+        assert!(tight.page().is_none());
+        assert_eq!(tight.baseline_bytes, 0);
         Ok(())
     }
 }

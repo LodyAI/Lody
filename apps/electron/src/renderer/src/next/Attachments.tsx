@@ -1,5 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import {
+  attachmentDraftGuards,
   describeFile,
   matchesDescriptor,
   resolveAttachmentMode,
@@ -122,6 +123,7 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
   const reselectIndexRef = useRef<number | null>(null)
   const mountedRef = useRef(true)
   const epochRef = useRef(0)
+  const savedEpochRef = useRef(0)
   const apiRef = useRef(api)
   const sessionRef = useRef(sessionId)
   apiRef.current = api
@@ -155,6 +157,7 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
 
   const resetAll = useCallback(() => {
     epochRef.current += 1
+    savedEpochRef.current += 1
     setStaged([])
     setDraft(null)
     setSavedOpen(false)
@@ -169,6 +172,7 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
     return () => {
       mountedRef.current = false
       epochRef.current += 1
+      savedEpochRef.current += 1
     }
   }, [])
 
@@ -353,7 +357,15 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
   }))
 
   const handleResumeUpload = async () => {
-    if (!api || !sessionId || !connected || !draft || draft.uploading || draft.state?.submitted)
+    if (
+      !api ||
+      !sessionId ||
+      !connected ||
+      !draft ||
+      draft.uploading ||
+      draft.canceling ||
+      draft.state?.submitted
+    )
       return
     const reqApi = api
     const reqSession = sessionId
@@ -393,14 +405,21 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
       epochRef.current !== reqEpoch
 
     setError(null)
+    draftRef.current = { ...draft, canceling: true }
     setDraft((prev) => (prev && prev.inputId === targetId ? { ...prev, canceling: true } : prev))
     try {
       const ok = await reqApi.cancel(reqSession, targetId)
       if (isCancelled()) return
       if (ok) {
+        savedEpochRef.current += 1
+        setSavedLoading(false)
+        draftRef.current = null
         setDraft(null)
         setSavedItems((prev) => prev.filter((item) => item.inputId !== targetId))
       } else {
+        if (draftRef.current?.inputId === targetId) {
+          draftRef.current = { ...draftRef.current, canceling: false }
+        }
         setDraft((prev) =>
           prev && prev.inputId === targetId ? { ...prev, canceling: false } : prev
         )
@@ -410,6 +429,9 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
       }
     } catch (err) {
       if (isCancelled()) return
+      if (draftRef.current?.inputId === targetId) {
+        draftRef.current = { ...draftRef.current, canceling: false }
+      }
       setDraft((prev) => (prev && prev.inputId === targetId ? { ...prev, canceling: false } : prev))
       setError(`${isZh ? '取消失败' : 'Cancel failed'}: ${errorMessage(err)}`)
     }
@@ -419,15 +441,15 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
     if (!api || !sessionId || !connected) return
     const reqApi = api
     const reqSession = sessionId
-    const reqEpoch = ++epochRef.current
+    const reqEpoch = ++savedEpochRef.current
     const isCancelled = () =>
       !mountedRef.current ||
       apiRef.current !== reqApi ||
       sessionRef.current !== reqSession ||
-      epochRef.current !== reqEpoch
+      savedEpochRef.current !== reqEpoch
 
     setSavedLoading(true)
-    setError(null)
+    if (!draftRef.current?.canceling) setError(null)
     try {
       const res = await reqApi.list(reqSession)
       if (isCancelled()) return
@@ -441,7 +463,7 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
   }
 
   const handleRestoreDraft = async (inputId: string) => {
-    if (!api || !sessionId || !connected) return
+    if (!api || !sessionId || !connected || draftRef.current?.canceling) return
     const reqApi = api
     const reqSession = sessionId
     const reqEpoch = ++epochRef.current
@@ -490,15 +512,19 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
       : []
 
   const canStartUpload = connected && !archived && !draft && staged.length > 0
-  const canResume =
-    connected &&
-    !archived &&
-    Boolean(draft) &&
-    !draft?.uploading &&
-    !draft?.state?.ready &&
-    !draft?.state?.submitted &&
-    missingIndices.length === 0
-  const canSubmit = connected && !archived && Boolean(draft?.state?.ready && !draft.state.submitted)
+  const { canSubmit, canResume, canReselect, canRestore } = attachmentDraftGuards(
+    draft
+      ? {
+          uploading: draft.uploading,
+          canceling: draft.canceling,
+          ready: Boolean(draft.state?.ready),
+          submitted: Boolean(draft.state?.submitted)
+        }
+      : null,
+    connected,
+    archived,
+    missingIndices.length > 0
+  )
 
   return (
     <div className="nx-attach" data-testid="next-attach">
@@ -524,8 +550,10 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
           e.target.value = ''
           const idx = reselectIndexRef.current
           reselectIndexRef.current = null
-          if (!file || idx === null || !draft) return
-          const expected = draft.descriptors[idx]
+          const current = draftRef.current
+          if (!file || idx === null || !current || current.canceling || current.state?.submitted)
+            return
+          const expected = current.descriptors[idx]
           if (!expected || !matchesDescriptor(file, expected)) {
             setError(
               isZh
@@ -536,7 +564,7 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
           }
           setError(null)
           setDraft((prev) => {
-            if (!prev || prev.inputId !== draft.inputId) return prev
+            if (!prev || prev.inputId !== current.inputId || prev.canceling) return prev
             const nextFiles = [...prev.files]
             nextFiles[idx] = file
             return { ...prev, files: nextFiles }
@@ -636,7 +664,7 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
                       type="button"
                       className="nx-btn-ghost nx-focusable"
                       data-testid="next-attach-reselect"
-                      disabled={!connected || draft.uploading}
+                      disabled={!canReselect}
                       onClick={() => {
                         reselectIndexRef.current = idx
                         reselectInputRef.current?.click()
@@ -666,15 +694,23 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
                     type="button"
                     className="nx-send nx-focusable"
                     data-testid="next-attach-submit"
-                    onClick={() =>
+                    onClick={() => {
+                      const current = draftRef.current
+                      if (
+                        !current ||
+                        current.canceling ||
+                        !current.state?.ready ||
+                        current.state.submitted
+                      )
+                        return
                       onReadySubmit({
-                        inputId: draft.inputId,
-                        text: draft.text,
-                        mode: toComposeMode(draft.mode, draft.expectedTurnId),
-                        attachments: draft.descriptors,
-                        ...(draft.quotes ? { quotes: draft.quotes } : {})
+                        inputId: current.inputId,
+                        text: current.text,
+                        mode: toComposeMode(current.mode, current.expectedTurnId),
+                        attachments: current.descriptors,
+                        ...(current.quotes ? { quotes: current.quotes } : {})
                       })
-                    }
+                    }}
                   >
                     {isZh ? '发送附件' : 'Submit'}
                   </button>
@@ -737,7 +773,7 @@ export const Attachments = forwardRef<AttachmentsHandle, AttachmentsProps>(funct
                     type="button"
                     className="nx-btn-ghost nx-focusable"
                     data-testid="next-attach-restore"
-                    disabled={!connected}
+                    disabled={!canRestore}
                     onClick={() => void handleRestoreDraft(item.inputId)}
                   >
                     {item.submitted ? (isZh ? '查看' : 'View') : isZh ? '恢复' : 'Restore'}

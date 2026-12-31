@@ -91,4 +91,73 @@ export async function verifyAgentSettings(first: Page, second: Page) {
   await quick.click()
   await expectStored(reopened, await options(reopened), 'detailed')
   await close(reopened)
+
+  // Compact composer picker loads one page per tab on demand and updates only the target session.
+  await expect(first.getByTestId('next-composer-model-popover')).toHaveCount(0)
+  const siblingRow = second
+    .locator('[data-testid="next-session"]:not([data-session-id="next-large"])')
+    .first()
+  await expect(siblingRow).toBeVisible(wait)
+  await siblingRow.click()
+  await expect(siblingRow).toHaveAttribute('aria-selected', 'true', wait)
+
+  await second.getByTestId('next-composer-model-toggle').click()
+  const siblingPopover = second.getByTestId('next-composer-model-popover')
+  await expect(siblingPopover).toBeVisible(wait)
+  const siblingModelSelect = siblingPopover.getByTestId('next-composer-model-select')
+  await expect(siblingModelSelect).toBeEnabled(wait)
+  const siblingModel = await siblingModelSelect.inputValue()
+  await siblingPopover.getByTestId('next-composer-tab-options').click()
+  const siblingStyleSelect = siblingPopover.getByTestId('next-composer-option-reply_style')
+  await expect(siblingStyleSelect).toBeEnabled(wait)
+  const siblingStyle = await siblingStyleSelect.inputValue()
+  await second.keyboard.press('Escape')
+  await expect(siblingPopover).toHaveCount(0)
+
+  const firstToggle = first.getByTestId('next-composer-model-toggle')
+  await firstToggle.click()
+  const picker = first.getByTestId('next-composer-model-popover')
+  await expect(picker).toBeVisible(wait)
+  const pickerModel = picker.getByTestId('next-composer-model-select')
+  await expect(pickerModel).toHaveValue('scripted-quick', wait)
+  await expect(picker.getByTestId('next-composer-model-apply')).toBeDisabled()
+  await pickerModel.selectOption('scripted-standard')
+  await picker.getByTestId('next-composer-tab-options').click()
+  const pickerStyle = picker.getByTestId('next-composer-option-reply_style')
+  await expect(pickerStyle).toHaveValue('detailed', wait)
+  await pickerStyle.selectOption('brief')
+  await expect(picker.getByTestId('next-composer-model-apply')).toBeEnabled()
+  await picker.getByTestId('next-composer-model-apply').click()
+  await expect(picker).toHaveCount(0, wait)
+  await expect(firstToggle).toContainText('scripted-standard', wait)
+
+  // Reopening on target session reads persisted values and a fresh CAS token from Rust.
+  await firstToggle.click()
+  const reloaded = first.getByTestId('next-composer-model-popover')
+  await reloaded.getByTestId('next-composer-tab-models').click()
+  await expect(reloaded.getByTestId('next-composer-model-select')).toHaveValue(
+    'scripted-standard',
+    wait
+  )
+  await reloaded.getByTestId('next-composer-tab-options').click()
+  await expect(reloaded.getByTestId('next-composer-option-reply_style')).toHaveValue('brief', wait)
+  await first.keyboard.press('Escape')
+  await expect(reloaded).toHaveCount(0)
+
+  // Sibling session remains untouched.
+  await second.getByTestId('next-composer-model-toggle').click()
+  const siblingAfter = second.getByTestId('next-composer-model-popover')
+  await siblingAfter.getByTestId('next-composer-tab-models').click()
+  await expect(siblingAfter.getByTestId('next-composer-model-select')).toHaveValue(
+    siblingModel,
+    wait
+  )
+  await siblingAfter.getByTestId('next-composer-tab-options').click()
+  await expect(siblingAfter.getByTestId('next-composer-option-reply_style')).toHaveValue(
+    siblingStyle,
+    wait
+  )
+  await second.keyboard.press('Escape')
+  await expect(siblingAfter).toHaveCount(0)
+  await second.locator('[data-testid="next-session"][data-session-id="next-large"]').click()
 }

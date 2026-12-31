@@ -1,7 +1,20 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode
+} from 'react'
+import { clearAutoReadSuppression, suppressAutoRead } from './auto-read'
 import type { Client, Row } from './client'
 import { getCopy, type Copy } from './i18n'
-import { validSessionTitle, type SessionAction, type SessionEdit } from './session-actions'
+import {
+  shouldClearMarkUnreadSuppression,
+  validSessionTitle,
+  type SessionAction,
+  type SessionEdit
+} from './session-actions'
 import './session-actions.css'
 
 function labels(copy: Copy) {
@@ -16,6 +29,10 @@ function labels(copy: Copy) {
     pin: zh ? '置顶' : 'Pin',
     unpin: zh ? '取消置顶' : 'Unpin',
     markRead: zh ? '标为已读' : 'Mark as read',
+    markUnread: zh ? '标为未读' : 'Mark as unread',
+    markUnreadNoTimestamp: zh
+      ? '该会话暂无可用活动时间戳，无法标为未读。'
+      : 'This conversation has no activity timestamp to mark unread.',
     invalidTitle: zh ? '请输入 1–200 字符，最多 256 字节' : 'Use 1–200 characters, up to 256 bytes',
     busy: zh ? '会话正忙，请稍后重试' : 'Session is busy. Try again later.',
     failed: zh ? '未能更新会话' : 'Could not update session'
@@ -40,7 +57,13 @@ export function SessionActionError({
       className="nx-action-error nx-no-drag"
       data-testid="next-session-action-error"
     >
-      <span>{edit.reason === 'busy' ? t.busy : t.failed}</span>
+      <span>
+        {edit.command.action === 'markUnread' && edit.reason === 'invalidRequest'
+          ? t.markUnreadNoTimestamp
+          : edit.reason === 'busy'
+            ? t.busy
+            : t.failed}
+      </span>
       <button
         type="button"
         className="nx-btn-ghost nx-focusable"
@@ -92,6 +115,12 @@ export function SessionActions({
     setTitle('')
   }, [client])
 
+  useEffect(() => {
+    if (edit && shouldClearMarkUnreadSuppression(edit)) {
+      clearAutoReadSuppression(client, edit.command.sessionId)
+    }
+  }, [client, edit])
+
   useLayoutEffect(() => {
     if (!panel) return
     if (panel.kind === 'menu') {
@@ -130,6 +159,11 @@ export function SessionActions({
   }
   const submit = (command: SessionAction) => {
     close()
+    if (command.action === 'markUnread') {
+      suppressAutoRead(client, command.sessionId)
+    } else if (command.action === 'markRead') {
+      clearAutoReadSuppression(client, command.sessionId)
+    }
     onAction(command)
   }
 
@@ -166,6 +200,7 @@ export function SessionActions({
   }
   const archived = Boolean(detail?.archived)
   const pinned = Boolean(detail?.isPinned)
+  const unread = Boolean(detail?.unread)
   const valid = validSessionTitle(title)
   const sessionId = row.id
   const canArchive =
@@ -232,10 +267,16 @@ export function SessionActions({
                 <button
                   type="button"
                   role="menuitem"
-                  data-testid="next-session-mark-read"
-                  onClick={() => submit({ sessionId, action: 'markRead' })}
+                  data-testid={unread ? 'next-session-mark-read' : 'next-session-mark-unread'}
+                  onClick={() =>
+                    submit(
+                      unread
+                        ? { sessionId, action: 'markRead' }
+                        : { sessionId, action: 'markUnread' }
+                    )
+                  }
                 >
-                  {t.markRead}
+                  {unread ? t.markRead : t.markUnread}
                 </button>
                 <button
                   type="button"

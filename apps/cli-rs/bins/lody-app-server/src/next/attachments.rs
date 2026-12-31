@@ -3,7 +3,7 @@
 //! Reopening this store never offers an input to the runner.
 use super::{
     CAPS, Host, local_file, parse,
-    pending::{NextPendingStore, PendingScope},
+    pending::{NextPendingStore, PendingEntryStatus, PendingScope, PendingSnapshot},
     port, wire,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -111,11 +111,11 @@ impl Original {
         self.parts.iter().all(|part| part.sealed.is_some())
     }
 
-    fn status(&self, scope: ScopeId, original: bool) -> Result<Value, Error> {
+    fn status(&self, scope: ScopeId, original: bool, submitted: bool) -> Result<Value, Error> {
         let mut out = json!({
             "received": self.parts.iter().map(|p|p.received).collect::<Vec<_>>(),
             "verified": self.parts.iter().map(|p|p.verified(scope)).collect::<Vec<_>>(),
-            "ready":self.ready(), "submitted":self.submitted,
+            "ready":self.ready(), "submitted":submitted,
         });
         if original {
             let mode = serde_json::to_value(&self.input.mode).map_err(|_| Error::Unconfirmed)?;
@@ -134,6 +134,35 @@ impl Original {
 
     fn total(&self) -> u64 {
         self.input.attachments.iter().map(|a| a.size_bytes).sum()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OriginalState {
+    /// Neither marked `submitted` nor recorded in `next-pending`.
+    Unsubmitted,
+    /// `submitted == true`, unresolved in `next-pending`, or unverifiable (fail closed).
+    SubmittedUnknown,
+    /// Explicitly settled (`!= Unknown`) or user-dismissed in `next-pending`.
+    Resolved,
+}
+
+fn classify(entry: &Original, snapshot: &PendingSnapshot) -> OriginalState {
+    let Ok(digest) = binding(&entry.input, &entry.config) else {
+        return OriginalState::SubmittedUnknown;
+    };
+    match snapshot.lookup(&entry.input.input_id.0, &digest) {
+        Ok(None) if entry.submitted => OriginalState::SubmittedUnknown,
+        Ok(None) => OriginalState::Unsubmitted,
+        // `Unresolved`, legacy ID-only records, or binding mismatches stay protected
+        // from time-based deletion and cannot be cancelled as unsubmitted.
+        Ok(Some(
+            PendingEntryStatus::Unresolved | PendingEntryStatus::Confirmed(Receipt::Unknown),
+        ))
+        | Err(_) => OriginalState::SubmittedUnknown,
+        Ok(Some(PendingEntryStatus::Dismissed | PendingEntryStatus::Confirmed(_))) => {
+            OriginalState::Resolved
+        }
     }
 }
 
@@ -243,20 +272,23 @@ fn append(
     Ok(())
 }
 
-struct Sources {
+struct Sources<'a> {
     root: PathBuf,
     key: String,
     entries: Vec<Original>,
+    pending: &'a NextPendingStore,
+    scope: &'a PendingScope,
 }
 
-impl Sources {
+impl<'a> Sources<'a> {
     /// Invoked in a blocking worker. Synchronize windows at session scope,
     /// never hold a directory-wide lock across disk writes or agent work.
     fn with<T>(
         dir: &Path,
-        scope: &PendingScope,
+        pending: &'a NextPendingStore,
+        scope: &'a PendingScope,
         now_ms: u64,
-        work: impl FnOnce(&mut Self) -> Result<T, Error>,
+        work: impl FnOnce(&mut Self, Option<&PendingSnapshot>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let root = dir.join(LABEL).join("v1");
         let key = scope.digest_hex()?;
@@ -282,13 +314,28 @@ impl Sources {
                 return Err(Error::Unconfirmed);
             }
         }
-        let mut store = Self { root, key, entries };
-        for idx in (0..store.entries.len()).rev() {
-            if now_ms.saturating_sub(store.entries[idx].recorded_at_ms) >= RETAIN_MS {
-                store.remove(idx)?;
+        let snapshot = if entries.is_empty() {
+            None
+        } else {
+            Some(pending.snapshot(scope)?)
+        };
+        let mut store = Self {
+            root,
+            key,
+            entries,
+            pending,
+            scope,
+        };
+        if let Some(snap) = snapshot.as_ref() {
+            for idx in (0..store.entries.len()).rev() {
+                if now_ms.saturating_sub(store.entries[idx].recorded_at_ms) >= RETAIN_MS
+                    && classify(&store.entries[idx], snap) != OriginalState::SubmittedUnknown
+                {
+                    store.remove(idx)?;
+                }
             }
         }
-        work(&mut store)
+        work(&mut store, snapshot.as_ref())
     }
 
     fn save(&self) -> Result<(), Error> {
@@ -319,19 +366,34 @@ impl Sources {
             .position(|entry| &entry.input.input_id == id)
     }
 
-    fn reserve(&mut self, input: &Submit, config: &Value, now: u64) -> Result<usize, Error> {
-        if let Some(idx) = self.find(&input.input_id) {
-            let current = &self.entries[idx];
-            if current.input != *input || current.config != *config {
-                return Err(Error::InvalidRequest);
+    fn reserve(
+        &mut self,
+        snapshot: Option<&PendingSnapshot>,
+        input: &Submit,
+        config: &Value,
+        now: u64,
+    ) -> Result<(usize, bool), Error> {
+        if let Some(snap) = snapshot {
+            if let Some(idx) = self.find(&input.input_id) {
+                let current = &self.entries[idx];
+                if current.input != *input || current.config != *config {
+                    return Err(Error::InvalidRequest);
+                }
+                if classify(current, snap) != OriginalState::Unsubmitted {
+                    return Err(Error::Unconfirmed);
+                }
+                return Ok((idx, false));
             }
-            if current.submitted {
-                return Err(Error::Unconfirmed);
+            if self.entries.len() >= MAX_ORIGINALS
+                || self.entries.iter().any(|e| {
+                    !e.input.attachments.is_empty()
+                        && classify(e, snap) == OriginalState::Unsubmitted
+                })
+            {
+                return Err(Error::Busy);
             }
-            return Ok(idx);
-        }
-        if self.entries.len() >= MAX_ORIGINALS || self.entries.iter().any(|e| !e.submitted) {
-            return Err(Error::Busy);
+        } else if !self.entries.is_empty() {
+            return Err(Error::Unconfirmed);
         }
         let entry = Original {
             input: input.clone(),
@@ -351,11 +413,12 @@ impl Sources {
         let idx = self.entries.len();
         self.entries.push(entry);
         self.save()?;
-        Ok(idx)
+        Ok((idx, true))
     }
 
     fn begin(
         &mut self,
+        snapshot: Option<&PendingSnapshot>,
         input: &Submit,
         config: &Value,
         now: u64,
@@ -364,7 +427,7 @@ impl Sources {
         if input.attachments.is_empty() {
             return Err(Error::InvalidRequest);
         }
-        let idx = self.reserve(input, config, now)?;
+        let (idx, _) = self.reserve(snapshot, input, config, now)?;
         for (i, spec) in input.attachments.iter().enumerate() {
             let part = &mut self.entries[idx].parts[i];
             part.cursor = None;
@@ -375,30 +438,33 @@ impl Sources {
             }
         }
         self.save()?;
-        self.entries[idx].status(scope, false)
+        self.entries[idx].status(scope, false, false)
     }
 
     fn action(
         &mut self,
         action: Action,
         scope: ScopeId,
-        pending: &NextPendingStore,
-        key: &PendingScope,
+        snapshot: Option<&PendingSnapshot>,
         now: u64,
     ) -> Result<Value, Error> {
         let id = match &action {
             Action::List {} => {
-                let items = self
-                    .entries
-                    .iter()
-                    .rev()
-                    .map(|e| {
-                        json!({
-                            "inputId":e.input.input_id, "recordedAtMs":e.recorded_at_ms,
-                            "submitted":e.submitted, "ready":e.ready(),
+                let items = match snapshot {
+                    None => Vec::new(),
+                    Some(snap) => self
+                        .entries
+                        .iter()
+                        .rev()
+                        .map(|e| {
+                            json!({
+                                "inputId":e.input.input_id, "recordedAtMs":e.recorded_at_ms,
+                                "submitted": classify(e, snap) != OriginalState::Unsubmitted,
+                                "ready":e.ready(),
+                            })
                         })
-                    })
-                    .collect::<Vec<_>>();
+                        .collect(),
+                };
                 return wire(json!({"items":items}));
             }
             Action::Chunk { input_id, .. }
@@ -413,21 +479,26 @@ impl Sources {
                 Err(Error::Stale)
             };
         };
+        let snap = snapshot.ok_or(Error::Unconfirmed)?;
+        let state = classify(&self.entries[idx], snap);
         match action {
             Action::Cancel { .. } => {
-                let current = &self.entries[idx];
-                if current.submitted {
+                if state != OriginalState::Unsubmitted {
                     return wire(false);
                 }
+                let current = &self.entries[idx];
                 let id = &current.input.input_id.0;
                 let digest = binding(&current.input, &current.config)?;
                 // A delayed Begin or Submit with this ID must not recreate a
                 // cancelled draft, even if the cancelling window disappears.
-                let prior = pending.freeze_bound(key, id, now, Some(digest))?;
+                let prior = self
+                    .pending
+                    .freeze_bound(self.scope, id, now, Some(digest))?;
                 if prior.is_some_and(|r| r != Receipt::Rejected) {
                     return Err(Error::Unconfirmed);
                 }
-                pending.settle(key, id, Receipt::Rejected, now)?;
+                self.pending
+                    .settle(self.scope, id, Receipt::Rejected, now)?;
                 self.remove(idx)?;
                 wire(true)
             }
@@ -437,10 +508,10 @@ impl Sources {
                 base64,
                 input_id,
             } => {
-                let entry = &mut self.entries[idx];
-                if entry.submitted {
+                if state != OriginalState::Unsubmitted {
                     return Err(Error::Stale);
                 }
+                let entry = &mut self.entries[idx];
                 let spec = entry
                     .input
                     .attachments
@@ -450,9 +521,13 @@ impl Sources {
                 let path = part_path(&self.root, &self.key, &input_id, index);
                 append(&path, spec, &mut entry.parts[index], scope, offset, &bytes)?;
                 self.save()?;
-                self.entries[idx].status(scope, false)
+                self.entries[idx].status(scope, false, false)
             }
-            _ => self.entries[idx].status(scope, matches!(action, Action::Original { .. })),
+            _ => self.entries[idx].status(
+                scope,
+                matches!(action, Action::Original { .. }),
+                state != OriginalState::Unsubmitted,
+            ),
         }
     }
 
@@ -509,8 +584,7 @@ impl Sources {
 
     fn freeze(
         &mut self,
-        pending: &NextPendingStore,
-        scope: &PendingScope,
+        snapshot: Option<&PendingSnapshot>,
         input: &Submit,
         config: Value,
         media: Option<&dyn SessionAttachmentPort>,
@@ -519,19 +593,46 @@ impl Sources {
         if !input.attachments.is_empty() && self.find(&input.input_id).is_none() {
             return Err(Error::InvalidRequest);
         }
-        let idx = self.reserve(input, &config, now)?;
+        let (idx, created) = self.reserve(snapshot, input, &config, now)?;
         let blocks = if input.attachments.is_empty() {
             Vec::new()
         } else {
             self.materialize(idx, media.ok_or(Error::Unsupported)?)?
         };
-        // Save the original before reserving dispatch. If we lose power
-        // between the writes, the pending ledger still forbids another offer.
-        let digest = binding(input, &config)?;
-        if pending
-            .freeze_bound(scope, &input.input_id.0, now, Some(digest))?
-            .is_some()
-        {
+        // Reserve in `next-pending` first so the ID remains visible in `list` and
+        // `dismiss` even if we crash before `self.save()` persists `submitted: true`.
+        let digest = match binding(input, &config) {
+            Ok(digest) => digest,
+            Err(err) => {
+                if created {
+                    self.remove(idx)?;
+                }
+                return Err(err);
+            }
+        };
+        let reserved =
+            match self
+                .pending
+                .freeze_bound(self.scope, &input.input_id.0, now, Some(digest))
+            {
+                Ok(reserved) => reserved,
+                Err(err) => {
+                    if created {
+                        // Only roll back a newly created text/quote original when `next-pending`
+                        // provably did not record it. Never drop an existing attachment draft or
+                        // an entry that may have been persisted before an I/O error.
+                        if err == Error::Busy {
+                            self.remove(idx)?;
+                        } else if let Ok(fresh) = self.pending.snapshot(self.scope)
+                            && classify(&self.entries[idx], &fresh) == OriginalState::Unsubmitted
+                        {
+                            self.remove(idx)?;
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+        if reserved.is_some() {
             return Err(Error::Unconfirmed);
         }
         self.entries[idx].submitted = true;
@@ -541,10 +642,17 @@ impl Sources {
     }
 }
 
-pub(super) fn release(dir: &Path, scope: &PendingScope, id: &str, now: u64) -> Result<(), Error> {
-    Sources::with(dir, scope, now, |store| {
+pub(super) fn release(
+    dir: &Path,
+    pending: &NextPendingStore,
+    scope: &PendingScope,
+    id: &str,
+    now: u64,
+) -> Result<(), Error> {
+    Sources::with(dir, pending, scope, now, |store, snapshot| {
         if let Some(index) = store.find(&InputId(id.into()))
-            && store.entries[index].submitted
+            && let Some(snap) = snapshot
+            && classify(&store.entries[index], snap) != OriginalState::Unsubmitted
         {
             store.remove(index)?;
         }
@@ -554,15 +662,19 @@ pub(super) fn release(dir: &Path, scope: &PendingScope, id: &str, now: u64) -> R
 
 pub(super) fn expected_config(
     dir: &Path,
+    pending: &NextPendingStore,
     scope: &PendingScope,
     id: &str,
     now: u64,
 ) -> Result<Option<Value>, Error> {
-    Sources::with(dir, scope, now, |store| {
+    Sources::with(dir, pending, scope, now, |store, snapshot| {
+        let Some(snap) = snapshot else {
+            return Ok(None);
+        };
         store
             .entries
             .iter()
-            .find(|e| e.submitted && e.input.input_id.0 == id)
+            .find(|e| e.input.input_id.0 == id && classify(e, snap) != OriginalState::Unsubmitted)
             .map(Original::expected_config)
             .transpose()
     })
@@ -615,8 +727,8 @@ impl Host {
                     return Err(Error::Unconfirmed);
                 }
                 let now = clock.now_epoch_ms().as_u64();
-                Sources::with(&dir, &scope, now, |store| {
-                    store.begin(&input, &config, now, window)
+                Sources::with(&dir, &pending, &scope, now, |store, snapshot| {
+                    store.begin(snapshot, &input, &config, now, window)
                 })
             })
             .await
@@ -628,8 +740,8 @@ impl Host {
                     .local_roost_input_config(&caller, &owner.machine, &owner.ws, &session, writing)
                     .map_err(port)?;
                 let now = clock.now_epoch_ms().as_u64();
-                Sources::with(&dir, &scope, now, |store| {
-                    store.action(action, window, &pending, &scope, now)
+                Sources::with(&dir, &pending, &scope, now, |store, snapshot| {
+                    store.action(action, window, snapshot, now)
                 })
             })
             .await
@@ -675,8 +787,8 @@ impl Host {
             }
             let media = runtime.session_attachments();
             let now = clock.now_epoch_ms().as_u64();
-            Sources::with(&dir, &scope, now, |store| {
-                store.freeze(&pending, &scope, &input, config, media.as_deref(), now)
+            Sources::with(&dir, &pending, &scope, now, |store, snapshot| {
+                store.freeze(snapshot, &input, config, media.as_deref(), now)
             })
         })
         .await
@@ -733,46 +845,57 @@ mod tests {
             offset,
             base64: STANDARD.encode(bytes),
         };
-        Sources::with(dir, &scope, 10, |store| {
-            let status = store.begin(&input, &config, 10, ScopeId(2))?;
-            assert_eq!(status["ready"], false);
-            store.action(chunk(0, b"abc"), ScopeId(2), &pending, &scope, 10)?;
-            let mut later = input.clone();
-            later.attachments.clear();
-            later.text = "later".into();
-            later.input_id = InputId(uuid::Uuid::from_u128(8).to_string());
+        let status = Sources::with(dir, &pending, &scope, 10, |store, snapshot| {
+            store.begin(snapshot, &input, &config, 10, ScopeId(2))
+        })?;
+        assert_eq!(status["ready"], false);
+        Sources::with(dir, &pending, &scope, 10, |store, snapshot| {
+            store.action(chunk(0, b"abc"), ScopeId(2), snapshot, 10)
+        })?;
+        let mut later = input.clone();
+        later.attachments.clear();
+        later.text = "later".into();
+        later.input_id = InputId(uuid::Uuid::from_u128(8).to_string());
+        Sources::with(dir, &pending, &scope, 10, |store, snapshot| {
             assert!(matches!(
-                store.freeze(&pending, &scope, &later, config.clone(), None, 10),
+                store.freeze(snapshot, &later, config.clone(), None, 10),
                 Err(Error::Busy)
             ));
+            Ok(())
+        })?;
+        Sources::with(dir, &pending, &scope, 10, |store, snapshot| {
             assert_eq!(
-                store.reserve(&input, &json!({"modelId":"other"}), 10),
+                store.reserve(snapshot, &input, &json!({"modelId":"other"}), 10),
                 Err(Error::InvalidRequest)
             );
             Ok(())
         })?;
         let pending = NextPendingStore::new(dir);
         let id = input.input_id.clone();
-        Sources::with(dir, &scope, 20, |store| {
-            let mut run = |action| store.action(action, ScopeId(3), &pending, &scope, 20);
-            let result = run(Action::Original {
-                input_id: id.clone(),
-            })?;
-            assert_eq!(result["received"], json!([3]));
-            assert_eq!(result["verified"], json!([0]));
-            assert_eq!(result["submitted"], false);
-            assert_eq!(run(chunk(3, b"def")), Err(Error::Stale));
-            assert_eq!(run(chunk(0, b"xyz")), Err(Error::InvalidRequest));
-            assert_eq!(run(chunk(0, b"abc"))?["verified"], json!([3]));
-            let result = run(chunk(3, b"def"))?;
-            assert_eq!(result["ready"], true);
-            assert_eq!(run(chunk(3, b"XYZ")), Err(Error::InvalidRequest));
-            let public = run(Action::Original {
-                input_id: id.clone(),
-            })?;
-            assert_eq!(public["attachments"], json!(input.attachments));
-            assert!(public.get("config").is_none());
-            assert!(public.get("parts").is_none());
+        let run = |action| {
+            Sources::with(dir, &pending, &scope, 20, |store, snapshot| {
+                store.action(action, ScopeId(3), snapshot, 20)
+            })
+        };
+        let result = run(Action::Original {
+            input_id: id.clone(),
+        })?;
+        assert_eq!(result["received"], json!([3]));
+        assert_eq!(result["verified"], json!([0]));
+        assert_eq!(result["submitted"], false);
+        assert_eq!(run(chunk(3, b"def")), Err(Error::Stale));
+        assert_eq!(run(chunk(0, b"xyz")), Err(Error::InvalidRequest));
+        assert_eq!(run(chunk(0, b"abc"))?["verified"], json!([3]));
+        let result = run(chunk(3, b"def"))?;
+        assert_eq!(result["ready"], true);
+        assert_eq!(run(chunk(3, b"XYZ")), Err(Error::InvalidRequest));
+        let public = run(Action::Original {
+            input_id: id.clone(),
+        })?;
+        assert_eq!(public["attachments"], json!(input.attachments));
+        assert!(public.get("config").is_none());
+        assert!(public.get("parts").is_none());
+        Sources::with(dir, &pending, &scope, 20, |store, _| {
             let path = part_path(&store.root, &store.key, &id, 0);
             assert_eq!(std::fs::read(&path).unwrap(), b"abcdef");
             std::fs::write(&path, b"abcXXX").unwrap();
@@ -780,7 +903,7 @@ mod tests {
             assert_ne!(sealed, seal(&path, &input.attachments[0])?);
             Ok(())
         })?;
-        Sources::with(dir, &scope, 10 + RETAIN_MS, |store| {
+        Sources::with(dir, &pending, &scope, 10 + RETAIN_MS, |store, _| {
             assert!(store.entries.is_empty());
             assert!(!part_path(&store.root, &store.key, &id, 0).exists());
             Ok(())
@@ -795,29 +918,29 @@ mod tests {
         let config =
             json!({"agentConfigId":"agent","modelId":"alpha","configOptionValues":{"q":true}});
         let pending = NextPendingStore::new(dir);
-        Sources::with(dir, &scope, 10, |store| {
-            store.begin(&input, &config, 10, ScopeId(1))?;
-            let cancelled = store.action(
+        Sources::with(dir, &pending, &scope, 10, |store, snapshot| {
+            store.begin(snapshot, &input, &config, 10, ScopeId(1))
+        })?;
+        let cancelled = Sources::with(dir, &pending, &scope, 10, |store, snapshot| {
+            store.action(
                 Action::Cancel {
                     input_id: input.input_id.clone(),
                 },
                 ScopeId(1),
-                &pending,
-                &scope,
+                snapshot,
                 10,
-            )?;
-            assert_eq!(cancelled, true);
-            assert_eq!(
-                pending.binding(&scope, &input.input_id.0, &binding(&input, &config)?)?,
-                Some(Receipt::Rejected)
-            );
-            Ok(())
+            )
         })?;
+        assert_eq!(cancelled, true);
+        assert_eq!(
+            pending.binding(&scope, &input.input_id.0, &binding(&input, &config)?)?,
+            Some(Receipt::Rejected)
+        );
         input.input_id = InputId(uuid::Uuid::from_u128(9).to_string());
         input.text = "keep this original".into();
         input.attachments.clear();
-        Sources::with(dir, &scope, 20, |store| {
-            let offer = store.freeze(&pending, &scope, &input, config.clone(), None, 20)?;
+        Sources::with(dir, &pending, &scope, 20, |store, snapshot| {
+            let offer = store.freeze(snapshot, &input, config.clone(), None, 20)?;
             assert!(matches!(offer, Offer::New { .. }));
             Ok(())
         })?;
@@ -839,27 +962,28 @@ mod tests {
             pending.binding(&scope, id, &binding(&input, &json!({"modelId":"beta"}))?),
             Err(Error::InvalidRequest)
         );
-        Sources::with(dir, &scope, 30, |store| {
-            let original = store.action(
+        let original = Sources::with(dir, &pending, &scope, 30, |store, snapshot| {
+            store.action(
                 Action::Original {
                     input_id: input.input_id.clone(),
                 },
                 ScopeId(9),
-                &pending,
-                &scope,
+                snapshot,
                 30,
-            )?;
-            assert_eq!(original["text"], input.text);
-            assert_eq!(original["submitted"], true);
+            )
+        })?;
+        assert_eq!(original["text"], input.text);
+        assert_eq!(original["submitted"], true);
+        Sources::with(dir, &pending, &scope, 30, |store, snapshot| {
             assert!(matches!(
-                store.freeze(&pending, &scope, &input, config.clone(), None, 30),
+                store.freeze(snapshot, &input, config.clone(), None, 30),
                 Err(Error::Unconfirmed)
             ));
             Ok(())
         })?;
         pending.settle(&scope, id, Receipt::Accepted, 40)?;
-        release(dir, &scope, id, 40)?;
-        Sources::with(dir, &scope, 50, |store| {
+        release(dir, &pending, &scope, id, 40)?;
+        Sources::with(dir, &pending, &scope, 50, |store, _| {
             assert!(store.entries.is_empty());
             assert_eq!(
                 pending.binding(&scope, id, &binding(&input, &config)?)?,
@@ -884,8 +1008,8 @@ mod tests {
         let config = json!({"modelId":"alpha"});
         let pending = NextPendingStore::new(dir);
 
-        Sources::with(dir, &scope, 10, |store| {
-            let offer = store.freeze(&pending, &scope, &input, config.clone(), None, 10)?;
+        Sources::with(dir, &pending, &scope, 10, |store, snapshot| {
+            let offer = store.freeze(snapshot, &input, config.clone(), None, 10)?;
             assert!(matches!(offer, Offer::New { .. }));
             let expected = store.entries[0].expected_config()?;
             let composed = super::super::input::compose_input(&input.text, &input.quotes)?;
@@ -908,5 +1032,390 @@ mod tests {
             Err(Error::InvalidRequest)
         );
         Ok(())
+    }
+
+    #[test]
+    fn retention_preserves_unconfirmed_and_crash_window_entries_without_deadlock()
+    -> Result<(), Error> {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (scope, mut submitted_input) = fixture();
+        submitted_input.input_id = InputId(uuid::Uuid::from_u128(21).to_string());
+        submitted_input.attachments.clear();
+        submitted_input.text = "unconfirmed".into();
+        let config = json!({"modelId":"alpha"});
+        let pending = NextPendingStore::new(dir);
+
+        // Submitted but unconfirmed original survives past RETAIN_MS until explicitly released.
+        Sources::with(dir, &pending, &scope, 10, |store, snapshot| {
+            store.freeze(snapshot, &submitted_input, config.clone(), None, 10)?;
+            Ok(())
+        })?;
+        Sources::with(
+            dir,
+            &pending,
+            &scope,
+            10 + RETAIN_MS * 2,
+            |store, snapshot| {
+                assert_eq!(store.entries.len(), 1);
+                assert_eq!(
+                    classify(&store.entries[0], snapshot.expect("snapshot")),
+                    OriginalState::SubmittedUnknown
+                );
+                Ok(())
+            },
+        )?;
+        pending.settle(
+            &scope,
+            &submitted_input.input_id.0,
+            Receipt::SavedInOrder,
+            20,
+        )?;
+        Sources::with(dir, &pending, &scope, 10 + RETAIN_MS, |store, _| {
+            assert!(store.entries.is_empty());
+            Ok(())
+        })?;
+
+        // A dismissed entry cleans up on expiry even if `release` was skipped on crash.
+        let dismissed_id = uuid::Uuid::from_u128(24).to_string();
+        let mut dismissed_input = fixture().1;
+        dismissed_input.input_id = InputId(dismissed_id.clone());
+        dismissed_input.attachments.clear();
+        dismissed_input.text = "dismissed".into();
+        Sources::with(dir, &pending, &scope, 30, |store, snapshot| {
+            store.freeze(snapshot, &dismissed_input, config.clone(), None, 30)?;
+            Ok(())
+        })?;
+        assert_eq!(
+            pending.dismiss_at(&scope, &dismissed_id, 40)?,
+            super::super::pending::DismissOutcome::Removed
+        );
+        Sources::with(dir, &pending, &scope, 30 + RETAIN_MS, |store, _| {
+            assert!(store.entries.is_empty());
+            Ok(())
+        })?;
+
+        // Simulate crash between `pending.freeze_bound` and `self.save()` for an attachment entry.
+        let (_, mut crash_input) = fixture();
+        crash_input.input_id = InputId(uuid::Uuid::from_u128(22).to_string());
+        let id = crash_input.input_id.clone();
+        Sources::with(dir, &pending, &scope, 100, |store, snapshot| {
+            store.begin(snapshot, &crash_input, &config, 100, ScopeId(1))
+        })?;
+        Sources::with(dir, &pending, &scope, 100, |store, snapshot| {
+            store.action(
+                Action::Chunk {
+                    input_id: id.clone(),
+                    index: 0,
+                    offset: 0,
+                    base64: STANDARD.encode(b"abcdef"),
+                },
+                ScopeId(1),
+                snapshot,
+                100,
+            )
+        })?;
+        let digest = binding(&crash_input, &config)?;
+        assert_eq!(
+            pending.freeze_bound(&scope, &id.0, 100, Some(digest))?,
+            None
+        );
+        // Crash-window entry survives expiry, cannot be cancelled or mutated, and fails closed
+        // on expected_config (missing `prepared`).
+        let orig = Sources::with(
+            dir,
+            &pending,
+            &scope,
+            100 + RETAIN_MS * 2,
+            |store, snapshot| {
+                assert_eq!(store.entries.len(), 1);
+                assert_eq!(
+                    classify(&store.entries[0], snapshot.expect("snapshot")),
+                    OriginalState::SubmittedUnknown
+                );
+                store.action(
+                    Action::Original {
+                        input_id: id.clone(),
+                    },
+                    ScopeId(2),
+                    snapshot,
+                    100 + RETAIN_MS * 2,
+                )
+            },
+        )?;
+        assert_eq!(orig["submitted"], true);
+        let cancelled = Sources::with(
+            dir,
+            &pending,
+            &scope,
+            100 + RETAIN_MS * 2,
+            |store, snapshot| {
+                store.action(
+                    Action::Cancel {
+                        input_id: id.clone(),
+                    },
+                    ScopeId(2),
+                    snapshot,
+                    100 + RETAIN_MS * 2,
+                )
+            },
+        )?;
+        assert_eq!(cancelled, json!(false));
+        Sources::with(
+            dir,
+            &pending,
+            &scope,
+            100 + RETAIN_MS * 2,
+            |store, snapshot| {
+                assert_eq!(
+                    store.action(
+                        Action::Chunk {
+                            input_id: id.clone(),
+                            index: 0,
+                            offset: 0,
+                            base64: STANDARD.encode(b"abcdef"),
+                        },
+                        ScopeId(2),
+                        snapshot,
+                        100 + RETAIN_MS * 2,
+                    ),
+                    Err(Error::Stale)
+                );
+                Ok(())
+            },
+        )?;
+        // A distinct new draft is not permanently blocked by the crash-window entry.
+        Sources::with(
+            dir,
+            &pending,
+            &scope,
+            100 + RETAIN_MS * 2,
+            |store, snapshot| {
+                crash_input.input_id = InputId(uuid::Uuid::from_u128(23).to_string());
+                let (new_idx, created) = store.reserve(snapshot, &crash_input, &config, 120)?;
+                assert!(created);
+                assert_eq!(new_idx, 1);
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            expected_config(dir, &pending, &scope, &id.0, 120),
+            Err(Error::Unconfirmed)
+        );
+        // Explicit release clears the crash-window entry even though `submitted` stayed false.
+        release(dir, &pending, &scope, &id.0, 200)?;
+        Sources::with(dir, &pending, &scope, 200, |store, _| {
+            assert_eq!(store.entries.len(), 1);
+            assert_eq!(
+                store.entries[0].input.input_id.0,
+                uuid::Uuid::from_u128(23).to_string()
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn text_freeze_failure_rolls_back_without_blocking_new_sends_or_dropping_attachments()
+    -> Result<(), Error> {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (scope, mut text_input) = fixture();
+        text_input.attachments.clear();
+        text_input.text = "blocked send".into();
+        let config = json!({"modelId":"alpha"});
+        let pending = NextPendingStore::new(dir);
+
+        // Fill the pending ledger to hit `Error::Busy` on `freeze_bound`.
+        let mut first_id = None;
+        for n in 100u128..700 {
+            let id = uuid::Uuid::from_u128(n).to_string();
+            match pending.freeze_bound(&scope, &id, 10, None) {
+                Ok(None) => {
+                    first_id.get_or_insert(id);
+                }
+                Err(Error::Busy) => break,
+                other => panic!("unexpected freeze_bound result: {other:?}"),
+            }
+        }
+        let first_id = first_id.expect("at least one pending entry");
+
+        text_input.input_id = InputId(uuid::Uuid::from_u128(900).to_string());
+        Sources::with(dir, &pending, &scope, 20, |store, snapshot| {
+            assert!(matches!(
+                store.freeze(snapshot, &text_input, config.clone(), None, 20),
+                Err(Error::Busy)
+            ));
+            assert!(store.entries.is_empty());
+            assert!(!local_file::json_path(&store.root, &store.key).exists());
+            Ok(())
+        })?;
+
+        // Free one slot; a new text send succeeds without being blocked by the failed one.
+        assert_eq!(
+            pending.dismiss_at(&scope, &first_id, 30)?,
+            super::super::pending::DismissOutcome::Removed
+        );
+        text_input.input_id = InputId(uuid::Uuid::from_u128(901).to_string());
+        Sources::with(dir, &pending, &scope, 40, |store, snapshot| {
+            let offer = store.freeze(snapshot, &text_input, config.clone(), None, 40)?;
+            assert!(matches!(offer, Offer::New { .. }));
+            Ok(())
+        })?;
+
+        // Existing attachment draft (`created == false`) must remain intact on freeze failure.
+        let (_, mut att_input) = fixture();
+        att_input.input_id = InputId(uuid::Uuid::from_u128(902).to_string());
+        let att_id = att_input.input_id.clone();
+        Sources::with(dir, &pending, &scope, 50, |store, snapshot| {
+            store.begin(snapshot, &att_input, &config, 50, ScopeId(1))
+        })?;
+        Sources::with(dir, &pending, &scope, 50, |store, snapshot| {
+            store.action(
+                Action::Chunk {
+                    input_id: att_id.clone(),
+                    index: 0,
+                    offset: 0,
+                    base64: STANDARD.encode(b"abcdef"),
+                },
+                ScopeId(1),
+                snapshot,
+                50,
+            )
+        })?;
+        Sources::with(dir, &pending, &scope, 50, |store, snapshot| {
+            let part = part_path(&store.root, &store.key, &att_id, 0);
+            assert!(matches!(
+                store.freeze(snapshot, &att_input, config.clone(), None, 50),
+                Err(Error::Unsupported)
+            ));
+            assert!(store.find(&att_id).is_some());
+            assert_eq!(std::fs::read(part).unwrap(), b"abcdef");
+            Ok(())
+        })?;
+
+        // When `next-pending` is unreadable during freeze_bound failure, fail closed and keep
+        // the newly written original rather than deleting uncertain evidence.
+        let bad_dir = tempfile::tempdir().unwrap();
+        let bad_pending = NextPendingStore::new(bad_dir.path());
+        let bad_path = bad_dir
+            .path()
+            .join("next-pending")
+            .join("v1")
+            .join(format!("{}.json", scope.digest_hex()?));
+        std::fs::create_dir_all(&bad_path).unwrap();
+        text_input.input_id = InputId(uuid::Uuid::from_u128(903).to_string());
+        Sources::with(
+            bad_dir.path(),
+            &bad_pending,
+            &scope,
+            60,
+            |store, snapshot| {
+                assert!(matches!(
+                    store.freeze(snapshot, &text_input, config.clone(), None, 60),
+                    Err(Error::Unconfirmed)
+                ));
+                assert_eq!(store.entries.len(), 1);
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn crashed_unsubmitted_text_original_allows_new_id_but_keeps_entry_cap_and_binding()
+    -> Result<(), Error> {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (scope, mut orphan) = fixture();
+        orphan.attachments.clear();
+        orphan.text = "orphaned text".into();
+        orphan.quotes = vec![lody_app_protocol::next::Quote {
+            id: "q-1".into(),
+            text: "quoted context".into(),
+        }];
+        let orphan_id = InputId(uuid::Uuid::from_u128(950).to_string());
+        orphan.input_id = orphan_id.clone();
+        let config = json!({"modelId":"alpha"});
+
+        // Simulate hard crash after `reserve` wrote `submitted: false` without `freeze_bound`.
+        let pending = NextPendingStore::new(dir);
+        Sources::with(dir, &pending, &scope, 10, |store, snapshot| {
+            let (idx, created) = store.reserve(snapshot, &orphan, &config, 10)?;
+            assert_eq!((idx, created), (0, true));
+            Ok(())
+        })?;
+        drop(pending);
+
+        // Reopen store to simulate process restart: orphan remains, new ID succeeds,
+        // and same-ID mismatches are rejected.
+        let pending = NextPendingStore::new(dir);
+        let mut next_input = orphan.clone();
+        next_input.input_id = InputId(uuid::Uuid::from_u128(951).to_string());
+        next_input.text = "fresh message".into();
+        next_input.quotes.clear();
+        Sources::with(dir, &pending, &scope, 20, |store, snapshot| {
+            assert_eq!(
+                classify(&store.entries[0], snapshot.expect("snapshot")),
+                OriginalState::Unsubmitted
+            );
+            let offer = store.freeze(snapshot, &next_input, config.clone(), None, 20)?;
+            assert!(matches!(offer, Offer::New { .. }));
+            assert!(store.find(&orphan_id).is_some());
+            Ok(())
+        })?;
+        let mut altered_text = orphan.clone();
+        altered_text.text = "tampered".into();
+        Sources::with(dir, &pending, &scope, 20, |store, snapshot| {
+            assert!(matches!(
+                store.freeze(snapshot, &altered_text, config.clone(), None, 20),
+                Err(Error::InvalidRequest)
+            ));
+            Ok(())
+        })?;
+        Sources::with(dir, &pending, &scope, 20, |store, snapshot| {
+            assert!(matches!(
+                store.freeze(snapshot, &orphan, json!({"modelId":"beta"}), None, 20),
+                Err(Error::InvalidRequest)
+            ));
+            Ok(())
+        })?;
+
+        // Fill `next-pending` to trigger `Err(Busy)` on the existing orphan (`created == false`)
+        // and verify rollback never deletes a pre-existing original.
+        for n in 2000u128..2600 {
+            match pending.freeze_bound(&scope, &uuid::Uuid::from_u128(n).to_string(), 25, None) {
+                Ok(None) => {}
+                Err(Error::Busy) => break,
+                other => panic!("unexpected freeze_bound result: {other:?}"),
+            }
+        }
+        Sources::with(dir, &pending, &scope, 30, |store, snapshot| {
+            assert!(matches!(
+                store.freeze(snapshot, &orphan, config.clone(), None, 30),
+                Err(Error::Busy)
+            ));
+            assert!(store.find(&orphan_id).is_some());
+            assert!(store.find(&next_input.input_id).is_some());
+            Ok(())
+        })?;
+
+        // Verify the 64-entry hard cap still rejects additional unsubmitted text entries.
+        let mut filler = next_input.clone();
+        for n in 1000u128..1062 {
+            filler.input_id = InputId(uuid::Uuid::from_u128(n).to_string());
+            Sources::with(dir, &pending, &scope, 30, |store, snapshot| {
+                let (_, created) = store.reserve(snapshot, &filler, &config, 30)?;
+                assert!(created);
+                Ok(())
+            })?;
+        }
+        Sources::with(dir, &pending, &scope, 30, |store, snapshot| {
+            assert_eq!(store.entries.len(), MAX_ORIGINALS);
+            filler.input_id = InputId(uuid::Uuid::from_u128(1062).to_string());
+            assert_eq!(
+                store.reserve(snapshot, &filler, &config, 30),
+                Err(Error::Busy)
+            );
+            Ok(())
+        })
     }
 }

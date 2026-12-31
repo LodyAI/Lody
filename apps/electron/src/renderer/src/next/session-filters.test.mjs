@@ -4,7 +4,8 @@ import {
   buildSessionsQuery,
   hasActiveSessionFilters,
   normalizeProjectFilter,
-  resetFiltersForNewSession
+  resetFiltersForNewSession,
+  shouldIgnoreSidebarKey
 } from './session-filters.ts'
 
 test('buildSessionsQuery includes normalized projectId, waiting_permission, and drops status when archived', () => {
@@ -109,4 +110,22 @@ test('hasActiveSessionFilters detects projectId and resetFiltersForNewSession cl
     statusFilter: '',
     projectId: null
   })
+})
+
+test('shouldIgnoreSidebarKey skips IME composition, modifiers, and blocked targets', () => {
+  assert.equal(shouldIgnoreSidebarKey('ArrowDown', {}), false)
+  assert.equal(shouldIgnoreSidebarKey('ArrowUp', {}), false)
+  assert.equal(shouldIgnoreSidebarKey('Enter', {}), false)
+  assert.equal(shouldIgnoreSidebarKey('Escape', {}), false)
+
+  for (const key of ['ArrowDown', 'ArrowUp', 'Enter', 'Escape']) {
+    assert.equal(shouldIgnoreSidebarKey(key, { composing: true }), true)
+    assert.equal(shouldIgnoreSidebarKey(key, { keyCode: 229 }), true)
+    assert.equal(shouldIgnoreSidebarKey(key, { modifier: true }), true)
+  }
+
+  for (const key of ['ArrowDown', 'ArrowUp', 'Enter']) {
+    assert.equal(shouldIgnoreSidebarKey(key, { blocked: true }), true)
+  }
+  assert.equal(shouldIgnoreSidebarKey('Escape', { blocked: true }), false)
 })

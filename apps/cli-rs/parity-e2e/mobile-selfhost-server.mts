@@ -740,7 +740,10 @@ function validateElectronLoginParams(
   return { clientId: 'electron', state, codeChallenge, codeChallengeMethod: 'S256', channel };
 }
 
-async function readBoundedRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer | null> {
+async function readBoundedRequestBody(
+  req: IncomingMessage,
+  maxBytes: number
+): Promise<Buffer | null> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -3404,11 +3407,7 @@ export async function startMobileSelfhostServer(
             if (entry.expiresAt <= now) electronAuthCodes.delete(k);
           }
           if (electronAuthCodes.size >= ELECTRON_AUTH_CODES_MAX) {
-            sendHtml(
-              res,
-              429,
-              renderElectronLoginHtml(params, 'Too many pending login attempts')
-            );
+            sendHtml(res, 429, renderElectronLoginHtml(params, 'Too many pending login attempts'));
             return;
           }
           const code = `el_code_${randomBytes(24).toString('base64url')}`;

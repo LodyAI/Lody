@@ -843,10 +843,11 @@ async fn meta_zero_subscriber_delta_advances_revision_and_deletes_session_doc() 
 
     // Hold an Arc to SharedWorkspaceMeta across releasing the only subscriber.
     let shared = meta::existing_shared_meta_for_test(&h.runtime, &h.ws).expect("shared meta");
+    assert_eq!(meta::subscriber_count_for_test(&shared), 1);
     win.execute("release", json!({ "observationId": OBS_1 }))
         .await
         .unwrap();
-    tokio::task::yield_now().await;
+    meta::wait_last_receiver_closed_for_test(&shared).await;
     assert_eq!(meta::subscriber_count_for_test(&shared), 0);
 
     // Apply a remote delete delta while there are 0 subscribers.
@@ -1967,10 +1968,11 @@ async fn meta_delta_deletes_session_doc_only_on_explicit_delete_or_purge() {
     .await
     .unwrap();
     let shared = meta::existing_shared_meta_for_test(&h.runtime, &h.ws).expect("shared meta");
+    assert_eq!(meta::subscriber_count_for_test(&shared), 1);
     win.execute("release", json!({ "observationId": OBS_1 }))
         .await
         .unwrap();
-    tokio::task::yield_now().await;
+    meta::wait_last_receiver_closed_for_test(&shared).await;
     assert_eq!(meta::subscriber_count_for_test(&shared), 0);
 
     let rev0 = meta::revision_for_test(&shared);

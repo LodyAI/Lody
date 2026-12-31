@@ -122,8 +122,11 @@ impl NextMeta {
         let Some(ids) = log.since(since, st.revision) else {
             return Ok(Ok(None));
         };
+        let mut doc_id = String::new();
         for session_id in ids {
-            let doc_id = format!("{SESSION_DOC_PREFIX}{session_id}");
+            doc_id.clear();
+            doc_id.push_str(SESSION_DOC_PREFIX);
+            doc_id.push_str(session_id);
             let res = match st.projection.docs.get(&doc_id).and_then(live_session_meta) {
                 Some(meta) => f(session_id, Some(&meta)),
                 None => f(session_id, None),
@@ -889,6 +892,53 @@ mod tests {
             .expect("projection open");
         assert_eq!(delta_res, Err("stop-delta"));
         assert_eq!(delta_seen.len(), 2);
+        let cur_rev = meta.revision();
+        let mut noop_calls = 0usize;
+        assert_eq!(
+            meta.try_visit_since(cur_rev, |_, _| {
+                noop_calls += 1;
+                Ok::<(), &str>(())
+            })
+            .expect("projection open"),
+            Ok(Some(cur_rev))
+        );
+        assert_eq!(noop_calls, 0);
+        // Reusing the doc_id buffer across variable-length and deleted IDs stays exact.
+        let mut resolved = BTreeMap::new();
+        let deleted_rev = {
+            let mut st = shared.state.lock();
+            set_doc(
+                &mut st,
+                "session-a",
+                true,
+                json!({ "title": "ShortAfterLong" }),
+            );
+            set_doc(&mut st, "session-longer-id", false, json!({}));
+            st.advance_delta(&std::collections::BTreeSet::from([
+                "session-a".to_owned(),
+                "session-longer-id".to_owned(),
+            ]));
+            st.revision
+        };
+        assert_eq!(
+            meta.try_visit_since(cur_rev, |id, m| {
+                resolved.insert(
+                    id.to_owned(),
+                    m.and_then(|obj| obj.get("title").and_then(Value::as_str))
+                        .map(str::to_owned),
+                );
+                Ok::<(), &str>(())
+            })
+            .expect("projection open"),
+            Ok(Some(deleted_rev))
+        );
+        assert_eq!(
+            resolved,
+            BTreeMap::from([
+                ("a".to_owned(), Some("ShortAfterLong".to_owned())),
+                ("longer-id".to_owned(), None),
+            ])
+        );
         server_task.abort();
     }
 }

@@ -380,6 +380,47 @@ impl NextCloudReader {
         })
         .await
     }
+
+    /// The idle list shares the workspace's existing Meta observation. Machine
+    /// revocation need not change a Meta document, so it also needs the same
+    /// bounded authorization renewal as a visible history.
+    pub async fn sessions_wait(
+        &self,
+        revision: u64,
+        visibility: [u8; 32],
+    ) -> PortResult<(u64, bool)> {
+        if self.encrypted.is_some() {
+            return Err(denied());
+        }
+        self.ready()?;
+        let mut authority = self.authority.clone();
+        let changed = async {
+            let mut at = revision;
+            loop {
+                self.meta.changed(at).await?;
+                let (current, touched) = self.meta.session_changed_since(at, None)?;
+                if touched {
+                    return Ok::<(), PortError>(());
+                }
+                at = current;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = authority.changed() => return Err(denied()),
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            result = changed => result?,
+        }
+        let window = self.ready()?;
+        window.next_cloud_identity(&self.server, &self.user).await?;
+        let resolved = self.fetch_visibility(&window, &HashSet::new()).await?;
+        window.next_cloud_identity(&self.server, &self.user).await?;
+        self.ready()?;
+        let (checked, current) =
+            self.index
+                .sync_and_hash(&self.meta, &self.workspace, &self.user, &resolved)?;
+        Ok((checked, current != visibility))
+    }
 }
 
 /// Only the authorized session-to-machine bindings affect this fingerprint.

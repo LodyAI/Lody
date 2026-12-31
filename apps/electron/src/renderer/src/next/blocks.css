@@ -73,10 +73,38 @@
 }
 
 .nx-blk-thought {
+  gap: 0;
   border-inline-start: 2px solid var(--nx-separator-strong);
   border-start-start-radius: 2px;
   border-end-start-radius: 2px;
   color: var(--nx-label-2);
+}
+
+.nx-blk-thought-summary {
+  cursor: pointer;
+  list-style: none;
+  border-radius: 4px;
+  user-select: none;
+}
+
+.nx-blk-thought-summary::-webkit-details-marker {
+  display: none;
+}
+
+.nx-blk-thought-summary::before {
+  content: '▸';
+  font-size: 10px;
+  line-height: 1;
+  color: var(--nx-label-3);
+  transition: transform 120ms;
+}
+
+.nx-blk-thought[open] > .nx-blk-thought-summary::before {
+  transform: rotate(90deg);
+}
+
+.nx-blk-thought-body {
+  margin-block-start: 4px;
 }
 
 .nx-blk-tool,
@@ -169,6 +197,12 @@
 .nx-blk-text {
   white-space: pre-wrap;
   word-break: break-word;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.nx-blk-md {
+  min-width: 0;
   font-size: 12.5px;
   line-height: 1.5;
 }

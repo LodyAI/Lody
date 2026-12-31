@@ -991,21 +991,31 @@ fn mutate_roost_session_entries_locked(
             input_config,
             timestamp,
             e2ee_intent,
-            items,
+            local_source,
         } => {
+            let items = local_source
+                .as_ref()
+                .and_then(|_| input_config.get("inputBlocks")?.as_array());
             let entry = write::user_turn_entry(
                 turn_id,
                 user_id,
                 None,
                 "pending",
                 text,
-                items.as_deref(),
+                items.map(Vec::as_slice),
                 input_config,
                 timestamp,
                 e2ee_intent.as_deref(),
                 None,
             );
-            roost_replace_tail_locked(hub, workspace_id, session_id, from_turn_id, &entry)?;
+            roost_replace_tail_locked(
+                hub,
+                workspace_id,
+                session_id,
+                from_turn_id,
+                &entry,
+                local_source.as_ref(),
+            )?;
             Ok(None)
         }
         LoroSessionDocMutation::SetUserTurnStatus {
@@ -2128,8 +2138,14 @@ pub(crate) fn mutate_loro_session_doc(
             input_config,
             timestamp,
             e2ee_intent,
-            items,
+            local_source,
         } => {
+            if local_source.is_some() {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "expected a local Roost session",
+                ));
+            }
             let (start, _) =
                 find_history_entry_index_and_map(&history, from_turn_id).ok_or_else(|| {
                     PortError::new(PortErrorKind::Conflict, "the edited turn is gone")
@@ -2155,7 +2171,7 @@ pub(crate) fn mutate_loro_session_doc(
                 None,
                 "pending",
                 text,
-                items.as_deref(),
+                None,
                 input_config,
                 timestamp,
                 e2ee_intent.as_deref(),

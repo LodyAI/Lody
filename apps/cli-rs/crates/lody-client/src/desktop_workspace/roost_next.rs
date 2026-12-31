@@ -102,7 +102,7 @@ where
     let child = stop.child_token();
     let mut auth_rx = authority.clone();
     let work = async {
-        let start_cursor = read_valid_index_cursor(&open.roost, open.encrypted)
+        let mut start_cursor = read_valid_index_cursor(&open.roost, open.encrypted)
             .await
             .map_err(CatchUpErr::Read)?;
         let mut last_cursor = None;
@@ -128,7 +128,12 @@ where
                             return Err(CatchUpErr::Exit(CatchUpExit::RevisionChanged));
                         }
                         if reset {
+                            if *attempted_repair {
+                                return Err(CatchUpErr::Exit(CatchUpExit::RevisionChanged));
+                            }
                             *attempted_repair = true;
+                            // A committed reset restarts from 0; clear the pre-reset baseline.
+                            start_cursor = None;
                         }
                         last_cursor = Some(cursor);
                     }
@@ -140,14 +145,32 @@ where
         // Inner 5750ms timeout reserves 250ms inside the outer 6000ms budget
         // for durable cursor and room-revision checks without Instant::now().
         match tokio::time::timeout(NEXT_CATCH_UP_STEP_BUDGET, step_loop).await {
-            Ok(result) => {
-                if result? {
-                    return Ok(());
+            Ok(Ok(true)) => return Ok(()),
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => {
+                if closed.is_cancelled() {
+                    return Err(CatchUpErr::Exit(CatchUpExit::Closed));
                 }
+                if child.is_cancelled() {
+                    return Err(CatchUpErr::Exit(CatchUpExit::Cancelled));
+                }
+                if authority.has_changed().unwrap_or(true) {
+                    return Err(CatchUpErr::Exit(CatchUpExit::AccessChanged));
+                }
+                return Err(err);
             }
             Err(_) => lody_telemetry::tracing::debug!(
                 "Next history catch-up reached its time budget; checking durable progress"
             ),
+        }
+        if closed.is_cancelled() {
+            return Err(CatchUpErr::Exit(CatchUpExit::Closed));
+        }
+        if child.is_cancelled() {
+            return Err(CatchUpErr::Exit(CatchUpExit::Cancelled));
+        }
+        if authority.has_changed().unwrap_or(true) {
+            return Err(CatchUpErr::Exit(CatchUpExit::AccessChanged));
         }
         let now_cursor = read_valid_index_cursor(&open.roost, open.encrypted)
             .await
@@ -219,9 +242,12 @@ async fn catch_up_local_bounded(
         CatchUpErr::Exit(CatchUpExit::Busy) => {
             PortError::new(PortErrorKind::Unavailable, "next_roost_index_busy").into()
         }
-        CatchUpErr::Exit(
-            CatchUpExit::Cancelled | CatchUpExit::AccessChanged | CatchUpExit::RevisionChanged,
-        ) => revision_changed().into(),
+        CatchUpErr::Exit(CatchUpExit::AccessChanged) => {
+            PortError::new(PortErrorKind::Forbidden, "next_roost_access_changed").into()
+        }
+        CatchUpErr::Exit(CatchUpExit::Cancelled | CatchUpExit::RevisionChanged) => {
+            revision_changed().into()
+        }
     })
 }
 
@@ -665,8 +691,10 @@ impl DesktopWindow {
         for attempt in 0..NEXT_MAX_READ_ATTEMPTS {
             if attempt > 0 {
                 // The stream may change between the index and content reads.
-                // Coalesce a burst without restarting unrelated observations.
+                // Coalesce a burst without restarting unrelated observations,
+                // and re-verify access before advancing any index state.
                 tokio::time::sleep(std::time::Duration::from_millis(10 << attempt)).await;
+                authorize_local_plaintext_check(self, ws, sid).await?;
             }
             let rev_before = read_roost_event_cursor(&open.roost)
                 .await
@@ -920,5 +948,9 @@ mod tests {
         assert!(has_durable_progress(Some(600), Some(500), Some(600)));
         assert!(has_durable_progress(Some(600), Some(500), Some(650)));
         assert!(!has_durable_progress(Some(600), Some(500), Some(550)));
+        // After a committed reset clears `start_cursor` to `None`, positive advance counts.
+        assert!(has_durable_progress(Some(4_096), None, Some(4_096)));
+        assert!(!has_durable_progress(Some(512), None, Some(256)));
+        assert!(!has_durable_progress(Some(512), None, None));
     }
 }

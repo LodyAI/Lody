@@ -6,7 +6,7 @@
 use crate::DaemonRuntime;
 use crate::loro_session_runner::LoroSessionRunner;
 use lody_app::{PortError, PortErrorKind, PortResult, VerifiedPrincipal, WorkspaceId};
-use lody_ports::LoroSessionDocMutation;
+use lody_ports::{LoroSessionDocMutation, data_plane::LocalEditSource};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -399,8 +399,9 @@ async fn edit_and_resend(
         runner.schedule_session_drain(workspace_id.clone(), session_id.to_string());
         return Ok(true);
     }
-    if let Some(local) = local
-        && (last_entry.is_none_or(|entry| !same_edit_source(local.observed, entry))
+    let local_source = local.map(|local| LocalEditSource::capture(local.observed));
+    if let Some(source) = &local_source
+        && (last_entry.is_none_or(|entry| !source.matches(entry))
             || history
                 .iter()
                 .any(|entry| text(entry, "id") == Some(replacement)))
@@ -515,7 +516,7 @@ async fn edit_and_resend(
                 turn_id: replacement.to_string(),
                 user_id: params.requested_by_user_id.clone(),
                 text: prompt,
-                items: local.and_then(|_| input_config_val.get("inputBlocks")?.as_array().cloned()),
+                local_source,
                 input_config: input_config_val,
                 timestamp: params.timestamp.clone(),
                 e2ee_intent,
@@ -526,21 +527,6 @@ async fn edit_and_resend(
         .map_err(|detail| ("HISTORY_WRITE_FAILED", detail))?;
     runner.schedule_session_drain(workspace_id.clone(), session_id.to_string());
     Ok(false)
-}
-
-fn same_edit_source(observed: &Value, stored: &Value) -> bool {
-    [
-        "id",
-        "role",
-        "userId",
-        "author",
-        "derivedFrom",
-        "inputConfig",
-        "items",
-        "text",
-    ]
-    .into_iter()
-    .all(|field| observed.get(field) == stored.get(field))
 }
 
 fn replacement_matches(entry: &Value, params: &EditParams) -> bool {
@@ -706,7 +692,7 @@ mod local_edit_tests {
         assert!(replacement_matches(&accepted, &params));
         let mut stale = original.clone();
         stale["inputConfig"]["inputBlocks"][1]["localImageId"] = json!("second");
-        assert!(!same_edit_source(&original, &stale));
+        assert!(!LocalEditSource::capture(&original).matches(&stale));
         params.input_config.get_mut("inputBlocks").unwrap()[1]["localImageId"] = json!("second");
         assert!(verify_local_blocks(cfg, &params.input_config).is_err());
         assert!(!replacement_matches(&accepted, &params));

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { writeFile } from 'node:fs/promises'
+import { writeAtomic } from './next-fs'
 import { join } from 'node:path'
 import { expect, type Page } from '../../../e2e/node_modules/@playwright/test'
 
@@ -130,7 +130,7 @@ export async function verifyNextInstance(
   const old = await hold()
   await terminate.click()
   await expect(submit).toBeEnabled(wait)
-  await writeFile(join(old.barrier, 'release'), 'completed normally')
+  await writeAtomic(join(old.barrier, 'release'), 'completed normally')
   for (const page of [first, second])
     await expect(page.getByTestId('next-stop')).toHaveCount(0, wait)
   const active = await hold()

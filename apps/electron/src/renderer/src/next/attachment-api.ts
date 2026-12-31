@@ -210,6 +210,32 @@ export function validateAttachments(
   return null
 }
 
+export function attachmentDraftGuards(
+  draft: {
+    uploading: boolean
+    canceling: boolean
+    ready: boolean
+    submitted: boolean
+  } | null,
+  connected: boolean,
+  archived: boolean,
+  missingFiles: boolean
+): {
+  canSubmit: boolean
+  canResume: boolean
+  canReselect: boolean
+  canRestore: boolean
+} {
+  const idle = Boolean(draft && !draft.submitted && !draft.canceling)
+  return {
+    canSubmit: connected && !archived && idle && Boolean(draft?.ready),
+    canResume:
+      connected && !archived && idle && !draft?.uploading && !draft?.ready && !missingFiles,
+    canReselect: connected && Boolean(draft && !draft.uploading && !draft.canceling),
+    canRestore: connected && !draft?.canceling
+  }
+}
+
 export function matchesDescriptor(
   file: { name: string; type: string; size: number },
   expected: AttachmentDescriptor

@@ -191,6 +191,42 @@ struct StoredLedger {
     entries: Vec<StoredEntry>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PendingEntryStatus {
+    Unresolved,
+    Dismissed,
+    Confirmed(Receipt),
+}
+
+/// Read-only per-scope snapshot loaded once under the ledger file lock.
+pub(super) struct PendingSnapshot {
+    entries: BTreeMap<String, StoredEntry>,
+}
+
+impl PendingSnapshot {
+    pub(super) fn lookup(
+        &self,
+        input_id: &str,
+        expected: &str,
+    ) -> Result<Option<PendingEntryStatus>, Error> {
+        let id = validate_input_id(input_id)?;
+        let Some(entry) = self.entries.get(&id) else {
+            return Ok(None);
+        };
+        match entry.binding.as_deref() {
+            Some(stored) if stored == expected => Ok(Some(match entry.state {
+                PendingState::InFlight | PendingState::Unconfirmed => {
+                    PendingEntryStatus::Unresolved
+                }
+                PendingState::Dismissed => PendingEntryStatus::Dismissed,
+                PendingState::Confirmed { receipt } => PendingEntryStatus::Confirmed(receipt),
+            })),
+            Some(_) => Err(Error::InvalidRequest),
+            None => Err(Error::Unconfirmed),
+        }
+    }
+}
+
 /// Sync-only store; invoke from `tokio::task::spawn_blocking`.
 pub(crate) struct NextPendingStore {
     root_dir: PathBuf,
@@ -213,25 +249,28 @@ impl NextPendingStore {
         self.freeze_bound(scope, input_id, now_ms, None)
     }
 
+    pub(super) fn snapshot(&self, scope: &PendingScope) -> Result<PendingSnapshot, Error> {
+        scope.validate()?;
+        let digest = scope.digest_hex()?;
+        let lock = local_file::path_lock(&local_file::json_path(&self.root_dir, &digest));
+        let _guard = lock.lock();
+        let entries = self.load_entries(scope, &digest)?;
+        Ok(PendingSnapshot { entries })
+    }
+
     pub(super) fn binding(
         &self,
         scope: &PendingScope,
         input_id: &str,
         expected: &str,
     ) -> Result<Option<Receipt>, Error> {
-        let id = validate_input_id(input_id)?;
-        let digest = scope.digest_hex()?;
-        let lock = local_file::path_lock(&local_file::json_path(&self.root_dir, &digest));
-        let _guard = lock.lock();
-        let entries = self.load_entries(scope, &digest)?;
-        let Some(entry) = entries.get(&id) else {
+        let Some(status) = self.snapshot(scope)?.lookup(input_id, expected)? else {
             return Ok(None);
         };
-        match entry.binding.as_deref() {
-            Some(stored) if stored == expected => Ok(Some(entry.state.lookup_receipt())),
-            Some(_) => Err(Error::InvalidRequest),
-            None => Err(Error::Unconfirmed),
-        }
+        Ok(Some(match status {
+            PendingEntryStatus::Confirmed(receipt) => receipt,
+            PendingEntryStatus::Unresolved | PendingEntryStatus::Dismissed => Receipt::Unknown,
+        }))
     }
 
     /// Returns `Ok(None)` only when reserved by this call.
@@ -484,16 +523,6 @@ fn is_canonical_input_id(raw: &str) -> bool {
     uuid::Uuid::parse_str(raw).is_ok_and(|parsed| parsed.to_string() == raw)
 }
 
-fn receipt_rank(receipt: Receipt) -> u8 {
-    match receipt {
-        Receipt::Unknown => 0,
-        Receipt::Accepted => 1,
-        Receipt::SavedInOrder => 2,
-        Receipt::Taken => 3,
-        Receipt::Rejected | Receipt::Abandoned => 4,
-    }
-}
-
 fn merge_state(current: PendingState, candidate: Receipt) -> PendingState {
     if candidate == Receipt::Unknown {
         return match current {
@@ -502,13 +531,21 @@ fn merge_state(current: PendingState, candidate: Receipt) -> PendingState {
         };
     }
     match current {
-        PendingState::Confirmed { receipt } => {
-            if receipt_rank(candidate) > receipt_rank(receipt) {
+        // Align with `lody_app_service::delivery::Delivery::record`:
+        // - `Accepted` may still advance to `SavedInOrder`/`Taken` or be withdrawn/rejected
+        //   (`Rejected`/`Abandoned`) before ordering is released.
+        // - `SavedInOrder` has released ordering, so only `Taken` may supersede it.
+        // - `Taken`, `Rejected`, and `Abandoned` are terminal here (no late overwrite).
+        PendingState::Confirmed { receipt } => match (receipt, candidate) {
+            (
+                Receipt::Accepted,
+                Receipt::SavedInOrder | Receipt::Taken | Receipt::Rejected | Receipt::Abandoned,
+            )
+            | (Receipt::SavedInOrder, Receipt::Taken) => {
                 PendingState::Confirmed { receipt: candidate }
-            } else {
-                PendingState::Confirmed { receipt }
             }
-        }
+            _ => PendingState::Confirmed { receipt },
+        },
         _ => PendingState::Confirmed { receipt: candidate },
     }
 }
@@ -649,18 +686,70 @@ mod tests {
             reopened.dismiss_at(&s, &input_id, 5_000),
             Ok(DismissOutcome::AlreadyConfirmed(Receipt::Accepted))
         );
+        // `Accepted` can still move forward to `SavedInOrder` -> `Taken`, and once
+        // ordered/taken, late `Rejected`/`Abandoned` must not overwrite it.
         reopened
-            .settle(&s, &input_id, Receipt::Taken, 5_000)
-            .expect("upgrade");
+            .settle(&s, &input_id, Receipt::SavedInOrder, 5_000)
+            .expect("saved in order");
+        reopened
+            .settle(&s, &input_id, Receipt::Rejected, 5_100)
+            .expect("late reject blocked after saved");
+        reopened
+            .settle(&s, &input_id, Receipt::Abandoned, 5_200)
+            .expect("late abandon blocked after saved");
+        assert_eq!(
+            reopened.freeze(&s, &input_id, 5_300),
+            Ok(Some(Receipt::SavedInOrder))
+        );
+        reopened
+            .settle(&s, &input_id, Receipt::Taken, 5_500)
+            .expect("upgrade to taken");
         reopened
             .settle(&s, &input_id, Receipt::Rejected, 6_000)
-            .expect("terminal");
+            .expect("late reject blocked after taken");
         reopened
             .settle(&s, &input_id, Receipt::Abandoned, 7_000)
-            .expect("no lateral terminal flip");
+            .expect("late abandon blocked after taken");
         assert_eq!(
             reopened.freeze(&s, &input_id, 8_000),
+            Ok(Some(Receipt::Taken))
+        );
+
+        // `Accepted` before ordering is released may still transition to `Rejected`
+        // or `Abandoned` (e.g. queued input withdrawn), with no lateral terminal flip.
+        let withdrawn_id = id(0xac);
+        assert_eq!(reopened.freeze(&s, &withdrawn_id, 8_100), Ok(None));
+        reopened
+            .settle(&s, &withdrawn_id, Receipt::Accepted, 8_200)
+            .expect("accept withdrawn");
+        reopened
+            .settle(&s, &withdrawn_id, Receipt::Rejected, 8_300)
+            .expect("withdraw accepted as rejected");
+        reopened
+            .settle(&s, &withdrawn_id, Receipt::Abandoned, 8_400)
+            .expect("no lateral terminal flip");
+        reopened
+            .settle(&s, &withdrawn_id, Receipt::Taken, 8_500)
+            .expect("no reopen after rejected");
+        assert_eq!(
+            reopened.freeze(&s, &withdrawn_id, 8_600),
             Ok(Some(Receipt::Rejected))
+        );
+
+        let abandoned_id = id(0xad);
+        assert_eq!(reopened.freeze(&s, &abandoned_id, 8_700), Ok(None));
+        reopened
+            .settle(&s, &abandoned_id, Receipt::Accepted, 8_800)
+            .expect("accept abandoned");
+        reopened
+            .settle(&s, &abandoned_id, Receipt::Abandoned, 8_900)
+            .expect("abandon accepted before ordering");
+        reopened
+            .settle(&s, &abandoned_id, Receipt::Rejected, 8_950)
+            .expect("no lateral terminal flip");
+        assert_eq!(
+            reopened.freeze(&s, &abandoned_id, 8_990),
+            Ok(Some(Receipt::Abandoned))
         );
 
         let untracked = id(999);

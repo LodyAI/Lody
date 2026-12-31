@@ -663,6 +663,18 @@ impl open::Reader for Reader {
         Ok(self.visibility.load(Ordering::SeqCst) != 0)
     }
 
+    async fn sessions_wait(
+        &self,
+        revision: u64,
+        visibility: [u8; 32],
+    ) -> Result<(u64, bool), Error> {
+        self.page.enter().await;
+        Ok((
+            revision + 1,
+            visibility != [self.visibility.load(Ordering::SeqCst) as u8; 32],
+        ))
+    }
+
     async fn page(
         &self,
         offset: usize,
@@ -1466,6 +1478,11 @@ async fn encrypted_scope_requires_native_custody_and_releases_on_policy_change()
         "u1000000"
     );
     let wait = json!({"op":"encryptedWait","workspaceId":"a","scopeId":first["scopeId"]});
+    let ordinary = json!({"op":"sessionsWait","workspaceId":"a","scopeId":first["scopeId"]});
+    assert_eq!(
+        workspace(&dir, &window, &desktop, ordinary).await,
+        Err(Error::Stale)
+    );
     assert_eq!(
         workspace(&dir, &window, &desktop, wait.clone()).await,
         Ok(json!({"changed":false}))
@@ -1884,6 +1901,103 @@ async fn workspace_list_supports_bounded_previous_and_next_cursors_only_for_acti
         .await,
         Err(Error::Stale)
     );
+}
+
+#[tokio::test]
+async fn idle_sessions_watch_rechecks_owner_and_does_not_reissue_stale_cursors() {
+    let (dir, source, _) = fixture();
+    *source.role.lock() = Admission::Owner;
+    let (window, desktop) = (Window::default(), Desktop::default());
+    call(&dir, &window, json!({"op":"list"})).await.unwrap();
+    let first = workspace(
+        &dir,
+        &window,
+        &desktop,
+        json!({"op":"open","workspaceId":"a","limit":1}),
+    )
+    .await
+    .unwrap();
+    let wait = json!({"op":"sessionsWait","workspaceId":"a","scopeId":first["scopeId"]});
+    let mut forged = wait.clone();
+    forged["revision"] = json!(10);
+    assert_eq!(
+        workspace(&dir, &window, &desktop, forged).await,
+        Err(Error::InvalidRequest)
+    );
+    assert_eq!(
+        workspace(&dir, &Window::default(), &desktop, wait.clone()).await,
+        Err(Error::Closed)
+    );
+    assert_eq!(
+        workspace(&dir, &window, &desktop, wait.clone()).await,
+        Ok(json!({"changed":false}))
+    );
+    desktop.visibility.store(1, Ordering::SeqCst);
+    assert_eq!(
+        workspace(&dir, &window, &desktop, wait.clone()).await,
+        Ok(json!({"changed":true}))
+    );
+    // A hidden list can discard the first result while the user opens a
+    // conversation, then re-arm on close. Do not lose its creation receipt.
+    assert_eq!(
+        workspace(&dir, &window, &desktop, wait.clone()).await,
+        Ok(json!({"changed":true}))
+    );
+    let mut page = json!({"op":"sessions","workspaceId":"a","scopeId":first["scopeId"],"after":first["nextCursor"]});
+    assert_eq!(
+        workspace(&dir, &window, &desktop, page.clone()).await,
+        Err(Error::Stale)
+    );
+    page["after"] = Value::Null;
+    workspace(&dir, &window, &desktop, page).await.unwrap();
+    *source.role.lock() = Admission::Member;
+    assert_eq!(
+        workspace(&dir, &window, &desktop, wait).await,
+        Err(Error::Unauthorized)
+    );
+}
+
+#[tokio::test]
+async fn idle_sessions_watch_does_not_outlive_its_scope_or_cancel_a_new_one() {
+    let (dir, source, _) = fixture();
+    *source.role.lock() = Admission::Owner;
+    let (window, desktop) = (Window::default(), Desktop::default());
+    let first = select_history(&dir, &window, &desktop).await;
+    let wait = json!({"op":"sessionsWait","workspaceId":"a","scopeId":first["scopeId"]});
+    let mut release = desktop.page.suspend();
+    let pending = workspace(&dir, &window, &desktop, wait.clone());
+    let close = async {
+        desktop.page.entered.notified().await;
+        assert_eq!(
+            workspace(&dir, &window, &desktop, wait.clone()).await,
+            Err(Error::Busy)
+        );
+        workspace(
+            &dir,
+            &window,
+            &desktop,
+            json!({"op":"close","scopeId":first["scopeId"]}),
+        )
+        .await
+        .unwrap();
+        release.closed().await;
+    };
+    let (result, ()) = tokio::join!(pending, close);
+    assert_eq!(result, Err(Error::Closed));
+    let fresh = workspace(
+        &dir,
+        &window,
+        &desktop,
+        json!({"op":"open","workspaceId":"a"}),
+    )
+    .await
+    .unwrap();
+    assert_ne!(first["scopeId"], fresh["scopeId"]);
+    assert_eq!(
+        workspace(&dir, &window, &desktop, wait).await,
+        Err(Error::Stale)
+    );
+    assert!(window.selection.is_open("a"));
 }
 
 #[tokio::test]

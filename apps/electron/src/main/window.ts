@@ -496,6 +496,24 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   window.on('enter-full-screen', sendFullscreenState)
   window.on('leave-full-screen', sendFullscreenState)
 
+  if (isNextBuild()) {
+    // Chromium can report a hidden BrowserWindow as visible when background
+    // throttling is disabled. Seed every document after its preload is ready.
+    let revision = 0
+    const publishVisibility = () => {
+      if (window.isDestroyed() || window.webContents.isDestroyed()) return
+      window.webContents.send('app.windowVisible', {
+        revision: ++revision,
+        visible: window.isVisible() && !window.isMinimized()
+      })
+    }
+    window.webContents.on('dom-ready', publishVisibility)
+    window.on('show', publishVisibility)
+    window.on('hide', publishVisibility)
+    window.on('minimize', publishVisibility)
+    window.on('restore', publishVisibility)
+  }
+
   window.on('ready-to-show', () => {
     // Warm windows are shown by the target-content readiness handshake.
     if (options.warm) {

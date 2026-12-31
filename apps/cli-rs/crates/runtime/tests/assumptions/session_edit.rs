@@ -340,6 +340,109 @@ async fn edit_replaces_the_last_message_and_forks_before_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_edit_retains_its_own_file_and_runs_once_across_lost_replies() {
+    let mut fx = Fixture::new();
+    fx.ws = WorkspaceId("lw_edit".to_owned());
+    seed_claude_config(&fx);
+    let sid = "local-edit-replay";
+    let uid = "local:owner";
+    fx.seed_session_meta(
+        sid,
+        "roost",
+        vec![
+            ("userId", json!(uid)),
+            ("cliType", json!("builtin")),
+            ("agentType", json!("claude")),
+            ("agentConfigId", json!("cfg-claude")),
+        ],
+    );
+    fx.hub
+        .flock_put_batch(
+            &fx.ws,
+            &DataPlaneRoom::Meta,
+            &[(
+                &["m", &format!("machine-{MID}"), "ownerUserId"],
+                &json!(uid),
+            )],
+        )
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let prepare = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, name.as_bytes()).unwrap();
+        let prepared = fx
+            .runtime
+            .session_attachments()
+            .unwrap()
+            .prepare_attachment(&lody_ports::PrepareAttachmentRequest {
+                workspace_id: fx.ws.clone(),
+                session_id: lody_ports::SessionId(sid.to_owned()),
+                path,
+                kind: "file".to_owned(),
+                file_name: name.to_owned(),
+                mime_type: "text/plain".to_owned(),
+            })
+            .unwrap();
+        json!(prepared)
+    };
+    let kept = prepare("kept.txt");
+    let other = prepare("other.txt");
+    let blocks = json!([{"type":"text","text":"before"}, kept]);
+    fx.hub
+        .roost_upsert_raw_entry(
+            &fx.ws,
+            sid,
+            &json!({
+                "id":"u1", "role":"user", "status":"handled", "userId":uid,
+                "items":blocks, "inputConfig":{"prompt":"before","inputBlocks":blocks}
+            }),
+        )
+        .unwrap();
+    let before = history(&fx, sid, "roost");
+    let submit = |file: &Value, text: &str| {
+        let params = json!({
+            "sessionId":sid, "expectedUserTurnId":"u1", "replacementUserTurnId":"edit-u2",
+            "requestedByUserId":uid, "timestamp":"2026-01-02T00:00:00.000Z",
+            "inputConfig":{"prompt":text, "inputBlocks":[{"type":"text","text":text},file]}
+        });
+        let (runtime, ws, original) = (fx.runtime.clone(), fx.ws.clone(), before[0].clone());
+        tokio::task::spawn_blocking(move || {
+            let caller = VerifiedPrincipal::LocalHost {
+                caller_pid: None,
+                account_id: Some(UserId(uid.to_owned())),
+            };
+            runtime
+                .edit_local_roost(&caller, &MachineId(MID.to_owned()), &ws, &original, params)
+                .unwrap()
+        })
+    };
+    let denied = submit(&other, "after").await.unwrap();
+    assert_eq!(
+        denied["error"]["code"], "USER_TURN_NOT_EDITABLE",
+        "{denied}"
+    );
+    assert_eq!(history(&fx, sid, "roost"), before);
+    let first = submit(&kept, "after").await.unwrap();
+    assert_eq!(first["success"], true, "{first}");
+    fx.wait_roost_turn_handled(sid, "edit-u2").await;
+    let replay = submit(&kept, "after").await.unwrap();
+    assert_eq!(replay["deduplicated"], true, "{replay}");
+    let changed = submit(&kept, "different").await.unwrap();
+    assert_eq!(changed["error"]["code"], "STALE_USER_TURN", "{changed}");
+    assert_eq!(user_turns(&fx, sid, "roost"), ["edit-u2"]);
+    let rows = history(&fx, sid, "roost");
+    assert_eq!(rows[0]["items"][1], kept);
+    assert_eq!(
+        rows.iter().filter(|row| row["role"] == "assistant").count(),
+        1
+    );
+    let prompts = fx.acp.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].1.ends_with("after"));
+    fx.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edit_of_the_first_message_while_it_is_running_starts_over() {
     let fx = builtin_fixture();
     let sid = "sess-edit-running";

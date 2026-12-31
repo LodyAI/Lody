@@ -87,4 +87,97 @@ export async function verifyNextOrganize(first: Page) {
   await expect(dialog).toHaveCount(0)
   await expect.poll(() => more.evaluate((el) => document.activeElement === el)).toBe(true)
   await expect(composer).toHaveValue(originalDraft)
+
+  // Verify auto-read against the real `seenTail` Rust path without timers, spies,
+  // or synthetic focus events (unit tests cover the debounce timer itself).
+  const latestBtn = first.getByTestId('next-latest')
+  const historyScroller = first.getByTestId('next-history')
+  const lastMsg = first.getByTestId('next-message').last()
+  const partialBadge = first.getByTestId('next-history-partial')
+
+  const ensureTailInForeground = async () => {
+    await first.bringToFront()
+    if (await latestBtn.isEnabled()) {
+      await latestBtn.click()
+    }
+    await expect(partialBadge).toHaveCount(0, wait)
+    await expect(lastMsg).toBeVisible(wait)
+    await lastMsg.scrollIntoViewIfNeeded()
+    await expect
+      .poll(
+        () =>
+          first.evaluate(() => ({
+            visibility: document.visibilityState,
+            focused: document.hasFocus()
+          })),
+        wait
+      )
+      .toEqual({ visibility: 'visible', focused: true })
+  }
+
+  const cycleTailVisibility = async () => {
+    const scrolledAway = await historyScroller.evaluate((el) => {
+      const bottom = el.scrollHeight - el.clientHeight
+      const maxUp = bottom - 80
+      if (maxUp <= 0) return false
+      el.scrollTop = maxUp >= 160 ? Math.max(160, bottom - 240) : maxUp
+      return true
+    })
+    expect(scrolledAway).toBe(true)
+    await expect(latestBtn).toBeEnabled(wait)
+    await historyScroller.evaluate((el) => {
+      el.scrollTop = el.scrollHeight
+    })
+    await expect(latestBtn).toBeDisabled(wait)
+    await expect(lastMsg).toBeVisible(wait)
+  }
+
+  const markLargeUnreadAndClose = async () => {
+    await more.click()
+    await first.getByTestId('next-tool-organize').click()
+    await expect(dialog).toHaveAttribute('data-tool', 'organize', wait)
+    const reopened = dialog.getByTestId('next-organize-panel')
+    await expect(reopened).toBeVisible(wait)
+    await reopened.getByTestId('next-organize-mark-unread').click()
+    await expect(reopened.getByTestId('next-organize-notice')).toHaveAttribute(
+      'data-tone',
+      'ok',
+      wait
+    )
+    await expect(largeRow).toHaveAttribute('data-unread', 'true', wait)
+    await dialog.getByTestId('next-organize-close').click()
+    await expect(dialog).toHaveCount(0)
+  }
+
+  // 1) Re-open Organize and manually mark `next-large` unread; staying on the session
+  // and cycling real foreground tail visibility must keep it unread.
+  await markLargeUnreadAndClose()
+  await ensureTailInForeground()
+  await cycleTailVisibility()
+  await expect(largeRow).toHaveAttribute('data-unread', 'true')
+
+  // 2) Switch away and re-select `next-large` so suppression clears; seeing the real
+  // tail page in the foreground must auto-mark it read via `seenTail`.
+  const otherRow = first
+    .locator('[data-testid="next-session"][data-session-id]:not([data-session-id="next-large"])')
+    .first()
+  const headerTitle = first.locator('h1.nx-header-title')
+  await expect(otherRow).toBeVisible(wait)
+  await otherRow.click()
+  await expect(headerTitle).not.toContainText('Large history', wait)
+  await expect(largeRow).toHaveAttribute('data-unread', 'true', wait)
+  await largeRow.click()
+  await expect(headerTitle).toContainText('Large history', wait)
+  await ensureTailInForeground()
+  await expect(largeRow).toHaveAttribute('data-unread', 'false', wait)
+
+  // 3) Manually marking unread again while viewing the tail must keep `data-unread="true"`
+  // across another real foreground tail visibility cycle.
+  await markLargeUnreadAndClose()
+  await ensureTailInForeground()
+  await cycleTailVisibility()
+  await expect(largeRow).toHaveAttribute('data-unread', 'true')
+
+  await expect.poll(() => more.evaluate((el) => document.activeElement === el)).toBe(true)
+  await expect(composer).toHaveValue(originalDraft)
 }

@@ -90,6 +90,26 @@ fn field_ops(
     Ok(ops)
 }
 
+#[derive(Clone, Copy)]
+enum EditMode {
+    Session,
+    ObservedRead,
+    Model,
+}
+
+impl EditMode {
+    const fn attempts(self) -> usize {
+        match self {
+            Self::Session => MAX_CONFLICT_RETRIES,
+            Self::ObservedRead | Self::Model => 1,
+        }
+    }
+
+    const fn is_model(self) -> bool {
+        matches!(self, Self::Model)
+    }
+}
+
 impl DesktopWindow {
     /// Capture a Meta transaction *before* daemon-side target discovery. A CAS
     /// conflict invalidates the selection, owner checks and every derived patch.
@@ -104,7 +124,24 @@ impl DesktopWindow {
         F: Fn() -> Fut,
         Fut: Future<Output = PortResult<(Patches, G)>>,
     {
-        self.conditional_session_edit(ws, root, false, prepare)
+        self.conditional_session_edit(ws, root, EditMode::Session, prepare)
+            .await
+    }
+
+    /// Single-attempt session CAS edit using the session allowlist (never the
+    /// model allowlist). On conflict, returns `PortErrorKind::Conflict` without
+    /// retrying so concurrent manual edits (e.g. `markUnread`) are never overwritten.
+    pub async fn next_edit_session_once<G, F, Fut>(
+        &self,
+        ws: &WorkspaceId,
+        root: &str,
+        prepare: F,
+    ) -> PortResult<()>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = PortResult<(Patches, G)>>,
+    {
+        self.conditional_session_edit(ws, root, EditMode::ObservedRead, prepare)
             .await
     }
 
@@ -120,7 +157,7 @@ impl DesktopWindow {
         F: Fn() -> Fut,
         Fut: Future<Output = PortResult<(Map<String, Value>, G)>>,
     {
-        self.conditional_session_edit(ws, root, true, || async {
+        self.conditional_session_edit(ws, root, EditMode::Model, || async {
             let (row, guard) = prepare().await?;
             Ok((BTreeMap::from([(root.to_owned(), row)]), guard))
         })
@@ -131,7 +168,7 @@ impl DesktopWindow {
         &self,
         ws: &WorkspaceId,
         root: &str,
-        model: bool,
+        mode: EditMode,
         prepare: F,
     ) -> PortResult<()>
     where
@@ -143,7 +180,7 @@ impl DesktopWindow {
         let shared = existing_shared_meta(runtime, ws)
             .ok_or_else(|| PortError::capability_unavailable("active Meta observation"))?;
         let doc = format!("{SESSION_DOC_PREFIX}{root}");
-        let attempts = if model { 1 } else { MAX_CONFLICT_RETRIES };
+        let attempts = mode.attempts();
         for _ in 0..attempts {
             self.authorize_workspace_write(ws).await?;
             if !lody_ports::is_local_workspace_id(&ws.0) || resolve_writer(runtime, ws)?.is_some() {
@@ -171,7 +208,7 @@ impl DesktopWindow {
                 _ => return Err(PortError::new(PortErrorKind::Forbidden, "missing session")),
             };
             let (patches, guard) = prepare().await?;
-            let legacy = if model
+            let legacy = if mode.is_model()
                 && patches
                     .get(root)
                     .is_some_and(|p| p.values().any(Value::is_null))
@@ -200,7 +237,7 @@ impl DesktopWindow {
             } else {
                 None
             };
-            let ops = field_ops(patches, model.then_some(root), legacy.as_ref())?;
+            let ops = field_ops(patches, mode.is_model().then_some(root), legacy.as_ref())?;
             self.require_attached(ws)?;
             if closed.is_cancelled() || shared.cancel.is_cancelled() {
                 return Err(PortError::new(

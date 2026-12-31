@@ -1193,6 +1193,40 @@ pub struct SessionDocReadSnapshot {
     pub queued_count: usize,
 }
 
+/// Original local user input observed by the native host. Delivery status and
+/// read receipts can legitimately change while stopping a running agent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalEditSource(Value);
+
+impl LocalEditSource {
+    /// Retain the original for the final comparison under the Roost write lock.
+    pub fn capture(entry: &Value) -> Self {
+        Self(entry.clone())
+    }
+
+    /// Match both displayed blocks and the input that will reach the agent.
+    pub fn matches(&self, entry: &Value) -> bool {
+        if matches!(
+            entry.get("status").and_then(Value::as_str),
+            Some("pending_apply" | "delivery_unknown")
+        ) {
+            return false;
+        }
+        [
+            "id",
+            "role",
+            "userId",
+            "author",
+            "derivedFrom",
+            "inputConfig",
+            "items",
+            "text",
+        ]
+        .into_iter()
+        .all(|field| self.0.get(field) == entry.get(field))
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LoroSessionDocMutation {
@@ -1313,8 +1347,9 @@ pub enum LoroSessionDocMutation {
         timestamp: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         e2ee_intent: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        items: Option<Vec<Value>>,
+        /// Native-only guard. Never serialize a copy of the original user input.
+        #[serde(skip)]
+        local_source: Option<LocalEditSource>,
     },
     PromoteFirstQueuedMessage {
         new_turn_id: String,

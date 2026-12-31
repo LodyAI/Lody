@@ -883,13 +883,42 @@ button:disabled {
   transform: scale(0.96);
 }
 
-/* S3 active-turn send modes and on-demand queue panel */
+/* S3 active-turn send modes, unified compact toolbar, and on-demand queue panel */
+.nx-composer-tools {
+  position: relative;
+  max-width: 760px;
+  width: 100%;
+  margin-inline: auto;
+  margin-block-end: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.nx-composer-tools > .nx-queue-wrap {
+  display: contents;
+}
+
+.nx-composer-tools > .nx-queue-wrap > .nx-queue-toggle-row {
+  order: 1;
+  flex: 0 0 auto;
+}
+
+.nx-composer-tools > .nx-queue-wrap > .nx-queue-panel {
+  order: 10;
+  flex: 1 0 100%;
+  width: 100%;
+  margin-block-start: 0;
+}
+
 .nx-send-modes {
   max-width: 760px;
   width: 100%;
   margin-inline: auto;
   margin-block-end: 6px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }

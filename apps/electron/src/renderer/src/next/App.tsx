@@ -29,6 +29,18 @@ import { detectLocale, getCopy } from './i18n'
 import { SessionSidebar } from './SessionSidebar'
 import { useDraft } from './useDraft'
 import { useWindowBadge } from './useWindowBadge'
+import { shouldAutoReconnect, type DisconnectReason } from './connection-status'
+import { subscribeWindowVisibility } from './window-visibility'
+import {
+  clearAutoReadSuppression,
+  createAutoReadController,
+  isAutoReadSuppressed,
+  resolveSeenTail,
+  setCurrentAutoReadTail,
+  type AutoReadController,
+  type AutoReadCursor,
+  type TailVisibilityState
+} from './auto-read'
 import {
   buildSessionsQuery,
   hasActiveSessionFilters,
@@ -114,6 +126,7 @@ export function App() {
   const composerRef = useRef<HTMLTextAreaElement | null>(null)
 
   const [connectionState, setConnectionState] = useState<ConnectionState>('connecting')
+  const [disconnectReason, setDisconnectReason] = useState<DisconnectReason | null>(null)
   const [connectionError, setConnectionError] = useState<string | null>(null)
   const previousOwner = useRef<string | null>(null)
   const [workspaceId, setWorkspaceId] = useState<string | null>(null)
@@ -180,6 +193,13 @@ export function App() {
   const [expandedBodies, setExpandedBodies] = useState<Record<string, ExpandedBodyState>>({})
   const expandedBodiesRef = useRef<Record<string, ExpandedBodyState>>({})
   expandedBodiesRef.current = expandedBodies
+  const autoReadRef = useRef<AutoReadController | null>(null)
+  const autoReadClientRef = useRef<Client | null>(null)
+  const autoReadCursorRef = useRef<AutoReadCursor | null>(null)
+  const tailVisibleRef = useRef<TailVisibilityState | null>(null)
+  const [tailVisibleTick, setTailVisibleTick] = useState(0)
+  const [windowVisible, setWindowVisible] = useState(false)
+  const [focusTick, setFocusTick] = useState(0)
 
   const orderedSessionRows = useMemo(
     () => (listPage ? [...listPage.items].reverse() : []),
@@ -319,6 +339,10 @@ export function App() {
       bodyEpochRef.current += 1
       stopListWatch()
       stopHistoryWatch()
+      autoReadRef.current?.dispose()
+      autoReadRef.current = null
+      autoReadClientRef.current = null
+      tailVisibleRef.current = null
       clientRef.current = null
       activeClient = null
       setListDetached(false)
@@ -339,6 +363,7 @@ export function App() {
       historyLoadingRef.current = false
       expandedBodiesRef.current = {}
       if (reason === 'revoked') {
+        autoReadCursorRef.current = null
         revokedRef.current = true
         clearTimeout(reconnectTimer.current)
         reconnectTimer.current = undefined
@@ -479,7 +504,10 @@ export function App() {
           }
           transport = next
           unwatch = next.watch((snapshot) => {
-            if (!cancelled && snapshot.generation !== 0) setConnectionState(snapshot.phase)
+            if (!cancelled && snapshot.generation !== 0) {
+              setConnectionState(snapshot.phase)
+              setDisconnectReason(snapshot.phase === 'disconnected' ? snapshot.reason : null)
+            }
           })
         }
         const current = transport
@@ -534,6 +562,7 @@ export function App() {
           }
         } else {
           setConnectionState('disconnected')
+          setDisconnectReason('failed')
         }
         setConnectionError(errorMessage(err) || copy.connectionFailed)
       } finally {
@@ -579,7 +608,8 @@ export function App() {
   ])
 
   useEffect(() => {
-    if (connectionState !== 'disconnected' || revokedRef.current || attempts.current >= 3) return
+    const effectiveReason = revokedRef.current ? 'revoked' : disconnectReason
+    if (!shouldAutoReconnect(connectionState, effectiveReason, attempts.current)) return
     const handle = setTimeout(
       () => {
         if (reconnectRef.current?.()) attempts.current++
@@ -588,10 +618,102 @@ export function App() {
     )
     reconnectTimer.current = handle
     return () => clearTimeout(handle)
-  }, [connectionState])
+  }, [connectionState, disconnectReason])
 
   // Local-only WindowBadge watch: resets to zero on disconnect, reconnect, or unmount.
   useWindowBadge(connectionState === 'connected' ? clientRef.current : null, workspaceId)
+
+  useEffect(() => {
+    const unsubVisibility = subscribeWindowVisibility((visible) => {
+      setWindowVisible(visible)
+    })
+    const bumpFocus = () => setFocusTick((tick) => tick + 1)
+    window.addEventListener('focus', bumpFocus)
+    window.addEventListener('blur', bumpFocus)
+    // Popover `toggle` and dialog `close` do not bubble; capture phase re-evaluates on close.
+    document.addEventListener('toggle', bumpFocus, true)
+    document.addEventListener('close', bumpFocus, true)
+    return () => {
+      unsubVisibility()
+      window.removeEventListener('focus', bumpFocus)
+      window.removeEventListener('blur', bumpFocus)
+      document.removeEventListener('toggle', bumpFocus, true)
+      document.removeEventListener('close', bumpFocus, true)
+      autoReadRef.current?.dispose()
+      autoReadRef.current = null
+      autoReadClientRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    const activeClient = clientRef.current
+    if (!activeClient || connectionState !== 'connected' || !selectedSessionId) return
+    if (autoReadClientRef.current !== activeClient) {
+      autoReadRef.current?.dispose()
+      autoReadClientRef.current = activeClient
+      autoReadRef.current = createAutoReadController(
+        (cmd) => activeClient.manage(cmd),
+        autoReadCursorRef.current,
+        (next) => {
+          autoReadCursorRef.current = next
+        }
+      )
+    }
+    const currentTail =
+      historySessionRef.current === selectedSessionId ? resolveSeenTail(historyPages) : null
+    setCurrentAutoReadTail(activeClient, selectedSessionId, currentTail?.id ?? null)
+    if (selectedSession?.detail?.kind === 'session') {
+      autoReadRef.current?.observe(
+        selectedSessionId,
+        historySessionRef.current,
+        historyPages,
+        selectedSession.detail.unread === true
+      )
+    }
+    const timer = setTimeout(() => {
+      if (!mountedRef.current || clientRef.current !== activeClient) return
+      const modalOpen = Array.from(
+        document.querySelectorAll<HTMLElement>(
+          'dialog[open], [popover]:popover-open, [role="dialog"], [aria-modal="true"], [data-testid="next-workspace-tool"]'
+        )
+      ).some((element) => element.getClientRects().length > 0)
+      const latestTail =
+        historySessionRef.current === selectedSessionId
+          ? resolveSeenTail(historyPagesRef.current)
+          : null
+      autoReadRef.current?.maybeSend({
+        connected: connectionState === 'connected',
+        windowVisible,
+        focused: document.hasFocus(),
+        modalOpen,
+        sessionId: selectedSessionId,
+        historySessionId: historySessionRef.current,
+        session: selectedSession,
+        historyPages: historyPagesRef.current,
+        historyLoading,
+        historyError,
+        historyDetached,
+        tailVisible: tailVisibleRef.current,
+        hasPendingSend: activePending?.phase === 'sending' || activePending?.phase === 'unknown',
+        hasPendingEdit: Boolean(activePendingEdit),
+        suppressed: isAutoReadSuppressed(activeClient, selectedSessionId, latestTail?.id ?? null)
+      })
+    }, 250)
+    return () => clearTimeout(timer)
+  }, [
+    activePending?.phase,
+    activePendingEdit,
+    connectionState,
+    focusTick,
+    historyDetached,
+    historyError,
+    historyLoading,
+    historyPages,
+    selectedSession,
+    selectedSessionId,
+    tailVisibleTick,
+    windowVisible
+  ])
 
   // Subscribe session list tail whenever filters or connection change.
   const listQuery = useMemo(
@@ -762,9 +884,18 @@ export function App() {
     stopHistoryWatch
   ])
 
+  const handleTailVisibleChange = useCallback((state: TailVisibilityState) => {
+    tailVisibleRef.current = state
+    setTailVisibleTick((tick) => tick + 1)
+  }, [])
+
   const selectSession = useCallback(
     (sessionId: string) => {
       if (sessionId === selectedSessionId) return
+      clearAutoReadSuppression(clientRef.current, sessionId)
+      autoReadCursorRef.current = null
+      autoReadRef.current?.resetSession()
+      tailVisibleRef.current = null
       historyPageEpochRef.current += 1
       historySessionRef.current = sessionId
       stopHistoryWatch()
@@ -2099,6 +2230,9 @@ export function App() {
         client={clientRef.current}
         copy={copy}
         connectionState={connectionState}
+        disconnectReason={
+          connectionState === 'disconnected' && revokedRef.current ? 'revoked' : disconnectReason
+        }
         connectionError={connectionError}
         session={selectedSession}
         messages={messages}
@@ -2127,7 +2261,7 @@ export function App() {
         onReconnect={() => {
           if (connectionState !== 'disconnected') return
           clearTimeout(reconnectTimer.current)
-          revokedRef.current = false
+          // Keep revokedRef set until connect() returns a newly authorized connection.
           if (reconnectRef.current?.()) attempts.current = 0
         }}
         onLoadOlder={loadOlder}
@@ -2227,6 +2361,7 @@ export function App() {
         onCheckEdit={() => void handleCheckEdit()}
         onCancelEdit={handleCancelEdit}
         onAcknowledgeFailure={(failedUserMsgId) => void handleAcknowledgeFailure(failedUserMsgId)}
+        onTailVisibleChange={handleTailVisibleChange}
         onRequestTerminate={() => void handleRequestTerminate()}
         onConfirmTerminate={() => void handleConfirmTerminate()}
         onCancelTerminate={handleCancelTerminate}

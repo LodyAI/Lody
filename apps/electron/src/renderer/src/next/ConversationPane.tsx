@@ -9,6 +9,7 @@ import {
 } from 'react'
 import type { Client, Row } from './client'
 import { ComposerSuggest } from './ComposerSuggest'
+import { ComposerModelPicker } from './ComposerModelPicker'
 import {
   applyFileMentionSelection,
   fileMentionQueryKey,
@@ -17,7 +18,8 @@ import {
   type FileMentionTrigger
 } from './composer-suggest'
 import { ConnectionPanel } from './ConnectionPanel'
-import type { ConnectionState } from './connection-status'
+import type { ConnectionState, DisconnectReason } from './connection-status'
+import type { TailVisibilityState } from './auto-read'
 import { asMessageDetail, asSessionDetail } from './helpers'
 import { formatHistoryError, type Copy } from './i18n'
 import { SettingsPanel } from './SettingsPanel'
@@ -84,6 +86,7 @@ interface ConversationPaneProps {
   copy: Copy
   client: Client | null
   connectionState: ConnectionState
+  disconnectReason?: DisconnectReason | null
   connectionError: string | null
   session: Row | null
   messages: Row[]
@@ -138,6 +141,7 @@ interface ConversationPaneProps {
   onRequestTerminate?: () => void
   onConfirmTerminate?: () => void
   onCancelTerminate?: () => void
+  onTailVisibleChange?: (state: TailVisibilityState) => void
 }
 
 function roleLabel(role: string, copy: Copy): string {
@@ -151,6 +155,7 @@ export function ConversationPane({
   copy,
   client,
   connectionState,
+  disconnectReason = null,
   connectionError,
   session,
   messages,
@@ -204,7 +209,8 @@ export function ConversationPane({
   onAcknowledgeFailure,
   onRequestTerminate,
   onConfirmTerminate,
-  onCancelTerminate
+  onCancelTerminate,
+  onTailVisibleChange
 }: ConversationPaneProps) {
   const scrollerRef = useRef<HTMLDivElement | null>(null)
   const jumpInputRef = useRef<HTMLInputElement | null>(null)
@@ -215,6 +221,7 @@ export function ConversationPane({
   const lazyBusyRef = useRef(false)
   const mountedRef = useRef(true)
   const handledJumpTokenRef = useRef(0)
+  const lastTailVisRef = useRef<string>('')
   const codeLabels = useMemo(
     () => ({
       copy: copy.copyCode,
@@ -567,6 +574,45 @@ export function ConversationPane({
     }
   }, [historyLoading, isDetached, jumpTarget, messages, scrollRevision, sessionId])
 
+  const emitTailVisibility = useCallback(() => {
+    if (!onTailVisibleChange || !sessionId) return
+    const container = scrollerRef.current
+    const last = messages.at(-1)
+    let tailId: string | null = null
+    let visible = false
+    if (container && last && !isDetached && !hasNewer && !historyLoading) {
+      const nearBottom =
+        stickToBottomRef.current ||
+        isNearBottom(container.scrollHeight, container.scrollTop, container.clientHeight)
+      if (nearBottom) {
+        const node = Array.from(container.querySelectorAll<HTMLElement>('[data-message-id]')).find(
+          (el) => el.dataset.messageId === last.id
+        )
+        if (node) {
+          const cRect = container.getBoundingClientRect()
+          const nRect = node.getBoundingClientRect()
+          tailId = last.id
+          visible = nRect.bottom <= cRect.bottom + 8 && nRect.bottom > cRect.top
+        }
+      }
+    }
+    const key = `${sessionId}\0${tailId ?? ''}\0${visible ? 1 : 0}`
+    if (lastTailVisRef.current === key) return
+    lastTailVisRef.current = key
+    onTailVisibleChange({ sessionId, tailId, visible })
+  }, [hasNewer, historyLoading, isDetached, messages, onTailVisibleChange, sessionId])
+
+  useLayoutEffect(() => {
+    emitTailVisibility()
+  }, [emitTailVisibility, scrollRevision])
+
+  useEffect(() => {
+    if (!onTailVisibleChange) return
+    const onResize = () => emitTailVisibility()
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [emitTailVisibility, onTailVisibleChange])
+
   const handleCopyMessageId = async (messageId: string) => {
     clearTimeout(copyTimerRef.current)
     const activeSession = sessionId
@@ -626,6 +672,7 @@ export function ConversationPane({
     }
     if (delta < 0 && container.scrollTop < 120) void loadPage(true)
     if (delta > 0 && distanceFromBottom < 120) void loadPage(false)
+    emitTailVisibility()
   }
 
   const handleComposerKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -740,6 +787,7 @@ export function ConversationPane({
             client={client}
             copy={copy}
             connectionState={connectionState}
+            disconnectReason={disconnectReason}
             onReconnect={onReconnect}
           />
         </div>
@@ -1482,14 +1530,6 @@ export function ConversationPane({
                 skipInputId={pendingSend?.inputId}
               />
             )}
-            <QueuePanel
-              copy={copy}
-              client={client}
-              sessionId={sessionId}
-              connectionState={connectionState}
-              archived={Boolean(sessionDetail?.archived)}
-            />
-
             {activeTurnId && !sessionDetail?.archived ? (
               <div
                 className="nx-send-modes"
@@ -1536,24 +1576,6 @@ export function ConversationPane({
                   : 'This window could not save or restore the draft.'}
               </div>
             )}
-            <Attachments
-              ref={attachmentsRef}
-              copy={copy}
-              api={client?.attachments ?? null}
-              sessionId={sessionId}
-              connected={connectionState === 'connected'}
-              archived={Boolean(sessionDetail?.archived)}
-              draftText={draft}
-              draftQuotes={quotes}
-              composeMode={composeMode}
-              pastedFiles={pastedFiles}
-              onPastedConsumed={() => setPastedFiles([])}
-              onStagedCountChange={setStagedAttachmentCount}
-              onUploadingChange={setAttachmentUploading}
-              clearedInputId={clearedAttachmentInput}
-              onReadySubmit={(payload) => onSend(payload.mode, payload)}
-              onLookupSubmitted={onLookupAttachment}
-            />
 
             {quoteError ? (
               <div role="status" className="nx-banner" data-tone="error">
@@ -1624,6 +1646,43 @@ export function ConversationPane({
                 ))}
               </div>
             ) : null}
+
+            <div className="nx-composer-tools">
+              <QueuePanel
+                copy={copy}
+                client={client}
+                sessionId={sessionId}
+                connectionState={connectionState}
+                archived={Boolean(sessionDetail?.archived)}
+              />
+              <Attachments
+                ref={attachmentsRef}
+                copy={copy}
+                api={client?.attachments ?? null}
+                sessionId={sessionId}
+                connected={connectionState === 'connected'}
+                archived={Boolean(sessionDetail?.archived)}
+                draftText={draft}
+                draftQuotes={quotes}
+                composeMode={composeMode}
+                pastedFiles={pastedFiles}
+                onPastedConsumed={() => setPastedFiles([])}
+                onStagedCountChange={setStagedAttachmentCount}
+                onUploadingChange={setAttachmentUploading}
+                clearedInputId={clearedAttachmentInput}
+                onReadySubmit={(payload) => onSend(payload.mode, payload)}
+                onLookupSubmitted={onLookupAttachment}
+              />
+              <ComposerModelPicker
+                client={client}
+                sessionId={sessionId}
+                sessionStatus={sessionDetail?.status}
+                activeTurnId={activeTurnId}
+                archived={Boolean(sessionDetail?.archived)}
+                connected={connectionState === 'connected'}
+                copy={copy}
+              />
+            </div>
 
             <ComposerSuggest
               client={client}

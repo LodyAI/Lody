@@ -30,6 +30,10 @@ enum Action {
     },
     MarkRead {
         session_id: SessionId,
+        /// Optional observed tail proof (`Page.revision` + tail `Row.{id, version}`).
+        /// Omitted preserves unconditional manual `markRead`.
+        #[serde(default)]
+        seen_tail: Option<organize::SeenTail>,
     },
     MarkUnread {
         session_id: SessionId,
@@ -69,10 +73,18 @@ impl Action {
         {
             return Err(Error::InvalidRequest);
         }
+        if let Self::MarkRead {
+            seen_tail: Some(seen),
+            ..
+        } = self
+            && !seen.is_valid()
+        {
+            return Err(Error::InvalidRequest);
+        }
         let id = match self {
             Self::Rename { session_id, .. }
             | Self::Archive { session_id, .. }
-            | Self::MarkRead { session_id }
+            | Self::MarkRead { session_id, .. }
             | Self::MarkUnread { session_id }
             | Self::AcknowledgeFailure { session_id, .. }
             | Self::Pin { session_id, .. }
@@ -98,6 +110,12 @@ impl Action {
         if let Self::MarkUnread { .. } = self {
             return organize::mark_unread_patch(meta, now_ms);
         }
+        if let Self::MarkRead {
+            seen_tail: None, ..
+        } = self
+        {
+            return organize::manual_mark_read_patch(meta, now_ms);
+        }
         let mut patch = Map::new();
         let mut set = |field: &str, value: Value| {
             if meta.get(field) != Some(&value) {
@@ -120,35 +138,6 @@ impl Action {
                 }
             }
             Self::Pin { pinned, .. } => set("isPinned", json!(pinned)),
-            Self::MarkRead { .. } => {
-                // Do not modify the activity or quiet-output watermarks.
-                // Older JSON producers may have stored integral times as doubles.
-                let time = |k: &str| {
-                    meta.get(k).and_then(|value| {
-                        value.as_u64().or_else(|| {
-                            value
-                                .as_f64()
-                                .filter(|v| v.is_finite() && *v >= 0.0)
-                                .map(|v| v.ceil() as u64)
-                        })
-                    })
-                };
-                let read_at = time("lastMessageAt")
-                    .unwrap_or(now_ms)
-                    .max(time("unreadMessageAt").unwrap_or(0))
-                    .max(time("snoozedUntil").filter(|t| *t <= now_ms).unwrap_or(0));
-                if time("lastReadAt").is_none_or(|current| current < read_at) {
-                    set("lastReadAt", json!(read_at));
-                }
-                if let Some(failed) = meta.get("lastFailedUserMsgId").and_then(Value::as_str)
-                    && !failed.is_empty()
-                    && Some(failed) == meta.get("lastHandledUserMsgId").and_then(Value::as_str)
-                    && meta.get("isTabClosed").and_then(Value::as_bool) != Some(true)
-                    && !local_roost::archived(meta)
-                {
-                    set("lastSeenFailedUserMsgId", json!(failed));
-                }
-            }
             Self::AcknowledgeFailure {
                 failed_user_msg_id, ..
             } => {
@@ -165,7 +154,10 @@ impl Action {
                 }
                 set("lastSeenFailedUserMsgId", json!(failed_user_msg_id));
             }
-            Self::MarkUnread { .. } | Self::Batch { .. } | Self::Related { .. } => {
+            Self::MarkRead { .. }
+            | Self::MarkUnread { .. }
+            | Self::Batch { .. }
+            | Self::Related { .. } => {
                 return Err(Error::InvalidRequest);
             }
         }
@@ -203,19 +195,56 @@ impl Host {
             .active_runtime()
             .ok_or(Error::Busy)?;
         let patch_err = Arc::new(Mutex::new(None::<Error>));
-        let edit_result = self
-            .window
-            .next_edit_session(&self.owner.ws, &root.0, || {
-                let runtime = Arc::clone(&runtime);
-                let patch_err = Arc::clone(&patch_err);
-                async move {
-                    let edit = runtime
-                        .prepare_local_session_edit(
-                            self.caller(),
-                            self.owner.machine.clone(),
-                            self.owner.ws.clone(),
-                            root.clone(),
-                            lifecycle,
+        let is_seen_tail = matches!(
+            action,
+            Action::MarkRead {
+                seen_tail: Some(_),
+                ..
+            }
+        );
+        let prepare = || {
+            let runtime = Arc::clone(&runtime);
+            let patch_err = Arc::clone(&patch_err);
+            async move {
+                let edit = runtime
+                    .prepare_local_session_edit(
+                        self.caller(),
+                        self.owner.machine.clone(),
+                        self.owner.ws.clone(),
+                        root.clone(),
+                        lifecycle,
+                    )
+                    .await?;
+                if self.cancel.is_cancelled()
+                    || !self
+                        .server
+                        .agent_subsystem
+                        .active_runtime()
+                        .is_some_and(|active| Arc::ptr_eq(&active, &runtime))
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "local runtime changed",
+                    ));
+                }
+                let mut patches = BTreeMap::new();
+                if let Action::MarkRead {
+                    seen_tail: Some(seen),
+                    ..
+                } = action
+                {
+                    let Some(root_meta) = edit.sessions.get(&root.0) else {
+                        *patch_err.lock() = Some(Error::Stale);
+                        return Err(PortError::new(PortErrorKind::Conflict, "session missing"));
+                    };
+                    if !organize::is_idle_unarchived(root_meta) {
+                        *patch_err.lock() = Some(Error::Stale);
+                        return Err(PortError::new(PortErrorKind::Conflict, "session not idle"));
+                    }
+                    let raw =
+                        Box::pin(
+                            self.window
+                                .next_roost_page(&self.owner.ws, root, true, None, 1),
                         )
                         .await?;
                     if self.cancel.is_cancelled()
@@ -230,7 +259,29 @@ impl Host {
                             "local runtime changed",
                         ));
                     }
-                    let mut patches = BTreeMap::new();
+                    let tail_ts_ms = match organize::verify_seen_tail(seen, &raw) {
+                        Ok(ts) => ts,
+                        Err(err) => {
+                            *patch_err.lock() = Some(err);
+                            return Err(PortError::new(
+                                PortErrorKind::Conflict,
+                                "seen tail changed",
+                            ));
+                        }
+                    };
+                    match organize::seen_tail_read_patch(root_meta, tail_ts_ms) {
+                        Ok(patch) => {
+                            patches.insert(root.0.clone(), patch);
+                        }
+                        Err(err) => {
+                            *patch_err.lock() = Some(err);
+                            return Err(PortError::new(
+                                PortErrorKind::Conflict,
+                                "session patch rejected",
+                            ));
+                        }
+                    }
+                } else {
                     for (id, meta) in &edit.sessions {
                         match action.try_patch(meta, edit.now_ms) {
                             Ok(patch) => {
@@ -245,14 +296,25 @@ impl Host {
                             }
                         }
                     }
-                    Ok((patches, edit))
                 }
-            })
-            .await;
+                Ok((patches, edit))
+            }
+        };
+        let edit_result = if is_seen_tail {
+            // Single-attempt CAS: on conflict, never retry and overwrite a manual `markUnread`.
+            self.window
+                .next_edit_session_once(&self.owner.ws, &root.0, prepare)
+                .await
+        } else {
+            self.window
+                .next_edit_session(&self.owner.ws, &root.0, prepare)
+                .await
+        };
         match edit_result {
             Ok(()) => Ok(()),
             Err(err) => match patch_err.lock().take() {
                 Some(exact) => Err(exact),
+                None if is_seen_tail && err.kind == PortErrorKind::Conflict => Err(Error::Stale),
                 None => Err(port(err)),
             },
         }
@@ -317,6 +379,20 @@ mod tests {
         assert!(fields["unreadMessageAt"].is_null());
         fields.insert("unreadMessageAt".into(), json!(150));
         assert_eq!(action.patch(fields, 160)["lastReadAt"], 150);
+
+        let seen_cmd = json!({
+            "action": "markRead",
+            "sessionId": "s",
+            "seenTail": { "revision": 7, "id": "m-1", "version": 42 }
+        });
+        let seen_action: Action = parse(seen_cmd.clone()).unwrap();
+        assert!(matches!(
+            seen_action.try_patch(fields, 160),
+            Err(Error::InvalidRequest)
+        ));
+        let mut forged = seen_cmd;
+        forged["seenTail"]["extra"] = json!(true);
+        assert!(parse::<Action>(forged).is_err());
     }
 
     #[test]

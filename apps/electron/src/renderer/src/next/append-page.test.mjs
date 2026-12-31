@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { applyPageAppend, utf8ByteLength } from './append-page.ts'
+import { applyPageAppend, hasStableWatchProgress, utf8ByteLength } from './append-page.ts'
 
 const encoder = new TextEncoder()
 
@@ -94,4 +94,18 @@ void test('applyPageAppend rejects mismatched base, revision, offset, version, a
       }),
     /^Error: gap$/
   )
+})
+
+void test('hasStableWatchProgress resets retries only on confirmed revision advance', () => {
+  // Initial open (no prior revision) must never reset retry budget.
+  assert.equal(hasStableWatchProgress(undefined, 10, true), false)
+  assert.equal(hasStableWatchProgress(undefined, 10, false), false)
+  // Unconfirmed frames (missing or failed nextAck/nextReady) must never reset.
+  assert.equal(hasStableWatchProgress(10, 11, false), false)
+  assert.equal(hasStableWatchProgress(10, undefined, true), false)
+  // Same-revision refresh/replace is not incremental progress.
+  assert.equal(hasStableWatchProgress(10, 10, true), false)
+  // Confirmed opaque revision advance resets retry budget.
+  assert.equal(hasStableWatchProgress(10, 11, true), true)
+  assert.equal(hasStableWatchProgress(12, 9, true), true)
 })

@@ -1,6 +1,8 @@
 import { MessageProposal } from './MessageProposal'
+import { MessageText } from './MessageText'
+import type { NextMarkdownLabels } from '@lody/components/ui/next-markdown'
 import type { ProposalsCall } from './proposal-api'
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   BLOCKS_DEFAULT_BYTES,
   BLOCKS_DEFAULT_LIMIT,
@@ -209,12 +211,17 @@ function describeError(reason: unknown, labels: BlocksLabels): { message: string
   return { message: labels.failed, stale: false }
 }
 
-function renderBlock(block: MessageBlock, index: number, labels: BlocksLabels) {
+function renderBlock(
+  block: MessageBlock,
+  key: string,
+  labels: BlocksLabels,
+  codeLabels: NextMarkdownLabels
+) {
   switch (block.kind) {
     case 'markdown':
       return (
         <div
-          key={index}
+          key={key}
           className="nx-blk-item nx-blk-markdown"
           data-testid="next-blocks-item"
           data-kind="markdown"
@@ -224,32 +231,32 @@ function renderBlock(block: MessageBlock, index: number, labels: BlocksLabels) {
               {labels.truncated}
             </span>
           ) : null}
-          <div className="nx-blk-text">{block.text}</div>
+          <MessageText text={block.text} labels={codeLabels} className="nx-blk-md" />
         </div>
       )
     case 'thought':
       return (
-        <div
-          key={index}
+        <details
+          key={key}
           className="nx-blk-item nx-blk-thought"
           data-testid="next-blocks-item"
           data-kind="thought"
         >
-          <div className="nx-blk-head">
+          <summary className="nx-blk-head nx-blk-thought-summary nx-focusable">
             <span className="nx-blk-label">{labels.thought}</span>
             {block.truncated ? (
               <span className="nx-blk-badge" data-tone="warn">
                 {labels.truncated}
               </span>
             ) : null}
-          </div>
-          <div className="nx-blk-text">{block.text}</div>
-        </div>
+          </summary>
+          <div className="nx-blk-text nx-blk-thought-body">{block.text}</div>
+        </details>
       )
     case 'toolCall':
       return (
         <div
-          key={index}
+          key={key}
           className="nx-blk-item nx-blk-tool"
           data-testid="next-blocks-item"
           data-kind="toolCall"
@@ -271,7 +278,7 @@ function renderBlock(block: MessageBlock, index: number, labels: BlocksLabels) {
     case 'permission':
       return (
         <div
-          key={index}
+          key={key}
           className="nx-blk-item nx-blk-permission"
           data-testid="next-blocks-item"
           data-kind="permission"
@@ -299,7 +306,7 @@ function renderBlock(block: MessageBlock, index: number, labels: BlocksLabels) {
             : labels.media
       return (
         <div
-          key={index}
+          key={key}
           className="nx-blk-item nx-blk-media"
           data-testid="next-blocks-item"
           data-kind="media"
@@ -321,6 +328,14 @@ export function MessageBlocks({ client, sessionId, row, copy }: MessageBlocksPro
   const panelId = useId()
   const detail = asMessageDetail(row)
   const labels = getLabels(copy)
+  const codeLabels = useMemo(
+    () => ({
+      copy: copy.copyCode,
+      copied: copy.copiedMessageId,
+      failed: copy.copyMessageIdFailed
+    }),
+    [copy]
+  )
   const rowKey = `${sessionId}\0${row.id}\0${row.version}`
 
   const [rawState, setState] = useState<BlocksViewState>(() => emptyState(rowKey))
@@ -499,7 +514,14 @@ export function MessageBlocks({ client, sessionId, row, copy }: MessageBlocksPro
             <div className="nx-blk-empty">{labels.empty}</div>
           ) : state.page ? (
             <div className="nx-blk-list">
-              {state.page.items.map((block, idx) => renderBlock(block, idx, labels))}
+              {state.page.items.map((block, idx) =>
+                renderBlock(
+                  block,
+                  `${rowKey}\0${state.pageNumber}\0${state.currentCursor ?? ''}\0${idx}`,
+                  labels,
+                  codeLabels
+                )
+              )}
             </div>
           ) : null}
 

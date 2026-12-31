@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { writeFile } from 'node:fs/promises'
+import { writeAtomic } from './next-fs'
 import { join } from 'node:path'
 import { expect, type Locator, type Page } from '../../../e2e/node_modules/@playwright/test'
 
@@ -177,7 +177,7 @@ export async function verifyNextQueueEdit(options: VerifyNextQueueEditOptions): 
 
   // 3. Release the held turn and verify Rust executes the edited draft exactly once.
   const releaseToken = 's3-edit-rel-' + randomUUID()
-  await writeFile(join(hold.barrier, 'release'), releaseToken)
+  await writeAtomic(join(hold.barrier, 'release'), releaseToken)
   await expect(
     page.getByTestId('next-history').getByText(`Hold released: ${releaseToken}`, { exact: false })
   ).toBeVisible({ timeout: 25000 })

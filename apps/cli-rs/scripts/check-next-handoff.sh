@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast local Rust -> Node -> Rust -> Node check, using the ordinary conformance test.
+# Verify Rust/Node handoff and each daemon's round trip through Next.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ "$PWD" =~ [[:space:]] ]]; then
@@ -71,7 +71,7 @@ result=$(handoff_cargo test "${probe[@]}" rust_first_shared_data_dir_handoff -- 
 echo "$result"
 grep -q '^test result: ok. 1 passed' <<<"$result"
 
-LODY_PARITY_RUST_BIN="$LODY_CONFORMANCE_CANDIDATE_BIN" \
-LODY_APP_SERVER_BIN="$LODY_APP_SERVER_BIN" \
-LODY_SCRIPTED_ACP_BIN="$LODY_SCRIPTED_ACP_BIN" \
-  node --import ../electron/scripts/node-test-ts-resolve.mjs parity-e2e/next-legacy-downgrade.mts
+export LODY_PARITY_RUST_BIN="$LODY_CONFORMANCE_CANDIDATE_BIN"
+export LODY_APP_SERVER_BIN LODY_SCRIPTED_ACP_BIN
+node --import ../electron/scripts/node-test-ts-resolve.mjs parity-e2e/next-legacy-downgrade.mts
+node --import ../electron/scripts/node-test-ts-resolve.mjs parity-e2e/next-node-handoff.mts

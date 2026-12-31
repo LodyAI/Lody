@@ -33,11 +33,12 @@ import { verifyNextProvider } from './next-provider'
 import { exerciseDrafts } from './next-drafts'
 import { verifyNextPermission } from './next-permission'
 import { verifyNextInstance } from './next-instance'
+import { writeAtomic } from './next-fs'
 import { verifyNextDaily } from './next-daily'
 import { verifyNextRelations } from './next-relations'
 import { verifyNextAutomation } from './next-automation'
 import { verifyNextBots } from './next-bots'
-import { verifyNextProjectFilter } from './next-project-filter'
+import { verifyNextProjectFilter, verifyNextSearchArrowDown } from './next-project-filter'
 import { verifyNextWorkflow } from './next-workflow'
 import { verifyNextAssets } from './next-assets'
 import { verifyNextQuotes } from './next-quotes'
@@ -215,6 +216,151 @@ async function waitForConnection(page: Page, timeout = 30000): Promise<void> {
   await expect(page.getByTestId('next-connection')).toHaveAttribute('data-state', 'connected', {
     timeout
   })
+}
+
+async function verifyRealRevocationAndManualReconnect(
+  first: Page,
+  second: Page,
+  dataDir: string,
+  workspaceId: string
+): Promise<void> {
+  const catalogPath = join(dataDir, 'workspace-catalog.json')
+  const originalCatalog = await readFile(catalogPath)
+  const parsed = JSON.parse(originalCatalog.toString('utf8')) as {
+    workspaces?: Array<Record<string, unknown>>
+  }
+  const rows = parsed.workspaces
+  if (!Array.isArray(rows)) throw new Error('workspace-catalog.json missing workspaces array')
+  const target = rows.find((row) => row.workspaceId === workspaceId && row.state === 'active')
+  if (!target) throw new Error(`active workspace ${workspaceId} missing from catalog`)
+
+  const revokedPayload = JSON.stringify(
+    {
+      ...parsed,
+      workspaces: rows.map((row) =>
+        row.workspaceId === workspaceId ? { ...row, state: 'archived' } : row
+      )
+    },
+    null,
+    2
+  )
+
+  let restored = false
+  try {
+    // Open the connection panel and confirm healthy owner access BEFORE revoking
+    // the catalog so we never race against a disappearing refresh button.
+    const panel = first.getByTestId('next-connection-panel')
+    if (!(await panel.isVisible())) {
+      await first.getByTestId('next-connection-toggle').click()
+    }
+    await expect(panel.getByTestId('next-workspace-access')).toHaveText(/Owner|所有者/, {
+      timeout: 10000
+    })
+    await expect(panel.getByTestId('next-connection-refresh')).toBeVisible({ timeout: 10000 })
+
+    await writeAtomic(catalogPath, revokedPayload)
+
+    // Rely on the active watch's real 5s Host::verify() interval (watch.rs)
+    // to revoke the owner group with Notice::Invalidated across both windows.
+    for (const page of [first, second]) {
+      const conn = page.getByTestId('next-connection')
+      await expect(conn).toHaveAttribute('data-state', 'disconnected', { timeout: 15000 })
+      await expect(conn).toHaveAttribute('data-reason', 'revoked', { timeout: 15000 })
+      await expect(page.getByTestId('next-session')).toHaveCount(0)
+      await expect(page.getByTestId('next-history')).toHaveCount(0)
+    }
+
+    await expect(panel.getByTestId('next-disconnect-reason')).toBeVisible()
+    await expect(panel.getByTestId('next-revoked-notice')).toBeVisible()
+    await expect(panel.getByTestId('next-workspace-access')).toHaveCount(0)
+    await expect(panel.getByTestId('next-connection-refresh')).toHaveCount(0)
+
+    // Observe real state transitions after revocation (no fixed sleep; automatic
+    // backoff suppression is also unit-tested in connection-status.test.mjs).
+    // Click the real next-reconnect button inside the same closure as the local
+    // MutationObserver so no DOM expando property or attribute is leaked.
+    const failedAttempt = await first.getByTestId('next-connection').evaluate(
+      (el) =>
+        new Promise<{ sawConnecting: boolean; state: string | null; reason: string | null }>(
+          (resolve, reject) => {
+            const button = el.querySelector<HTMLButtonElement>('[data-testid="next-reconnect"]')
+            if (!button) {
+              reject(new Error('Missing next-reconnect button'))
+              return
+            }
+            let sawConnecting = false
+            const done = () => {
+              observer.disconnect()
+              clearTimeout(timer)
+            }
+            const observer = new MutationObserver(() => {
+              const state = el.getAttribute('data-state')
+              const reason = el.getAttribute('data-reason')
+              if (state === 'connecting') {
+                sawConnecting = true
+                return
+              }
+              if (sawConnecting && state === 'disconnected' && reason !== null) {
+                done()
+                resolve({ sawConnecting, state, reason })
+              }
+            })
+            const timer = setTimeout(() => {
+              done()
+              reject(new Error('Timed out waiting for rejected manual reconnect'))
+            }, 15_000)
+            observer.observe(el, {
+              attributes: true,
+              attributeFilter: ['data-state', 'data-reason']
+            })
+            button.click()
+          }
+        )
+    )
+    expect(failedAttempt).toEqual({
+      sawConnecting: true,
+      state: 'disconnected',
+      reason: 'revoked'
+    })
+    await expect(second.getByTestId('next-connection')).toHaveAttribute(
+      'data-state',
+      'disconnected'
+    )
+    await expect(second.getByTestId('next-connection')).toHaveAttribute('data-reason', 'revoked')
+    // next-reconnect sits outside popover="auto", so clicking it light-dismisses
+    // the panel; reopen explicitly before asserting panel contents.
+    if (!(await panel.isVisible())) {
+      await first.getByTestId('next-connection-toggle').click()
+    }
+    await expect(panel.getByTestId('next-disconnect-reason')).toBeVisible()
+    await expect(panel.getByTestId('next-revoked-notice')).toBeVisible()
+    await expect(panel.getByTestId('next-workspace-access')).toHaveCount(0)
+    await expect(first.getByTestId('next-session')).toHaveCount(0)
+
+    // Restore original catalog authorization and explicitly reconnect both windows.
+    await writeAtomic(catalogPath, originalCatalog)
+    restored = true
+    for (const page of [first, second]) {
+      await page.getByTestId('next-reconnect').click()
+      await waitForConnection(page)
+      await expect(page.getByTestId('next-connection')).not.toHaveAttribute('data-reason', /.+/)
+      await expect
+        .poll(() => page.getByTestId('next-session').count(), { timeout: 20000 })
+        .toBeGreaterThan(0)
+    }
+
+    if (!(await panel.isVisible())) {
+      await first.getByTestId('next-connection-toggle').click()
+    }
+    await expect(panel.getByTestId('next-workspace-access')).toHaveText(/Owner|所有者/, {
+      timeout: 15000
+    })
+    await first.keyboard.press('Escape')
+  } finally {
+    if (!restored) {
+      await writeAtomic(catalogPath, originalCatalog).catch(() => {})
+    }
+  }
 }
 
 function parseHistoryIndex(text: string): number | null {
@@ -920,7 +1066,7 @@ async function runDesktop(
         )
       ).toHaveLength(0)
       const releaseToken2 = 's3-rel-' + randomUUID()
-      await writeFile(join(hold2.barrier, 'release'), releaseToken2)
+      await writeAtomic(join(hold2.barrier, 'release'), releaseToken2)
       await expect(
         first
           .getByTestId('next-history')
@@ -1358,7 +1504,10 @@ async function runDesktop(
       const events = (await trace()).filter(
         (line) =>
           line.includes('Desktop Roost index catch-up') ||
+          line.includes('Desktop Roost bounded index step') ||
           line.includes('Roost full room projection') ||
+          line.includes('Next history repairing damaged derived index') ||
+          line.includes('Next history index corrupt on tail seek') ||
           line.includes('Next history seek')
       )
       await writeFile(test.info().outputPath('before-scroll.jsonl'), events.join('\n'))
@@ -1373,6 +1522,7 @@ async function runDesktop(
       // Preserve the separate cold-open trace. A single gesture can continue
       // from durably committed progress but must never invoke full repair.
       const seekStart = (await trace()).length
+      await sampleMemory('large-before-older', [['win-0', first]])
       await first.getByTestId('next-older').click()
       await expect
         .poll(async () => (await readVisibleHistory(first)).texts.map(parseHistoryIndex), {
@@ -1380,20 +1530,38 @@ async function runDesktop(
         })
         .toEqual(Array.from({ length: 48 }, (_, i) => 9952 + i))
       expect(new Set((await readVisibleHistory(first)).ids).size).toBe(48)
-      const olderLines = (await trace()).slice(seekStart)
+      let olderLines: string[] = []
+      await expect
+        .poll(async () => {
+          olderLines = (await trace()).slice(seekStart)
+          return parseTraceFields(olderLines, 'Next history seek').some((f) => f.tail === false)
+        })
+        .toBe(true)
       expect(
         olderLines.filter(
           (line) =>
             line.includes('Desktop Roost index catch-up') ||
-            line.includes('Roost full room projection')
+            line.includes('Roost full room projection') ||
+            line.includes('Next history repairing damaged derived index') ||
+            line.includes('Next history index corrupt on tail seek')
         )
       ).toEqual([])
+      const olderSeeks = parseTraceFields(olderLines, 'Next history seek').filter(
+        (f) => f.tail === false
+      )
+      expect(olderSeeks.length).toBeGreaterThanOrEqual(1)
+      for (const seek of olderSeeks) {
+        expect(seek.limit).toBe(24)
+        expectInt(seek.scanned, 'scanned', 0, 48)
+      }
       const steps = parseTraceFields(olderLines, 'Desktop Roost bounded index step')
       expect(steps.length).toBeGreaterThan(1)
+      expect(steps.length).toBeLessThanOrEqual(64)
       for (const step of steps) {
         expectInt(step.max_events, 'max_events', 1, 512)
         expectInt(step.target, 'target', 1)
       }
+      await sampleMemory('large-after-older', [['win-0', first]])
       await saveMeasurements()
       expect(pageErrors).toEqual([])
       expect(reactErrors).toEqual([])
@@ -1830,7 +1998,7 @@ async function runDesktop(
       ['win-1', second]
     ])
 
-    await writeFile(join(holdBarrier, 'release'), releaseToken)
+    await writeAtomic(join(holdBarrier, 'release'), releaseToken)
     for (const page of [first, second]) {
       await expect(
         page
@@ -2079,6 +2247,8 @@ async function runDesktop(
 
     await first.screenshot({ path: test.info().outputPath('recovered.png') })
     await verifyAgentSettings(first, second)
+    await verifyRealRevocationAndManualReconnect(first, second, dataDir, workspaceId)
+    await verifyNextSearchArrowDown(first)
     await saveMeasurements()
     expect(pageErrors).toEqual([])
     expect(reactErrors).toEqual([])

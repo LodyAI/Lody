@@ -9,6 +9,24 @@
   gap: 6px;
 }
 
+.nx-composer-tools > .nx-attach {
+  display: contents;
+}
+
+.nx-composer-tools > .nx-attach > .nx-attach-bar {
+  order: 2;
+  flex: 0 0 auto;
+}
+
+.nx-composer-tools > .nx-attach > .nx-attach-draft,
+.nx-composer-tools > .nx-attach > .nx-attach-saved,
+.nx-composer-tools > .nx-attach > .nx-attach-error,
+.nx-composer-tools > .nx-attach > .nx-attach-list {
+  order: 11;
+  flex: 1 0 100%;
+  width: 100%;
+}
+
 .nx-attach-bar,
 .nx-attach-actions {
   display: flex;

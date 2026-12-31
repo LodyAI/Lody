@@ -443,13 +443,12 @@ async fn open_inner(
         "desktop meta opened"
     );
     let window_for_task = Arc::clone(window);
-    let shared_for_task = Arc::clone(&shared);
+    // Release may cancel the observation before its future is first polled.
+    // Dropping even an unpolled future must unregister this subscriber.
+    let subscriber = SubscriberGuard { shared, sub_id };
 
     window.spawn_observation(guard, async move {
-        let _guard = SubscriberGuard {
-            shared: shared_for_task,
-            sub_id,
-        };
+        let _guard = subscriber;
         while let Some(update) = rx.recv().await {
             let mut event = Map::new();
             event.insert("update".to_owned(), Arc::unwrap_or_clone(update));
@@ -1605,6 +1604,16 @@ pub(super) fn existing_shared_meta_for_test(
 #[cfg(test)]
 pub(super) fn subscriber_count_for_test(handle: &SharedMetaTestHandle) -> usize {
     handle.0.state.lock().subscribers.len()
+}
+
+#[cfg(test)]
+pub(super) async fn wait_last_receiver_closed_for_test(handle: &SharedMetaTestHandle) {
+    let tx = handle.0.state.lock().subscribers.values().next().cloned();
+    if let Some(tx) = tx {
+        tokio::time::timeout(Duration::from_secs(2), tx.closed())
+            .await
+            .expect("last Meta receiver closed");
+    }
 }
 
 #[cfg(test)]

@@ -2,16 +2,26 @@
 //! points are unchanged. Only explicit cloud seeks can rebuild derived tables.
 use super::{
     AuthorizedSession, CatchUpErr, CatchUpExit, DesktopWindow, NextRoostPage, Observed, OpenRoost,
-    PortError, PortErrorKind, PortResult, RoostQuery, catch_up_core, cold_page, corrupt_index,
-    hot_page, map_read_err, open_roost, read_roost_event_cursor, validate_page_args,
+    PortError, PortErrorKind, PortResult, RoostQuery, catch_up_core, check_not_halted, cold_page,
+    corrupt_index, hot_page, map_read_err, open_roost, read_roost_event_cursor, validate_page_args,
+    workspace_encrypted,
 };
-use crate::roost_index_client::advance_next_index_for_mode;
+use crate::roost_index_client::{
+    advance_next_index_for_mode, read_index_header, reset_derived_tables_and_cursor,
+};
+use crate::session_sync_roost::RoostReadError;
 use loro_repo_client::RoostHandle;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+const CLOUD_MAX_NON_TAIL_ATTEMPTS: usize = 3;
+
 fn stale() -> PortError {
     PortError::new(PortErrorKind::Conflict, "cloud_roost_changed")
+}
+
+fn access_changed() -> PortError {
+    PortError::new(PortErrorKind::Forbidden, "cloud_roost_access_changed")
 }
 
 fn index_catching_up() -> PortError {
@@ -22,15 +32,41 @@ fn index_busy() -> PortError {
     PortError::new(PortErrorKind::Unavailable, "cloud_roost_index_busy")
 }
 
+fn ensure_cloud_ready(
+    window: &DesktopWindow,
+    open: &OpenRoost<'_>,
+    encrypted: bool,
+    stop: &CancellationToken,
+    auth_rx: &watch::Receiver<u64>,
+) -> PortResult<()> {
+    if stop.is_cancelled() || window.closed_token().is_cancelled() {
+        return Err(stale());
+    }
+    if auth_rx.has_changed().unwrap_or(true) {
+        return Err(access_changed());
+    }
+    let ws = open.session.workspace_id();
+    window.require_attached(ws)?;
+    check_not_halted(window.runtime(), ws)?;
+    if open.encrypted != encrypted
+        || workspace_encrypted(window.runtime(), ws)? != encrypted
+        || !window.runtime().workspace_remote_attached(ws)
+    {
+        return Err(access_changed());
+    }
+    Ok(())
+}
+
 async fn catch_up_bounded(
     window: &DesktopWindow,
     open: &OpenRoost<'_>,
     before: u64,
     stop: &CancellationToken,
     authority: &watch::Receiver<u64>,
-) -> PortResult<()> {
+    mut attempted_repair: bool,
+) -> PortResult<bool> {
     let closed = window.closed_token();
-    let mut attempted_repair = false;
+    let auth_guard = authority.clone();
     catch_up_core(
         open,
         before,
@@ -38,20 +74,130 @@ async fn catch_up_bounded(
         stop,
         authority,
         &mut attempted_repair,
-        || async { Ok(()) },
+        || async {
+            ensure_cloud_ready(window, open, open.encrypted, stop, &auth_guard).map_err(Into::into)
+        },
     )
     .await
     .map_err(|err| match err {
         CatchUpErr::Read(read) => map_read_err(read),
         CatchUpErr::Exit(CatchUpExit::CatchingUp) => index_catching_up(),
         CatchUpErr::Exit(CatchUpExit::Busy) => index_busy(),
+        CatchUpErr::Exit(CatchUpExit::AccessChanged) => access_changed(),
         CatchUpErr::Exit(
-            CatchUpExit::Closed
-            | CatchUpExit::Cancelled
-            | CatchUpExit::AccessChanged
-            | CatchUpExit::RevisionChanged,
+            CatchUpExit::Closed | CatchUpExit::Cancelled | CatchUpExit::RevisionChanged,
         ) => stale(),
-    })
+    })?;
+    Ok(attempted_repair)
+}
+
+enum NonTailStepErr {
+    Port(PortError),
+    Read(RoostReadError),
+}
+
+struct NonTailSeek<'a> {
+    roost: &'a RoostHandle,
+    encrypted: bool,
+    before: u64,
+    stop: &'a CancellationToken,
+    closed: &'a CancellationToken,
+    authority: &'a watch::Receiver<u64>,
+}
+
+/// Bounded non-tail cloud seek with confirmed, header-guarded derived-table
+/// repair. Mirrors `roost_next.rs` while enforcing cloud attachment, mode,
+/// authority, cancellation, and revision invariants before every reset/retry.
+async fn non_tail_with_repair<R, C>(
+    seek: &NonTailSeek<'_>,
+    guard: impl Fn() -> PortResult<()>,
+    read_once: impl Fn() -> R,
+    catch_up: impl Fn(bool) -> C,
+) -> PortResult<NextRoostPage>
+where
+    R: Future<Output = Result<NextRoostPage, RoostReadError>>,
+    C: Future<Output = PortResult<bool>>,
+{
+    let mut repair_guard: Option<Option<Vec<u8>>> = None;
+    let mut attempted_repair = false;
+    let mut auth_rx = seek.authority.clone();
+    for _attempt in 0..CLOUD_MAX_NON_TAIL_ATTEMPTS {
+        guard()?;
+        if read_roost_event_cursor(seek.roost)
+            .await
+            .map_err(map_read_err)?
+            != seek.before
+        {
+            return Err(stale());
+        }
+        let step: Result<NextRoostPage, NonTailStepErr> = async {
+            let ready = advance_next_index_for_mode(seek.roost, seek.before, seek.encrypted)
+                .await
+                .map_err(NonTailStepErr::Read)?;
+            if !ready {
+                attempted_repair = catch_up(attempted_repair)
+                    .await
+                    .map_err(NonTailStepErr::Port)?;
+                guard().map_err(NonTailStepErr::Port)?;
+                if read_roost_event_cursor(seek.roost)
+                    .await
+                    .map_err(|e| NonTailStepErr::Port(map_read_err(e)))?
+                    != seek.before
+                {
+                    return Err(NonTailStepErr::Port(stale()));
+                }
+            }
+            read_once().await.map_err(NonTailStepErr::Read)
+        }
+        .await;
+        match step {
+            Ok(page) => return Ok(page),
+            Err(NonTailStepErr::Port(err)) => return Err(err),
+            Err(NonTailStepErr::Read(err)) if !corrupt_index(&err) || attempted_repair => {
+                return Err(map_read_err(err));
+            }
+            Err(NonTailStepErr::Read(_)) => {
+                guard()?;
+                if read_roost_event_cursor(seek.roost)
+                    .await
+                    .map_err(map_read_err)?
+                    != seek.before
+                {
+                    return Err(stale());
+                }
+                if let Some(expected) = repair_guard.take() {
+                    attempted_repair = true;
+                    let reset = tokio::select! {
+                        biased;
+                        () = seek.stop.cancelled() => return Err(stale()),
+                        () = seek.closed.cancelled() => return Err(stale()),
+                        _ = auth_rx.changed() => return Err(access_changed()),
+                        out = reset_derived_tables_and_cursor(seek.roost, seek.encrypted, expected) => {
+                            out.map_err(map_read_err)?
+                        }
+                    };
+                    lody_telemetry::tracing::warn!(
+                        committed = reset.is_some(),
+                        "Cloud Next history repairing damaged derived index"
+                    );
+                    if reset.is_some() {
+                        guard()?;
+                        if read_roost_event_cursor(seek.roost)
+                            .await
+                            .map_err(map_read_err)?
+                            != seek.before
+                        {
+                            return Err(stale());
+                        }
+                        catch_up(true).await?;
+                    }
+                } else {
+                    repair_guard = Some(read_index_header(seek.roost).await.map_err(map_read_err)?);
+                }
+            }
+        }
+    }
+    Err(stale())
 }
 
 /// Return None only for an advancing tail. Older cursors and rollbacks
@@ -79,20 +225,27 @@ async fn finish_page(
 /// that return `cloud_roost_catching_up` when more catch-up is required.
 /// Opening the conversation uses the existing bounded index probe and
 /// the physical tail when no compatible index is ready.
-async fn tail_if_cold(
+async fn tail_page(
     roost: &RoostHandle,
     before: u64,
     limit: usize,
     encrypted: bool,
-) -> PortResult<Option<NextRoostPage>> {
-    match advance_next_index_for_mode(roost, before, encrypted).await {
-        Ok(true) => return Ok(None),
+    read_hot: impl Future<Output = Result<NextRoostPage, RoostReadError>>,
+) -> PortResult<NextRoostPage> {
+    // Both the bounded update and the subsequent scan can encounter a
+    // malformed derived row. Neither permits a reset on the initial tail.
+    let indexed = match advance_next_index_for_mode(roost, before, encrypted).await {
+        Ok(true) => read_hot.await.map(Some),
+        Ok(false) => Ok(None),
+        Err(error) => Err(error),
+    };
+    match indexed {
+        Ok(Some(page)) => return Ok(page),
         Err(error) if !corrupt_index(&error) => return Err(map_read_err(error)),
         _ => {}
     }
     cold_page(roost, true, None, limit, encrypted)
         .await
-        .map(Some)
         .map_err(map_read_err)
 }
 
@@ -163,49 +316,60 @@ impl DesktopWindow {
             limit,
         )?;
         let open = open_roost(self, session).await?;
-        if open.encrypted != encrypted
-            || !self
-                .runtime()
-                .workspace_remote_attached(session.workspace_id())
-        {
-            return Err(stale());
-        }
+        let closed = self.closed_token();
+        let auth_guard = authority.clone();
+        ensure_cloud_ready(self, &open, encrypted, stop, &auth_guard)?;
         let before = read_roost_event_cursor(&open.roost)
             .await
             .map_err(map_read_err)?;
-        let cold = match boundary.as_deref() {
+        let page = match boundary.as_deref() {
             None if reverse && observed_revision.is_none() => {
-                tail_if_cold(&open.roost, before, limit, open.encrypted).await?
+                tail_page(
+                    &open.roost,
+                    before,
+                    limit,
+                    open.encrypted,
+                    hot_page(self, &open.roost, true, None, limit, before, open.encrypted),
+                )
+                .await?
             }
             None => return Err(stale()),
-            Some(_) => {
+            Some(cursor) => {
                 if observed_revision != Some(before) {
                     return Err(stale());
                 }
-                if !advance_next_index_for_mode(&open.roost, before, open.encrypted)
-                    .await
-                    .map_err(map_read_err)?
-                {
-                    catch_up_bounded(self, &open, before, stop, authority).await?;
-                }
-                None
+                let seek = NonTailSeek {
+                    roost: &open.roost,
+                    encrypted: open.encrypted,
+                    before,
+                    stop,
+                    closed: &closed,
+                    authority: &auth_guard,
+                };
+                non_tail_with_repair(
+                    &seek,
+                    || ensure_cloud_ready(self, &open, encrypted, stop, &auth_guard),
+                    || {
+                        hot_page(
+                            self,
+                            &open.roost,
+                            reverse,
+                            Some(cursor),
+                            limit,
+                            before,
+                            open.encrypted,
+                        )
+                    },
+                    |attempted| catch_up_bounded(self, &open, before, stop, authority, attempted),
+                )
+                .await?
             }
         };
-        let page = match cold {
-            Some(page) => page,
-            None => hot_page(
-                self,
-                &open.roost,
-                reverse,
-                boundary.as_deref(),
-                limit,
-                before,
-                open.encrypted,
-            )
-            .await
-            .map_err(map_read_err)?,
-        };
-        finish_page(&open.roost, before, reverse && boundary.is_none(), page).await
+        let result = finish_page(&open.roost, before, reverse && boundary.is_none(), page).await;
+        // The final cursor read can race an authority change, even on a tail
+        // whose revision did not move. Never let a stale page escape.
+        ensure_cloud_ready(self, &open, encrypted, stop, &auth_guard)?;
+        result
     }
 }
 
@@ -222,15 +386,17 @@ mod tests {
     };
     use serde_json::{Value, json};
 
-    /// No index, event replay or table scans are available. The real
-    /// Roost read client must still return the last two verified messages.
+    /// The index is absent on the first read, then a peer publishes a
+    /// matching header with a damaged row. Both tails must remain readable.
     #[tokio::test]
     async fn cold_conversation_opens_on_a_bounded_physical_tail() {
+        use crate::roost_index_client::{MC_IDX_META_TABLE, MC_IDX_TURN_TABLE, scan_turn_entries};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         const LAST: usize = 1_000_000;
         let ws = WorkspaceId("ordinary".into());
         let sid = SessionId("session".into());
         let expected_room = session_roost_id(&ws, &sid);
-        let (mut headers_left, mut bodies_left, mut keys_left) = (128, 128, 129);
+        let (mut headers_left, mut bodies_left, mut keys_left) = (128, 128, 131);
         let mut latest = LAST - 1;
         let server = spawn_duplex_repo_server(128 * 1024, move |env, out| {
             let data = match env.request {
@@ -249,7 +415,34 @@ mod tests {
                     ..
                 } if keys.len() <= keys_left && keys.len() <= 128 => {
                     keys_left -= keys.len();
-                    json!({"values_b64":vec![Value::Null; keys.len()]})
+                    let values: Vec<_> = keys
+                        .iter()
+                        .map(|key| {
+                            if latest == LAST && key.table == MC_IDX_META_TABLE {
+                                Value::String(
+                                    STANDARD.encode(
+                                        serde_json::to_vec(&json!({
+                                            "version":2,"encrypted":false,"event_cursor":latest,
+                                            "generation":1,"rebuilding":false
+                                        }))
+                                        .unwrap(),
+                                    ),
+                                )
+                            } else {
+                                Value::Null
+                            }
+                        })
+                        .collect();
+                    json!({"values_b64":values})
+                }
+                ClientRequest::RoostRead {
+                    query: RoostQuery::IndexScan { table, .. },
+                    ..
+                } if table == MC_IDX_TURN_TABLE => {
+                    json!({"rows":[{
+                        "key_b64":STANDARD.encode(format!("{LAST:032x}")),
+                        "value_b64":STANDARD.encode(b"{bad")
+                    }]})
                 }
                 ClientRequest::RoostRead {
                     query: RoostQuery::Changes,
@@ -313,9 +506,8 @@ mod tests {
             .namespace(&ws.0, NamespaceConfig::default());
         let roost = ns.roost(session_roost_id(&ws, &sid));
         let before = read_roost_event_cursor(&roost).await.unwrap();
-        let first = tail_if_cold(&roost, before, 2, false)
+        let first = tail_page(&roost, before, 2, false, async { unreachable!() })
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(first.entries[0].key, format!("{:032x}", LAST - 1));
         assert!(
@@ -325,10 +517,23 @@ mod tests {
                 .is_none()
         );
         let current = read_roost_event_cursor(&roost).await.unwrap();
-        let page = tail_if_cold(&roost, current, 2, false)
+        let page = tail_page(&roost, current, 2, false, async {
+            scan_turn_entries(&roost, true, 2, None).await?;
+            unreachable!("the derived row is malformed")
+        })
+        .await
+        .unwrap();
+        // A receive halt after a successful header check must never fall
+        // through to a physical read.
+        assert_eq!(
+            tail_page(&roost, current, 2, false, async {
+                Err(RoostReadError::ReceiveHalted)
+            })
             .await
-            .unwrap()
-            .unwrap();
+            .unwrap_err()
+            .kind,
+            PortErrorKind::Forbidden
+        );
         let page = finish_page(&roost, current, true, page)
             .await
             .unwrap()
@@ -392,5 +597,272 @@ mod tests {
         assert!(has_durable_progress(Some(600), Some(500), Some(600)));
         assert!(has_durable_progress(Some(600), Some(500), Some(650)));
         assert!(!has_durable_progress(Some(600), Some(500), Some(550)));
+    }
+
+    #[tokio::test]
+    async fn non_tail_repairs_corrupt_derived_row_once_and_preserves_suppression() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use parking_lot::Mutex;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const META_TABLE: &str = "lody_mc_meta_v1";
+        const TURN_TABLE: &str = "lody_mc_turn_v1";
+        const SUPP_TABLE: &str = "lody_mc_supp_v1";
+        let meta_bytes = serde_json::to_vec(&json!({
+            "version": 2,
+            "encrypted": true,
+            "event_cursor": 5,
+            "rebuilding": false,
+            "generation": 1
+        }))
+        .unwrap();
+        let tables = Arc::new(Mutex::new({
+            let mut map: BTreeMap<(String, Vec<u8>), Vec<u8>> = BTreeMap::new();
+            map.insert((META_TABLE.into(), b"state".to_vec()), meta_bytes.clone());
+            map.insert((TURN_TABLE.into(), b"0000".to_vec()), b"{bad".to_vec());
+            map.insert((SUPP_TABLE.into(), b"keep".to_vec()), b"1".to_vec());
+            map
+        }));
+        let cas_writes = Arc::new(AtomicUsize::new(0));
+        let lose_first_reset = Arc::new(AtomicBool::new(false));
+        let stream_cursor = Arc::new(AtomicUsize::new(5));
+        let expected_room = session_roost_id(&WorkspaceId("cloud".into()), &SessionId("s1".into()));
+
+        let server = {
+            let tables = Arc::clone(&tables);
+            let cas_writes = Arc::clone(&cas_writes);
+            let lose_first_reset = Arc::clone(&lose_first_reset);
+            let stream_cursor = Arc::clone(&stream_cursor);
+            spawn_duplex_repo_server(128 * 1024, move |env, out| {
+                let msg = match env.request {
+                    ClientRequest::CreateRoom {
+                        namespace, room, ..
+                    } if namespace == "cloud" && room.id == expected_room => ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::ack(TxId(1), TxId(1)),
+                    },
+                    ClientRequest::RoostCompareAndWriteIndex {
+                        expected, changes, ..
+                    } => {
+                        cas_writes.fetch_add(1, Ordering::SeqCst);
+                        let mut st = tables.lock();
+                        let forced_loss = lose_first_reset.swap(false, Ordering::SeqCst);
+                        let matched = !forced_loss
+                            && expected.iter().all(|e| {
+                                let k = STANDARD.decode(&e.key_b64).unwrap_or_default();
+                                let exp_v = e
+                                    .value_b64
+                                    .as_deref()
+                                    .map(|b| STANDARD.decode(b).unwrap_or_default());
+                                st.get(&(e.table.clone(), k)) == exp_v.as_ref()
+                            });
+                        if matched {
+                            for ch in changes {
+                                let k = STANDARD.decode(&ch.key_b64).unwrap_or_default();
+                                match ch.value_b64 {
+                                    Some(b) => {
+                                        st.insert((ch.table, k), STANDARD.decode(b).unwrap());
+                                    }
+                                    None => {
+                                        st.remove(&(ch.table, k));
+                                    }
+                                }
+                            }
+                        }
+                        ServerMessage::Ok {
+                            req_id: env.req_id,
+                            data: RpcResult::RoostIndexCas {
+                                tx_id: TxId(1),
+                                committed: matched,
+                            },
+                        }
+                    }
+                    ClientRequest::RoostRead { query, .. } => {
+                        let data = match query {
+                            RoostQuery::Changes => {
+                                json!({ "cursor": stream_cursor.load(Ordering::SeqCst) })
+                            }
+                            RoostQuery::IndexRead { keys } => {
+                                let st = tables.lock();
+                                let values_b64: Vec<Value> = keys
+                                    .iter()
+                                    .map(|k| {
+                                        let raw_k = STANDARD.decode(&k.key_b64).unwrap_or_default();
+                                        st.get(&(k.table.clone(), raw_k))
+                                            .map(|v| Value::String(STANDARD.encode(v)))
+                                            .unwrap_or(Value::Null)
+                                    })
+                                    .collect();
+                                json!({ "values_b64": values_b64 })
+                            }
+                            RoostQuery::IndexScan { table, limit, .. } => {
+                                let st = tables.lock();
+                                let rows: Vec<Value> = st
+                                    .iter()
+                                    .filter(|((t, _), _)| t == &table)
+                                    .take(limit)
+                                    .map(|((_, k), v)| {
+                                        json!({
+                                            "key_b64": STANDARD.encode(k),
+                                            "value_b64": STANDARD.encode(v)
+                                        })
+                                    })
+                                    .collect();
+                                json!({ "rows": rows })
+                            }
+                            RoostQuery::Events { after, limit } if after == "0" && limit >= 5 => {
+                                let events: Vec<_> = (1..=5).map(|cursor| json!({
+                                    "cursor":cursor.to_string(),"change":{"kind":"index_changed"}
+                                })).collect();
+                                json!({"events":events,"next_cursor":"5","has_more":false})
+                            }
+                            _ => {
+                                drop(out.send(ServerMessage::Err {
+                                    req_id: env.req_id,
+                                    error: RepoError::Unsupported("unexpected read".into()),
+                                }));
+                                return;
+                            }
+                        };
+                        ServerMessage::Ok {
+                            req_id: env.req_id,
+                            data: RpcResult::DocSnapshot {
+                                tx_id: TxId(1),
+                                room_tx_id: TxId(1),
+                                value: wire_value_from_json(&json!({ "data": data })).unwrap(),
+                            },
+                        }
+                    }
+                    _ => ServerMessage::Err {
+                        req_id: env.req_id,
+                        error: RepoError::Unsupported("unexpected request".into()),
+                    },
+                };
+                drop(out.send(msg));
+            })
+        };
+
+        let ns = server
+            .repo_client
+            .namespace("cloud", NamespaceConfig::default());
+        let roost = ns.roost(session_roost_id(
+            &WorkspaceId("cloud".into()),
+            &SessionId("s1".into()),
+        ));
+        let stop = CancellationToken::new();
+        let closed = CancellationToken::new();
+        let (auth_tx, auth_rx) = watch::channel(0_u64);
+        let read_page = || async {
+            let (rows, _) =
+                crate::roost_index_client::scan_turn_entries(&roost, true, 8, None).await?;
+            assert!(rows.is_empty());
+            Ok(NextRoostPage {
+                entries: Vec::new(),
+                scanned: 0,
+                more: false,
+                continuation: None,
+                partial: false,
+                revision: 5,
+            })
+        };
+
+        // 1. Confirmed corrupt derived row resets once, calls bounded catch-up with
+        //    attempted_repair=true, preserves suppression, and returns the repaired page.
+        let seek = NonTailSeek {
+            roost: &roost,
+            encrypted: true,
+            before: 5,
+            stop: &stop,
+            closed: &closed,
+            authority: &auth_rx,
+        };
+        let page = non_tail_with_repair(
+            &seek,
+            || Ok(()),
+            read_page,
+            |attempted| {
+                assert!(attempted);
+                async {
+                    let outcome = crate::roost_index_client::advance_index_step_for_mode(
+                        &roost, 5, true, 8, false, &stop,
+                    )
+                    .await
+                    .map_err(map_read_err)?;
+                    assert!(matches!(
+                        outcome,
+                        crate::roost_index_client::StepOutcome::Ready
+                    ));
+                    Ok(true)
+                }
+            },
+        )
+        .await
+        .expect("repaired page");
+        assert_eq!(page.revision, 5);
+        assert_eq!(
+            crate::roost_index_client::read_valid_index_cursor(&roost, true)
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        assert!(
+            tables
+                .lock()
+                .contains_key(&(SUPP_TABLE.into(), b"keep".to_vec()))
+        );
+        assert!(
+            !tables
+                .lock()
+                .contains_key(&(TURN_TABLE.into(), b"0000".to_vec()))
+        );
+
+        // 2. Losing the header CAS race never retries reset a second time.
+        {
+            let mut st = tables.lock();
+            st.insert((META_TABLE.into(), b"state".to_vec()), meta_bytes);
+            st.insert((TURN_TABLE.into(), b"0000".to_vec()), b"{bad".to_vec());
+        }
+        lose_first_reset.store(true, Ordering::SeqCst);
+        let before_cas = cas_writes.load(Ordering::SeqCst);
+        let err = non_tail_with_repair(&seek, || Ok(()), read_page, |_| async { unreachable!() })
+            .await
+            .expect_err("must stop after single guarded reset loss");
+        assert_eq!(err.kind, PortErrorKind::Internal);
+        assert_eq!(cas_writes.load(Ordering::SeqCst), before_cas + 1);
+
+        // 3. Revision drift or authority change aborts before any reset write.
+        let before_cas = cas_writes.load(Ordering::SeqCst);
+        stream_cursor.store(6, Ordering::SeqCst);
+        assert_eq!(
+            non_tail_with_repair(&seek, || Ok(()), read_page, |_| async { unreachable!() })
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Conflict
+        );
+        stream_cursor.store(5, Ordering::SeqCst);
+        auth_tx.send_replace(1);
+        assert_eq!(
+            non_tail_with_repair(
+                &seek,
+                || {
+                    if auth_rx.has_changed().unwrap_or(true) {
+                        Err(access_changed())
+                    } else {
+                        Ok(())
+                    }
+                },
+                read_page,
+                |_| async { unreachable!() },
+            )
+            .await
+            .unwrap_err()
+            .kind,
+            PortErrorKind::Forbidden
+        );
+        assert_eq!(cas_writes.load(Ordering::SeqCst), before_cas);
+        server.server_task.abort();
     }
 }

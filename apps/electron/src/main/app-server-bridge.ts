@@ -77,6 +77,7 @@ const NEXT_CLOUD_REQUIRED_WORKSPACE_OPS = new Set<string>([
   'reconnect',
   'open',
   'sessions',
+  'sessionsWait',
   'history',
   'historyWait',
   'inputState',

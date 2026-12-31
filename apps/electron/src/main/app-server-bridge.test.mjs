@@ -3221,6 +3221,7 @@ test('explicit Next cloud restricts UiClient to nextCloud, validates envelope, a
     { op: 'status', workspaceId: 'ws-allowed' },
     { op: 'open', workspaceId: 'ws-allowed' },
     { op: 'sessions', workspaceId: 'ws-allowed', scopeId: 's-1' },
+    { op: 'sessionsWait', workspaceId: 'ws-allowed', scopeId: 's-1' },
     { op: 'reconnect', workspaceId: 'ws-allowed' },
     ...[
       'history',
@@ -3279,6 +3280,8 @@ test('explicit Next cloud restricts UiClient to nextCloud, validates envelope, a
     nextCmd('nextCloud', { op: 'status', workspaceId: 'ws-other' }),
     nextCmd('nextCloud', { op: 'open' }),
     nextCmd('nextCloud', { op: 'sessions', scopeId: 's-1' }),
+    nextCmd('nextCloud', { op: 'sessionsWait', scopeId: 's-1' }),
+    nextCmd('nextCloud', { op: 'sessionsWait', workspaceId: 'ws-other', scopeId: 's-1' }),
     nextCmd('nextCloud', { op: 'reconnect' }),
     nextCmd('nextCloud', { op: 'list', workspaceId: 'ws-allowed' }),
     nextCmd('nextCloud', { op: 'close', scopeId: 's-1', workspaceId: 'ws-allowed' }),
@@ -3302,6 +3305,7 @@ test('explicit Next cloud restricts UiClient to nextCloud, validates envelope, a
 
   // Local Next strictly rejects nextCloud.
   for (const payload of [
+    { op: 'sessionsWait', workspaceId: 'ws-allowed', scopeId: 's-1' },
     { op: 'accountProfile' },
     { op: 'accountEntitlement', workspaceId: 'ws-allowed' },
     { op: 'accountUsage', workspaceId: 'ws-allowed', range: 'week' }

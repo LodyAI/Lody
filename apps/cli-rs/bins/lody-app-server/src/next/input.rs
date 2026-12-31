@@ -157,10 +157,12 @@ impl Host {
             let input = id.to_string();
             let original = text.map(str::to_owned);
             let dir = self.server.data_dir.clone();
+            let pending = std::sync::Arc::clone(&self.server.next_pending);
             let scope = self.pending_scope(sid)?;
             let now = self.server.ports.clock.now_epoch_ms().as_u64();
             (state, expected) = tokio::task::spawn_blocking(move || {
-                let expected = super::attachments::expected_config(&dir, &scope, &input, now)?;
+                let expected =
+                    super::attachments::expected_config(&dir, &pending, &scope, &input, now)?;
                 if let (Some(text), Some(config)) = (original.as_deref(), expected.as_ref())
                     && config["prompt"] != text
                 {

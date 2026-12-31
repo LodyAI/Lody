@@ -55,3 +55,15 @@ export function resetFiltersForNewSession(state: SessionListFilterState): Sessio
     projectId: null
   }
 }
+
+/** Guards sidebar keyboard shortcuts against IME composition, modifiers, selects, and editors. */
+export function shouldIgnoreSidebarKey(
+  key: string,
+  flags: { composing?: boolean; keyCode?: number; modifier?: boolean; blocked?: boolean }
+): boolean {
+  if (flags.composing || flags.keyCode === 229) return true
+  if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Enter') {
+    return Boolean(flags.modifier || flags.blocked)
+  }
+  return key === 'Escape' && Boolean(flags.modifier)
+}

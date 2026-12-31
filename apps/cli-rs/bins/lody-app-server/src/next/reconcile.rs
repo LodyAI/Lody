@@ -54,7 +54,7 @@ impl Host {
         tokio::task::spawn_blocking(move || {
             store.settle(&scope, &input_id, result, now_ms)?;
             if result != Receipt::Unknown {
-                super::attachments::release(&dir, &scope, &input_id, now_ms)?;
+                super::attachments::release(&dir, &store, &scope, &input_id, now_ms)?;
             }
             Ok(())
         })
@@ -106,7 +106,7 @@ impl Host {
                 let outcome = tokio::task::spawn_blocking(move || {
                     let outcome = store.dismiss_at(&scope, &raw_id, now_ms)?;
                     if outcome == DismissOutcome::Removed {
-                        super::attachments::release(&dir, &scope, &raw_id, now_ms)?;
+                        super::attachments::release(&dir, &store, &scope, &raw_id, now_ms)?;
                     }
                     Ok::<_, Error>(outcome)
                 })

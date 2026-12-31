@@ -1531,6 +1531,23 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
       assert.throws(() => exposed.ipc.on('nativeWorkspaceMeta.roost', () => {}), /Blocked IPC on/)
       assert.equal(await exposed.ipc.invoke('app.notifyRendererMounted'), 'state')
       assert.equal(await exposed.ipc.invoke('app.openWindow'), 'state')
+      const visibility = shared.IPC_PUSH_CHANNELS.appWindowVisible
+      const visibleStates = []
+      const emitVisibility = (payload) => {
+        for (const handler of pushListeners.get(visibility) ?? []) handler({}, payload)
+      }
+      emitVisibility({ revision: 2, visible: false, extra: 'discard' })
+      const stopVisibility = exposed.ipc.on(visibility, (value) => visibleStates.push(value))
+      assert.deepEqual(structuredClone(visibleStates), [{ revision: 2, visible: false }])
+      emitVisibility({ revision: 1, visible: true })
+      emitVisibility({ revision: 3, visible: 'yes' })
+      emitVisibility({ revision: 3, visible: true, extra: 'discard' })
+      stopVisibility()
+      emitVisibility({ revision: 4, visible: false })
+      assert.deepEqual(structuredClone(visibleStates), [
+        { revision: 2, visible: false },
+        { revision: 3, visible: true }
+      ])
       if (cloud) {
         for (const allowed of [
           'auth.startLogin',

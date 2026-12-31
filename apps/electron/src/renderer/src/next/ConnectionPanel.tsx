@@ -1,6 +1,12 @@
 import { useEffect, useId, useState } from 'react'
 import type { Client } from './client'
-import type { ConnectionState, ConnectionStatus } from './connection-status'
+import {
+  canShowWorkspaceStatus,
+  disconnectReasonKey,
+  type ConnectionState,
+  type ConnectionStatus,
+  type DisconnectReason
+} from './connection-status'
 import { formatDiagnosticsTime, type DiagnosticsSummary } from './diagnostics-api'
 import { detectLocale, type Copy } from './i18n'
 import './connection-panel.css'
@@ -30,6 +36,12 @@ const labels = {
     checking: 'Checking…',
     refresh: 'Refresh',
     failed: 'Could not verify workspace status.',
+    reason: 'Reason',
+    reasonRevoked: 'Access revoked — reconnect to re-verify',
+    reasonLost: 'Connection lost',
+    reasonFailed: 'Connection failed',
+    revokedShort: 'Access revoked',
+    revokedHint: 'Automatic reconnect paused after revocation.',
     diagnostics: 'Diagnostics',
     hideDiagnostics: 'Hide',
     activeWindows: 'Active windows',
@@ -62,6 +74,12 @@ const labels = {
     checking: '检查中…',
     refresh: '刷新',
     failed: '暂时无法核实工作区状态。',
+    reason: '原因',
+    reasonRevoked: '授权已失效，请重新连接以重新核验',
+    reasonLost: '连接已中断',
+    reasonFailed: '连接失败',
+    revokedShort: '授权已失效',
+    revokedHint: '授权失效后已暂停自动重连。',
     diagnostics: '诊断',
     hideDiagnostics: '收起',
     activeWindows: '活跃窗口',
@@ -74,6 +92,7 @@ const labels = {
 
 interface Props {
   connectionState: ConnectionState
+  disconnectReason?: DisconnectReason | null
   client: Client | null
   onReconnect: () => void
   copy: Copy
@@ -85,7 +104,13 @@ function deviceNetwork(): 'unknown' | 'online' | 'offline' {
   return navigator.onLine ? 'online' : 'offline'
 }
 
-export function ConnectionPanel({ client, copy, connectionState, onReconnect }: Props) {
+export function ConnectionPanel({
+  client,
+  copy,
+  connectionState,
+  disconnectReason = null,
+  onReconnect
+}: Props) {
   const panelId = useId()
   const text = labels[detectLocale()]
   const [open, setOpen] = useState(false)
@@ -103,7 +128,11 @@ export function ConnectionPanel({ client, copy, connectionState, onReconnect }: 
     revision: number
     summary: DiagnosticsSummary | null
   } | null>(null)
-  const active = open && connectionState === 'connected' ? client : null
+  const reasonKey = disconnectReasonKey(connectionState, disconnectReason)
+  const active =
+    open && canShowWorkspaceStatus(connectionState, disconnectReason, Boolean(client))
+      ? client
+      : null
   const diagActive = diagOpen && active ? active : null
 
   useEffect(() => {
@@ -156,10 +185,23 @@ export function ConnectionPanel({ client, copy, connectionState, onReconnect }: 
       ? diagResult
       : null
   const diagLoading = Boolean(diagActive && !diagCurrent)
-  const label = copy[connectionState]
+  const label = reasonKey === 'revoked' ? text.revokedShort : copy[connectionState]
+  const reasonText =
+    reasonKey === 'revoked'
+      ? text.reasonRevoked
+      : reasonKey === 'lost'
+        ? text.reasonLost
+        : reasonKey === 'failed'
+          ? text.reasonFailed
+          : null
 
   return (
-    <div data-testid="next-connection" className="nx-connection" data-state={connectionState}>
+    <div
+      data-testid="next-connection"
+      className="nx-connection"
+      data-state={connectionState}
+      data-reason={reasonKey ?? undefined}
+    >
       <button
         type="button"
         data-testid="next-connection-toggle"
@@ -214,6 +256,12 @@ export function ConnectionPanel({ client, copy, connectionState, onReconnect }: 
         <dl aria-live="polite" aria-busy={checking}>
           <dt>{text.service}</dt>
           <dd>{label}</dd>
+          {reasonText && (
+            <>
+              <dt>{text.reason}</dt>
+              <dd data-testid="next-disconnect-reason">{reasonText}</dd>
+            </>
+          )}
           <dt>{text.network}</dt>
           <dd data-testid="next-device-network">{text[network]}</dd>
           {status && (
@@ -229,6 +277,11 @@ export function ConnectionPanel({ client, copy, connectionState, onReconnect }: 
             </>
           )}
         </dl>
+        {reasonKey === 'revoked' && (
+          <div role="status" data-testid="next-revoked-notice">
+            {text.revokedHint}
+          </div>
+        )}
         {current && !status && <div role="status">{text.failed}</div>}
         {active && (
           <div className="nx-diag-wrap">

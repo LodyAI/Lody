@@ -45,6 +45,10 @@ pub(super) enum Request {
         workspace_id: String,
         scope_id: String,
     },
+    SessionsWait {
+        workspace_id: String,
+        scope_id: String,
+    },
     Sessions {
         workspace_id: String,
         scope_id: String,
@@ -102,6 +106,11 @@ pub(super) trait Reader: Send + Sync {
     }
     fn encrypted_stop(&self) -> Option<CancellationToken>;
     async fn encrypted_wait(&self) -> Result<bool, Error>;
+    async fn sessions_wait(
+        &self,
+        revision: u64,
+        visibility: [u8; 32],
+    ) -> Result<(u64, bool), Error>;
     async fn page(&self, offset: usize, limit: usize) -> Result<NextCloudPage, Error>;
     async fn history(
         &self,
@@ -185,6 +194,16 @@ impl Reader for NextCloudReader {
             .map_err(reader_error)
     }
 
+    async fn sessions_wait(
+        &self,
+        revision: u64,
+        visibility: [u8; 32],
+    ) -> Result<(u64, bool), Error> {
+        NextCloudReader::sessions_wait(self, revision, visibility)
+            .await
+            .map_err(reader_error)
+    }
+
     async fn page(&self, offset: usize, limit: usize) -> Result<NextCloudPage, Error> {
         NextCloudReader::page(self, offset, limit)
             .await
@@ -225,6 +244,7 @@ struct Cursor {
 struct CursorEdges {
     previous: Option<Cursor>,
     next: Option<Cursor>,
+    observed: Option<(u64, [u8; 32])>,
 }
 
 struct Scope {
@@ -331,11 +351,12 @@ impl Selection {
 }
 
 impl Directory {
-    async fn encrypted_wait(
-        &self,
+    async fn list_wait(
+        self: &Arc<Self>,
         window: &Window,
         workspace: &str,
         scope_id: &str,
+        encrypted: bool,
     ) -> Result<Value, Error> {
         let scope = window
             .selection
@@ -343,11 +364,11 @@ impl Directory {
             .lock()
             .clone()
             .ok_or(Error::Closed)?;
-        if !scope.encrypted || scope.workspace.0 != workspace || scope.id != scope_id {
+        if scope.encrypted != encrypted || scope.workspace.0 != workspace || scope.id != scope_id {
             return Err(Error::Stale);
         }
         let _wait = scope.waiting.try_lock().map_err(|_| Error::Busy)?;
-        let cancel_on_loss = scope.cancel.clone().drop_guard();
+        let cancel_on_loss = encrypted.then(|| scope.cancel.clone().drop_guard());
         let flight = scope.flight.upgrade().ok_or(Error::Stale)?;
         let (login, _) = self.authenticate().await?;
         if !window
@@ -362,6 +383,32 @@ impl Directory {
         {
             return Err(Error::Stale);
         }
+        let Some(cancel_on_loss) = cancel_on_loss else {
+            // A page can replace this proof while the wait drains. Never
+            // advance its pagination cursors or invalidate the newer page.
+            let observed = scope.cursor.lock().observed.ok_or(Error::Stale)?;
+            let (revision, changed) = tokio::select! {
+                biased;
+                () = scope.cancel.cancelled() => return Err(Error::Closed),
+                () = flight.invalidated() => return Err(Error::Stale),
+                result = scope.reader.sessions_wait(observed.0, observed.1) => result?,
+            };
+            self.history_owner(window, &scope, &flight).await?;
+            let mut edges = scope.cursor.lock();
+            if edges.observed != Some(observed) {
+                return wire(json!({"changed":false}));
+            }
+            if changed {
+                // This wait may finish after a history took over, with its
+                // result intentionally ignored. Keep the last displayed
+                // binding for the next wait until a fresh page replaces it.
+                edges.previous = None;
+                edges.next = None;
+            } else {
+                edges.observed = Some((revision, observed.1));
+            }
+            return wire(json!({"changed":changed}));
+        };
         let changed = tokio::select! {
             biased;
             () = scope.cancel.cancelled() => return Err(Error::Closed),
@@ -424,7 +471,15 @@ impl Directory {
                 workspace_id,
                 scope_id,
             } => {
-                return self.encrypted_wait(window, &workspace_id, &scope_id).await;
+                return self.list_wait(window, &workspace_id, &scope_id, true).await;
+            }
+            Request::SessionsWait {
+                workspace_id,
+                scope_id,
+            } => {
+                return self
+                    .list_wait(window, &workspace_id, &scope_id, false)
+                    .await;
             }
             Request::Sessions {
                 workspace_id,
@@ -689,7 +744,11 @@ impl Directory {
             fields.insert("historyAvailable".to_owned(), json!(true));
         }
         let reply = wire(reply)?;
-        *scope.cursor.lock() = CursorEdges { previous, next };
+        *scope.cursor.lock() = CursorEdges {
+            previous,
+            next,
+            observed: Some((page.revision, page.visibility)),
+        };
         scope.history.remember(page.visibility, page.titles);
         if opening {
             selected.install(&scope, &flight);

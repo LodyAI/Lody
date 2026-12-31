@@ -46,6 +46,7 @@ export type IpcPushMap = {
   'app.menuAction': string;
   'app.previewFocusExit': null;
   'app.fullscreen': boolean;
+  'app.windowVisible': { revision: number; visible: boolean };
   'app.companionFullscreen': { name: string; fullscreen: boolean };
   'app.nativeTheme': 'light' | 'dark';
   'app.globalShortcut': GlobalShortcutTriggeredPayload;
@@ -108,6 +109,7 @@ export const IPC_PUSH_CHANNELS = {
   appMenuAction: 'app.menuAction',
   appPreviewFocusExit: 'app.previewFocusExit',
   appFullscreen: 'app.fullscreen',
+  appWindowVisible: 'app.windowVisible',
   appCompanionFullscreen: 'app.companionFullscreen',
   appNativeTheme: 'app.nativeTheme',
   appGlobalShortcut: 'app.globalShortcut',

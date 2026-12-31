@@ -1030,6 +1030,120 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
   assert.equal(hostClosed, 1)
 })
 
+void test('quitting during startup waits for its own child to exit, without waiting for discovery', async () => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  const waiting = Promise.withResolvers()
+  const ready = Promise.withResolvers()
+  const stopped = Promise.withResolvers()
+  const exited = Promise.withResolvers()
+  const runtime = new AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true }),
+    resolveAppServerBinary: () => '/synthetic/server',
+    queryBinaryVersion: async () => '1.0',
+    discoverEndpoint: () => ({ status: 'absent', dataDir: '/synthetic/profile' }),
+    spawnAppServer: async () => ({
+      pid: 123,
+      exited: exited.promise,
+      stop: async () => stopped.resolve()
+    }),
+    waitForServerReady: async () => {
+      waiting.resolve()
+      return ready.promise
+    }
+  })
+  const start = runtime.start()
+  await waiting.promise
+  let closed = false
+  const quit = runtime
+    .createShutdownResource()
+    .close()
+    .then(() => {
+      closed = true
+    })
+  await stopped.promise
+  assert.equal(await runtime.start(), false)
+  assert.equal(closed, false)
+  exited.resolve({ code: 0, signal: null })
+  await quit
+  ready.resolve({ status: 'ready', metadata: { pid: 123 } })
+  assert.equal(await start, false)
+  assert.equal(runtime.isActive, false)
+  assert.equal(runtime.getStatus().ownership, 'none')
+})
+
+void test('quit reports a bounded deadline and still releases late startup without adopting its host', async (t) => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const spawning = Promise.withResolvers()
+  const spawned = Promise.withResolvers()
+  const runtime = new AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true }),
+    resolveAppServerBinary: () => '/synthetic/server',
+    queryBinaryVersion: async () => '1.0',
+    discoverEndpoint: () => ({ status: 'absent', dataDir: '/synthetic/profile' }),
+    shutdownHandoffTimeoutMs: 100,
+    spawnAppServer: async () => {
+      spawning.resolve()
+      return spawned.promise
+    }
+  })
+  const start = runtime.start()
+  await spawning.promise
+  const quit = assert.rejects(
+    runtime.createShutdownResource().close(),
+    /app_server_start_cleanup_unconfirmed/
+  )
+  t.mock.timers.tick(100)
+  await quit
+  assert.equal(await runtime.start(), false)
+  const alive = new Set([123, 456])
+  spawned.resolve({
+    pid: 123,
+    stop: async () => {
+      alive.delete(123)
+    }
+  })
+  assert.equal(await start, false)
+  assert.deepEqual([...alive], [456])
+  assert.equal(runtime.isActive, false)
+})
+
+void test('a late shell environment cannot launch a child after quit retired startup', async () => {
+  let launched = false
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules({
+    startProcessLegacy: () => {
+      launched = true
+      throw new Error('unexpected spawn')
+    }
+  })
+  const resolving = Promise.withResolvers()
+  const environment = Promise.withResolvers()
+  const runtime = new AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true }),
+    resolveAppServerBinary: () => '/synthetic/server',
+    queryBinaryVersion: async () => '1.0',
+    discoverEndpoint: () => ({ status: 'absent', dataDir: '/synthetic/profile' }),
+    resolveUserProcessEnv: async () => {
+      resolving.resolve()
+      return environment.promise
+    },
+    logWarn: () => {}
+  })
+  const start = runtime.start()
+  await resolving.promise
+  const quit = runtime.createShutdownResource().close()
+  environment.resolve({})
+  await quit
+  assert.equal(await start, false)
+  assert.equal(launched, false)
+})
+
 void test('login joins pending host startup and only restarts the standalone daemon without an active cutover owner', async () => {
   const {
     runtime: { AppServerRuntime }

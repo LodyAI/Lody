@@ -1,10 +1,17 @@
 import type { Row } from './client'
 
+export interface SeenTail {
+  revision: number
+  id: string
+  version: number
+}
+
 export type SessionAction =
   | { sessionId: string; action: 'rename'; title: string }
   | { sessionId: string; action: 'archive'; archived: boolean }
   | { sessionId: string; action: 'pin'; pinned: boolean }
-  | { sessionId: string; action: 'markRead' }
+  | { sessionId: string; action: 'markRead'; seenTail?: SeenTail }
+  | { sessionId: string; action: 'markUnread' }
   | { sessionId: string; action: 'acknowledgeFailure'; failedUserMsgId: string }
 
 export type SessionActionResult = true
@@ -14,6 +21,15 @@ export type SessionEdit = {
   reason?: string
 }
 export type SessionEdits = ReadonlyMap<string, SessionEdit>
+
+export function shouldClearMarkUnreadSuppression(edit?: SessionEdit): boolean {
+  if (!edit || edit.state !== 'failed' || edit.command.action !== 'markUnread') return false
+  return (
+    edit.reason === 'invalidRequest' ||
+    edit.reason === 'unsupported' ||
+    edit.reason === 'unauthorized'
+  )
+}
 
 export function validSessionTitle(value: string): boolean {
   const title = value.trim()
@@ -49,6 +65,9 @@ export function projectSessionEdits(rows: Row[], edits: SessionEdits): Row[] {
         break
       case 'markRead':
         next.push({ ...row, detail: { ...detail, unread: false } })
+        break
+      case 'markUnread':
+        next.push({ ...row, detail: { ...detail, unread: true } })
         break
       case 'acknowledgeFailure':
         next.push(

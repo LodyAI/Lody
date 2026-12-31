@@ -10,7 +10,7 @@ import {
 import { formatRelativeTime, type Copy } from './i18n'
 import { NewSession } from './NewSession'
 import { ProjectPicker } from './ProjectPicker'
-import { hasActiveSessionFilters } from './session-filters'
+import { hasActiveSessionFilters, shouldIgnoreSidebarKey } from './session-filters'
 import { SessionActionError, SessionActions } from './SessionActions'
 import { projectSessionEdits, sessionActions, type SessionEdits } from './session-actions'
 import { WorkspaceTools } from './WorkspaceTools'
@@ -166,26 +166,44 @@ export function SessionSidebar({
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented) return
-    if (event.target instanceof HTMLElement && event.target.closest('.nx-new-form')) {
+    const target = event.target instanceof HTMLElement ? event.target : null
+    if (
+      target?.closest(
+        '[role="dialog"], [role="menu"], [aria-modal="true"], [data-testid="next-workspace-tool"]'
+      )
+    ) {
+      return
+    }
+    const composing = Boolean(event.nativeEvent.isComposing)
+    const modifier = event.metaKey || event.ctrlKey || event.altKey || event.shiftKey
+    if (shouldIgnoreSidebarKey(event.key, { composing, keyCode: event.keyCode, modifier })) {
+      return
+    }
+    if (target?.closest('.nx-new-form')) {
       if (event.key === 'Escape') {
         event.preventDefault()
         setCreatingOpen(false)
       }
       return
     }
-    if (
-      event.target instanceof HTMLElement &&
-      event.target.closest('[data-testid="next-project-filter-picker"]')
-    ) {
+    if (target?.closest('[data-testid="next-project-filter-picker"]')) {
       if (event.key === 'Escape' && projectFilter) {
         event.preventDefault()
         onProjectFilterChange(null)
       }
       return
     }
+    const isSearch = event.target === searchRef.current
+    const blocked = Boolean(
+      event.target instanceof HTMLSelectElement ||
+      (!isSearch &&
+        target &&
+        (target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target.isContentEditable))
+    )
     if (
-      event.target instanceof HTMLSelectElement &&
-      (event.key === 'ArrowDown' || event.key === 'ArrowUp')
+      shouldIgnoreSidebarKey(event.key, { composing, keyCode: event.keyCode, modifier, blocked })
     ) {
       return
     }
@@ -195,10 +213,10 @@ export function SessionSidebar({
     } else if (event.key === 'ArrowUp') {
       event.preventDefault()
       onNavigateList(-1)
-    } else if (event.key === 'Enter' && event.target === searchRef.current) {
+    } else if (event.key === 'Enter' && isSearch) {
       event.preventDefault()
       onOpenSelected()
-    } else if (event.key === 'Escape' && event.target === searchRef.current) {
+    } else if (event.key === 'Escape' && isSearch) {
       if (search) {
         event.preventDefault()
         onSearchChange('')

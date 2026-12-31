@@ -377,3 +377,188 @@ void test('a handle arriving after its day is closed is released before opening 
   assert.equal(state().page.items[0].text, 'New day')
   view.close()
 })
+
+function fakeScheduler() {
+  let nextId = 1
+  const pending = new Map()
+  const delays = []
+  let cleared = 0
+  return {
+    scheduler: {
+      setTimeout(callback, ms) {
+        const id = nextId++
+        delays.push(ms)
+        pending.set(id, callback)
+        return id
+      },
+      clearTimeout(id) {
+        if (pending.delete(id)) cleared += 1
+      }
+    },
+    delays,
+    pendingCount: () => pending.size,
+    clearedCount: () => cleared,
+    runNext() {
+      const first = pending.entries().next()
+      if (first.done) return false
+      const [id, callback] = first.value
+      pending.delete(id)
+      callback()
+      return true
+    }
+  }
+}
+
+async function flush() {
+  for (let i = 0; i < 12; i += 1) {
+    await Promise.resolve()
+  }
+}
+
+void test('wait retries only explicit busy errors with bounded backoff and cancels on hide, close, or deny', async () => {
+  const clock = fakeScheduler()
+  let version = 'v1'
+  let waitBehavior = () => Promise.reject(Error('busy'))
+  let waitCalls = 0
+  const client = connection((request) => {
+    if (request.op === 'read') return page(version, [row(version)])
+    waitCalls += 1
+    return waitBehavior()
+  })
+  let latest
+  const view = createDailyStore({ scheduler: clock.scheduler })(client, day, (state) => {
+    latest = state
+  })
+  await view.open()
+  await flush()
+  assert.equal(waitCalls, 1)
+  assert.equal(latest.problem, null)
+  assert.deepEqual(clock.delays, [250])
+
+  // Recovery on next wait resets the bounded retry budget.
+  let recovered = false
+  const holdWait = Promise.withResolvers()
+  waitBehavior = () => {
+    if (!recovered) {
+      recovered = true
+      return Promise.resolve({ changed: true })
+    }
+    return holdWait.promise
+  }
+  version = 'v2'
+  assert.equal(clock.runNext(), true)
+  await flush()
+  assert.equal(latest.page.version, 'v2')
+  assert.equal(latest.problem, null)
+
+  // Four consecutive busy errors schedule 250, 1000, 2000 then stop at watch error.
+  clock.delays.length = 0
+  waitBehavior = () => Promise.reject(Error('busy'))
+  holdWait.resolve({ changed: false })
+  await flush()
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal(latest.problem, null)
+    assert.equal(clock.runNext(), true)
+    await flush()
+  }
+  assert.deepEqual(clock.delays, [250, 1000, 2000])
+  assert.equal(latest.problem, 'watch')
+  assert.equal(clock.pendingCount(), 0)
+
+  // Non-busy wait failure fails directly to manual recovery without scheduling retry.
+  clock.delays.length = 0
+  waitBehavior = () => Promise.reject(Error('unconfirmed'))
+  await view.refresh()
+  await flush()
+  assert.equal(latest.problem, 'watch')
+  assert.deepEqual(clock.delays, [])
+
+  // Hiding cancels a pending busy retry immediately.
+  waitBehavior = () => Promise.reject(Error('busy'))
+  await view.refresh()
+  await flush()
+  assert.equal(clock.pendingCount(), 1)
+  const clearedBeforeHide = clock.clearedCount()
+  view.setVisible(false)
+  assert.equal(clock.pendingCount(), 0)
+  assert.equal(clock.clearedCount(), clearedBeforeHide + 1)
+
+  // Closing cancels a pending busy retry immediately.
+  view.setVisible(true)
+  await flush()
+  assert.equal(clock.pendingCount(), 1)
+  const clearedBeforeClose = clock.clearedCount()
+  view.close()
+  assert.equal(clock.pendingCount(), 0)
+  assert.equal(clock.clearedCount(), clearedBeforeClose + 1)
+
+  // Revocation cancels a pending busy retry immediately.
+  const clock2 = fakeScheduler()
+  const revokable = connection((request) => {
+    if (request.op === 'read') return page('v1')
+    return Promise.reject(Error('busy'))
+  })
+  let revokedState
+  const v2 = createDailyStore({ scheduler: clock2.scheduler })(revokable, day, (state) => {
+    revokedState = state
+  })
+  await v2.open()
+  await flush()
+  assert.equal(clock2.pendingCount(), 1)
+  revokable.revoke()
+  assert.equal(clock2.pendingCount(), 0)
+  assert.equal(revokedState.problem, 'denied')
+})
+
+void test('append started during an in-flight read rebinds to settled version without false conflict', async () => {
+  const inflight = Promise.withResolvers()
+  let readCount = 0
+  let current = page('v1', [row('Existing')])
+  const writes = []
+  const client = connection((request) => {
+    if (request.op === 'read') {
+      readCount += 1
+      if (readCount === 2) return inflight.promise
+      return current
+    }
+    writes.push(request)
+    current = page('v4', [...current.items, row(request.change.text, { anchor: 'added' })], {
+      appliedOperationIds: [request.operationId]
+    })
+    return { state: 'saved', operationId: request.operationId, anchor: 'added' }
+  })
+  const { view, state } = await bind(createDailyStore(), client)
+
+  // Start refresh (v2 in flight), then begin typing an append against the old v1 page.
+  const refreshing = view.refresh()
+  assert.equal(state().busy, 'read')
+  view.text('New note')
+  assert.equal(state().draft.version, 'v1')
+
+  // When v2 arrives, the append rebinds cleanly without conflict or overwriting v2 rows.
+  current = page('v2', [row('Existing'), row('Other window', { anchor: 'other' })])
+  inflight.resolve(current)
+  await refreshing
+  assert.equal(state().draft.phase, 'draft')
+  assert.equal(state().draft.version, 'v2')
+  assert.equal(state().page.items[1].text, 'Other window')
+  assert.equal(canSave(state()), true)
+
+  // Once settled, a subsequent external change still triggers explicit conflict review.
+  current = page('v3', [
+    row('Existing'),
+    row('Other window', { anchor: 'other' }),
+    row('Later change', { anchor: 'later' })
+  ])
+  await view.refresh()
+  assert.equal(state().draft.phase, 'conflict')
+  assert.equal(canSave(state()), false)
+  view.rebase()
+  await view.save()
+  assert.equal(state().saved, true)
+  assert.deepEqual(
+    writes.map(({ operationId, change }) => [operationId, change]),
+    [['ticket-v3', { kind: 'append', text: 'New note' }]]
+  )
+  view.close()
+})

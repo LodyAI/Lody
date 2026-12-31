@@ -39,18 +39,14 @@ impl UsageRange {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(
-    tag = "op",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
+#[serde(tag = "op", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub(in crate::next::cloud) enum Request {
-    AccountProfile {},
-    AccountEntitlement {
-        workspace_id: String,
-    },
-    AccountUsage {
+    #[serde(rename = "accountProfile")]
+    Profile {},
+    #[serde(rename = "accountEntitlement")]
+    Entitlement { workspace_id: String },
+    #[serde(rename = "accountUsage")]
+    Usage {
         workspace_id: String,
         #[serde(default)]
         range: UsageRange,
@@ -381,11 +377,11 @@ impl Directory {
         request: Request,
     ) -> Result<Value, Error> {
         let checked = match request {
-            Request::AccountProfile {} => Checked::Profile,
-            Request::AccountEntitlement { workspace_id } => {
+            Request::Profile {} => Checked::Profile,
+            Request::Entitlement { workspace_id } => {
                 Checked::Entitlement(validate_cloud_workspace(&workspace_id)?)
             }
-            Request::AccountUsage {
+            Request::Usage {
                 workspace_id,
                 range,
             } => Checked::Usage(validate_cloud_workspace(&workspace_id)?, range),
@@ -779,12 +775,12 @@ mod tests {
         let (dir, source) = account_fixture();
         let window = Window::default();
         source.usage_enabled.store(false, Ordering::SeqCst);
-        let usage = || Request::AccountUsage {
+        let usage = || Request::Usage {
             workspace_id: "ws_1".to_owned(),
             range: UsageRange::Week,
         };
         assert_eq!(dir.account(&window, usage()).await, Err(Error::Unsupported));
-        let entitlement = |ws: &str| Request::AccountEntitlement {
+        let entitlement = |ws: &str| Request::Entitlement {
             workspace_id: ws.to_owned(),
         };
         assert_eq!(
@@ -819,10 +815,7 @@ mod tests {
     async fn window_rejects_account_switch_and_discards_in_flight_account_replies() {
         let (dir, source) = account_fixture();
         let window = Window::default();
-        let alice = dir
-            .account(&window, Request::AccountProfile {})
-            .await
-            .unwrap();
+        let alice = dir.account(&window, Request::Profile {}).await.unwrap();
         assert_eq!(alice["email"], "a***@example.com");
         assert!(alice.get("userId").is_none());
         assert_eq!(source.calls.load(Ordering::SeqCst), 1);
@@ -830,7 +823,7 @@ mod tests {
         // Switching the host account must never serve Bob on Alice's window.
         *source.login.lock() = Some(("bob", "session-bob"));
         assert_eq!(
-            dir.account(&window, Request::AccountProfile {}).await,
+            dir.account(&window, Request::Profile {}).await,
             Err(Error::Stale)
         );
         assert_eq!(source.calls.load(Ordering::SeqCst), 1);
@@ -841,7 +834,7 @@ mod tests {
         *source.gate.lock() = Some(rx);
         let req = dir.account(
             &fresh_window,
-            Request::AccountUsage {
+            Request::Usage {
                 workspace_id: "ws_1".to_owned(),
                 range: UsageRange::Month,
             },
@@ -860,7 +853,7 @@ mod tests {
         assert_eq!(
             dir.account(
                 &untouched,
-                Request::AccountEntitlement {
+                Request::Entitlement {
                     workspace_id: "lw_local".to_owned()
                 }
             )

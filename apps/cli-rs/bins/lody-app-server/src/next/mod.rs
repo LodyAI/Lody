@@ -456,6 +456,8 @@ impl Host {
         self.check_target(&key.target)?;
         let sid = &key.target.session_id;
         let receipt = self.lookup(sid, &key.input_id.0, None).await?;
+        self.verify().await?;
+        self.session(sid)?;
         self.record_receipt(sid, &key.input_id, receipt).await;
         self.verify().await?;
         Ok(receipt)

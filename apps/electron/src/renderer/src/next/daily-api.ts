@@ -41,8 +41,13 @@ type Draft = {
   change: Change
   version: string
   phase: 'draft' | 'conflict' | 'checking'
+  pendingRead?: boolean
   operationId?: string
   resultAnchor?: string | null
+}
+export interface DailyScheduler {
+  setTimeout(callback: () => void, ms: number): ReturnType<typeof setTimeout>
+  clearTimeout(handle: ReturnType<typeof setTimeout>): void
 }
 type Problem = 'load' | 'watch' | 'denied' | 'full' | 'length' | 'moved'
 export interface DailyState {
@@ -66,6 +71,12 @@ export const initialDailyState: DailyState = {
 const encoder = new TextEncoder()
 const pageSize = 20
 const maxDrafts = 16
+const maxWaitBusyRetries = 3
+const waitBusyDelays = [250, 1000, 2000] as const
+const defaultScheduler: DailyScheduler = {
+  setTimeout: (callback, ms) => globalThis.setTimeout(callback, ms),
+  clearTimeout: (handle) => globalThis.clearTimeout(handle)
+}
 
 export function localDay(now = new Date()) {
   return [
@@ -132,7 +143,8 @@ function isError(error: unknown, code: string) {
 
 // One instance per renderer. Retain only bounded local input and unconfirmed
 // operation IDs across panel closes. Never cache a page, handle or write ticket.
-export function createDailyStore() {
+export function createDailyStore(options?: { scheduler?: DailyScheduler }) {
+  const scheduler = options?.scheduler ?? defaultScheduler
   let owner = ''
   let signal: AbortSignal | undefined
   let records = new Map<string, Draft>()
@@ -168,8 +180,17 @@ export function createDailyStore() {
     let history: (string | null)[] = []
     let waiting = false
     let refreshQueued = false
+    let waitBusyRetries = 0
+    let waitRetryTimer: ReturnType<typeof setTimeout> | null = null
     const live = () =>
       !closed && !client.revoked.aborted && records === drafts && client.revoked === signal
+
+    function cancelWaitRetry() {
+      if (waitRetryTimer !== null) {
+        scheduler.clearTimeout(waitRetryTimer)
+        waitRetryTimer = null
+      }
+    }
 
     function publish() {
       if (!live()) return
@@ -190,6 +211,7 @@ export function createDailyStore() {
     function close() {
       if (closed) return
       closed = true
+      cancelWaitRetry()
       client.revoked.removeEventListener('abort', deny)
       const id = handle
       handle = null
@@ -213,27 +235,42 @@ export function createDailyStore() {
         state.busy ||
         state.problem === 'watch' ||
         state.problem === 'load'
-      )
+      ) {
+        cancelWaitRetry()
         return
+      }
       if (refreshQueued) {
+        cancelWaitRetry()
         void read()
         return
       }
-      if (waiting) return
+      if (waiting || waitRetryTimer !== null) return
       waiting = true
       const version = state.page.version
       void client
         .doc<{ changed: boolean }>({ op: 'wait', handle, version })
         .then(
           ({ changed }) => {
+            waitBusyRetries = 0
             if (live() && changed && version === state.page?.version) refreshQueued = true
           },
           (error: unknown) => {
             if (!live()) return
             if (isError(error, 'unauthorized')) return deny()
             if (version !== state.page?.version || state.busy) return
-            if (isError(error, 'stale')) refreshQueued = true
-            else {
+            if (isError(error, 'stale')) {
+              waitBusyRetries = 0
+              refreshQueued = true
+            } else if (isError(error, 'busy') && visible && waitBusyRetries < maxWaitBusyRetries) {
+              const delay =
+                waitBusyDelays[waitBusyRetries] ?? waitBusyDelays[waitBusyDelays.length - 1]
+              waitBusyRetries += 1
+              waitRetryTimer = scheduler.setTimeout(() => {
+                waitRetryTimer = null
+                observe()
+              }, delay)
+            } else {
+              waitBusyRetries = 0
               state.problem = 'watch'
               publish()
             }
@@ -247,6 +284,7 @@ export function createDailyStore() {
 
     async function read(anchor = start, trail = history, after?: string) {
       if (!live() || !handle || state.busy) return
+      cancelWaitRetry()
       const id = handle
       const oldPage = state.page
       const pending = drafts.get(date)
@@ -292,12 +330,21 @@ export function createDailyStore() {
           keep(null)
           state.saved = true
         } else if (draft) {
-          keep(
-            draft.phase === 'draft' && draft.version !== next.version
-              ? { ...draft, phase: 'conflict' }
-              : draft
-          )
+          if (draft.phase === 'draft' && draft.version !== next.version) {
+            if (draft.change.kind === 'append' && draft.pendingRead && !draft.operationId) {
+              const { pendingRead: _pendingRead, ...rebased } = draft
+              keep({ ...rebased, version: next.version })
+            } else {
+              keep({ ...draft, phase: 'conflict' })
+            }
+          } else if (draft.pendingRead) {
+            const { pendingRead: _pendingRead, ...settled } = draft
+            keep(settled)
+          } else {
+            keep(draft)
+          }
         }
+        waitBusyRetries = 0
       } catch (error) {
         if (!live()) return
         if (isError(error, 'unauthorized')) return deny()
@@ -409,7 +456,12 @@ export function createDailyStore() {
       }
       state.saved = false
       state.problem = null
-      keep({ version: state.page.version, phase: 'draft', change })
+      keep({
+        version: state.page.version,
+        phase: 'draft',
+        change,
+        ...(typing ? { pendingRead: true } : {})
+      })
       publish()
     }
 
@@ -501,7 +553,13 @@ export function createDailyStore() {
       },
       setVisible(show: boolean) {
         visible = show
-        if (!show || !live()) return
+        if (!show) {
+          cancelWaitRetry()
+          return
+        }
+        if (!live()) return
+        cancelWaitRetry()
+        waitBusyRetries = 0
         refreshQueued = true
         observe()
       }

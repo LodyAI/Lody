@@ -17,6 +17,7 @@ import {
   type RelationKind
 } from './organize-api'
 import { ToolPanel, toolError, type PanelProps, type ToolNotice } from './WorkspaceTools'
+import { clearAutoReadSuppression, suppressAutoRead } from './auto-read'
 import './organize.css'
 
 const labels = {
@@ -235,15 +236,25 @@ export function OrganizePanel({ client, sessionId, copy, onClose, onChange }: Pa
     setNotice(null)
     try {
       const api = organizeApi(callOrganize(client))
-      if (action === 'markRead') await api.markRead(sessionId)
-      else if (action === 'markUnread') await api.markUnread(sessionId)
-      else if (action === 'pin') await api.pin(sessionId, true)
+      if (action === 'markRead') {
+        await api.markRead(sessionId)
+        clearAutoReadSuppression(client, sessionId)
+      } else if (action === 'markUnread') {
+        suppressAutoRead(client, sessionId)
+        await api.markUnread(sessionId)
+      } else if (action === 'pin') await api.pin(sessionId, true)
       else await api.pin(sessionId, false)
       if (actionGen.current !== id) return
       setNotice({ tone: 'ok', text: t.applied })
       onChange()
       void refreshRelated()
     } catch (error) {
+      if (action === 'markUnread') {
+        const code = error instanceof Error ? error.message : ''
+        if (code === 'invalidRequest' || code === 'unsupported' || code === 'unauthorized') {
+          clearAutoReadSuppression(client, sessionId)
+        }
+      }
       if (actionGen.current !== id) return
       setNotice(describeActionError(error, action, t))
     } finally {
@@ -268,10 +279,24 @@ export function OrganizePanel({ client, sessionId, copy, onClose, onChange }: Pa
     setActionBusy('batch')
     setNotice(null)
     try {
+      if (batchChoice === 'markUnread') {
+        for (const sid of parsed.ids) suppressAutoRead(client, sid)
+      }
       const result = await organizeApi(callOrganize(client)).batch(
         parsed.ids,
         buildBatchOperation(batchChoice)
       )
+      if (batchChoice === 'markUnread') {
+        for (const row of result.results) {
+          if (!row.ok && row.error !== 'unconfirmed') {
+            clearAutoReadSuppression(client, row.sessionId)
+          }
+        }
+      } else if (batchChoice === 'markRead') {
+        for (const row of result.results) {
+          if (row.ok) clearAutoReadSuppression(client, row.sessionId)
+        }
+      }
       if (actionGen.current !== id) return
       setBatchResult(result)
       if (result.succeeded > 0) {
@@ -287,6 +312,12 @@ export function OrganizePanel({ client, sessionId, copy, onClose, onChange }: Pa
         setNotice({ tone: 'ok', text: `${t.batchSucceeded} ${result.succeeded}/${result.total}` })
       }
     } catch (error) {
+      if (batchChoice === 'markUnread') {
+        const code = error instanceof Error ? error.message : ''
+        if (code === 'invalidRequest' || code === 'unsupported' || code === 'unauthorized') {
+          for (const sid of parsed.ids) clearAutoReadSuppression(client, sid)
+        }
+      }
       if (actionGen.current !== id) return
       setNotice(toolError(error))
     } finally {

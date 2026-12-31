@@ -5,9 +5,11 @@
 //! Unsupported primitives (tags/labels, favorites/stars, pin sections) are
 //! intentionally NOT fabricated here.
 
-use super::super::{Error, Host, SessionId, list};
+use super::super::{Error, Host, SessionId, list, message};
 use super::Action;
+use chrono::DateTime;
 use lody_app_protocol::next::RowDetail;
+use lody_client::desktop_workspace::NextRoostPage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
@@ -17,9 +19,189 @@ pub(super) const MAX_ID_BYTES: usize = 128;
 pub(super) const MAX_BATCH_ITEMS: usize = 20;
 pub(super) const MAX_RELATED_ITEMS: usize = 64;
 const MAX_SAFE_INT_MS: f64 = (1u64 << 53) as f64;
+const MAX_SAFE_INT_U64: u64 = 1u64 << 53;
 
 pub(super) fn valid_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID_BYTES && id.trim() == id && !id.contains('\0')
+}
+
+/// Exact observed tail anchor matching `Page.revision` and tail `Row.{id, version}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SeenTail {
+    pub(super) revision: u32,
+    pub(super) id: String,
+    pub(super) version: u32,
+}
+
+impl SeenTail {
+    pub(super) fn is_valid(&self) -> bool {
+        !self.id.is_empty()
+            && self.id.len() <= MAX_ID_BYTES
+            && self.id.trim() == self.id
+            && !self.id.chars().any(char::is_control)
+    }
+}
+
+fn strict_nonneg_ms(val: &Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return (u <= MAX_SAFE_INT_U64).then_some(u);
+    }
+    val.as_f64()
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_SAFE_INT_MS && v.fract() == 0.0)
+        .map(|v| v as u64)
+}
+
+fn strict_positive_ms(val: &Value) -> Option<u64> {
+    strict_nonneg_ms(val).filter(|v| *v >= 1)
+}
+
+fn time_ceil_u64(obj: &Map<String, Value>, key: &str) -> Option<u64> {
+    obj.get(key).and_then(|value| {
+        value.as_u64().or_else(|| {
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v.ceil() as u64)
+        })
+    })
+}
+
+pub(super) fn is_idle_unarchived(meta: &Map<String, Value>) -> bool {
+    !lody_app::local_roost::archived(meta)
+        && non_empty_str(meta, "processingUserMsgId").is_none()
+        && matches!(
+            lody_app::local_roost::status_str(meta.get("status"))
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            None | Some("idle")
+        )
+}
+
+fn parse_tail_timestamp_ms(entry: &Value) -> Option<u64> {
+    if entry.get("role").and_then(Value::as_str) == Some("assistant")
+        && entry.get("finished").and_then(Value::as_bool) == Some(true)
+        && let Some(ended_at) = entry.get("endedAt")
+    {
+        return strict_positive_ms(ended_at);
+    }
+    let val = entry.get("timestamp")?;
+    match val {
+        Value::String(s) => DateTime::parse_from_rfc3339(s.trim())
+            .ok()
+            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+            .filter(|ms| (1..=MAX_SAFE_INT_U64).contains(ms)),
+        Value::Number(_) => strict_positive_ms(val),
+        _ => None,
+    }
+}
+
+/// Verifies that a bounded single-row tail read is complete, non-partial,
+/// non-truncated, fits in `u32` revision, and matches `seen` under the exact
+/// `message::project` rule. Returns the entry's validated positive millisecond
+/// timestamp (`endedAt` for finished assistant turns, otherwise `timestamp`)
+/// when present.
+pub(super) fn verify_seen_tail(seen: &SeenTail, raw: &NextRoostPage) -> Result<Option<u64>, Error> {
+    if raw.partial {
+        return Err(Error::Stale);
+    }
+    let rev = u32::try_from(raw.revision).map_err(|_| Error::Stale)?;
+    if rev != seen.revision {
+        return Err(Error::Stale);
+    }
+    if raw.entries.len() != 1 {
+        return Err(Error::Stale);
+    }
+    let Some(entry) = raw.entries[0].entry.as_ref() else {
+        return Err(Error::Stale);
+    };
+    let last_msg = message::project(entry)
+        .into_iter()
+        .last()
+        .ok_or(Error::Stale)?;
+    if !matches!(
+        last_msg.detail,
+        Some(RowDetail::Message {
+            truncated: false,
+            ..
+        })
+    ) {
+        return Err(Error::Stale);
+    }
+    if last_msg.id.0 != seen.id || last_msg.version.0 != seen.version {
+        return Err(Error::Stale);
+    }
+    Ok(parse_tail_timestamp_ms(entry))
+}
+
+/// Computes the manual (unconditional) `markRead` storage patch.
+pub(super) fn manual_mark_read_patch(
+    meta: &Map<String, Value>,
+    now_ms: u64,
+) -> Result<Map<String, Value>, Error> {
+    let read_at = time_ceil_u64(meta, "lastMessageAt")
+        .unwrap_or(now_ms)
+        .max(time_ceil_u64(meta, "unreadMessageAt").unwrap_or(0))
+        .max(
+            time_ceil_u64(meta, "snoozedUntil")
+                .filter(|t| *t <= now_ms)
+                .unwrap_or(0),
+        );
+    let mut patch = Map::new();
+    if time_ceil_u64(meta, "lastReadAt").is_none_or(|current| current < read_at) {
+        patch.insert("lastReadAt".to_owned(), Value::from(read_at));
+    }
+    if let Some(failed) = meta.get("lastFailedUserMsgId").and_then(Value::as_str)
+        && !failed.is_empty()
+        && Some(failed) == meta.get("lastHandledUserMsgId").and_then(Value::as_str)
+        && meta.get("isTabClosed").and_then(Value::as_bool) != Some(true)
+        && !lody_app::local_roost::archived(meta)
+        && meta.get("lastSeenFailedUserMsgId").and_then(Value::as_str) != Some(failed)
+    {
+        patch.insert("lastSeenFailedUserMsgId".to_owned(), Value::from(failed));
+    }
+    Ok(patch)
+}
+
+/// Computes the automatic `seenTail` `markRead` patch strictly from a valid
+/// `unreadMessageAt` (falling back to `lastMessageAt` only when omitted, and
+/// only when bounded by the verified Roost tail message's `timestamp`).
+/// Never uses system clock fallback, never writes on explicit `null` or malformed
+/// timestamps, and never clears `lastSeenFailedUserMsgId`.
+pub(super) fn seen_tail_read_patch(
+    meta: &Map<String, Value>,
+    tail_ts_ms: Option<u64>,
+) -> Result<Map<String, Value>, Error> {
+    if !is_idle_unarchived(meta) {
+        return Err(Error::Stale);
+    }
+    let target = match meta.get("unreadMessageAt") {
+        Some(val) => strict_positive_ms(val),
+        None => {
+            let Some(last_msg_ms) = meta.get("lastMessageAt").and_then(strict_positive_ms) else {
+                return Ok(Map::new());
+            };
+            let Some(tail_ms) = tail_ts_ms else {
+                return Err(Error::Stale);
+            };
+            if last_msg_ms > tail_ms {
+                return Err(Error::Stale);
+            }
+            Some(last_msg_ms)
+        }
+    };
+    let Some(target) = target else {
+        return Ok(Map::new());
+    };
+    let mut patch = Map::new();
+    let should_write = match meta.get("lastReadAt") {
+        None | Some(Value::Null) => true,
+        Some(val) => strict_nonneg_ms(val).is_some_and(|cur| cur < target),
+    };
+    if should_write {
+        patch.insert("lastReadAt".to_owned(), Value::from(target));
+    }
+    Ok(patch)
 }
 
 fn non_empty_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -109,7 +291,10 @@ impl BatchOp {
                 session_id,
                 archived: *archived,
             },
-            Self::MarkRead {} => Action::MarkRead { session_id },
+            Self::MarkRead {} => Action::MarkRead {
+                session_id,
+                seen_tail: None,
+            },
             Self::MarkUnread {} => Action::MarkUnread { session_id },
             Self::Pin { pinned } => Action::Pin {
                 session_id,
@@ -798,5 +983,398 @@ mod tests {
         assert_eq!(capped.items.len(), MAX_RELATED_ITEMS);
         assert_eq!(capped.items[0].session_id, "c-068");
         assert_eq!(capped.items[MAX_RELATED_ITEMS - 1].session_id, "c-005");
+    }
+
+    #[test]
+    fn seen_tail_verification_and_read_patch_guard_races_without_clearing_failures() {
+        use lody_client::desktop_workspace::NextPrimary;
+
+        let entry_val = json!({
+            "role": "assistant",
+            "id": "m-tail",
+            "userTurnId": "u-1",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "items": [{ "type": "text", "text": "hello" }]
+        });
+        let projected = message::project(&entry_val);
+        assert_eq!(projected.len(), 1);
+        let seen = SeenTail {
+            revision: 7,
+            id: projected[0].id.0.clone(),
+            version: projected[0].version.0,
+        };
+        let make_page = |revision: u64, partial: bool, entry: Option<Value>| NextRoostPage {
+            entries: vec![NextPrimary {
+                key: "k-1".into(),
+                entry,
+            }],
+            scanned: 1,
+            more: false,
+            continuation: None,
+            partial,
+            revision,
+        };
+
+        // Exact match succeeds and returns parsed RFC3339 timestamp in ms.
+        let expected_ts = DateTime::parse_from_rfc3339("2026-01-01T00:00:00.000Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        assert_eq!(
+            verify_seen_tail(&seen, &make_page(7, false, Some(entry_val.clone()))),
+            Ok(Some(expected_ts))
+        );
+        // Partial page, revision mismatch, u32 overflow, missing entry, wrong id/version all reject.
+        assert_eq!(
+            verify_seen_tail(&seen, &make_page(7, true, Some(entry_val.clone()))),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            verify_seen_tail(&seen, &make_page(8, false, Some(entry_val.clone()))),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            verify_seen_tail(
+                &seen,
+                &make_page(u64::from(u32::MAX) + 1, false, Some(entry_val.clone()))
+            ),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            verify_seen_tail(&seen, &make_page(7, false, None)),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            verify_seen_tail(
+                &SeenTail {
+                    version: seen.version.wrapping_add(1),
+                    ..seen.clone()
+                },
+                &make_page(7, false, Some(entry_val.clone()))
+            ),
+            Err(Error::Stale)
+        );
+        // Truncated message rejects.
+        let huge = json!({
+            "role": "assistant",
+            "id": "m-huge",
+            "userTurnId": "u-huge",
+            "items": [{ "type": "text", "text": "x".repeat(40_000) }]
+        });
+        let huge_msg = message::project(&huge);
+        assert!(matches!(
+            huge_msg[0].detail,
+            Some(RowDetail::Message {
+                truncated: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            verify_seen_tail(
+                &SeenTail {
+                    revision: 7,
+                    id: huge_msg[0].id.0.clone(),
+                    version: huge_msg[0].version.0,
+                },
+                &make_page(7, false, Some(huge))
+            ),
+            Err(Error::Stale)
+        );
+
+        // Non-idle or archived rejects.
+        for bad_meta in [
+            json!({ "status": { "type": "running" }, "unreadMessageAt": 200 }),
+            json!({ "processingUserMsgId": "u-run", "unreadMessageAt": 200 }),
+            json!({ "isArchived": true, "unreadMessageAt": 200 }),
+        ] {
+            assert_eq!(
+                seen_tail_read_patch(&meta_obj(bad_meta), Some(200)),
+                Err(Error::Stale)
+            );
+        }
+
+        // Valid explicit unreadMessageAt writes lastReadAt even without tail timestamp
+        // and NEVER clears lastSeenFailedUserMsgId.
+        let unread_with_fail = meta_obj(json!({
+            "lastReadAt": 100,
+            "unreadMessageAt": 200,
+            "lastFailedUserMsgId": "err-1",
+            "lastHandledUserMsgId": "err-1"
+        }));
+        assert_eq!(
+            seen_tail_read_patch(&unread_with_fail, None).expect("valid patch"),
+            meta_obj(json!({ "lastReadAt": 200 }))
+        );
+
+        // Legacy session without unreadMessageAt falls back to lastMessageAt only when
+        // bounded by the verified Roost tail message timestamp.
+        let legacy = meta_obj(json!({ "lastReadAt": 100, "lastMessageAt": 180 }));
+        assert_eq!(
+            seen_tail_read_patch(&legacy, Some(180)).expect("legacy exact"),
+            meta_obj(json!({ "lastReadAt": 180 }))
+        );
+        assert_eq!(
+            seen_tail_read_patch(&legacy, Some(200)).expect("legacy behind tail"),
+            meta_obj(json!({ "lastReadAt": 180 }))
+        );
+        // Newer Meta lastMessageAt ahead of older Roost tail or missing/invalid tail ts rejects.
+        assert_eq!(seen_tail_read_patch(&legacy, Some(179)), Err(Error::Stale));
+        assert_eq!(seen_tail_read_patch(&legacy, None), Err(Error::Stale));
+
+        // Explicit null, malformed, missing, or non-integer timestamps do NOT write (no clock fallback).
+        for unclear in [
+            json!({ "lastReadAt": 100, "unreadMessageAt": null, "lastMessageAt": 200 }),
+            json!({ "lastReadAt": 100, "unreadMessageAt": "bad", "lastMessageAt": 200 }),
+            json!({ "lastReadAt": 100, "unreadMessageAt": 200.5 }),
+            json!({ "lastReadAt": 100, "unreadMessageAt": 0 }),
+            json!({ "lastReadAt": 100 }),
+            json!({ "lastReadAt": "bad", "unreadMessageAt": 200 }),
+            json!({ "lastReadAt": 200, "unreadMessageAt": 200 }),
+        ] {
+            assert!(
+                seen_tail_read_patch(&meta_obj(unclear), Some(200))
+                    .expect("no-op")
+                    .is_empty()
+            );
+        }
+
+        // Manual compatibility keeps unconditional behavior.
+        let manual = meta_obj(json!({
+            "lastReadAt": 90,
+            "unreadMessageAt": null,
+            "lastMessageAt": 80,
+            "snoozedUntil": 120,
+            "lastFailedUserMsgId": "err-1",
+            "lastHandledUserMsgId": "err-1"
+        }));
+        assert_eq!(
+            manual_mark_read_patch(&manual, 130).expect("manual"),
+            meta_obj(json!({ "lastReadAt": 120, "lastSeenFailedUserMsgId": "err-1" }))
+        );
+    }
+
+    #[test]
+    fn seen_tail_rejects_ambiguous_pages_non_idle_statuses_and_compact_user_anchor() {
+        use lody_client::desktop_workspace::NextPrimary;
+
+        // Compact legacy turn projects [user, assistant]; only the newest (assistant) tail matches.
+        let compact = json!({
+            "id": "compact-1",
+            "userPrompt": "question",
+            "assistantBlocks": [{ "kind": "text", "text": "answer" }]
+        });
+        let projected = message::project(&compact);
+        assert_eq!(projected.len(), 2);
+        let user_seen = SeenTail {
+            revision: 9,
+            id: projected[0].id.0.clone(),
+            version: projected[0].version.0,
+        };
+        let assistant_seen = SeenTail {
+            revision: 9,
+            id: projected[1].id.0.clone(),
+            version: projected[1].version.0,
+        };
+        let single_page = NextRoostPage {
+            entries: vec![NextPrimary {
+                key: "k-1".into(),
+                entry: Some(compact.clone()),
+            }],
+            scanned: 1,
+            more: false,
+            continuation: None,
+            partial: false,
+            revision: 9,
+        };
+        assert_eq!(
+            verify_seen_tail(&user_seen, &single_page),
+            Err(Error::Stale)
+        );
+        assert_eq!(verify_seen_tail(&assistant_seen, &single_page), Ok(None));
+
+        // Wrong ID with matching version, empty page, and multi-entry page must all reject.
+        assert_eq!(
+            verify_seen_tail(
+                &SeenTail {
+                    id: "other-id".into(),
+                    ..assistant_seen.clone()
+                },
+                &single_page
+            ),
+            Err(Error::Stale)
+        );
+        let empty_page = NextRoostPage {
+            entries: Vec::new(),
+            ..single_page.clone()
+        };
+        assert_eq!(
+            verify_seen_tail(&assistant_seen, &empty_page),
+            Err(Error::Stale)
+        );
+        let multi_page = NextRoostPage {
+            entries: vec![
+                NextPrimary {
+                    key: "k-2".into(),
+                    entry: Some(compact.clone()),
+                },
+                NextPrimary {
+                    key: "k-1".into(),
+                    entry: Some(compact),
+                },
+            ],
+            ..single_page
+        };
+        assert_eq!(
+            verify_seen_tail(&assistant_seen, &multi_page),
+            Err(Error::Stale)
+        );
+
+        // All non-idle / legacy-archived statuses reject auto-read.
+        for status in [
+            "waiting_permission",
+            "requestPermission",
+            "busy",
+            "error",
+            "failed",
+            "archived",
+        ] {
+            let meta = meta_obj(json!({ "status": { "type": status }, "unreadMessageAt": 200 }));
+            assert_eq!(seen_tail_read_patch(&meta, Some(200)), Err(Error::Stale));
+        }
+
+        // Auto-read ignores snoozedUntil and never moves lastReadAt backwards.
+        let snoozed = meta_obj(json!({
+            "lastReadAt": 100,
+            "unreadMessageAt": 200,
+            "snoozedUntil": 300
+        }));
+        assert_eq!(
+            seen_tail_read_patch(&snoozed, None).expect("ignores snooze"),
+            meta_obj(json!({ "lastReadAt": 200 }))
+        );
+        let newer_read = meta_obj(json!({ "lastReadAt": 250, "unreadMessageAt": 200 }));
+        assert!(
+            seen_tail_read_patch(&newer_read, None)
+                .expect("never backwards")
+                .is_empty()
+        );
+
+        // SeenTail::is_valid bounds.
+        assert!(assistant_seen.is_valid());
+        for bad_id in [
+            "".to_owned(),
+            " m-1 ".to_owned(),
+            "m\n1".to_owned(),
+            "x".repeat(MAX_ID_BYTES + 1),
+        ] {
+            assert!(
+                !SeenTail {
+                    id: bad_id,
+                    ..assistant_seen.clone()
+                }
+                .is_valid()
+            );
+        }
+    }
+
+    #[test]
+    fn seen_tail_last_message_fallback_bounds_read_time_to_roost_tail_timestamp() {
+        use lody_client::desktop_workspace::NextPrimary;
+
+        let make_entry = |ts: Option<Value>| {
+            let mut obj = json!({
+                "role": "assistant",
+                "id": "m-tail",
+                "userTurnId": "u-1",
+                "items": [{ "type": "text", "text": "hello" }]
+            });
+            if let Some(ts) = ts {
+                obj.as_object_mut().unwrap().insert("timestamp".into(), ts);
+            }
+            obj
+        };
+        let verify_with = |ts: Option<Value>| {
+            let entry = make_entry(ts);
+            let msg = message::project(&entry).pop().unwrap();
+            let seen = SeenTail {
+                revision: 7,
+                id: msg.id.0,
+                version: msg.version.0,
+            };
+            let page = NextRoostPage {
+                entries: vec![NextPrimary {
+                    key: "k-1".into(),
+                    entry: Some(entry),
+                }],
+                scanned: 1,
+                more: false,
+                continuation: None,
+                partial: false,
+                revision: 7,
+            };
+            verify_seen_tail(&seen, &page)
+        };
+
+        // Positive RFC3339 (with offset) and positive integer milliseconds succeed.
+        let rfc_ms = DateTime::parse_from_rfc3339("2026-01-01T08:00:00.250+08:00")
+            .unwrap()
+            .timestamp_millis() as u64;
+        assert_eq!(
+            verify_with(Some(json!("2026-01-01T08:00:00.250+08:00"))),
+            Ok(Some(rfc_ms))
+        );
+        let tail_ms = verify_with(Some(json!(1_000))).expect("int ms").unwrap();
+        assert_eq!(tail_ms, 1_000);
+
+        // Old Roost tail + newer Meta lastMessageAt (Meta arrived first) must reject.
+        let meta_ahead = meta_obj(json!({ "lastReadAt": 500, "lastMessageAt": tail_ms + 1 }));
+        assert_eq!(
+            seen_tail_read_patch(&meta_ahead, Some(tail_ms)),
+            Err(Error::Stale)
+        );
+        // Normal auto-read when Meta lastMessageAt <= Roost tail timestamp succeeds.
+        let meta_ok = meta_obj(json!({ "lastReadAt": 500, "lastMessageAt": tail_ms }));
+        assert_eq!(
+            seen_tail_read_patch(&meta_ok, Some(tail_ms)).expect("normal auto-read"),
+            meta_obj(json!({ "lastReadAt": tail_ms }))
+        );
+        let meta_rfc_ok = meta_obj(json!({ "lastReadAt": rfc_ms - 10, "lastMessageAt": rfc_ms }));
+        assert_eq!(
+            seen_tail_read_patch(&meta_rfc_ok, Some(rfc_ms)).expect("rfc3339 auto-read"),
+            meta_obj(json!({ "lastReadAt": rfc_ms }))
+        );
+
+        // Missing or invalid tail timestamps never produce a timestamp and never auto-read.
+        for bad_ts in [
+            None,
+            Some(Value::Null),
+            Some(json!(0)),
+            Some(json!(-5)),
+            Some(json!(1000.5)),
+            Some(json!("not-rfc3339")),
+            Some(json!("1000")),
+            Some(json!("1970-01-01T00:00:00Z")),
+            Some(json!(MAX_SAFE_INT_U64 + 1)),
+        ] {
+            assert_eq!(verify_with(bad_ts), Ok(None));
+            assert_eq!(seen_tail_read_patch(&meta_ok, None), Err(Error::Stale));
+        }
+        let mut finished = make_entry(Some(json!(100)));
+        finished["finished"] = json!(true);
+        finished["endedAt"] = json!(200);
+        let end = parse_tail_timestamp_ms(&finished);
+        assert_eq!(end, Some(200));
+        assert_eq!(
+            seen_tail_read_patch(&meta_obj(json!({"lastMessageAt":200})), end),
+            Ok(meta_obj(json!({"lastReadAt":200})))
+        );
+        assert_eq!(
+            seen_tail_read_patch(&meta_obj(json!({"lastMessageAt":201})), end),
+            Err(Error::Stale)
+        );
+        finished["finished"] = json!(false);
+        assert_eq!(parse_tail_timestamp_ms(&finished), Some(100));
+        finished["finished"] = json!(true);
+        finished["role"] = json!("user");
+        assert_eq!(parse_tail_timestamp_ms(&finished), Some(100));
     }
 }

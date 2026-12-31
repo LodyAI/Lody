@@ -839,7 +839,7 @@ impl Watch {
     }
 }
 
-fn validate_page(page: &Page, window: &Window) -> Result<(), Error> {
+pub fn validate_page(page: &Page, window: &Window) -> Result<(), Error> {
     if page.items.len() > usize::from(window.rows) {
         return Err(Error::BudgetTooSmall);
     }
@@ -869,8 +869,14 @@ fn validate_page(page: &Page, window: &Window) -> Result<(), Error> {
 impl Snapshot {
     /// A first page or refresh must fit alongside its actual reply envelope.
     pub fn validate(&self, id: u32, window: &Window) -> Result<(), Error> {
+        self.validated_len(id, window).map(|_| ())
+    }
+
+    /// Same validation as `validate`, returning the exact encoded byte length
+    /// of `Reply { id, result: self }` for incremental patch accounting.
+    pub fn validated_len(&self, id: u32, window: &Window) -> Result<u32, Error> {
         validate_page(&self.page, window)?;
-        check_size(&Reply { id, result: self }, window.bytes)
+        encoded_len(&Reply { id, result: self }, window.bytes)
     }
 }
 

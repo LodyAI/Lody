@@ -7,6 +7,7 @@ import {
   MAX_FILE_BYTES,
   MAX_IMAGE_BYTES,
   MAX_TOTAL_ATTACHMENT_BYTES,
+  attachmentDraftGuards,
   attachmentsApi,
   bytesToBase64,
   describeFile,
@@ -33,6 +34,35 @@ function fakeFile(bytes) {
     }
   }
 }
+
+void test('attachmentDraftGuards blocks submit, resume, reselect and restore while canceling', () => {
+  const ready = { uploading: false, canceling: false, ready: true, submitted: false }
+  assert.deepEqual(attachmentDraftGuards(ready, true, false, false), {
+    canSubmit: true,
+    canResume: false,
+    canReselect: true,
+    canRestore: true
+  })
+  assert.deepEqual(attachmentDraftGuards({ ...ready, canceling: true }, true, false, false), {
+    canSubmit: false,
+    canResume: false,
+    canReselect: false,
+    canRestore: false
+  })
+  const incomplete = { uploading: false, canceling: true, ready: false, submitted: false }
+  assert.deepEqual(attachmentDraftGuards(incomplete, true, false, false), {
+    canSubmit: false,
+    canResume: false,
+    canReselect: false,
+    canRestore: false
+  })
+  assert.deepEqual(attachmentDraftGuards(null, true, false, false), {
+    canSubmit: false,
+    canResume: false,
+    canReselect: false,
+    canRestore: true
+  })
+})
 
 void test('sanitizeFileName and describeFile drop paths and keep only safe metadata', () => {
   assert.equal(sanitizeFileName('/Users/alice/secret/photo.png'), 'photo.png')

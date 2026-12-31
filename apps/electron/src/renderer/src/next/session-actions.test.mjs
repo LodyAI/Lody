@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { projectSessionEdits, sessionActions, validSessionTitle } from './session-actions.ts'
+import {
+  clearAutoReadSuppression,
+  isAutoReadSuppressed,
+  setCurrentAutoReadTail,
+  suppressAutoRead
+} from './auto-read.ts'
+import {
+  projectSessionEdits,
+  sessionActions,
+  shouldClearMarkUnreadSuppression,
+  validSessionTitle
+} from './session-actions.ts'
 
 function session(id) {
   return {
@@ -129,4 +140,57 @@ void test('acknowledgeFailure clears only the exact failedUserMsgId without affe
   req.reject(new Error('busy'))
   await run
   assert.equal(projectSessionEdits([row], edits)[0].detail.failedUserMsgId, 'err-1')
+})
+
+void test('markUnread overlays unread state, rolls back on failure, and coordinates auto-read suppression', async () => {
+  const readRow = { ...session('U'), detail: { ...session('U').detail, unread: false } }
+  const client = {}
+  setCurrentAutoReadTail(client, 'U', 'tail-1')
+  suppressAutoRead(client, 'U')
+  assert.equal(isAutoReadSuppressed(client, 'U', 'tail-1'), true)
+
+  const pending = Promise.withResolvers()
+  const confirmed = []
+  let edits = new Map()
+  const actions = sessionActions(
+    () => pending.promise,
+    (value) => {
+      edits = value
+    },
+    (id) => confirmed.push(id)
+  )
+
+  const run = actions.apply({ action: 'markUnread', sessionId: 'U' })
+  assert.equal(projectSessionEdits([readRow], edits)[0].detail.unread, true)
+
+  // Transient busy failure rolls back projection but keeps manual suppression for retry.
+  pending.reject(new Error('busy'))
+  await run
+  assert.equal(projectSessionEdits([readRow], edits)[0].detail.unread, false)
+  assert.equal(shouldClearMarkUnreadSuppression(edits.get('U')), false)
+  assert.equal(isAutoReadSuppressed(client, 'U', 'tail-1'), true)
+
+  // Definitive failures lift suppression so auto-read is not stuck forever.
+  for (const reason of ['invalidRequest', 'unsupported', 'unauthorized']) {
+    assert.equal(
+      shouldClearMarkUnreadSuppression({
+        command: { action: 'markUnread', sessionId: 'U' },
+        state: 'failed',
+        reason
+      }),
+      true
+    )
+  }
+  assert.equal(
+    shouldClearMarkUnreadSuppression({
+      command: { action: 'markRead', sessionId: 'U' },
+      state: 'failed',
+      reason: 'invalidRequest'
+    }),
+    false
+  )
+
+  clearAutoReadSuppression(client, 'U')
+  assert.equal(isAutoReadSuppressed(client, 'U', 'tail-1'), false)
+  assert.deepEqual(confirmed, [])
 })

@@ -60,6 +60,47 @@ export async function verifyNextDaily(first: Page, second: Page) {
   await expect(a.rows).toHaveCount(1)
   await expect(a.rows).toContainText('Draft from the second window', wait)
 
+  // Window A composing a Chinese draft must not auto-submit on IME Enter or
+  // lose the draft when Window B saves first; only explicit rebase lets A save.
+  const zhDraft = '中文草稿 🦊'
+  const bSaved = 'B 窗口先保存'
+  await a.rows.getByTestId('next-daily-edit').click()
+  await b.rows.getByTestId('next-daily-edit').click()
+  await a.input.focus()
+  await a.input.evaluate((el) => {
+    el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }))
+  })
+  await a.input.fill(zhDraft)
+  const enterPrevented = await a.input.evaluate((el) => {
+    const ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    return !el.dispatchEvent(ev)
+  })
+  expect(enterPrevented).toBe(false)
+  await expect(a.outline).toHaveAttribute('data-state', 'draft')
+  await expect(a.input).toHaveValue(zhDraft)
+  await b.submit(bSaved)
+  await expect(b.rows).toContainText(bSaved, wait)
+  await a.refresh()
+  await expect(a.outline).toHaveAttribute('data-state', 'conflict', wait)
+  await expect(a.rows).toContainText(bSaved)
+  await expect(a.input).toHaveValue(zhDraft)
+  await expect(a.save).toBeDisabled()
+  await a.input.evaluate((el, text) => {
+    el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: text }))
+  }, zhDraft)
+  await a.input.press('Enter')
+  await expect(a.outline).toHaveAttribute('data-state', 'conflict')
+  await expect(a.input).toHaveValue(zhDraft)
+  await expect(a.save).toBeDisabled()
+  await a.panel.getByTestId('next-daily-rebase').click()
+  await expect(a.save).toBeEnabled(wait)
+  await a.save.click()
+  await expect(a.outline).toHaveAttribute('data-state', 'saved', wait)
+  await expect(a.input).toHaveValue('')
+  await b.refresh()
+  await expect(b.rows).toHaveCount(1)
+  await expect(b.rows).toContainText(zhDraft, wait)
+
   await a.rows.getByTestId('next-daily-todo').click()
   const toggle = a.rows.getByTestId('next-daily-toggle')
   await expect(toggle).toBeEnabled(wait)

@@ -3,8 +3,9 @@
 use chrono::DateTime;
 use lody_app_protocol::next::*;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -290,6 +291,143 @@ impl Candidate {
             return None;
         }
         Some(self.message.clone())
+    }
+
+    fn facet_refs(&self) -> Option<FacetRefs<'_>> {
+        let Some(RowDetail::Session {
+            project_id,
+            status,
+            archived,
+            ..
+        }) = &self.message.detail
+        else {
+            return None;
+        };
+        let pid = match &self.full {
+            Some(labels) => labels.project_id.as_deref(),
+            None => project_id.as_deref(),
+        };
+        Some(FacetRefs {
+            archived: *archived,
+            project_id: pid,
+            status: status.as_str(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FacetRefs<'a> {
+    archived: bool,
+    project_id: Option<&'a str>,
+    status: &'a str,
+}
+
+fn status_key(status: &str) -> Cow<'_, str> {
+    if status.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(status.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(status)
+    }
+}
+
+#[derive(Default)]
+struct BucketMap {
+    active: HashMap<String, HashSet<Arc<str>>>,
+    archived: HashMap<String, HashSet<Arc<str>>>,
+}
+
+impl BucketMap {
+    fn map(&self, archived: bool) -> &HashMap<String, HashSet<Arc<str>>> {
+        if archived {
+            &self.archived
+        } else {
+            &self.active
+        }
+    }
+
+    fn map_mut(&mut self, archived: bool) -> &mut HashMap<String, HashSet<Arc<str>>> {
+        if archived {
+            &mut self.archived
+        } else {
+            &mut self.active
+        }
+    }
+
+    fn insert(&mut self, archived: bool, value: &str, id: &Arc<str>) {
+        let map = self.map_mut(archived);
+        if let Some(set) = map.get_mut(value) {
+            set.insert(Arc::clone(id));
+            return;
+        }
+        map.insert(value.to_owned(), HashSet::from([Arc::clone(id)]));
+    }
+
+    fn remove(&mut self, archived: bool, value: &str, id: &str) {
+        let map = self.map_mut(archived);
+        if let Some(set) = map.get_mut(value) {
+            set.remove(id);
+            if set.is_empty() {
+                map.remove(value);
+            }
+        }
+    }
+
+    fn get(&self, archived: bool, value: &str) -> Option<&HashSet<Arc<str>>> {
+        self.map(archived).get(value)
+    }
+}
+
+/// Secondary ID buckets keyed by exact normalized facets so narrow catalog
+/// switches avoid full-library scans without duplicating message bodies.
+/// Single-machine filtering stays in `Candidate::select` to avoid a near-N bucket.
+#[derive(Default)]
+struct FacetIndex {
+    archived: HashSet<Arc<str>>,
+    by_project: BucketMap,
+    by_status: BucketMap,
+}
+
+impl FacetIndex {
+    fn insert(&mut self, id: &str, facets: FacetRefs<'_>) {
+        let key: Arc<str> = Arc::from(id);
+        if facets.archived {
+            self.archived.insert(Arc::clone(&key));
+        }
+        if let Some(pid) = facets.project_id {
+            self.by_project.insert(facets.archived, pid, &key);
+        }
+        let status = status_key(facets.status);
+        self.by_status.insert(facets.archived, &status, &key);
+    }
+
+    fn remove(&mut self, id: &str, facets: FacetRefs<'_>) {
+        if facets.archived {
+            self.archived.remove(id);
+        }
+        if let Some(pid) = facets.project_id {
+            self.by_project.remove(facets.archived, pid, id);
+        }
+        let status = status_key(facets.status);
+        self.by_status.remove(facets.archived, &status, id);
+    }
+
+    /// Picks the smallest indexed superset for the normalized filter's exact
+    /// facets. `Some(None)` indicates a facet value with zero matching rows.
+    fn narrowest(&self, filter: &SessionFilter) -> Option<Option<&HashSet<Arc<str>>>> {
+        [
+            filter
+                .project_id
+                .as_deref()
+                .map(|id| self.by_project.get(filter.archived, id)),
+            filter
+                .status
+                .as_deref()
+                .map(|value| self.by_status.get(filter.archived, value)),
+            filter.archived.then_some(Some(&self.archived)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|bucket| bucket.map_or(0, HashSet::len))
     }
 }
 
@@ -678,6 +816,7 @@ fn compute_badge_state(row: Option<&Candidate>, kids: ChildBadgeCounts) -> Badge
 pub(super) struct Catalog {
     pub(super) through: Option<u64>,
     sessions: HashMap<String, Candidate>,
+    facets: FacetIndex,
     children: ChildIndex,
     child_badge_by_id: HashMap<String, (String, bool, bool)>,
     child_badges_by_parent: HashMap<String, ChildBadgeCounts>,
@@ -819,6 +958,25 @@ impl Catalog {
             let child_changed = self.children.update(cut, &id, next_child);
             let top_changed = self.sessions.get(&id) != next_top.as_ref();
             if top_changed {
+                let old_facets = self.sessions.get(&id).and_then(Candidate::facet_refs);
+                let new_facets = next_top.as_ref().and_then(Candidate::facet_refs);
+                let facets_changed = match (old_facets, new_facets) {
+                    (None, None) => false,
+                    (Some(old), Some(new)) => {
+                        old.archived != new.archived
+                            || old.project_id != new.project_id
+                            || !old.status.eq_ignore_ascii_case(new.status)
+                    }
+                    _ => true,
+                };
+                if facets_changed {
+                    if let Some(old) = old_facets {
+                        self.facets.remove(&id, old);
+                    }
+                    if let Some(new) = new_facets {
+                        self.facets.insert(&id, new);
+                    }
+                }
                 let kids = self
                     .child_badges_by_parent
                     .get(&id)
@@ -876,6 +1034,12 @@ impl Catalog {
         {
             self.recent.remove(i).ok_or(Error::Busy)?
         } else {
+            enum Pool<'a> {
+                Empty,
+                Recent(&'a HashMap<String, Arc<OrderedEntry>>),
+                Facet(&'a HashSet<Arc<str>>),
+                All,
+            }
             let mut rows = Ordered::new(sort, group);
             let mut consider = |id: &str, candidate: &Candidate| {
                 examined += 1;
@@ -883,7 +1047,9 @@ impl Catalog {
                     rows.update(id, Some(message));
                 }
             };
-            let narrower = self
+            let mut pool = Pool::All;
+            let mut best_len = self.sessions.len();
+            if let Some(prior) = self
                 .recent
                 .iter()
                 .filter(|v| {
@@ -894,16 +1060,42 @@ impl Catalog {
                         && (other.status.is_none() || other.status == filter.status)
                         && filter.search.contains(&other.search)
                 })
-                .min_by_key(|v| v.rows.len());
-            if let Some(prior) = narrower {
-                for id in prior.rows.by_id.keys() {
-                    if let Some(candidate) = self.sessions.get(id) {
-                        consider(id, candidate);
+                .min_by_key(|v| v.rows.len())
+                .filter(|v| v.rows.len() < best_len)
+            {
+                best_len = prior.rows.len();
+                pool = Pool::Recent(&prior.rows.by_id);
+            }
+            if let Some(facet) = self
+                .facets
+                .narrowest(&filter)
+                .filter(|bucket| bucket.map_or(0, HashSet::len) < best_len)
+            {
+                pool = match facet {
+                    Some(set) => Pool::Facet(set),
+                    None => Pool::Empty,
+                };
+            }
+            match pool {
+                Pool::Empty => {}
+                Pool::Recent(by_id) => {
+                    for id in by_id.keys() {
+                        if let Some(candidate) = self.sessions.get(id) {
+                            consider(id, candidate);
+                        }
                     }
                 }
-            } else {
-                for (id, candidate) in &self.sessions {
-                    consider(id, candidate);
+                Pool::Facet(ids) => {
+                    for id in ids {
+                        if let Some(candidate) = self.sessions.get(id.as_ref()) {
+                            consider(id.as_ref(), candidate);
+                        }
+                    }
+                }
+                Pool::All => {
+                    for (id, candidate) in &self.sessions {
+                        consider(id, candidate);
+                    }
                 }
             }
             View {
@@ -1515,13 +1707,13 @@ mod tests {
         assert_eq!(q(&mut catalog, &tail_f)?.0, 1);
         assert_eq!(q(&mut catalog, &proj_f)?.0, 1);
 
-        // Tightening several filters reuses the smallest covered set.
+        // Tightening several filters hits the smallest facet bucket (0 running rows).
         let scoped = SessionFilter {
             project_id: Some(" proj-a ".into()),
             status: Some(" RUNNING ".into()),
             ..alpha_f.clone()
         };
-        assert_eq!(q(&mut catalog, &scoped)?, (4, 2, vec![]));
+        assert_eq!(q(&mut catalog, &scoped)?, (4, 0, vec![]));
         let canonical = SessionFilter {
             project_id: Some("proj-a".into()),
             status: Some("running".into()),
@@ -1928,6 +2120,394 @@ mod tests {
         let first_page = view.rows.page(None, true, 2)?;
         assert_eq!(first_page[0].0.id.0, "s-59");
         assert_eq!(first_page[1].0.id.0, "s-58");
+        Ok(())
+    }
+
+    #[test]
+    fn facet_index_bounds_narrow_scans_and_tracks_cross_page_mutations() -> Result<(), Error> {
+        use std::collections::BTreeMap;
+
+        let make = |title: &str,
+                    pid: Option<&str>,
+                    status: &str,
+                    machine: &str,
+                    upd: i64,
+                    is_archived: bool| {
+            let mut m = session_meta(title, pid, status, upd, 1_000, is_archived);
+            m.insert("machineId".into(), json!(machine));
+            m
+        };
+        let check = |catalog: &mut Catalog,
+                     metas: &BTreeMap<String, Map<String, Value>>,
+                     filter: SessionFilter,
+                     max_examined: usize|
+         -> Result<usize, Error> {
+            let mut expected_filter = filter.clone();
+            normalize(&mut expected_filter);
+            let mut expected: Vec<_> = metas
+                .iter()
+                .filter_map(|(id, m)| row(id, m, &expected_filter))
+                .collect();
+            expected.sort_by(|a, b| order(a, b, SessionSort::Updated, SessionGroup::None));
+            let (view, examined) =
+                catalog.select(filter, SessionSort::Updated, SessionGroup::None)?;
+            assert!(
+                examined <= max_examined,
+                "examined {examined} exceeded bound {max_examined}"
+            );
+            assert_eq!(walk_pages(&view.rows, &expected, true)?, expected);
+            if !expected.is_empty() {
+                assert_eq!(walk_pages(&view.rows, &expected, false)?, expected);
+            }
+            Ok(examined)
+        };
+
+        let mut catalog = Catalog::default();
+        let mut metas = BTreeMap::new();
+        let mut seed = Vec::new();
+        for i in 0..600_u32 {
+            let id = format!("s-{i:04}");
+            let pid = format!("proj-{:02}", i % 30);
+            let status = if i == 17 || i == 317 {
+                "waiting_permission"
+            } else if i % 10 == 0 {
+                "running"
+            } else {
+                "idle"
+            };
+            let machine = if i == 5 || i == 305 { "m-edge" } else { "m-1" };
+            let is_archived = i >= 596;
+            let meta = make(
+                &format!("Session {i:04}"),
+                Some(&pid),
+                status,
+                machine,
+                10_000 + i64::from(i),
+                is_archived,
+            );
+            seed.push((id.clone(), ProjectedRow::from_meta(&id, &meta)));
+            metas.insert(id, meta);
+        }
+        // Custom mixed-case status and over-length clipped project/machine IDs.
+        let long_pid = "p".repeat(MAX_PROJECT_BYTES + 12);
+        let long_mid = "m".repeat(MAX_ID_BYTES + 12);
+        let custom = make(
+            "Clipped custom",
+            Some(&long_pid),
+            "Custom_Phase",
+            &long_mid,
+            20_000,
+            false,
+        );
+        seed.push(("s-clip".into(), ProjectedRow::from_meta("s-clip", &custom)));
+        metas.insert("s-clip".into(), custom);
+        catalog.advance_with_children(1, seed);
+
+        // Single-facet narrow queries stay tightly bounded instead of scanning 601 rows.
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    project_id: Some(" proj-03 ".into()),
+                    ..empty_filter()
+                },
+                20,
+            )?,
+            20
+        );
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    status: Some(" WAITING_PERMISSION ".into()),
+                    ..empty_filter()
+                },
+                2,
+            )?,
+            2
+        );
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    status: Some("custom_phase".into()),
+                    ..empty_filter()
+                },
+                1,
+            )?,
+            1
+        );
+        // Machine filtering keeps exact semantics without a near-N `by_machine` bucket;
+        // do not couple this assertion to whether the default active view is still in `recent`.
+        let _ = check(
+            &mut catalog,
+            &metas,
+            SessionFilter {
+                machine_id: Some("m-edge".into()),
+                ..empty_filter()
+            },
+            601,
+        )?;
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    archived: true,
+                    ..empty_filter()
+                },
+                4,
+            )?,
+            4
+        );
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    project_id: Some(long_pid.clone()),
+                    machine_id: Some(long_mid),
+                    ..empty_filter()
+                },
+                1,
+            )?,
+            1
+        );
+        // Combined project + status picks the smaller status bucket (2 < 20).
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    project_id: Some("proj-17".into()),
+                    status: Some("waiting_permission".into()),
+                    ..empty_filter()
+                },
+                2,
+            )?,
+            2
+        );
+        // Unknown project proves empty in O(1).
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    project_id: Some("proj-missing".into()),
+                    ..empty_filter()
+                },
+                0,
+            )?,
+            0
+        );
+        // A narrower recent search view (1 row) beats a wider project bucket (20 rows).
+        // Pure search depends on whether the default view was evicted, so cap only the upper bound.
+        let _ = check(
+            &mut catalog,
+            &metas,
+            SessionFilter {
+                search: "session 0003".into(),
+                ..empty_filter()
+            },
+            601,
+        )?;
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    search: "session 0003".into(),
+                    project_id: Some("proj-03".into()),
+                    ..empty_filter()
+                },
+                1,
+            )?,
+            1
+        );
+
+        // Keep `proj-03` hot in `recent` right before mutations to verify live updates.
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    project_id: Some("proj-03".into()),
+                    ..empty_filter()
+                },
+                20,
+            )?,
+            20
+        );
+
+        // Cross-page mutations: move project, change status, archive, demote to child, delete.
+        let mut moved = make(
+            "Moved",
+            Some("proj-new"),
+            "waiting_permission",
+            "m-2",
+            30_000,
+            false,
+        );
+        let mut archived_now = make("Archived now", Some("proj-03"), "idle", "m-1", 30_001, true);
+        let mut child_now = make(
+            "Became child",
+            Some("proj-03"),
+            "idle",
+            "m-1",
+            30_002,
+            false,
+        );
+        child_now.insert("parentSessionId".into(), json!("s-0001"));
+        let added = make("Added", Some("proj-new"), "idle", "m-2", 30_003, false);
+        let added_page2 = make("Added p2", Some("proj-new"), "idle", "m-2", 500, false);
+
+        moved.insert("revision".into(), json!(2));
+        archived_now.insert("revision".into(), json!(2));
+        child_now.insert("revision".into(), json!(2));
+
+        catalog.advance_with_children(
+            2,
+            vec![
+                ("s-0003".into(), ProjectedRow::from_meta("s-0003", &moved)),
+                (
+                    "s-0033".into(),
+                    ProjectedRow::from_meta("s-0033", &archived_now),
+                ),
+                (
+                    "s-0063".into(),
+                    ProjectedRow::from_meta("s-0063", &child_now),
+                ),
+                ("s-0093".into(), None),
+                ("s-clip".into(), None),
+                ("s-new-1".into(), ProjectedRow::from_meta("s-new-1", &added)),
+                (
+                    "s-new-2".into(),
+                    ProjectedRow::from_meta("s-new-2", &added_page2),
+                ),
+            ],
+        );
+        metas.insert("s-0003".into(), moved);
+        metas.insert("s-0033".into(), archived_now);
+        metas.remove("s-0063");
+        metas.remove("s-0093");
+        metas.remove("s-clip");
+        metas.insert("s-new-1".into(), added);
+        metas.insert("s-new-2".into(), added_page2);
+
+        // Old cached view already updated incrementally (0 examined) and matches full scan.
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    project_id: Some("proj-03".into()),
+                    ..empty_filter()
+                },
+                0,
+            )?,
+            0
+        );
+        // Evict `recent` so facet buckets themselves are re-queried after mutations.
+        for i in 0..8 {
+            let _ = catalog.select(
+                SessionFilter {
+                    search: format!("evict-{i}"),
+                    ..empty_filter()
+                },
+                SessionSort::Updated,
+                SessionGroup::None,
+            )?;
+        }
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    project_id: Some("proj-03".into()),
+                    ..empty_filter()
+                },
+                16,
+            )?,
+            16
+        );
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    project_id: Some("proj-new".into()),
+                    ..empty_filter()
+                },
+                3,
+            )?,
+            3
+        );
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    project_id: Some("proj-03".into()),
+                    archived: true,
+                    ..empty_filter()
+                },
+                1,
+            )?,
+            1
+        );
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    status: Some("custom_phase".into()),
+                    ..empty_filter()
+                },
+                0,
+            )?,
+            0
+        );
+        // Same session ID shares a single `Arc<str>` allocation across buckets.
+        let arch_id = catalog.facets.archived.get("s-0033").expect("archived id");
+        let proj_id = catalog
+            .facets
+            .by_project
+            .get(true, "proj-03")
+            .and_then(|set| set.get("s-0033"))
+            .expect("project id");
+        let status_id = catalog
+            .facets
+            .by_status
+            .get(true, "archived")
+            .and_then(|set| set.get("s-0033"))
+            .expect("status id");
+        assert!(Arc::ptr_eq(arch_id, proj_id));
+        assert!(Arc::ptr_eq(arch_id, status_id));
+
+        assert_eq!(
+            check(
+                &mut catalog,
+                &metas,
+                SessionFilter {
+                    project_id: Some(long_pid),
+                    ..empty_filter()
+                },
+                0,
+            )?,
+            0
+        );
+        // Deleted/moved buckets are fully evicted.
+        assert!(!catalog.facets.by_status.active.contains_key("custom_phase"));
+        assert!(
+            !catalog
+                .facets
+                .by_project
+                .active
+                .contains_key(&"p".repeat(MAX_PROJECT_BYTES + 12))
+        );
         Ok(())
     }
 }

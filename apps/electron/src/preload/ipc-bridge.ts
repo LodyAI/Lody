@@ -69,8 +69,26 @@ function projectNextCloudLoginState(
 
 const pendingDeepLinks: unknown[] = []
 const deepLinkHandlers = new Set<(payload: unknown) => void>()
+const visibilityHandlers = new Set<(payload: unknown) => void>()
+let latestVisibility: { revision: number; visible: boolean } | undefined
 
-if (!next) {
+if (next) {
+  // Subscribe before dom-ready. A late component gets the latest snapshot
+  // synchronously, even when a show/hide arrived before the initial state.
+  ipcRenderer.on(IPC_PUSH_CHANNELS.appWindowVisible, (_event, payload: unknown) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return
+    const { revision, visible } = payload as Record<string, unknown>
+    if (
+      typeof revision !== 'number' ||
+      !Number.isSafeInteger(revision) ||
+      revision <= (latestVisibility?.revision ?? 0) ||
+      typeof visible !== 'boolean'
+    )
+      return
+    latestVisibility = { revision, visible }
+    for (const handler of visibilityHandlers) handler({ ...latestVisibility })
+  })
+} else {
   ipcRenderer.on(IPC_PUSH_CHANNELS.appDeepLink, (_event, url: unknown) => {
     if (deepLinkHandlers.size === 0) {
       pendingDeepLinks.push(url)
@@ -112,6 +130,13 @@ export const ipcBridge = {
   },
   on: (channel: string, listener: (payload: unknown) => void) => {
     if (next) {
+      if (channel === IPC_PUSH_CHANNELS.appWindowVisible) {
+        visibilityHandlers.add(listener)
+        if (latestVisibility) listener({ ...latestVisibility })
+        return () => {
+          visibilityHandlers.delete(listener)
+        }
+      }
       if (!nextCloud || channel !== IPC_PUSH_CHANNELS.authLoginState) {
         throw new Error(`Blocked IPC on: ${channel}`)
       }
@@ -122,7 +147,7 @@ export const ipcBridge = {
       ipcRenderer.on(channel, handler)
       return () => ipcRenderer.removeListener(channel, handler)
     }
-    if (!isIpcPushChannel(channel)) {
+    if (channel === IPC_PUSH_CHANNELS.appWindowVisible || !isIpcPushChannel(channel)) {
       throw new Error(`Blocked IPC on: ${channel}`)
     }
     if (channel === IPC_PUSH_CHANNELS.appDeepLink) {

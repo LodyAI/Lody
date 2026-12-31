@@ -33,7 +33,7 @@ import { attachmentsApi, type AttachmentDescriptor } from './attachment-api'
 import { sanitizeQuotesForWire, type Quote } from './quotes'
 import type { ConnectionState, ConnectionStatus } from './connection-status'
 import { fetchDiagnosticsSummary } from './diagnostics-api'
-import { applyPageAppend, type PageAppend } from './append-page'
+import { applyPageAppend, hasStableWatchProgress, type PageAppend } from './append-page'
 
 export type BadgeRowDetail = {
   kind: 'badge'
@@ -72,7 +72,12 @@ export type Page = {
 }
 type Position = 'tail' | { anchor: string } | { before: string } | { after: string }
 type Call = { id: number }
-type View = { page: (page: Page) => void; error: (error: Error) => void; last?: Page }
+type View = {
+  page: (page: Page) => void
+  error: (error: Error) => void
+  progressed?: () => void
+  last?: Page
+}
 type Notice = { params?: { watchId?: number } }
 type Incoming = {
   scopeId: number
@@ -430,21 +435,37 @@ export async function connect(
         return
       }
       if (id === undefined || !view || closed || views.get(id) !== view) return
-      if (applied.refresh) await publish(id, applied.refresh)
-      if (closed || views.get(id) !== view) return
+      const prevRevision = view.last?.revision
+      let refreshed = false
+      let deliveredDelta = false
+      if (applied.refresh) {
+        await publish(id, applied.refresh)
+        if (closed || views.get(id) !== view) return
+        refreshed = true
+      }
       if (applied.page !== undefined && applied.append !== undefined) {
         throw new Error('gap')
       }
       if (applied.page !== undefined) {
         view.last = applied.page
         view.page(applied.page)
+        deliveredDelta = true
       } else if (applied.append !== undefined) {
         const next = applyPageAppend(view.last, applied.append)
         view.last = next
         view.page(next)
+        deliveredDelta = true
       }
       if (closed || views.get(id) !== view) return
-      if (applied.ack) await call('nextAck', applied.ack)
+      let confirmed = refreshed && !deliveredDelta
+      if (applied.ack) {
+        await call('nextAck', applied.ack)
+        if (closed || views.get(id) !== view) return
+        confirmed = true
+      }
+      if (hasStableWatchProgress(prevRevision, view.last?.revision, confirmed)) {
+        view.progressed?.()
+      }
     } catch (error) {
       if (closed) return
       if (error instanceof BridgePortClosedError) {
@@ -660,7 +681,10 @@ export async function connect(
           page: (value) => {
             if (!stopped) page(value)
           },
-          error: failed
+          error: failed,
+          progressed: () => {
+            if (!stopped && !closed && !ended) retries = 0
+          }
         })
         void publish(id, request, () => stopped).then(() => {
           if (stopped || closed || ended) close(id)

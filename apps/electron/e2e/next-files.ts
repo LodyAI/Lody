@@ -267,7 +267,65 @@ export async function verifyNextFileMention(page: Page, repoDir: string): Promis
     await expect(input).toHaveValue(`Before @${firstRel} after`)
     expect(await messages.count()).toBe(messageCountBefore)
 
-    // 9. Clearing the draft closes any menu cleanly.
+    // 9. Query switch while candidates are displayed clears stale rows before new search settles.
+    const loadingHint = menu.getByTestId('next-file-suggest-loading')
+    await input.fill(`Check @${AT_FIXTURE_DIR}/at-00`)
+    await expect(menu).toBeVisible({ timeout: 10000 })
+    await expect(items.first()).toContainText(firstRel)
+
+    const switchedDraft = `Check @${AT_FIXTURE_DIR}/no-such-file-switch`
+    await input.fill(switchedDraft)
+    await expect(items).toHaveCount(0)
+    await expect(loadingHint).toBeVisible()
+    // Dispatch Tab keydown without blurring so the in-flight query settles into
+    // empty state; ConversationPane only prevents default Tab when items exist,
+    // so a real press('Tab') while loading triggers onBlur and cancels search.
+    await input.evaluate((el) => {
+      el.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+      )
+    })
+    await expect(input).toHaveValue(switchedDraft)
+    expect(await messages.count()).toBe(messageCountBefore)
+    await expect(menu.getByTestId('next-file-suggest-empty')).toBeVisible({ timeout: 10000 })
+    await expect(items).toHaveCount(0)
+    await input.press('Tab')
+    await expect(input).toHaveValue(switchedDraft)
+    expect(await messages.count()).toBe(messageCountBefore)
+
+    // 10. Deterministic IME composition and immediate confirm Enter never insert stale paths or send.
+    const imeDraft = `Check @${AT_FIXTURE_DIR}/at-00`
+    await input.fill(imeDraft)
+    await expect(menu).toBeVisible({ timeout: 10000 })
+    await expect(items.first()).toContainText(firstRel)
+    const imeResults = await input.evaluate((el) => {
+      el.focus()
+      el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '文' }))
+      const composingEnter = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        bubbles: true,
+        cancelable: true,
+        isComposing: true
+      })
+      el.dispatchEvent(composingEnter)
+      el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '文' }))
+      const trailingEnter = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        bubbles: true,
+        cancelable: true
+      })
+      el.dispatchEvent(trailingEnter)
+      return {
+        composingPrevented: composingEnter.defaultPrevented,
+        trailingPrevented: trailingEnter.defaultPrevented
+      }
+    })
+    expect(imeResults.composingPrevented).toBe(false)
+    expect(imeResults.trailingPrevented).toBe(false)
+    await expect(input).toHaveValue(imeDraft)
+    expect(await messages.count()).toBe(messageCountBefore)
+
+    // 11. Clearing the draft closes any menu cleanly.
     await input.fill('')
     await expect(menu).toBeHidden({ timeout: 5000 })
   } finally {
