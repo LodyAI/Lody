@@ -210,6 +210,22 @@ export const METHOD_MACHINE_RESOLVE_CONFLICTS = 'machine/resolveConflicts' as co
 export const METHOD_LEDGER_AUDIT = 'ledger/audit' as const;
 export const METHOD_LEDGER_COMPARE = 'ledger/compare' as const;
 
+export const METHOD_SESSION_RETRY_SYNC = 'session/retrySync' as const;
+export const METHOD_SESSION_EDIT_AND_RESEND = 'session/editAndResend' as const;
+export const METHOD_SESSION_FORK = 'session/fork' as const;
+export const METHOD_SESSION_GOAL = 'session/goal' as const;
+export const METHOD_PROPOSAL_DECIDE = 'proposal/decide' as const;
+export const METHOD_SESSION_MARK_READ = 'session/markRead' as const;
+export const METHOD_SESSION_MARK_UNREAD = 'session/markUnread' as const;
+export const METHOD_SESSION_ACKNOWLEDGE_FAILURE = 'session/acknowledgeFailure' as const;
+export const METHOD_SESSION_SUGGEST_TITLE = 'session/suggestTitle' as const;
+export const METHOD_SESSION_SET_TAB_CLOSED = 'session/setTabClosed' as const;
+export const METHOD_SESSION_SET_COLLABORATION_STOPPED = 'session/setCollaborationStopped' as const;
+export const METHOD_SESSION_SET_PARENT = 'session/setParent' as const;
+export const METHOD_SESSION_SET_STATUS = 'session/setStatus' as const;
+export const METHOD_SESSION_UNDO_STATUS = 'session/undoStatus' as const;
+export const METHOD_SESSION_TERMINATE = 'session/terminate' as const;
+
 export const CANONICAL_UI_REQUEST_METHODS: ReadonlySet<string> = new Set<string>([
   METHOD_WORKSPACE_ATTACH,
   METHOD_WORKSPACE_DETACH,
@@ -271,6 +287,21 @@ export const CANONICAL_UI_REQUEST_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_MACHINE_RESOLVE_CONFLICTS,
   METHOD_LEDGER_AUDIT,
   METHOD_LEDGER_COMPARE,
+  METHOD_SESSION_RETRY_SYNC,
+  METHOD_SESSION_EDIT_AND_RESEND,
+  METHOD_SESSION_FORK,
+  METHOD_SESSION_GOAL,
+  METHOD_PROPOSAL_DECIDE,
+  METHOD_SESSION_MARK_READ,
+  METHOD_SESSION_MARK_UNREAD,
+  METHOD_SESSION_ACKNOWLEDGE_FAILURE,
+  METHOD_SESSION_SUGGEST_TITLE,
+  METHOD_SESSION_SET_TAB_CLOSED,
+  METHOD_SESSION_SET_COLLABORATION_STOPPED,
+  METHOD_SESSION_SET_PARENT,
+  METHOD_SESSION_SET_STATUS,
+  METHOD_SESSION_UNDO_STATUS,
+  METHOD_SESSION_TERMINATE,
 ]);
 
 export const CANONICAL_UI_CLIENT_NOTIFICATIONS: ReadonlySet<string> = new Set<string>([
@@ -292,6 +323,7 @@ export const CANONICAL_UI_CONTROL_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_AUTOMATION_CANCEL,
   METHOD_AUTH_CANCEL,
   METHOD_AUTH_SIGN_OUT,
+  METHOD_SESSION_TERMINATE,
   METHOD_VIEW_ACK,
 ]);
 

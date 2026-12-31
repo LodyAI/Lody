@@ -34,6 +34,10 @@ pub(crate) mod workspace_commands;
 pub(crate) mod cloud_commands;
 
 #[cfg(feature = "desktop-next")]
+#[path = "router_helpers_session.rs"]
+pub(crate) mod session_commands;
+
+#[cfg(feature = "desktop-next")]
 pub(crate) type CanonicalNextSink = Arc<dyn Fn(Notice) + Send + Sync>;
 
 #[cfg(feature = "desktop-next")]

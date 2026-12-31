@@ -60,6 +60,7 @@ import {
   METHOD_PROJECT_ENABLE,
   METHOD_PROJECT_REMOVE,
   METHOD_PROJECT_STOP,
+  METHOD_PROPOSAL_DECIDE,
   METHOD_PROVIDER_AUTHENTICATE,
   METHOD_PROVIDER_INSTALL,
   METHOD_PROVIDER_PROBE,
@@ -70,14 +71,28 @@ import {
   METHOD_SCHEDULE_RUN,
   METHOD_SCHEDULE_SAVE,
   METHOD_SCOPE_INVALIDATED,
+  METHOD_SESSION_ACKNOWLEDGE_FAILURE,
   METHOD_SESSION_BATCH,
   METHOD_SESSION_CREATE,
   METHOD_SESSION_CREATE_TAB,
   METHOD_SESSION_DELETE,
+  METHOD_SESSION_EDIT_AND_RESEND,
+  METHOD_SESSION_FORK,
+  METHOD_SESSION_GOAL,
+  METHOD_SESSION_MARK_READ,
+  METHOD_SESSION_MARK_UNREAD,
   METHOD_SESSION_NEW_CHILD,
   METHOD_SESSION_RENAME,
+  METHOD_SESSION_RETRY_SYNC,
   METHOD_SESSION_SET_ARCHIVED,
+  METHOD_SESSION_SET_COLLABORATION_STOPPED,
+  METHOD_SESSION_SET_PARENT,
   METHOD_SESSION_SET_PINNED,
+  METHOD_SESSION_SET_STATUS,
+  METHOD_SESSION_SET_TAB_CLOSED,
+  METHOD_SESSION_SUGGEST_TITLE,
+  METHOD_SESSION_TERMINATE,
+  METHOD_SESSION_UNDO_STATUS,
   METHOD_SETTINGS_CHANGE,
   METHOD_TURN_STOP,
   METHOD_UI_MINT_TOKEN,
@@ -3586,6 +3601,7 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
     'project/enable',
     'project/remove',
     'project/stop',
+    'proposal/decide',
     'provider/authenticate',
     'provider/install',
     'provider/probe',
@@ -3595,14 +3611,28 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
     'queue/withdraw',
     'schedule/run',
     'schedule/save',
+    'session/acknowledgeFailure',
     'session/batch',
     'session/create',
     'session/createTab',
     'session/delete',
+    'session/editAndResend',
+    'session/fork',
+    'session/goal',
+    'session/markRead',
+    'session/markUnread',
     'session/newChild',
     'session/rename',
+    'session/retrySync',
     'session/setArchived',
+    'session/setCollaborationStopped',
+    'session/setParent',
     'session/setPinned',
+    'session/setStatus',
+    'session/setTabClosed',
+    'session/suggestTitle',
+    'session/terminate',
+    'session/undoStatus',
     'settings/change',
     'turn/stop',
     'view/read',
@@ -3626,6 +3656,7 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
     'automation/cancel',
     'call/cancel',
     'input/abandon',
+    'session/terminate',
     'turn/stop',
     'view/ack',
     'watch/close',
@@ -4721,4 +4752,64 @@ void test('Phase 4.1: all 12 Spec §3.2 cloud & E2EE canonical methods enforce a
     false
   )
   assert.equal(authorizeUiClientRpc(METHOD_PAIRING_START, null, wsScope, true, true).ok, false)
+})
+
+void test('Phase 3G: all 15 Spec §3.3 session & proposal canonical methods enforce workspace scope and P0 control lane', () => {
+  const wsScope = {
+    accountId: 'acct-1',
+    workspaceIds: ['ws-a'],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+  const all15 = [
+    METHOD_SESSION_RETRY_SYNC,
+    METHOD_SESSION_EDIT_AND_RESEND,
+    METHOD_SESSION_FORK,
+    METHOD_SESSION_GOAL,
+    METHOD_PROPOSAL_DECIDE,
+    METHOD_SESSION_MARK_READ,
+    METHOD_SESSION_MARK_UNREAD,
+    METHOD_SESSION_ACKNOWLEDGE_FAILURE,
+    METHOD_SESSION_SUGGEST_TITLE,
+    METHOD_SESSION_SET_TAB_CLOSED,
+    METHOD_SESSION_SET_COLLABORATION_STOPPED,
+    METHOD_SESSION_SET_PARENT,
+    METHOD_SESSION_SET_STATUS,
+    METHOD_SESSION_UNDO_STATUS,
+    METHOD_SESSION_TERMINATE
+  ]
+
+  for (const method of all15) {
+    assert.equal(CANONICAL_UI_REQUEST_METHODS.has(method), true, method)
+    assert.equal(
+      CANONICAL_UI_CONTROL_METHODS.has(method),
+      method === METHOD_SESSION_TERMINATE,
+      `${method} control lane classification`
+    )
+    assert.deepEqual(
+      authorizeUiClientRpc(method, { workspaceId: 'ws-a' }, wsScope, true, true),
+      { ok: true, workspaceId: 'ws-a' },
+      `${method} authorized workspace`
+    )
+    assert.equal(
+      authorizeUiClientRpc(method, { workspaceId: 'ws-foreign' }, wsScope, true, true).ok,
+      false,
+      `${method} foreign workspace rejected`
+    )
+    assert.equal(
+      authorizeUiClientRpc(method, {}, wsScope, true, true).ok,
+      false,
+      `${method} missing workspaceId rejected`
+    )
+    assert.equal(
+      authorizeUiClientRpc(method, { workspaceId: '   ' }, wsScope, true, true).ok,
+      false,
+      `${method} blank workspaceId rejected`
+    )
+    assert.equal(
+      authorizeUiClientRpc(method, null, wsScope, true, true).ok,
+      false,
+      `${method} non-object params rejected`
+    )
+  }
 })

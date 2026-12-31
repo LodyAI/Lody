@@ -751,6 +751,25 @@ impl Host {
         source::validate_history_backend(&self.view_session_header(sid)?.1, backend)?;
         Ok(summarize_session_facts(sid, &entries, newest_first, Sync::Local, if limited { Coverage::Limited } else { Coverage::Complete }, limited.then(|| "bounded_scan".to_owned())))
     }
+
+    pub(crate) async fn dispatch_session_domain(
+        self: &Arc<Self>,
+        domain: crate::router_helpers::session_commands::SessionDomain,
+        payload: Value,
+    ) -> Result<Value, Error> {
+        use crate::router_helpers::session_commands::SessionDomain;
+        match domain {
+            SessionDomain::CheckSession => {
+                let sid: SessionId = serde_json::from_value(payload.get("sessionId").cloned().ok_or(Error::InvalidRequest)?).map_err(|_| Error::InvalidRequest)?;
+                self.session(&sid).map(|_| Value::Null)
+            }
+            SessionDomain::Rewrite => Box::pin(self.rewrite(payload)).await,
+            SessionDomain::Branch => Box::pin(self.branch(payload)).await,
+            SessionDomain::Goals => self.goals(payload).await,
+            SessionDomain::Proposals => Box::pin(self.proposals(payload)).await,
+            SessionDomain::Manage => self.manage(payload).await,
+        }
+    }
 }
 
 impl Authority for Host {

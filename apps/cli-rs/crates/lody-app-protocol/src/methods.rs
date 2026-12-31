@@ -125,6 +125,23 @@ pub const METHOD_MACHINE_RESOLVE_CONFLICTS: &str = "machine/resolveConflicts";
 pub const METHOD_LEDGER_AUDIT: &str = "ledger/audit";
 pub const METHOD_LEDGER_COMPARE: &str = "ledger/compare";
 
+/// Canonical Phase 3G session and proposal commands (`specs/rust-app-server-protocol.md` §3.3).
+pub const METHOD_SESSION_RETRY_SYNC: &str = "session/retrySync";
+pub const METHOD_SESSION_EDIT_AND_RESEND: &str = "session/editAndResend";
+pub const METHOD_SESSION_FORK: &str = "session/fork";
+pub const METHOD_SESSION_GOAL: &str = "session/goal";
+pub const METHOD_PROPOSAL_DECIDE: &str = "proposal/decide";
+pub const METHOD_SESSION_MARK_READ: &str = "session/markRead";
+pub const METHOD_SESSION_MARK_UNREAD: &str = "session/markUnread";
+pub const METHOD_SESSION_ACKNOWLEDGE_FAILURE: &str = "session/acknowledgeFailure";
+pub const METHOD_SESSION_SUGGEST_TITLE: &str = "session/suggestTitle";
+pub const METHOD_SESSION_SET_TAB_CLOSED: &str = "session/setTabClosed";
+pub const METHOD_SESSION_SET_COLLABORATION_STOPPED: &str = "session/setCollaborationStopped";
+pub const METHOD_SESSION_SET_PARENT: &str = "session/setParent";
+pub const METHOD_SESSION_SET_STATUS: &str = "session/setStatus";
+pub const METHOD_SESSION_UNDO_STATUS: &str = "session/undoStatus";
+pub const METHOD_SESSION_TERMINATE: &str = "session/terminate";
+
 /// Returns `true` when `method` is one of the canonical `UiClient` wire methods.
 pub fn is_canonical_ui_method(method: &str) -> bool {
     matches!(
@@ -192,6 +209,21 @@ pub fn is_canonical_ui_method(method: &str) -> bool {
             | METHOD_MACHINE_RESOLVE_CONFLICTS
             | METHOD_LEDGER_AUDIT
             | METHOD_LEDGER_COMPARE
+            | METHOD_SESSION_RETRY_SYNC
+            | METHOD_SESSION_EDIT_AND_RESEND
+            | METHOD_SESSION_FORK
+            | METHOD_SESSION_GOAL
+            | METHOD_PROPOSAL_DECIDE
+            | METHOD_SESSION_MARK_READ
+            | METHOD_SESSION_MARK_UNREAD
+            | METHOD_SESSION_ACKNOWLEDGE_FAILURE
+            | METHOD_SESSION_SUGGEST_TITLE
+            | METHOD_SESSION_SET_TAB_CLOSED
+            | METHOD_SESSION_SET_COLLABORATION_STOPPED
+            | METHOD_SESSION_SET_PARENT
+            | METHOD_SESSION_SET_STATUS
+            | METHOD_SESSION_UNDO_STATUS
+            | METHOD_SESSION_TERMINATE
     )
 }
 
@@ -208,6 +240,7 @@ pub fn is_canonical_ui_control_method(method: &str) -> bool {
             | METHOD_AUTOMATION_CANCEL
             | METHOD_AUTH_CANCEL
             | METHOD_AUTH_SIGN_OUT
+            | METHOD_SESSION_TERMINATE
             | METHOD_VIEW_ACK
     )
 }
@@ -1079,6 +1112,126 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "LedgerCompareParams",
         result_type: Some("LedgerCompareResult"),
         summary: "Compare ledger positions and report relationship and proven prefix.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_RETRY_SYNC,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionRetrySyncParams",
+        result_type: Some("SessionRetrySyncResult"),
+        summary: "Repair session and history sync for the original target without resending input.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_EDIT_AND_RESEND,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionEditAndResendParams",
+        result_type: Some("SessionEditAndResendResult"),
+        summary: "Edit and resend the latest user turn bound by replacement ID and fingerprint.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_FORK,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionForkParams",
+        result_type: Some("SessionForkResult"),
+        summary: "Fork a session at a completed turn into a new destination session.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_GOAL,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionGoalParams",
+        result_type: Some("SessionGoalResult"),
+        summary: "Set, pause, resume, or clear the goal on an active local session.",
+    },
+    MethodDescriptor {
+        method: METHOD_PROPOSAL_DECIDE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "ProposalDecideParams",
+        result_type: Some("ProposalDecideResult"),
+        summary: "Accept or dismiss a proposal card bound to its observed fingerprint.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_MARK_READ,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionMarkReadParams",
+        result_type: Some("SessionMarkReadResult"),
+        summary: "Mark a session read manually or through an observed tail boundary.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_MARK_UNREAD,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionMarkUnreadParams",
+        result_type: Some("SessionMarkUnreadResult"),
+        summary: "Mark a session unread while preserving activity time.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_ACKNOWLEDGE_FAILURE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionAcknowledgeFailureParams",
+        result_type: Some("SessionAcknowledgeFailureResult"),
+        summary: "Acknowledge the exact latest failure message on a session.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_SUGGEST_TITLE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionSuggestTitleParams",
+        result_type: Some("SessionSuggestTitleResult"),
+        summary: "Generate or cancel a title suggestion attempt for a session.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_SET_TAB_CLOSED,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionSetTabClosedParams",
+        result_type: Some("SessionSetTabClosedResult"),
+        summary: "Update shared tab closed visibility on a confirmed child tab.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_SET_COLLABORATION_STOPPED,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionSetCollaborationStoppedParams",
+        result_type: Some("SessionSetCollaborationStoppedResult"),
+        summary: "Stop or resume collaboration across a logical session tree.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_SET_PARENT,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionSetParentParams",
+        result_type: Some("SessionSetParentResult"),
+        summary: "Reparent or explicitly detach an unarchived root session.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_SET_STATUS,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionSetStatusParams",
+        result_type: Some("SessionSetStatusResult"),
+        summary: "Apply status mutations with observed revisions and per-item outcomes.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_UNDO_STATUS,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionUndoStatusParams",
+        result_type: Some("SessionUndoStatusResult"),
+        summary: "Reverse applicable unchanged items from a prior status operation.",
+    },
+    MethodDescriptor {
+        method: METHOD_SESSION_TERMINATE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "SessionTerminateParams",
+        result_type: Some("SessionTerminateResult"),
+        summary: "Terminate an observed machine session instance on the P0 control lane.",
     },
 ];
 
