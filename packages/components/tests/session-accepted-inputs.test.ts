@@ -37,6 +37,13 @@ import {
   SessionInputNotSentError,
   type SessionInputDiagnostic,
 } from '../src/lib/session-accepted-inputs';
+import {
+  createAppServerInputPorts,
+  createMemoryInputEchoStore,
+  mapAppServerReceipt,
+  type AppServerInputReceipt,
+  type AppServerPendingInput,
+} from '../src/lib/app-server-input-owner';
 import { createSessionInputStorage } from '../src/lib/session-input-storage';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
 import { initI18n } from '../src/i18n';
@@ -1806,4 +1813,358 @@ it('refuses encrypted Roost input admission before draft consumption when owner 
     )
   ).rejects.toThrow(/encrypted Roost|Update Lody/i);
   expect(runtime.pendingSends?.getSnapshot()).toEqual([]);
+});
+
+describe('app-server volatile input owner', () => {
+  const forbidBrowserStorage = () => {
+    const boom = (name: string) => () => {
+      throw new Error(`${name} must not be accessed in App Server mode`);
+    };
+    const forbiddenStorage = {
+      getItem: boom('storage.getItem'),
+      setItem: boom('storage.setItem'),
+      removeItem: boom('storage.removeItem'),
+      clear: boom('storage.clear'),
+      key: boom('storage.key'),
+      get length() {
+        throw new Error('storage.length must not be accessed in App Server mode');
+      },
+    };
+    vi.stubGlobal('indexedDB', {
+      open: boom('indexedDB.open'),
+      deleteDatabase: boom('indexedDB.deleteDatabase'),
+      databases: boom('indexedDB.databases'),
+    });
+    vi.stubGlobal('localStorage', forbiddenStorage);
+    vi.stubGlobal('sessionStorage', forbiddenStorage);
+    vi.stubGlobal(
+      'BroadcastChannel',
+      class {
+        constructor() {
+          throw new Error('BroadcastChannel must not be accessed in App Server mode');
+        }
+      }
+    );
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: boom('navigator.locks.request'),
+      },
+    });
+  };
+
+  function appServerHarness(
+    overrides: Partial<{
+      maxPerSession: number;
+      listPending: (sessionId: SessionId) => Promise<readonly AppServerPendingInput[]>;
+      submit: (input: PendingSessionSend, signal: AbortSignal) => Promise<AppServerInputReceipt>;
+      lookupReceipt: (
+        sessionId: SessionId,
+        inputId: string,
+        signal: AbortSignal
+      ) => Promise<AppServerInputReceipt>;
+      abandonInput: (sessionId: SessionId, inputId: string) => Promise<void>;
+      isVisible: (
+        sessionId: SessionId,
+        inputId: string,
+        delivery: PendingSessionSend['delivery'],
+        signal: AbortSignal
+      ) => Promise<boolean>;
+      paused: boolean;
+    }> = {}
+  ) {
+    forbidBrowserStorage();
+    const resources = createSessionSendResources({
+      acquire: async () => {
+        throw new Error('No session store needed in App Server input owner tests');
+      },
+      releaseRef: () => {},
+    });
+    const submit = vi.fn(
+      overrides.submit ?? (async (): Promise<AppServerInputReceipt> => 'accepted')
+    );
+    const lookupReceipt = vi.fn(
+      overrides.lookupReceipt ?? (async (): Promise<AppServerInputReceipt> => 'unknown')
+    );
+    const abandonInput = vi.fn(overrides.abandonInput ?? (async () => {}));
+    const listPending = vi.fn(
+      overrides.listPending ?? (async (): Promise<readonly AppServerPendingInput[]> => [])
+    );
+    const isVisible = vi.fn(overrides.isVisible ?? (async () => false));
+    const ports = createAppServerInputPorts({
+      resources,
+      accountId: 'input-account',
+      workspaceId: 'input-workspace',
+      maxPerSession: overrides.maxPerSession,
+      listPending,
+      submit,
+      lookupReceipt,
+      abandonInput,
+      isVisible,
+      paused: overrides.paused,
+      unknownMessage: () => 'Original send has no confirmed server outcome',
+    });
+    const owner = createAcceptedSessionInputs(ports);
+    cleanup.push(async () => {
+      await owner.dispose();
+      await resources.dispose();
+    });
+    return { ports, owner, submit, lookupReceipt, abandonInput, listPending, isVisible, resources };
+  }
+
+  it('maps every canonical Receipt variant exhaustively', () => {
+    expect(mapAppServerReceipt('i1', 'unknown')).toEqual({ status: 'unobserved' });
+    expect(mapAppServerReceipt('i1', 'accepted')).toEqual({
+      status: 'accepted',
+      turnId: 'i1',
+      active: true,
+    });
+    expect(mapAppServerReceipt('i1', 'savedInOrder')).toEqual({
+      status: 'accepted',
+      turnId: 'i1',
+      active: true,
+    });
+    expect(mapAppServerReceipt('i1', 'taken')).toEqual({
+      status: 'accepted',
+      turnId: 'i1',
+      active: true,
+    });
+    expect(mapAppServerReceipt('i1', 'rejected')).toEqual({
+      status: 'accepted',
+      turnId: 'i1',
+      active: false,
+    });
+    expect(mapAppServerReceipt('i1', 'abandoned')).toEqual({
+      status: 'accepted',
+      turnId: 'i1',
+      active: false,
+    });
+  });
+
+  it('submits atomically in one call with dispatchHandled=true and zero browser storage access', async () => {
+    let visible = false;
+    const h = appServerHarness({
+      submit: async () => 'taken',
+      isVisible: async () => visible,
+    });
+    expect(h.ports.prepareIntent).toBeUndefined();
+
+    const input = send('atomic-1');
+    const writeReceipt = await h.ports.write(
+      { ...input, id: 'direct-write-check' },
+      new AbortController().signal
+    );
+    expect(writeReceipt).toEqual({
+      status: 'accepted',
+      turnId: 'direct-write-check',
+      active: true,
+      dispatchHandled: true,
+    });
+    h.submit.mockClear();
+
+    h.owner.enqueue(input);
+    await when(h.owner, () => h.owner.getSnapshot()[0]?.inputState === 'confirmed');
+    expect(h.submit).toHaveBeenCalledTimes(1);
+    expect(h.submit.mock.calls[0]?.[0]?.id).toBe('atomic-1');
+    expect(h.lookupReceipt).not.toHaveBeenCalled();
+
+    visible = true;
+    await h.owner.acknowledgeLanded(['atomic-1']);
+    expect(h.owner.getSnapshot()).toEqual([]);
+    expect(await h.ports.storage.list()).toEqual([]);
+  });
+
+  it.each(['taken', 'savedInOrder'] as const)(
+    'reconciles lost submit reply via lookupReceipt(%s) with same inputId without resubmitting',
+    async (resolvedReceipt) => {
+      let currentReceipt: AppServerInputReceipt = 'unknown';
+      let visible = false;
+      const h = appServerHarness({
+        submit: async () => {
+          throw new Error('Transport disconnected');
+        },
+        lookupReceipt: async () => currentReceipt,
+        isVisible: async () => visible,
+      });
+
+      const input = send(`lost-${resolvedReceipt}`);
+      h.owner.enqueue(input);
+      await when(h.owner, () => h.owner.getSnapshot()[0]?.inputState === 'unknown');
+      expect(h.submit).toHaveBeenCalledTimes(1);
+      expect(h.submit.mock.calls[0]?.[0]?.id).toBe(input.id);
+
+      currentReceipt = resolvedReceipt;
+      visible = true;
+      await h.owner.resume();
+      await when(h.owner, () => h.owner.getSnapshot().length === 0);
+
+      expect(h.lookupReceipt).toHaveBeenCalledWith(input.sessionId, input.id, expect.anything());
+      expect(h.submit).toHaveBeenCalledTimes(1);
+      expect(await h.ports.storage.list()).toEqual([]);
+    }
+  );
+
+  it('keeps lost submit reply unknown and never auto-resubmits when lookupReceipt returns unknown', async () => {
+    const h = appServerHarness({
+      submit: async () => {
+        throw new Error('Request timed out');
+      },
+      lookupReceipt: async () => 'unknown',
+    });
+
+    const input = send('unknown-1');
+    h.owner.enqueue(input);
+    await when(h.owner, () => h.owner.getSnapshot()[0]?.inputState === 'unknown');
+    expect(h.submit).toHaveBeenCalledTimes(1);
+
+    h.owner.retry(input.id);
+    await when(h.owner, () => h.lookupReceipt.mock.calls.length >= 1);
+    await h.owner.resume();
+    await when(h.owner, () => h.lookupReceipt.mock.calls.length >= 2);
+
+    expect(h.lookupReceipt).toHaveBeenCalledWith(input.sessionId, input.id, expect.anything());
+    expect(h.submit).toHaveBeenCalledTimes(1);
+    expect(h.owner.getSnapshot()).toHaveLength(1);
+    expect(h.owner.getSnapshot()[0]?.id).toBe(input.id);
+    expect(h.owner.getSnapshot()[0]?.inputState).toBe('unknown');
+  });
+
+  it('clears echo without resubmitting when lookupReceipt returns rejected or abandoned', async () => {
+    for (const terminal of ['rejected', 'abandoned'] as const) {
+      let receipt: AppServerInputReceipt = 'unknown';
+      const h = appServerHarness({
+        submit: async () => {
+          throw new Error('Connection lost');
+        },
+        lookupReceipt: async () => receipt,
+      });
+
+      const input = send(`terminal-${terminal}`);
+      h.owner.enqueue(input);
+      await when(h.owner, () => h.owner.getSnapshot()[0]?.inputState === 'unknown');
+      receipt = terminal;
+      await h.owner.resume();
+      await when(h.owner, () => h.owner.getSnapshot().length === 0);
+
+      expect(h.submit).toHaveBeenCalledTimes(1);
+      expect(await h.ports.storage.list()).toEqual([]);
+    }
+  });
+
+  it('allows explicit retry with the same inputId only after proven SessionInputNotSentError', async () => {
+    let attempt = 0;
+    const h = appServerHarness({
+      submit: async () => {
+        attempt += 1;
+        if (attempt === 1) throw new SessionInputNotSentError('Target unavailable before send');
+        return 'savedInOrder';
+      },
+    });
+
+    const input = send('not-sent-1');
+    h.owner.enqueue(input);
+    await when(
+      h.owner,
+      () =>
+        h.owner.getSnapshot()[0]?.error === 'Target unavailable before send' &&
+        h.owner.getSnapshot()[0]?.inputState === 'sending'
+    );
+    expect(h.submit).toHaveBeenCalledTimes(1);
+
+    h.owner.retry(input.id);
+    await when(h.owner, () => h.owner.getSnapshot()[0]?.inputState === 'confirmed');
+    expect(h.submit).toHaveBeenCalledTimes(2);
+    expect(h.submit.mock.calls[1]?.[0]?.id).toBe(input.id);
+  });
+
+  it('calls abandonInput on cancel and clears local echo, retaining barrier if abandon fails', async () => {
+    const h = appServerHarness({
+      submit: async () => {
+        throw new Error('Reply lost');
+      },
+    });
+    const input = send('cancel-me');
+    h.owner.enqueue(input);
+    await when(h.owner, () => h.owner.getSnapshot()[0]?.inputState === 'unknown');
+
+    await h.owner.cancel(input.id);
+    expect(h.abandonInput).toHaveBeenCalledTimes(1);
+    expect(h.abandonInput).toHaveBeenCalledWith(input.sessionId, input.id);
+    expect(h.owner.getSnapshot()).toEqual([]);
+    expect(await h.ports.storage.list()).toEqual([]);
+
+    const failing = appServerHarness({
+      submit: async () => {
+        throw new Error('Reply lost');
+      },
+      abandonInput: async () => {
+        throw new Error('Server unreachable');
+      },
+    });
+    const blocked = send('abandon-fails');
+    failing.owner.enqueue(blocked);
+    await when(failing.owner, () => failing.owner.getSnapshot()[0]?.inputState === 'unknown');
+    await expect(failing.owner.cancel(blocked.id)).rejects.toThrow('Server unreachable');
+    expect((await failing.ports.storage.get(blocked.id))?.canceled).toBe(false);
+  });
+
+  it('hydrates server-reported pending items on reconnect without IndexedDB or auto-resubmit', async () => {
+    const sessionId = 'reconnect-session' as SessionId;
+    const h = appServerHarness({
+      paused: true,
+      listPending: async (sid) =>
+        sid === sessionId
+          ? [
+              { inputId: 'srv-1', sessionId, state: 'inFlight', recordedAtMs: 1_700_000_000_000 },
+              {
+                inputId: 'srv-2',
+                sessionId,
+                state: 'unconfirmed',
+                recordedAtMs: 1_700_000_001_000,
+              },
+            ]
+          : [],
+      lookupReceipt: async (_sid, inputId) => (inputId === 'srv-1' ? 'savedInOrder' : 'unknown'),
+      isVisible: async (_sid, inputId) => inputId === 'srv-1',
+    });
+
+    const hydrated = await h.ports.storage.hydrate(sessionId);
+    expect(hydrated.map((row) => [row.id, row.state])).toEqual([
+      ['srv-1', 'unknown'],
+      ['srv-2', 'unknown'],
+    ]);
+    expect(h.listPending).toHaveBeenCalledWith(sessionId);
+
+    await h.owner.resume();
+    await when(
+      h.owner,
+      () =>
+        h.owner.getSnapshot().length === 1 &&
+        h.owner.getSnapshot()[0]?.id === 'srv-2' &&
+        h.owner.getSnapshot()[0]?.inputState === 'unknown' &&
+        h.owner.getSnapshot()[0]?.error === 'Original send has no confirmed server outcome'
+    );
+
+    expect(h.submit).not.toHaveBeenCalled();
+    expect(h.lookupReceipt).toHaveBeenCalledWith(sessionId, 'srv-1', expect.anything());
+    expect(h.lookupReceipt).toHaveBeenCalledWith(sessionId, 'srv-2', expect.anything());
+  });
+
+  it('bounds volatile echoes per session without persisting to browser storage', async () => {
+    forbidBrowserStorage();
+    const store = createMemoryInputEchoStore({
+      accountId: 'input-account',
+      workspaceId: 'input-workspace',
+      maxPerSession: 2,
+      listPending: async () => [],
+    });
+    cleanup.push(() => store.close());
+
+    await store.save(send('cap-1'));
+    await store.save(send('cap-2'));
+    await expect(store.save(send('cap-3'))).rejects.toThrow(/capacity/i);
+
+    await store.patch('cap-1', { state: 'confirmed' });
+    await store.save(send('cap-3'));
+    expect((await store.list()).map((row) => row.id)).toEqual(['cap-2', 'cap-3']);
+  });
 });
