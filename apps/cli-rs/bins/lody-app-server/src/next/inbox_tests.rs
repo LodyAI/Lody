@@ -165,9 +165,9 @@ fn automation_page_preserves_receipt_cursor_but_only_links_the_matching_wait() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wait_inspection_is_read_only_and_cancel_requires_the_inspected_session_and_version() {
-    use crate::next::{
-        DesktopNextAction::{Automation, Inbox},
-        test_support::{Window, seed_session, server},
+    use crate::next::test_support::{
+        TestHostAction::{Automation, Inbox},
+        Window, seed_session, server,
     };
     use lody_ports::{
         AutomationRegistrationInput, AutomationStorePort as _, AutomationWaitState,

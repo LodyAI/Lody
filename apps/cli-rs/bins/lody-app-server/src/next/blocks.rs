@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{Host, data, message, wire};
+use super::message;
 
 const CURSOR_PREFIX: &str = "b1";
 const MAX_CURSOR_LEN: usize = 64;
@@ -103,24 +103,6 @@ struct ParsedCursor {
     tag: String,
     block_idx: usize,
     byte_offset: usize,
-}
-
-impl Host {
-    /// Point-query one authorized entry (Roost or hinted read-only legacy Loro)
-    /// and return a bounded page of safe allowlisted blocks.
-    pub(super) async fn blocks(&self, payload: Value) -> Result<Value, Error> {
-        let req: BlocksRequest = data(payload)?;
-        validate_request(&req)?;
-        self.verify().await?;
-        let (backend, entry) = self
-            .read_blocks_entry(&req.session_id, &req.id, req.version)
-            .await?;
-        let entry = entry.ok_or(Error::Stale)?;
-        let page = extract_blocks_page(&entry, &req)?;
-        self.verify().await?;
-        self.recheck_blocks_backend(&req.session_id, backend)?;
-        wire(page)
-    }
 }
 
 fn validate_request(req: &BlocksRequest) -> Result<(u16, u32, Option<ParsedCursor>), Error> {

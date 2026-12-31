@@ -1,13 +1,10 @@
-use super::super::{
-    DesktopNextAction,
-    test_support::{Window, server},
-};
+use super::super::test_support::{TestHostAction, Window, server};
 use serde_json::{Value, json};
 use std::{fs, sync::Arc};
 
 impl Window {
     async fn call(&self, data: Value) -> Value {
-        self.request(DesktopNextAction::Doc, data).await
+        self.request(TestHostAction::Doc, data).await
     }
 
     async fn ok(&self, data: Value) -> Value {

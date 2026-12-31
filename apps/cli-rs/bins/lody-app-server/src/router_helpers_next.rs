@@ -15,7 +15,7 @@ use lody_runtime::{
     sanitize_perm_title,
 };
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -23,6 +23,7 @@ use std::sync::OnceLock;
 
 // ---- Queue edit token & mapping helpers ----
 
+#[cfg(test)]
 pub(crate) const MAX_EDIT_TEXT_BYTES: usize = 32 * 1024;
 
 pub(crate) fn valid_queue_id(id: &str) -> bool {
@@ -36,6 +37,7 @@ pub(crate) fn valid_request_id(id: &str) -> bool {
         && !id.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
+#[cfg(test)]
 pub(crate) fn is_hex64(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -509,74 +511,26 @@ pub(crate) fn validate_interaction_reply(input: ReplyInput) -> Result<ValidatedR
 
 // ---- Per-connection memory-only DraftStore ----
 
-const MAX_DRAFT_SESSION_ID_BYTES: usize = 256;
-const MAX_DRAFT_REVISION_BYTES: usize = 64;
 pub(crate) const MAX_DRAFT_BODY_BYTES: usize = 32 * 1024;
 const MAX_DRAFT_JSON_BYTES: u32 = MESSAGE_BYTES - 1024;
 pub(crate) const MAX_DRAFT_SESSIONS: usize = 64;
 pub(crate) const MAX_TOTAL_DRAFT_BYTES: usize = 512 * 1024;
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) enum DraftRequest {
-    Load {
-        #[serde(rename = "sessionId")]
-        session_id: SessionId,
-    },
-    Save {
-        #[serde(rename = "sessionId")]
-        session_id: SessionId,
-        #[serde(rename = "expectedRevision")]
-        expected_revision: String,
-        body: String,
-    },
-    Clear {
-        #[serde(rename = "sessionId")]
-        session_id: SessionId,
-        #[serde(rename = "expectedRevision")]
-        expected_revision: String,
-    },
-}
-
-impl DraftRequest {
-    pub(crate) fn session_id(&self) -> &SessionId {
-        match self {
-            Self::Load { session_id }
-            | Self::Save { session_id, .. }
-            | Self::Clear { session_id, .. } => session_id,
-        }
-    }
-
-    pub(crate) fn validate(&self) -> Result<(), Error> {
-        validate_draft_session_id(self.session_id())?;
-        match self {
-            Self::Load { .. } => Ok(()),
-            Self::Save {
-                expected_revision,
-                body,
-                ..
-            } => {
-                validate_draft_revision(expected_revision)?;
-                validate_draft_body(body)
-            }
-            Self::Clear {
-                expected_revision, ..
-            } => validate_draft_revision(expected_revision),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub(crate) enum DraftResponse {
     Ok { revision: String, body: String },
+    #[cfg(test)]
     Saved { revision: String },
+    #[cfg(test)]
     Cleared { revision: String },
+    #[cfg(test)]
     Conflict { revision: String, body: String },
 }
 
 #[derive(Clone, Debug)]
 struct DraftEntry {
+    #[cfg(test)]
     revision: String,
     version: u64,
     body: String,
@@ -607,6 +561,7 @@ impl DraftStore {
         inner.total_bytes = 0;
     }
 
+    #[cfg(test)]
     pub(crate) fn load(&self, session_id: &SessionId) -> DraftResponse {
         let inner = self.inner.lock();
         match inner.entries.get(&session_id.0) {
@@ -621,6 +576,7 @@ impl DraftStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn save(
         &self,
         session_id: &SessionId,
@@ -739,6 +695,7 @@ impl DraftStore {
             inner.entries.insert(
                 key.to_owned(),
                 DraftEntry {
+                    #[cfg(test)]
                     revision: fresh_draft_revision(),
                     version,
                     body: body.to_owned(),
@@ -767,6 +724,7 @@ impl DraftStore {
         inner.entries.insert(
             key.to_owned(),
             DraftEntry {
+                #[cfg(test)]
                 revision: fresh_draft_revision(),
                 version: 1,
                 body: body.to_owned(),
@@ -777,6 +735,7 @@ impl DraftStore {
         Ok(1)
     }
 
+    #[cfg(test)]
     pub(crate) fn clear(&self, session_id: &SessionId, expected_revision: &str) -> DraftResponse {
         let mut inner = self.inner.lock();
         let Some(current) = inner.entries.get(&session_id.0) else {
@@ -838,23 +797,19 @@ pub(crate) fn canonical_draft_key(session_id: &SessionId, draft_id: &str) -> Str
     }
 }
 
+#[cfg(test)]
 fn fresh_draft_revision() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+#[cfg(test)]
+const MAX_DRAFT_SESSION_ID_BYTES: usize = 256;
+
+#[cfg(test)]
 pub(crate) fn validate_draft_session_id(id: &SessionId) -> Result<(), Error> {
     if id.0.is_empty()
         || id.0.len() > MAX_DRAFT_SESSION_ID_BYTES
         || id.0.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return Err(Error::InvalidRequest);
-    }
-    Ok(())
-}
-
-fn validate_draft_revision(rev: &str) -> Result<(), Error> {
-    if rev.len() > MAX_DRAFT_REVISION_BYTES
-        || (!rev.is_empty() && !rev.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return Err(Error::InvalidRequest);
     }

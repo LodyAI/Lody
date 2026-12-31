@@ -249,50 +249,13 @@ pub(crate) fn next_key_json<T: serde::Serialize>(value: &T) -> Option<Value> {
 
 #[cfg(feature = "desktop-next")]
 pub(crate) mod next_wire {
-    use lody_app_protocol::next::{Error, MESSAGE_BYTES, Revision, SessionId, check_size};
-    use lody_ports::{PortError, PortErrorKind, WorkspaceId};
-    use serde::{Deserialize, Serialize, de::DeserializeOwned};
+    use lody_app_protocol::next::{Error, MESSAGE_BYTES, check_size};
+    use lody_ports::{PortError, PortErrorKind};
+    use serde::{Serialize, de::DeserializeOwned};
     use serde_json::Value;
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "camelCase")]
-    pub(crate) struct Envelope<T> {
-        #[serde(rename = "workspaceId")]
-        pub(crate) _workspace_id: WorkspaceId,
-        pub(crate) data: T,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "camelCase")]
-    pub(crate) struct Choices {
-        pub(crate) kind: String,
-        pub(crate) after: Option<String>,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "camelCase")]
-    pub(crate) struct NewSession {
-        pub(crate) session_id: SessionId,
-        pub(crate) title: String,
-        pub(crate) project_id: String,
-        pub(crate) agent_config_id: String,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "camelCase")]
-    pub(crate) struct Chunk {
-        pub(crate) session_id: SessionId,
-        pub(crate) id: String,
-        pub(crate) offset: u32,
-        pub(crate) version: Revision,
-    }
 
     pub(crate) fn parse<T: DeserializeOwned>(v: Value) -> Result<T, Error> {
         serde_json::from_value(v).map_err(|_| Error::InvalidRequest)
-    }
-
-    pub(crate) fn data<T: DeserializeOwned>(v: Value) -> Result<T, Error> {
-        Ok(parse::<Envelope<T>>(v)?.data)
     }
 
     pub(crate) fn wire(v: impl Serialize) -> Result<Value, Error> {

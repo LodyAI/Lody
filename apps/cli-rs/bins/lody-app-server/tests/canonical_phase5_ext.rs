@@ -247,6 +247,7 @@ async fn phase5_final_14_ext_methods_role_isolation_and_doc_roundtrip_over_uds()
             &[(&["m", &machine_key, "ownerUserId"], &json!("local:owner"))],
         )
         .expect("seed machine owner");
+        hub.suspend_storage().await.expect("suspend seed hub");
     }
 
     let mut cfg =
@@ -678,4 +679,5 @@ async fn phase5_final_14_ext_methods_role_isolation_and_doc_roundtrip_over_uds()
 
     host.close().await;
     server.shutdown().await;
+    state.shutdown_storage().await;
 }

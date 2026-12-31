@@ -17,6 +17,41 @@ fn removed_next_actions_stay_off_control_lane_and_canonical_controls_use_it() {
     let control = |params: &Value| is_control_lane_request(METHOD_CLIENT_EXECUTE, params);
     let enabled = cfg!(feature = "desktop-next");
     for removed in [
+        "nextStatus",
+        "nextBlocks",
+        "nextBody",
+        "nextManage",
+        "nextQueue",
+        "nextDrafts",
+        "nextAttachments",
+        "nextInteraction",
+        "nextRewrite",
+        "nextDoc",
+        "nextSchedule",
+        "nextAutomation",
+        "nextCatalog",
+        "nextBots",
+        "nextGoals",
+        "nextProposals",
+        "nextProjects",
+        "nextAgents",
+        "nextProvider",
+        "nextFiles",
+        "nextDiff",
+        "nextBranch",
+        "nextRepository",
+        "nextPreferences",
+        "nextSearch",
+        "nextInbox",
+        "nextWorkflow",
+        "nextDiagnostics",
+        "nextAssets",
+        "nextRelations",
+        "nextComposer",
+        "nextPending",
+        "nextChoices",
+        "nextNew",
+        "nextTerminal",
         "nextAttach",
         "nextCall",
         "nextReady",
@@ -34,6 +69,12 @@ fn removed_next_actions_stay_off_control_lane_and_canonical_controls_use_it() {
         );
         assert!(!control(&params), "{removed} must not use control lane");
     }
+    params["command"]["action"] = json!("nextCloud");
+    assert_eq!(
+        DesktopNextAction::classify("nextCloud", 1),
+        Ok(Some(DesktopNextAction::Cloud))
+    );
+    assert!(!control(&params), "nextCloud must not use control lane");
     params["command"]["action"] = json!("cancelConversationSearch");
     assert!(control(&params));
 

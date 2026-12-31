@@ -128,6 +128,9 @@ impl LoroEngineHub {
                 "storage pause drain timeout expired",
             ));
         }
+        self.flock_sync_cache
+            .shutdown(remaining.min(Duration::from_secs(2)))
+            .await;
         let opts = SuspendOptions {
             drain_timeout: remaining,
             retain,
@@ -354,5 +357,31 @@ mod tests {
             .expect("pause succeeds after permit dropped");
         hub.resume_storage().await.expect("resume succeeds");
         hub.suspend_storage().await.expect("terminal suspend");
+    }
+
+    #[tokio::test]
+    async fn suspend_storage_shuts_down_flock_watcher_and_allows_immediate_reopen() {
+        use lody_ports::{DataPlaneRoom, DataPlaneSyncPort as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let mid = MachineId("m_watcher_reopen".into());
+        let ws = WorkspaceId("lw_watcher_reopen".into());
+
+        for cycle in 0..5_u32 {
+            let hub = LoroEngineHub::open_dir(&data, mid.clone())
+                .unwrap_or_else(|err| panic!("cycle {cycle} open_dir failed: {err}"));
+            let value = serde_json::json!(cycle);
+            hub.flock_put_batch(&ws, &DataPlaneRoom::Meta, &[(&["m", "probe", "cycle"], &value)])
+                .expect("write meta");
+            // Exporting a delta spawns the in-process FlockSyncCache watcher holding Arc<RepoEngine>.
+            let delta = hub
+                .export_room_delta(&ws, &DataPlaneRoom::Meta, None)
+                .expect("export room delta");
+            assert!(delta.server_version.is_some());
+            hub.suspend_storage()
+                .await
+                .unwrap_or_else(|err| panic!("cycle {cycle} suspend_storage failed: {err}"));
+        }
     }
 }

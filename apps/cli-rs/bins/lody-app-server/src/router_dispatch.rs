@@ -1883,19 +1883,9 @@ impl ReadySessionContext {
                 data,
             });
         }
-        #[cfg(feature = "desktop-next")]
-        if let Some(next) = next {
-            if self.role != ClientRole::UiClient || !self.server.desktop_next_allowed {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "next requires an isolated local Desktop UiClient",
-                ));
-            }
-            let data = self.subscriptions.next.dispatch(next, payload).await;
-            return Ok(ClientReply::Json {
-                schema_version: 1,
-                data,
-            });
+        #[cfg(all(feature = "desktop-next", not(feature = "connected")))]
+        if next == Some(DesktopNextAction::Cloud) {
+            return Err(PortError::capability_unavailable("connected"));
         }
         if let Some(ws) = payload
             .get("workspaceId")

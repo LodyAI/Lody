@@ -6,7 +6,9 @@ use super::local_file;
 use lody_app_protocol::commands::{
     InputAbandonParams, InputAbandonResult, InputRetryParams, InputRetryResult,
 };
-use lody_app_protocol::next::{Error, InputId, InputKey, MachineId, Receipt, SessionId, WorkspaceId};
+#[cfg(test)]
+use lody_app_protocol::next::InputId;
+use lody_app_protocol::next::{Error, InputKey, MachineId, Receipt, SessionId, WorkspaceId};
 use lody_ports::UserId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -21,8 +23,11 @@ const MAX_TOMBSTONE_ENTRIES: usize = 128;
 const MAX_RESOLVED_RETAINED: usize = 64;
 const MAX_STORED_ENTRIES: usize =
     MAX_UNRESOLVED_ENTRIES + MAX_TOMBSTONE_ENTRIES + MAX_RESOLVED_RETAINED;
+#[cfg(test)]
 const MAX_PAGE_LIMIT: usize = 64;
+#[cfg(test)]
 const DEFAULT_PAGE_LIMIT: usize = 20;
+#[cfg(test)]
 const CURSOR_SCOPE_HEX_LEN: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +110,7 @@ impl PendingState {
         }
     }
 
+    #[cfg(test)]
     fn unresolved_label(self) -> Option<&'static str> {
         match self {
             Self::InFlight => Some("inFlight"),
@@ -114,6 +120,7 @@ impl PendingState {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PendingItem {
@@ -124,12 +131,14 @@ pub(super) struct PendingItem {
     pub state: &'static str,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PendingPageQuery {
     pub limit: Option<usize>,
     pub cursor: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PendingPage {
@@ -344,6 +353,7 @@ impl NextPendingStore {
     }
 
     /// Lists unresolved entries ordered by `(recorded_at_ms DESC, input_id DESC)`.
+    #[cfg(test)]
     pub(super) fn list_unresolved(
         &self,
         scope: &PendingScope,
@@ -670,10 +680,12 @@ fn prune_bounded(entries: &mut BTreeMap<String, StoredEntry>) {
     });
 }
 
+#[cfg(test)]
 fn encode_cursor(scope_prefix: &str, entry: &StoredEntry) -> String {
     format!("{scope_prefix}:{}:{}", entry.recorded_at_ms, entry.input_id)
 }
 
+#[cfg(test)]
 fn decode_cursor(raw: &str, expected_prefix: &str) -> Result<(u64, String), Error> {
     let mut parts = raw.split(':');
     let prefix = parts.next().ok_or(Error::Stale)?;

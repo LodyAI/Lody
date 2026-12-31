@@ -1,23 +1,33 @@
 //! Local drafts. Pagination reads a bounded preview, and each action names
 //! the original Loro container and input. The window cannot submit row data.
 
-use super::{Host, parse, port, wire};
+use super::{Host, port};
+#[cfg(test)]
+use super::{parse, wire};
 use crate::router_helpers::next_commands::{
-    bind_wire_edit_token, build_canonical_queue_edit, map_edit_err, parse_wire_edit_token,
-    stored_queue_token, valid_queue_id as valid, valid_request_id, MAX_EDIT_TEXT_BYTES, is_hex64,
+    bind_wire_edit_token, build_canonical_queue_edit, map_edit_err, valid_queue_id as valid,
+};
+#[cfg(test)]
+use crate::router_helpers::next_commands::{
+    MAX_EDIT_TEXT_BYTES, is_hex64, parse_wire_edit_token, stored_queue_token, valid_request_id,
 };
 use lody_app_protocol::commands::{
     QueueEditParams, QueueEditResult, QueueMoveParams, QueueMoveResult, QueuePromoteParams,
     QueuePromoteResult, QueueWithdrawOutcome, QueueWithdrawParams, QueueWithdrawResult,
 };
-use lody_app_protocol::next::{Error, InputId, ScopeId, SessionId, TurnId};
-use lody_ports::{
-    PortErrorKind,
-    data_plane::{LocalDraftChange, LocalDraftEdit, LocalDraftSaveContent},
-};
+#[cfg(test)]
+use lody_app_protocol::next::ScopeId;
+use lody_app_protocol::next::{Error, InputId, SessionId, TurnId};
+#[cfg(test)]
+use lody_ports::PortErrorKind;
+use lody_ports::data_plane::{LocalDraftChange, LocalDraftEdit};
+#[cfg(test)]
+use lody_ports::data_plane::LocalDraftSaveContent;
+#[cfg(test)]
 use serde::Deserialize;
 use serde_json::Value;
 
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Request {
@@ -26,6 +36,7 @@ struct Request {
     action: Action,
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(
     tag = "action",
@@ -218,6 +229,7 @@ impl Host {
         Ok(value)
     }
 
+    #[cfg(test)]
     pub(super) async fn queue(&self, data: Value) -> Result<Value, Error> {
         let Request { session_id: sid, action } = parse(data)?;
         let runtime = self.queue_runtime(&sid)?;
@@ -310,10 +322,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::next::{
-        DesktopNextAction::Queue,
-        test_support::{Window, seed_session, server},
-    };
+    use crate::next::test_support::{TestHostAction::Queue, Window, seed_session, server};
     use lody_ports::{DataPlaneSyncPort as _, data_plane::LocalQueueOp};
     use serde_json::json;
 

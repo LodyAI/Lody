@@ -352,7 +352,7 @@ const LEGACY_ALLOWED_UI_METHODS = new Set<string>([
 ])
 
 // Desktop Next has no renderer-owned replica, terminal socket, or direct
-// local-project read channel. Calls use canonical top-level methods or closed `next*` actions during transition.
+// local-project read channel. Local operations use canonical top-level RPC methods.
 const NEXT_ALLOWED_UI_METHODS = new Set<string>([
   METHOD_CLIENT_EXECUTE,
   ...CANONICAL_UI_REQUEST_METHODS
@@ -436,19 +436,7 @@ const ACCOUNT_SCOPED_CANONICAL_METHODS = new Set<string>([
   METHOD_WORKSPACE_CREATE
 ])
 
-// Matches Rust `router_dispatch.rs` (`action.starts_with("next")`) without
-// duplicating per-action allowlists; rejects whitespace/case/punctuation tricks.
-const NEXT_ACTION_PATTERN = /^next[A-Z][A-Za-z0-9]*$/
-
-const REMOVED_NEXT_ACTIONS = new Set<string>([
-  'nextAttach',
-  'nextCall',
-  'nextReady',
-  'nextAck',
-  'nextClose',
-  'nextStop',
-  'nextLookup'
-])
+// All local `next*` actions are retired; only `nextCloud` remains for explicit cloud builds.
 
 // Explicit positive allowlist of zero-key desktop E2EE actions permitted for `UiClient`
 // via `client/execute`. Must match `lody-app-protocol/contracts/ui-allowed-e2ee-actions.json`
@@ -865,17 +853,15 @@ export function authorizeUiClientRpc(
             message: 'Local Next UiClient is forbidden from invoking nextCloud'
           }
         }
-        if (REMOVED_NEXT_ACTIONS.has(cmd.action)) {
+        if (cmd.action.startsWith('next')) {
           return {
             ok: false,
-            message: `Next UiClient action '${cmd.action}' is removed; use canonical top-level RPC`
+            message: `Next UiClient action '${cmd.action}' is retired; use canonical top-level RPC`
           }
         }
-        if (!NEXT_ACTION_PATTERN.test(cmd.action)) {
-          return {
-            ok: false,
-            message: `Next UiClient is forbidden from non-next desktopWorkspace action '${cmd.action}'`
-          }
+        return {
+          ok: false,
+          message: `Next UiClient is forbidden from non-next desktopWorkspace action '${cmd.action}'`
         }
       }
     } else if (cmd.domain === 'e2ee') {
@@ -888,6 +874,12 @@ export function authorizeUiClientRpc(
     } else if (cmd.domain === 'extended') {
       if (cmd.namespace !== 'desktopWorkspace') {
         return { ok: false, message: 'UiClient is forbidden from non-desktop extended namespace' }
+      }
+      if (cmd.action.startsWith('next') && cmd.action !== 'nextCloud') {
+        return {
+          ok: false,
+          message: `UiClient action '${cmd.action}' is retired; use canonical top-level RPC`
+        }
       }
     } else {
       return {

@@ -51,45 +51,10 @@ pub const MAX_ROWS: u16 = 128;
 const MAX_ANCHOR_ID_BYTES: usize = 512;
 
 /// Closed set of actions carried by the experimental Desktop v1 adapter.
-/// Host-specific operations do not become methods of the portable SDK.
+/// Local operations use canonical top-level RPC methods in `METHOD_CATALOG`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum DesktopNextAction {
     Cloud,
-    Status,
-    Blocks,
-    Body,
-    Composer,
-    Pending,
-    Drafts,
-    Manage,
-    Queue,
-    Projects,
-    Attachments,
-    Agents,
-    Provider,
-    Files,
-    Goals,
-    Schedule,
-    Interaction,
-    Terminal,
-    Diff,
-    Branch,
-    Repository,
-    Preferences,
-    Catalog,
-    Search,
-    Inbox,
-    Proposals,
-    Automation,
-    Diagnostics,
-    Assets,
-    Relations,
-    Rewrite,
-    Doc,
-    Bots,
-    Workflow,
-    Choices,
-    New,
 }
 
 impl DesktopNextAction {

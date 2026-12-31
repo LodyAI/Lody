@@ -1,8 +1,7 @@
 //! Per-connection, memory-only composer draft store for Lody Next (`specs/rust-app-server-protocol.zh.md` §10.3).
 
-use super::{Host, wire};
 pub(super) use crate::router_helpers::next_commands::DraftStore;
-use crate::router_helpers::next_commands::{DraftRequest, canonical_draft_key};
+use crate::router_helpers::next_commands::canonical_draft_key;
 #[cfg(test)]
 use crate::router_helpers::next_commands::{
     DraftResponse, MAX_DRAFT_BODY_BYTES, MAX_DRAFT_SESSIONS, MAX_TOTAL_DRAFT_BYTES,
@@ -14,7 +13,6 @@ use lody_app_protocol::commands::{
 use lody_app_protocol::next::Error;
 #[cfg(test)]
 use lody_app_protocol::next::SessionId;
-use serde_json::Value;
 
 impl super::Connection {
     pub(crate) async fn draft_save_canonical(
@@ -66,28 +64,6 @@ impl super::Connection {
         let key = canonical_draft_key(&params.target.session_id, &params.draft_id);
         let cleared = host.drafts.clear_versioned(&key, params.expected_version)?;
         Ok(DraftClearResult { draft_id: params.draft_id, cleared })
-    }
-}
-
-impl Host {
-    pub(super) async fn drafts(&self, data: Value) -> Result<Value, Error> {
-        let req: DraftRequest = serde_json::from_value(data).map_err(|_| Error::InvalidRequest)?;
-        req.validate()?;
-        self.verify().await?;
-        self.session(req.session_id())?;
-        if self.cancel.is_cancelled() {
-            return Err(Error::Closed);
-        }
-        let response = match req {
-            DraftRequest::Load { session_id } => self.drafts.load(&session_id),
-            DraftRequest::Save { session_id, expected_revision, body } => {
-                self.drafts.save(&session_id, &expected_revision, &body)?
-            }
-            DraftRequest::Clear { session_id, expected_revision } => {
-                self.drafts.clear(&session_id, &expected_revision)
-            }
-        };
-        wire(response)
     }
 }
 

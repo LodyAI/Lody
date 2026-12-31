@@ -1,7 +1,9 @@
 //! Single-session live interaction handler (`nextInteraction` and canonical
 //! `interaction/respond`) for authorized local plaintext Desktop Next sessions.
 
-use super::{Host, parse, port, wire};
+#[cfg(test)]
+use super::parse;
+use super::{Host, port};
 use crate::router_helpers::next_commands::{
     ReplyInput, lookup_binding, sanitize_interaction_list, valid_interaction_id as valid_id,
     validate_interaction_reply as validate_reply,
@@ -18,10 +20,12 @@ use lody_app_protocol::commands::{
 use lody_app_protocol::next::{Error, InteractionRow, SessionId};
 #[cfg(test)]
 use lody_runtime::MAX_PERM_TITLE_BYTES;
+#[cfg(test)]
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::Arc;
 
+#[cfg(test)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Request {
@@ -30,6 +34,8 @@ struct Request {
     op: Op,
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum Op {
@@ -157,43 +163,6 @@ impl Host {
         }
         let sanitized = self.list_interactions_sanitized(sid).await?;
         InteractionRow::list_from_sanitized(&sanitized)
-    }
-
-    pub(super) async fn interaction(&self, request: Value) -> Result<Value, Error> {
-        let Request { session_id: sid, op } = parse(request)?;
-        if !valid_id(&sid.0) || lody_app::local_roost::archived(&self.session(&sid)?) {
-            return Err(Error::InvalidRequest);
-        }
-        match op {
-            Op::List {} => wire(self.list_interactions_sanitized(&sid).await?),
-            Op::Reply { request_id, tool_call_id, user_turn_id, assistant_id, generation, cancelled, selected_option_id, notes } => {
-                let runtime = self.server.agent_subsystem.active_runtime().ok_or(Error::Busy)?;
-                let caller = self.caller();
-                let validated = validate_reply(ReplyInput {
-                    request_id, tool_call_id, user_turn_id, assistant_id, generation, cancelled, selected_option_id, notes,
-                })?;
-                let req_id_echo = validated.decision.request_id.clone();
-                self.verify().await?;
-                self.session(&sid)?;
-                if self.server.agent_subsystem.active_runtime().is_none_or(|c| !Arc::ptr_eq(&runtime, &c)) {
-                    return Err(Error::Busy);
-                }
-                let accepted = runtime
-                    .local_roost_reply_permission(
-                        &caller, &self.owner.machine, &self.owner.ws, &sid,
-                        validated.user_turn_id, validated.assistant_id, validated.generation,
-                        validated.tool_call_id, validated.decision,
-                    )
-                    .await
-                    .map_err(port)?;
-                self.verify().await?;
-                self.session(&sid)?;
-                if !accepted {
-                    return Err(Error::Stale);
-                }
-                wire(json!({ "sessionId": sid.0, "requestId": req_id_echo, "accepted": true }))
-            }
-        }
     }
 }
 

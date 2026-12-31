@@ -1,11 +1,10 @@
 //! A window may inspect its local connection, never control the host or
 //! enumerate other workspaces. The result grants no authority to later calls.
-use super::{Host, data, port, wire};
+use super::{Host, port};
 use lody_app_protocol::next::{
     Error, RuntimeAccessState, RuntimeAgentPhase, RuntimeCloudState, RuntimeMetaState,
     RuntimePermissionState, RuntimeStateRow,
 };
-use serde_json::Value;
 
 impl Host {
     pub(super) async fn runtime_state_row(&self) -> Result<RuntimeStateRow, Error> {
@@ -68,13 +67,5 @@ impl Host {
             permissions,
             cloud: RuntimeCloudState::NotApplicable,
         })
-    }
-
-    pub(super) async fn status(&self, payload: Value) -> Result<Value, Error> {
-        let query = data::<Value>(payload)?;
-        if !query.as_object().is_some_and(|o| o.is_empty()) {
-            return Err(Error::InvalidRequest);
-        }
-        wire(self.runtime_state_row().await?)
     }
 }

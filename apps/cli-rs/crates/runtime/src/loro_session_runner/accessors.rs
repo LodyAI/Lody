@@ -433,6 +433,7 @@ impl LoroSessionRunner {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn apply_permission_reply_with_mode(
         &self,
         workspace_id: &WorkspaceId,

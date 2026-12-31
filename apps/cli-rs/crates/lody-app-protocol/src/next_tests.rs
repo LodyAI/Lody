@@ -591,21 +591,56 @@ fn position_anchor_round_trips_and_validates_bounds_and_replies() {
 }
 
 #[test]
-fn desktop_next_action_classifies_rewrite_strictly() {
+fn desktop_next_action_classifies_cloud_only_and_rejects_retired_local_actions() {
     assert_eq!(
-        DesktopNextAction::classify("nextRewrite", 1),
-        Ok(Some(DesktopNextAction::Rewrite))
+        DesktopNextAction::classify("nextCloud", 1),
+        Ok(Some(DesktopNextAction::Cloud))
     );
     assert_eq!(
-        DesktopNextAction::classify("nextRewrite", 2),
+        DesktopNextAction::classify("nextCloud", 2),
         Err(Error::Unsupported)
     );
     assert_eq!(
-        DesktopNextAction::classify("nextRewriteExtra", 1),
+        DesktopNextAction::classify("nextCloudExtra", 1),
         Err(Error::Unsupported)
     );
-    assert_eq!(DesktopNextAction::classify("rewrite", 1), Ok(None));
+    assert_eq!(DesktopNextAction::classify("cloud", 1), Ok(None));
     for removed in [
+        "nextStatus",
+        "nextBlocks",
+        "nextBody",
+        "nextManage",
+        "nextQueue",
+        "nextDrafts",
+        "nextAttachments",
+        "nextInteraction",
+        "nextRewrite",
+        "nextDoc",
+        "nextSchedule",
+        "nextAutomation",
+        "nextCatalog",
+        "nextBots",
+        "nextGoals",
+        "nextProposals",
+        "nextProjects",
+        "nextAgents",
+        "nextProvider",
+        "nextFiles",
+        "nextDiff",
+        "nextBranch",
+        "nextRepository",
+        "nextPreferences",
+        "nextSearch",
+        "nextInbox",
+        "nextWorkflow",
+        "nextDiagnostics",
+        "nextAssets",
+        "nextRelations",
+        "nextComposer",
+        "nextPending",
+        "nextChoices",
+        "nextNew",
+        "nextTerminal",
         "nextAttach",
         "nextCall",
         "nextReady",

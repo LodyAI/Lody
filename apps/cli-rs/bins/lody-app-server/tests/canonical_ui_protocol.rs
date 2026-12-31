@@ -8,12 +8,11 @@ use lody_app_protocol::next::{
     WorkspaceDetachResult,
 };
 use lody_app_protocol::{
-    APP_PROTOCOL_VERSION, ClientCommandDto, ClientExecuteParams, ClientRole, DaemonStartParams,
+    APP_PROTOCOL_VERSION, ClientRole, DaemonStartParams,
     InitializeParams, InitializeResult, InitializedNotification, JsonRpcNotification,
     JsonRpcRequest, JsonRpcResponse, METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE,
-    METHOD_CALL_CANCEL, METHOD_CLIENT_EXECUTE, METHOD_INITIALIZE, METHOD_INITIALIZED,
-    METHOD_INPUT_SUBMIT, METHOD_SCOPE_INVALIDATED, METHOD_TURN_STOP, METHOD_VIEW_ACK,
-    METHOD_VIEW_CHANGED, METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE,
+    METHOD_CALL_CANCEL, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_INPUT_SUBMIT, METHOD_SCOPE_INVALIDATED, METHOD_SESSION_SET_ARCHIVED, METHOD_TURN_STOP,
+    METHOD_VIEW_ACK, METHOD_VIEW_CHANGED, METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE,
     METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH, RequestId, WireFrame, WireFrameKind,
     WireFrameReassembler, error_codes, split_into_wire_chunks,
 };
@@ -224,6 +223,7 @@ async fn canonical_ui_methods_flow_without_next_ready_and_return_real_jsonrpc_er
             ]),
         )
         .expect("seed roost session");
+        hub.suspend_storage().await.expect("suspend seed hub");
     }
 
     let mut cfg = AppServerAssemblyConfig::new(
@@ -883,6 +883,7 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
             hub.flock_put_batch(&ws, &DataPlaneRoom::Meta, &pairs)
                 .expect("seed bulk meta batch");
         }
+        hub.suspend_storage().await.expect("suspend seed hub");
     }
 
     let mut cfg =
@@ -1188,28 +1189,22 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
     assert!(locate_missing.get("error").is_none(), "{locate_missing}");
     assert!(locate_missing["result"]["page"]["items"].as_array().expect("empty").is_empty());
 
-    // Live structural Meta update via nextManage (archive -> restore) bumps layout_revision
-    // monotonically even across A -> B -> A and pushes view/changed.
-    let archive_req = serde_json::to_value(ClientExecuteParams {
-        command: ClientCommandDto::Extended {
-            namespace: "desktopWorkspace".to_owned(),
-            action: "nextManage".to_owned(),
-            schema_version: 1,
-            payload: json!({
-                "workspaceId": "lw_nav",
-                "data": { "action": "archive", "sessionId": "bulk-0000", "archived": true }
-            }),
+    // Live structural Meta update via canonical session/setArchived (archive -> restore) bumps
+    // layout_revision monotonically even across A -> B -> A and pushes view/changed.
+    let archive_req = serde_json::to_value(
+        lody_app_protocol::workspace_commands::SessionSetArchivedParams {
+            workspace_id: WorkspaceId("lw_nav".to_owned()),
+            session_id: lody_ports::SessionId("bulk-0000".to_owned()),
+            archived: true,
+            expected_revision: None,
         },
-    })
+    )
     .expect("archive params");
     let archive_resp = ui
-        .request(RequestId::Number(28), METHOD_CLIENT_EXECUTE, archive_req)
+        .request(RequestId::Number(28), METHOD_SESSION_SET_ARCHIVED, archive_req)
         .await;
     assert!(archive_resp.get("error").is_none(), "{archive_resp}");
-    assert_eq!(
-        archive_resp["result"]["reply"]["data"]["value"], true,
-        "{archive_resp}"
-    );
+    assert_eq!(archive_resp["result"]["archived"], true, "{archive_resp}");
 
     let new_rev = loop {
         let msg = ui.next_notice().await;
@@ -1281,26 +1276,20 @@ async fn canonical_navigation_pages_locate_live_watch_and_stale_layout() {
         Some(json!({ "watchId": 10, "seenSeq": 1, "revision": new_rev })),
     ))
     .await;
-    let restore_req = serde_json::to_value(ClientExecuteParams {
-        command: ClientCommandDto::Extended {
-            namespace: "desktopWorkspace".to_owned(),
-            action: "nextManage".to_owned(),
-            schema_version: 1,
-            payload: json!({
-                "workspaceId": "lw_nav",
-                "data": { "action": "archive", "sessionId": "bulk-0000", "archived": false }
-            }),
+    let restore_req = serde_json::to_value(
+        lody_app_protocol::workspace_commands::SessionSetArchivedParams {
+            workspace_id: WorkspaceId("lw_nav".to_owned()),
+            session_id: lody_ports::SessionId("bulk-0000".to_owned()),
+            archived: false,
+            expected_revision: None,
         },
-    })
+    )
     .expect("restore params");
     let restore_resp = ui
-        .request(RequestId::Number(34), METHOD_CLIENT_EXECUTE, restore_req)
+        .request(RequestId::Number(34), METHOD_SESSION_SET_ARCHIVED, restore_req)
         .await;
     assert!(restore_resp.get("error").is_none(), "{restore_resp}");
-    assert_eq!(
-        restore_resp["result"]["reply"]["data"]["value"], true,
-        "{restore_resp}"
-    );
+    assert_eq!(restore_resp["result"]["archived"], false, "{restore_resp}");
     let rev3 = loop {
         let msg = ui.next_notice().await;
         if msg["method"] == METHOD_VIEW_CHANGED && msg["params"]["watchId"] == 10 {

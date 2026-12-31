@@ -1913,12 +1913,6 @@ async fn next_status_only_reports_the_attached_local_window_and_rechecks_ownersh
         }
     }
 
-    async fn call(ui: &mut RawPipeClient, id: i64, action: &str, payload: Value) -> Value {
-        let msg = request(ui, id, 1, action, payload).await;
-        assert!(msg["error"].is_null(), "{msg}");
-        msg["result"]["reply"]["data"].clone()
-    }
-
     let tmp = tempfile::tempdir().expect("isolated home");
     let dir = tmp.path().join("d");
     let env = HostEnv::from_lookup(|key| match key {
@@ -1965,7 +1959,12 @@ async fn next_status_only_reports_the_attached_local_window_and_rechecks_ownersh
     );
     let mut ui = RawPipeClient::connect(&socket).await;
     pipe_handshake(&mut ui, ClientRole::UiClient, &token, None, "status").await;
-    let query = || json!({"workspaceId":"lw_status","data":{}});
+    let runtime_query = |ws: &str| {
+        json!({
+            "query": { "kind": "runtimeState", "workspaceId": ws },
+            "window": { "at": "tail", "rows": 1, "bytes": 4096 }
+        })
+    };
     for (id, version, action) in [
         (20, 2, "nextAttach"),
         (21, 1, "nextUnknownStop"),
@@ -1976,13 +1975,24 @@ async fn next_status_only_reports_the_attached_local_window_and_rechecks_ownersh
         (34, 1, "nextClose"),
         (35, 1, "nextStop"),
         (36, 1, "nextLookup"),
+        (37, 1, "nextStatus"),
+        (38, 1, "nextManage"),
+        (39, 1, "nextBlocks"),
+        (40, 1, "nextBody"),
     ] {
         let msg = request(&mut ui, id, version, action, json!({})).await;
         assert_eq!(msg["error"]["code"], error_codes::FORBIDDEN, "{msg}");
     }
+    let before_attach = rpc(
+        &mut ui,
+        2,
+        lody_app_protocol::METHOD_VIEW_READ,
+        runtime_query("lw_status"),
+    )
+    .await;
     assert_eq!(
-        call(&mut ui, 2, "nextStatus", query()).await,
-        json!({"error":"closed"})
+        before_attach["error"]["data"]["code"], "closed",
+        "{before_attach}"
     );
     let grant_msg = rpc(
         &mut ui,
@@ -2025,36 +2035,67 @@ async fn next_status_only_reports_the_attached_local_window_and_rechecks_ownersh
         assert_eq!(msg["error"]["code"], error_codes::INVALID_PARAMS, "{msg}");
         assert_eq!(msg["error"]["data"]["code"], "invalidRequest", "{msg}");
     }
-    let foreign = json!({"workspaceId":"lw_other","data":{}});
-    assert_eq!(
-        call(&mut ui, 4, "nextStatus", foreign).await,
-        json!({"error":"unauthorized"})
-    );
-    let forged = json!({"workspaceId":"lw_status","data":{"machineId":"other"}});
-    assert_eq!(
-        call(&mut ui, 5, "nextStatus", forged).await,
-        json!({"error":"invalidRequest"})
-    );
+    let foreign = rpc(
+        &mut ui,
+        4,
+        lody_app_protocol::METHOD_VIEW_READ,
+        runtime_query("lw_other"),
+    )
+    .await;
+    assert_eq!(foreign["error"]["code"], error_codes::UNAUTHORIZED, "{foreign}");
+    assert_eq!(foreign["error"]["data"]["code"], "unauthorized", "{foreign}");
+    let forged = rpc(
+        &mut ui,
+        5,
+        lody_app_protocol::METHOD_VIEW_READ,
+        json!({
+            "query": { "kind": "runtimeState", "workspaceId": "lw_status", "machineId": "other" },
+            "window": { "at": "tail", "rows": 1, "bytes": 4096 }
+        }),
+    )
+    .await;
+    assert_eq!(forged["error"]["code"], error_codes::INVALID_PARAMS, "{forged}");
     // The full host reply includes machine identity and aggregate turn counts.
     // Even a valid UiClient receives only this local projection.
     state.agent_subsystem.set_test_active_agent_turns(7);
+    let running = rpc(
+        &mut ui,
+        6,
+        lody_app_protocol::METHOD_VIEW_READ,
+        runtime_query("lw_status"),
+    )
+    .await;
+    assert!(running["error"].is_null(), "{running}");
     assert_eq!(
-        call(&mut ui, 6, "nextStatus", query()).await,
-        json!({"value":{
-            "access":"owner", "meta":"ready", "permissions":"readWrite",
-            "cloud":"notApplicable", "agent":"running"
-        }})
+        running["result"]["page"]["items"][0]["detail"],
+        json!({
+            "kind": "runtimeState",
+            "state": {
+                "access": "owner", "meta": "ready", "permissions": "readWrite",
+                "cloud": "notApplicable", "agent": "running"
+            }
+        }),
+        "{running}"
     );
     state.agent_subsystem.set_test_active_agent_turns(0);
     fs::write(identity, br#"{"userId":"local:other"}"#).expect("change local owner");
-    assert_eq!(
-        call(&mut ui, 7, "nextStatus", query()).await,
-        json!({"error":"unauthorized"})
-    );
-    assert_eq!(
-        call(&mut ui, 8, "nextStatus", query()).await,
-        json!({"error":"closed"})
-    );
+    let revoked = rpc(
+        &mut ui,
+        7,
+        lody_app_protocol::METHOD_VIEW_READ,
+        runtime_query("lw_status"),
+    )
+    .await;
+    assert_eq!(revoked["error"]["code"], error_codes::UNAUTHORIZED, "{revoked}");
+    assert_eq!(revoked["error"]["data"]["code"], "unauthorized", "{revoked}");
+    let after_revoke = rpc(
+        &mut ui,
+        8,
+        lody_app_protocol::METHOD_VIEW_READ,
+        runtime_query("lw_status"),
+    )
+    .await;
+    assert_eq!(after_revoke["error"]["data"]["code"], "closed", "{after_revoke}");
     ui.send_close().await;
     server.shutdown().await;
     state.agent_subsystem.shutdown().await;

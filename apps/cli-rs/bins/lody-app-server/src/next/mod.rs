@@ -2,15 +2,20 @@
 //! never a repository handle or host privileges.
 mod agents;
 mod attachments;
+#[cfg(test)]
 mod blocks;
 #[cfg(feature = "connected")]
 pub(crate) mod cloud;
+#[cfg(test)]
+#[allow(dead_code)]
 mod composer;
 mod drafts;
 mod local_file;
 mod locate;
 mod pending;
 mod reconcile;
+#[cfg(test)]
+#[allow(dead_code)]
 mod save;
 pub(crate) use self::pending::NextPendingStore;
 mod assets;
@@ -18,11 +23,18 @@ mod automation;
 mod bots;
 mod branch;
 mod catalog;
+#[cfg(test)]
+#[allow(dead_code)]
 mod diagnostics;
+#[cfg(test)]
+#[allow(dead_code)]
 mod diff;
 mod doc;
+#[cfg(test)]
+#[allow(dead_code)]
 mod files;
 mod goals;
+#[cfg(test)]
 mod inbox;
 mod input;
 mod interaction;
@@ -35,16 +47,26 @@ mod projects;
 mod proposals;
 mod provider;
 mod queue;
+#[cfg(test)]
+#[allow(dead_code)]
 mod relations;
+#[cfg(test)]
+#[allow(dead_code)]
 mod repository;
 mod rewrite;
 mod schedule;
+#[cfg(test)]
+#[allow(dead_code)]
 mod search;
+#[cfg(test)]
+#[allow(dead_code)]
 mod terminal;
 mod terminate;
 #[cfg(test)]
 #[path = "test_support.rs"]
 mod test_support;
+#[cfg(test)]
+#[allow(dead_code)]
 mod workflow;
 
 mod navigation_source;
@@ -69,7 +91,7 @@ use tokio_util::sync::CancellationToken;
 use self::source::{Cursors, HistoryBackend};
 pub(crate) use self::source::ListRegistry;
 use crate::router::AppServerState;
-use crate::router_helpers::next_wire::{Choices, Chunk, NewSession, data, parse, port, wire};
+use crate::router_helpers::next_wire::{parse, port, wire};
 use crate::router_helpers::{
     CanonicalNextSink, loro_facts_request, merge_around_roost_pages, optional_anchor_key,
     resolve_workspace_user_id, validate_workspace_id,
@@ -192,7 +214,9 @@ pub(crate) struct Host {
     cursors: Arc<Mutex<Cursors>>,
     documents: doc::Documents,
     drafts: drafts::DraftStore,
+    #[cfg(test)]
     saves: save::SaveSessions,
+    #[cfg(test)]
     terminals: terminal::TerminalState,
     provider_auth: provider::Auth,
     list_index: Mutex<Option<Arc<source::ListIndex>>>,
@@ -257,7 +281,9 @@ impl Connection {
             cursors: Arc::default(),
             documents: doc::Documents::default(),
             drafts: drafts::DraftStore::default(),
+            #[cfg(test)]
             saves: save::SaveSessions::default(),
+            #[cfg(test)]
             terminals: terminal::TerminalState::default(),
             provider_auth: provider::Auth::default(),
             list_index: Mutex::new(Some(Arc::clone(&lists))),
@@ -338,33 +364,6 @@ impl Connection {
         host.verify().await?;
         host.attachments(data).await
     }
-    pub(crate) async fn dispatch(&self, action: DesktopNextAction, payload: Value) -> Value {
-        let run = async {
-            let host = self.require_host()?;
-            if payload.get("workspaceId").and_then(Value::as_str) != Some(host.owner.ws.0.as_str())
-            {
-                return Err(Error::Unauthorized);
-            }
-            check_size(&payload, MESSAGE_BYTES + 1024)?;
-            if host.cancel.is_cancelled() {
-                return Err(Error::Closed);
-            }
-            Box::pin(host.run(action, payload)).await
-        };
-        let result = tokio::select! {
-            biased;
-            ()=self.cancel.cancelled()=>Err(Error::Closed),
-            value=tokio::time::timeout(DEADLINE,run)=>value.unwrap_or(Err(Error::Unconfirmed)),
-        };
-        match result {
-            Ok(v) if !self.cancel.is_cancelled() => json!({"value":v}),
-            Ok(_) => json!({"error":Error::Closed}),
-            Err(e) => {
-                lody_telemetry::tracing::warn!(reason=?e,"Desktop Next request incomplete");
-                json!({"error":e})
-            }
-        }
-    }
 }
 
 impl Host {
@@ -375,7 +374,9 @@ impl Host {
     fn release_views(&self) {
         self.documents.clear();
         self.drafts.clear_all();
+        #[cfg(test)]
         self.saves.clear_all();
+        #[cfg(test)]
         self.terminals.clear();
         self.provider_auth.close();
         self.watches.lock().clear();
@@ -543,130 +544,6 @@ impl Host {
                 }
             }
             Read::Refresh(_) => Err(Error::InvalidRequest),
-        }
-    }
-
-    async fn run(
-        self: &Arc<Self>,
-        action: DesktopNextAction,
-        payload: Value,
-    ) -> Result<Value, Error> {
-        use DesktopNextAction as Action;
-        match action {
-            Action::Status => self.status(payload).await,
-            Action::Blocks => self.blocks(payload).await,
-            Action::Choices | Action::New => {
-                self.verify().await?;
-                let runtime = self
-                    .server
-                    .agent_subsystem
-                    .active_runtime()
-                    .ok_or(Error::Busy)?;
-                let host = self.clone();
-                if action == Action::New {
-                    let req: NewSession = data(payload)?;
-                    let sid = tokio::task::spawn_blocking(move || {
-                        if host.cancel.is_cancelled() {
-                            return Err(Error::Closed);
-                        }
-                        runtime
-                            .create_local_roost(
-                                &host.caller(),
-                                &host.owner.machine,
-                                &host.owner.ws,
-                                &req.title,
-                                &req.project_id,
-                                &req.agent_config_id,
-                                &req.session_id,
-                            )
-                            .map_err(port)
-                    })
-                    .await
-                    .map_err(|_| Error::Unconfirmed)??;
-                    // Creating the room and projecting Meta are separate commits. Do not
-                    // let the first watch or send race the shared projection. The outer
-                    // deadline and cancellation bound this wait even on a failed source.
-                    loop {
-                        let (rev, session) = self.meta.session(&sid.0).map_err(port)?;
-                        if session.is_some() {
-                            break;
-                        }
-                        self.meta.changed(rev).await.map_err(port)?;
-                    }
-                    self.verify().await?;
-                    self.session(&sid)?;
-                    wire(sid)
-                } else {
-                    let req: Choices = data(payload)?;
-                    let result = tokio::task::spawn_blocking(move || {
-                        if host.cancel.is_cancelled() {
-                            return Err(Error::Closed);
-                        }
-                        runtime
-                            .local_roost_choices(
-                                &host.caller(),
-                                &host.owner.machine,
-                                &host.owner.ws,
-                                &req.kind,
-                                req.after.as_deref(),
-                            )
-                            .map_err(port)
-                    })
-                    .await
-                    .map_err(|_| Error::Unconfirmed)??;
-                    self.verify().await?;
-                    wire(result)
-                }
-            }
-            Action::Body => {
-                let req: Chunk = data(payload)?;
-                self.verify().await?;
-                let (text, more) = self
-                    .read_body_chunk(&req.session_id, &req.id, req.offset, req.version)
-                    .await?;
-        wire(json!({"text":text,"more":more}))
-            }
-            Action::Cloud => Err(Error::InvalidRequest),
-            other => {
-                let request: Value = data(payload)?;
-                self.verify().await?;
-                let result = match other {
-                    Action::Pending => self.pending(request).await,
-                    Action::Drafts => self.drafts(request).await,
-                    Action::Composer => self.composer(request).await,
-                    Action::Manage => self.manage(request).await,
-                    Action::Queue => self.queue(request).await,
-                    Action::Projects if request.get("action").and_then(Value::as_str) == Some("addFromDialog") => self.project_dialog(request).await,
-                    Action::Projects => self.projects(request).await,
-                    Action::Attachments => self.attachments(request).await,
-                    Action::Agents => self.agents(request).await,
-                    Action::Provider => self.provider(request).await,
-                    Action::Goals => self.goals(request).await,
-                    Action::Schedule => self.schedule(request).await,
-                    Action::Interaction => self.interaction(request).await,
-                    Action::Terminal => self.terminal(request).await,
-                    Action::Diff => self.diff(request).await,
-                    Action::Branch => self.branch(request).await,
-                    Action::Repository => Box::pin(self.repository(request)).await,
-                    Action::Preferences => self.preferences(request).await,
-                    Action::Catalog => self.catalog(request).await,
-                    Action::Search => self.search(request).await,
-                    Action::Relations => Box::pin(self.relations(request)).await,
-                    Action::Rewrite => Box::pin(self.rewrite(request)).await,
-                    Action::Assets => Box::pin(self.assets(request)).await,
-                    Action::Automation => Box::pin(self.automation(request)).await,
-                    Action::Diagnostics => self.diagnostics(request),
-                    Action::Proposals => Box::pin(self.proposals(request)).await,
-                    Action::Inbox => self.inbox(request).await,
-                    Action::Doc => self.doc(request).await,
-                    Action::Bots => Box::pin(self.bots(request)).await,
-                    Action::Workflow => Box::pin(self.workflow(request)).await,
-                    Action::Files => self.files(request).await,
-                    _ => return Err(Error::Unsupported),
-                };
-                self.verify().await?;
-                wire(result?)
-            }
         }
     }
 

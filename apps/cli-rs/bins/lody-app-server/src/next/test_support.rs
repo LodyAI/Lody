@@ -1,7 +1,7 @@
 //! Exercise the assembled runtime and real local store through two independent
 //! Next connections. All identities, dates and content belong to this fixture.
 
-use super::{AppServerState, Connection, DesktopNextAction, DesktopWindow};
+use super::{AppServerState, Connection, DEADLINE, DesktopWindow, Error, MESSAGE_BYTES, check_size, wire};
 use crate::{AppServerAssemblyConfig, build_assembled_server_state};
 use lody_app_protocol::DaemonStartParams;
 use lody_env::{HostEnv, keys};
@@ -84,6 +84,16 @@ pub(super) struct Window {
     pub(super) window: Arc<DesktopWindow>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TestHostAction {
+    Rewrite,
+    Automation,
+    Inbox,
+    Manage,
+    Doc,
+    Queue,
+}
+
 impl Window {
     pub(super) async fn attach(state: &Arc<AppServerState>, id: &'static str) -> Self {
         let window = state
@@ -107,10 +117,40 @@ impl Window {
         Self { connection, window }
     }
 
-    pub(super) async fn request(&self, action: DesktopNextAction, data: Value) -> Value {
-        self.connection
-            .dispatch(action, json!({ "workspaceId": "lw_docs", "data": data }))
-            .await
+    pub(super) async fn request(&self, action: TestHostAction, data: Value) -> Value {
+        let payload = json!({ "workspaceId": "lw_docs", "data": data });
+        let run = async {
+            let host = self.connection.require_host()?;
+            if payload.get("workspaceId").and_then(Value::as_str) != Some(host.owner.ws.0.as_str())
+            {
+                return Err(Error::Unauthorized);
+            }
+            check_size(&payload, MESSAGE_BYTES + 1024)?;
+            if host.cancel.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            host.verify().await?;
+            let result = match action {
+                TestHostAction::Rewrite => Box::pin(host.rewrite(data)).await,
+                TestHostAction::Automation => Box::pin(host.automation(data)).await,
+                TestHostAction::Inbox => host.inbox(data).await,
+                TestHostAction::Manage => host.manage(data).await,
+                TestHostAction::Doc => host.doc(data).await,
+                TestHostAction::Queue => host.queue(data).await,
+            };
+            host.verify().await?;
+            wire(result?)
+        };
+        let result = tokio::select! {
+            biased;
+            () = self.connection.cancel.cancelled() => Err(Error::Closed),
+            value = tokio::time::timeout(DEADLINE, run) => value.unwrap_or(Err(Error::Unconfirmed)),
+        };
+        match result {
+            Ok(v) if !self.connection.cancel.is_cancelled() => json!({"value": v}),
+            Ok(_) => json!({"error": Error::Closed}),
+            Err(e) => json!({"error": e}),
+        }
     }
 }
 

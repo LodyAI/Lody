@@ -3051,16 +3051,27 @@ void test('next build restricts UiClient to canonical RPCs and remaining next* a
     )
   }
 
-  // Remaining next* actions stay allowed under local scope with payload.workspaceId.
-  for (const action of ['nextManage', 'nextDrafts', 'nextBlocks']) {
-    assert.deepEqual(
+  // All retired local next* actions are rejected in both Next and normal builds.
+  for (const action of ['nextManage', 'nextDrafts', 'nextBlocks', 'nextStatus', 'nextBody']) {
+    assert.equal(
       authorizeUiClientRpc(
         METHOD_CLIENT_EXECUTE,
         nextCmd(action, { workspaceId: 'lw_1' }),
         localScope,
         true
-      ),
-      { ok: true, workspaceId: 'lw_1' }
+      ).ok,
+      false,
+      `expected retired action ${action} to be rejected in Next build`
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        nextCmd(action, { workspaceId: 'lw_1' }),
+        localScope,
+        false
+      ).ok,
+      false,
+      `expected retired action ${action} to be rejected in normal build`
     )
     assert.equal(
       authorizeUiClientRpc(METHOD_CLIENT_EXECUTE, nextCmd(action, {}), localScope, true).ok,
@@ -3308,18 +3319,15 @@ void test('next build restricts UiClient to canonical RPCs and remaining next* a
   )
   assert.equal(readReply.scopeId, 7)
 
-  // Canonical view/ack notification and remaining next* actions work on the attached workspace.
+  // Canonical view/ack notification works on the active watch.
   client.notify(METHOD_VIEW_ACK, { watchId: 2, seenSeq: 1, revision: 1 }, { control: true })
 
-  for (const action of ['nextManage', 'nextDrafts', 'nextBlocks']) {
-    const reply = await client.request(
-      METHOD_CLIENT_EXECUTE,
-      nextCmd(action, { workspaceId: 'lw_1', data: {} })
-    )
-    assert.equal(reply.echoMethod, METHOD_CLIENT_EXECUTE)
-  }
-
-  for (const removed of [
+  for (const retired of [
+    'nextManage',
+    'nextDrafts',
+    'nextBlocks',
+    'nextStatus',
+    'nextBody',
     'nextAttach',
     'nextCall',
     'nextReady',
@@ -3329,9 +3337,9 @@ void test('next build restricts UiClient to canonical RPCs and remaining next* a
     'nextLookup'
   ]) {
     await assert.rejects(
-      client.request(METHOD_CLIENT_EXECUTE, nextCmd(removed, { workspaceId: 'lw_1', data: {} })),
+      client.request(METHOD_CLIENT_EXECUTE, nextCmd(retired, { workspaceId: 'lw_1', data: {} })),
       (err) => err.code === -32002,
-      `expected runtime rejection for removed action ${removed}`
+      `expected runtime rejection for retired action ${retired}`
     )
   }
 
@@ -3356,7 +3364,7 @@ void test('next build restricts UiClient to canonical RPCs and remaining next* a
     server.receivedRpcs
       .filter((r) => r.method === METHOD_CLIENT_EXECUTE)
       .map((r) => r.params.command.action),
-    ['nextManage', 'nextDrafts', 'nextBlocks']
+    []
   )
 
   // Canonical inbound view/changed (active watch) and scope/invalidated (attached scope) pass;

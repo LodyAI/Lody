@@ -289,6 +289,7 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
             hub.create_loro_session_meta(&ws, sid, &fields)
                 .expect("seed session");
         }
+        hub.suspend_storage().await.expect("suspend seed hub");
     }
 
     let mut cfg =
@@ -783,4 +784,5 @@ async fn phase3g_all_15_session_and_proposal_methods_over_uds() {
 
     ui.close().await;
     server.shutdown().await;
+    state.shutdown_storage().await;
 }

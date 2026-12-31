@@ -503,4 +503,5 @@ async fn phase41_all_12_cloud_e2ee_methods_validate_and_fail_honestly_over_uds()
 
     ui.close().await;
     server.shutdown().await;
+    state.shutdown_storage().await;
 }

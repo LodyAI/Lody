@@ -851,6 +851,7 @@ impl LoroEngineHub {
                         "local file writes did not drain during shutdown",
                     )
                 })?;
+        self.flock_sync_cache.shutdown(options.drain_timeout).await;
         let report = self.engine.suspend(options).await.map_err(map_v2_err)?;
         if !report.all_storage_released || (writer.is_some() && !report.directory_lock_released) {
             return Err(PortError::new(

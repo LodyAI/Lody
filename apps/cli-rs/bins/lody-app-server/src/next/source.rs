@@ -305,6 +305,8 @@ impl ListIndex {
 
     /// Reads one bounded, incremental child page without rescanning full Meta
     /// on cursor continuation or invalidation.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn children_page(
         &self,
         meta: &NextMeta,
@@ -1274,20 +1276,6 @@ impl Host {
     ) -> Result<(), Error> {
         let (_, meta) = self.view_session_header(session_id)?;
         validate_history_backend(&meta, expected)
-    }
-
-    /// Expands one chunk of a previously delivered message body with strict
-    /// before/after authorization and explicit backend pinning.
-    pub(super) async fn read_body_chunk(
-        &self,
-        session_id: &SessionId,
-        id: &str,
-        offset: u32,
-        version: Revision,
-    ) -> Result<(String, bool), Error> {
-        let (_, entry) = self.read_blocks_entry(session_id, id, version).await?;
-        let entry = entry.ok_or(Error::Stale)?;
-        message::body_chunk(&entry, id, offset, version)
     }
 }
 

@@ -654,7 +654,9 @@ async fn next_roost_page_cold_and_hot_stay_bounded_without_full_scan() {
     append_states(0, HEAVY_STATE_COUNT).await;
 
     // Every record in the first cold budget is an edit to an older entry.
-    // Return a continuation rather than replaying events or claiming EOF.
+    // On an existing lagging index, `advance_next_index_tail_step` may spend at
+    // most one 64-event page and one atomic CAS write before falling back to a
+    // bounded cold continuation rather than replaying all events or claiming EOF.
     reads.lock().clear();
     writes.store(0, Ordering::SeqCst);
     let dense = window
@@ -663,10 +665,34 @@ async fn next_roost_page_cold_and_hot_stay_bounded_without_full_scan() {
         .expect("cold tail of state-only range");
     assert!(dense.partial && dense.more && dense.entries.is_empty());
     assert!(dense.scanned <= 512);
-    let (headers, candidates, keys, bodies) = measured(true);
+    let (mut headers, mut candidates, mut keys, mut bodies, mut event_pages) = (0, 0, 0, 0, 0);
+    for query in reads.lock().drain(..) {
+        match query {
+            RoostQuery::Headers { limit, .. } => headers += limit,
+            RoostQuery::IndexScan { limit, .. } => candidates += limit,
+            RoostQuery::IndexRead { keys: requested } => {
+                keys += requested
+                    .iter()
+                    .filter(|k| k.table != "lody_mc_meta_v1")
+                    .count();
+            }
+            RoostQuery::Turns { turn_ids } => bodies += turn_ids.len(),
+            RoostQuery::Events { limit, .. } => {
+                assert!(limit <= 64, "lagging tail step exceeded 64 events: {limit}");
+                event_pages += 1;
+            }
+            RoostQuery::Changes => {}
+            other => panic!("unexpected query during lagging dense tail seek: {other:?}"),
+        }
+    }
+    let tail_step_writes = writes.swap(0, Ordering::SeqCst);
     assert!(
-        headers <= 513 && candidates == 0 && keys <= 512 && bodies <= 512,
-        "dense cold page: headers={headers}, candidates={candidates}, keys={keys}, bodies={bodies}"
+        event_pages <= 1 && tail_step_writes <= 1,
+        "lagging tail step must stay bounded to 1 page/write: events={event_pages}, writes={tail_step_writes}"
+    );
+    assert!(
+        headers <= 513 && candidates == 0 && keys <= 512 + 128 && bodies <= 512 + 64,
+        "dense cold page (512 cold + <=64 tail-step events): headers={headers}, candidates={candidates}, keys={keys}, bodies={bodies}"
     );
     let cursor = dense.continuation.expect("must be able to resume");
     let resumed = window

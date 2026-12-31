@@ -284,7 +284,7 @@ async fn phase3c_canonical_commands_roundtrip_over_uds_with_real_jsonrpc_errors(
         let queue_items = hub
             .local_roost_queue_page(&ws, sid, "local:owner", None)
             .expect("queue page");
-        (
+        let ids = (
             queue_items["items"][0]["queueItemId"]
                 .as_str()
                 .expect("cid a")
@@ -293,7 +293,9 @@ async fn phase3c_canonical_commands_roundtrip_over_uds_with_real_jsonrpc_errors(
                 .as_str()
                 .expect("cid b")
                 .to_owned(),
-        )
+        );
+        hub.suspend_storage().await.expect("suspend seed hub");
+        ids
     };
 
     let mut cfg =
@@ -791,4 +793,5 @@ async fn phase3c_canonical_commands_roundtrip_over_uds_with_real_jsonrpc_errors(
     assert_eq!(cfg["agentRoleId"], json!("role-1"));
     assert_eq!(cfg["agentRoleRevision"], json!(2));
     assert!(cfg.get("agentRoleSnapshot").is_none());
+    hub.suspend_storage().await.expect("suspend reopened hub");
 }

@@ -182,10 +182,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn local_management_rechecks_the_failure_and_the_target_before_writing() {
-        use crate::next::{
-            DesktopNextAction::Manage,
-            test_support::{Window, seed_session, server},
-        };
+        use crate::next::test_support::{TestHostAction::Manage, Window, seed_session, server};
         use lody_ports::DataPlaneSyncPort as _;
         use std::collections::BTreeMap;
 

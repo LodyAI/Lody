@@ -435,6 +435,7 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
             ]),
         )
         .expect("seed session");
+        hub.suspend_storage().await.expect("suspend seed hub");
     }
 
     let mut cfg =
@@ -852,4 +853,5 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
 
     ui.close().await;
     server.shutdown().await;
+    state.shutdown_storage().await;
 }
