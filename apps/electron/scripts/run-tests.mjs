@@ -84,6 +84,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/renderer/src/native-tab-behavior.test.mjs',
       'src/renderer/src/app-server-bridge-client.test.mjs',
       'src/renderer/src/app-server-canonical-client.test.mjs',
+      'src/renderer/src/app-server-canonical-cloud.test.mjs',
       'src/renderer/src/app-server-doc-bridge.test.mjs',
       'src/renderer/src/app-server-recovery-banner.test.mjs',
       'src/renderer/src/app-server-wasm-loader.test.mjs',
