@@ -67,7 +67,7 @@ export function BotConversationInboxSource() {
         category: 'bot',
         urgency: 'notice',
         dedupeKey: `bot-conversation-unread:${session.id}`,
-        eyebrow: `${bot.name} · ${t('inbox.session.unreadEyebrow', 'Unread reply')}`,
+        eyebrow: bot.name,
         title: session.title?.trim() || bot.name,
         badge: t('inbox.session.unreadBadge', 'Unread'),
         timestamp: latestAt,
@@ -82,7 +82,7 @@ export function BotConversationInboxSource() {
           {
             id: 'mark-read',
             label: t('inbox.session.markRead', 'Mark read'),
-            tone: 'ghost',
+            tone: 'secondary',
             onExecute: () => markSessionRead(session.id, activity.latestMessageAt),
           },
         ],
