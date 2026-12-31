@@ -5,6 +5,7 @@ import { demoTally } from './demo';
 import { parseOptions } from './options';
 import { cutOf, legends, personaOf, streakOf } from './persona';
 import { TallyBuilder } from './tally';
+import { displayWidth, renderExplorer, renderSummary } from './tui';
 
 test('a streak survives month ends and picks the longest run', () => {
   assert.deepEqual(
@@ -223,4 +224,98 @@ test('money is only counted for models with a listed price, and says which kind 
 test('what the seal says comes from the year alone: the page is given one text and no others', () => {
   const { report } = buildReport(demoTally(2026), { year: 2026 });
   assert.ok(!('choices' in report));
+});
+
+test('renderSummary keeps long seal interpretations and punchlines intact at 80 columns', () => {
+  const { report: demo } = buildReport(demoTally(2026), { year: 2026, demo: true });
+  const meta = { color: false, lang: 'en' as const, columns: 80, linkLength: 500, opened: false };
+
+  const demoEn = renderSummary(demo, meta);
+  assert.ok(!demoEn.includes('…'), demoEn);
+  const demoZh = renderSummary(demo, { ...meta, lang: 'zh' });
+  assert.ok(!demoZh.includes('…'), demoZh);
+
+  const longPersonas = [
+    {
+      id: 'balanced' as const,
+      text: '知行合一',
+      value: 0,
+      expected: '“Thought and action as one” — Said what needed saying, and shipped it',
+    },
+    {
+      id: 'night' as const,
+      text: '不夜之人',
+      value: 45,
+      expected: '“One who never sleeps” — 45% of your prompts landed between 11 PM and 5 AM',
+    },
+    {
+      id: 'streak' as const,
+      text: '水滴石穿',
+      value: 120,
+      expected: '“Drops wear through stone” — 120 straight days without breaking the streak',
+    },
+    {
+      id: 'marathon' as const,
+      text: '锲而不舍',
+      value: 1145,
+      expected: '“Relentless persistence” — Your longest session ran for 114.5 hours',
+    },
+    {
+      id: 'picky' as const,
+      text: '精益求精',
+      value: 478,
+      expected: '“Always striving for better” — Sent work back 478 times until it felt right',
+    },
+    {
+      id: 'verbose' as const,
+      text: '千言万语',
+      value: 420,
+      expected: '“A thousand words poured out” — 420 characters per prompt on average',
+    },
+    {
+      id: 'hands' as const,
+      text: '大兴土木',
+      value: 95,
+      expected: '“Building on a grand scale” — 95 tool calls for every prompt you sent',
+    },
+  ];
+
+  for (const { id, text, value, expected } of longPersonas) {
+    const report = {
+      ...demo,
+      persona: { id, text, value, reason: '' },
+      longest: [
+        { agent: 'claude', date: '2026-11-07', ms: 114.5 * 3_600_000, prompts: 40, tools: 1932 },
+      ],
+    };
+    const out = renderSummary(report, meta);
+    assert.ok(out.includes(expected), `${id}: missing full text in:\n${out}`);
+    assert.ok(out.includes('Longest session ran 114.5 hours.'), `${id}: missing full punchline`);
+    assert.ok(!out.includes('…'), `${id}: unexpected ellipsis in:\n${out}`);
+    for (const line of out.split('\n')) {
+      if (
+        line.startsWith('  ╭') ||
+        line.startsWith('  ╰') ||
+        (line.startsWith('  │') && line.endsWith('│'))
+      ) {
+        assert.equal(displayWidth(line), 78, `${id}: misaligned box line: ${line}`);
+      }
+    }
+  }
+
+  // Wide layout still keeps the seal text aligned beside stats.
+  const marathon = {
+    ...demo,
+    persona: { id: 'marathon' as const, text: '锲而不舍', value: 1145, reason: '' },
+  };
+  const wideOut = renderSummary(marathon, { ...meta, columns: 120 });
+  const sealRow = wideOut.split('\n').find((line) => line.includes('┌──────┐'))!;
+  assert.ok(displayWidth(sealRow) <= 120, `wide seal row overflowed: ${displayWidth(sealRow)}`);
+  assert.ok(sealRow.includes('Sessions'), 'wide layout should place stats beside seal');
+
+  // Interactive explorer still bounds every line to terminal width.
+  const explorer = renderExplorer(marathon, meta, 30, { date: '2026-11-07', metric: 'prompts' });
+  for (const line of explorer.split('\r\n')) {
+    assert.ok(displayWidth(line) <= 80, `explorer line overflowed 80 cols: ${line}`);
+  }
 });
