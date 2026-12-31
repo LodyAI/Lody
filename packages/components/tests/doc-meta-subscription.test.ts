@@ -1169,28 +1169,24 @@ describe('session metadata identity projection', () => {
     }
   });
 
-  it('skips bulk session scan in lean canonical mode and hydrates a single session on demand', async () => {
+  it('loads full session metadata even with canonical transports registered and hydrates missing sessions on demand', async () => {
     const machineId = 'm-lean-1' as MachineId;
     const agentConfigId = 'a-lean-1' as AgentConfigId;
     const sessionId = 's-lean-1' as SessionId;
+    const missingSessionId = 's-on-demand-1' as SessionId;
     const machineDocId = getMachineRoomId(machineId);
     const agentDocId = getAgentConfigRoomId(agentConfigId);
     const sessionDocId = getSessionRoomId(sessionId);
+    const missingSessionDocId = getSessionRoomId(missingSessionId);
 
     const listDocCalls: Array<{ prefix?: string } | undefined> = [];
     const repoDouble = {
       listDoc: async (opts?: { prefix?: string }) => {
         listDocCalls.push(opts);
-        if (opts?.prefix === 'machine-') {
-          return [{ docId: machineDocId, meta: { id: machineId, name: 'Local Mac' } }];
-        }
-        if (opts?.prefix === 'agent-') {
-          return [{ docId: agentDocId, meta: { id: agentConfigId, name: 'Claude' } }];
-        }
         return [
           { docId: machineDocId, meta: { id: machineId, name: 'Local Mac' } },
           { docId: agentDocId, meta: { id: agentConfigId, name: 'Claude' } },
-          { docId: sessionDocId, meta: { id: sessionId, title: 'Should not bulk load' } },
+          { docId: sessionDocId, meta: { id: sessionId, title: 'Bulk loaded session' } },
         ];
       },
       getDocMeta: async () => undefined,
@@ -1260,14 +1256,14 @@ describe('session metadata identity projection', () => {
       await vi.waitFor(() => {
         expect(store.get(docMetaCacheReadyAtom)).toBe(true);
       });
-      expect(listDocCalls.map((c) => c?.prefix)).toEqual(['machine-', 'agent-']);
+      expect(listDocCalls).toEqual([undefined]);
       expect(store.get(machineMetaCacheAtom)[machineDocId]?.name).toBe('Local Mac');
-      expect(store.get(sessionMetaCacheAtom)).toEqual({});
+      expect(store.get(sessionMetaCacheAtom)[sessionDocId]?.title).toBe('Bulk loaded session');
 
-      const hydrated = await ensureSessionMetaLoaded(store, runtime, sessionId);
-      expect(readSessionMeta).toHaveBeenCalledWith(sessionId, undefined);
+      const hydrated = await ensureSessionMetaLoaded(store, runtime, missingSessionId);
+      expect(readSessionMeta).toHaveBeenCalledWith(missingSessionId);
       expect(hydrated?.title).toBe('On-demand session');
-      expect(store.get(sessionMetaCacheAtom)[sessionDocId]?.title).toBe('On-demand session');
+      expect(store.get(sessionMetaCacheAtom)[missingSessionDocId]?.title).toBe('On-demand session');
     } finally {
       unmount();
       setCanonicalWorkspaceTransportProvider(null);

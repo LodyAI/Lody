@@ -651,7 +651,10 @@ import {
   type NavigationGroupBy,
   type NavigationList,
 } from '@/hooks/use-navigation-view';
-import { getCanonicalWorkspaceTransportProvider } from '../providers/canonical-app-server-registry';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
+} from '../providers/canonical-app-server-registry';
 import {
   RenameSessionDialog,
   type RenameSessionDialogTarget,
@@ -665,6 +668,30 @@ import { copyTextToClipboard } from '@/lib/clipboard';
 const LazySpecialistBotDialog = lazy(() =>
   import('@/components/bot/specialist-bot-dialog').then((m) => ({ default: m.SpecialistBotDialog }))
 );
+
+/**
+ * Executes a sidebar pin/section reorder through the canonical navigation
+ * transport when active, falling back to the legacy status-view command only
+ * when the server explicitly reports `Unsupported`. Non-unsupported errors
+ * propagate to the caller.
+ */
+export async function runSidebarPinActionWithFallback(args: {
+  readonly useCanonical: boolean;
+  readonly runCanonical: () => Promise<void>;
+  readonly runFallback: () => Promise<unknown>;
+}): Promise<void> {
+  if (args.useCanonical) {
+    try {
+      await args.runCanonical();
+      return;
+    } catch (error) {
+      if (!isCanonicalUnsupportedError(error)) {
+        throw error;
+      }
+    }
+  }
+  await args.runFallback();
+}
 
 /** A machine's sidebar label: its name without the mDNS `.local` suffix. */
 const sidebarMachineLabel = (name: string): string => name.trim().replace(/\.local$/i, '');
@@ -4006,31 +4033,30 @@ export function LoroAppSidebar({
     return {
       onDropItem: (itemId, sectionId, toIndex) => {
         const beforeId = pinnedDropBeforeId(statusLayoutRef.current, sectionId, itemId, toIndex);
-        if (navTransport) {
-          void navigationViewRef.current
-            .moveSession(itemId, { area: 'pinned', sectionId }, beforeId)
-            .catch(reportStatusViewError);
-          return;
-        }
-        void runSidebarStatusViewCommand({
-          type: 'move',
-          sessionId: itemId,
-          to: { area: 'pinned', sectionId },
-          beforeId,
+        void runSidebarPinActionWithFallback({
+          useCanonical: Boolean(navTransport),
+          runCanonical: () =>
+            navigationViewRef.current.moveSession(itemId, { area: 'pinned', sectionId }, beforeId),
+          runFallback: () =>
+            runSidebarStatusViewCommand({
+              type: 'move',
+              sessionId: itemId,
+              to: { area: 'pinned', sectionId },
+              beforeId,
+            }),
         }).catch(reportStatusViewError);
       },
       onMoveSection: (sectionId, toIndex) => {
         const beforeId = sectionDropBeforeId(statusLayoutRef.current, sectionId, toIndex);
-        if (navTransport) {
-          void navigationViewRef.current
-            .moveSection(sectionId, beforeId)
-            .catch(reportStatusViewError);
-          return;
-        }
-        void runSidebarStatusViewCommand({
-          type: 'moveSection',
-          sectionId,
-          beforeId,
+        void runSidebarPinActionWithFallback({
+          useCanonical: Boolean(navTransport),
+          runCanonical: () => navigationViewRef.current.moveSection(sectionId, beforeId),
+          runFallback: () =>
+            runSidebarStatusViewCommand({
+              type: 'moveSection',
+              sectionId,
+              beforeId,
+            }),
         }).catch(reportStatusViewError);
       },
       onCreateSection: async (name, moveItemId) => {

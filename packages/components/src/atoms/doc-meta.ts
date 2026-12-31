@@ -6,9 +6,7 @@ import { atomFamily, selectAtom } from 'jotai/utils';
 import { atomEffect } from 'jotai-effect';
 import type { LoroRepo } from 'loro-repo';
 import {
-  AGENT_CONFIG_DOC_PREFIX,
   isLoroRepoDocDeleted,
-  MACHINE_DOC_PREFIX,
   resolveSessionLogicalParentId,
   resolveSessionOperationTargetsFromMetas,
   resolveSessionPullRequests,
@@ -267,7 +265,7 @@ export const agentConfigMetaCacheAtom = atom<Record<string, AgentConfigMeta>>({}
 export const docMetaCacheReadyAtom = atom(false);
 const docMetaLeanModeAtom = atom(false);
 const docMetaProjectionPendingAtomFamily = atomFamily((_docId: string) => atom(false));
-const docMetaLeanHydratedAtomFamily = atomFamily((_docId: string) => atom(false));
+export const docMetaLeanHydratedAtomFamily = atomFamily((_docId: string) => atom(false));
 const leanSessionHydrationInFlight = new WeakMap<
   object,
   Map<string, Promise<SessionMeta | null>>
@@ -649,23 +647,12 @@ export const clearDocMetaCacheAtom = atom(null, (_get, set) => {
 });
 
 // 初始扫描
-async function buildDocMetaCache(
-  repo: LoroRepo,
-  signal: AbortSignal,
-  options?: { readonly skipSessions?: boolean }
-) {
+async function buildDocMetaCache(repo: LoroRepo, signal: AbortSignal) {
   const sessions: Record<string, SessionMeta> = {};
   const machines: Record<string, MachineMeta> = {};
   const agents: Record<string, AgentConfigMeta> = {};
-  const skipSessions = options?.skipSessions === true;
 
-  const entries =
-    skipSessions && typeof repo.listDoc === 'function'
-      ? [
-          ...(await repo.listDoc({ prefix: MACHINE_DOC_PREFIX })),
-          ...(await repo.listDoc({ prefix: AGENT_CONFIG_DOC_PREFIX })),
-        ]
-      : await listDocMetaEntries(repo, signal);
+  const entries = await listDocMetaEntries(repo, signal);
   signal.throwIfAborted();
   let sliceStarted = performance.now();
   for (let i = 0; i < entries.length; i++) {
@@ -677,7 +664,6 @@ async function buildDocMetaCache(
     const entry = entries[i]!;
     const { docId, meta } = entry;
     if (isLoroRepoDocDeleted(entry) || Object.keys(meta).length === 0) continue;
-    if (skipSessions && isSessionDocRoomId(docId)) continue;
     if (!isMetaObject(meta)) {
       reportInvalidMeta('buildCache', docId, meta);
       continue;
@@ -717,10 +703,39 @@ function canonicalSessionRowToMeta(row: CanonicalSessionMetaRow): SessionMeta {
   } as unknown as SessionMeta;
 }
 
+function createAbortError(signal?: AbortSignal): unknown {
+  if (signal?.reason !== undefined) return signal.reason;
+  const error = new Error('The operation was aborted.');
+  error.name = 'AbortError';
+  return error;
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      }
+    );
+  });
+}
+
 /**
  * Hydrates a single session's metadata into `sessionMetaCacheAtom` on demand
- * without performing a full workspace session scan. Useful in lean canonical
- * mode where `buildDocMetaCache` skips bulk `session-*` loading.
+ * without cancelling a shared in-flight fetch when one caller aborts.
  */
 export async function ensureSessionMetaLoaded(
   store: Pick<JotaiStore, 'get' | 'set'>,
@@ -728,6 +743,9 @@ export async function ensureSessionMetaLoaded(
   sessionId: SessionId,
   signal?: AbortSignal
 ): Promise<SessionMeta | null> {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
   const roomId = getSessionRoomId(sessionId);
   const existing = store.get(sessionMetaCacheAtom)[roomId];
   if (existing) {
@@ -742,17 +760,17 @@ export async function ensureSessionMetaLoaded(
   }
   const active = perRuntime.get(roomId);
   if (active) {
-    return await active;
+    return await raceWithSignal(active, signal);
   }
 
   const run = (async (): Promise<SessionMeta | null> => {
     store.set(docMetaProjectionPendingAtomFamily(roomId), true);
     try {
       const localMeta = await fetchDocMeta(runtime.repo, roomId).catch(() => null);
-      signal?.throwIfAborted();
       if (localMeta && isMetaObject(localMeta)) {
         const normalized = normalizeDocMetaForCache(roomId, localMeta) as SessionMeta;
         store.set(setDocMetaByRoomIdAtom, roomId, normalized);
+        store.set(docMetaLeanHydratedAtomFamily(roomId), true);
         return normalized;
       }
 
@@ -761,25 +779,25 @@ export async function ensureSessionMetaLoaded(
           runtime.workspaceId
         );
       if (dataTransport) {
-        const row = await dataTransport.readSessionMeta(sessionId, signal);
-        signal?.throwIfAborted();
+        const row = await dataTransport.readSessionMeta(sessionId);
         if (row) {
           const projected = canonicalSessionRowToMeta(row);
           store.set(setDocMetaByRoomIdAtom, roomId, projected);
+          store.set(docMetaLeanHydratedAtomFamily(roomId), true);
           return projected;
         }
       }
 
+      store.set(docMetaLeanHydratedAtomFamily(roomId), true);
       return null;
     } finally {
-      store.set(docMetaLeanHydratedAtomFamily(roomId), true);
       store.set(docMetaProjectionPendingAtomFamily(roomId), false);
-      perRuntime?.delete(roomId);
+      perRuntime.delete(roomId);
     }
   })();
 
   perRuntime.set(roomId, run);
-  return await run;
+  return await raceWithSignal(run, signal);
 }
 
 // Helper to fetch metadata for a single doc through loro-repo's public API.
@@ -1323,24 +1341,18 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
   // later partial live patch must not clobber complete metadata already present in
   // the flock snapshot, and a resolving snapshot must not undo an archive/restore
   // already observed live.
-  const canonicalProvider = getCanonicalWorkspaceTransportProvider();
-  const leanCanonicalMode = Boolean(
-    canonicalProvider?.createNavigationTransport?.(runtime.workspaceId) &&
-    canonicalProvider?.createWorkspaceDataTransport?.(runtime.workspaceId)
-  );
-  set(docMetaLeanModeAtom, leanCanonicalMode);
+  // Always load full session metadata so secondary surfaces (Schedules, Share
+  // Management, Machine/Agent Settings, Local Projects Admin, Session Actions,
+  // and Pin Sections) have complete workspace metadata.
+  set(docMetaLeanModeAtom, false);
   let scanRetryTimer: ReturnType<typeof setTimeout> | null = null;
   const runInitialScan = (attempt: number) => {
-    void buildDocMetaCache(runtime.repo, initialScan.signal, {
-      skipSessions: leanCanonicalMode,
-    }).then(
+    void buildDocMetaCache(runtime.repo, initialScan.signal).then(
       (cache) => {
         if (cancelled) return;
-        if (!leanCanonicalMode) {
-          set(sessionMetaCacheAtom, (prev) =>
-            mergeBootstrapMetaCache(cache.sessions, prev, existenceStateByDocId)
-          );
-        }
+        set(sessionMetaCacheAtom, (prev) =>
+          mergeBootstrapMetaCache(cache.sessions, prev, existenceStateByDocId)
+        );
         set(machineMetaCacheAtom, (prev) =>
           mergeBootstrapMetaCache(cache.machines, prev, existenceStateByDocId)
         );

@@ -1012,7 +1012,7 @@ describe('createCanonicalNextHistoryReader', () => {
             fileName: 'steer-note.txt',
             mimeType: 'text/plain',
             sizeBytes: 42,
-            transport: 'local',
+            transport: 'r2',
           },
         ],
         plan: [{ content: 'Step 1', status: 'in_progress' }],

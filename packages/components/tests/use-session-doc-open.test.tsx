@@ -549,6 +549,11 @@ describe('useSessionDoc opening', () => {
         text: `${quoteText}\nupdated with quote`,
         mode: 'queue',
         quotes: [{ id: 'msg-quoted', text: quoteText }],
+        runConfig: {
+          modelId: 'm-2',
+          agentRoleId: 'role-9',
+          agentRoleRevision: 5,
+        },
         attachments: [
           expect.objectContaining({
             kind: 'image',

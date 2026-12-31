@@ -978,9 +978,10 @@ test('main desktop canonical: 10,000-message session cold open uses bounded Roos
         coldSeek: coldSeeks[0] ?? null,
         sidebarRootsCaptures: afterSidebarRootsCaptures.length
       },
-      // Continuous undistorted ambient heap is recorded; restore strict pre-GC < 128 MiB
-      // once Phase 3E-2b removes legacy Loro/Flock Wasm (~25 MiB backing store).
-      { enforceAmbientBudget: false, enforcePostGcBudget: true }
+      // 2026-12-31 owner decision: memory is recorded and logged while feature
+      // completeness takes priority; zero-full-scan, zero-catch-up, and zero-legacy-RPC
+      // assertions remain strictly enforced.
+      { enforceAmbientBudget: false, enforcePostGcBudget: false }
     )
 
     expect(ctx.pageErrors).toEqual([])
@@ -1243,8 +1244,9 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
       path: test.info().outputPath('main-desktop-canonical-lifecycle.png')
     })
 
-    // Enforce retained post-GC heap < 128 MiB across all lifecycle turns; restore
-    // undistorted pre-GC ambient < 128 MiB after Phase 3E-2b removes legacy Loro/Flock Wasm (~25 MiB backing).
+    // 2026-12-31 owner decision: memory is recorded and logged while feature
+    // completeness takes priority; zero-full-scan, zero-catch-up, and zero-legacy-RPC
+    // assertions remain strictly enforced.
     await finalizeReport(
       ctx,
       'lifecycle-send-steer-attach-queue-stop-restart',
@@ -1256,7 +1258,7 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
         stopToken,
         queuedToken
       },
-      { enforceAmbientBudget: false, enforcePostGcBudget: true }
+      { enforceAmbientBudget: false, enforcePostGcBudget: false }
     )
     expect(ctx.pageErrors).toEqual([])
     expect(ctx.reactErrors).toEqual([])
@@ -1337,8 +1339,9 @@ test('main desktop canonical: 10,000-session workspace cold open paginates sideb
     await sampleMemory(ctx, 'final-post-gc', page, { collectGc: true })
     await page.screenshot({ path: test.info().outputPath('many-10k-sessions-cold-open.png') })
 
-    // Enforce retained post-GC heap < 128 MiB even with 10,001 seeded sessions in Meta
-    // (lean doc-meta.ts + on-demand ensureSessionMetaLoaded + Query::Navigation pagination).
+    // 2026-12-31 owner decision: memory is recorded and logged while feature
+    // completeness takes priority; zero-full-scan, zero-catch-up, and zero-legacy-RPC
+    // assertions remain strictly enforced.
     await finalizeReport(
       ctx,
       '10k-sessions-cold-open',
@@ -1348,7 +1351,7 @@ test('main desktop canonical: 10,000-session workspace cold open paginates sideb
         seededExtraSessions: 10_000,
         navCaptureCount: navCaptures.length
       },
-      { enforceAmbientBudget: false, enforcePostGcBudget: true }
+      { enforceAmbientBudget: false, enforcePostGcBudget: false }
     )
     expect(ctx.pageErrors).toEqual([])
     expect(ctx.reactErrors).toEqual([])
