@@ -763,6 +763,36 @@ export class InboxSqlite {
       return { ...binding, status: 'canceled' as const, endedAt };
     });
   }
+  /** The latest released reply can be stopped directly. Automatic retirement
+   * additionally requires the submitted successor of an actual transfer. */
+  private cancelReleasedTurn(
+    workspaceId: string,
+    sessionId: string,
+    executionId: string,
+    source?: InboxTurnDecision
+  ) {
+    const inputId = source?.continuedBy ?? null;
+    const generation = source?.generation ?? null;
+    const endedAt = Date.parse(this.now());
+    return this.db
+      .prepare(`UPDATE inbox_turn_history SET status='canceled',ended_at=@endedAt
+        WHERE workspace_id=@workspaceId AND session_id=@sessionId AND execution_id=@executionId
+          AND (@generation IS NULL OR (submitted=1 AND input_id=@inputId AND generation=@generation))
+          AND status IS NULL AND assistant_id=(SELECT released_assistant FROM inbox_turn_control
+            WHERE workspace_id=@workspaceId AND session_id=@sessionId AND released_execution=@executionId)
+        RETURNING session_id AS sessionId,execution_id AS executionId,input_id AS inputId,
+          assistant_id AS assistantId,generation,status,ended_at AS endedAt`)
+      .get({ workspaceId, sessionId, executionId, inputId, generation, endedAt }) as
+      | InboxTurnDecision
+      | undefined;
+  }
+  interruptHandoff(workspaceId: string, owner: string, source: InboxTurnDecision) {
+    return this.transaction(() => {
+      const { sessionId, executionId } = source;
+      if (!this.currentOwner(workspaceId, owner) || this.activeTurn(workspaceId, sessionId)) return;
+      return this.cancelReleasedTurn(workspaceId, sessionId, executionId, source);
+    });
+  }
   private decideActiveTurn(
     { workspaceId, sessionId }: InboxScope,
     executionId: string,
@@ -1093,21 +1123,12 @@ export class InboxSqlite {
       if (current.active_execution && current.active_input) {
         this.decideActiveTurn(s, current.active_execution, current.active_input, 'canceled');
       } else {
-        // Only an explicit Stop on the last released reply can resolve a lost owner.
-        const interrupted = this.db
-          .prepare(`UPDATE inbox_turn_history SET status='canceled',ended_at=@endedAt
-          WHERE workspace_id=@workspaceId AND session_id=@sessionId AND execution_id=@executionId
-            AND status IS NULL AND assistant_id=(SELECT released_assistant FROM inbox_turn_control
-              WHERE workspace_id=@workspaceId AND session_id=@sessionId AND released_execution=@executionId)
-          RETURNING input_id`)
-          .get({ ...s, executionId, endedAt: Date.parse(this.now()) }) as
-          | { input_id: string }
-          | undefined;
+        const interrupted = this.cancelReleasedTurn(s.workspaceId, s.sessionId, executionId);
         if (interrupted)
           this.db
             .prepare(`UPDATE inbox_inputs SET canceled=1,cancellation_reason='user_stop'
           WHERE workspace_id=? AND session_id=? AND input_id=?`)
-            .run(s.workspaceId, s.sessionId, interrupted.input_id);
+            .run(s.workspaceId, s.sessionId, interrupted.inputId);
       }
       if ('boundary' in pending) {
         this.db

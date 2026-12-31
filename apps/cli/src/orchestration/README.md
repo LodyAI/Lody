@@ -125,17 +125,20 @@ in one transaction under Session admission. After admission the old output
 can flush before the handle exposes the new reply. An accepted Stop follows
 the captured execution across that switch. A later stale Stop cannot.
 
-Stop pauses the queue and records cancellation unless a first result already
-exists. Uncertain delivery stays `delivery_unknown`. Acknowledgment waits
-for the verified pair, retirement, Steer projection and any matching failure
-notice. A superseded binding retires its projection without changing the
-new history.
+Stop pauses the queue and preserves any earlier decision. The final input can
+succeed only after its ACP output drains. Uncertain delivery stays
+`delivery_unknown`. A restart can retire a submitted Steer linked to the
+last released pair, without another Stop. Repair acknowledges the binding
+after both records, the matching claim, Steer state and any failure notice
+agree. Once the pair and claim settle, cleanup retries allow fresh work.
+A superseded binding cannot change the new history.
 
 Operation results and progress follow the same Steer handoffs. A reply's
 `workEnd` starts as `pending`. A targeted finish or repair writes
 `continued:<inputId>` or `final`. Closing output alone leaves the disposition
 pending. Each completed Roost hop requires a handled input and a terminal
-reply. Only legacy replies without this field use the delivery ledger.
+reply. The reader detects repeated input IDs within one execution. Only
+legacy replies without this field use the delivery ledger.
 The local coordinator reads the pair at one history cursor. It prefers the first linked reply following the
 input. When a peer's input sorts after its reply, it checks the Node and Rust
 reply IDs and verifies the input link and execution authority. Progress updates use authoritative members to include legacy duplicate cards during
@@ -150,7 +153,9 @@ case changes the Stop observation boundary.
 Stop snapshots known inputs under Session admission. For an unfamiliar
 input, the caller checks membership at the saved cursor outside admission.
 SQLite rechecks the Stop ID before accepting it, even after fresh input has
-cleared the pause. The boundary describes history observed on this owner.
+cleared the pause. A missing primary or a changed Stop ID leaves RPC admission
+unconfirmed so the sender can report a failed activation. The boundary
+describes history observed on this owner.
 See [Roost turn control](../../../../.agents/notes/implemented/architecture/2026-12-30-roost-turn-control-isolation.md).
 
 #### Stop compatibility

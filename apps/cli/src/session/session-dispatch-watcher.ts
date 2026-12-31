@@ -843,12 +843,17 @@ export class SessionDispatchWatcher {
 
       // An encrypted offer's `userId` is a label; dispatch accepts it under the verified one.
       if (offer.inputOrigin === 'human' && !this.deps.encryptedWorkspace) {
-        await this.deps.executionService.acceptInboxHumanInput?.({
+        const accepted = await this.deps.executionService.acceptInboxHumanInput?.({
           sessionId,
           inputId: userTurnId,
           userId: offer.userId,
           config: offer.inputConfig,
         });
+        if (accepted === false) return finish('error');
+      } else if (
+        (await this.deps.executionService.canStageRpcInput?.(sessionId, userTurnId)) === false
+      ) {
+        return finish('error');
       }
 
       // Sweep expired entries across all sessions on every accept. A turn that

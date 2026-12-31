@@ -226,6 +226,7 @@ export const handleACPUpdateMessage = async (
     getCurrentSessionTurnId?: (sessionId: SessionId) => string | undefined;
     targetAssistantEntryId?: string;
     allowAutonomousAssistantEntry?: boolean;
+    rejectInvalid?: boolean;
     editCallback?: (
       edits: readonly AcpAgentEditEvidence[],
       assistantEntryId?: string
@@ -248,6 +249,9 @@ export const handleACPUpdateMessage = async (
   const batch = Array.isArray(messages) ? messages : [messages];
   const valid = filterInvalidNotifications(batch, callbacks?.logger, callbacks?.operationIds);
   const validBatch = valid.notifications;
+  // The managed writer isolates each rejected update and retries its healthy siblings.
+  if (callbacks?.rejectInvalid && validBatch.length !== batch.length)
+    throw new HistoryWriteError([{ path: ['notifications'], code: 'invalid_input' }]);
   const rootEnrichedBatch = enrichNotificationBatch(validBatch, getEnrichmentState(doc));
   const childGroups = new Map<
     string,

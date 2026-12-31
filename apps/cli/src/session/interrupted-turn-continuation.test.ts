@@ -107,6 +107,7 @@ describe('continuing a Turn interrupted by a process end', () => {
   it('lets the user win: archived Sessions, newer input and queued input are not continued', () => {
     expect(plan({ meta: { ...meta, isArchived: true } })).toMatchObject({ kind: 'skip' });
     expect(plan({ meta: undefined })).toMatchObject({ kind: 'skip' });
+    expect(plan({ cancelRequested: true })).toEqual({ kind: 'skip', reason: 'pending-cancel' });
     expect(plan({ meta: { ...meta, latestUserMsgId: 'user-2' } })).toEqual({
       kind: 'skip',
       reason: 'newer-input',

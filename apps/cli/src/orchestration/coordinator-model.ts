@@ -200,8 +200,6 @@ export const targetFailureMessage = (
 
 export const isTerminalAssistantEntry = (entry: SessionHistoryInput): boolean =>
   entry.role === 'assistant' && (entry.finished === true || typeof entry.endedAt === 'number');
-/** Bounds a handoff walk so a malformed steer ledger cannot loop reconciliation. */
-export const MAX_STEER_HANDOFF_HOPS = 16;
 
 /** Compatibility for replies written before the durable handoff disposition. */
 export const findSteerSuccessor = (

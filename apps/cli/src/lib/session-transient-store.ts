@@ -89,17 +89,8 @@ export type BufferedACPUpdate = {
 export type TurnPhase =
   | { phase: 'idle' }
   | {
-      phase: 'prompting';
-      turnId: string;
-      assistantEntryId: string;
-      turnEpoch: number;
-      ownsACPUpdates: boolean;
-      hasVisibleOutput: boolean;
-      hasPromptEvents: boolean;
-      userTurnId?: string;
-    }
-  | {
-      phase: 'finalizing';
+      phase: 'prompting' | 'finalizing';
+      outputWriteError?: Error;
       turnId: string;
       assistantEntryId: string;
       turnEpoch: number;

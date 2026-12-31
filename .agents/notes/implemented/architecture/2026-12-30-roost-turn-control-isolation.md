@@ -29,7 +29,9 @@ rebuilding an older marker from authoritative members. A unique build token
 guards clearing, population and final publication. Every batch counts physical
 keys, including its marker. Verified bounded updates can join the content write.
 Further index maintenance is bounded and asynchronous. Reads and rebuilds run
-outside the writer queue, rechecking generation and cursor before returning.
+outside the writer queue. Before returning, direct and projected reads verify
+the resolved host, history generation and cursor. A generation switch can
+leave the old stream's cursor unchanged.
 A stale worker cannot certify a replacement build. A failed projection may delay
 its own queries and discovery of the next prompt.
 
@@ -68,6 +70,12 @@ resumes the queue. An input never observed on this owner before Stop has no
 global ordering guarantee. Establishing that order would require evidence from
 the sending device.
 
+After Stop, a receiver can acknowledge an unfamiliar RPC only after checking
+the local primary against the current Stop. A missing primary or a changed
+request ID leaves the sender responsible for activation. This matters when
+activation fails too. A temporary RPC payload cannot wake an idle owner after
+the primary arrives. Agent and encrypted offers never grant human admission.
+
 ## Deciding once and repairing history
 
 The Inbox binds an execution to its input, assistant and history generation.
@@ -82,7 +90,13 @@ underway before choosing the terminal pair. Otherwise shutdown or a failed
 Stop write could seal the predecessor as final. The wait excludes the
 provider verdict, original prompt completion and both index rebuilds.
 
-Submission is recorded at the transport fence. The first decision fixes the terminal status
+Submission is recorded at the transport fence. The final reply needs a separate
+output guarantee. Both prompt paths drain the bound ACP updates before
+recording success. A rejected update or unfinished drain prevents success.
+Retries keep the original operation IDs. After the drain, the decision can
+repair a missing finish marker. It cannot reconstruct an unwritten suffix.
+
+The first decision fixes the terminal status
 and end time. Ambiguous transport failure records `delivery_unknown` and prevents
 automatic replay. A later Stop can still pause pending work. Diagnostic release
 receipts can be absent after a successful release. They cannot distinguish
@@ -118,7 +132,14 @@ A local fault before the transfer aborts the same prompt and the accepted
 input cannot be promoted for replay. Repair uses the primary verdict to
 settle the applied Steer and clear its transient status. It retains the
 decision until the pair, claim, projection and any required notice agree.
-A released binding without a verdict stays interruptible.
+On restart the current owner can retire an undecided, submitted successor
+of the same released execution and generation. A pre-transfer ACK can retire
+the input when its local source ended without adopting it, even if repair
+of a previous handoff has already closed that reply. Neither path
+replays the accepted instruction or invents a user Stop. Only a matching
+published claim can trigger the existing one-time system continuation.
+A predecessor's activation belongs to the same execution. Newer input,
+a queued message, or a user Stop takes priority.
 
 The [Operation coordinator](../../../../apps/cli/src/orchestration/coordinator-workflow.ts)
 can read between the two terminal writes. A finished reply alone cannot
@@ -126,7 +147,9 @@ establish success while its input still awaits repair. Progress cards and
 results require a handled Roost input at each completed hop. A new reply
 starts with `workEnd=pending`. Even a closed reply waits for `final` or
 `continued:<inputId>`. Only a legacy reply without this field uses the
-bounded Steer ledger, which may already have evicted a record. Clock skew can sort the reply
+bounded Steer ledger, which may already have evicted a record. The coordinator
+checks for repeated input IDs. Following a handoff within the same execution
+does not consume a level of cross-session delegation. Clock skew can sort the reply
 before its input. If no following reply matches, readers check the Node and
 Rust reply IDs, role and input link. Local reads check execution ownership
 at the same cursor and remain available during an index rebuild.
@@ -134,7 +157,8 @@ The writer confirms the failure on the input before publishing a notice
 with a stable ID for the binding. A lost acknowledgement
 preserves the detailed notice. A missing notice gets a generic explanation,
 keeping provider messages out of control storage. Once the pair and its claim
-have settled, a failed notice can retry while fresh input proceeds.
+have settled, the owner can retry a failed notice, ledger projection or
+acknowledgment while fresh input proceeds.
 
 A superseded binding cannot write into a replacement. With no decision,
 [interruption recovery](../../../../specs/interrupted-turn-continuation.md) still
@@ -148,5 +172,9 @@ dispatch blocked through a failed repair, a busy rewrite lease and the arrival
 of a missing reply during a read. [Watcher tests](../../../../apps/cli/tests/session-dispatch-watcher.test.ts)
 exercise repeated Stop requests and stale queue observations. Tests also
 inject a writer lock, a failed transfer and a disconnect through the v2
-adapter with a synthetic Agent connection. They do not establish recovery from an unavailable database,
+adapter with a synthetic Agent connection. Restart tests reopen committed
+SQLite and Roost state with a metadata snapshot. They check startup without
+a second Stop, interrupted output and the actual coordinator result. The
+sender test drives the browser delivery function against the CLI watcher.
+These tests do not establish recovery from an unavailable database,
 a blocked Native request lane or a provider that ignores cancellation.

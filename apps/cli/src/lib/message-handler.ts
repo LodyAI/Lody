@@ -4502,8 +4502,7 @@ export class MessageHandler {
         workspaceGitService.syncSession(sessionId, session, signal),
       turnFinalization: {
         onRecoveredTurnFinished: (...args) => this.publishFinishedPluginTurn(...args),
-        finalizeACPState: async (sessionId, turnId, stopReason, continuedBy) =>
-          await this.finalizeACPState(sessionId, turnId, stopReason, continuedBy),
+        finalizeACPState: (...args) => this.finalizeACPState(...args),
         persistCodeCollabTurnDiffs: async (sessionId, turnId, signal) =>
           await this.persistCodeCollabTurnDiffs(sessionId, turnId, signal),
         flushSessionUsage: async (sessionId) => await this.flushSessionUsage(sessionId),
@@ -7248,6 +7247,13 @@ export class MessageHandler {
   ): Promise<void> {
     const { sessionId } = sessionDoc;
     const { target } = group;
+    const rejectUpdate = (error: HistoryWriteError) => {
+      const { turn } = this.store.get(sessionId);
+      if (turn.phase !== 'idle' && turn.turnEpoch === target.turnEpoch)
+        turn.outputWriteError ??= error;
+      this.logger.error(`[${sessionId}] Rejected ACP history notification: ${error.message}`);
+      group.consumed += 1;
+    };
     const persistNotifications = async (updates: BufferedACPUpdate[]) => {
       if (updates.length === 0) {
         return;
@@ -7263,6 +7269,7 @@ export class MessageHandler {
           {
             logger: this.logger,
             operationIds: updates.map(({ operationId }) => operationId),
+            rejectInvalid: Boolean(backend.turnSettlement),
             editCallback: async (edits, assistantEntryId) => {
               // Edit tool calls (Codex apply_patch et al) bypass `fs/write_text_file` and
               // standard ACP diff blocks. Collect them so the turn-end persist can gap-fill
@@ -7297,8 +7304,7 @@ export class MessageHandler {
           for (const update of updates) await persistNotifications([update]);
           return;
         }
-        this.logger.error(`[${sessionId}] Rejected ACP history notification: ${error.message}`);
-        group.consumed += 1;
+        rejectUpdate(error);
         return;
       }
       await this.recordCommittedACPNotifications(sessionDoc, group, notifications);
@@ -7389,10 +7395,7 @@ export class MessageHandler {
         await appendContents(contents, [update.operationId]);
       } catch (error) {
         if (!(error instanceof HistoryWriteError)) throw error;
-        this.logger.error(
-          `[${sessionId}] Rejected ACP rich-content history notification: ${error.message}`
-        );
-        group.consumed += 1;
+        rejectUpdate(error);
         continue;
       }
       await this.recordCommittedACPNotifications(sessionDoc, group, [notification]);
@@ -8044,7 +8047,8 @@ export class MessageHandler {
     sessionId: SessionId,
     turnId?: string,
     stopReason: import('@lody/plugin-sdk').TurnStopReason = 'unknown',
-    continuedBy?: string
+    continuedBy?: string,
+    onOutputFlushed?: () => void
   ): Promise<void> {
     const finalizesCurrentTurn = !turnId || this.store.getTurnId(sessionId) === turnId;
     const gateToFinalize =
@@ -8067,6 +8071,20 @@ export class MessageHandler {
     try {
       await this.flushSessionContextWindowUsage(sessionId);
       await this.flushACPUpdatesNow(sessionId);
+      // A bounded drain may leave unwritten chunks. Only the finish marker can be repaired
+      // from a success receipt, never the contents of an in-memory ACP batch.
+      if (onOutputFlushed) {
+        const { turn } = state;
+        if (turn.phase === 'idle' || turn.turnEpoch !== finalizedTarget?.turnEpoch)
+          throw new Error('Assistant output owner changed during the final ACP flush');
+        if (turn.outputWriteError) throw turn.outputWriteError;
+        if (
+          state.acpFlushInFlight ||
+          state.acpUpdateBuffer.some(({ target }) => target.turnEpoch === turn.turnEpoch)
+        )
+          throw new Error('Assistant output is still buffered after the final ACP flush');
+        onOutputFlushed();
+      }
       await this.flushThreadGoalHistoryPersists(sessionId);
       await this.flushCodexGeneratedImageUploads(sessionId, turnId);
 

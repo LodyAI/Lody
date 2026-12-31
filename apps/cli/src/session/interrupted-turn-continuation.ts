@@ -26,6 +26,7 @@ export type InterruptedTurnContinuationPlan =
         | 'continuation-interrupted'
         | 'session-unavailable'
         | 'session-archived'
+        | 'pending-cancel'
         | 'not-a-user-turn'
         | 'newer-input'
         | 'queued-input'
@@ -56,6 +57,9 @@ export function interruptedTurnContinuationId(interruptedTurnId: string): string
  */
 export function planInterruptedTurnContinuation(args: {
   interruptedTurnId: string;
+  /** A Steer leaves the original producer activation in place. */
+  predecessorId?: string;
+  cancelRequested?: boolean;
   interruptedTurn: { role: string; userId?: string; inputConfig?: unknown } | undefined;
   meta: SessionMeta | undefined;
   queuedInputCount: number;
@@ -68,7 +72,12 @@ export function planInterruptedTurnContinuation(args: {
   if (!meta) return { kind: 'skip', reason: 'session-unavailable' };
   if (meta.isArchived === true) return { kind: 'skip', reason: 'session-archived' };
   if (args.continuationExists) return { kind: 'skip', reason: 'already-continued' };
-  if (meta.latestUserMsgId !== undefined && meta.latestUserMsgId !== interruptedTurnId)
+  if (args.cancelRequested) return { kind: 'skip', reason: 'pending-cancel' };
+  if (
+    meta.latestUserMsgId !== undefined &&
+    meta.latestUserMsgId !== interruptedTurnId &&
+    meta.latestUserMsgId !== args.predecessorId
+  )
     return { kind: 'skip', reason: 'newer-input' };
   if (args.queuedInputCount > 0) return { kind: 'skip', reason: 'queued-input' };
   const config = normalizeSessionTurnInputConfig(interruptedTurn?.inputConfig);

@@ -1789,6 +1789,25 @@ const createNodeServicesForLease = async (
       }
     }
   };
+  // A generation switch can leave the old stream's cursor unchanged. Recheck
+  // the resolved stream identity for direct reads, projections and rebuilds.
+  const captureHistoryRead = () => {
+    const source = roostHistory,
+      host = historyHost,
+      generation = readGeneration;
+    const current = () =>
+      source === historyGeneration.history &&
+      host === historyGeneration.host &&
+      generation === readGeneration;
+    const verifyCursor = async (cursor: bigint) => {
+      await historyGeneration.resolve();
+      if (!current() || cursor !== (await source.observedEventCursor())) {
+        needsRefresh = true;
+        throw staleRead();
+      }
+    };
+    return { source, host, generation, current, verifyCursor };
+  };
   const readCompleteEntries = (): Promise<SessionEntry[]> =>
     readStable(async () => {
       if (fullEntriesCache) return fullEntriesCache.map((entry) => clone(entry));
@@ -1924,25 +1943,14 @@ const createNodeServicesForLease = async (
     mode: 'backward' | 'forward',
     hasPreviousCursor = false
   ): Promise<SessionHistoryDirectoryPage> => {
-    const source = roostHistory,
-      host = historyHost,
-      generation = readGeneration;
+    const { source, verifyCursor } = captureHistoryRead();
     const cursor = await source.observedEventCursor();
     const limit = Math.min(input?.limit ?? branchPageSize, SESSION_HISTORY_READ_MAX_PAGE);
     const { page } = await readLogicalVisiblePrimaryPage(source, input, mode, limit, {
       alwaysFilterExternal: true,
     });
     const projected = await projectVisibleEntries(source, page.entries, true, true, cursor);
-    await historyGeneration.resolve();
-    if (
-      source !== historyGeneration.history ||
-      host !== historyGeneration.host ||
-      generation !== readGeneration ||
-      cursor !== (await source.observedEventCursor())
-    ) {
-      needsRefresh = true;
-      throw staleRead();
-    }
+    await verifyCursor(cursor);
     return directoryPageFromVisible(page, projected, mode, hasPreviousCursor);
   };
 
@@ -1967,9 +1975,7 @@ const createNodeServicesForLease = async (
     const selectRows = prepareProjection<RoostDispatchRow[] | undefined>();
     return (from: number, to: number): Promise<SessionEntry[]> =>
       readStable(async () => {
-        const source = roostHistory,
-          host = historyHost,
-          generation = readGeneration;
+        const { source, host, verifyCursor } = captureHistoryRead();
         const cursor = await source.observedEventCursor();
         const start = Math.max(0, Math.min(from, totalHistoryCount)),
           end = Math.max(start, Math.min(to, totalHistoryCount));
@@ -2039,16 +2045,7 @@ const createNodeServicesForLease = async (
           }
           result.push(...selected);
         }
-        await historyGeneration.resolve();
-        if (
-          source !== historyGeneration.history ||
-          host !== historyGeneration.host ||
-          generation !== readGeneration ||
-          cursor !== (await source.observedEventCursor())
-        ) {
-          needsRefresh = true;
-          throw staleRead();
-        }
+        await verifyCursor(cursor);
         rememberPageEntries(start, result);
         return result;
       });
@@ -2118,9 +2115,7 @@ const createNodeServicesForLease = async (
     readStable(async () => {
       const result = new Map<string, ReturnType<typeof readyTurn>>();
       if (!turnIds.length) return result;
-      const source = roostHistory,
-        host = historyHost,
-        generation = readGeneration;
+      const { source, verifyCursor } = captureHistoryRead();
       const cursor = await source.observedEventCursor();
       const uncached: string[] = [];
       for (const turnId of turnIds) {
@@ -2148,16 +2143,7 @@ const createNodeServicesForLease = async (
       for (const entry of await projectVisibleEntries(source, visible, true, true, cursor)) {
         result.set(entry.id, readyTurn(entry));
       }
-      await historyGeneration.resolve();
-      if (
-        source !== historyGeneration.history ||
-        host !== historyGeneration.host ||
-        generation !== readGeneration ||
-        cursor !== (await source.observedEventCursor())
-      ) {
-        needsRefresh = true;
-        throw staleRead();
-      }
+      await verifyCursor(cursor);
       return result;
     });
 
@@ -2355,21 +2341,10 @@ const createNodeServicesForLease = async (
   });
   const rebuildDispatchIndex = async (index: RoostDispatchIndex, cursor: bigint) => {
     const count = totalHistoryCount;
-    const source = roostHistory;
-    const host = historyHost;
-    const generation = readGeneration;
+    const { source, host, verifyCursor } = captureHistoryRead();
     const verify = async () => {
       if (closing || disposed) throw new Error('Roost session backend is disposed');
-      await historyGeneration.resolve();
-      if (
-        source !== historyGeneration.history ||
-        host !== historyGeneration.host ||
-        generation !== readGeneration ||
-        cursor !== (await source.observedEventCursor())
-      ) {
-        needsRefresh = true;
-        throw staleRead();
-      }
+      await verifyCursor(cursor);
     };
     const duplicatePrimarySentinel = Symbol('duplicate-primary');
     const pages = async function* (): AsyncGenerator<readonly RoostDispatchRow[]> {
@@ -2504,10 +2479,12 @@ const createNodeServicesForLease = async (
     index,
     cursor,
     generation,
+    current: sameGeneration,
   }: {
     index: RoostDispatchIndex;
     cursor: bigint;
     generation: number;
+    current: () => boolean;
   }) => {
     const started = repairs.get(index.projection);
     if (started?.index === index && started.cursor === cursor && started.generation === generation)
@@ -2519,11 +2496,8 @@ const createNodeServicesForLease = async (
       const pending = index.pending();
       if (pending) await pending;
       signal.throwIfAborted();
-      if (historyHost !== index.host || readGeneration !== generation || knownCursor !== cursor)
-        return;
-      if (pending && index.current()?.header.cursor === cursor.toString()) return;
-      const current = () =>
-        historyHost === index.host && readGeneration === generation && knownCursor === cursor;
+      const current = () => sameGeneration() && knownCursor === cursor;
+      if (!current() || (pending && index.current()?.header.cursor === cursor.toString())) return;
       await rebuildDispatchIndex(
         new RoostDispatchIndex(index.host, index.projection, signal, current),
         cursor
@@ -2595,27 +2569,18 @@ const createNodeServicesForLease = async (
     for (let attempt = 0; ; attempt++) {
       const snapshot = await onOwner(() =>
         readStable(async () => {
-          const cursor = await roostHistory.observedEventCursor();
+          const read = captureHistoryRead();
+          const cursor = await read.source.observedEventCursor();
           if (knownCursor !== cursor) {
             needsRefresh = true;
             throw staleRead();
           }
-          return {
-            index: dispatchIndex(projection),
-            cursor,
-            source: roostHistory,
-            generation: readGeneration,
-            count: totalHistoryCount,
-          };
+          return { ...read, index: dispatchIndex(projection), cursor, count: totalHistoryCount };
         })
       );
-      const { index, cursor, source, generation, count } = snapshot;
+      const { index, cursor, source, count } = snapshot;
       const current = () =>
-        index.host === historyHost &&
-        source === roostHistory &&
-        generation === readGeneration &&
-        knownCursor === cursor &&
-        totalHistoryCount === count;
+        snapshot.current() && knownCursor === cursor && totalHistoryCount === count;
       try {
         const pending = index.pending();
         if (pending) await waitForProjection(pending, projectionLifetime.signal);
@@ -2633,11 +2598,8 @@ const createNodeServicesForLease = async (
         await waitForProjection(index.validate(checkpoint), projectionLifetime.signal);
         return await enqueueOwner(async () => {
           projectionLifetime.signal.throwIfAborted();
-          await historyGeneration.resolve();
-          if (!current() || cursor !== (await source.observedEventCursor())) {
-            needsRefresh = true;
-            throw staleRead();
-          }
+          await snapshot.verifyCursor(cursor);
+          if (!current()) throw staleRead();
           return result;
         });
       } catch (error) {
@@ -2748,25 +2710,14 @@ const createNodeServicesForLease = async (
     ).finish();
   const readStableMembers = <T>(read: (source: NodeLodyHistory) => Promise<T>) =>
     readStable(async () => {
-      const source = roostHistory,
-        host = historyHost,
-        generation = readGeneration,
-        cursor = await source.observedEventCursor();
+      const { source, verifyCursor } = captureHistoryRead();
+      const cursor = await source.observedEventCursor();
       if (cursor !== knownCursor) {
         needsRefresh = true;
         throw staleRead();
       }
       const result = await read(source);
-      await historyGeneration.resolve();
-      if (
-        source !== historyGeneration.history ||
-        host !== historyGeneration.host ||
-        generation !== readGeneration ||
-        cursor !== (await source.observedEventCursor())
-      ) {
-        needsRefresh = true;
-        throw staleRead();
-      }
+      await verifyCursor(cursor);
       return result;
     });
   const readObservedHistory = <T>(read: () => Promise<T>) => onOwner(() => readStableMembers(read));

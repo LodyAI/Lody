@@ -90,10 +90,10 @@ Permission writes follow `getCurrentACPUpdateTarget`, refusing finished entries
 unless `finalized-continuation` targets `lateACPUpdateTarget`; post-persist aborts
 cancel the stored card.
 
-Parse tool content before enrichment inspects known fields. Unknown protocol blocks
-remain JSON, while malformed known blocks are rejected. Deterministic HistoryWriteError
-notifications are isolated and reported, never requeued as transient failures; the
-consumed-prefix watermark includes these explicit rejections so healthy output continues.
+Validate tool content before enrichment. Preserve unknown JSON blocks. Isolate and
+report malformed known blocks and deterministic HistoryWriteError rejections.
+Advance the consumed prefix past them without requeueing. Confirm Roost success
+only after the owning epoch drains without rejection.
 
 Text/thought-only batches may be entry-bound. Tools, subagent events, legacy task
 lifecycle and mixed batches use HistoryWriter's indexed window across their original

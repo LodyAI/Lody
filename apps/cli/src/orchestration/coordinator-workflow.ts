@@ -24,7 +24,6 @@ import {
   findSteerSuccessor,
   isStandaloneCreateOperationItem,
   isTerminalAssistantEntry,
-  MAX_STEER_HANDOFF_HOPS,
   progressIsSettled,
   resolveOperationTargetMachineId,
   targetFailureError,
@@ -424,7 +423,10 @@ export class CoordinatorWorkflow {
       output: SessionHistoryInput[]
     ): Effect.fn.Return<SteerHandoffOutcome | undefined, unknown> {
       let legacySource: SessionHistoryInput | undefined;
-      for (let hop = 0; hop <= MAX_STEER_HANDOFF_HOPS; hop += 1) {
+      // A Steer stays in one execution. Detect cycles by input ID, independent of delegation depth.
+      const visited = new Set<string>();
+      for (;;) {
+        visited.add(inputId);
         const user = output.find((entry) => entry.id === inputId && entry.role === 'user');
         const assistant = output.find(
           (entry) => entry.role === 'assistant' && entry.userTurnId === inputId
@@ -450,7 +452,7 @@ export class CoordinatorWorkflow {
         if (user?.status === 'failed')
           return { _tag: 'Failed', error: targetFailureError(output, assistant?.id, this.now()) };
         if (!assistant || !isTerminalAssistantEntry(assistant))
-          return hop > 0 ? { _tag: 'Running' } : undefined;
+          return visited.size > 1 ? { _tag: 'Running' } : undefined;
         // A managed reply carries its own disposition. Only old replies
         // need the provider ledger, which can be delayed or evicted.
         const current = yield* this.ports.metadata(sessionId);
@@ -470,14 +472,12 @@ export class CoordinatorWorkflow {
           if (typeof assistant.workEnd !== 'string' || !assistant.workEnd.startsWith('continued:'))
             return { _tag: 'Running' };
           next = assistant.workEnd.slice('continued:'.length);
-          if (!next || next === inputId) return { _tag: 'Running' };
           legacySource = undefined;
         }
-        if (hop === MAX_STEER_HANDOFF_HOPS) break;
+        if (!next || visited.has(next)) return { _tag: 'Running' };
         inputId = next;
         output = yield* backend.readTurnOutput(next);
       }
-      return { _tag: 'Running' };
     }.bind(this)
   );
   runItemMaterialization = Effect.fn('Coordinator.materializeItem')(

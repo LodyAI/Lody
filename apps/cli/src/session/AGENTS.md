@@ -69,20 +69,20 @@ and the isolation of Roost reads alongside authorization, execution, and handove
   drain raw ACP or confirm termination. On release failure, detach the Agent, return the slot and report
   bounded background cleanup; the next input creates a new ACP. [Inbox admission](../orchestration/AGENTS.md); execution IDs stay fixed.
   Assistant ids use `userTurnId`; `invocation` owns source/requester/config; steer replaces it.
-- Only dispatch producers publish `latestUserMsgId`, with history in `appendUserTurn`
-  or Roost's `accept_input_and_dispatch` writer queue. Save human provenance first;
-  guard live history/meta and newer activation; keep producer-specific tombstones.
-- Retire only matching claims. Correct [failure pointers](README.md#why-the-pointer-write-is-bundled-with-the-history-append) only for the last handled input. Never rewrite producer slots.
+- Producers alone publish `latestUserMsgId` alongside history via `appendUserTurn` or Roost's
+  `accept_input_and_dispatch` writer queue. Save human provenance first. Guard live history,
+  metadata, newer activation and producer tombstones. After Stop, confirm RPC admission
+  against the current boundary.
+- Retire matching claims only. Correct [failure pointers](README.md#why-the-pointer-write-is-bundled-with-the-history-append) only for the last handled input.
 - Never steer after cancellation or infer delivery from it. Stop uses
   preserve/discard; paused drafts require explicit resends; Edit & Resend uses preserve/keep,
   access revocation preserve/discard. Limit create/restore fences to initialization.
 - Promote only proven non-delivery via `steerTurnStatuses`, never producer pointers.
   Unknown never replays; RPC ACKs never revive history. Encrypted recovery preserves terminal
   decisions and newer pointers, closes partial replies with one notice, and isolates unrelated failures.
-- MCP selection or mounted-configuration changes retire ACP between prompts; such steers become new turns.
-- Steer fails closed when requested agent, MCP, model, mode, or config options differ from the
-  active turn's live config (including after `configPolicy: 'apply'` rejections), promoting the
-  message to a new turn; publish deferred steer config side effects only after `applied`.
+- MCP selection or mounted-configuration changes retire ACP between prompts and promote Steer to a new turn.
+- Promote Steer on any live Agent, MCP, model, mode or config mismatch, including
+  `configPolicy: 'apply'` rejections. Publish deferred config effects only after `applied`.
 - Config uses its owner signal; fence mutations after interrupt.
 - Resume must REOPEN the in-progress assistant entry, clearing
   `finished`/`endedAt`/`permissionWaitMs` there only; never write `finished=false` from teardown.
