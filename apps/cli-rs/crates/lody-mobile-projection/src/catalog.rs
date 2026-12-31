@@ -7,11 +7,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-mod placement;
-
-use placement::{
-    Placements, compare_manual_order, group_by_placeholder, placed_input, resolve_placements,
-    sv_woken, with_followers,
+pub use crate::status_rules::{
+    compare_fractional_indices, fractional_index_key_between, is_pin_order_key,
+};
+use crate::status_rules::{
+    Placements, RawTier, StatusViewSessionInput, compare_manual_order, group_by_placeholder,
+    placed_input, resolve_placements, sort_pinned_entries, sv_idle, sv_row_activity,
+    sv_tier_change_at, sv_unread, sv_woken, with_followers,
 };
 
 /// A single scanned Flock entry (`key` + optional `value`; `None` means deleted/absent).
@@ -2008,198 +2010,8 @@ fn hex_digit(b: u8) -> Option<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Loro FractionalIndex & StatusView layout projection
+// StatusView layout projection (shared rules live in `crate::status_rules`)
 // ---------------------------------------------------------------------------
-
-const FI_TERMINATOR: u8 = 0x80;
-const FI_DEFAULT: &str = "80";
-
-fn fi_hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
-    if hex.is_empty() || !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    let bytes = hex.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for &[hi_b, lo_b] in bytes.as_chunks::<2>().0 {
-        let hi = hex_digit(hi_b)?;
-        let lo = hex_digit(lo_b)?;
-        out.push((hi << 4) | lo);
-    }
-    Some(out)
-}
-
-fn fi_bytes_to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
-}
-
-/// Returns `true` when `value` is a valid non-zero `@loro-dev/fractional-index` key.
-pub fn is_pin_order_key(value: &str) -> bool {
-    let Some(bytes) = fi_hex_to_bytes(value) else {
-        return false;
-    };
-    bytes.iter().any(|&b| b != 0)
-}
-
-/// Compares two order keys matching `FractionalIndex.compare` (falling back to lexical order).
-pub fn compare_fractional_indices(left: &str, right: &str) -> std::cmp::Ordering {
-    match (fi_hex_to_bytes(left), fi_hex_to_bytes(right)) {
-        (Some(lb), Some(rb)) => lb.cmp(&rb),
-        _ => left.cmp(right),
-    }
-}
-
-fn fi_from_unterminated(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len() + 1);
-    out.extend_from_slice(bytes);
-    out.push(FI_TERMINATOR);
-    out
-}
-
-fn fi_new_before_unterminated(bytes: &[u8]) -> Option<Vec<u8>> {
-    for (i, &byte) in bytes.iter().enumerate() {
-        if byte > FI_TERMINATOR {
-            return Some(bytes[..i].to_vec());
-        }
-        if byte > 0 {
-            let mut out = bytes[..=i].to_vec();
-            out[i] = byte - 1;
-            return Some(out);
-        }
-    }
-    None
-}
-
-fn fi_new_after_unterminated(bytes: &[u8]) -> Vec<u8> {
-    for (i, &byte) in bytes.iter().enumerate() {
-        if byte < FI_TERMINATOR {
-            return bytes[..i].to_vec();
-        }
-        if byte < 0xFF {
-            let mut out = bytes[..=i].to_vec();
-            out[i] = byte + 1;
-            return out;
-        }
-    }
-    bytes.to_vec()
-}
-
-fn fi_new_between_at(left: &[u8], right: &[u8], i: usize) -> Vec<u8> {
-    let lb = left[i];
-    let diff = right[i] - lb;
-    if diff > 1 {
-        let mut out = left[..=i].to_vec();
-        out[i] = lb + (diff / 2);
-        return out;
-    }
-    let mut out = left[..=i].to_vec();
-    out.extend_from_slice(&fi_new_after_unterminated(&left[i + 1..]));
-    out
-}
-
-fn fi_new_between_unterminated(left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
-    let min_len = left.len().min(right.len());
-    if min_len == 0 {
-        return None;
-    }
-    let shorter_len = min_len - 1;
-    for i in 0..shorter_len {
-        if right[i] > left[i] {
-            return Some(fi_new_between_at(left, right, i));
-        }
-        if right[i] < left[i] {
-            return None;
-        }
-    }
-    let i = shorter_len;
-    let split = shorter_len + 1;
-    if left.len() < right.len() {
-        if right[i] < left[i] {
-            return None;
-        }
-        let suffix = &right[split..];
-        if suffix.iter().all(|&b| b == 0) {
-            return if left[i] < right[i] {
-                Some(fi_new_between_at(left, right, i))
-            } else {
-                None
-            };
-        }
-        let mut out = right[..split].to_vec();
-        out.extend_from_slice(&fi_new_before_unterminated(suffix)?);
-        return Some(out);
-    }
-    if left.len() == right.len() {
-        return if left[i] < right[i] {
-            Some(fi_new_between_at(left, right, i))
-        } else {
-            None
-        };
-    }
-    if left[i] >= right[i] {
-        return None;
-    }
-    let mut out = left[..split].to_vec();
-    out.extend_from_slice(&fi_new_after_unterminated(&left[split..]));
-    Some(out)
-}
-
-/// Computes a `@loro-dev/fractional-index` key strictly between optional `lower` and `upper`.
-pub fn fractional_index_key_between(lower: Option<&str>, upper: Option<&str>) -> String {
-    let lb = lower.filter(|s| !s.is_empty()).and_then(fi_hex_to_bytes);
-    let ub = upper.filter(|s| !s.is_empty()).and_then(fi_hex_to_bytes);
-    match (lb, ub) {
-        (Some(l), Some(u)) => {
-            if l >= u {
-                fi_bytes_to_hex(&fi_from_unterminated(&fi_new_after_unterminated(&l)))
-            } else if let Some(mid) = fi_new_between_unterminated(&l, &u) {
-                fi_bytes_to_hex(&fi_from_unterminated(&mid))
-            } else {
-                fi_bytes_to_hex(&fi_from_unterminated(&fi_new_after_unterminated(&l)))
-            }
-        }
-        (Some(l), None) => fi_bytes_to_hex(&fi_from_unterminated(&fi_new_after_unterminated(&l))),
-        (None, Some(u)) => fi_new_before_unterminated(&u)
-            .map(|b| fi_bytes_to_hex(&fi_from_unterminated(&b)))
-            .unwrap_or_else(|| FI_DEFAULT.to_string()),
-        (None, None) => FI_DEFAULT.to_string(),
-    }
-}
-
-const STATUS_VIEW_IDLE_AFTER_MS: f64 = 7.0 * 86_400_000.0;
-
-#[derive(Debug, Clone)]
-struct StatusViewSessionInput {
-    id: String,
-    title: String,
-    last_message_at: Option<f64>,
-    unread_message_at: Option<Option<f64>>,
-    activity_at: f64,
-    last_read_at: Option<f64>,
-    is_pinned: bool,
-    pin_section_id: Option<String>,
-    order_key: Option<String>,
-    snoozed_until: Option<f64>,
-    settled_at: Option<f64>,
-    focus_restored_at: Option<f64>,
-    opened_by_id: Option<String>,
-    is_working: bool,
-    is_waiting_permission: bool,
-    can_manage: bool,
-    can_prefer: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RawTier {
-    Focus,
-    Later,
-    Settled,
-}
 
 fn parse_session_created_ms(raw: &str) -> f64 {
     if let Some(ms) = crate::session::parse_iso8601_epoch_ms(raw) {
@@ -2231,132 +2043,6 @@ fn fallback_status_now_ms(sessions: &[Session]) -> u64 {
         }
     }
     best.max(0.0) as u64
-}
-
-const STATUS_VIEW_WOKEN_DURATION_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
-
-fn expired_snooze_ts(snoozed_until: Option<f64>, now_ms: f64) -> Option<f64> {
-    snoozed_until.filter(|u| u.is_finite() && *u <= now_ms)
-}
-
-fn status_view_woken_at(
-    snoozed_until: Option<f64>,
-    focus_restored_at: Option<f64>,
-    now_ms: f64,
-    last_read_at: Option<f64>,
-) -> Option<f64> {
-    let woke = expired_snooze_ts(snoozed_until, now_ms)?;
-    if now_ms - woke >= STATUS_VIEW_WOKEN_DURATION_MS {
-        return None;
-    }
-    if woke <= focus_restored_at.unwrap_or(0.0) {
-        return None;
-    }
-    if last_read_at
-        .filter(|r| r.is_finite())
-        .is_some_and(|r| r >= woke)
-    {
-        return None;
-    }
-    Some(woke)
-}
-
-fn sv_row_activity(session: &StatusViewSessionInput, _now_ms: f64) -> f64 {
-    session.activity_at.max(0.0)
-}
-
-fn sv_unread(session: &StatusViewSessionInput, _now_ms: f64) -> bool {
-    if session.opened_by_id.is_some() {
-        return false;
-    }
-    let effective = match session.unread_message_at {
-        Some(None) => None,
-        Some(Some(ts)) if ts.is_finite() => Some(ts),
-        _ => session.last_message_at.filter(|n| n.is_finite()),
-    };
-    let Some(eff) = effective else {
-        return false;
-    };
-    session
-        .last_read_at
-        .filter(|n| n.is_finite())
-        .is_none_or(|read| eff > read)
-}
-
-fn sv_tier(session: &StatusViewSessionInput, now_ms: f64) -> RawTier {
-    if session.is_waiting_permission {
-        return RawTier::Focus;
-    }
-    if let Some(until) = session.snoozed_until
-        && until.is_finite()
-        && until > now_ms
-    {
-        return RawTier::Later;
-    }
-    let effective_msg = session
-        .activity_at
-        .max(0.0)
-        .max(expired_snooze_ts(session.snoozed_until, now_ms).unwrap_or(0.0));
-    if let Some(settled) = session.settled_at
-        && settled.is_finite()
-        && settled > 0.0
-        && effective_msg <= settled
-    {
-        return RawTier::Settled;
-    }
-    RawTier::Focus
-}
-
-fn sv_attention_at(session: &StatusViewSessionInput, now_ms: f64) -> f64 {
-    session
-        .activity_at
-        .max(0.0)
-        .max(expired_snooze_ts(session.snoozed_until, now_ms).unwrap_or(0.0))
-        .max(session.focus_restored_at.unwrap_or(0.0))
-}
-
-fn sv_idle(session: &StatusViewSessionInput, now_ms: f64) -> bool {
-    if session.is_waiting_permission || session.is_working {
-        return false;
-    }
-    if sv_tier(session, now_ms) != RawTier::Focus {
-        return false;
-    }
-    let at = sv_attention_at(session, now_ms);
-    at > 0.0 && (now_ms - at) >= STATUS_VIEW_IDLE_AFTER_MS
-}
-
-fn sv_tier_change_at(session: &StatusViewSessionInput, now_ms: f64) -> Option<f64> {
-    if let Some(until) = session.snoozed_until
-        && until.is_finite()
-        && until > now_ms
-    {
-        return Some(until);
-    }
-    if sv_tier(session, now_ms) != RawTier::Focus {
-        return None;
-    }
-    let mut next: Option<f64> = None;
-    let mut consider = |at: f64| {
-        if at.is_finite() && at > now_ms && next.is_none_or(|cur| at < cur) {
-            next = Some(at);
-        }
-    };
-    if let Some(woke) = status_view_woken_at(
-        session.snoozed_until,
-        session.focus_restored_at,
-        now_ms,
-        session.last_read_at,
-    ) {
-        consider(woke + STATUS_VIEW_WOKEN_DURATION_MS);
-    }
-    if !session.is_waiting_permission && !session.is_working {
-        let at = sv_attention_at(session, now_ms);
-        if at > 0.0 {
-            consider(at + STATUS_VIEW_IDLE_AFTER_MS);
-        }
-    }
-    next
 }
 
 fn normalize_row_id(val: Option<&str>) -> Option<String> {
@@ -2568,20 +2254,6 @@ fn build_status_view_layout_for_scope(
         }
     }
 
-    fn sort_pinned<'a>(
-        mut entries: Vec<(&'a StatusViewSessionInput, Option<&str>, Option<&str>, f64)>,
-    ) -> Vec<&'a StatusViewSessionInput> {
-        entries.sort_by(|a, b| match (a.2, b.2) {
-            (Some(lk), Some(rk)) => {
-                compare_fractional_indices(lk, rk).then_with(|| a.0.id.cmp(&b.0.id))
-            }
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => b.3.total_cmp(&a.3).then_with(|| a.0.id.cmp(&b.0.id)),
-        });
-        entries.into_iter().map(|e| e.0).collect()
-    }
-
     for group in followers.values_mut() {
         group.sort_by(|a, b| {
             let key =
@@ -2593,7 +2265,7 @@ fn build_status_view_layout_for_scope(
     let mut pinned = Vec::with_capacity(ordered_sections.len() + 1);
     let default_items = with_followers(
         &followers,
-        sort_pinned(buckets.remove(&None).unwrap_or_default()),
+        sort_pinned_entries(buckets.remove(&None).unwrap_or_default()),
     );
     pinned.push(StatusViewPinnedSection {
         section_id: None,
@@ -2609,7 +2281,7 @@ fn build_status_view_layout_for_scope(
     for sec in &ordered_sections {
         let sec_items = with_followers(
             &followers,
-            sort_pinned(buckets.remove(&Some(sec.id.as_str())).unwrap_or_default()),
+            sort_pinned_entries(buckets.remove(&Some(sec.id.as_str())).unwrap_or_default()),
         );
         pinned.push(StatusViewPinnedSection {
             section_id: Some(sec.id.clone()),

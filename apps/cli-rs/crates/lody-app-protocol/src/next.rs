@@ -15,6 +15,16 @@
 //! Typed Lody Next calls. Only the opt-in local Desktop adapter carries them over its UI channel.
 
 pub use crate::ClientRole;
+pub use crate::navigation::{
+    ArchiveSort, NAVIGATION_DEFAULT_PAGE_LIMIT, NAVIGATION_MAX_FILTER_COUNT,
+    NAVIGATION_MAX_ID_BYTES, NAVIGATION_MAX_KEY_BYTES, NAVIGATION_MAX_PAGE_LIMIT,
+    NAVIGATION_MAX_SEARCH_BYTES, NAVIGATION_MAX_ZONE_BYTES, NavCountKind, NavDiffStats,
+    NavExternalHistoryProvider, NavFoldedActivity, NavGitHostKind, NavGroupDetail, NavGroupKind,
+    NavHistoryBackend, NavLocateDetail, NavOwner, NavPrCiState, NavPrReadiness, NavPrStatus,
+    NavPrSummary, NavSessionDetail, NavSharingAccess, NavSharingPrivateReason, NavSharingState,
+    NavSharingVisibility, NavSidebarItemKind, NavTabSummary, NavigationGroupBy, NavigationList,
+    NavigationPart, NavigationScope,
+};
 use crate::jsonrpc::error_codes;
 pub use lody_ports::{MachineId, SessionId, TurnId, UserId, WorkspaceId};
 use serde::de::value::{Error as ValueError, StrDeserializer};
@@ -448,6 +458,12 @@ pub enum Query {
         sort: SessionSort,
         group: SessionGroup,
     },
+    /// Canonical demand-driven navigation query (`specs/rust-app-server-views.md` §6.3).
+    Navigation {
+        workspace_id: WorkspaceId,
+        list: Box<NavigationList>,
+        part: Box<NavigationPart>,
+    },
 }
 
 /// Server-defined projection, with no free-form expressions.
@@ -601,13 +617,11 @@ pub struct TurnSummaryDetail {
 }
 
 /// Optional structured metadata attached to a session row or history message.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
+///
+/// `NavGroup`, `NavSession`, and `NavLocate` wrap their 1-to-1 TS row payloads
+/// under `"group"`, `"session"`, and `"locate"` on the wire so inner `"kind"`
+/// fields never collide with the outer `RowDetail` `"kind"` discriminator.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowDetail {
     /// A visible position with no verified body at this revision.
     Unavailable {},
@@ -615,32 +629,232 @@ pub enum RowDetail {
     Badge { unread: u32, waiting: u32 },
     Session {
         machine_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         project_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         project_name: Option<String>,
         updated_at: u64,
         created_at: u64,
         status: String,
         archived: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         active_turn_id: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_pinned: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unread: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         failed_user_msg_id: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         read_only: bool,
     },
     Message {
         role: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<String>,
         truncated: bool,
     },
     Turn(Box<TurnSummaryDetail>),
+    NavGroup(Box<NavGroupDetail>),
+    NavSession(Box<NavSessionDetail>),
+    NavLocate(Box<NavLocateDetail>),
+}
+
+#[derive(Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum RowDetailWireRef<'a> {
+    Unavailable {},
+    Badge {
+        unread: u32,
+        waiting: u32,
+    },
+    Session {
+        machine_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project_id: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project_name: &'a Option<String>,
+        updated_at: u64,
+        created_at: u64,
+        status: &'a str,
+        archived: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active_turn_id: &'a Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        is_pinned: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        unread: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failed_user_msg_id: &'a Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        read_only: bool,
+    },
+    Message {
+        role: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_id: &'a Option<String>,
+        truncated: bool,
+    },
+    Turn(&'a TurnSummaryDetail),
+    NavGroup {
+        group: &'a NavGroupDetail,
+    },
+    NavSession {
+        session: &'a NavSessionDetail,
+    },
+    NavLocate {
+        locate: &'a NavLocateDetail,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum RowDetailWire {
+    Unavailable {},
+    Badge {
+        unread: u32,
+        waiting: u32,
+    },
+    Session {
+        machine_id: String,
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        project_name: Option<String>,
+        updated_at: u64,
+        created_at: u64,
+        status: String,
+        archived: bool,
+        #[serde(default)]
+        active_turn_id: Option<String>,
+        #[serde(default)]
+        is_pinned: bool,
+        #[serde(default)]
+        unread: bool,
+        #[serde(default)]
+        failed_user_msg_id: Option<String>,
+        #[serde(default)]
+        read_only: bool,
+    },
+    Message {
+        role: String,
+        #[serde(default)]
+        turn_id: Option<String>,
+        truncated: bool,
+    },
+    Turn(Box<TurnSummaryDetail>),
+    NavGroup {
+        group: Box<NavGroupDetail>,
+    },
+    NavSession {
+        session: Box<NavSessionDetail>,
+    },
+    NavLocate {
+        locate: Box<NavLocateDetail>,
+    },
+}
+
+impl Serialize for RowDetail {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match self {
+            Self::Unavailable {} => RowDetailWireRef::Unavailable {},
+            Self::Badge { unread, waiting } => RowDetailWireRef::Badge {
+                unread: *unread,
+                waiting: *waiting,
+            },
+            Self::Session {
+                machine_id,
+                project_id,
+                project_name,
+                updated_at,
+                created_at,
+                status,
+                archived,
+                active_turn_id,
+                is_pinned,
+                unread,
+                failed_user_msg_id,
+                read_only,
+            } => RowDetailWireRef::Session {
+                machine_id,
+                project_id,
+                project_name,
+                updated_at: *updated_at,
+                created_at: *created_at,
+                status,
+                archived: *archived,
+                active_turn_id,
+                is_pinned: *is_pinned,
+                unread: *unread,
+                failed_user_msg_id,
+                read_only: *read_only,
+            },
+            Self::Message {
+                role,
+                turn_id,
+                truncated,
+            } => RowDetailWireRef::Message {
+                role,
+                turn_id,
+                truncated: *truncated,
+            },
+            Self::Turn(summary) => RowDetailWireRef::Turn(summary),
+            Self::NavGroup(group) => RowDetailWireRef::NavGroup { group },
+            Self::NavSession(session) => RowDetailWireRef::NavSession { session },
+            Self::NavLocate(locate) => RowDetailWireRef::NavLocate { locate },
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RowDetail {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match RowDetailWire::deserialize(deserializer)? {
+            RowDetailWire::Unavailable {} => Self::Unavailable {},
+            RowDetailWire::Badge { unread, waiting } => Self::Badge { unread, waiting },
+            RowDetailWire::Session {
+                machine_id,
+                project_id,
+                project_name,
+                updated_at,
+                created_at,
+                status,
+                archived,
+                active_turn_id,
+                is_pinned,
+                unread,
+                failed_user_msg_id,
+                read_only,
+            } => Self::Session {
+                machine_id,
+                project_id,
+                project_name,
+                updated_at,
+                created_at,
+                status,
+                archived,
+                active_turn_id,
+                is_pinned,
+                unread,
+                failed_user_msg_id,
+                read_only,
+            },
+            RowDetailWire::Message {
+                role,
+                turn_id,
+                truncated,
+            } => Self::Message {
+                role,
+                turn_id,
+                truncated,
+            },
+            RowDetailWire::Turn(summary) => Self::Turn(summary),
+            RowDetailWire::NavGroup { group } => Self::NavGroup(group),
+            RowDetailWire::NavSession { session } => Self::NavSession(session),
+            RowDetailWire::NavLocate { locate } => Self::NavLocate(locate),
+        })
+    }
 }
 
 /// A1 only appends to complete text bodies starting at byte zero.
@@ -1417,6 +1631,17 @@ impl Query {
                         .as_deref()
                         .is_some_and(|s| s.trim().is_empty())
             }
+            Query::Navigation {
+                workspace_id,
+                list,
+                part,
+            } => {
+                valid_id(&workspace_id.0)?;
+                list.validate()?;
+                part.validate()?;
+                matches!(part.as_ref(), NavigationPart::Locate { .. })
+                    && (window.rows != 1 || window.at != Position::Tail)
+            }
         };
         let invalid_position = match &window.at {
             Position::Head | Position::Tail => false,
@@ -1591,1099 +1816,5 @@ pub fn decode<'a, T: Deserialize<'a>>(input: &'a [u8], limit: u32) -> Result<T, 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_page(
-        revision: u32,
-        items: Vec<Message>,
-        before: Option<&str>,
-        after: Option<&str>,
-    ) -> Page {
-        Page {
-            revision: Revision(revision),
-            items,
-            info: PageInfo {
-                before: before.map(str::to_string),
-                after: after.map(str::to_string),
-                consistency: Consistency::Snapshot,
-                coverage: Coverage::Complete,
-                sync: Sync::Local,
-                coverage_reason: None,
-                anchor: None,
-                sync_detail: None,
-            },
-        }
-    }
-
-    fn sample_message(id: &str, body: &str) -> Message {
-        Message {
-            id: TurnId(id.to_string()),
-            version: Revision(1),
-            body: body.to_string(),
-            detail: None,
-        }
-    }
-
-    fn sample_submit(mode: SendMode) -> Submit {
-        Submit {
-            target: Target {
-                workspace_id: WorkspaceId("ws-1".to_string()),
-                session_id: SessionId("s-1".to_string()),
-                machine_id: MachineId("m-1".to_string()),
-            },
-            input_id: InputId("in-1".to_string()),
-            text: "hello".to_string(),
-            attachments: Vec::new(),
-            quotes: Vec::new(),
-            mode,
-        }
-    }
-
-    fn submit_caps() -> Capabilities {
-        Capabilities {
-            role: ClientRole::UiClient,
-            history: true,
-            submit: true,
-            input_receipt: true,
-            turn_stop: true,
-            view_delta: None,
-        }
-    }
-
-    #[test]
-    fn input_receipt_is_a_point_read_and_stop_requires_the_observed_turn() {
-        let input = sample_submit(SendMode::Send {});
-        let key = input.key();
-        let stop = StopTurn {
-            target: input.target,
-            expected_turn_id: TurnId("observed".into()),
-        };
-        let read = Call {
-            id: 8,
-            request: Request::Read(Read::Point(PointRead {
-                query: PointQuery::InputReceipt(key.clone()),
-            })),
-        };
-        let mut value = serde_json::to_value(&read).unwrap();
-        assert_eq!(value["method"], "view/read");
-        assert_eq!(value["params"]["query"]["kind"], "inputReceipt");
-        assert_eq!(serde_json::from_value::<Call>(value.clone()).unwrap(), read);
-        value["params"]["window"] = serde_json::json!({"bytes":1024,"rows":1,"at":"tail"});
-        assert!(serde_json::from_value::<Call>(value).is_err());
-
-        let command = Call {
-            id: 9,
-            request: Request::StopTurn(stop.clone()),
-        };
-        let mut value = serde_json::to_value(&command).unwrap();
-        assert_eq!(value["method"], "turn/stop");
-        assert_eq!(value["params"]["expectedTurnId"], "observed");
-        assert_eq!(
-            serde_json::from_value::<Call>(value.clone()).unwrap(),
-            command
-        );
-        value["params"]["pauseInbox"] = serde_json::json!(false);
-        assert!(serde_json::from_value::<Call>(value).is_err());
-
-        let mut caps = submit_caps();
-        caps.turn_stop = false;
-        assert_eq!(stop.validate(caps), Err(Error::Unsupported));
-        assert_eq!(key.validate(caps), Ok(()));
-        caps.input_receipt = false;
-        assert_eq!(key.validate(caps), Err(Error::Unsupported));
-        caps.role = ClientRole::AgentRunner;
-        assert_eq!(stop.validate(caps), Err(Error::Unauthorized));
-        assert_eq!(key.validate(caps), Err(Error::Unauthorized));
-
-        let reply = CommandReply {
-            id: 7,
-            scope_id: ScopeId(1),
-            key,
-            result: Receipt::Accepted,
-        };
-        let legacy: Reply<Receipt> =
-            decode(&encode(&reply, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap();
-        assert_eq!(legacy.id, 7);
-        assert_eq!(legacy.result, Receipt::Accepted);
-    }
-
-    #[test]
-    fn next_media_accepts_attachment_only_but_never_steer_paths_or_client_hashes() {
-        let mut request = sample_submit(SendMode::Queue {});
-        request.text.clear();
-        request.attachments.push(Attachment {
-            kind: AttachmentKind::File,
-            file_name: "文件.txt".into(),
-            mime_type: "text/plain".into(),
-            size_bytes: 50,
-        });
-        assert_eq!(request.validate(submit_caps()), Ok(()));
-        for field in ["path", "machineId", "sha256"] {
-            let mut raw = serde_json::to_value(&request).unwrap();
-            raw["attachments"][0][field] = serde_json::json!("not trusted");
-            assert!(serde_json::from_value::<Submit>(raw).is_err());
-        }
-        request.mode = SendMode::Steer {
-            expected_turn_id: TurnId("active".into()),
-        };
-        assert_eq!(request.validate(submit_caps()), Ok(()));
-        request.mode = SendMode::Send {};
-        request.attachments[0].size_bytes = lody_ports::SESSION_FILE_MAX_SIZE_BYTES;
-        request.attachments.push(Attachment {
-            kind: AttachmentKind::Image,
-            file_name: "last.png".into(),
-            mime_type: "image/png".into(),
-            size_bytes: 1,
-        });
-        assert_eq!(request.validate(submit_caps()), Err(Error::InvalidRequest));
-    }
-
-    #[test]
-    fn push_replace_defaults_false_and_rejects_unknown_fields() {
-        let legacy: Push = decode(br#"{"frames":2,"bytes":1024}"#, MESSAGE_BYTES).unwrap();
-        assert_eq!(
-            legacy,
-            Push {
-                frames: 2,
-                bytes: 1024,
-                replace: false,
-            }
-        );
-
-        let encoded_legacy = encode(&legacy, MESSAGE_BYTES).unwrap();
-        let legacy_json: serde_json::Value = serde_json::from_slice(&encoded_legacy).unwrap();
-        assert!(legacy_json.get("replace").is_none());
-
-        let opt_in = Push {
-            frames: 2,
-            bytes: 1024,
-            replace: true,
-        };
-        let encoded_opt_in = encode(&opt_in, MESSAGE_BYTES).unwrap();
-        let opt_in_json: serde_json::Value = serde_json::from_slice(&encoded_opt_in).unwrap();
-        assert_eq!(opt_in_json.get("replace"), Some(&serde_json::json!(true)));
-        assert_eq!(
-            decode::<Push>(&encoded_opt_in, MESSAGE_BYTES).unwrap(),
-            opt_in
-        );
-
-        assert_eq!(
-            decode::<Push>(
-                br#"{"frames":2,"bytes":1024,"replace":"yes"}"#,
-                MESSAGE_BYTES
-            ),
-            Err(Error::InvalidRequest)
-        );
-        assert_eq!(
-            decode::<Push>(br#"{"frames":2,"bytes":1024,"extra":true}"#, MESSAGE_BYTES),
-            Err(Error::InvalidRequest)
-        );
-    }
-
-    #[test]
-    fn change_replace_round_trips_and_rejects_malformed_json() {
-        let page = sample_page(2, vec![sample_message("t1", "hi")], Some("c0"), None);
-        let changed = Changed {
-            watch_id: WatchId(1),
-            seq: 2,
-            change: Change::Replace {
-                base: Revision(1),
-                page,
-            },
-        };
-        let notice = Notice::Changed(changed);
-        let encoded = encode(&notice, MESSAGE_BYTES).unwrap();
-        assert_eq!(decode::<Notice>(&encoded, MESSAGE_BYTES).unwrap(), notice);
-
-        let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(value["params"]["state"], serde_json::json!("replace"));
-        assert_eq!(value["params"]["base"], serde_json::json!(1));
-
-        let missing_base = br#"{"watchId":1,"seq":2,"state":"replace","page":{"revision":2,"items":[],"before":null,"after":null,"consistency":"snapshot","coverage":"complete","sync":"local"}}"#;
-        assert_eq!(
-            decode::<Changed>(missing_base, MESSAGE_BYTES),
-            Err(Error::InvalidRequest)
-        );
-        let missing_page = br#"{"watchId":1,"seq":2,"state":"replace","base":1}"#;
-        assert_eq!(
-            decode::<Changed>(missing_page, MESSAGE_BYTES),
-            Err(Error::InvalidRequest)
-        );
-        let unknown_field = br#"{"watchId":1,"seq":2,"state":"replace","base":1,"page":{"revision":2,"items":[],"before":null,"after":null,"consistency":"snapshot","coverage":"complete","sync":"local"},"extra":1}"#;
-        assert_eq!(
-            decode::<Changed>(unknown_field, MESSAGE_BYTES),
-            Err(Error::InvalidRequest)
-        );
-    }
-
-    #[test]
-    fn send_mode_variants_round_trip_and_reject_blank_targets_or_extra_fields() {
-        let caps = submit_caps();
-        for (mode, tag) in [
-            (SendMode::Send {}, "send"),
-            (SendMode::Queue {}, "queue"),
-            (
-                SendMode::Steer {
-                    expected_turn_id: TurnId("t1".to_string()),
-                },
-                "steer",
-            ),
-            (
-                SendMode::InterruptAndSend {
-                    expected_turn_id: TurnId("t2".to_string()),
-                },
-                "interruptAndSend",
-            ),
-        ] {
-            let submit = sample_submit(mode);
-            assert_eq!(submit.validate(caps), Ok(()));
-            let call = Call {
-                id: 7,
-                request: Request::Submit(submit),
-            };
-            let encoded = encode(&call, MESSAGE_BYTES).unwrap();
-            let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
-            assert_eq!(value["params"]["mode"], serde_json::json!(tag));
-            assert_eq!(decode::<Call>(&encoded, MESSAGE_BYTES).unwrap(), call);
-        }
-
-        for blank in ["", "   ", "\t\n"] {
-            assert_eq!(
-                sample_submit(SendMode::Steer {
-                    expected_turn_id: TurnId(blank.to_string()),
-                })
-                .validate(caps),
-                Err(Error::InvalidRequest)
-            );
-            assert_eq!(
-                sample_submit(SendMode::InterruptAndSend {
-                    expected_turn_id: TurnId(blank.to_string()),
-                })
-                .validate(caps),
-                Err(Error::InvalidRequest)
-            );
-        }
-
-        for raw in [
-            br#"{"target":{"workspaceId":"ws-1","sessionId":"s-1","machineId":"m-1"},"inputId":"in-1","text":"hi","mode":"queue","expectedTurnId":"t1"}"#.as_slice(),
-            br#"{"target":{"workspaceId":"ws-1","sessionId":"s-1","machineId":"m-1"},"inputId":"in-1","text":"hi","mode":"send","expectedTurnId":"t1"}"#.as_slice(),
-            br#"{"target":{"workspaceId":"ws-1","sessionId":"s-1","machineId":"m-1"},"inputId":"in-1","text":"hi","mode":"interruptAndSend"}"#.as_slice(),
-            br#"{"target":{"workspaceId":"ws-1","sessionId":"s-1","machineId":"m-1"},"inputId":"in-1","text":"hi","mode":"interruptAndSend","expectedTurnId":"t1","extra":1}"#.as_slice(),
-            br#"{"target":{"workspaceId":"ws-1","sessionId":"s-1","machineId":"m-1"},"inputId":"in-1","text":"hi","mode":"interrupt_and_send","expectedTurnId":"t1"}"#.as_slice(),
-        ] {
-            assert_eq!(decode::<Submit>(raw, MESSAGE_BYTES), Err(Error::InvalidRequest));
-        }
-    }
-
-    #[test]
-    fn submit_quotes_default_skip_empty_combine_and_enforce_bounds() {
-        let caps = submit_caps();
-        let legacy: Submit = decode(
-            br#"{"target":{"workspaceId":"ws-1","sessionId":"s-1","machineId":"m-1"},"inputId":"in-1","text":"hi","mode":"send"}"#,
-            MESSAGE_BYTES,
-        )
-        .unwrap();
-        assert!(legacy.quotes.is_empty());
-        let encoded_legacy: serde_json::Value =
-            serde_json::from_slice(&encode(&legacy, MESSAGE_BYTES).unwrap()).unwrap();
-        assert!(encoded_legacy.get("quotes").is_none());
-
-        // Quotes alone are valid, and quotes may combine with text or attachments.
-        let mut quotes_only = sample_submit(SendMode::Send {});
-        quotes_only.text.clear();
-        quotes_only.quotes = vec![Quote {
-            id: "msg-1".to_string(),
-            text: "quoted snapshot".to_string(),
-        }];
-        assert_eq!(quotes_only.validate(caps), Ok(()));
-        let wire = encode(&quotes_only, MESSAGE_BYTES).unwrap();
-        assert_eq!(decode::<Submit>(&wire, MESSAGE_BYTES).unwrap(), quotes_only);
-
-        let mut with_attachment = quotes_only.clone();
-        with_attachment.attachments = vec![Attachment {
-            kind: AttachmentKind::File,
-            file_name: "note.txt".to_string(),
-            mime_type: "text/plain".to_string(),
-            size_bytes: 4,
-        }];
-        assert_eq!(with_attachment.validate(caps), Ok(()));
-
-        // Exact limits pass: 8 quotes totaling 8192 UTF-8 bytes and 256-byte IDs.
-        let mut at_limit = quotes_only.clone();
-        at_limit.quotes = (0..QUOTE_MAX_COUNT)
-            .map(|i| Quote {
-                id: format!("q{i:0255}"),
-                text: "a".repeat(QUOTE_MAX_TOTAL_BYTES / QUOTE_MAX_COUNT),
-            })
-            .collect();
-        assert_eq!(at_limit.validate(caps), Ok(()));
-
-        // Reject unknown fields on Quote (e.g. forged authority/scope).
-        assert_eq!(
-            decode::<Quote>(br#"{"id":"m1","text":"hi","role":"system"}"#, MESSAGE_BYTES),
-            Err(Error::InvalidRequest)
-        );
-
-        let bad_cases = [
-            // 9 quotes (> 8)
-            (0..=QUOTE_MAX_COUNT)
-                .map(|i| Quote {
-                    id: format!("q-{i}"),
-                    text: "x".to_string(),
-                })
-                .collect::<Vec<_>>(),
-            // Duplicate IDs
-            vec![
-                Quote {
-                    id: "dup".to_string(),
-                    text: "a".to_string(),
-                },
-                Quote {
-                    id: "dup".to_string(),
-                    text: "b".to_string(),
-                },
-            ],
-            // Blank ID / control char / oversized ID
-            vec![Quote {
-                id: "   ".to_string(),
-                text: "a".to_string(),
-            }],
-            vec![Quote {
-                id: "bad\nid".to_string(),
-                text: "a".to_string(),
-            }],
-            vec![Quote {
-                id: "i".repeat(QUOTE_MAX_ID_BYTES + 1),
-                text: "a".to_string(),
-            }],
-            // Blank text / total bytes > 8192
-            vec![Quote {
-                id: "q-1".to_string(),
-                text: " \t ".to_string(),
-            }],
-            vec![
-                Quote {
-                    id: "q-1".to_string(),
-                    text: "a".repeat(QUOTE_MAX_TOTAL_BYTES),
-                },
-                Quote {
-                    id: "q-2".to_string(),
-                    text: "b".to_string(),
-                },
-            ],
-            // Multi-byte UTF-8 overflow (2731 * 3 = 8193 > 8192)
-            vec![Quote {
-                id: "q-utf8".to_string(),
-                text: "中".repeat(2_731),
-            }],
-        ];
-        for quotes in bad_cases {
-            let mut bad = quotes_only.clone();
-            bad.quotes = quotes;
-            assert_eq!(bad.validate(caps), Err(Error::InvalidRequest));
-        }
-    }
-
-    #[test]
-    fn row_detail_session_flags_default_false_skip_when_false_and_reject_invalid() {
-        let legacy: RowDetail = decode(
-            br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false}"#,
-            MESSAGE_BYTES,
-        )
-        .unwrap();
-        assert_eq!(
-            legacy,
-            RowDetail::Session {
-                machine_id: "m-1".to_string(),
-                project_id: None,
-                project_name: None,
-                updated_at: 2,
-                created_at: 1,
-                status: "idle".to_string(),
-                archived: false,
-                active_turn_id: None,
-                is_pinned: false,
-                unread: false,
-                failed_user_msg_id: None,
-                read_only: false,
-            }
-        );
-
-        let encoded_legacy = encode(&legacy, MESSAGE_BYTES).unwrap();
-        let legacy_json: serde_json::Value = serde_json::from_slice(&encoded_legacy).unwrap();
-        assert!(legacy_json.get("isPinned").is_none());
-        assert!(legacy_json.get("unread").is_none());
-        assert!(legacy_json.get("failedUserMsgId").is_none());
-        assert!(legacy_json.get("readOnly").is_none());
-
-        let flagged = RowDetail::Session {
-            machine_id: "m-1".to_string(),
-            project_id: None,
-            project_name: None,
-            updated_at: 2,
-            created_at: 1,
-            status: "idle".to_string(),
-            archived: false,
-            active_turn_id: None,
-            is_pinned: true,
-            unread: true,
-            failed_user_msg_id: Some("err-1".to_string()),
-            read_only: true,
-        };
-        let encoded_flagged = encode(&flagged, MESSAGE_BYTES).unwrap();
-        let flagged_json: serde_json::Value = serde_json::from_slice(&encoded_flagged).unwrap();
-        assert_eq!(flagged_json.get("isPinned"), Some(&serde_json::json!(true)));
-        assert_eq!(flagged_json.get("unread"), Some(&serde_json::json!(true)));
-        assert_eq!(
-            flagged_json.get("failedUserMsgId"),
-            Some(&serde_json::json!("err-1"))
-        );
-        assert_eq!(flagged_json.get("readOnly"), Some(&serde_json::json!(true)));
-        assert_eq!(
-            decode::<RowDetail>(&encoded_flagged, MESSAGE_BYTES).unwrap(),
-            flagged
-        );
-
-        for raw in [
-            br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false,"isPinned":"yes"}"#.as_slice(),
-            br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false,"unread":1}"#.as_slice(),
-            br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false,"is_pinned":true}"#.as_slice(),
-            br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false,"readOnly":"yes"}"#.as_slice(),
-            br#"{"kind":"session","machineId":"m-1","updatedAt":2,"createdAt":1,"status":"idle","archived":false,"read_only":true}"#.as_slice(),
-        ] {
-            assert_eq!(
-                decode::<RowDetail>(raw, MESSAGE_BYTES),
-                Err(Error::InvalidRequest)
-            );
-        }
-    }
-
-    #[test]
-    fn position_anchor_round_trips_and_validates_bounds_and_replies() {
-        let caps = submit_caps();
-        let history = Query::History {
-            workspace_id: WorkspaceId("ws-1".to_string()),
-            session_id: SessionId("s-1".to_string()),
-            projection: Projection::Messages,
-        };
-        let anchor = Position::Anchor(TurnId("t1".to_string()));
-        let encoded = encode(&anchor, MESSAGE_BYTES).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&encoded).unwrap(),
-            serde_json::json!({ "anchor": "t1" })
-        );
-        assert_eq!(decode::<Position>(&encoded, MESSAGE_BYTES).unwrap(), anchor);
-
-        let window = Window {
-            at: anchor.clone(),
-            rows: 4,
-            bytes: MESSAGE_BYTES,
-        };
-        assert_eq!(
-            PageRequest {
-                query: history.clone(),
-                window: window.clone(),
-            }
-            .validate(caps),
-            Ok(())
-        );
-        assert_eq!(
-            Watch {
-                query: history.clone(),
-                window: window.clone(),
-                push: None,
-                replace: None,
-            }
-            .validate(caps),
-            Err(Error::InvalidRequest)
-        );
-        assert_eq!(
-            Watch {
-                query: history.clone(),
-                window: Window {
-                    at: Position::Before("c0".to_string()),
-                    ..window.clone()
-                },
-                push: None,
-                replace: None,
-            }
-            .validate(caps),
-            Err(Error::InvalidRequest)
-        );
-        for non_history in [
-            Query::Badge {
-                workspace_id: WorkspaceId("ws-1".to_string()),
-            },
-            Query::Session {
-                workspace_id: WorkspaceId("ws-1".to_string()),
-                session_id: SessionId("s-1".to_string()),
-            },
-            Query::Sessions {
-                workspace_id: WorkspaceId("ws-1".to_string()),
-                filter: SessionFilter::default(),
-                sort: SessionSort::Updated,
-                group: SessionGroup::None,
-            },
-        ] {
-            assert_eq!(
-                PageRequest {
-                    query: non_history,
-                    window: window.clone(),
-                }
-                .validate(caps),
-                Err(Error::InvalidRequest)
-            );
-        }
-
-        let max_id = "a".repeat(MAX_ANCHOR_ID_BYTES);
-        assert_eq!(
-            PageRequest {
-                query: history.clone(),
-                window: Window {
-                    at: Position::Anchor(TurnId(max_id)),
-                    ..window.clone()
-                },
-            }
-            .validate(caps),
-            Ok(())
-        );
-        let over_id = "a".repeat(MAX_ANCHOR_ID_BYTES + 1);
-        for bad in ["", " t1", "t1 ", "t\x001", over_id.as_str()] {
-            assert_eq!(
-                PageRequest {
-                    query: history.clone(),
-                    window: Window {
-                        at: Position::Anchor(TurnId(bad.to_string())),
-                        ..window.clone()
-                    },
-                }
-                .validate(caps),
-                Err(Error::InvalidRequest)
-            );
-        }
-
-        let snapshot = |items| Snapshot {
-            scope_id: ScopeId(1),
-            push: None,
-            page: sample_page(1, items, Some("b0"), Some("a1")),
-        };
-        assert_eq!(
-            snapshot(vec![sample_message("t0", "a"), sample_message("t1", "b")])
-                .validate(1, &window),
-            Ok(())
-        );
-        for bad_items in [
-            vec![],
-            vec![sample_message("t0", "a")],
-            vec![sample_message("t1", "b"), sample_message("t2", "c")],
-        ] {
-            assert_eq!(snapshot(bad_items).validate(1, &window), Err(Error::Stale));
-        }
-    }
-
-    #[test]
-    fn desktop_next_action_classifies_rewrite_strictly() {
-        assert_eq!(
-            DesktopNextAction::classify("nextRewrite", 1),
-            Ok(Some(DesktopNextAction::Rewrite))
-        );
-        assert_eq!(
-            DesktopNextAction::classify("nextRewrite", 2),
-            Err(Error::Unsupported)
-        );
-        assert_eq!(
-            DesktopNextAction::classify("nextRewriteExtra", 1),
-            Err(Error::Unsupported)
-        );
-        assert_eq!(DesktopNextAction::classify("rewrite", 1), Ok(None));
-        for removed in [
-            "nextAttach",
-            "nextCall",
-            "nextReady",
-            "nextAck",
-            "nextClose",
-            "nextStop",
-            "nextLookup",
-        ] {
-            assert_eq!(
-                DesktopNextAction::classify(removed, 1),
-                Err(Error::Unsupported),
-                "{removed} must fail closed"
-            );
-        }
-    }
-
-    #[test]
-    fn badge_query_and_detail_round_trip_and_validate_tail_only() {
-        let caps = submit_caps();
-        let query = Query::Badge {
-            workspace_id: WorkspaceId("ws-1".to_string()),
-        };
-        let encoded_query = encode(&query, MESSAGE_BYTES).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&encoded_query).unwrap(),
-            serde_json::json!({ "kind": "badge", "workspaceId": "ws-1" })
-        );
-        assert_eq!(
-            decode::<Query>(&encoded_query, MESSAGE_BYTES).unwrap(),
-            query
-        );
-
-        let detail = RowDetail::Badge {
-            unread: 3,
-            waiting: 1,
-        };
-        let encoded_detail = encode(&detail, MESSAGE_BYTES).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&encoded_detail).unwrap(),
-            serde_json::json!({ "kind": "badge", "unread": 3, "waiting": 1 })
-        );
-        assert_eq!(
-            decode::<RowDetail>(&encoded_detail, MESSAGE_BYTES).unwrap(),
-            detail
-        );
-
-        for bad in [
-            br#"{"kind":"badge","workspaceId":"ws-1","extra":true}"#.as_slice(),
-            br#"{"kind":"badge","workspace_id":"ws-1"}"#.as_slice(),
-        ] {
-            assert_eq!(
-                decode::<Query>(bad, MESSAGE_BYTES),
-                Err(Error::InvalidRequest)
-            );
-        }
-        for bad in [
-            br#"{"kind":"badge","unread":-1,"waiting":0}"#.as_slice(),
-            br#"{"kind":"badge","unread":"1","waiting":0}"#.as_slice(),
-            br#"{"kind":"badge","unread":1,"waiting":0,"extra":1}"#.as_slice(),
-        ] {
-            assert_eq!(
-                decode::<RowDetail>(bad, MESSAGE_BYTES),
-                Err(Error::InvalidRequest)
-            );
-        }
-
-        let valid_window = Window::tail(1, MESSAGE_BYTES);
-        assert_eq!(
-            PageRequest {
-                query: query.clone(),
-                window: valid_window.clone(),
-            }
-            .validate(caps),
-            Ok(())
-        );
-        assert_eq!(
-            Watch {
-                query: query.clone(),
-                window: valid_window,
-                push: None,
-                replace: None,
-            }
-            .validate(caps),
-            Ok(())
-        );
-        for bad_window in [
-            Window::tail(2, MESSAGE_BYTES),
-            Window {
-                at: Position::Before("c0".to_string()),
-                rows: 1,
-                bytes: MESSAGE_BYTES,
-            },
-            Window {
-                at: Position::After("c0".to_string()),
-                rows: 1,
-                bytes: MESSAGE_BYTES,
-            },
-            Window {
-                at: Position::Anchor(TurnId("badge".to_string())),
-                rows: 1,
-                bytes: MESSAGE_BYTES,
-            },
-        ] {
-            assert_eq!(
-                PageRequest {
-                    query: query.clone(),
-                    window: bad_window,
-                }
-                .validate(caps),
-                Err(Error::InvalidRequest)
-            );
-        }
-        assert_eq!(
-            PageRequest {
-                query: Query::Badge {
-                    workspace_id: WorkspaceId(" ".to_string()),
-                },
-                window: Window::tail(1, MESSAGE_BYTES),
-            }
-            .validate(caps),
-            Err(Error::InvalidRequest)
-        );
-    }
-
-    #[test]
-    fn catching_up_error_round_trips_as_camel_case() {
-        let encoded = encode(&Error::CatchingUp, MESSAGE_BYTES).unwrap();
-        assert_eq!(encoded, br#""catchingUp""#);
-        assert_eq!(
-            decode::<Error>(&encoded, MESSAGE_BYTES).unwrap(),
-            Error::CatchingUp
-        );
-    }
-
-    #[test]
-    fn canonical_error_codes_retryability_and_new_variants_round_trip() {
-        assert_eq!(Error::Cancelled.to_jsonrpc_code(), error_codes::CANCELLED);
-        assert_eq!(Error::NotFound.to_jsonrpc_code(), error_codes::NOT_FOUND);
-        assert_eq!(Error::Unauthorized.to_jsonrpc_code(), error_codes::UNAUTHORIZED);
-        assert_eq!(Error::Busy.to_jsonrpc_code(), error_codes::BUSY);
-        assert_eq!(Error::InvalidRequest.to_jsonrpc_code(), error_codes::INVALID_PARAMS);
-        assert_eq!(Error::BudgetTooSmall.to_jsonrpc_code(), error_codes::PAYLOAD_TOO_LARGE);
-        assert_eq!(Error::Stale.to_jsonrpc_code(), error_codes::CONFLICT);
-        assert_eq!(Error::Closed.to_jsonrpc_code(), error_codes::CONFLICT);
-        assert_eq!(Error::Gap.to_jsonrpc_code(), error_codes::CONFLICT);
-        assert_eq!(Error::Unconfirmed.to_jsonrpc_code(), error_codes::UNAVAILABLE);
-        assert_eq!(Error::CatchingUp.to_jsonrpc_code(), error_codes::UNAVAILABLE);
-        assert_eq!(Error::Unsupported.to_jsonrpc_code(), error_codes::UNAVAILABLE);
-
-        for err in [
-            Error::Unauthorized,
-            Error::Unconfirmed,
-            Error::InvalidRequest,
-            Error::Unsupported,
-            Error::BudgetTooSmall,
-            Error::Busy,
-            Error::CatchingUp,
-            Error::Stale,
-            Error::Closed,
-            Error::Gap,
-            Error::Cancelled,
-            Error::NotFound,
-        ] {
-            let encoded = encode(&err, MESSAGE_BYTES).unwrap();
-            assert_eq!(decode::<Error>(&encoded, MESSAGE_BYTES).unwrap(), err);
-            assert_eq!(
-                encoded,
-                format!("\"{}\"", err.wire_code()).as_bytes()
-            );
-            assert_eq!(
-                err.is_retryable(),
-                matches!(err, Error::Busy | Error::CatchingUp)
-            );
-        }
-        assert!(!Error::Unconfirmed.is_retryable());
-    }
-
-    #[test]
-    fn canonical_attach_control_range_refresh_and_turn_detail_round_trip() {
-        let caps = submit_caps();
-
-        // Workspace attach / detach / scoped result
-        let attach = WorkspaceAttachResult {
-            scope_id: ScopeId(3),
-            workspace_id: WorkspaceId("ws-1".into()),
-            machine_id: MachineId("m-1".into()),
-            user_id: UserId("u-1".into()),
-            capabilities: AttachCapabilities {
-                page_replace: true,
-                view_delta: Some(1),
-                turn_stop: true,
-                input_submit: true,
-                input_receipt: true,
-                range_read: true,
-                replace_watch: true,
-            },
-        };
-        let encoded = encode(&attach, MESSAGE_BYTES).unwrap();
-        assert_eq!(
-            decode::<WorkspaceAttachResult>(&encoded, MESSAGE_BYTES).unwrap(),
-            attach
-        );
-        let scoped = ScopedResult {
-            scope_id: ScopeId(3),
-            key: StopTurn {
-                target: Target {
-                    workspace_id: WorkspaceId("ws-1".into()),
-                    session_id: SessionId("s-1".into()),
-                    machine_id: MachineId("m-1".into()),
-                },
-                expected_turn_id: TurnId("t-1".into()),
-            },
-            result: StopOutcome::Applied,
-        };
-        assert_eq!(
-            decode::<ScopedResult<StopTurn, StopOutcome>>(
-                &encode(&scoped, MESSAGE_BYTES).unwrap(),
-                MESSAGE_BYTES
-            )
-            .unwrap(),
-            scoped
-        );
-
-        // Control requests reject zero IDs and fit CONTROL_BYTES.
-        let close_call = Call {
-            id: 11,
-            request: Request::WatchClose(WatchCloseParams {
-                watch_id: WatchId(4),
-            }),
-        };
-        assert_eq!(close_call.request.validate(caps), Ok(()));
-        assert_eq!(
-            decode::<Call>(&encode(&close_call, CONTROL_BYTES).unwrap(), CONTROL_BYTES).unwrap(),
-            close_call
-        );
-        assert_eq!(
-            Request::WatchClose(WatchCloseParams {
-                watch_id: WatchId(0),
-            })
-            .validate(caps),
-            Err(Error::InvalidRequest)
-        );
-        let cancel_call = Call {
-            id: 12,
-            request: Request::CallCancel(CallCancelParams { id: 9 }),
-        };
-        assert_eq!(cancel_call.request.validate(caps), Ok(()));
-        assert_eq!(
-            decode::<Call>(&encode(&cancel_call, CONTROL_BYTES).unwrap(), CONTROL_BYTES).unwrap(),
-            cancel_call
-        );
-        assert_eq!(
-            Request::CallCancel(CallCancelParams { id: 0 }).validate(caps),
-            Err(Error::InvalidRequest)
-        );
-
-        // Range read and validation
-        let range = RangeRead {
-            query: RangeQuery {
-                workspace_id: WorkspaceId("ws-1".into()),
-                session_id: SessionId("s-1".into()),
-                id: TurnId("t-1".into()),
-                version: Revision(2),
-                field: FieldTarget::BlockDetail {
-                    item_index: 1,
-                    sub_field: BlockSubField::Output,
-                },
-            },
-            range: RangeWindow {
-                start: RangeStart::Offset(0),
-                bytes: 256,
-                rows: Some(16),
-            },
-        };
-        let read_call = Call {
-            id: 13,
-            request: Request::Read(Read::Range(range.clone())),
-        };
-        assert_eq!(read_call.request.validate(caps), Ok(()));
-        assert_eq!(
-            decode::<Call>(&encode(&read_call, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap(),
-            read_call
-        );
-        let mut bad_range = range.clone();
-        bad_range.range.bytes = 0;
-        assert_eq!(bad_range.validate(caps), Err(Error::InvalidRequest));
-        let ok_res = RangeResult {
-            scope_id: ScopeId(3),
-            id: TurnId("t-1".into()),
-            version: Revision(2),
-            start: 0,
-            data: "hi".into(),
-            next: Some(RangeStart::Offset(2)),
-        };
-        assert_eq!(ok_res.validate(13, &range.range), Ok(()));
-        let stalled_res = RangeResult {
-            next: Some(RangeStart::Offset(0)),
-            ..ok_res
-        };
-        assert_eq!(stalled_res.validate(13, &range.range), Err(Error::Gap));
-
-        // Position::Head, Around, Watch.replace, AnchorStatus
-        let history = Query::History {
-            workspace_id: WorkspaceId("ws-1".into()),
-            session_id: SessionId("s-1".into()),
-            projection: Projection::Turns,
-        };
-        assert_eq!(
-            Watch {
-                query: history.clone(),
-                window: Window {
-                    at: Position::Head,
-                    rows: 4,
-                    bytes: 4096,
-                },
-                push: None,
-                replace: Some(WatchId(2)),
-            }
-            .validate(caps),
-            Ok(())
-        );
-        assert_eq!(
-            Watch {
-                query: history.clone(),
-                window: Window {
-                    at: Position::Around(TurnId("t-2".into())),
-                    rows: 4,
-                    bytes: 4096,
-                },
-                push: None,
-                replace: Some(WatchId(0)),
-            }
-            .validate(caps),
-            Err(Error::InvalidRequest)
-        );
-        let mut missing_page = sample_page(1, vec![], None, None);
-        missing_page.info.anchor = Some(AnchorStatus::Missing {
-            neighbor: Some(TurnId("t-1".into())),
-        });
-        assert_eq!(
-            validate_page(
-                &missing_page,
-                &Window {
-                    at: Position::Around(TurnId("t-2".into())),
-                    rows: 4,
-                    bytes: 4096,
-                }
-            ),
-            Ok(())
-        );
-        let head_bad = sample_page(1, vec![sample_message("t1", "a")], Some("b"), None);
-        assert_eq!(
-            validate_page(
-                &head_bad,
-                &Window {
-                    at: Position::Head,
-                    rows: 4,
-                    bytes: 4096,
-                }
-            ),
-            Err(Error::Gap)
-        );
-        assert_eq!(
-            PageRequest {
-                query: Query::Badge {
-                    workspace_id: WorkspaceId("ws-1".into()),
-                },
-                window: Window {
-                    at: Position::Head,
-                    rows: 1,
-                    bytes: 4096,
-                },
-            }
-            .validate(caps),
-            Err(Error::InvalidRequest)
-        );
-
-        // RefreshResult round-trips both Unchanged and Snapshot cleanly.
-        let unchanged = RefreshResult::Unchanged {
-            scope_id: ScopeId(3),
-            revision: Revision(9),
-        };
-        assert_eq!(
-            decode::<RefreshResult>(&encode(&unchanged, CONTROL_BYTES).unwrap(), CONTROL_BYTES)
-                .unwrap(),
-            unchanged
-        );
-        let snap = RefreshResult::Snapshot(Snapshot {
-            scope_id: ScopeId(3),
-            push: None,
-            page: sample_page(9, vec![sample_message("t1", "ok")], None, None),
-        });
-        assert_eq!(
-            decode::<RefreshResult>(&encode(&snap, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap(),
-            snap
-        );
-
-        // Change::Closed and Change::ReplaceRow
-        let closed = Notice::Changed(Changed {
-            watch_id: WatchId(4),
-            seq: 2,
-            change: Change::Closed,
-        });
-        assert_eq!(
-            decode::<Notice>(&encode(&closed, CONTROL_BYTES).unwrap(), CONTROL_BYTES).unwrap(),
-            closed
-        );
-        let row_page = sample_page(2, vec![sample_message("t1", "new")], None, None);
-        let replace_row = Notice::Changed(Changed {
-            watch_id: WatchId(4),
-            seq: 3,
-            change: Change::ReplaceRow {
-                base: Revision(1),
-                revision: Revision(2),
-                id: TurnId("t1".into()),
-                item: Box::new(sample_message("t1", "new")),
-                info: row_page.info,
-            },
-        });
-        assert_eq!(
-            decode::<Notice>(&encode(&replace_row, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap(),
-            replace_row
-        );
-
-        // TurnSummaryDetail + PointQuery variants
-        let detail = RowDetail::Turn(Box::new(TurnSummaryDetail {
-            role: "assistant".into(),
-            user_turn_id: Some("u1".into()),
-            finished: true,
-            item_count: 3,
-            file_diff_count: 1,
-            file_diff_add: 10,
-            file_diff_del: 2,
-            ..TurnSummaryDetail::default()
-        }));
-        assert_eq!(
-            decode::<RowDetail>(&encode(&detail, MESSAGE_BYTES).unwrap(), MESSAGE_BYTES).unwrap(),
-            detail
-        );
-        let order = PointQuery::TurnOrder {
-            workspace_id: WorkspaceId("ws-1".into()),
-            session_id: SessionId("s-1".into()),
-            left: TurnId("t1".into()),
-            right: TurnId("t2".into()),
-        };
-        assert_eq!(order.validate(caps), Ok(()));
-        assert_eq!(
-            decode::<PointQuery>(&encode(&order, CONTROL_BYTES).unwrap(), CONTROL_BYTES).unwrap(),
-            order
-        );
-        let facts = PointQuery::SessionFacts {
-            workspace_id: WorkspaceId("ws-1".into()),
-            session_id: SessionId("s-1".into()),
-        };
-        assert_eq!(facts.validate(caps), Ok(()));
-        assert_eq!(
-            decode::<PointQuery>(&encode(&facts, CONTROL_BYTES).unwrap(), CONTROL_BYTES).unwrap(),
-            facts
-        );
-        let facts_res = SessionFactsResult {
-            session_id: SessionId("s-1".into()),
-            turn_count: 42,
-            last_turn_id: Some(TurnId("t42".into())),
-            last_user_turn_id: None,
-            active_turn_id: None,
-            latest_goal: Some("ship phase 1b".into()),
-            latest_proposed_plan: None,
-            pending_permission_ids: vec!["perm-1".into()],
-            scheduled_task_refs: vec![],
-            edited_file_count: 3,
-            sync: Sync::Local,
-            coverage: Coverage::Limited,
-            coverage_reason: Some("window".into()),
-        };
-        assert_eq!(
-            decode::<SessionFactsResult>(&encode(&facts_res, CONTROL_BYTES).unwrap(), CONTROL_BYTES)
-                .unwrap(),
-            facts_res
-        );
-        let order_res = TurnOrderResult {
-            ordering: TurnOrdering::Before,
-        };
-        assert_eq!(
-            decode::<TurnOrderResult>(&encode(&order_res, CONTROL_BYTES).unwrap(), CONTROL_BYTES)
-                .unwrap(),
-            order_res
-        );
-    }
-}
+#[path = "next_tests.rs"]
+mod tests;

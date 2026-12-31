@@ -758,7 +758,9 @@ impl Authority for Host {
             return Access::Denied;
         }
         match q {
-            Query::Badge { workspace_id } | Query::Sessions { workspace_id, .. }
+            Query::Badge { workspace_id }
+            | Query::Sessions { workspace_id, .. }
+            | Query::Navigation { workspace_id, .. }
                 if workspace_id == &self.owner.ws =>
             {
                 Access::Allowed(self.scope)

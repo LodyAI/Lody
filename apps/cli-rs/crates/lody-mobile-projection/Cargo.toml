@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
+chrono-tz.workspace = true
 lody-app-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true

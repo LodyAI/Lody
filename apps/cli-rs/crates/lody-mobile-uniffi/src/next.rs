@@ -199,6 +199,9 @@ impl From<RowDetail> for MobileNextDetail {
             // The existing native row has no read-only flag. Keep such rows
             // unavailable rather than presenting an editable conversation.
             RowDetail::Badge { .. }
+            | RowDetail::NavGroup(_)
+            | RowDetail::NavSession(_)
+            | RowDetail::NavLocate(_)
             | RowDetail::Session {
                 read_only: true, ..
             } => Self::Unavailable,

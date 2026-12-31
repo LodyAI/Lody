@@ -367,7 +367,7 @@ impl Task<'_> {
             Query::Session { session_id, .. } | Query::History { session_id, .. } => {
                 Some(session_id.0.clone())
             }
-            Query::Sessions { .. } | Query::Badge { .. } => None,
+            Query::Sessions { .. } | Query::Badge { .. } | Query::Navigation { .. } => None,
         };
         let target_ref = target.as_deref();
         loop {

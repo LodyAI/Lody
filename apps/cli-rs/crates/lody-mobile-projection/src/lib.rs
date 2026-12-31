@@ -35,6 +35,20 @@ pub mod local_roost;
         clippy::mem_forget
     )
 )]
+pub mod navigation;
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::panic,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::unreachable,
+        clippy::indexing_slicing,
+        clippy::panic_in_result_fn,
+        clippy::exit,
+        clippy::mem_forget
+    )
+)]
 pub mod next_list;
 #[cfg_attr(
     not(test),
@@ -58,6 +72,20 @@ pub mod s3_s4;
 pub mod s5;
 pub mod session;
 pub mod session_items;
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::panic,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::unreachable,
+        clippy::indexing_slicing,
+        clippy::panic_in_result_fn,
+        clippy::exit,
+        clippy::mem_forget
+    )
+)]
+pub mod status_rules;
 
 pub use s3_s4::*;
 pub use s5::*;

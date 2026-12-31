@@ -2824,6 +2824,7 @@ name = "lody-mobile-projection"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "chrono-tz",
  "lody-app-protocol",
  "serde",
  "serde_json",

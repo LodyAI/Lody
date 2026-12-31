@@ -10,6 +10,7 @@ pub mod frame;
 pub mod handshake;
 pub mod jsonrpc;
 pub mod methods;
+pub mod navigation;
 pub mod next;
 pub use frame::{
     CAS_BYPASS_THRESHOLD_BYTES, CasBlobRef, HybridFrameHeader, MAX_ACTIVE_REASSEMBLY_STREAMS,

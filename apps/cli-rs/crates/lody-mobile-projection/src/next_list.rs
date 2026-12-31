@@ -505,14 +505,25 @@ pub fn header(id: &str, obj: &Map<String, Value>) -> Option<Message> {
         }
     };
     // An explicit null opts out of unread badges for quiet agent turns.
-    let unread = obj
-        .get("unreadMessageAt")
-        .or_else(|| obj.get("lastMessageAt"))
-        .and_then(Value::as_f64)
-        .is_some_and(|at| {
-            obj.get("lastReadAt")
-                .and_then(Value::as_f64)
-                .is_none_or(|read| at > read)
+    // Attached logical children report through their parent; physical Tabs keep their own receipts.
+    let is_attached_logical = crate::status_rules::is_attached_conversation(
+        non_empty_str(obj, "parentSessionId").is_some(),
+        match obj.get("parentConversationId") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(s)) => Some(Some(s.as_str())),
+            Some(_) => None,
+        },
+        non_empty_str(obj, "openedBySessionId"),
+    );
+    let effective_unread_at = match obj.get("unreadMessageAt") {
+        Some(Value::Null) => None,
+        Some(v) => parse_timestamp_ms(Some(v)),
+        None => parse_timestamp_ms(obj.get("lastMessageAt")),
+    };
+    let unread = !is_attached_logical
+        && effective_unread_at.is_some_and(|at| {
+            parse_timestamp_ms(obj.get("lastReadAt")).is_none_or(|read| at > read)
         });
     let last_failed = obj
         .get("lastFailedUserMsgId")
@@ -1098,6 +1109,22 @@ impl Catalog {
         limit: usize,
     ) -> Result<(u64, Vec<ChildEntry>, bool), Error> {
         self.children.page(parent_id, after, limit)
+    }
+
+    /// Returns a retained physical or logical child session entry by id.
+    /// Child sessions remain excluded from top-level `Query::Sessions` and `Query::Badge`.
+    pub fn child(&self, id: &str) -> Option<&ChildEntry> {
+        self.children.by_id.get(id)
+    }
+
+    /// Number of retained physical and logical child session entries.
+    pub fn children_len(&self) -> usize {
+        self.children.by_id.len()
+    }
+
+    /// Iterates retained physical and logical child session entries.
+    pub fn iter_children(&self) -> impl Iterator<Item = &ChildEntry> {
+        self.children.by_id.values()
     }
 
     /// A new filter reads projected labels only. While typing a more specific

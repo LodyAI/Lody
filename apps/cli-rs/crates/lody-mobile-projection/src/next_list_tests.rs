@@ -1702,3 +1702,85 @@ fn ten_thousand_sessions_hot_update_and_keyword_filters_stay_isolated() -> Resul
     assert!(q(&mut catalog, &miss2_f, 10, 3)?.1.is_empty());
     Ok(())
 }
+
+#[test]
+fn unread_parses_rfc3339_timestamps_suppresses_attached_logical_children_and_retains_children() {
+    let mut rfc_unread = base_meta();
+    rfc_unread.insert("lastMessageAt".into(), json!("2026-01-01T00:02:00.000Z"));
+    rfc_unread.insert("lastReadAt".into(), json!("2026-01-01T00:01:00.000Z"));
+    let msg = header("s-rfc", &rfc_unread).expect("header");
+    assert!(matches!(
+        msg.detail,
+        Some(RowDetail::Session { unread: true, .. })
+    ));
+
+    // Mixed RFC3339 unreadMessageAt vs numeric ms lastReadAt (equal => read).
+    let mut rfc_read = base_meta();
+    rfc_read.insert("unreadMessageAt".into(), json!("2026-01-01T00:00:00.000Z"));
+    rfc_read.insert("lastReadAt".into(), json!(1_767_225_600_000i64));
+    let msg_read = header("s-rfc-read", &rfc_read).expect("header");
+    assert!(matches!(
+        msg_read.detail,
+        Some(RowDetail::Session { unread: false, .. })
+    ));
+
+    // Explicit null unreadMessageAt still suppresses unread even with RFC3339 lastMessageAt.
+    let mut quiet = rfc_unread.clone();
+    quiet.insert("unreadMessageAt".into(), Value::Null);
+    let msg_quiet = header("s-quiet", &quiet).expect("header");
+    assert!(matches!(
+        msg_quiet.detail,
+        Some(RowDetail::Session { unread: false, .. })
+    ));
+
+    // Attached logical child (parentConversationId or openedBySessionId) suppresses unread.
+    let mut logic_child = rfc_unread.clone();
+    logic_child.insert("parentConversationId".into(), json!("s-rfc"));
+    assert!(matches!(
+        header("c-logic", &logic_child).expect("header").detail,
+        Some(RowDetail::Session { unread: false, .. })
+    ));
+    let mut opened_child = rfc_unread.clone();
+    opened_child.insert("openedBySessionId".into(), json!("s-rfc"));
+    assert!(matches!(
+        header("c-opened", &opened_child).expect("header").detail,
+        Some(RowDetail::Session { unread: false, .. })
+    ));
+
+    // Explicitly detached (parentConversationId: null) restores unread even with openedBySessionId.
+    let mut detached = opened_child.clone();
+    detached.insert("parentConversationId".into(), Value::Null);
+    assert!(matches!(
+        header("c-detached", &detached).expect("header").detail,
+        Some(RowDetail::Session { unread: true, .. })
+    ));
+
+    // Physical Tab keeps its own unread receipt so it rolls up to its parent.
+    let mut phys_tab = rfc_unread.clone();
+    phys_tab.insert("parentSessionId".into(), json!("s-rfc"));
+    assert!(matches!(
+        header("t-phys", &phys_tab).expect("header").detail,
+        Some(RowDetail::Session { unread: true, .. })
+    ));
+
+    // Catalog retains logical children for navigation/children queries while excluding them from top-level & badge.
+    let mut catalog = Catalog::default();
+    catalog.advance_with_children(
+        1,
+        vec![
+            ("s-rfc".into(), ProjectedRow::from_meta("s-rfc", &rfc_read)),
+            (
+                "c-logic".into(),
+                ProjectedRow::from_meta("c-logic", &logic_child),
+            ),
+        ],
+    );
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog.badge(), (0, 0));
+    assert_eq!(catalog.children_len(), 1);
+    assert_eq!(
+        catalog.child("c-logic").map(|c| (c.kind, c.parent_id.as_str())),
+        Some((ChildKind::Logical, "s-rfc"))
+    );
+    assert_eq!(catalog.iter_children().count(), 1);
+}

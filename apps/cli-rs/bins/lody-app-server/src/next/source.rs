@@ -788,6 +788,7 @@ impl Host {
         let reverse = !matches!(window.at, Position::Head | Position::After(_));
         let limit = usize::from(window.rows);
         let frame = match query {
+            Query::Navigation { .. } => return Err(Error::Unsupported),
             Query::Badge { .. } => {
                 if window.at != Position::Tail || window.rows != 1 {
                     return Err(Error::InvalidRequest);
