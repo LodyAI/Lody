@@ -1,5 +1,5 @@
 import { getBuiltinAgentByAgentType, type AcpCapabilityCacheEntry } from './ai';
-import { normalizeBoundedText, normalizeNonNegativeTimestamp } from './bot-normalize';
+import { normalizeBoundedText } from './bot-normalize';
 import type { AgentConfigId, BotId, MachineId } from './ids';
 import { machineSupportsBotSessions } from './machine-protocol-capabilities';
 import type {

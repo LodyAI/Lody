@@ -58,7 +58,7 @@ export function SessionInboxSource() {
       );
       const sendState = sendStates[session.id] ?? null;
       const attention = resolveSessionAttentionState(session, activity, sendState);
-      const { awaitingUserSince, isFailed, isWaitingPermission, needsAttention } = attention;
+      const { awaitingUserSince, isFailed, needsAttention } = attention;
       const isViewingSession = currentRouteTarget === session.id;
       const repoLabel = resolveProjectRepoLabel(session.project, session.repoFullName);
       const projectTail =
