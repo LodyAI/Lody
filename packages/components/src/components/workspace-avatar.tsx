@@ -1,6 +1,7 @@
 import { Avatar, type AvatarSize } from '@lody/ui/avatar';
 import { Building2 } from 'lucide-react';
 import { useStableAvatarSrc } from '@/hooks/use-stable-avatar-src';
+import { workspaceLetterTile } from '@/lib/workspace-identity';
 import * as stylex from '@stylexjs/stylex';
 
 const styles = stylex.create({
@@ -19,24 +20,6 @@ interface WorkspaceAvatarProps {
   className?: string;
 }
 
-/* Deterministic 0–359 hue from a string — same recipe as
-   `MobileInitialLetterAvatar` so workspace tiles stay stable across
-   surfaces (header chip, switcher sheet, desktop sidebar). */
-function stringToHue(value: string): number {
-  let hash = 0;
-  for (let i = 0; i < value.length; i++) {
-    hash = ((hash << 5) - hash + value.charCodeAt(i)) | 0;
-  }
-  return Math.abs(hash) % 360;
-}
-
-/** First grapheme uppercased (CJK / emoji-safe). */
-function firstGraphemeUpper(name: string): string | null {
-  const trimmed = name.trim();
-  if (!trimmed) return null;
-  return Array.from(trimmed)[0]!.toUpperCase();
-}
-
 /**
  * Workspace (organization) avatar. Shares the stable blob-cache strategy with
  * {@link UserAvatar} via `useStableAvatarSrc`.
@@ -52,9 +35,7 @@ function firstGraphemeUpper(name: string): string | null {
  */
 export function WorkspaceAvatar({ workspace, size = 'medium', className }: WorkspaceAvatarProps) {
   const avatarImage = useStableAvatarSrc(workspace?.logo);
-  const name = workspace?.name ?? '';
-  const initial = firstGraphemeUpper(name);
-  const hue = stringToHue(name || 'workspace');
+  const tile = workspaceLetterTile(workspace?.name ?? '');
 
   return (
     <Avatar.Root size={size} shape="tile" className={className}>
@@ -67,12 +48,12 @@ export function WorkspaceAvatar({ workspace, size = 'medium', className }: Works
       ) : null}
       <Avatar.Fallback
         style={
-          initial
-            ? { backgroundColor: `hsl(${hue} 62% 52%)`, color: 'hsl(0 0% 100%)', fontWeight: 600 }
+          tile
+            ? { backgroundColor: tile.background, color: tile.color, fontWeight: 600 }
             : undefined
         }
       >
-        {initial ?? (
+        {tile?.letter ?? (
           <Avatar.Glyph>
             <Building2 {...stylex.props(styles.fallbackGlyph)} />
           </Avatar.Glyph>

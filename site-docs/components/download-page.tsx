@@ -90,7 +90,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: 'Download Nightly',
     },
     platforms: {
-      mac: 'Universal desktop app for macOS with Apple Silicon and Intel builds.',
+      mac: 'Desktop app for Macs with Apple Silicon.',
       win: 'Signed Windows installer for x64 machines.',
       linux: 'Linux builds for AppImage and Debian/Ubuntu environments.',
       ios: 'Get Lody on the App Store.',
@@ -117,7 +117,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: '前往 Nightly 下载',
     },
     platforms: {
-      mac: '适用于 macOS 的桌面应用，提供 Apple Silicon 和 Intel 构建。',
+      mac: '适用于搭载 Apple 芯片的 Mac 的桌面应用。',
       win: '适用于 x64 Windows 机器的签名安装包。',
       linux: '适用于 AppImage 与 Debian/Ubuntu 环境的 Linux 构建。',
       ios: '在 App Store 安装 Lody。',
@@ -144,7 +144,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: '前往 Nightly 下載',
     },
     platforms: {
-      mac: '適用於 macOS 的桌面應用程式，提供 Apple Silicon 與 Intel 版本。',
+      mac: '適用於搭載 Apple 晶片的 Mac 的桌面應用程式。',
       win: '適用於 x64 Windows 電腦的已簽署安裝程式。',
       linux: '適用於 AppImage 與 Debian/Ubuntu 環境的 Linux 版本。',
       ios: '在 App Store 取得 Lody。',
@@ -172,7 +172,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: 'Nightly ダウンロードへ',
     },
     platforms: {
-      mac: 'Apple Silicon と Intel 向けビルドを備えた macOS 用デスクトップアプリ。',
+      mac: 'Apple Silicon 搭載 Mac 用デスクトップアプリ。',
       win: 'x64 環境向けの署名済み Windows インストーラー。',
       linux: 'AppImage および Debian/Ubuntu 環境向けの Linux ビルド。',
       ios: 'App Store から Lody をインストール。',
@@ -200,7 +200,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: 'Nightly 다운로드로 이동',
     },
     platforms: {
-      mac: 'Apple Silicon 및 Intel 빌드를 지원하는 macOS용 데스크톱 앱.',
+      mac: 'Apple Silicon Mac용 데스크톱 앱.',
       win: 'x64 Windows PC용 서명된 설치 파일.',
       linux: 'AppImage 및 Debian/Ubuntu 환경용 Linux 빌드.',
       ios: 'App Store에서 Lody를 설치하세요.',
@@ -228,7 +228,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: 'Descargar Nightly',
     },
     platforms: {
-      mac: 'Aplicación de escritorio universal para macOS con compilaciones para Apple Silicon e Intel.',
+      mac: 'Aplicación de escritorio para Mac con Apple Silicon.',
       win: 'Instalador firmado de Windows para equipos x64.',
       linux: 'Compilaciones de Linux para AppImage y entornos Debian/Ubuntu.',
       ios: 'Descarga Lody en el App Store.',
@@ -256,7 +256,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: 'Télécharger Nightly',
     },
     platforms: {
-      mac: 'Application de bureau universelle pour macOS avec versions Apple Silicon et Intel.',
+      mac: 'Application de bureau pour les Mac avec Apple Silicon.',
       win: 'Installateur Windows signé pour machines x64.',
       linux: 'Versions Linux pour AppImage et environnements Debian/Ubuntu.',
       ios: "Téléchargez Lody sur l'App Store.",
@@ -284,7 +284,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
       cta: 'Перейти к загрузке Nightly',
     },
     platforms: {
-      mac: 'Настольное приложение для macOS со сборками для Apple Silicon и Intel.',
+      mac: 'Настольное приложение для Mac с Apple Silicon.',
       win: 'Подписанный установщик Windows для систем x64.',
       linux: 'Сборки Linux для AppImage и систем Debian/Ubuntu.',
       ios: 'Установите Lody из App Store.',
@@ -356,10 +356,7 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
         key: 'mac',
         name: 'macOS',
         description: t.platforms.mac,
-        downloads: [
-          { label: 'Apple Silicon', file: 'Lody-latest-arm64.dmg' },
-          { label: 'Intel', file: 'Lody-latest-x64.dmg' },
-        ],
+        downloads: [{ label: 'Apple Silicon', file: 'Lody-latest-arm64.dmg' }],
       },
       {
         key: 'win',

@@ -567,6 +567,23 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn session_interactions(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        reply: Option<&Value>,
+    ) -> PortResult<Value> {
+        self.ensure_connected_member_plaintext_workspace(caller, workspace_id)?;
+        let runner = self.loro_runner.as_ref().ok_or_else(|| {
+            PortError::new(PortErrorKind::Unavailable, "Session runner unavailable")
+        })?;
+        self.block_on_sync(
+            "Session runner unavailable",
+            runner.session_interactions(workspace_id, &session_id.0, reply),
+        )
+    }
+
     fn session_live_status(
         &self,
         _caller: &VerifiedPrincipal,

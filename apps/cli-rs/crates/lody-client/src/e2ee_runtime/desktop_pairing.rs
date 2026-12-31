@@ -4,7 +4,7 @@
 //! installed workspaces seal custody into `e2ee.sqlite3` via host KEK.
 
 use super::LoroE2eeRuntimeEngine;
-use super::custody::UnsealedWorkspaceCustody;
+use super::custody::{LedgerAppendMetadata, UnsealedWorkspaceCustody, append_signed_ledger_record};
 use super::desktop_lifecycle::AccountResolution;
 use super::pins::VerifiedPinProof;
 use super::recovery::{
@@ -31,7 +31,7 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
 };
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{
     DeviceKind, KeyBundle, LedgerStateSnapshot, LedgerView, Operation, RecordBody, decode_record,
-    hash_record_bytes, sign_ordinary_record_with_rng,
+    hash_record_bytes,
 };
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     AdmissionDeviceKind, PAIRING_REQUEST_MAX_LIFETIME_MS, PairingApprovalRowV2, PairingApprovalV2,
@@ -1251,26 +1251,30 @@ impl LoroE2eeRuntimeEngine {
                 machine_id: None,
                 replaces: None,
             };
-            let (rec, h) = sign_ordinary_record_with_rng(
-                &custody.signature_seed(),
-                &custody.device_id,
+            let (rec, h, _) = append_signed_ledger_record(
+                cloud.as_ref(),
+                ws,
+                &custody,
                 &head,
                 &op,
-                &mut OsCryptoRng,
-                &ProtocolProfile::LODY_V1,
-            )
-            .map_err(|e| ws_err("e2ee_crypto-failed", e.to_string()))?;
-            cloud
-                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
-                    workspace_id: ws.0.clone(),
-                    request_id: hex::encode(h),
-                    record_hex: hex::encode(&rec),
-                    credential_hash: Some(hex::encode(row.credential_hash)),
+                LedgerAppendMetadata {
+                    credential_hash: Some(&row.credential_hash),
                     machine_pairing_session_id: None,
-                    evidence_hex: Some(hex::encode(&row.possession_evidence)),
-                })
-                .await
-                .map_err(|e| ws_err("e2ee_append-failed", e.message))?;
+                    evidence_cbor: Some(&row.possession_evidence),
+                },
+                || PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"),
+            )
+            .await
+            .map_err(|e| {
+                ws_err(
+                    if e.kind == PortErrorKind::Internal {
+                        "e2ee_crypto-failed"
+                    } else {
+                        "e2ee_append-failed"
+                    },
+                    e.message,
+                )
+            })?;
             snap = rt
                 .sync_ledger()
                 .await

@@ -1,5 +1,7 @@
 import { parseKvTagHeader, sanitizeEnvelopeHeaderLine } from './bot-envelope';
+import { isBotBackgroundContextSession, isBotSession } from './bot-session';
 import type { MachineId, SessionId } from './ids';
+import type { SessionMeta } from './schema';
 
 export type BotWatchdogReason =
   | 'runtime_dead'
@@ -28,6 +30,28 @@ type ParsedBotWatchdogWake = {
 
 const WATCHDOG_WAKE_OPEN = '<bot_watchdog_wake>';
 const WATCHDOG_WAKE_CLOSE = '</bot_watchdog_wake>';
+const WATCHDOG_TURN_PREFIX = 'watchdog:';
+
+export function botWatchdogTurnId({
+  childSessionId,
+  userTurnId,
+  reason,
+}: BotWatchdogWakePayload): string {
+  return `${WATCHDOG_TURN_PREFIX}${childSessionId}:${userTurnId}:${reason}`;
+}
+
+/** Queue promotion preserves the operation ID as the input ID. A copied prompt is not a receipt. */
+export function isBotWatchdogTurn(
+  meta: Pick<SessionMeta, 'bot' | 'queuePromotionLedger'> | undefined,
+  turnId: string
+): boolean {
+  return (
+    turnId.startsWith(WATCHDOG_TURN_PREFIX) &&
+    meta?.queuePromotionLedger?.[turnId]?.userTurnId === turnId &&
+    isBotSession(meta) &&
+    !isBotBackgroundContextSession(meta)
+  );
+}
 
 const VALID_REASONS = new Set<string>([
   'runtime_dead',

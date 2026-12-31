@@ -1,6 +1,15 @@
 import * as stylex from '@stylexjs/stylex';
-import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
-import { control, corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { field } from '@lody/ui/field/field.tokens.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import {
+  control,
+  corner,
+  duration,
+  ease,
+  radius,
+  space,
+  text,
+} from '@lody/ui/tokens/scales.stylex';
 
 /**
  * The parts the product menu adds to `@lody/ui`'s `Menu`, in its tokens: a loose
@@ -33,9 +42,9 @@ export const menuStyles = stylex.create({
     backgroundColor: colors.separator,
   },
   /**
-   * The search field: typed into, so the recessed well every value holder is,
-   * one row tall at a row's radius. The ring follows focus inside it, since the
-   * element that takes focus is the input.
+   * The search field: one row tall at a row's radius, using the flat inset
+   * field well and focus ring so focus stays inside the field box instead of
+   * bleeding past the popup inset or colliding with an outer lip.
    */
   searchShell: {
     boxSizing: 'border-box',
@@ -48,13 +57,17 @@ export const menuStyles = stylex.create({
     paddingInline: space[2],
     borderRadius: radius.medium,
     cornerShape: corner.round,
-    backgroundColor: colors.wellBackground,
+    backgroundColor: field.background,
+    backgroundImage: field.fillImage,
     boxShadow: {
-      default: shadow.inset,
-      ':focus-within': `${shadow.inset}, 0 0 0 2px ${colors.accent}`,
+      default: field.well,
+      ':focus-within': `inset 0 0 0 ${field.ringWidth} ${field.ring}`,
     },
-    color: colors.tertiaryLabel,
+    color: field.icon,
     cursor: 'text',
+    transitionProperty: 'box-shadow, opacity',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
   searchGlyph: { display: 'block', flexShrink: 0, width: '14px', height: '14px' },
   /** Bare: the shell around it is the well. */
@@ -67,14 +80,14 @@ export const menuStyles = stylex.create({
     borderWidth: 0,
     borderStyle: 'none',
     backgroundColor: 'transparent',
-    boxShadow: 'none',
+    boxShadow: { default: 'none', ':focus': 'none', ':focus-visible': 'none' },
     outlineStyle: 'none',
-    color: colors.label,
+    color: field.value,
     fontFamily: 'inherit',
-    fontSize: text.subheadlineSize,
+    fontSize: field.text,
     fontWeight: 500,
     letterSpacing: text.controlTracking,
-    '::placeholder': { color: colors.tertiaryLabel, opacity: 1 },
+    '::placeholder': { color: field.placeholder, opacity: 1 },
   },
 });
 

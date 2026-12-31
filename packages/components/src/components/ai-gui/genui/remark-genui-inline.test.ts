@@ -79,7 +79,9 @@ describe('remarkGenuiInline', () => {
   });
 
   it('rewrites Progress with numeric literal props inside a GFM table cell', () => {
-    const tree = run('| Metric | Bar |\n|---|---|\n| Coverage | <Progress value={75} max={100} tone="success" /> |');
+    const tree = run(
+      '| Metric | Bar |\n|---|---|\n| Coverage | <Progress value={75} max={100} tone="success" /> |'
+    );
     const nodes = collect(tree, 'genuiInline');
     expect(nodes).toHaveLength(1);
     expect(nodes[0].data?.hProperties?.['dataGenuiTag']).toBe('Progress');

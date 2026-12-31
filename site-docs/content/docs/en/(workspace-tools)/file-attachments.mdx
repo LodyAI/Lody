@@ -1,6 +1,6 @@
 ---
 title: Files & Image Attachments
-description: Attach arbitrary files and images to Lody conversations with the unified Add attachment picker, drag-and-drop, clipboard paste, or Slash Hub, and receive agent-generated images and files directly in chat.
+description: "Attach files and images to Lody chats via picker, drag-and-drop, clipboard paste, or Slash Hub, and receive agent-generated files directly in chat."
 ---
 
 # Files & Image Attachments
@@ -31,7 +31,8 @@ Direct image input requires a model with vision capability. If an image exceeds 
 
 ### Previewing and downloading attachments
 
-- **Text & Markdown files** open in an inline preview dialog where you can toggle rendered Markdown vs. raw source, copy text, or download the original file.
+- **Text and Markdown files** open in a preview where you can switch between rendered Markdown and source, copy text, or download the original file.
+- **HTML attachments** open in preview when the full text is available. On desktop, a self-contained attachment runs its inline JavaScript automatically. Keep styles, scripts and images in the same file. Use the eye button to switch to the original source.
 - **Other file types** download directly on desktop and web, or open the native system share sheet on iOS and Android.
 - **Availability:** The owning machine must be able to fetch attached files before the agent reads them. If one upload fails, retry or remove it; other completed attachments can still be sent.
 

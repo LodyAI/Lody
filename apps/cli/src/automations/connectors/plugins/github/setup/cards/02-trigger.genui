@@ -1,3 +1,4 @@
+const copy = lody.connectorCopy || {}
 const suggested = Array.isArray(CTX.suggestedRepos) ? CTX.suggestedRepos : []
 const [selectedRepos, setSelectedRepos] = useState(suggested.length > 0 ? [suggested[0]] : [])
 const [customRepo, setCustomRepo] = useState('')
@@ -5,15 +6,16 @@ const [events, setEvents] = useState(['pr.review_requested', 'workflow_run.faile
 const [labelsText, setLabelsText] = useState('')
 const [excludeBots, setExcludeBots] = useState(true)
 const [policyMode, setPolicyMode] = useState('summarize_and_notify')
-const [instruction, setInstruction] = useState('Summarize the event with key context and suggested next actions.')
+const [instruction, setInstruction] = useState(null)
+const defaultInstruction = copy.defaultInstruction || 'Summarize the event with key context and suggested next actions.'
 
 const EVENT_OPTIONS = [
-  { id: 'issue.opened', label: 'New Issue' },
-  { id: 'issue.commented', label: 'Issue Comment' },
-  { id: 'pr.opened', label: 'New Pull Request' },
-  { id: 'pr.review_requested', label: 'PR Review Requested' },
-  { id: 'workflow_run.failed', label: 'CI Workflow Failed' },
-  { id: 'release.published', label: 'Release Published' },
+  { id: 'issue.opened', label: copy.issueOpened || "New Issue" },
+  { id: 'issue.commented', label: copy.issueCommented || "Issue Comment" },
+  { id: 'pr.opened', label: copy.prOpened || "New Pull Request" },
+  { id: 'pr.review_requested', label: copy.prReviewRequested || "PR Review Requested" },
+  { id: 'workflow_run.failed', label: copy.workflowFailed || "CI Workflow Failed" },
+  { id: 'release.published', label: copy.releasePublished || "Release Published" },
 ]
 
 const toggleRepo = (repo, checked) => {
@@ -58,28 +60,28 @@ const parsedLabels = String(labelsText)
 const canSubmit = allRepos.length > 0 && events.length > 0
 
 const proposePrompt =
-  `Propose a GitHub Bot trigger with repos=${JSON.stringify(allRepos)}, ` +
+  `${copy.propose || 'Propose GitHub Trigger'}: repos=${JSON.stringify(allRepos)}, ` +
   `events=${JSON.stringify(events)}, ` +
   (parsedLabels.length > 0 ? `labels=${JSON.stringify(parsedLabels)}, ` : '') +
   `excludeBots=${excludeBots}, policyMode="${policyMode}", ` +
-  `instruction=${JSON.stringify(String(instruction).trim() || 'Summarize the event and recommend next steps.')}.`
+  `instruction=${JSON.stringify(String(instruction || '').trim() || defaultInstruction)}.`
 
 <Card
-  title="Step 2 · Configure GitHub Trigger"
-  subtitle="Pick repositories, events, and response mode. The Bot will send a 1-click confirmation card before enabling."
+  title={copy.githubTrigger || "Step 2 · Configure GitHub Trigger"}
+  subtitle={copy.triggerHint || "Pick repositories, events, and response mode. The Bot will send a 1-click confirmation card before enabling."}
 >
   <Column gap={10}>
     <Row justify="between" align="center" gap={8}>
-      <Text muted>GitHub auth</Text>
+      <Text muted>{copy.githubStatus || "GitHub auth"}</Text>
       <Badge tone={CTX.authStatus === 'connected' || CTX.authStatus === 'local_cli' ? 'success' : 'warning'}>
-        {CTX.authSource ? `${CTX.authStatus} (${CTX.authSource})` : (CTX.authStatus || 'unknown')}
+        {copy[CTX.authStatus] || copy.unknown || 'Unknown'}{CTX.authSource ? ` (${CTX.authSource})` : ''}
       </Badge>
     </Row>
 
     {suggested.length > 0 ? (
       <Box variant="subtle" padding={10} radius="md">
         <Column gap={6}>
-          <Text weight="medium">Workspace repositories</Text>
+          <Text weight="medium">{copy.workspaceRepos || "Workspace repositories"}</Text>
           {suggested.slice(0, 8).map((repo) => (
             <Checkbox
               key={repo}
@@ -94,9 +96,9 @@ const proposePrompt =
     ) : null}
 
     <Input
-      label="Add repository (owner/repo)"
+      label={copy.addRepo || "Add repository (owner/repo)"}
       value={customRepo}
-      placeholder="e.g. LodyAI/Lody (press Enter to add)"
+      placeholder={copy.reposPlaceholder || "e.g. LodyAI/Lody (press Enter to add)"}
       onChange={setCustomRepo}
       onSubmit={addCustomRepo}
     />
@@ -113,7 +115,7 @@ const proposePrompt =
 
     <Box variant="subtle" padding={10} radius="md">
       <Column gap={6}>
-        <Text weight="medium">Events to watch</Text>
+        <Text weight="medium">{copy.eventsLabel || "Events to watch"}</Text>
         {EVENT_OPTIONS.map((ev) => (
           <Checkbox
             key={ev.id}
@@ -127,32 +129,32 @@ const proposePrompt =
     </Box>
 
     <Input
-      label="Optional label filter (comma-separated)"
+      label={copy.labels || "Optional label filter (comma-separated)"}
       value={labelsText}
-      placeholder="bug, priority:high"
+      placeholder={copy.labelsPlaceholder || 'bug, priority:high'}
       onChange={setLabelsText}
     />
 
     <Switch checked={excludeBots} onChange={setExcludeBots}>
-      Ignore automated bot authors (Dependabot / GitHub Actions)
+      {copy.excludeBots || "Ignore automated bot authors (Dependabot / GitHub Actions)"}
     </Switch>
 
     <Column gap={6}>
-      <Text weight="medium">Action policy</Text>
+      <Text weight="medium">{copy.label || "Action policy"}</Text>
       <SegmentedControl
         block
         value={policyMode}
         onChange={setPolicyMode}
         options={[
-          { value: 'summarize_and_notify', label: 'Summarize & Notify' },
-          { value: 'auto_delegate', label: 'Auto-Delegate' },
+          { value: 'summarize_and_notify', label: copy.notifyTitle || "Summarize & Notify" },
+          { value: 'auto_delegate', label: copy.badgeDelegate || "Auto-Delegate" },
         ]}
       />
     </Column>
 
     <Textarea
-      label="Instruction for the Bot"
-      value={instruction}
+      label={copy.instructionLabel || "Instruction for the Bot"}
+      value={instruction === null ? defaultInstruction : instruction}
       rows={2}
       onChange={setInstruction}
     />
@@ -160,7 +162,7 @@ const proposePrompt =
     <Divider />
     <Row justify="between" align="center" gap={8}>
       <Text muted size="sm">
-        {allRepos.length} repo(s) · {events.length} event(s)
+        {copy.reposLabel || 'Repositories'}: {allRepos.length} · {copy.eventsLabel || 'Events'}: {events.length}
       </Text>
       <Button
         variant="primary"
@@ -168,7 +170,7 @@ const proposePrompt =
         disabled={!canSubmit}
         onClick={() => lody.sendPrompt(proposePrompt)}
       >
-        Propose GitHub Trigger
+        {copy.propose || "Propose GitHub Trigger"}
       </Button>
     </Row>
   </Column>

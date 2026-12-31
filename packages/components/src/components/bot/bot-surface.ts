@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 
 /**
@@ -14,7 +14,6 @@ export const BOT_ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent
 export const BOT_ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 40%)`;
 export const BOT_WARNING_SOFT = `color-mix(in oklab, transparent, ${colors.warning} 12%)`;
 export const BOT_WARNING_BORDER = `color-mix(in oklab, transparent, ${colors.warning} 42%)`;
-export const BOT_WARNING_RING = `color-mix(in oklab, transparent, ${colors.warning} 22%)`;
 export const BOT_SUCCESS_SOFT = `color-mix(in oklab, transparent, ${colors.success} 14%)`;
 export const BOT_DANGER_SOFT = `color-mix(in oklab, transparent, ${colors.destructive} 12%)`;
 export const BOT_SUBTLE_FILL = `color-mix(in oklab, transparent, ${colors.label} 4%)`;
@@ -85,9 +84,6 @@ export const botSurface = stylex.create({
   },
   elevatedHover: {
     backgroundColor: { default: colors.elevatedBackground, ':hover': BOT_CARD_HOVER },
-  },
-  cardNeedsYouRing: {
-    boxShadow: `0 0 0 1px ${BOT_WARNING_RING}, ${shadow.card}`,
   },
   prAvatarOpen: {
     backgroundColor: BOT_OPEN_ELEVATED_SOFT,

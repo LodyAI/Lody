@@ -755,6 +755,30 @@ html:not(.light) .landing-window picture[data-theme='light']:has(img[loading='ea
 }
 
 /* Keep the light visible beside the demo controls but inside the hero. */
+.landing-hero {
+  /* Shared by both views before the first frame and without WebGL. */
+  --water-light:
+    radial-gradient(ellipse 13% 2% at 21% 5%, #c1ffff8c, transparent),
+    radial-gradient(ellipse 6% 1% at 13% 13%, #a2ffff80, transparent),
+    radial-gradient(ellipse 8% 1.4% at 28% 17%, #86ffff7a, transparent),
+    radial-gradient(ellipse 5% 0.9% at 19% 22%, #86ffff52, transparent),
+    radial-gradient(ellipse 23% 33% at 22% 0%, #0ac9da99, transparent),
+    conic-gradient(
+      at 30% -34%,
+      transparent 172deg,
+      #75fffc0d 182deg,
+      transparent 187deg,
+      #75fffc24 196deg,
+      transparent 200deg,
+      #75fffc36 211deg,
+      transparent 219deg,
+      #75fffc1c 222deg,
+      transparent 240deg
+    );
+}
+.landing-hero:has(#water-rays:not(:checked)) {
+  --water-light: none;
+}
 .landing-hero__backdrop {
   position: absolute;
   inset: 0;
@@ -770,7 +794,7 @@ html:not(.light) .landing-window picture[data-theme='light']:has(img[loading='ea
   height: 100%;
   opacity: 1;
   background:
-    radial-gradient(ellipse 34% 74% at 21% 0%, #16638a, transparent),
+    var(--water-light), radial-gradient(ellipse 34% 74% at 21% 0%, #16638a, transparent),
     radial-gradient(ellipse 35% 65% at 95% 0%, #113d64, transparent), #031126;
   mask-image: linear-gradient(#000 23%, #000d 45%, #0005 74%, transparent);
 }
@@ -869,12 +893,20 @@ html.light .landing-water {
   width: 100%;
   height: 100%;
 }
-.landing-water__scene:not([data-live])::after {
+.landing-water__scene:not([data-live]) canvas {
+  visibility: hidden;
+}
+.landing-water__scene:not([data-live]):has(canvas)::before {
+  position: absolute;
+  content: '';
+  inset: 0;
+  background: var(--water-light);
+}
+.landing-water:has(#water-rays:not(:checked)) .landing-water__scene:not([data-live])::after {
   position: absolute;
   content: '';
   inset: 0;
   background: #01182983;
-  opacity: calc(1 - var(--water-rays, 1));
 }
 html.light .landing-water__scene {
   background: linear-gradient(165deg, #1374b6, #419fdd 27%, #71ade9 55%, #96bde8 85%);
@@ -911,7 +943,13 @@ html.light .landing-water__scene canvas {
   background: transparent;
   touch-action: pan-y;
   border-radius: 6px;
+  --track: var(--range);
+}
+#water-speed[aria-valuetext] {
   --track: linear-gradient(90deg, var(--pop) var(--position), var(--range) var(--position));
+}
+#water-speed:not([aria-valuetext]) + output {
+  visibility: hidden;
 }
 #water-speed::-webkit-slider-runnable-track {
   height: var(--rail);

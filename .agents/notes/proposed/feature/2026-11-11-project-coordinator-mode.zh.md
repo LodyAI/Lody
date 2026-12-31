@@ -7,16 +7,7 @@ Translation: current
 
 ## 摘要
 
-对话（session）越来越多，按对话列出的侧边栏太占注意力。新模式以**项目**为最小单位：侧边栏列项目，并保留「项目 / 对话」切换。进入项目后左边是**协调者**对话，右边是该项目的全部子对话。
-
-派生子对话、PR/CI 观测、按项目分组这些基础能力已经有了。缺的是四块：
-
-1. 没法给一个对话设 System Prompt，也没法限制它的工具。
-2. 没有「协调者」这种对话类型，子对话也不记录自己属于哪个项目的协调者。
-3. 没有任务状态，也没有「子对话卡住了」通知协调者的通道。
-4. 没有项目页，右侧 tab 里放不了独立对话。
-
-本文是提案。前两轮问题 owner 已答复（见「已确定」）；第 4 轮起方向有调整：协调者复用已有 provider，第一版直接写产品代码（见「已确定（第 4 轮答复）」）。第一版已经做好：对话上有协调者标记，System Prompt 通过 ACP 交给 agent，入口在开发者模式后面，且只提供支持它的 agent（见「第一版的实际做法」）。之后各步的契约尚未设计。
+用户把一件事交给 Bot 后，可能有多个子对话先后结束。逐轮转述让用户自己判断事情是否办完，直接静默又可能漏掉承诺。本提案保留项目协调者原型中的直连与任务聚合。工作区 Bot 的提示词已要求按用户约定的交付条件汇报。仍需验证并行工作时能否减少打扰，同时让用户及时拿到结果。
 
 ## 工作区 Bot 与项目协调者的边界
 
@@ -24,7 +15,13 @@ Translation: current
 
 [Orca 的工作交接](https://github.com/stablyai/orca/blob/ec478d4304ee1aab02c81d318e711925b46bacc4/src/main/bots/bot-side-chat-handover.ts)展示了如何让接管者收到旧任务的后续回报。[DS Bot 的换段](https://github.com/Fei-Craft/DS-Bot/blob/f45bf59c9820616ed0d774d96eb2dc28f51a9288/ds-bot/src/host/parts.js)展示了如何在切换执行会话时保留对话连续性。两者解决不同问题。摘要无法重新绑定 Worker，转移回报地址也无法解释之前的决策。提案让系统分别处理两件事，用户无需管理后台对话。代价是必须额外维护跨端一致的工作归属、来源权限和回报地址。上述对照来自源码阅读，尚未验证跨成员权限与离线切换。
 
-## 已确定（owner 在需求里定的）
+## 评估工作区 Bot 的回复
+
+[已采用的发言原则](../../implemented/feature/2026-12-29-bot-visible-replies.zh.md)把回执、回复和通知分开。还需验证两个执行者为同一目标工作、用户在主聊天讨论另一件事时，能否只收到一次相关交付，必要决策是否遗漏，等待条件失败或过期后是否仍有人跟进。主聊天中，用户的直接提问如果没有收到答复，也没有派发或登记等待，需要能与只需表情确认的留言区分开。先评估现有回执批处理和前台通知策略，不引入定时轮询或专门的静默工具。
+
+[单条续聊引用](../../../../apps/cli/src/commands/session-default-fallback.test.ts)保留作者，超过 2,000 个码点时展示首尾并标明省略量及来源。新建会话和批量派发仍需手动转达相关原话。若验证发现约束遗漏，可考虑复用 `quotes`，按接收者的权限选择所需原文，并与任务分工分开。其余私聊内容应留在源会话中。
+
+## 项目协调者原型的初始决定（负责人确认）
 
 - 项目是新模式的最小单位；侧边栏加「项目 / 对话」切换，旧的对话模式保留。
 - 项目页左边协调者、右边子对话；子对话按「需要你 / 未读 / 已完成」分组；点开子对话是右侧的新 tab，含对话、文件变更、PR。
@@ -54,7 +51,7 @@ Translation: current
 - **原型跑在哪台机器**：owner 自己选。
 - **目标体验**：用户只需要随时给协调者发消息，不用关心子对话的状态。协调者要把任务交代清楚、把结果收集清楚，并且知道每个子对话处在哪个阶段。这需要新的工具，或者一份共用的文档来沟通。「什么算成了」owner 暂时还答不了。
 
-## 现状：已经有什么
+## 原型开始时已有的能力
 
 | 能力                     | 现状                                                                                                                  | 出处                                                               |
 | ------------------------ | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
@@ -71,7 +68,7 @@ Translation: current
 
 「项目」今天有三种：本地项目（某台机器上的一个目录）、GitHub 仓库（只有仓库名，没有自己的记录）、多仓库项目 `WorkspaceProject`（工作区级记录，Spec 还是草稿）。对话通过 `SessionMeta.project` 关联其中一种。
 
-**未核实：** Spec 说「空闲的父对话收到结果会自动唤醒」，`apps/cli/src/mcp/README.md` 说「结果到达本身不会唤醒空闲对话」。协调者「主动汇报」完全依赖这一点，还没有跑代码确认哪个是现状，放在计划第 1 步。
+原型阶段未能确认的唤醒行为已有[编排测试](../../../../apps/cli/src/orchestration/operation-coordinator.test.ts)覆盖。父对话空闲、未暂停且没有已接收的排队输入时，符合条件的委派结果可以[唤醒父对话](../../../../specs/session-orchestration.md#idempotent-message-consumption)。用户直接在子对话中发起的回合结束时不会生成这样的回执。
 
 ## 缺口
 
@@ -202,7 +199,7 @@ Web 移动端先做（复用共享组件），iOS / Android 原生各自排期�
 
 ## 协调者 System Prompt（第一版）
 
-这是给协调者对话的系统提示词初稿，由起草者提供，owner 可以直接改。每次建立这个对话的 agent 会话（新建、load、resume、fork）时通过 ACP 交给 agent，不拼进用户消息。实际发出的是仓库里的 `apps/cli/src/session/coordinator-system-prompt.md`，要改就改这个文件。提示词用英文写，并要求协调者用用户的语言回复。
+下文保留原型的初稿。当前 Bot 在新建、加载、恢复或分叉会话时，通过 ACP 单独下发[按入口组装的系统提示词](../../../../apps/cli/src/bot/bot-system-prompt.ts)，其中[交互聊天协议](../../../../apps/cli/src/bot/bot-system-prompt.md)要求用用户的语言回复。
 
 ```text
 You are the coordinator for this project in Lody. The user talks only to you, like a
@@ -368,6 +365,6 @@ owner 发现协调者对话和普通对话没有区别：创建卡片、结果�
 - 只靠 `promptPrefix` 约束时，协调者自己动手干活的情况有多常见。
 - 单次沟通够不够用：有多少次你不得不点开子对话才知道发生了什么。
 
-## 验证范围
+## 原型的验证范围
 
-以上现状来自阅读文档和代码，没有运行任何流程。第一版由单元测试覆盖请求构造、能力记录和元数据写入（`apps/cli/src/agent/agent-client-session-start.test.ts`、`apps/cli/src/lib/loro/machine-document-capabilities.test.ts`、`packages/components/tests/use-session-actions.test.ts`），没有在测试里让真实 provider 收到提示词。未核实的两点：完成回执是否唤醒空闲父对话。Lody Agent 的 System Prompt 和工具白名单接口由 owner 另行添加，本文未涉及其实现。相关的既有讨论见 [会话关系 Spec](../../../../specs/session-relations.md) 末尾提到的 #529（worker 状态汇总、未读路由、worker 面板）。
+最初的缺口分析来自文档和代码阅读。第一版单元测试覆盖请求构造、能力记录和元数据写入（`apps/cli/src/agent/agent-client-session-start.test.ts`、`apps/cli/src/lib/loro/machine-document-capabilities.test.ts`、`packages/components/tests/use-session-actions.test.ts`），未让真实 provider 接收提示词。Lody Agent 的系统提示词和工具白名单接口由负责人另行添加，其实现不在此次验证范围内。早期关于子会话状态汇总、未读路由和面板的讨论见[会话关系 Spec](../../../../specs/session-relations.md) 末尾的 #529。

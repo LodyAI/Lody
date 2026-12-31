@@ -1,3 +1,4 @@
+import { configureManagedAgentRuntimeManager } from '../src/agent/managed-agent-runtime';
 import { nativeSessionCredentials } from '@/session/session-credentials';
 import { createSessionBackend } from '@/session/session-backend';
 import { RequestError, type ContentBlock } from '@agentclientprotocol/sdk';
@@ -1462,6 +1463,301 @@ describe('SessionExecutionService', () => {
     }
   );
 
+  it('emits npx runtime download and ready progress and replays the active phase to late-joining refresh consumers', async () => {
+    let releaseProbe!: () => void;
+    const probeEntered = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    let finishProbe!: () => void;
+    const probeDone = new Promise<void>((resolve) => {
+      finishProbe = resolve;
+    });
+    const fetchAcpCapabilities = vi.fn(
+      async (...args: Parameters<SessionExecutionServiceDeps['fetchAcpCapabilities']>) => {
+        args[5]?.onNpxRuntimeProgress?.({
+          phase: 'downloading',
+          packageName: '@deepseek-ai/dsh',
+          version: '0.3.0-rc.4',
+          attempt: 1,
+          maxAttempts: 3,
+        });
+        releaseProbe();
+        await probeDone;
+        args[5]?.onNpxRuntimeProgress?.({
+          phase: 'installed',
+          packageName: '@deepseek-ai/dsh',
+          version: '0.3.0-rc.4',
+        });
+        return {
+          modes: [],
+          models: [{ modelId: 'deepseek-chat', name: 'DeepSeek Chat' }],
+          configOptions: [],
+          sessionFork: false,
+          acknowledgedSteer: false,
+        };
+      }
+    );
+    const deps = createBaseDeps({
+      workspaceDocument: {
+        repo: {
+          upsertDocMeta: vi.fn(async () => {}),
+          getDocMeta: vi.fn(async () => undefined),
+        },
+        getOrCreateSessionDoc: vi.fn(),
+        updateAcpCapabilities: vi.fn(async () => ({
+          cliType: 'builtin',
+          agentType: 'deepseek',
+          modes: [],
+          models: [{ modelId: 'deepseek-chat', name: 'DeepSeek Chat' }],
+          fetchedAt: 1,
+          sourceVersion: 'dsh',
+        })),
+        getAgentConfigForMachineLaunch: vi.fn(async () =>
+          createLaunchConfig({ cliType: 'builtin', agentType: 'deepseek' })
+        ),
+      } as unknown as LoroDocumentManager,
+      fetchAcpCapabilities,
+    });
+    const service = new SessionExecutionService(deps);
+    const firstProgress: unknown[] = [];
+    const secondProgress: unknown[] = [];
+    const request = {
+      type: 'machine/acp-capabilities-refresh' as const,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      configId: capabilityConfigId,
+      force: true,
+    };
+
+    const first = service.refreshMachineAcpCapabilities(request, {
+      onAcpBinaryProgress: (progress) => firstProgress.push(progress),
+    });
+    await probeEntered;
+
+    const second = service.refreshMachineAcpCapabilities(request, {
+      onAcpBinaryProgress: (progress) => secondProgress.push(progress),
+    });
+    finishProbe();
+
+    const [firstResponse, secondResponse] = await Promise.all([first, second]);
+    expect(firstResponse.success).toBe(true);
+    expect(secondResponse.success).toBe(true);
+    expect(fetchAcpCapabilities).toHaveBeenCalledTimes(1);
+    const expected = [
+      {
+        type: 'machine/acp-binary-progress',
+        machineId: 'machine-1',
+        agentType: 'deepseek',
+        configId: capabilityConfigId,
+        status: 'downloading',
+        version: '0.3.0-rc.4',
+      },
+      {
+        type: 'machine/acp-binary-progress',
+        machineId: 'machine-1',
+        agentType: 'deepseek',
+        configId: capabilityConfigId,
+        status: 'installed',
+        version: '0.3.0-rc.4',
+      },
+    ];
+    expect(firstProgress).toEqual(expected);
+    expect(secondProgress).toEqual(expected);
+  });
+
+  it('emits terminal error progress when a cold npx refresh fails so snapshots do not stay stuck at downloading', async () => {
+    const fetchAcpCapabilities = vi.fn(
+      async (...args: Parameters<SessionExecutionServiceDeps['fetchAcpCapabilities']>) => {
+        args[5]?.onNpxRuntimeProgress?.({
+          phase: 'downloading',
+          packageName: '@deepseek-ai/dsh',
+          version: '0.3.0-rc.4',
+          attempt: 1,
+          maxAttempts: 3,
+        });
+        throw new Error('npm error code ENOTFOUND');
+      }
+    );
+    const deps = createBaseDeps({
+      workspaceDocument: {
+        repo: {
+          upsertDocMeta: vi.fn(async () => {}),
+          getDocMeta: vi.fn(async () => undefined),
+        },
+        getOrCreateSessionDoc: vi.fn(),
+        updateAcpCapabilities: vi.fn(),
+        getAgentConfigForMachineLaunch: vi.fn(async () =>
+          createLaunchConfig({ cliType: 'builtin', agentType: 'deepseek' })
+        ),
+      } as unknown as LoroDocumentManager,
+      fetchAcpCapabilities,
+    });
+    const progress: unknown[] = [];
+
+    const response = await new SessionExecutionService(deps).refreshMachineAcpCapabilities(
+      {
+        type: 'machine/acp-capabilities-refresh',
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        configId: capabilityConfigId,
+        force: true,
+      },
+      { onAcpBinaryProgress: (event) => progress.push(event) }
+    );
+
+    expect(response.success).toBe(false);
+    expect(progress).toEqual([
+      {
+        type: 'machine/acp-binary-progress',
+        machineId: 'machine-1',
+        agentType: 'deepseek',
+        configId: capabilityConfigId,
+        status: 'downloading',
+        version: '0.3.0-rc.4',
+      },
+      {
+        type: 'machine/acp-binary-progress',
+        machineId: 'machine-1',
+        agentType: 'deepseek',
+        configId: capabilityConfigId,
+        status: 'error',
+        version: '0.3.0-rc.4',
+        error: 'npm error code ENOTFOUND',
+      },
+    ]);
+  });
+
+  it('isolates throwing progress sinks during fan-out and replay without leaking consumers or blocking abort', async () => {
+    let releaseProbe!: () => void;
+    const probeEntered = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    let sharedSignal: AbortSignal | undefined;
+    const fetchAcpCapabilities = vi.fn(
+      async (...args: Parameters<SessionExecutionServiceDeps['fetchAcpCapabilities']>) => {
+        sharedSignal = args[5]?.signal;
+        args[5]?.onNpxRuntimeProgress?.({
+          phase: 'downloading',
+          packageName: '@deepseek-ai/dsh',
+          version: '0.3.0-rc.4',
+          attempt: 1,
+          maxAttempts: 3,
+        });
+        releaseProbe();
+        await new Promise<void>((_resolve, reject) => {
+          sharedSignal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('aborted', 'AbortError')),
+            { once: true }
+          );
+        });
+        throw new Error('unreachable');
+      }
+    );
+    const deps = createBaseDeps({
+      workspaceDocument: {
+        repo: {
+          upsertDocMeta: vi.fn(async () => {}),
+          getDocMeta: vi.fn(async () => undefined),
+        },
+        getOrCreateSessionDoc: vi.fn(),
+        updateAcpCapabilities: vi.fn(),
+        getAgentConfigForMachineLaunch: vi.fn(async () =>
+          createLaunchConfig({ cliType: 'builtin', agentType: 'deepseek' })
+        ),
+      } as unknown as LoroDocumentManager,
+      fetchAcpCapabilities,
+    });
+    const service = new SessionExecutionService(deps);
+    const request = {
+      type: 'machine/acp-capabilities-refresh' as const,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      configId: capabilityConfigId,
+      force: true,
+    };
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const healthyProgress: unknown[] = [];
+
+    const first = service.refreshMachineAcpCapabilities(request, {
+      signal: c1.signal,
+      onAcpBinaryProgress: (event) => healthyProgress.push(event),
+    });
+    await probeEntered;
+
+    // Late-joining consumer throws synchronously during lastProgress replay.
+    const second = service.refreshMachineAcpCapabilities(request, {
+      signal: c2.signal,
+      onAcpBinaryProgress: () => {
+        throw new Error('broken progress listener');
+      },
+    });
+
+    expect(healthyProgress).toHaveLength(1);
+    expect(sharedSignal?.aborted).toBe(false);
+
+    // Cancelling both consumers must abort the shared probe (no leaked consumer).
+    c2.abort();
+    await expect(second).rejects.toMatchObject({ name: 'AbortError' });
+    expect(sharedSignal?.aborted).toBe(false);
+
+    c1.abort();
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    expect(sharedSignal?.aborted).toBe(true);
+  });
+
+  it('rejects immediately without spawning executeAcpRefresh when aborted during a non-forced cache-miss lookup', async () => {
+    let releaseCacheRead!: () => void;
+    const cacheReadEntered = new Promise<void>((resolve) => {
+      releaseCacheRead = resolve;
+    });
+    let resolveCacheRead!: (value: undefined) => void;
+    const cacheReadGate = new Promise<undefined>((resolve) => {
+      resolveCacheRead = resolve;
+    });
+    const fetchAcpCapabilities = vi.fn();
+    const deps = createBaseDeps({
+      workspaceDocument: {
+        repo: {
+          upsertDocMeta: vi.fn(async () => {}),
+          getDocMeta: vi.fn(async () => undefined),
+        },
+        getOrCreateSessionDoc: vi.fn(),
+        updateAcpCapabilities: vi.fn(),
+        getAgentConfigForMachineLaunch: vi.fn(async () =>
+          createLaunchConfig({ cliType: 'builtin', agentType: 'deepseek' })
+        ),
+        getAcpCapabilities: vi.fn(async () => {
+          releaseCacheRead();
+          return await cacheReadGate;
+        }),
+      } as unknown as LoroDocumentManager,
+      fetchAcpCapabilities,
+    });
+    const service = new SessionExecutionService(deps);
+    const controller = new AbortController();
+
+    const refreshPromise = service.refreshMachineAcpCapabilities(
+      {
+        type: 'machine/acp-capabilities-refresh',
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        configId: capabilityConfigId,
+        force: false,
+      },
+      { signal: controller.signal }
+    );
+
+    await cacheReadEntered;
+    controller.abort();
+    resolveCacheRead(undefined);
+
+    await expect(refreshPromise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchAcpCapabilities).not.toHaveBeenCalled();
+  });
+
   describe('ACP capability refresh cache', () => {
     const sourceVersion = 'opencode@1.0.0';
     const secretToken = 'sk-test-9f3a-low-entropy-token';
@@ -1501,6 +1797,7 @@ describe('SessionExecutionService', () => {
     const createHarness = (
       options: {
         env?: Record<string, string>;
+        launch?: Partial<Parameters<typeof createLaunchConfig>[0]>;
         expectedSourceVersion?: () => string | undefined;
         getAcpCapabilities?: () => Promise<AcpCapabilityCacheEntry | undefined>;
         probeConfigOptions?: () => AcpConfigOptionSummary[] | undefined;
@@ -1521,6 +1818,7 @@ describe('SessionExecutionService', () => {
         cliType: 'registry',
         agentType: 'opencode',
         env: options.env ?? { OPENCODE_API_KEY: secretToken },
+        ...options.launch,
       });
       let probes = 0;
       let probeCommands: Array<{ name: string }> | undefined = [{ name: 'review' }];
@@ -1618,6 +1916,50 @@ describe('SessionExecutionService', () => {
       expect(harness.storedEntry()?.availableCommands).toEqual([{ name: 'refreshed-help' }]);
       await harness.publishSessionCommands([]);
       expect(harness.storedEntry()?.availableCommands).toEqual([{ name: 'refreshed-help' }]);
+    });
+
+    it.each([
+      { name: 'automatic refresh', force: false, agentType: 'grok', probes: 0 },
+      { name: 'user-requested refresh', force: true, agentType: 'grok', probes: 1 },
+      {
+        name: "automatic refresh of the user's own binary",
+        force: false,
+        agentType: 'grok',
+        runtimeOverrides: { grokPath: '/opt/grok' },
+        probes: 1,
+      },
+      {
+        name: 'automatic refresh of a Pi CLI behind the downloaded adapter',
+        force: false,
+        agentType: 'pi',
+        runtimeOverrides: { piPath: '/opt/pi' },
+        probes: 0,
+      },
+    ])('$name probes $probes time(s) before the runtime is downloaded', async (scenario) => {
+      configureManagedAgentRuntimeManager({ runtimeBaseUrl: null });
+      const harness = createHarness({
+        launch: {
+          cliType: 'builtin',
+          agentType: scenario.agentType,
+          runtimeOverrides: scenario.runtimeOverrides,
+        },
+      });
+      vi.spyOn(harness.service, 'getMachineAcpBinaryStatus').mockResolvedValue({
+        type: 'machine/acp-binary-status_response',
+        machineId: 'machine-1' as MachineId,
+        agentType: scenario.agentType,
+        success: true,
+        status: 'not-installed',
+      });
+
+      const response = await harness.service.refreshMachineAcpCapabilities({
+        ...request,
+        force: scenario.force,
+      });
+
+      expect(harness.probes()).toBe(scenario.probes);
+      expect(response.success).toBe(scenario.probes > 0);
+      expect(harness.storedEntry() !== undefined).toBe(scenario.probes > 0);
     });
 
     it('persists an empty probe as confirmed and serves it without another probe', async () => {
@@ -4177,6 +4519,57 @@ describe('Operation Inbox execution boundary', () => {
     } finally {
       originalDone.resolve({});
       steerDone.resolve({});
+      await f.close();
+    }
+  });
+
+  it('rejects cross-user steer on a Bot session so another member promotes to a new turn', async () => {
+    const started = createDeferred<void>();
+    const originalDone = createDeferred<unknown>();
+    const f = inboxExecutionFixture(async () => {
+      started.resolve();
+      return await originalDone.promise;
+    });
+    const steerPrompt = vi.fn();
+    Object.assign(f.session, {
+      getExposeBotTools: () => 'owner_specialist' as const,
+    });
+    Object.assign(f.client, {
+      getAcknowledgedSteerCapability: () => ({
+        provider: 'claudeCode',
+        appliedNotificationMethod: 'claude/steerApplied',
+        upstreamTurn: 'handoff',
+        configPolicy: 'apply',
+      }),
+      steerPrompt,
+    });
+    try {
+      await f.accept();
+      const running = f.service.continueSession(f.message, {});
+      await started.promise;
+      const source = (await (await createSessionBackend(f.doc)).readHistory())[0]!;
+      await f.doc.sessionData.commands.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: { ...source, id: 'teammate-steer', userId: 'user-2', status: 'pending_apply' },
+      });
+      await expect(
+        f.service.steerSession({
+          sessionId: f.message.sessionId,
+          expectedTurnId: 'assistant:human-input',
+          userTurnId: 'teammate-steer',
+          userId: 'user-2',
+          timestamp: '2026-10-12T00:00:00Z',
+          inputConfig: f.message.acpSessionConfig,
+        })
+      ).resolves.toMatchObject({ applied: false, disposition: 'unsupported' });
+      expect(steerPrompt).not.toHaveBeenCalled();
+      expect(f.service.getActiveInvocationContext(f.message.sessionId)).toMatchObject({
+        requesterUserId: 'user-1',
+      });
+      originalDone.resolve({ stopReason: 'end_turn' });
+      await running;
+    } finally {
+      originalDone.resolve({});
       await f.close();
     }
   });

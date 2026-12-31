@@ -2,20 +2,17 @@
 //! `revokeDevice`, `revokeDeviceAndRotate`) matching `packages/platform/src/e2ee-workspaces.ts`.
 
 use super::LoroE2eeRuntimeEngine;
-use super::custody::UnsealedWorkspaceCustody;
+use super::custody::{
+    LedgerAppendMetadata, UnsealedWorkspaceCustody, append_signed_ledger_record,
+    is_ledger_append_committed,
+};
 use super::desktop_lifecycle::{map_desktop_runtime_err, validate_workspace_id};
 use super::lifecycle::map_runtime_err;
 use crate::e2ee::{ClientE2eeEngine, E2eeCloudRpcPort};
-use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use crate::util::{decode_hex_32, require_str};
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
-use loro_e2ee::clock::OsCryptoRng;
-use loro_e2ee::loro_e2ee_core::ProtocolProfile;
-use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, Role};
-use loro_e2ee::loro_e2ee_core::protocol::ledger::{
-    LedgerStateSnapshot, Operation, sign_ordinary_record_with_rng,
-};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::{LedgerStateSnapshot, Operation};
 use loro_e2ee::{
     CustodyContainer, E2eeRuntime, LedgerCheckpointPayload, RotationKind, RuntimeError, WipeReason,
 };
@@ -74,27 +71,17 @@ pub(super) async fn append_ledger_operation(
     let (head, _) = custody
         .checkpoint
         .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_invalid-ledger"))?;
-    let (record, rec_hash) = sign_ordinary_record_with_rng(
-        &custody.signature_seed(),
-        &custody.device_id,
+    let (_record, rec_hash, append_res) = append_signed_ledger_record(
+        cloud,
+        workspace_id,
+        custody,
         &head,
         operation,
-        &mut OsCryptoRng,
-        &ProtocolProfile::LODY_V1,
+        LedgerAppendMetadata::default(),
+        || PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"),
     )
-    .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?;
-    let rec_hash_hex = hex::encode(rec_hash);
-    let append_res = cloud
-        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
-            workspace_id: workspace_id.0.clone(),
-            request_id: rec_hash_hex.clone(),
-            record_hex: hex::encode(&record),
-            credential_hash: None,
-            machine_pairing_session_id: None,
-            evidence_hex: None,
-        })
-        .await?;
-    if append_res["status"] != "committed" || append_res["recordHash"] != rec_hash_hex {
+    .await?;
+    if !is_ledger_append_committed(&append_res, &rec_hash) {
         return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
     }
     Ok(())
@@ -183,19 +170,7 @@ impl LoroE2eeRuntimeEngine {
             Err(_) => {
                 let ckpt = LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor)
                     .map_err(|e| map_desktop_runtime_err(&e))?;
-                let expected = RetainedStateExpectation {
-                    genesis: ckpt.genesis,
-                    position: ckpt.length.saturating_sub(1),
-                    head: ckpt.head,
-                    state_digest: Some(ckpt.state_digest),
-                    supported_capabilities: None,
-                };
-                self.verifier
-                    .restore_retained_state(
-                        &ckpt.retained_state_v7,
-                        &expected,
-                        &ProtocolProfile::LODY_V1,
-                    )
+                self.restore_retained_runtime(&ckpt)
                     .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_invalid-ledger"))?
                     .inspect_state()
             }

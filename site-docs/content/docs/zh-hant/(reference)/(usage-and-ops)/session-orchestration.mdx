@@ -34,6 +34,8 @@ description: Lody 23 個公開內建 MCP 工具的完整參考：訊息投遞模
 | `lody_session_cancel`         | 請求停止單個工作階段目前執行中的輪次；保留排隊輸入，不會取消其他工作階段或復原檔案修改                                                                                                  |
 | `lody_session_manage`         | `rename`、`archive`、`settle`（僅在使用者明確要求時）、`set_parent`（重新掛載或傳入 `null` 脫離為 standalone）、`share`（經使用者確認的靜態連結），以及僅限目前呼叫工作階段的 `pr_link`、`pr_unlink`、`pr_list` |
 
+如需了解 `lody_session_create` 與 `lody_session_chat` 在單一對話中調度多個平行工作階段的實戰範例，請參閱[如何在 Lody 中調度任意程式開發 Agent](/zh-hant/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)。
+
 ### 檢查與非同步 Operation
 
 | MCP 工具                   | 操作與用途                                                                                                                                                                                                                                                                                |

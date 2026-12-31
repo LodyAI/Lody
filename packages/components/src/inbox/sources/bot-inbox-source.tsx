@@ -1,4 +1,4 @@
-import { readSessionPendingDecision, type WorkspaceBot } from '@lody/shared';
+import { isChildSessionInBotScope, readSessionPendingDecision, type WorkspaceBot } from '@lody/shared';
 import { useRouter } from '@tanstack/react-router';
 import { lazy, Suspense, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -6,11 +6,7 @@ import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import type { PendingBotDecisionItem } from '@/components/bot/bot-action-engine';
 import { useBotConversation } from '@/components/bot/bot-conversation';
 import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
-import {
-  resolveBotAvatarUrl,
-  useWorkspaceBotsCatalog,
-} from '@/hooks/use-workspace-bots-catalog';
-import { isSessionInMyScope } from '@/lib/session-visibility';
+import { resolveBotAvatarUrl, useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { useRegisterInboxSource } from '../inbox-context';
 import type { InboxItem } from '../types';
 import { firstMarkdownLine, useWorkspaceBotSessionIndex } from './shared';
@@ -233,10 +229,8 @@ export function BotMetadataInboxSource() {
     // 2. Bot-owned child tasks waiting on permission, user reply, or failed send.
     for (const session of allActiveSessions) {
       if (session.isArchived) continue;
-      if (!isSessionInMyScope(session, currentUserId)) continue;
-
       const ownerBot = findOwnerBot(session);
-      if (!ownerBot) continue;
+      if (!ownerBot || !isChildSessionInBotScope(session, ownerBot.childScope)) continue;
 
       const activity = getEffectiveSessionActivitySummary(
         session,
@@ -261,16 +255,8 @@ export function BotMetadataInboxSource() {
       const isViewingBot =
         currentRouteTarget === ownerBot.bot.id || currentRouteTarget === ownerBot.session.id;
       const targetBot = ownerBot.bot;
-      const isBotMainSession = session.id === ownerBot.session.id;
 
       const openTarget = () => {
-        if (isBotMainSession) {
-          void router.navigate({
-            to: '/$workspaceName/bots/$botId',
-            params: { workspaceName: workspaceSlug, botId: targetBot.id },
-          });
-          return;
-        }
         void router.navigate({
           to: '/$workspaceName/sessions/$sessionId',
           params: { workspaceName: workspaceSlug, sessionId: session.id },

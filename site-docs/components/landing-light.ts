@@ -294,7 +294,6 @@ export function mountLight(host: HTMLElement) {
   const toggle = hero?.querySelector<HTMLInputElement>('#water-rays');
   const scene = hero?.querySelector<HTMLCanvasElement>('.landing-water__scene canvas');
   if (!hero || !slider || !toggle || !scene) return;
-  const mini = scene.getContext('2d');
   const canvas = document.createElement('canvas');
   const gl = canvas.getContext('webgl2', {
     alpha: false,
@@ -302,7 +301,6 @@ export function mountLight(host: HTMLElement) {
     depth: false,
     stencil: false,
     powerPreference: 'low-power',
-    failIfMajorPerformanceCaveat: true,
   });
   if (!gl) return;
   const program = linkProgram(gl, vertex, fragment);
@@ -325,10 +323,17 @@ export function mountLight(host: HTMLElement) {
   const time = gl.getUniformLocation(program, 'time');
   const surfaceWidth = gl.getUniformLocation(program, 'surfaceWidth');
   const crop = gl.getUniformLocation(program, 'portrait');
-  const touch = matchMedia('(any-pointer: coarse), (hover: none)').matches;
+  const budget = 850_000;
+  const interval = 1000 / 30;
   const raysUniform = gl.getUniformLocation(program, 'rays');
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
   const visible = new Set<Element>();
+  let mini: CanvasRenderingContext2D | null = null;
+  try {
+    mini = scene.getContext('2d');
+  } catch {
+    // Canvas access for the in-chat preview may be restricted independently.
+  }
   let speed = slider.valueAsNumber;
   let frame = 0;
   let previous = 0;
@@ -363,10 +368,9 @@ export function mountLight(host: HTMLElement) {
 
   const render = (now: number) => {
     frame = speed > 0 ? requestAnimationFrame(render) : 0;
-    if (speed > 0 && previous && !resize && now - previous < 1000 / 30 - 1) return;
+    if (speed > 0 && previous && !resize && now - previous < interval - 1) return;
     if (resize) {
       const { clientWidth: w, clientHeight: h } = host;
-      const budget = touch ? 320_000 : 850_000;
       const ratio = Math.min(window.devicePixelRatio, 1.5, Math.sqrt(budget / (w * h)));
       canvas.width = Math.max(1, Math.round(w * ratio));
       canvas.height = Math.max(1, Math.round(h * ratio));
@@ -377,7 +381,7 @@ export function mountLight(host: HTMLElement) {
       const portrait = Math.min(1, Math.max(0, (768 - w) / 360));
       if (drift) {
         const fish = w < 600 ? 11 : 21;
-        instances = 2 * fish + (touch ? 90 : 240);
+        instances = 2 * fish + 240;
         gl.useProgram(drift);
         gl.uniform2f(driftSize, w, h);
         gl.uniform1i(shoal, fish);
@@ -414,8 +418,17 @@ export function mountLight(host: HTMLElement) {
     }
     lastRays = rays;
     if (mini && visible.has(scene)) {
-      mini.drawImage(canvas, 0, 0, canvas.width, previewHeight, 0, 0, scene.width, scene.height);
-      if (!scene.parentElement!.hasAttribute('data-live')) scene.parentElement!.dataset.live = '';
+      try {
+        mini.drawImage(canvas, 0, 0, canvas.width, previewHeight, 0, 0, scene.width, scene.height);
+        if (!scene.parentElement!.hasAttribute('data-live')) scene.parentElement!.dataset.live = '';
+      } catch {
+        // A blocked canvas copy must not interrupt the hero or fail on every frame.
+        mini = null;
+        scene.parentElement?.removeAttribute('data-live');
+        view.unobserve(scene);
+        visible.delete(scene);
+        sync();
+      }
     }
     if (!canvas.parentElement) {
       host.append(canvas);
@@ -445,7 +458,7 @@ export function mountLight(host: HTMLElement) {
     resize = true;
     sync();
   });
-  view.observe(scene);
+  if (mini) view.observe(scene);
   view.observe(host);
   size.observe(host);
   hero.addEventListener('waterchange', onInput);

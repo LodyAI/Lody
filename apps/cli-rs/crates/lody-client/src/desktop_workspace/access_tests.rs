@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop_workspace::test_support::{spawn_drain_repo_client, spawn_duplex_repo_server};
 use crate::desktop_workspace::visibility::{
     ChildSessionPlacement, MemberReadGrant, SessionImportFence, SessionProject,
     is_contained_session, is_session_read_shared, is_session_visible_to_user,
@@ -23,17 +24,15 @@ use lody_ports::{
     PlatformCapability, PortError, PortErrorKind, PortResult, StreamsSyncToken, UserId,
     VirtualClock, WorkspaceId, WorkspaceSecurityMode,
 };
+use loro_repo_client::RepoClient;
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, FlockReadPage, FlockStateEntry, RpcResult, ServerMessage, TxId,
-    WireValue, decode_json_body, encode_length_prefixed,
+    ClientRequest, FlockReadPage, FlockStateEntry, RpcResult, ServerMessage, TxId, WireValue,
 };
-use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 fn set(items: &[&str]) -> HashSet<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
@@ -506,100 +505,78 @@ fn meta_entries_from_rows(rows: &BTreeMap<String, Value>) -> Vec<FlockStateEntry
 }
 
 fn spawn_fake_meta_repo(rows: Arc<RwLock<BTreeMap<String, Value>>>) -> Arc<RepoClient> {
-    let (client_io, server_io) = duplex(128 * 1024);
-    let (mut reader, mut writer) = tokio::io::split(server_io);
-    drop(tokio::spawn(async move {
-        let mut len_buf = [0u8; 4];
-        while reader.read_exact(&mut len_buf).await.is_ok() {
-            let len = u32::from_be_bytes(len_buf) as usize;
-            let mut body = vec![0u8; len];
-            if reader.read_exact(&mut body).await.is_err() {
-                break;
-            }
-            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
-                break;
-            };
-            let data = match env.request {
-                ClientRequest::FlockScanPage { query, .. } => {
-                    let all = meta_entries_from_rows(&rows.read());
-                    let filtered: Vec<FlockStateEntry> = if let Some(prefix) = query.prefix {
-                        all.into_iter()
-                            .filter(|entry| {
-                                entry.key.len() >= prefix.len()
-                                    && entry.key.iter().zip(prefix.iter()).all(|(a, b)| a == b)
-                            })
-                            .collect()
-                    } else {
-                        all
-                    };
-                    RpcResult::FlockPage {
-                        tx_id: TxId(1),
-                        room_tx_id: TxId(1),
-                        page: FlockReadPage {
-                            examined_rows: filtered.len(),
-                            examined_bytes: 0,
-                            entries: filtered,
-                            cursor: None,
-                            eof: true,
-                        },
-                    }
+    spawn_duplex_repo_server(128 * 1024, move |env, out_tx| {
+        let data = match env.request {
+            ClientRequest::FlockScanPage { query, .. } => {
+                let all = meta_entries_from_rows(&rows.read());
+                let filtered: Vec<FlockStateEntry> = if let Some(prefix) = query.prefix {
+                    all.into_iter()
+                        .filter(|entry| {
+                            entry.key.len() >= prefix.len()
+                                && entry.key.iter().zip(prefix.iter()).all(|(a, b)| a == b)
+                        })
+                        .collect()
+                } else {
+                    all
+                };
+                RpcResult::FlockPage {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    page: FlockReadPage {
+                        examined_rows: filtered.len(),
+                        examined_bytes: 0,
+                        entries: filtered,
+                        cursor: None,
+                        eof: true,
+                    },
                 }
-                ClientRequest::FlockReadMany { selectors, .. } => {
-                    let all = meta_entries_from_rows(&rows.read());
-                    let results = selectors
-                        .into_iter()
-                        .map(|sel| match sel {
-                            loro_repo_client::loro_repo_types::FlockReadSelector::Key { key } => {
-                                all.iter().filter(|e| e.key == key).cloned().collect()
-                            }
-                            loro_repo_client::loro_repo_types::FlockReadSelector::Prefix {
-                                prefix,
-                            } => all
-                                .iter()
+            }
+            ClientRequest::FlockReadMany { selectors, .. } => {
+                let all = meta_entries_from_rows(&rows.read());
+                let results = selectors
+                    .into_iter()
+                    .map(|sel| match sel {
+                        loro_repo_client::loro_repo_types::FlockReadSelector::Key { key } => {
+                            all.iter().filter(|e| e.key == key).cloned().collect()
+                        }
+                        loro_repo_client::loro_repo_types::FlockReadSelector::Prefix { prefix } => {
+                            all.iter()
                                 .filter(|e| {
                                     e.key.len() >= prefix.len()
                                         && e.key.iter().zip(prefix.iter()).all(|(a, b)| a == b)
                                 })
                                 .cloned()
-                                .collect(),
-                        })
-                        .collect();
-                    RpcResult::FlockReadMany {
-                        tx_id: TxId(1),
-                        room_tx_id: TxId(1),
-                        results,
-                        read_set: "1".to_string(),
-                    }
+                                .collect()
+                        }
+                    })
+                    .collect();
+                RpcResult::FlockReadMany {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    results,
+                    read_set: "1".to_string(),
                 }
-                ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
-                    tx_id: TxId(1),
-                    room_tx_id: TxId(1),
-                    entries: Vec::new(),
-                },
-                ClientRequest::GetRemoteStatus { .. } => RpcResult::RemoteStatusSnapshot {
-                    statuses: Vec::new(),
-                },
-                _ => RpcResult::Ack {
-                    tx_id: TxId(1),
-                    room_tx_id: TxId(1),
-                    receiving_held: false,
-                },
-            };
-            let msg = ServerMessage::Ok {
-                req_id: env.req_id,
-                data,
-            };
-            if let Ok(frame) = encode_length_prefixed(&msg)
-                && writer.write_all(&frame).await.is_err()
-            {
-                break;
             }
-        }
-    }));
-    RepoClient::new(
-        Box::new(FramedStreamTransport::new(client_io)),
-        ClientOptions::default(),
-    )
+            ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
+                tx_id: TxId(1),
+                room_tx_id: TxId(1),
+                entries: Vec::new(),
+            },
+            ClientRequest::GetRemoteStatus { .. } => RpcResult::RemoteStatusSnapshot {
+                statuses: Vec::new(),
+            },
+            _ => RpcResult::Ack {
+                tx_id: TxId(1),
+                room_tx_id: TxId(1),
+                receiving_held: false,
+            },
+        };
+        drop(out_tx.send(ServerMessage::Ok {
+            req_id: env.req_id,
+            data,
+        }));
+    })
+    .repo_client
 }
 
 fn synthetic_meta_rows() -> BTreeMap<String, Value> {
@@ -732,6 +709,8 @@ impl StreamsTokenPort for MockControlBackend {
                 token: "test-streams-token".to_owned(),
                 expires_at_epoch_ms: 1_800_000_000_000,
                 sync_url: url.clone(),
+                shard_host_suffix: None,
+                route_candidates: Vec::new(),
             });
         }
         Err(PortError::capability_unavailable("offline"))
@@ -1565,88 +1544,67 @@ async fn desktop_meta_delete_doc_on_already_deleted_session_is_noop() {
         json!({ "userId": "other", "machineId": "b" }),
     );
     // Custom fake repo where `["e", "session-already-gone"]` is already `false`.
-    let (client_io, server_io) = duplex(128 * 1024);
-    let (mut reader, mut writer) = tokio::io::split(server_io);
-    drop(tokio::spawn(async move {
-        let mut len_buf = [0u8; 4];
-        while reader.read_exact(&mut len_buf).await.is_ok() {
-            let len = u32::from_be_bytes(len_buf) as usize;
-            let mut body = vec![0u8; len];
-            if reader.read_exact(&mut body).await.is_err() {
-                break;
-            }
-            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
-                break;
-            };
-            let data = match env.request {
-                ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
-                    tx_id: TxId(1),
-                    room_tx_id: TxId(1),
-                    page: FlockReadPage {
-                        examined_rows: 1,
-                        examined_bytes: 0,
-                        entries: vec![FlockStateEntry {
+    let repo = spawn_duplex_repo_server(128 * 1024, |env, out_tx| {
+        let data = match env.request {
+            ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
+                tx_id: TxId(1),
+                room_tx_id: TxId(1),
+                page: FlockReadPage {
+                    examined_rows: 1,
+                    examined_bytes: 0,
+                    entries: vec![FlockStateEntry {
+                        key: vec![
+                            to_wire_value(&json!("e")),
+                            to_wire_value(&json!("session-already-gone")),
+                        ],
+                        value: to_wire_value(&json!(false)),
+                        deleted: false,
+                    }],
+                    cursor: None,
+                    eof: true,
+                },
+            },
+            ClientRequest::FlockReadMany { selectors, .. } => {
+                let results = selectors
+                    .into_iter()
+                    .map(|_| {
+                        vec![FlockStateEntry {
                             key: vec![
                                 to_wire_value(&json!("e")),
                                 to_wire_value(&json!("session-already-gone")),
                             ],
                             value: to_wire_value(&json!(false)),
                             deleted: false,
-                        }],
-                        cursor: None,
-                        eof: true,
-                    },
-                },
-                ClientRequest::FlockReadMany { selectors, .. } => {
-                    let results = selectors
-                        .into_iter()
-                        .map(|_| {
-                            vec![FlockStateEntry {
-                                key: vec![
-                                    to_wire_value(&json!("e")),
-                                    to_wire_value(&json!("session-already-gone")),
-                                ],
-                                value: to_wire_value(&json!(false)),
-                                deleted: false,
-                            }]
-                        })
-                        .collect();
-                    RpcResult::FlockReadMany {
-                        tx_id: TxId(1),
-                        room_tx_id: TxId(1),
-                        results,
-                        read_set: "1".to_string(),
-                    }
+                        }]
+                    })
+                    .collect();
+                RpcResult::FlockReadMany {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    results,
+                    read_set: "1".to_string(),
                 }
-                ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
-                    tx_id: TxId(1),
-                    room_tx_id: TxId(1),
-                    entries: Vec::new(),
-                },
-                ClientRequest::GetRemoteStatus { .. } => RpcResult::RemoteStatusSnapshot {
-                    statuses: Vec::new(),
-                },
-                _ => RpcResult::Ack {
-                    tx_id: TxId(1),
-                    room_tx_id: TxId(1),
-                    receiving_held: false,
-                },
-            };
-            let msg = ServerMessage::Ok {
-                req_id: env.req_id,
-                data,
-            };
-            if let Ok(frame) = encode_length_prefixed(&msg)
-                && writer.write_all(&frame).await.is_err()
-            {
-                break;
             }
-        }
-    }));
-    let repo = RepoClient::new(
-        Box::new(FramedStreamTransport::new(client_io)),
-        ClientOptions::default(),
-    );
+            ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
+                tx_id: TxId(1),
+                room_tx_id: TxId(1),
+                entries: Vec::new(),
+            },
+            ClientRequest::GetRemoteStatus { .. } => RpcResult::RemoteStatusSnapshot {
+                statuses: Vec::new(),
+            },
+            _ => RpcResult::Ack {
+                tx_id: TxId(1),
+                room_tx_id: TxId(1),
+                receiving_held: false,
+            },
+        };
+        drop(out_tx.send(ServerMessage::Ok {
+            req_id: env.req_id,
+            data,
+        }));
+    })
+    .repo_client;
     let profile = backend.profile().clone();
     let runtime = Arc::new(LodyClientRuntime::new(
         repo,
@@ -1707,20 +1665,7 @@ async fn desktop_window_forwards_e2ee_events_before_open_and_resyncs_current_sta
         },
     ));
     let clock = Arc::new(VirtualClock::new(1_000));
-    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-    let _server = tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
-        loop {
-            match tokio::io::AsyncReadExt::read(&mut server_io, &mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    });
-    let repo = RepoClient::new(
-        Box::new(FramedStreamTransport::new(client_io)),
-        ClientOptions::default(),
-    );
+    let (repo, _server) = spawn_drain_repo_client(64 * 1024);
     let profile = backend.profile().clone();
     let runtime = Arc::new(LodyClientRuntime::new(
         repo,
@@ -1746,68 +1691,64 @@ async fn desktop_window_forwards_e2ee_events_before_open_and_resyncs_current_sta
     // Workspace is NOT opened/available via desktopWorkspace yet, matching global listener startup.
     let window = Arc::new(DesktopWindow::new(Arc::clone(&runtime), sink));
 
-    runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
-        crate::port::E2eeState::PinRejected {
-            workspace_id: ws.clone(),
-            reason: format!("{}:revoked", crate::e2ee::E2EE_REASON_REVOKED),
-        },
-    ));
-    let lost_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let ev = ev_rx.recv().await.expect("accessLost ev");
-            if ev.channel == crate::desktop_workspace::DesktopChannel::E2ee {
-                return ev;
+    let mut next_e2ee = async || {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let ev = ev_rx.recv().await.expect("desktop event");
+                if ev.channel == DesktopChannel::E2ee {
+                    return ev.payload;
+                }
             }
-        }
-    })
-    .await
-    .expect("accessLost timeout");
-    assert_eq!(
-        lost_ev.payload,
-        json!({ "kind": "accessLost", "workspaceId": "ws-unopened" })
-    );
+        })
+        .await
+        .expect("E2EE event timeout")
+    };
+    let emit = |state| runtime.event_bus().emit(ClientEventKind::E2ee(state));
+    let revoked = E2eeState::PinRejected {
+        workspace_id: ws.clone(),
+        reason: format!("{}:revoked", crate::e2ee::E2EE_REASON_REVOKED),
+    };
+    let held = E2eeState::PinRejected {
+        workspace_id: ws.clone(),
+        reason: format!("{}:awaiting", crate::e2ee::E2EE_REASON_SEALING_HELD),
+    };
+    let unlocked = E2eeState::Unlocked {
+        workspace_id: ws.clone(),
+        genesis_hash: "aa".repeat(32),
+    };
+    let lost = json!({ "kind": "accessLost", "workspaceId": "ws-unopened" });
+    let waiting = json!({ "kind": "sealingHeld", "workspaceId": "ws-unopened", "held": true });
+    let ready = json!({ "kind": "sealingHeld", "workspaceId": "ws-unopened", "held": false });
 
-    runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
-        crate::port::E2eeState::PinRejected {
-            workspace_id: ws.clone(),
-            reason: format!("{}:awaiting", crate::e2ee::E2EE_REASON_SEALING_HELD),
-        },
-    ));
-    let held_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let ev = ev_rx.recv().await.expect("sealingHeld ev");
-            if ev.channel == crate::desktop_workspace::DesktopChannel::E2ee {
-                return ev;
-            }
-        }
-    })
-    .await
-    .expect("sealingHeld timeout");
-    assert_eq!(
-        held_ev.payload,
-        json!({ "kind": "sealingHeld", "workspaceId": "ws-unopened", "held": true })
-    );
-
-    runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
-        crate::port::E2eeState::Unlocked {
-            workspace_id: ws.clone(),
-            genesis_hash: "aa".repeat(32),
-        },
-    ));
-    let unlocked_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let ev = ev_rx.recv().await.expect("unlocked ev");
-            if ev.channel == crate::desktop_workspace::DesktopChannel::E2ee {
-                return ev;
-            }
-        }
-    })
-    .await
-    .expect("unlocked timeout");
-    assert_eq!(
-        unlocked_ev.payload,
-        json!({ "kind": "sealingHeld", "workspaceId": "ws-unopened", "held": false })
-    );
+    // No held:false on a normal open. The following accessLost is a barrier.
+    emit(unlocked.clone());
+    emit(revoked.clone());
+    assert_eq!(next_e2ee().await, lost);
+    // Each refresh republishes the sampled state. Only a transition can
+    // ask the renderer to refresh again.
+    emit(held.clone());
+    emit(held.clone());
+    emit(unlocked.clone());
+    emit(unlocked.clone());
+    emit(held.clone());
+    assert_eq!(next_e2ee().await, waiting);
+    assert_eq!(next_e2ee().await, ready);
+    assert_eq!(next_e2ee().await, waiting);
+    emit(revoked.clone());
+    emit(revoked.clone());
+    emit(unlocked.clone());
+    emit(held.clone());
+    emit(E2eeState::Locked {
+        workspace_id: ws.clone(),
+    });
+    emit(unlocked);
+    emit(held);
+    emit(revoked);
+    assert_eq!(next_e2ee().await, lost);
+    assert_eq!(next_e2ee().await, lost);
+    assert_eq!(next_e2ee().await, waiting);
+    assert_eq!(next_e2ee().await, waiting);
+    assert_eq!(next_e2ee().await, lost);
 
     // Track workspace touched via e2ee desktop_* actions (never opened in desktopWorkspace),
     // overflow the client broadcast bus (capacity 256), and verify Lagged resync re-emits E2EE state.
@@ -1825,21 +1766,22 @@ async fn desktop_window_forwards_e2ee_events_before_open_and_resyncs_current_sta
                 },
             ));
     }
-    let resync_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let ev = ev_rx.recv().await.expect("resync ev");
-            if ev.channel == crate::desktop_workspace::DesktopChannel::E2ee
-                && ev.payload.get("workspaceId") == Some(&json!("ws-lag-tracked"))
-            {
-                return ev;
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for Lagged E2EE state resync");
     assert_eq!(
-        resync_ev.payload,
+        next_e2ee().await,
         json!({ "kind": "sealingHeld", "workspaceId": "ws-lag-tracked", "held": true })
+    );
+    // Resync must remember the hold. Replaying it should only deliver its release.
+    emit(E2eeState::PinRejected {
+        workspace_id: ws_tracked.clone(),
+        reason: format!("{}epoch=1", crate::e2ee::E2EE_REASON_SEALING_HELD),
+    });
+    emit(E2eeState::Unlocked {
+        workspace_id: ws_tracked,
+        genesis_hash: "bb".repeat(32),
+    });
+    assert_eq!(
+        next_e2ee().await,
+        json!({ "kind": "sealingHeld", "workspaceId": "ws-lag-tracked", "held": false })
     );
 }
 

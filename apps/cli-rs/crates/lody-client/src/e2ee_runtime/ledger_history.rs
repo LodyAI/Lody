@@ -13,8 +13,7 @@ use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, Role};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{
-    LedgerErrorCode, LedgerTip, LedgerView, Operation, RecordBody, RetainedStateExpectation,
-    decode_record, hash_record_bytes,
+    LedgerErrorCode, LedgerTip, LedgerView, Operation, RecordBody, decode_record, hash_record_bytes,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -540,21 +539,7 @@ pub(super) async fn s5_ledger_history(
             "e2ee_invalid-ledger",
         ));
     }
-    let expected = RetainedStateExpectation {
-        genesis: ckpt.genesis,
-        position: ckpt.length.saturating_sub(1),
-        head: ckpt.head,
-        state_digest: Some(ckpt.state_digest),
-        supported_capabilities: None,
-    };
-    let local_view = engine
-        .verifier
-        .restore_retained_state(
-            &ckpt.retained_state_v7,
-            &expected,
-            &ProtocolProfile::LODY_V1,
-        )
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    let local_view = engine.restore_retained_runtime(&ckpt)?;
 
     let genesis_hash = hex::encode(ckpt.genesis);
     let head_hash = hex::encode(ckpt.head);
@@ -585,8 +570,9 @@ pub(super) async fn s5_ledger_history(
         let cloud = engine.require_cloud_rpc()?;
         // A device audit must not silently switch to account-only access on custody failure.
         let credential = engine
-            .resolve_active_device_credential_hex(&ws, Some(&genesis_hash))
-            .await?;
+            .unseal_workspace_custody_checked_uncached(&ws, Some(&genesis_hash), false)
+            .await?
+            .credential_hex;
         let mut cursor: Option<String> = None;
         let mut all_records: Vec<(u64, Vec<u8>, String)> = Vec::new();
 

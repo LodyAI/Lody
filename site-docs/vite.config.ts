@@ -124,6 +124,25 @@ export default defineConfig({
   preview: {
     host: '127.0.0.1',
   },
+  environments: {
+    client: {
+      build: {
+        rolldownOptions: {
+          output: {
+            // Shared imports of the client entry otherwise become dozens of
+            // small, serially discovered requests. Leave lazy routes separate.
+            codeSplitting: {
+              groups: [
+                { name: 'legal', test: /[\\/]app[\\/]legal\.css$/, priority: 1 },
+                { name: 'pricing', test: /[\\/]app[\\/]pricing\.css$/, priority: 1 },
+                { name: 'site-runtime', tags: ['$initial'], minShareCount: 2 },
+              ],
+            },
+          },
+        },
+      },
+    },
+  },
   resolve: {
     alias,
     dedupe: [

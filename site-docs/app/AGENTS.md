@@ -14,7 +14,7 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 - `landing-first-paint.css` owns the homepage theme, navigation overrides, hero,
   responsive picture and download links. `landing-home.css` covers the story,
   promo strip, closing section and landing footer. Pricing uses `pricing.css`.
-- `finalize-prerender-html.mjs` inlines both landing sheets and `site-nav.css`
-  in the same order as `global.css`. Keep them self-contained, system-font-only
-  and dark by default, including before the deferred bundle applies.
+- The HTML finalizer inlines the navigation, shared theme and each page's
+  layout for landing and pricing in cascade order. Keep them self-contained,
+  system-font-only and dark by default. Match the size of static and animated prices.
   Motion must leave all content visible without scroll timelines or scripting.

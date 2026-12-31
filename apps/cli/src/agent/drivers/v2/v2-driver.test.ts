@@ -46,6 +46,7 @@ import {
   AgentSteerNotDeliveredError,
   type AgentClientOptions,
   type NativeAgentWork,
+  type AgentSessionWarning,
 } from '../../agent-client';
 import {
   AgentPromptRejectedBeforeInsertError,
@@ -3037,7 +3038,7 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
   });
 
   it('preserves structured _meta.lody.notice source and message on V2 notice updates and falls back to agentNotice', async () => {
-    const warnings: Array<{ message: string; source?: string }> = [];
+    const warnings: AgentSessionWarning[] = [];
     const agent = v2
       .agent({ name: 'v2-notice-agent', version: '1.0.0' })
       .onRequest(v2.methods.agent.initialize, async () => ({
@@ -3091,7 +3092,7 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
       {
         sessionId: 'sess-v2-notice' as SessionId,
         onAgentWarning: (warning) => {
-          warnings.push({ message: warning.message, source: warning.source });
+          warnings.push(warning);
         },
       },
       async ({ client, clientStream }) => {
@@ -3104,6 +3105,7 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
       {
         source: 'sandboxUnavailable',
         message: 'OS sandboxing is unavailable (missing bwrap)',
+        machineCondition: true,
       },
       {
         source: 'agentNotice',

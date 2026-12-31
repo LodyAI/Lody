@@ -79,10 +79,9 @@ import {
   sessionLiveStatusesAtom,
 } from '@/atoms/presence';
 import { hasBlockingOverlay, MODAL_ANCESTOR_SELECTOR } from '@/lib/blocking-overlay';
-import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import { isImeComposingNativeKeyboardEvent } from '@/lib/ime';
 import { openExternalUrl } from '@/lib/native-browser';
-import { isNativeAppShell } from '@/lib/native-platform';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { toast } from '@/lib/toast';
@@ -102,6 +101,7 @@ import {
   type LegacyWorkspaceQueryStatus,
 } from '@/hooks/use-workspace-feature';
 import { RemoteRepoIcon } from '@/components/sidebar-row-shared';
+import { useRailPageHeader } from '../workspace-frame';
 import { SidebarHistoryControls } from '@/components/sidebar-history-controls';
 import { PrTabContainer } from '@/components/sessions/pr-tab-container';
 import { canMachineHandleGitLabMrRpc } from '@/components/sessions/pr-tab-target';
@@ -395,6 +395,7 @@ export function PrOverviewContent({
   const [splitRatio, setSplitRatio] = useState<number>(readStoredSplitRatio);
   const [isNarrowContainer, setIsNarrowContainer] = useState(false);
 
+  const railHeader = useRailPageHeader();
   const windowDragStyle = useWindowDragRegionStyle();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
@@ -672,7 +673,8 @@ export function PrOverviewContent({
               windowDragStyle,
               !splitActive && windowsCaptionPadStyle,
               !splitActive && windowsCaptionRowPadStyle,
-              macTrafficLightRowPadStyle
+              macTrafficLightRowPadStyle,
+              railHeader?.header
             )}
           >
             <div {...stylex.props(styles.headerLeft)}>
@@ -684,7 +686,9 @@ export function PrOverviewContent({
               ) : null}
 
               <div {...stylex.props(styles.titleGroup)}>
-                <h1 {...stylex.props(styles.title)}>{t('prs.title', 'Pull Requests')}</h1>
+                <h1 {...stylex.props(styles.title, railHeader?.title)}>
+                  {t('prs.title', 'Pull Requests')}
+                </h1>
                 <span {...stylex.props(styles.titleCount)}>{headerCountText}</span>
               </div>
             </div>
@@ -1268,9 +1272,8 @@ export function PrOverviewView() {
   const realOnlineMachineIds = useAtomValue(realOnlineMachineIdsAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localCliStarting = useAtomValue(localCliStartingAtom);
-  const isElectronFullscreen = useElectronFullscreen();
-  const hasMacOSTitlebarInset =
-    !isMobile && !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
+  const macWindowControlsOverPage = useMacWindowControlsOverPage();
+  const hasMacOSTitlebarInset = !isMobile && macWindowControlsOverPage;
 
   const stableNow = useStableNow();
   const nowMs = stableNow.getTime();

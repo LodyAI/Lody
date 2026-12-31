@@ -169,6 +169,8 @@ impl ClientE2eeEngine for SimGrantE2ee {
         Ok(StreamsSyncToken {
             token: self.token.clone(),
             sync_url: self.sync_url.clone(),
+            shard_host_suffix: None,
+            route_candidates: Vec::new(),
             expires_at_epoch_ms: 1_900_000_000_000,
         })
     }

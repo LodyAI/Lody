@@ -43,6 +43,8 @@ import {
   WorkspaceDataWait,
 } from '@/components/workspace-data-wait';
 import { useOptionalAuthenticatedConvex } from '../../hooks/use-authenticated-convex';
+import { AccountSettingsPreload } from '../../components/settings/account-settings-preload';
+import { isAuxiliaryWindow } from '../../lib/desktop-window';
 import { BillingOverviewPreload } from '../../hooks/use-billing-overview-preload';
 import { useFlushPendingCloudMachineSendWakes } from '../../hooks/use-ensure-cloud-machine-awake';
 import {
@@ -50,6 +52,7 @@ import {
   useWorkspaceCloudMachinesSync,
 } from '../../hooks/use-workspace-cloud-machines';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { PullRequestLinkStatusHost } from '@/hooks/use-pull-request-link-status';
 
 const AUTH_ROUTE_PUSH_LOGIN_IDLE_TIMEOUT_MS = 10_000;
 
@@ -86,6 +89,7 @@ function LocalPlatformLayoutContent({ workspaceName }: { workspaceName: string }
     <>
       {/* Same dock-badge / live-activity wiring as the cloud layout. */}
       <LodyLiveActivityHost workspaceName={workspaceName} />
+      <PullRequestLinkStatusLeaf />
       <WorkspaceSyncStuckReporter />
       <PreloadedMainLayout>
         <AuthenticatedWorkspaceContent />
@@ -328,11 +332,22 @@ function LodyLiveActivityHost({ workspaceName }: { workspaceName: string }) {
   return null;
 }
 
+function PullRequestLinkStatusLeaf() {
+  const { workspaceId } = useResolvedWorkspaceScope();
+  return <PullRequestLinkStatusHost workspaceId={workspaceId ?? null} />;
+}
+
 /** Billing preload is latency-only; its leaf contains a rejected query. */
 function BillingOverviewPreloadHost() {
   const user = useAtomValue(userAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
   return <BillingOverviewPreload workspaceId={user ? workspaceId : null} />;
+}
+
+/** Latency-only as well: waits for the workspace so it never competes with boot requests. */
+function AccountSettingsPreloadHost() {
+  const { workspaceId } = useResolvedWorkspaceScope();
+  return workspaceId ? <AccountSettingsPreload /> : null;
 }
 
 function WorkspaceCloudMachinesWakeFlushHost() {
@@ -360,11 +375,14 @@ function AuthedLayoutContent({
   hasLocalToken: boolean;
   workspaceName: string;
 }) {
+  const cloudAccountAvailable = usePlatformCapability('cloudAccount');
   return (
     <>
       <LodyLiveActivityHost workspaceName={workspaceName} />
+      <PullRequestLinkStatusLeaf />
       <WorkspaceSyncStuckReporter />
       <BillingOverviewPreloadHost />
+      {cloudAccountAvailable && !isAuxiliaryWindow() ? <AccountSettingsPreloadHost /> : null}
       <WorkspaceCloudMachinesSyncHost />
       <AuthedLayoutRoutes hasLocalToken={hasLocalToken} workspaceName={workspaceName} />
     </>

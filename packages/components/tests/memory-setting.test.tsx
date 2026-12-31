@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { QueryClientProvider } from '@tanstack/react-query';
 import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from 'vitest';
 import {
@@ -49,6 +50,8 @@ import {
   resolveMemoryRepoTargetMachineId,
 } from '../src/hooks/use-memory-catalog';
 import { MemorySetting, RoleMemoryPicker } from '../src/components/settings/memory-setting';
+import { MemoryRepoBrowser } from '../src/components/memory/memory-repo-browser';
+import { createTestQueryClient } from '../src/lib/query-client';
 import { MemoryAgentConnectList } from '../src/components/settings/memory-agent-connect';
 import { MemoryInstallCard } from '../src/components/settings/memory-install';
 import { initI18n } from '../src/i18n';
@@ -1926,4 +1929,283 @@ it('classifies Cloud Memory admission across local, E2EE, pending/unclassified, 
       }
     )
   ).toBe(remoteId);
+});
+
+it('switches between SOUL.md and MEMORY.md from QueryClient without loading flashes, preserves dirty conflict detection, and writes through on save', async () => {
+  const repo = makeMemoryRepo({
+    id: 'local-mem',
+    name: 'Local Memory',
+    storage: { kind: 'local', machineId: localId },
+  });
+  let soulContent = '# Soul v1\n';
+  let soulRevision = 1;
+  let memoryContent = '# Memory v1\n';
+  let memoryRevision = 1;
+  let holdNextSoulRead: ((value: MachineMemoryRepoResponse) => void) | null = null;
+
+  mocks.requestMemoryRepo.mockImplementation(async (_machineId, request) => {
+    if (request.action === 'listFiles') {
+      return {
+        type: 'machine/memory-repo',
+        ok: true,
+        entries: [
+          { path: 'SOUL.md', kind: 'file', sizeBytes: soulContent.length, revision: soulRevision },
+          {
+            path: 'MEMORY.md',
+            kind: 'file',
+            sizeBytes: memoryContent.length,
+            revision: memoryRevision,
+          },
+        ],
+      };
+    }
+    if (request.action === 'getRepoInfo') {
+      return { type: 'machine/memory-repo', ok: true };
+    }
+    if (request.action === 'readFile') {
+      if (request.path === 'SOUL.md' && holdNextSoulRead) {
+        return new Promise<MachineMemoryRepoResponse>((resolve) => {
+          holdNextSoulRead = resolve;
+        });
+      }
+      const isSoul = request.path === 'SOUL.md';
+      return {
+        type: 'machine/memory-repo',
+        ok: true,
+        file: {
+          path: request.path,
+          content: isSoul ? soulContent : memoryContent,
+          sizeBytes: (isSoul ? soulContent : memoryContent).length,
+          revision: isSoul ? soulRevision : memoryRevision,
+          updatedAt: 1_700_000_000_000,
+        },
+      };
+    }
+    if (request.action === 'writeFile') {
+      if (request.path === 'MEMORY.md') {
+        memoryContent = request.content;
+        memoryRevision += 1;
+      }
+      return {
+        type: 'machine/memory-repo',
+        ok: true,
+        writeResult: {
+          path: request.path,
+          sizeBytes: request.content.length,
+          revision: request.path === 'MEMORY.md' ? memoryRevision : soulRevision,
+          updatedAt: 1_700_000_000_000,
+          changed: true,
+        },
+      };
+    }
+    return { type: 'machine/memory-repo', ok: true };
+  });
+
+  const store = createStore();
+  store.set(localProbeResultAtom, { ok: true, machineId: localId });
+  store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+  store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
+  const queryClient = createTestQueryClient();
+
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <Provider store={store}>
+          <MemoryRepoBrowser repo={repo} machineId={localId} machineOnline />
+        </Provider>
+      </QueryClientProvider>
+    )
+  );
+
+  const editor = () => container.querySelector<HTMLTextAreaElement>('[data-memory-editor]')!;
+  expect(editor().value).toBe('# Soul v1\n');
+
+  // Open MEMORY.md, edit, and save -> writes through to QueryClient.
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-file="MEMORY.md"]')!.click();
+  });
+  expect(editor().value).toBe('# Memory v1\n');
+  await fill('MEMORY.md', '# Memory saved\n');
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-save]')!.click();
+  });
+
+  // Switch back to SOUL.md while background revalidation is still pending:
+  // cached SOUL.md renders immediately (0 Loading... flash).
+  let resolveSoulRevalidate!: (value: MachineMemoryRepoResponse) => void;
+  holdNextSoulRead = (value) => resolveSoulRevalidate(value);
+  mocks.requestMemoryRepo.mockImplementationOnce(
+    () =>
+      new Promise<MachineMemoryRepoResponse>((resolve) => {
+        resolveSoulRevalidate = resolve;
+      })
+  );
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-file="SOUL.md"]')!.click();
+  });
+  expect(container.textContent).not.toContain('Loading...');
+  expect(editor().value).toBe('# Soul v1\n');
+
+  // User edits SOUL.md before background revalidation resolves with a newer remote revision:
+  // draft is preserved and conflict banner appears.
+  await fill('SOUL.md', '# Soul local draft\n');
+  await act(async () => {
+    resolveSoulRevalidate({
+      type: 'machine/memory-repo',
+      ok: true,
+      file: {
+        path: 'SOUL.md',
+        content: '# Soul remote v2\n',
+        sizeBytes: 17,
+        revision: 2,
+        updatedAt: 1_700_000_001_000,
+      },
+    });
+  });
+  expect(editor().value).toBe('# Soul local draft\n');
+  expect(container.querySelector('[data-memory-conflict-banner]')).not.toBeNull();
+
+  // Switching back to MEMORY.md immediately shows the write-through saved content.
+  holdNextSoulRead = null;
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-file="MEMORY.md"]')!.click();
+  });
+  expect(editor().value).toBe('# Memory saved\n');
+});
+
+it('keeps saved content and revision intact when an earlier background readFile resolves with the old revision', async () => {
+  const repo = makeMemoryRepo({
+    id: 'local-mem-race',
+    name: 'Local Memory Race',
+    storage: { kind: 'local', machineId: localId },
+  });
+  let soulContent = '# Soul v1\n';
+  let soulRevision = 1;
+  const writeExpectedRevisions: Array<number | undefined> = [];
+  let holdBackgroundSoulRead = false;
+  let resolveBackgroundSoulRead: ((value: MachineMemoryRepoResponse) => void) | null = null;
+
+  mocks.requestMemoryRepo.mockImplementation(async (_machineId, request) => {
+    if (request.action === 'listFiles') {
+      return {
+        type: 'machine/memory-repo',
+        ok: true,
+        entries: [
+          { path: 'SOUL.md', kind: 'file', sizeBytes: soulContent.length, revision: soulRevision },
+          { path: 'MEMORY.md', kind: 'file', sizeBytes: 12, revision: 1 },
+        ],
+      };
+    }
+    if (request.action === 'getRepoInfo') {
+      return { type: 'machine/memory-repo', ok: true };
+    }
+    if (request.action === 'readFile') {
+      if (request.path === 'SOUL.md' && holdBackgroundSoulRead) {
+        holdBackgroundSoulRead = false;
+        return new Promise<MachineMemoryRepoResponse>((resolve) => {
+          resolveBackgroundSoulRead = resolve;
+        });
+      }
+      return {
+        type: 'machine/memory-repo',
+        ok: true,
+        file: {
+          path: request.path,
+          content: request.path === 'SOUL.md' ? soulContent : '# Memory v1\n',
+          sizeBytes: request.path === 'SOUL.md' ? soulContent.length : 12,
+          revision: request.path === 'SOUL.md' ? soulRevision : 1,
+          updatedAt: 1_700_000_000_000,
+        },
+      };
+    }
+    if (request.action === 'writeFile') {
+      writeExpectedRevisions.push(request.expectedRevision);
+      soulContent = request.content;
+      soulRevision += 1;
+      return {
+        type: 'machine/memory-repo',
+        ok: true,
+        writeResult: {
+          path: request.path,
+          sizeBytes: request.content.length,
+          revision: soulRevision,
+          updatedAt: 1_700_000_001_000,
+          changed: true,
+        },
+      };
+    }
+    return { type: 'machine/memory-repo', ok: true };
+  });
+
+  const store = createStore();
+  store.set(localProbeResultAtom, { ok: true, machineId: localId });
+  store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+  store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
+  const queryClient = createTestQueryClient();
+
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <Provider store={store}>
+          <MemoryRepoBrowser repo={repo} machineId={localId} machineOnline />
+        </Provider>
+      </QueryClientProvider>
+    )
+  );
+
+  const editor = () => container.querySelector<HTMLTextAreaElement>('[data-memory-editor]')!;
+  expect(editor().value).toBe('# Soul v1\n');
+
+  // Switch to MEMORY.md, then reopen cached SOUL.md with a pending background readFile.
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-file="MEMORY.md"]')!.click();
+  });
+  expect(editor().value).toBe('# Memory v1\n');
+
+  holdBackgroundSoulRead = true;
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-file="SOUL.md"]')!.click();
+  });
+  expect(resolveBackgroundSoulRead).not.toBeNull();
+  expect(editor().value).toBe('# Soul v1\n');
+
+  // Edit and save SOUL.md while the background readFile is still pending.
+  await fill('SOUL.md', '# Soul saved v2\n');
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-save]')!.click();
+  });
+  expect(editor().value).toBe('# Soul saved v2\n');
+  expect(writeExpectedRevisions).toEqual([1]);
+
+  // Now the earlier pending background readFile resolves with the old revision 1.
+  await act(async () => {
+    resolveBackgroundSoulRead?.({
+      type: 'machine/memory-repo',
+      ok: true,
+      file: {
+        path: 'SOUL.md',
+        content: '# Soul v1\n',
+        sizeBytes: 10,
+        revision: 1,
+        updatedAt: 1_700_000_000_000,
+      },
+    });
+  });
+
+  // Saved editor content, conflict state, cached revision, and next save's expectedRevision stay intact.
+  expect(editor().value).toBe('# Soul saved v2\n');
+  expect(container.querySelector('[data-memory-conflict-banner]')).toBeNull();
+  expect(
+    queryClient.getQueryData(['machine-rpc', 'ws-1', localId, 'memory-file', repo.id, 'SOUL.md'])
+  ).toEqual({
+    path: 'SOUL.md',
+    content: '# Soul saved v2\n',
+    revision: 2,
+  });
+
+  await fill('SOUL.md', '# Soul saved v3\n');
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-memory-save]')!.click();
+  });
+  expect(writeExpectedRevisions).toEqual([1, 2]);
 });

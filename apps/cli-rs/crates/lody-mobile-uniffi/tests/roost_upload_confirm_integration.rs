@@ -127,6 +127,8 @@ impl StreamsTokenPort for TestBackend {
             Ok(StreamsSyncToken {
                 token: "tok-streams-pr3a".to_string(),
                 sync_url,
+                shard_host_suffix: None,
+                route_candidates: Vec::new(),
                 expires_at_epoch_ms: 1_900_000_000_000,
             })
         } else {
@@ -153,6 +155,8 @@ impl E2eeControlPort for TestBackend {
             Ok(StreamsSyncToken {
                 token: "tok-e2ee-content-grant-pr3a".to_string(),
                 sync_url,
+                shard_host_suffix: None,
+                route_candidates: Vec::new(),
                 expires_at_epoch_ms: 1_900_000_000_000,
             })
         } else {

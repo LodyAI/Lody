@@ -302,6 +302,7 @@ macro_rules! open_standard_daemon_host {
                 ::std::sync::Arc::new(lody_agent::sorbet_control::NodeSorbetControl::new(
                     lody_agent::sorbet_control::SorbetControlHost {
                         data_dir: ctx.effective_data_dir.clone(),
+                        sorbet_data_dir: ctx.host_env.sorbet_data_dir(),
                         install_root: ctx.runtimes_root.clone(),
                         artifact_source: ctx.artifact_source.clone(),
                         proxy_url: ctx.https_proxy.clone(),
@@ -481,6 +482,7 @@ macro_rules! open_standard_daemon_host {
                 ids: ctx.ids,
             })
             .with_data_dir(ctx.effective_data_dir)
+            .with_sorbet_data_dir(ctx.host_env.sorbet_data_dir())
             .with_data_plane(::std::sync::Arc::clone(&engine_hub)
                 as ::std::sync::Arc<dyn lody_ports::DataPlaneSyncPort>)
             .with_local_workspaces(::std::sync::Arc::clone(&engine_hub)
@@ -996,6 +998,23 @@ pub async fn dispatch_machine_rpc_value(
                     error: Some(err.to_string()),
                 }),
             }
+        }
+        "session/list-interactions" | "session/respond-interaction" => {
+            let sid = SessionId(extract_session_id(params, session_id_hint).ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
+            })?);
+            let reply = if method == "session/respond-interaction" {
+                Some(params.get("reply").cloned().ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "missing params.reply")
+                })?)
+            } else {
+                None
+            };
+            tokio::task::spawn_blocking(move || {
+                service.session_interactions(&caller, &workspace_id, &sid, reply.as_ref())
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
         }
         "session/live-status" => {
             let sid_str = extract_session_id(params, session_id_hint).ok_or_else(|| {

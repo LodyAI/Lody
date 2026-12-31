@@ -40,6 +40,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
+import { connectorCardCopy } from './connector-card-copy';
 import { GenuiCapabilitiesContext } from './genui-capabilities-context';
 import { GENUI_CATALOG } from './genui-catalog.js';
 import { GenuiDiagnosticsContext } from './genui-diagnostics-context';
@@ -464,14 +465,19 @@ export function GenuiSurface({
       ),
     [hostCapabilities, capabilities]
   );
+  const { t } = useTranslation();
+  // Keep translations out of persisted surface state and skip unrelated GenUI blocks.
+  const lody = useMemo(() => {
+    let labels: ReturnType<typeof connectorCardCopy> | undefined;
+    return {
+      ...guardedCapabilities,
+      get connectorCopy() {
+        return (labels ??= connectorCardCopy(t));
+      },
+    };
+  }, [guardedCapabilities, t]);
   const derivedDiagnostics: GenuiDiagnostic[] = [];
-  const scope = surfaceScope(
-    surface,
-    {
-      lody: guardedCapabilities,
-    },
-    derivedDiagnostics
-  );
+  const scope = surfaceScope(surface, { lody }, derivedDiagnostics);
   const ctx: RenderContext = {
     scope,
     diagnostics: [],

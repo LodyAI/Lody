@@ -4,6 +4,7 @@ use crate::acp_helpers::{PromptFailureDisposition, prompt_failure_kernel_events}
 use crate::loro_prompt_blocks::{
     build_loro_prompt_blocks_with_decorations, prepend_agent_switch_replay_block,
 };
+use crate::loro_session_runner::steer_config::ActiveTurnConfig;
 use crate::session_history_sink::{
     LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
     execute_native_completion_sink, map_native_activity,
@@ -144,11 +145,16 @@ pub(crate) struct SessionSlot {
     pub absorbed_turn_ids: Vec<String>,
     pub turn_cancel: CancellationToken,
     pub settling_mutex: Arc<tokio::sync::Mutex<()>>,
+    pub steer_config_mutex: Arc<tokio::sync::Mutex<()>>,
     pub drain_wake: Arc<Notify>,
     pub history_sync_tx: watch::Sender<u64>,
     pub drain_active_tx: watch::Sender<bool>,
     pub cancel_waiters: Vec<oneshot::Sender<()>>,
     pub pending_perm_meta: BTreeMap<String, PendingPermMeta>,
+    /// Serialize publication with incoming answers, including retries that
+    /// arrive before the first ACP delivery has returned its receipt.
+    pub interaction_gate: Arc<tokio::sync::Mutex<()>>,
+    pub interaction_receipts: std::collections::VecDeque<[u8; 32]>,
     pub was_grok_always_approve: bool,
     pub pending_native_completion: Option<PendingNativeCompletion>,
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
@@ -168,6 +174,7 @@ pub(crate) struct SessionSlot {
         Option<tokio::sync::oneshot::Receiver<(lody_ports::TurnDiffBaseline, bool)>>,
     pub turn_file_evidence: crate::turn_file_evidence::TurnFileEvidenceCollector,
     pub cancel_drain_deadline_ms: Option<u64>,
+    pub active_turn_config: Option<ActiveTurnConfig>,
     pub turn_input_configs: BTreeMap<String, Value>,
     pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
     pub active_work_hold_id: Option<String>,
@@ -200,11 +207,14 @@ impl SessionSlot {
             absorbed_turn_ids: Vec::new(),
             turn_cancel: CancellationToken::new(),
             settling_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            steer_config_mutex: Arc::new(tokio::sync::Mutex::new(())),
             drain_wake: Arc::new(Notify::new()),
             history_sync_tx,
             drain_active_tx,
             cancel_waiters: Vec::new(),
             pending_perm_meta: BTreeMap::new(),
+            interaction_gate: Default::default(),
+            interaction_receipts: Default::default(),
             was_grok_always_approve: false,
             pending_native_completion: None,
             native_watch_tx,
@@ -222,6 +232,7 @@ impl SessionSlot {
             turn_diff_baseline_rx: None,
             turn_file_evidence: crate::turn_file_evidence::TurnFileEvidenceCollector::default(),
             cancel_drain_deadline_ms: None,
+            active_turn_config: None,
             turn_input_configs: BTreeMap::new(),
             tonbo_hold: None,
             active_work_hold_id: None,
@@ -743,6 +754,7 @@ pub(crate) enum DispatchPromptOutcome {
     Started,
     RetryPreEvent(&'static str, Vec<KernelEvent>),
     FailedDropWarm(&'static str, Vec<KernelEvent>),
+    FailedKeepWarm(&'static str, Vec<KernelEvent>),
 }
 
 async fn resolve_prompt_machine_owner(
@@ -830,6 +842,7 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
                 )
                 .await;
             }
+            slot.lock().active_turn_config = Some(ActiveTurnConfig::from_turn(turn));
             let port_send = Arc::clone(&port);
             let goal_control_owned = goal_control.cloned();
             tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
@@ -875,9 +888,14 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
         PromptFailureDisposition::RetryPreEvent => {
             DispatchPromptOutcome::RetryPreEvent("stale_acp_pre_event_retry", events)
         }
-        PromptFailureDisposition::Failed { .. } => {
-            DispatchPromptOutcome::FailedDropWarm("prompt_send_failed", events)
-        }
+        PromptFailureDisposition::Failed {
+            keep_warm_agent: true,
+            ..
+        } => DispatchPromptOutcome::FailedKeepWarm("prompt_send_failed", events),
+        PromptFailureDisposition::Failed {
+            keep_warm_agent: false,
+            ..
+        } => DispatchPromptOutcome::FailedDropWarm("prompt_send_failed", events),
     }
 }
 
@@ -1046,6 +1064,9 @@ pub(crate) fn translate_running_acp_event(
         | AcpInboundEvent::ImageGenerationEnd { .. }
         | AcpInboundEvent::InlineImageChunk { .. }
         | AcpInboundEvent::RateLimitsUpdated { .. } => {}
+        AcpInboundEvent::PromptAccepted => {
+            events.push(KernelEvent::AgentPromptAccepted { generation });
+        }
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -1160,6 +1181,7 @@ pub(crate) fn is_turn_scoped_acp_event(event: &AcpInboundEvent) -> bool {
             | AcpInboundEvent::ToolCallDetail { .. }
             | AcpInboundEvent::PlanUpdated { .. }
             | AcpInboundEvent::PermissionRequest { .. }
+            | AcpInboundEvent::PromptAccepted
             | AcpInboundEvent::PromptFinished { .. }
             | AcpInboundEvent::PromptFailed { .. }
     )
@@ -1571,6 +1593,7 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::ImageGenerationBegin { .. }
         | AcpInboundEvent::ImageGenerationEnd { .. }
         | AcpInboundEvent::InlineImageChunk { .. }
+        | AcpInboundEvent::PromptAccepted
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }

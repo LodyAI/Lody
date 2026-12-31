@@ -9,7 +9,11 @@ import { runSorbetControlCommand } from './sorbet-control-entry';
 let root: string;
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'lody-sorbet-control-'));
-  vi.stubEnv('LODY_DATA_DIR', root);
+  vi.stubEnv('LODY_DATA_DIR', join(root, 'lody-data'));
+  vi.stubEnv('SORBET_DATA_DIR', join(root, 'sorbet'));
+  // Keep Pi user-extension discovery inside this test's home.
+  vi.stubEnv('HOME', root);
+  vi.stubEnv('USERPROFILE', root);
 });
 afterEach(async () => {
   vi.unstubAllEnvs();

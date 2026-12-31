@@ -32,6 +32,7 @@ export type PendingPermissionHistorySource =
   | undefined;
 
 export interface PendingPermission {
+  interactionId?: string;
   /** The turn the request lives on, so responding addresses it directly. */
   turnId: string;
   toolCall: ToolCallContent;

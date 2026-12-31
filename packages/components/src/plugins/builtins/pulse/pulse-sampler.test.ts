@@ -71,15 +71,13 @@ describe('sampleEntryStale', () => {
   });
 
   it('refetches idle sessions on any updatedAt change', () => {
-    expect(
-      sampleEntryStale(entry, { updatedAt: 2000, status: 'idle' }, 10_000 + 5_000)
-    ).toBe(true);
+    expect(sampleEntryStale(entry, { updatedAt: 2000, status: 'idle' }, 10_000 + 5_000)).toBe(true);
   });
 
   it('treats unchanged sessions as fresh', () => {
-    expect(
-      sampleEntryStale(entry, { updatedAt: 1000, status: 'busy' }, 10_000 + 60_000)
-    ).toBe(false);
+    expect(sampleEntryStale(entry, { updatedAt: 1000, status: 'busy' }, 10_000 + 60_000)).toBe(
+      false
+    );
   });
 
   it('treats a missing entry as stale', () => {
@@ -129,7 +127,11 @@ describe('buildWorkspacePulse daily intensity', () => {
     const turns = [
       turn({ turnId: 'a', createdAt: dayStart, endedAt: dayStart + 12 * 3_600_000 }),
       turn({ turnId: 'b', createdAt: dayStart, endedAt: dayStart + 12 * 3_600_000 }),
-      turn({ turnId: 'c', createdAt: dayStart + 6 * 3_600_000, endedAt: dayStart + 18 * 3_600_000 }),
+      turn({
+        turnId: 'c',
+        createdAt: dayStart + 6 * 3_600_000,
+        endedAt: dayStart + 18 * 3_600_000,
+      }),
     ];
     const model = pulseFor(turns);
     const bucket = model.cadence.buckets.find((b) => b.dayStartMs === dayStart);

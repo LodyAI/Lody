@@ -1,25 +1,21 @@
 use super::*;
+use crate::desktop_workspace::test_support::{
+    StubControlBackend, StubHostBridge, spawn_duplex_repo_server, test_server_profile,
+};
 use crate::e2ee::{ClientE2eeEngine, E2eeStateV2, PlaintextStubE2eeEngine};
-use crate::host_bridge::ClientHostBridge;
 use crate::port::{ClientStartConfig, LodyClientPort};
 use crate::rooms::wire_value_from_json;
+use crate::roost_index_client::MC_IDX_TURN_TABLE;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, ExecutionIntentV2,
-    LodyControlBackend, ServerId, ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
-};
-use lody_ports::{
-    MachineAccessCheck, MachineAccessDecision, StreamsSyncToken, UserId, VirtualClock,
-};
+use lody_core::ExecutionIntentV2;
+use lody_ports::VirtualClock;
+use loro_repo_client::RepoClient;
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, RoostBatchWrite, RoostUpdateRef, RpcResult, ServerMessage, TxId,
-    decode_json_body, encode_length_prefixed,
+    ClientRequest, RoostBatchWrite, RoostUpdateRef, RpcResult, ServerMessage, TxId,
 };
-use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::sync::{mpsc, watch};
 
 struct TestEncryptedE2eeEngine {
@@ -76,76 +72,9 @@ impl ClientE2eeEngine for TestEncryptedE2eeEngine {
     }
 }
 
-struct DummyBridge;
-#[async_trait::async_trait]
-impl ClientHostBridge for DummyBridge {
-    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
-        Ok(None)
-    }
-}
-
-struct DummyBackend {
-    profile: ServerProfile,
-}
-
-#[async_trait::async_trait]
-impl AuthAndAccessPort for DummyBackend {
-    async fn verify_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-    async fn verify_delegated_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-    async fn register_machine(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &lody_ports::MachineId,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("user-1".to_string())))
-    }
-}
-
-#[async_trait::async_trait]
-impl StreamsTokenPort for DummyBackend {
-    async fn mint_streams_sync_token(
-        &self,
-        _workspace_id: &WorkspaceId,
-    ) -> PortResult<StreamsSyncToken> {
-        Err(PortError::capability_unavailable("offline"))
-    }
-    async fn mint_streams_sync_token_with_host_auth(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _host_auth_token: &str,
-    ) -> PortResult<StreamsSyncToken> {
-        Err(PortError::capability_unavailable("offline"))
-    }
-}
-
-impl LodyControlBackend for DummyBackend {
-    fn profile(&self) -> &ServerProfile {
-        &self.profile
-    }
-    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-        self
-    }
-    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-        self
-    }
-}
-
 struct TestRoostStore {
     turns_oldest_first: Vec<Value>,
-    events: Vec<(u64, String, u64)>, // (cursor, turn_id, seq)
+    events: Vec<(u64, Value)>, // (cursor, change)
     index_tables: BTreeMap<(String, Vec<u8>), Vec<u8>>,
     once_keys: HashMap<String, String>, // key_b64 -> turn_id_hex
     next_turn_seq: usize,
@@ -181,7 +110,7 @@ impl TestRoostStore {
     }
 
     fn max_cursor(&self) -> u64 {
-        self.events.last().map_or(0, |(c, _, _)| *c)
+        self.events.last().map_or(0, |(c, _)| *c)
     }
 
     fn push_turn(&mut self, owner_hex: &str, envelope: &Value) -> String {
@@ -200,7 +129,10 @@ impl TestRoostStore {
         });
         let cursor = self.max_cursor() + 1;
         self.turns_oldest_first.push(turn);
-        self.events.push((cursor, turn_id.clone(), 0));
+        self.events.push((
+            cursor,
+            json!({"kind":"changed", "turn_id":turn_id, "seq":"0", "origin":"local"}),
+        ));
         turn_id
     }
 }
@@ -212,421 +144,367 @@ fn spawn_test_roost_engine(
     mpsc::UnboundedSender<ServerMessage>,
     tokio::task::JoinHandle<()>,
 ) {
-    let (client_io, server_io) = duplex(1024 * 1024);
-    let (push_tx, mut push_rx) = mpsc::unbounded_channel::<ServerMessage>();
-    let push_tx_clone = push_tx.clone();
-
-    let handle = tokio::spawn(async move {
-        let (mut reader, mut writer) = tokio::io::split(server_io);
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMessage>();
-
-        let writer_task = tokio::spawn(async move {
-            while let Some(msg) = out_rx.recv().await {
-                if let Ok(frame) = encode_length_prefixed(&msg)
-                    && writer.write_all(&frame).await.is_err()
-                {
-                    break;
+    let duplex_srv = spawn_duplex_repo_server(1024 * 1024, move |env, out_tx| {
+        let (reply_opt, broadcasts, delayed_reply) = {
+            let mut st = store.lock();
+            let mut broadcasts: Vec<ServerMessage> = Vec::new();
+            let mut delayed_reply: Option<(tokio::sync::oneshot::Receiver<()>, ServerMessage)> =
+                None;
+            let reply = match env.request {
+                ClientRequest::Unsubscribe { sub_id } => {
+                    st.roost_subs.retain(|(id, _)| *id != sub_id);
+                    Some(ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::ack(TxId(st.next_tx), TxId(st.next_tx)),
+                    })
                 }
-            }
-        });
-
-        let out_tx_push = out_tx.clone();
-        let push_forward = tokio::spawn(async move {
-            while let Some(msg) = push_rx.recv().await {
-                if out_tx_push.send(msg).is_err() {
-                    break;
-                }
-            }
-        });
-
-        let mut len_buf = [0u8; 4];
-        while reader.read_exact(&mut len_buf).await.is_ok() {
-            let len = u32::from_be_bytes(len_buf) as usize;
-            let mut body = vec![0u8; len];
-            if reader.read_exact(&mut body).await.is_err() {
-                break;
-            }
-            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
-                continue;
-            };
-            let (reply_opt, broadcasts, delayed_reply) = {
-                let mut st = store.lock();
-                let mut broadcasts: Vec<ServerMessage> = Vec::new();
-                let mut delayed_reply: Option<(tokio::sync::oneshot::Receiver<()>, ServerMessage)> =
-                    None;
-                let reply = match env.request {
-                    ClientRequest::Unsubscribe { sub_id } => {
-                        st.roost_subs.retain(|(id, _)| *id != sub_id);
-                        Some(ServerMessage::Ok {
+                ClientRequest::RoostSubscribe { room, .. } => {
+                    if let Some(tx) = st.on_roost_subscribe_notify.take()
+                        && tx.send(()).is_err()
+                    {
+                        // Test receiver already dropped.
+                    }
+                    if st.fail_next_roost_subscribe {
+                        st.fail_next_roost_subscribe = false;
+                        Some(ServerMessage::Err {
                             req_id: env.req_id,
-                            data: RpcResult::ack(TxId(st.next_tx), TxId(st.next_tx)),
+                            error: loro_repo_client::loro_repo_types::RepoError::Unsupported(
+                                "test_invalidated".to_owned(),
+                            ),
                         })
-                    }
-                    ClientRequest::RoostSubscribe { room, .. } => {
-                        if let Some(tx) = st.on_roost_subscribe_notify.take()
-                            && tx.send(()).is_err()
-                        {
-                            // Test receiver already dropped.
-                        }
-                        if st.fail_next_roost_subscribe {
-                            st.fail_next_roost_subscribe = false;
-                            Some(ServerMessage::Err {
-                                req_id: env.req_id,
-                                error: loro_repo_client::loro_repo_types::RepoError::Unsupported(
-                                    "test_invalidated".to_owned(),
-                                ),
-                            })
-                        } else {
-                            let sub_id = st.next_sub;
-                            st.next_sub += 1;
-                            st.roost_subs.push((sub_id, room.id.clone()));
-                            let cur = st.max_cursor();
-                            let snap = wire_value_from_json(&json!({
-                                "data": { "cursor": cur.to_string() }
-                            }))
-                            .expect("snap");
-                            let msg = ServerMessage::Ok {
-                                req_id: env.req_id,
-                                data: RpcResult::Subscribed {
-                                    sub_id,
-                                    tx_id: TxId(st.next_tx),
-                                    room_tx_id: TxId(st.next_tx),
-                                    snapshot: snap,
-                                },
-                            };
-                            if let Some(gate) = st.hold_roost_subscribe.take() {
-                                delayed_reply = Some((gate, msg));
-                                None
-                            } else {
-                                Some(msg)
-                            }
-                        }
-                    }
-                    ClientRequest::RoostRead { query, .. } => {
-                        let data_json = match query {
-                            RoostQuery::Headers {
-                                before,
-                                after: _,
-                                limit,
-                            } => {
-                                let newest: Vec<&Value> =
-                                    st.turns_oldest_first.iter().rev().collect();
-                                let start = match before {
-                                    Some(ref cur) => newest
-                                        .iter()
-                                        .position(|t| t["turn_id"].as_str() == Some(cur.as_str()))
-                                        .map(|p| p + 1)
-                                        .unwrap_or(newest.len()),
-                                    None => 0,
-                                };
-                                let end = (start + limit).min(newest.len());
-                                let headers: Vec<Value> = newest[start..end]
-                                    .iter()
-                                    .map(|t| json!({ "status": "found", "header": t }))
-                                    .collect();
-                                json!({
-                                    "data": {
-                                        "headers": headers,
-                                        "has_more": end < newest.len(),
-                                    }
-                                })
-                            }
-                            RoostQuery::Header { turn_id } => {
-                                match st
-                                    .turns_oldest_first
-                                    .iter()
-                                    .find(|t| t["turn_id"].as_str() == Some(turn_id.as_str()))
-                                {
-                                    Some(t) => {
-                                        json!({ "data": { "status": "found", "header": t } })
-                                    }
-                                    None => {
-                                        json!({ "data": { "status": "not_found", "turn_id": turn_id } })
-                                    }
-                                }
-                            }
-                            RoostQuery::Turns { turn_ids } => {
-                                let items: Vec<Value> =
-                                    turn_ids
-                                        .iter()
-                                        .map(|tid| {
-                                            match st.turns_oldest_first.iter().find(|t| {
-                                                t["turn_id"].as_str() == Some(tid.as_str())
-                                            }) {
-                                                Some(t) => json!({ "status": "found", "turn": t }),
-                                                None => {
-                                                    json!({ "status": "not_found", "turn_id": tid })
-                                                }
-                                            }
-                                        })
-                                        .collect();
-                                json!({ "data": { "turns": items } })
-                            }
-                            RoostQuery::Events { after, limit } => {
-                                let after_val = after.parse::<u64>().unwrap_or(0);
-                                let page: Vec<(u64, String, u64)> = st
-                                    .events
-                                    .iter()
-                                    .filter(|(c, _, _)| *c > after_val)
-                                    .take(limit)
-                                    .cloned()
-                                    .collect();
-                                let next_cursor = page.last().map_or(after_val, |(c, _, _)| *c);
-                                let events: Vec<Value> = page
-                                    .into_iter()
-                                    .map(|(c, tid, seq)| {
-                                        json!({
-                                            "cursor": c.to_string(),
-                                            "change": {
-                                                "kind": "changed",
-                                                "turn_id": tid,
-                                                "seq": seq.to_string(),
-                                                "origin": "local",
-                                            }
-                                        })
-                                    })
-                                    .collect();
-                                json!({
-                                    "data": {
-                                        "events": events,
-                                        "next_cursor": next_cursor.to_string(),
-                                    }
-                                })
-                            }
-                            RoostQuery::Changes => {
-                                json!({ "data": { "cursor": st.max_cursor().to_string() } })
-                            }
-                            RoostQuery::IndexRead { keys } => {
-                                let values: Vec<Value> = keys
-                                    .iter()
-                                    .map(|k| {
-                                        let key_bytes =
-                                            STANDARD.decode(&k.key_b64).unwrap_or_default();
-                                        match st.index_tables.get(&(k.table.clone(), key_bytes)) {
-                                            Some(v) => Value::String(STANDARD.encode(v)),
-                                            None => Value::Null,
-                                        }
-                                    })
-                                    .collect();
-                                json!({ "data": { "values_b64": values } })
-                            }
-                            RoostQuery::IndexScan {
-                                table,
-                                start_b64,
-                                end_b64,
-                                reverse,
-                                limit,
-                            } => {
-                                let start_bytes = start_b64
-                                    .as_deref()
-                                    .map(|s| STANDARD.decode(s).unwrap_or_default());
-                                let end_bytes = end_b64
-                                    .as_deref()
-                                    .map(|s| STANDARD.decode(s).unwrap_or_default());
-                                let mut matched: Vec<(&Vec<u8>, &Vec<u8>)> = st
-                                    .index_tables
-                                    .iter()
-                                    .filter(|((t, _), _)| t == &table)
-                                    .filter(|((_, k), _)| {
-                                        start_bytes
-                                            .as_ref()
-                                            .is_none_or(|s| k.as_slice() >= s.as_slice())
-                                            && end_bytes
-                                                .as_ref()
-                                                .is_none_or(|e| k.as_slice() < e.as_slice())
-                                    })
-                                    .map(|((_, k), v)| (k, v))
-                                    .collect();
-                                if reverse {
-                                    matched.reverse();
-                                }
-                                matched.truncate(limit);
-                                let rows: Vec<Value> = matched
-                                    .into_iter()
-                                    .map(|(k, v)| {
-                                        json!({
-                                            "key_b64": STANDARD.encode(k),
-                                            "value_b64": STANDARD.encode(v),
-                                        })
-                                    })
-                                    .collect();
-                                json!({ "data": { "rows": rows } })
-                            }
-                            _ => json!({ "data": {} }),
-                        };
-                        Some(ServerMessage::Ok {
+                    } else {
+                        let sub_id = st.next_sub;
+                        st.next_sub += 1;
+                        st.roost_subs.push((sub_id, room.id.clone()));
+                        let cur = st.max_cursor();
+                        let snap = wire_value_from_json(&json!({
+                            "data": { "cursor": cur.to_string() }
+                        }))
+                        .expect("snap");
+                        let msg = ServerMessage::Ok {
                             req_id: env.req_id,
-                            data: RpcResult::DocSnapshot {
+                            data: RpcResult::Subscribed {
+                                sub_id,
                                 tx_id: TxId(st.next_tx),
                                 room_tx_id: TxId(st.next_tx),
-                                value: wire_value_from_json(&data_json).expect("wire"),
+                                snapshot: snap,
                             },
-                        })
+                        };
+                        if let Some(gate) = st.hold_roost_subscribe.take() {
+                            delayed_reply = Some((gate, msg));
+                            None
+                        } else {
+                            Some(msg)
+                        }
                     }
-                    ClientRequest::RoostCompareAndWriteIndex {
-                        expected, changes, ..
-                    } => {
-                        let matched = expected.iter().all(|e| {
-                            let k = STANDARD.decode(&e.key_b64).unwrap_or_default();
-                            let exp_v = e
+                }
+                ClientRequest::RoostRead { query, .. } => {
+                    let data_json = match query {
+                        RoostQuery::Headers {
+                            before,
+                            after: _,
+                            limit,
+                        } => {
+                            let newest: Vec<&Value> = st.turns_oldest_first.iter().rev().collect();
+                            let start = match before {
+                                Some(ref cur) => newest
+                                    .iter()
+                                    .position(|t| t["turn_id"].as_str() == Some(cur.as_str()))
+                                    .map(|p| p + 1)
+                                    .unwrap_or(newest.len()),
+                                None => 0,
+                            };
+                            let end = (start + limit).min(newest.len());
+                            let headers: Vec<Value> = newest[start..end]
+                                .iter()
+                                .map(|t| json!({ "status": "found", "header": t }))
+                                .collect();
+                            json!({
+                                "data": {
+                                    "headers": headers,
+                                    "has_more": end < newest.len(),
+                                }
+                            })
+                        }
+                        RoostQuery::Header { turn_id } => {
+                            match st
+                                .turns_oldest_first
+                                .iter()
+                                .find(|t| t["turn_id"].as_str() == Some(turn_id.as_str()))
+                            {
+                                Some(t) => {
+                                    json!({ "data": { "status": "found", "header": t } })
+                                }
+                                None => {
+                                    json!({ "data": { "status": "not_found", "turn_id": turn_id } })
+                                }
+                            }
+                        }
+                        RoostQuery::Turns { turn_ids } => {
+                            let items: Vec<Value> = turn_ids
+                                .iter()
+                                .map(|tid| {
+                                    match st
+                                        .turns_oldest_first
+                                        .iter()
+                                        .find(|t| t["turn_id"].as_str() == Some(tid.as_str()))
+                                    {
+                                        Some(t) => json!({ "status": "found", "turn": t }),
+                                        None => {
+                                            json!({ "status": "not_found", "turn_id": tid })
+                                        }
+                                    }
+                                })
+                                .collect();
+                            json!({ "data": { "turns": items } })
+                        }
+                        RoostQuery::Events { after, limit } => {
+                            let after_val = after.parse::<u64>().unwrap_or(0);
+                            let page: Vec<_> = st
+                                .events
+                                .iter()
+                                .filter(|(c, _)| *c > after_val)
+                                .take(limit)
+                                .collect();
+                            let next_cursor = page.last().map_or(after_val, |(c, _)| *c);
+                            let events: Vec<Value> = page
+                                .into_iter()
+                                .map(|(c, change)| json!({"cursor": c.to_string(), "change": change}))
+                                .collect();
+                            json!({
+                                "data": {
+                                    "events": events,
+                                    "next_cursor": next_cursor.to_string(),
+                                }
+                            })
+                        }
+                        RoostQuery::Changes => {
+                            json!({ "data": { "cursor": st.max_cursor().to_string() } })
+                        }
+                        RoostQuery::IndexRead { keys } => {
+                            let values: Vec<Value> = keys
+                                .iter()
+                                .map(|k| {
+                                    let key_bytes = STANDARD.decode(&k.key_b64).unwrap_or_default();
+                                    match st.index_tables.get(&(k.table.clone(), key_bytes)) {
+                                        Some(v) => Value::String(STANDARD.encode(v)),
+                                        None => Value::Null,
+                                    }
+                                })
+                                .collect();
+                            json!({ "data": { "values_b64": values } })
+                        }
+                        RoostQuery::IndexScan {
+                            table,
+                            start_b64,
+                            end_b64,
+                            reverse,
+                            limit,
+                        } => {
+                            let start_bytes = start_b64
+                                .as_deref()
+                                .map(|s| STANDARD.decode(s).unwrap_or_default());
+                            let end_bytes = end_b64
+                                .as_deref()
+                                .map(|s| STANDARD.decode(s).unwrap_or_default());
+                            let mut matched: Vec<(&Vec<u8>, &Vec<u8>)> = st
+                                .index_tables
+                                .iter()
+                                .filter(|((t, _), _)| t == &table)
+                                .filter(|((_, k), _)| {
+                                    start_bytes
+                                        .as_ref()
+                                        .is_none_or(|s| k.as_slice() >= s.as_slice())
+                                        && end_bytes
+                                            .as_ref()
+                                            .is_none_or(|e| k.as_slice() < e.as_slice())
+                                })
+                                .map(|((_, k), v)| (k, v))
+                                .collect();
+                            if reverse {
+                                matched.reverse();
+                            }
+                            matched.truncate(limit);
+                            let rows: Vec<Value> = matched
+                                .into_iter()
+                                .map(|(k, v)| {
+                                    json!({
+                                        "key_b64": STANDARD.encode(k),
+                                        "value_b64": STANDARD.encode(v),
+                                    })
+                                })
+                                .collect();
+                            json!({ "data": { "rows": rows } })
+                        }
+                        _ => json!({ "data": {} }),
+                    };
+                    Some(ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::DocSnapshot {
+                            tx_id: TxId(st.next_tx),
+                            room_tx_id: TxId(st.next_tx),
+                            value: wire_value_from_json(&data_json).expect("wire"),
+                        },
+                    })
+                }
+                ClientRequest::RoostCompareAndWriteIndex {
+                    expected, changes, ..
+                } => {
+                    let matched = expected.iter().all(|e| {
+                        let k = STANDARD.decode(&e.key_b64).unwrap_or_default();
+                        let exp_v = e
+                            .value_b64
+                            .as_deref()
+                            .map(|b| STANDARD.decode(b).unwrap_or_default());
+                        st.index_tables.get(&(e.table.clone(), k)) == exp_v.as_ref()
+                    });
+                    if matched {
+                        for ch in changes {
+                            let k = STANDARD.decode(&ch.key_b64).unwrap_or_default();
+                            match ch.value_b64 {
+                                Some(b) => {
+                                    let v = STANDARD.decode(b).unwrap_or_default();
+                                    st.index_tables.insert((ch.table, k), v);
+                                }
+                                None => {
+                                    st.index_tables.remove(&(ch.table, k));
+                                }
+                            }
+                        }
+                    }
+                    Some(ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::RoostIndexCas {
+                            tx_id: TxId(st.next_tx),
+                            committed: matched,
+                        },
+                    })
+                }
+                ClientRequest::RoostWriteBatch {
+                    room,
+                    owner_b64,
+                    writes,
+                    index_puts,
+                    receipt_checks,
+                    ..
+                } => {
+                    let receipt_already_present = !receipt_checks.is_empty()
+                        && receipt_checks.iter().all(|rc| {
+                            let k = STANDARD.decode(&rc.key_b64).unwrap_or_default();
+                            let exp = rc
                                 .value_b64
                                 .as_deref()
                                 .map(|b| STANDARD.decode(b).unwrap_or_default());
-                            st.index_tables.get(&(e.table.clone(), k)) == exp_v.as_ref()
+                            st.index_tables.get(&(rc.table.clone(), k)) == exp.as_ref()
                         });
-                        if matched {
-                            for ch in changes {
-                                let k = STANDARD.decode(&ch.key_b64).unwrap_or_default();
-                                match ch.value_b64 {
-                                    Some(b) => {
-                                        let v = STANDARD.decode(b).unwrap_or_default();
-                                        st.index_tables.insert((ch.table, k), v);
-                                    }
-                                    None => {
-                                        st.index_tables.remove(&(ch.table, k));
-                                    }
-                                }
-                            }
-                        }
-                        Some(ServerMessage::Ok {
-                            req_id: env.req_id,
-                            data: RpcResult::RoostIndexCas {
-                                tx_id: TxId(st.next_tx),
-                                committed: matched,
-                            },
-                        })
-                    }
-                    ClientRequest::RoostWriteBatch {
-                        room,
-                        owner_b64,
-                        writes,
-                        index_puts,
-                        receipt_checks,
-                        ..
-                    } => {
-                        let receipt_already_present = !receipt_checks.is_empty()
-                            && receipt_checks.iter().all(|rc| {
-                                let k = STANDARD.decode(&rc.key_b64).unwrap_or_default();
-                                let exp = rc
-                                    .value_b64
-                                    .as_deref()
-                                    .map(|b| STANDARD.decode(b).unwrap_or_default());
-                                st.index_tables.get(&(rc.table.clone(), k)) == exp.as_ref()
-                            });
-                        let before = st.max_cursor();
-                        let mut updates = Vec::new();
-                        if !receipt_already_present {
-                            let owner_hex = STANDARD
-                                .decode(&owner_b64)
-                                .map(hex::encode)
-                                .unwrap_or_default();
-                            for w in &writes {
-                                if let RoostBatchWrite::CreateOnce {
-                                    key_b64,
-                                    content_json,
-                                    ..
-                                } = w
-                                {
-                                    if let Some(existing_tid) = st.once_keys.get(key_b64).cloned() {
-                                        updates.push(RoostUpdateRef {
-                                            turn_id_hex: existing_tid,
-                                            seq: 0,
-                                        });
-                                    } else {
-                                        let env_val: Value =
-                                            serde_json::from_str(content_json).expect("json");
-                                        let tid = st.push_turn(&owner_hex, &env_val);
-                                        st.once_keys.insert(key_b64.clone(), tid.clone());
-                                        updates.push(RoostUpdateRef {
-                                            turn_id_hex: tid,
-                                            seq: 0,
-                                        });
-                                    }
-                                }
-                            }
-                            for put in index_puts {
-                                let k = STANDARD.decode(&put.key_b64).unwrap_or_default();
-                                let v = if let Some(ref once_key) = put.once_key_b64 {
-                                    st.once_keys
-                                        .get(once_key)
-                                        .and_then(|hex_tid| hex::decode(hex_tid).ok())
-                                        .unwrap_or_default()
+                    let before = st.max_cursor();
+                    let mut updates = Vec::new();
+                    if !receipt_already_present {
+                        let owner_hex = STANDARD
+                            .decode(&owner_b64)
+                            .map(hex::encode)
+                            .unwrap_or_default();
+                        for w in &writes {
+                            if let RoostBatchWrite::CreateOnce {
+                                key_b64,
+                                content_json,
+                                ..
+                            } = w
+                            {
+                                if let Some(existing_tid) = st.once_keys.get(key_b64).cloned() {
+                                    updates.push(RoostUpdateRef {
+                                        turn_id_hex: existing_tid,
+                                        seq: 0,
+                                    });
                                 } else {
-                                    STANDARD.decode(&put.value_b64).unwrap_or_default()
-                                };
-                                st.index_tables.insert((put.table, k), v);
-                            }
-                            st.next_tx += 1;
-                            let cur = st.max_cursor();
-                            let tx = TxId(st.next_tx);
-                            let snap = wire_value_from_json(&json!({
-                                "data": { "cursor": cur.to_string() }
-                            }))
-                            .expect("snap");
-                            for (sub_id, sub_room) in &st.roost_subs {
-                                if sub_room == &room.id {
-                                    broadcasts.push(ServerMessage::SubReset {
-                                        sub_id: *sub_id,
-                                        tx_id: tx,
-                                        room_tx_id: tx,
-                                        snapshot: snap.clone(),
-                                        reason: "roost_write".to_string(),
-                                        origin: None,
+                                    let env_val: Value =
+                                        serde_json::from_str(content_json).expect("json");
+                                    let tid = st.push_turn(&owner_hex, &env_val);
+                                    st.once_keys.insert(key_b64.clone(), tid.clone());
+                                    updates.push(RoostUpdateRef {
+                                        turn_id_hex: tid,
+                                        seq: 0,
                                     });
                                 }
                             }
                         }
-                        let through = st.max_cursor();
-                        Some(ServerMessage::Ok {
-                            req_id: env.req_id,
-                            data: RpcResult::RoostBatch {
-                                tx_id: TxId(st.next_tx),
-                                updates,
-                                before: before.to_string(),
-                                through: through.to_string(),
-                                metadata_attached: false,
-                                derived_indexes_applied: false,
-                                replayed: vec![receipt_already_present],
-                                once_results: Vec::new(),
-                            },
-                        })
+                        for put in index_puts {
+                            let k = STANDARD.decode(&put.key_b64).unwrap_or_default();
+                            let v = if let Some(ref once_key) = put.once_key_b64 {
+                                st.once_keys
+                                    .get(once_key)
+                                    .and_then(|hex_tid| hex::decode(hex_tid).ok())
+                                    .unwrap_or_default()
+                            } else {
+                                STANDARD.decode(&put.value_b64).unwrap_or_default()
+                            };
+                            st.index_tables.insert((put.table, k), v);
+                        }
+                        st.next_tx += 1;
+                        let cur = st.max_cursor();
+                        let tx = TxId(st.next_tx);
+                        let snap = wire_value_from_json(&json!({
+                            "data": { "cursor": cur.to_string() }
+                        }))
+                        .expect("snap");
+                        for (sub_id, sub_room) in &st.roost_subs {
+                            if sub_room == &room.id {
+                                broadcasts.push(ServerMessage::SubReset {
+                                    sub_id: *sub_id,
+                                    tx_id: tx,
+                                    room_tx_id: tx,
+                                    snapshot: snap.clone(),
+                                    reason: "roost_write".to_string(),
+                                    origin: None,
+                                });
+                            }
+                        }
                     }
-                    _ => Some(ServerMessage::Ok {
+                    let through = st.max_cursor();
+                    Some(ServerMessage::Ok {
                         req_id: env.req_id,
-                        data: RpcResult::Ack {
+                        data: RpcResult::RoostBatch {
                             tx_id: TxId(st.next_tx),
-                            room_tx_id: TxId(st.next_tx),
-                            receiving_held: false,
+                            updates,
+                            before: before.to_string(),
+                            through: through.to_string(),
+                            metadata_attached: false,
+                            derived_indexes_applied: false,
+                            replayed: vec![receipt_already_present],
+                            once_results: Vec::new(),
                         },
-                    }),
-                };
-                (reply, broadcasts, delayed_reply)
+                    })
+                }
+                _ => Some(ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(st.next_tx),
+                        room_tx_id: TxId(st.next_tx),
+                        receiving_held: false,
+                    },
+                }),
             };
-            if let Some((gate, delayed)) = delayed_reply {
-                let out_tx_delayed = out_tx.clone();
-                tokio::spawn(async move {
-                    drop(gate.await);
-                    drop(out_tx_delayed.send(delayed));
-                });
-            }
-            if let Some(reply) = reply_opt
-                && out_tx.send(reply).is_err()
-            {
-                break;
-            }
-            for b in broadcasts {
-                drop(out_tx.send(b));
-            }
+            (reply, broadcasts, delayed_reply)
+        };
+        if let Some((gate, delayed)) = delayed_reply {
+            let out_tx_delayed = out_tx.clone();
+            tokio::spawn(async move {
+                drop(gate.await);
+                drop(out_tx_delayed.send(delayed));
+            });
         }
-        writer_task.abort();
-        push_forward.abort();
+        if let Some(reply) = reply_opt {
+            drop(out_tx.send(reply));
+        }
+        for b in broadcasts {
+            drop(out_tx.send(b));
+        }
     });
-
-    let repo_client = RepoClient::new(
-        Box::new(FramedStreamTransport::new(client_io)),
-        ClientOptions::default(),
-    );
-    (repo_client, push_tx_clone, handle)
+    (
+        duplex_srv.repo_client,
+        duplex_srv.push_tx,
+        duplex_srv.server_task,
+    )
 }
 
 async fn setup_runtime(
@@ -645,29 +523,9 @@ async fn setup_runtime(
         random_uuid_v4().expect("uuid")
     ));
     std::fs::create_dir_all(&dir).expect("create temp test dir");
-    let profile = ServerProfile {
-        server_id: ServerId::official_cloud(),
-        server_origin: "https://api.lody.ai".to_string(),
-        discovery: WellKnownDiscoveryDoc {
-            schema_version: 1,
-            instance_id: "inst-roost-test".to_string(),
-            control_api_url: "https://api.lody.ai/api".to_string(),
-            auth_issuer_url: "https://api.lody.ai".to_string(),
-            site_origin: None,
-            auth_methods: Vec::new(),
-            streams_sync_url: None,
-            blob_service_url: None,
-            artifact_mirror_url: None,
-            preview_tunnel_url: None,
-            iroh_relays: None,
-            capabilities: BackendCapabilities::local_only(),
-        },
-        network: BackendNetworkPolicy::default(),
-    };
-    let backend = Arc::new(DummyBackend {
-        profile: profile.clone(),
-    });
-    let bridge = Arc::new(DummyBridge);
+    let profile = test_server_profile("inst-roost-test", None);
+    let backend = Arc::new(StubControlBackend::new(profile.clone(), "user-1"));
+    let bridge = Arc::new(StubHostBridge);
     let clock = Arc::new(VirtualClock::new(1_000));
     let runtime = Arc::new(
         if matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. }) {
@@ -826,6 +684,38 @@ async fn paging_older_and_newer_returns_every_turn_once_and_in_order() {
         st.push_turn(&owner_hex, &state_env);
     }
 
+    let latest = json!({
+        "workspaceId": ws.0, "sessionId": sid, "direction": "latest", "limit": 2,
+    });
+    let directory = win
+        .execute("roostReadPage", latest.clone())
+        .await
+        .expect("latest directory");
+    assert!(directory.get("appendTurn").is_none());
+    let mut request = latest;
+    request["appendTurnId"] = json!("t-4");
+    assert_eq!(
+        win.execute("roostReadPage", request.clone())
+            .await
+            .expect("older body omitted"),
+        directory
+    );
+    request["appendTurnId"] = json!("t-5");
+    let appended = win
+        .execute("roostReadPage", request)
+        .await
+        .expect("latest with body");
+    let bodies = win
+        .execute(
+            "roostReadTurns",
+            json!({ "workspaceId": ws.0, "sessionId": sid, "turnIds": ["t-5"] }),
+        )
+        .await
+        .expect("read latest body separately");
+    assert_eq!(appended["rows"], directory["rows"]);
+    assert_eq!(appended["appendTurn"]["id"], "t-5");
+    assert_eq!(appended["appendTurn"], bodies[0]["turn"]);
+
     // 1. Page backward: latest -> older -> older (limit = 2)
     let mut backward_pages: Vec<Vec<String>> = Vec::new();
     let mut cursor: Option<String> = None;
@@ -961,6 +851,24 @@ async fn paging_older_and_newer_returns_every_turn_once_and_in_order() {
         .expect("compare");
     assert_eq!(cmp, json!(-1));
 
+    let large = user_turn("t-large", &"z".repeat(MAX_INLINE_TURN_BYTES), "handled");
+    store.lock().push_turn(
+        &owner_hex,
+        &build_lody_message_envelope("t-large", "primary", &large),
+    );
+    let page = win
+        .execute(
+            "roostReadPage",
+            json!({
+                "workspaceId": ws.0, "sessionId": sid, "direction": "latest",
+                "limit": 2, "appendTurnId": "t-large",
+            }),
+        )
+        .await
+        .expect("large append still delivers directory");
+    assert_eq!(page["rows"][1]["turnId"], "t-large");
+    assert!(page.get("appendTurn").is_none());
+
     srv.abort();
 }
 
@@ -1016,6 +924,7 @@ async fn streamed_update_reaches_two_windows_on_the_same_session() {
         assert_eq!(list[0].channel, DesktopChannel::Roost);
         assert_eq!(list[0].payload["observationId"], json!(expected_obs));
         assert_eq!(list[0].payload["change"]["kind"], json!("structure"));
+        assert_eq!(list[0].payload["change"]["ids"], json!(["u-live-1"]));
     }
 
     // 2. Replace turn via state:* -> both windows receive `changed` with ["u-live-1"].
@@ -1043,6 +952,59 @@ async fn streamed_update_reaches_two_windows_on_the_same_session() {
 
     win1.close();
     win2.close();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn roost_append_reports_edits_in_the_same_interval_and_falls_back_on_gaps() {
+    let ws = WorkspaceId("ws-batch".to_owned());
+    let (runtime, store, owner, srv) = setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
+    let roost = runtime
+        .open_namespace(&ws)
+        .await
+        .expect("open")
+        .roost(session_roost_id(&ws, &SessionId("s-batch".to_owned())));
+    {
+        let mut st = store.lock();
+        for (id, segment) in [
+            ("old", "primary"),
+            ("new", "primary"),
+            ("old", "state:edit"),
+        ] {
+            st.push_turn(
+                &owner,
+                &build_lody_message_envelope(id, segment, &user_turn(id, id, "handled")),
+            );
+        }
+    }
+    let index_change = |table: &str| json!({ "kind": "index_changed", "table": table });
+    store
+        .lock()
+        .events
+        .push((4, index_change(MC_IDX_TURN_TABLE)));
+    let (cursor, change) = classify_roost_events_since(&roost, 1, 4).await;
+    assert_eq!(cursor, 4);
+    let change = change.expect("append");
+    assert_eq!(change["kind"], "structure");
+    let ids = change["ids"].as_array().expect("all affected ids");
+    assert!(ids.contains(&json!("new")) && ids.contains(&json!("old")));
+
+    // Hiding a prior primary can change the prefix even when the tail still matches.
+    store
+        .lock()
+        .events
+        .push((5, index_change(MC_IDX_SUPP_TABLE)));
+    assert_eq!(
+        classify_roost_events_since(&roost, 1, 5).await,
+        (5, Some(json!({ "kind": "structure" })))
+    );
+    // A gap can hide a content edit even when the new tail itself looks fine.
+    store.lock().events.pop();
+    store.lock().events.remove(1);
+    assert_eq!(
+        classify_roost_events_since(&roost, 1, 4).await,
+        (4, Some(json!({ "kind": "structure" })))
+    );
     srv.abort();
 }
 

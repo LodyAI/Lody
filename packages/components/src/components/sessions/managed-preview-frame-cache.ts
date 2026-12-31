@@ -1,4 +1,9 @@
 import * as stylex from '@stylexjs/stylex';
+import {
+  DESKTOP_STATIC_HTML_SANDBOX,
+  STATIC_HTML_PREVIEW_URL,
+} from '@lody/shared/local-file-preview';
+import { isElectronRenderer } from '@/lib/electron';
 import { LRUCache } from '@/lib/lru-cache';
 import {
   moveNodePreservingState,
@@ -70,10 +75,13 @@ const createEntry = (
     (f.title = title),
     f.setAttribute('data-lody-managed-preview-frame', 'true'));
   if (html !== undefined) {
-    (f.setAttribute('sandbox', 'allow-scripts'),
-      f.setAttribute('credentialless', ''),
-      f.setAttribute('allow', STATIC_ALLOW));
-    ((f.referrerPolicy = 'no-referrer'), (f.srcdoc = html));
+    const desktop = isElectronRenderer();
+    f.setAttribute('sandbox', desktop ? DESKTOP_STATIC_HTML_SANDBOX : 'allow-scripts');
+    f.setAttribute('credentialless', '');
+    f.setAttribute('allow', STATIC_ALLOW);
+    f.referrerPolicy = 'no-referrer';
+    if (desktop) f.src = STATIC_HTML_PREVIEW_URL;
+    else f.srcdoc = html;
   } else {
     (f.setAttribute('sandbox', 'allow-forms allow-modals allow-same-origin allow-scripts'),
       f.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen'),

@@ -1,11 +1,10 @@
-import { randomUUID } from 'node:crypto';
 import {
   SESSION_FILE_MAX_COUNT,
   SESSION_IMAGE_MAX_COUNT,
-  SessionStatusFactory,
-  createSessionBotMarker,
   getSessionRoomId,
   isLoroRepoDocDeleted,
+  isRecord,
+  normalizeBotProactiveCard,
   type BotId,
   type BotProactiveCardSpec,
   type BotWorkItemDoc,
@@ -24,8 +23,11 @@ import {
 } from '@/bot/bot-catalog';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
+import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import type { OrchestrationConnection } from '@/orchestration/platform/database';
 import { createSessionBackend } from '@/session/session-backend';
+import { archiveSessionBestEffort, createBotSessionDoc } from '@/bot/bot-lifecycle';
+import { withKeyedLock } from '@/utils/keyed-lock';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import type {
@@ -136,25 +138,7 @@ export class LifecycleController {
   }
 }
 
-export function withKeyedLock<T>(
-  locks: Map<string, Promise<void>>,
-  key: string,
-  task: () => Promise<T>
-): Promise<T> {
-  const prev = locks.get(key) ?? Promise.resolve();
-  const next = prev.catch(() => undefined).then(task);
-  const tail = next.then(
-    () => undefined,
-    () => undefined
-  );
-  locks.set(key, tail);
-  void tail.finally(() => {
-    if (locks.get(key) === tail) {
-      locks.delete(key);
-    }
-  });
-  return next;
-}
+export { archiveSessionBestEffort, withKeyedLock };
 
 export interface BotTurnOutcomeInput {
   readonly sessionId: SessionId;
@@ -165,22 +149,11 @@ export interface BotTurnOutcomeInput {
   readonly errorMessage?: string;
 }
 
-export interface ExtractedBotMessage {
+interface ExtractedBotMessage {
   readonly id: string;
   readonly body: string;
   readonly card?: BotProactiveCardSpec;
-  readonly attachments?: readonly ChannelAttachment[];
-}
-
-export interface ExtractedAssistantReply {
-  readonly body: string;
-  readonly card?: BotProactiveCardSpec;
-  /** Outbound images and files attached to `bot_message` bubbles or standalone assistant items. */
   readonly attachments: readonly ChannelAttachment[];
-  /** Individual `bot_message` bubbles emitted in this turn (used to skip bubbles already sent live mid-turn). */
-  readonly botMessages: readonly ExtractedBotMessage[];
-  /** True when the turn invoked `lody_session_create` or `lody_session_chat`. */
-  readonly dispatchedWork: boolean;
 }
 
 export type ActivePrimaryBotSessionResult =
@@ -326,52 +299,25 @@ export async function createHiddenBotContextSession(args: {
 }): Promise<{ sessionId: SessionId; meta: SessionMeta }> {
   const { manager, machineId, ownerUserId, primaryMeta, botId, contextKind, contextKey, now } =
     args;
-  const sessionId = randomUUID() as SessionId;
-  const meta: SessionMeta = {
-    id: sessionId,
+  return await createBotSessionDoc({
+    manager,
     machineId,
-    createdAt: new Date(now).toISOString(),
-    userId: ownerUserId || primaryMeta.userId,
-    status: SessionStatusFactory.idle(),
-    isArchived: false,
-    title: args.title.slice(0, 140),
-    titleSource: 'user',
+    ownerUserId: ownerUserId || primaryMeta.userId || '',
+    botId,
+    title: args.title,
+    now,
     cliType: primaryMeta.cliType,
     agentType: primaryMeta.agentType,
-    ...(primaryMeta.agentConfigId ? { agentConfigId: primaryMeta.agentConfigId } : {}),
-    ...(primaryMeta.historyBackend ? { historyBackend: primaryMeta.historyBackend } : {}),
-    ...(primaryMeta.project ? { project: primaryMeta.project } : {}),
-    ...(primaryMeta.repoFullName ? { repoFullName: primaryMeta.repoFullName } : {}),
-    ...(primaryMeta.baseBranch ? { baseBranch: primaryMeta.baseBranch } : {}),
-    unreadMessageAt: null,
-    bot: createSessionBotMarker({
-      ...(botId ? { botId } : {}),
-      contextKind,
-      contextKey,
-    }),
-  };
-
-  await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), meta);
-  await manager.getOrCreateSessionDoc(sessionId);
-  return { sessionId, meta };
-}
-
-export async function archiveSessionBestEffort(
-  manager: LoroDocumentManager,
-  sessionId: SessionId | null | undefined,
-  logger?: Logger,
-  tag?: string
-): Promise<void> {
-  if (!sessionId) return;
-  try {
-    const meta = await readAliveSessionMeta(manager, sessionId);
-    if (!meta) return;
-    await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), { isArchived: true });
-  } catch (error) {
-    logger?.debug(
-      `[${tag ?? 'bot-connectors'}] Failed to archive session ${sessionId}: ${formatErrorMessage(error)}`
-    );
-  }
+    fallbackAgentConfigId: primaryMeta.agentConfigId,
+    contextKind,
+    contextKey,
+    extraMeta: {
+      ...(primaryMeta.historyBackend ? { historyBackend: primaryMeta.historyBackend } : {}),
+      ...(primaryMeta.project ? { project: primaryMeta.project } : {}),
+      ...(primaryMeta.repoFullName ? { repoFullName: primaryMeta.repoFullName } : {}),
+      ...(primaryMeta.baseBranch ? { baseBranch: primaryMeta.baseBranch } : {}),
+    },
+  });
 }
 
 export async function upsertBotWorkItemBestEffort(args: {
@@ -451,110 +397,50 @@ export function createConnectorHostContext(args: {
   };
 }
 
-const EMPTY_ASSISTANT_REPLY: ExtractedAssistantReply = {
-  body: '',
-  attachments: [],
-  botMessages: [],
-  dispatchedWork: false,
-};
-
-export async function extractAssistantTurnOutcome(
+/** An empty list is a silent turn. An unavailable assistant entry is a read failure. */
+export async function readBotMessages(
   manager: LoroDocumentManager,
   contextSessionId: SessionId,
   assistantTurnId: string
-): Promise<ExtractedAssistantReply> {
+): Promise<readonly ExtractedBotMessage[] | undefined> {
   try {
     const record = await manager.repo.getDocMeta(getSessionRoomId(contextSessionId));
     const meta = record?.meta as SessionMeta | undefined;
     const doc = await manager.getOrCreateSessionDoc(contextSessionId);
     const backend = await createSessionBackend(doc, meta);
     const read = await backend.readTurn(assistantTurnId);
-    if (read.state !== 'ready') return EMPTY_ASSISTANT_REPLY;
+    if (read.state !== 'ready' || read.turn.role !== 'assistant') return undefined;
 
-    const botBodies: string[] = [];
-    const botAttachments: ChannelAttachment[] = [];
-    const botMessages: ExtractedBotMessage[] = [];
-    const fallbackTexts: string[] = [];
-    const fallbackAttachments: ChannelAttachment[] = [];
-    let card: BotProactiveCardSpec | undefined;
-    let dispatchedWork = false;
-
+    const messages: ExtractedBotMessage[] = [];
     for (const item of read.turn.items ?? []) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      if (rec.type === 'bot_message') {
-        const itemId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
-        const itemBody = typeof rec.body === 'string' ? rec.body.trim() : '';
-        if (itemBody) botBodies.push(itemBody);
-        let itemCard: BotProactiveCardSpec | undefined;
-        if (rec.card && typeof rec.card === 'object') {
-          const candidateCard = rec.card as BotProactiveCardSpec;
-          itemCard = candidateCard;
-          if (Array.isArray(candidateCard.actions) && candidateCard.actions.length > 0) {
-            card = candidateCard;
-          }
-        }
-        const rawItemAttachments: ChannelAttachment[] = [];
-        if (Array.isArray(rec.images)) {
-          for (const candidate of rec.images) {
-            const parsed = parseSessionImageRecord(candidate);
-            if (parsed) rawItemAttachments.push({ kind: 'image', payload: parsed });
-          }
-        }
-        if (Array.isArray(rec.files)) {
-          for (const candidate of rec.files) {
-            const parsed = parseSessionFileRecord(candidate);
-            if (parsed) rawItemAttachments.push({ kind: 'file', payload: parsed });
-          }
-        }
-        const itemAttachments = dedupeChannelAttachments(rawItemAttachments);
-        botAttachments.push(...itemAttachments);
-        if (itemId && (itemBody || itemCard || itemAttachments.length > 0)) {
-          botMessages.push({
-            id: itemId,
-            body: itemBody,
-            ...(itemCard ? { card: itemCard } : {}),
-            ...(itemAttachments.length > 0 ? { attachments: itemAttachments } : {}),
-          });
-        }
-      } else if (rec.type === 'image') {
-        const { type: _, ...imageCandidate } = rec;
-        const parsed = parseSessionImageRecord(imageCandidate);
-        if (parsed) fallbackAttachments.push({ kind: 'image', payload: parsed });
-      } else if (rec.type === 'image_group' && Array.isArray(rec.images)) {
-        for (const candidate of rec.images) {
-          const parsed = parseSessionImageRecord(candidate);
-          if (parsed) fallbackAttachments.push({ kind: 'image', payload: parsed });
-        }
-      } else if (rec.type === 'file') {
-        const parsed = parseSessionFileRecord(rec);
-        if (parsed) fallbackAttachments.push({ kind: 'file', payload: parsed });
-      } else if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
-        fallbackTexts.push(rec.text.trim());
-      } else if (rec.type === 'tool_call' && rec.status !== 'failed') {
-        const toolName = typeof rec.toolName === 'string' ? rec.toolName : '';
-        const title = typeof rec.title === 'string' ? rec.title : '';
-        if (
-          toolName.includes('lody_session_create') ||
-          toolName.includes('lody_session_chat') ||
-          title.includes('lody_session_create') ||
-          title.includes('lody_session_chat')
-        ) {
-          dispatchedWork = true;
+      if (
+        !isRecord(item) ||
+        item.type !== 'bot_message' ||
+        typeof item.id !== 'string' ||
+        !item.id.trim()
+      )
+        continue;
+      const body = typeof item.body === 'string' ? item.body.trim() : '';
+      const card = normalizeBotProactiveCard(item.card);
+      const attachments: ChannelAttachment[] = [];
+      if (Array.isArray(item.images)) {
+        for (const candidate of item.images) {
+          const image = parseSessionImageRecord(candidate);
+          if (image) attachments.push({ kind: 'image', payload: image });
         }
       }
+      if (Array.isArray(item.files)) {
+        for (const candidate of item.files) {
+          const file = parseSessionFileRecord(candidate);
+          if (file) attachments.push({ kind: 'file', payload: file });
+        }
+      }
+      if (!body && !card && !attachments.length) continue;
+      messages.push({ id: item.id.trim(), body, card, attachments });
     }
-
-    const dedupedBot = dedupeChannelAttachments(botAttachments);
-    const dedupedFallback = dedupeChannelAttachments(fallbackAttachments);
-    return {
-      body: botBodies.length > 0 ? botBodies.join('\n\n') : fallbackTexts.join('\n\n'),
-      ...(card ? { card } : {}),
-      attachments: dedupedBot.length > 0 ? dedupedBot : dedupedFallback,
-      botMessages,
-      dispatchedWork,
-    };
-  } catch {
-    return EMPTY_ASSISTANT_REPLY;
+    return messages;
+  } catch (error) {
+    reportIfWasmFault(error);
+    return undefined;
   }
 }

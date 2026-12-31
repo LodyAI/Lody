@@ -189,8 +189,7 @@ function FileImage({
         if (cancelled) return;
         if (result.status === 'unavailable') {
           throw new Error(
-            getSessionFileErrorPresentation(result.message ?? '', result.reason, tRef.current)
-              .title
+            getSessionFileErrorPresentation(result.message ?? '', result.reason, tRef.current).title
           );
         }
         const { snapshot } = result;

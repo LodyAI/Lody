@@ -17,6 +17,7 @@ import {
   upsertWorkspaceMcpCatalogEntry,
   type McpCatalogWriteResult,
 } from '@/lib/workspace-mcp-store';
+import { withKeyedLock } from '@/utils/keyed-lock';
 
 const MAX_MCP_CATALOG_ENTRIES = 100;
 const MAX_MCP_CONFIG_BYTES = 64 * 1024;
@@ -201,28 +202,6 @@ const defaultDeps: ConfigureWorkspaceMcpServerDeps = {
 
 const configureQueues = new Map<string, Promise<void>>();
 
-async function withWorkspaceConfigureLock<T>(
-  workspaceId: WorkspaceId,
-  run: () => Promise<T>
-): Promise<T> {
-  const previous = configureQueues.get(workspaceId) ?? Promise.resolve();
-  let release: () => void = () => {};
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const tail = previous.catch(() => undefined).then(() => gate);
-  configureQueues.set(workspaceId, tail);
-  await previous.catch(() => undefined);
-  try {
-    return await run();
-  } finally {
-    release();
-    if (configureQueues.get(workspaceId) === tail) {
-      configureQueues.delete(workspaceId);
-    }
-  }
-}
-
 export type WorkspaceMcpConfigureResult = McpCatalogWriteResult & {
   action: 'created';
   server: Pick<
@@ -244,7 +223,7 @@ export async function configureWorkspaceMcpServer(
   deps: ConfigureWorkspaceMcpServerDeps = defaultDeps
 ): Promise<WorkspaceMcpConfigureResult> {
   const input = WorkspaceMcpConfigureToolInputSchema.parse(rawInput);
-  return withWorkspaceConfigureLock(workspaceId, async () => {
+  return withKeyedLock(configureQueues, workspaceId, async () => {
     try {
       await deps.syncCatalog(manager, workspaceId);
     } catch (error) {

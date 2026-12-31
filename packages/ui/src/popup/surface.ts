@@ -381,12 +381,12 @@ export const surface = stylex.create({
     fontWeight: 500,
     userSelect: 'none',
   },
-  /** The one place a line is allowed: between rows. */
+  /** The one place a line is allowed: between rows, inset to row content. */
   separator: {
     height: '1px',
     flexShrink: 0,
     marginBlock: popup.inset,
-    marginInline: `calc(-1 * ${popup.inset})`,
+    marginInline: popup.itemPaddingX,
     backgroundColor: popup.separator,
   },
   /**

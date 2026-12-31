@@ -130,6 +130,8 @@ Remove-Item -Recurse -Force node_modules, .next -ErrorAction SilentlyContinue
   </Accordion>
 </Accordions>
 
+Conductor からの移行や、macOS・Windows・Linux での Worktree ごとのポート・データベース分離設定については、[スマホから操作できる Conductor 代替：Git ワークツリー並列実行ガイド](/ja/blog/guides/mobile-conductor-alternative/)をご覧ください。
+
 ## よくある質問
 
 ### Worktree を使うと、既存のローカルリポジトリのチェックアウトが書き換わりますか？
@@ -154,5 +156,11 @@ Remove-Item -Recurse -Force node_modules, .next -ErrorAction SilentlyContinue
   </Card>
   <Card href="/ja/docs/local-project" title="ローカルプロジェクト">
     ローカル Git プロジェクトで Worktree 作成時にローカル・リモートブランチがどう解決されるかを確認します。
+  </Card>
+  <Card href="/ja/blog/guides/mobile-conductor-alternative/" title="スマホ対応の Conductor 代替ツールと並列 Git worktree">
+    macOS・Windows・Linux・iOS・Android で並列 Git worktree を使うワークスペースを比較。
+  </Card>
+  <Card href="/ja/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/" title="Lody で任意のコーディングエージェントをオーケストレーションする">
+    1 つのチャットから複数エージェントや並列 worktree の子セッションを統括する実践ガイド。
   </Card>
 </Cards>

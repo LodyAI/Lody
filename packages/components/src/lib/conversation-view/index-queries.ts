@@ -216,10 +216,7 @@ export function isLatestAssistantForkBlockedByAgentSwitch(
  */
 export function resolveInFlightTurnAgentConfigId(
   view: Pick<ConversationView, 'turnCount' | 'index' | 'loadedFrom'>,
-  missingHistoryMeta?: Pick<
-    SessionMeta,
-    'lastMissingHistoryUserMsgId' | 'missingHistoryUserMsgIds'
-  >
+  missingHistoryMeta?: Pick<SessionMeta, 'lastMissingHistoryUserMsgId' | 'missingHistoryUserMsgIds'>
 ): AgentConfigId | undefined {
   const index = lastUserTurnIndex(view);
   if (index < 0) return undefined;

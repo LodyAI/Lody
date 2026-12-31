@@ -1,7 +1,7 @@
 import { cn } from '@lody/views/lib/cn';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { space, radius } from '@lody/ui/tokens/scales.stylex';
+import { space, radius, text } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { tabPillStyles } from '../shared/tab-pill-strip';
 import {
@@ -138,7 +138,8 @@ const styles = stylex.create({
     borderWidth: 0,
     borderRadius: radius.small,
     paddingInline: space[3],
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    fontWeight: 500,
     cursor: 'default',
   },
   tabIconSlot: {
@@ -293,6 +294,7 @@ const styles = stylex.create({
         default: null,
         '@media (hover: hover)': 'hsl(var(--hover-foreground))',
       },
+      ':is([aria-expanded="true"])': 'hsl(var(--hover-foreground))',
     },
     transitionProperty:
       'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
@@ -304,6 +306,7 @@ const styles = stylex.create({
         default: null,
         '@media (hover: hover)': 'hsl(var(--hover))',
       },
+      ':is([aria-expanded="true"])': 'hsl(var(--hover))',
     },
   },
   barActionRelative: {
@@ -333,6 +336,7 @@ const styles = stylex.create({
     flexShrink: 0,
     alignItems: 'center',
   },
+  adaptiveViewport: { alignSelf: 'stretch' },
   adaptiveStrip: {
     height: '44px',
     maxHeight: '100%',
@@ -1092,7 +1096,8 @@ export const SessionTabBar = memo(function SessionTabBar({
         activeItemId={activeTabId}
         role="tablist"
         aria-label={t('sessions.tabs.label', 'Session tabs')}
-        // max-h-full keeps the strip inside a padded h-11 bar (macOS row pad).
+        // Resolve the strip's max-height against the actual available row height.
+        viewportClassName={stylex.props(styles.adaptiveViewport).className}
         className={stylex.props(styles.adaptiveStrip).className}
         // Match the 6px inter-tab gap on a filled first pill: paired with the
         // 28px tab centered in the 38px row (5px top inset), the top-left inset

@@ -3,10 +3,7 @@
 History watch deadlines include owner wait plus ordinary read allowance;
 ordinary control reads keep their shorter deadline.
 
-App icons are packaged macOS only. `app-icon-service.ts` owns local preferences
-and serialized native apply; renderers supply only catalog IDs. Never edit signed
-resources or the shared development Electron bundle. Finder custom metadata affects strict validation; see the
-[icon decision](../../../../../.agents/notes/implemented/feature/2026-09-23-macos-app-icons.md).
+App icons are packaged macOS only. `app-icon-service.ts` owns preferences and serialized native apply; renderers send catalog IDs only. Never edit signed resources or the development Electron bundle. Finder metadata affects strict validation; see [icon decision](../../../../../.agents/notes/implemented/feature/2026-09-23-macos-app-icons.md).
 
 After delivery, retain native notifications until click/close/failure.
 `NotificationService` owns references; `notification-delivery.ts` releases them.
@@ -71,18 +68,7 @@ background agents keep running
   `hostWindow.isFocused()`, re-home views on companion `close` before native
   window teardown, and never dispose a healthy view on transient bounds errors.
 
-Product-window `beforeunload` vetoes always show native Stay/Leave confirmation
-(`../renderer-unload.ts`). Leave ignores only that document's veto. Quit closes
-windows before relays or CLI; Stay cancels quit with the app running. The asynchronous
-sheet has a visible parent. If unanswered after fifteen seconds, cancel quit and
-retain the window. Leave starts a fresh fifteen-second closing budget. Navigation,
-cancellation and destruction invalidate late answers. Non-quit close/reload behavior
-stays unchanged. A hung or dead renderer is destroyed so quit remains bounded.
-Never bypass unsaved-editor guards or destroy a normally closing window.
-A renderer-requested relaunch (`../relaunch-intent.ts`) calls `app.relaunch()` only at
-`will-quit`; a quit the barrier cancels settles `cancelled`, and the IPC caller
-withdraws any reset request it armed, so a later ordinary quit neither relaunches nor
-resets. Relaunching quits the embedded CLI: never make it a default recovery step.
+Product-window `beforeunload` vetoes show native Stay/Leave confirmation (`../renderer-unload.ts`). Leave ignores only that document's veto. Quit closes windows before relays or CLI; Stay cancels quit. Unanswered prompts cancel quit after fifteen seconds and retain the window; Leave starts a fresh fifteen-second closing budget. Navigation, cancellation, and destruction invalidate late answers. Non-quit close/reload stays unchanged. Hung or dead renderers are destroyed so quit stays bounded; never bypass unsaved-editor guards or destroy a normally closing window. Relaunch (`../relaunch-intent.ts`) calls `app.relaunch()` only at `will-quit`; a cancelled quit settles `cancelled` and withdraws any armed reset. Relaunching quits the embedded CLI: never make it a default recovery step.
 
 Quit bounds each renderer closing attempt and main-owned resource drain to fifteen seconds.
 Unload diagnostics use fixed unsaved-editor, pending-send or unknown categories.
@@ -95,23 +81,8 @@ before main can terminate. Quit diagnostics name phases, never credentials or ca
 
 ## Auto-update
 
-- Sparkle load failure falls back to electron-updater. Sparkle UI stays silent;
-  progress and ready-to-install go through `ElectronUpdaterState` for the renderer
-  banner. While a Sparkle update is parked waiting for restart, manual
-  `checkForUpdates()` cancels the staged installer and starts a fresh appcast
-  check, and the periodic feed poll triggers the same re-check when a newer
-  release appears so long-running macOS sessions do not step through
-  intermediate versions one at a time. Packaging-side updater rules live in the
-  [Electron guide](../../../AGENTS.md).
-- Linux `.deb` installs go through `app-updater-linux-install.ts`, never
-  electron-updater's `DebUpdater`: its `spawnSync` freezes the main process for
-  the whole polkit prompt, which no JS-side timeout can interrupt. Spawn
-  asynchronously, quit only after a zero exit, and treat a signalled installer
-  as a failure rather than the success `spawnSync` reports. On success, arm
-  `relaunch-intent.ts` with the active channel's installed `/opt/<productName>/<executableName>`
-  binary when executable (falling back to default relaunch only if absent) so
-  updates started outside `/opt/` launch the newly installed build. AppImage
-  needs no privileged helper and stays on electron-updater.
+- Sparkle load failure falls back to electron-updater. Sparkle UI stays silent; progress and ready state flow through `ElectronUpdaterState`. While a Sparkle update awaits restart, manual `checkForUpdates()` cancels it and re-checks, and the periodic feed poll does the same only when a newer release appears so long-running macOS sessions skip intermediate versions. Packaging rules live in [Electron guide](../../../AGENTS.md).
+- Linux `.deb` installs use `app-updater-linux-install.ts`, never electron-updater's `DebUpdater`, whose `spawnSync` blocks main during the polkit prompt. Spawn asynchronously, quit only after exit zero, and treat signalled exits as failures. On success, arm `relaunch-intent.ts` with `/opt/<productName>/<executableName>` when executable (else default relaunch). AppImage stays on electron-updater.
 - A downloaded package outlives a failed check or install. While
   `downloadedFile` is set, `recordError` keeps `phase: 'downloaded'`; dropping
   to `error` hides the sidebar banner and the About install button, which are
@@ -124,6 +95,12 @@ or bind replacements before release. After a failed quit, retry owners once befo
 the shell and relays and reopening a product window; unresolved owners use the localized
 quit/retry dialog. See the
 [decision](../../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md).
+
+## App-server runtime and local sockets
+
+- `AppServerRuntime` uses discriminated-union FSM types (`RuntimeState`, `ServerOwnershipState`, `HostSlotState`, `UpgradeStatus`, `RecoveryState`, and `AgentSubsystemState`) so active resources exist only in `ActiveRuntimeState`; keep `BUG-020` cookie coverage in `app-server-runtime.test.mjs`.
+- Only ordinary host session requests may reuse a [recent cookie verification](../../../../../.agents/notes/implemented/bug-fix/2026-12-29-desktop-roost-message-latency.md). Keep origin, cookie, generation and expiry checks. Forced refresh and CLI credentials bypass reuse.
+- Share Electron-free local socket primitives (`LocalTerminalChannel`, `LocalDataPlaneChannel`, `createBoundedJsonLineSplitter`, and Zod frame parsers) from `local-socket-channels.ts` across `app-server-bridge.ts`, `terminal-relay.ts`, and `loro-data-plane-relay.ts`. See [utility bridge](../../../../../.agents/docs/electron-app-server-utility-bridge.md).
 
 ## E2EE runtime
 

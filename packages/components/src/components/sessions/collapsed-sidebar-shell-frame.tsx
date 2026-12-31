@@ -5,10 +5,10 @@ import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
+import { useRailPageHeader } from '../workspace-frame';
 import { SidebarHistoryControls } from '@/components/sidebar-history-controls';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
-import { isNativeAppShell } from '@/lib/native-platform';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
   useMacTrafficLightRowPadStyle,
@@ -53,10 +53,10 @@ const styles = stylex.create({
 });
 
 function CollapsedSidebarShellHeader() {
+  const rail = useRailPageHeader();
   const isMobile = useIsMobile();
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
-  const isElectronFullscreen = useElectronFullscreen();
   const windowDragStyle = useWindowDragRegionStyle();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
@@ -64,11 +64,10 @@ function CollapsedSidebarShellHeader() {
     includeDesktopWeb: true,
   });
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
+  const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
 
   if (isMobile || !isLeftSidebarHidden) return null;
 
-  const hasMacOSTitlebarInset =
-    !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
   const dragExemptClassName = windowDragStyle ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
 
   return (
@@ -80,7 +79,8 @@ function CollapsedSidebarShellHeader() {
         windowDragStyle,
         windowsCaptionPadStyle,
         windowsCaptionRowPadStyle,
-        macTrafficLightRowPadStyle
+        macTrafficLightRowPadStyle,
+        rail?.header
       )}
     >
       <SidebarHistoryControls

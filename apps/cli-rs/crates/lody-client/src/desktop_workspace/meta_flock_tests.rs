@@ -1,123 +1,35 @@
 //! Tests for `desktop_workspace::meta` and `desktop_workspace::flock`.
 
-use super::test_support::TestAccess;
+use super::test_support::{
+    StubControlBackend, StubHostBridge, TestAccess, spawn_duplex_repo_server, test_server_profile,
+};
 use super::{
     DesktopChannel, DesktopEvent, DesktopEventSink, DesktopWindow, encode_bytes, flock, meta,
 };
 use crate::e2ee::PlaintextStubE2eeEngine;
-use crate::host_bridge::ClientHostBridge;
 use crate::port::{ClientStartConfig, LodyClientPort};
 use crate::rooms::{json_from_wire_value, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
-use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
-    ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
-};
-use lody_ports::{
-    MachineAccessCheck, MachineAccessDecision, PortError, PortErrorKind, PortResult,
-    StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
-};
+use lody_ports::{PortErrorKind, VirtualClock, WorkspaceId, WorkspaceSecurityMode};
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, EngineIdentity, FlockOp, FlockReadPage, FlockReadSelector,
     FlockRegisterClock, FlockRegisterEntry, FlockStateEntry, RemoteHealthState, RemoteStatus,
-    RepoError, RoomKey, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue, decode_json_body,
-    encode_length_prefixed,
+    RepoError, RoomKey, RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue,
 };
-use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 const OBS_1: &str = "11111111-1111-4111-8111-111111111111";
 const OBS_2: &str = "22222222-2222-4222-8222-222222222222";
 const OBS_3: &str = "33333333-3333-4333-8333-333333333333";
-
-// ---------------------------------------------------------------------------
-// Minimal runtime stubs
-// ---------------------------------------------------------------------------
-
-struct StubBackend {
-    profile: ServerProfile,
-}
-
-#[async_trait]
-impl AuthAndAccessPort for StubBackend {
-    async fn verify_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    async fn verify_delegated_machine_access(
-        &self,
-        _check: &MachineAccessCheck,
-    ) -> PortResult<MachineAccessDecision> {
-        Ok(MachineAccessDecision::Allowed)
-    }
-
-    async fn register_machine(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &lody_ports::MachineId,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-
-    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-        Ok(Some(UserId("u-test".to_owned())))
-    }
-}
-
-#[async_trait]
-impl StreamsTokenPort for StubBackend {
-    async fn mint_streams_sync_token(
-        &self,
-        _workspace_id: &WorkspaceId,
-    ) -> PortResult<StreamsSyncToken> {
-        Err(PortError::capability_unavailable("offline"))
-    }
-
-    async fn mint_streams_sync_token_with_host_auth(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _host_auth_token: &str,
-    ) -> PortResult<StreamsSyncToken> {
-        Err(PortError::capability_unavailable("offline"))
-    }
-}
-
-impl LodyControlBackend for StubBackend {
-    fn profile(&self) -> &ServerProfile {
-        &self.profile
-    }
-
-    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-        self
-    }
-
-    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-        self
-    }
-}
-
-struct StubBridge;
-
-#[async_trait]
-impl ClientHostBridge for StubBridge {
-    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
-        Ok(None)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // In-memory loro-repo protocol engine
@@ -176,8 +88,12 @@ struct EngineState {
     subscribe_counts: HashMap<RoomKey, usize>,
     unsubscribe_count: usize,
     force_precondition_fail: usize,
+    legacy_scan_failures: usize,
+    baseline_scan_failures: usize,
     sync_blocked_rooms: usize,
     remote_health: RemoteHealthState,
+    engine_info_calls: usize,
+    engine_info_err: Option<RepoError>,
     on_next_scan: Option<OnScanHook>,
     on_next_export: Option<OnScanHook>,
 }
@@ -197,8 +113,12 @@ impl EngineState {
             subscribe_counts: HashMap::new(),
             unsubscribe_count: 0,
             force_precondition_fail: 0,
+            legacy_scan_failures: 0,
+            baseline_scan_failures: 0,
             sync_blocked_rooms: 0,
             remote_health: RemoteHealthState::Current,
+            engine_info_calls: 0,
+            engine_info_err: None,
             on_next_scan: None,
             on_next_export: None,
         }
@@ -382,80 +302,23 @@ impl TestHarness {
         drop(std::fs::create_dir_all(&dir));
 
         let engine = Arc::new(Mutex::new(EngineState::new()));
-        let (push_tx, mut push_rx) = mpsc::unbounded_channel::<ServerMessage>();
-        let (client_io, server_io) = duplex(512 * 1024);
-
         let eng_srv = Arc::clone(&engine);
-        let server = tokio::spawn(async move {
-            let (mut reader, mut writer) = tokio::io::split(server_io);
-            let mut next_sub = 1_u64;
-            let mut len_buf = [0_u8; 4];
-            loop {
-                tokio::select! {
-                    biased;
-                    Some(msg) = push_rx.recv() => {
-                        if let Ok(frame) = encode_length_prefixed(&msg) {
-                            drop(writer.write_all(&frame).await);
-                        }
-                    }
-                    res = reader.read_exact(&mut len_buf) => {
-                        if res.is_err() {
-                            break;
-                        }
-                        let len = u32::from_be_bytes(len_buf) as usize;
-                        let mut body = vec![0_u8; len];
-                        if reader.read_exact(&mut body).await.is_err() {
-                            break;
-                        }
-                        let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
-                            continue;
-                        };
-                        let (reply, extras) = handle_request(&eng_srv, &mut next_sub, env);
-                        if let Ok(frame) = encode_length_prefixed(&reply) {
-                            drop(writer.write_all(&frame).await);
-                        }
-                        for extra in extras {
-                            if let Ok(frame) = encode_length_prefixed(&extra) {
-                                drop(writer.write_all(&frame).await);
-                            }
-                        }
-                    }
-                }
+        let mut next_sub = 1_u64;
+        let duplex_srv = spawn_duplex_repo_server(512 * 1024, move |env, out_tx| {
+            let (reply, extras) = handle_request(&eng_srv, &mut next_sub, env);
+            drop(out_tx.send(reply));
+            for extra in extras {
+                drop(out_tx.send(extra));
             }
         });
-
-        let repo_client = RepoClient::new(
-            Box::new(FramedStreamTransport::new(client_io)),
-            ClientOptions::default(),
-        );
-        let profile = ServerProfile {
-            server_id: ServerId::official_cloud(),
-            server_origin: "https://api.lody.ai".to_owned(),
-            discovery: WellKnownDiscoveryDoc {
-                schema_version: 1,
-                instance_id: "inst-desktop-ws-tests".to_owned(),
-                control_api_url: "https://api.lody.ai/api".to_owned(),
-                auth_issuer_url: "https://api.lody.ai".to_owned(),
-                site_origin: None,
-                auth_methods: Vec::new(),
-                streams_sync_url: None,
-                blob_service_url: None,
-                artifact_mirror_url: None,
-                preview_tunnel_url: None,
-                iroh_relays: None,
-                capabilities: BackendCapabilities::local_only(),
-            },
-            network: BackendNetworkPolicy::default(),
-        };
+        let profile = test_server_profile("inst-desktop-ws-tests", None);
         let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
         let ws = WorkspaceId(ws_id.to_owned());
 
         let runtime = Arc::new(LodyClientRuntime::new(
-            repo_client,
-            Arc::new(StubBackend {
-                profile: profile.clone(),
-            }),
-            Arc::new(StubBridge),
+            duplex_srv.repo_client,
+            Arc::new(StubControlBackend::new(profile.clone(), "u-test")),
+            Arc::new(StubHostBridge),
             e2ee,
             Arc::new(VirtualClock::new(
                 1_700_000_000_000 + STARTS.fetch_add(1, Ordering::Relaxed),
@@ -477,10 +340,10 @@ impl TestHarness {
 
         Self {
             engine,
-            push_tx,
+            push_tx: duplex_srv.push_tx,
             runtime,
             ws,
-            _server: server,
+            _server: duplex_srv.server_task,
         }
     }
 
@@ -521,7 +384,11 @@ fn handle_request(
     let mut extras = Vec::new();
     let data = match env.request {
         ClientRequest::EngineInfo => {
-            let st = eng.lock();
+            let mut st = eng.lock();
+            st.engine_info_calls += 1;
+            if let Some(err) = st.engine_info_err.take() {
+                return (ServerMessage::Err { req_id, error: err }, Vec::new());
+            }
             RpcResult::EngineInfo {
                 identity: EngineIdentity {
                     protocol_version: 1,
@@ -599,9 +466,27 @@ fn handle_request(
             RpcResult::ack(TxId(st.tx_id), TxId::ZERO)
         }
         ClientRequest::FlockScanPage {
-            namespace, room, ..
+            namespace,
+            room,
+            query,
+            ..
         } => {
             let mut st = eng.lock();
+            let failures = if query.prefix.is_none() {
+                &mut st.baseline_scan_failures
+            } else {
+                &mut st.legacy_scan_failures
+            };
+            if room == RoomKey::meta() && *failures > 0 {
+                *failures -= 1;
+                return (
+                    ServerMessage::Err {
+                        req_id,
+                        error: RepoError::Storage("temporary read failure".into()),
+                    },
+                    Vec::new(),
+                );
+            }
             let entries: Vec<FlockStateEntry> = st
                 .rooms
                 .get(&(namespace.clone(), room.clone()))
@@ -842,13 +727,22 @@ async fn meta_available_owns_today_pages_and_roost_supported() {
         json!(true)
     );
 
+    // Repeated calls across windows reuse the cached EngineIdentity (single EngineInfo RPC).
+    let (win2, _rx2) = h.window();
     h.engine.lock().capabilities = vec!["route_tail".to_owned()];
     assert_eq!(
-        win.execute("roostSupported", json!({ "workspaceId": "ws-meta-caps" }))
+        win2.execute("roostSupported", json!({ "workspaceId": "ws-meta-caps" }))
             .await
             .unwrap(),
-        json!(false)
+        json!(true)
     );
+    assert_eq!(
+        win2.execute("ownsTodayPages", json!({ "workspaceId": "ws-meta-caps" }))
+            .await
+            .unwrap(),
+        json!(true)
+    );
+    assert_eq!(h.engine.lock().engine_info_calls, 1);
 
     // Unattached workspace fails ownsTodayPages and roostSupported.
     let err = win
@@ -856,6 +750,151 @@ async fn meta_available_owns_today_pages_and_roost_supported() {
         .await
         .unwrap_err();
     assert_eq!(err.kind, PortErrorKind::Unavailable);
+
+    // Fresh runtime: errors (transient or Unsupported) are never cached.
+    let h2 = TestHarness::start("ws-meta-caps-retry").await;
+    let (win_r, _rx_r) = h2.window();
+    h2.engine.lock().capabilities = vec!["route_tail".to_owned()];
+    h2.engine.lock().engine_info_err = Some(RepoError::Storage("transient".to_owned()));
+    assert!(
+        win_r
+            .execute(
+                "ownsTodayPages",
+                json!({ "workspaceId": "ws-meta-caps-retry" })
+            )
+            .await
+            .is_err()
+    );
+    h2.engine.lock().engine_info_err = Some(RepoError::Unsupported("old engine".to_owned()));
+    assert_eq!(
+        win_r
+            .execute(
+                "roostSupported",
+                json!({ "workspaceId": "ws-meta-caps-retry" })
+            )
+            .await
+            .unwrap(),
+        json!(false)
+    );
+    h2.engine.lock().engine_info_err = Some(RepoError::Unsupported("old engine".to_owned()));
+    assert!(
+        win_r
+            .execute(
+                "ownsTodayPages",
+                json!({ "workspaceId": "ws-meta-caps-retry" })
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        win_r
+            .execute(
+                "roostSupported",
+                json!({ "workspaceId": "ws-meta-caps-retry" })
+            )
+            .await
+            .unwrap(),
+        json!(false)
+    );
+    assert_eq!(h2.engine.lock().engine_info_calls, 4);
+    // Subsequent call hits the now-cached successful EngineIdentity.
+    assert_eq!(
+        win_r
+            .execute(
+                "ownsTodayPages",
+                json!({ "workspaceId": "ws-meta-caps-retry" })
+            )
+            .await
+            .unwrap(),
+        json!(true)
+    );
+    assert_eq!(h2.engine.lock().engine_info_calls, 4);
+}
+
+#[tokio::test]
+async fn meta_zero_subscriber_delta_advances_revision_and_deletes_session_doc() {
+    let h = TestHarness::start("ws-meta-nosub").await;
+    let (win, _rx) = h.window();
+
+    // Open and immediately release so SharedWorkspaceMeta can be tested with 0 subscribers.
+    let obs_snap = win
+        .execute(
+            "open",
+            json!({ "workspaceId": "ws-meta-nosub", "observationId": OBS_1 }),
+        )
+        .await
+        .unwrap();
+    let rev0 = obs_snap["revision"].as_u64().unwrap();
+
+    // Commit a session doc while window is open.
+    win.execute(
+        "commit",
+        json!({
+            "workspaceId": "ws-meta-nosub",
+            "command": {
+                "kind": "upsert-doc",
+                "docId": "session-s-nosub",
+                "patch": { "title": "Hello" },
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Hold an Arc to SharedWorkspaceMeta across releasing the only subscriber.
+    let shared = meta::existing_shared_meta_for_test(&h.runtime, &h.ws).expect("shared meta");
+    win.execute("release", json!({ "observationId": OBS_1 }))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(meta::subscriber_count_for_test(&shared), 0);
+
+    // Apply a remote delete delta while there are 0 subscribers.
+    let rev_before = meta::revision_for_test(&shared);
+    let pushes = {
+        let mut st = h.engine.lock();
+        let (_, _, pushes) = st.apply_ops(
+            "ws-meta-nosub",
+            &RoomKey::meta(),
+            &[FlockOp::Put {
+                key: vec![
+                    wire_value_from_json(&json!("e")).unwrap(),
+                    wire_value_from_json(&json!("session-s-nosub")).unwrap(),
+                ],
+                value: wire_value_from_json(&json!(false)).unwrap(),
+            }],
+            UpdateOrigin::Remote,
+        );
+        pushes
+    };
+    for msg in pushes {
+        drop(h.push_tx.send(msg));
+    }
+
+    // Revision advances and projection reflects deletion even with zero subscribers.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        meta::wait_revision_gt_for_test(&shared, rev_before),
+    )
+    .await
+    .expect("timed out waiting for zero-sub delta");
+    assert!(rev_before >= rev0);
+
+    // Re-subscribing sees the updated deleted state from projection.
+    let snap2 = win
+        .execute(
+            "open",
+            json!({ "workspaceId": "ws-meta-nosub", "observationId": OBS_2 }),
+        )
+        .await
+        .unwrap();
+    let docs = snap2["docs"].as_array().unwrap();
+    let row = docs
+        .iter()
+        .find(|d| d["docId"] == "session-s-nosub")
+        .expect("session row present");
+    assert_eq!(row["deleted"], json!(true));
+    assert_eq!(meta::subscriber_count_for_test(&shared), 1);
 }
 
 #[tokio::test]
@@ -1006,6 +1045,82 @@ async fn meta_two_windows_share_projection_commit_delivers_and_release_stops_eve
         .execute("release", json!({ "observationId": OBS_2 }))
         .await
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn meta_resync_recovers_after_scan_errors_and_delivers_subsequent_edits() {
+    let h = TestHarness::start("ws-resync").await;
+    let (win, mut rx) = h.window();
+    win.execute(
+        "open",
+        json!({ "workspaceId": h.ws.0, "observationId": OBS_1 }),
+    )
+    .await
+    .unwrap();
+
+    // A missed remote write must appear in the replacement snapshot, even if
+    // the legacy scan fails both during resync and on the first retry.
+    {
+        let mut st = h.engine.lock();
+        let _ = st.apply_ops(
+            &h.ws.0,
+            &RoomKey::meta(),
+            &[
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("e")).unwrap(),
+                        wire_value_from_json(&json!("session-1")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!(true)).unwrap(),
+                },
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("m")).unwrap(),
+                        wire_value_from_json(&json!("session-1")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!({ "userId": "owner" })).unwrap(),
+                },
+            ],
+            UpdateOrigin::Remote,
+        );
+        st.legacy_scan_failures = 2;
+    }
+    h.push_gap(&RoomKey::meta());
+    let snapshot = recv_event(&mut rx).await;
+    assert_eq!(h.engine.lock().legacy_scan_failures, 0);
+    assert_eq!(
+        snapshot.payload["update"]["snapshot"]["docs"][0]["meta"]["userId"],
+        "owner"
+    );
+
+    let receipt = tokio::time::timeout(
+        Duration::from_secs(3),
+        meta::commit_for_test(
+            &h.runtime,
+            &h.ws,
+            json!({ "kind": "upsert-doc", "docId": "session-1", "patch": { "title": "Updated" } }),
+        ),
+    )
+    .await
+    .expect("commit visibility")
+    .unwrap();
+    assert_eq!(receipt["outcome"], "committed");
+    let edit = recv_event(&mut rx).await;
+    assert_eq!(
+        edit.payload["update"]["changes"]["docs"][0]["meta"],
+        json!({ "userId": "owner", "title": "Updated" })
+    );
+
+    // A storage failure in the client's own baseline scan ends the event stream.
+    // The same window must still receive a complete replacement snapshot.
+    h.engine.lock().baseline_scan_failures = 1;
+    h.push_gap(&RoomKey::meta());
+    let recovered = recv_event(&mut rx).await;
+    assert_eq!(h.engine.lock().baseline_scan_failures, 0);
+    assert_eq!(
+        recovered.payload["update"]["snapshot"]["docs"][0]["meta"],
+        json!({ "userId": "owner", "title": "Updated" })
+    );
 }
 
 #[tokio::test]
@@ -1613,4 +1728,189 @@ async fn the_machine_identity_acts_in_a_local_workspace_whoever_is_signed_in() {
         Some("local:me")
     );
     assert_ne!(account.as_deref(), Some("local:me"));
+}
+
+#[tokio::test]
+async fn meta_projects_legacy_whole_row_fields_under_per_field_overrides() {
+    let h = TestHarness::start("ws-meta-legacy").await;
+    let (win, mut rx) = h.window();
+
+    // Seed a legacy parent session whose creation fields (`machineId`, `userId`, `isArchived`,
+    // `title`) live in the 2-element `["m", docId]` whole-object entry, plus a 3-element
+    // `["m", docId, "title"]` override and a child session pointing to it via `openedBySessionId`.
+    {
+        let mut st = h.engine.lock();
+        let _ = st.apply_ops(
+            "ws-meta-legacy",
+            &RoomKey::meta(),
+            &[
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("e")).unwrap(),
+                        wire_value_from_json(&json!("session-parent")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!(true)).unwrap(),
+                },
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("m")).unwrap(),
+                        wire_value_from_json(&json!("session-parent")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!({
+                        "machineId": "machine-1",
+                        "userId": "user-1",
+                        "isArchived": false,
+                        "title": "Legacy Title",
+                        "project": { "kind": "github", "repoFullName": "org/repo" }
+                    }))
+                    .unwrap(),
+                },
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("m")).unwrap(),
+                        wire_value_from_json(&json!("session-parent")).unwrap(),
+                        wire_value_from_json(&json!("title")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!("Updated Title")).unwrap(),
+                },
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("e")).unwrap(),
+                        wire_value_from_json(&json!("session-child")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!(true)).unwrap(),
+                },
+                FlockOp::Put {
+                    key: vec![
+                        wire_value_from_json(&json!("m")).unwrap(),
+                        wire_value_from_json(&json!("session-child")).unwrap(),
+                        wire_value_from_json(&json!("openedBySessionId")).unwrap(),
+                    ],
+                    value: wire_value_from_json(&json!("parent")).unwrap(),
+                },
+            ],
+            UpdateOrigin::Remote,
+        );
+    }
+
+    let snap = win
+        .execute(
+            "open",
+            json!({ "workspaceId": "ws-meta-legacy", "observationId": OBS_1 }),
+        )
+        .await
+        .unwrap();
+    let docs = snap["docs"].as_array().expect("docs array");
+    let parent = docs
+        .iter()
+        .find(|d| d["docId"] == "session-parent")
+        .expect("legacy parent doc present");
+    assert_eq!(parent["deleted"], json!(false));
+    assert_eq!(parent["meta"]["machineId"], json!("machine-1"));
+    assert_eq!(parent["meta"]["userId"], json!("user-1"));
+    assert_eq!(parent["meta"]["isArchived"], json!(false));
+    assert_eq!(
+        parent["meta"]["title"],
+        json!("Updated Title"),
+        "3-element per-field entry must override legacy 2-element field"
+    );
+    assert_eq!(parent["meta"]["project"]["kind"], json!("github"));
+
+    // Now archive via a 3-element field write, then deliver a late-arriving legacy 2-element
+    // sync delta carrying stale `isArchived: false` plus a new legacy field `createdAt`.
+    let pushes = {
+        let mut st = h.engine.lock();
+        let (_, _, mut p1) = st.apply_ops(
+            "ws-meta-legacy",
+            &RoomKey::meta(),
+            &[FlockOp::Put {
+                key: vec![
+                    wire_value_from_json(&json!("m")).unwrap(),
+                    wire_value_from_json(&json!("session-parent")).unwrap(),
+                    wire_value_from_json(&json!("isArchived")).unwrap(),
+                ],
+                value: wire_value_from_json(&json!(true)).unwrap(),
+            }],
+            UpdateOrigin::Remote,
+        );
+        let (_, _, p2) = st.apply_ops(
+            "ws-meta-legacy",
+            &RoomKey::meta(),
+            &[FlockOp::Put {
+                key: vec![
+                    wire_value_from_json(&json!("m")).unwrap(),
+                    wire_value_from_json(&json!("session-parent")).unwrap(),
+                ],
+                value: wire_value_from_json(&json!({
+                    "machineId": "machine-1",
+                    "userId": "user-1",
+                    "isArchived": false,
+                    "createdAt": "2026-01-01T00:00:00Z"
+                }))
+                .unwrap(),
+            }],
+            UpdateOrigin::Remote,
+        );
+        p1.extend(p2);
+        p1
+    };
+    for msg in pushes {
+        drop(h.push_tx.send(msg));
+    }
+
+    let mut latest_parent = None;
+    for _ in 0..2 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("delta event")
+            .expect("event channel open");
+        assert_eq!(ev.channel, DesktopChannel::Update);
+        if let Some(docs) = ev.payload["update"]["changes"]["docs"].as_array()
+            && let Some(row) = docs.iter().find(|d| d["docId"] == "session-parent")
+        {
+            latest_parent = Some(row.clone());
+        }
+    }
+    let updated = latest_parent.expect("parent delta delivered");
+    assert_eq!(
+        updated["meta"]["isArchived"],
+        json!(true),
+        "late legacy 2-element delta must not clobber 3-element isArchived"
+    );
+    assert_eq!(
+        updated["meta"]["createdAt"],
+        json!("2026-01-01T00:00:00Z"),
+        "missing fields from legacy 2-element delta must still project"
+    );
+
+    // Deleting the legacy 2-element key clears legacy-only fields while preserving 3-element ones.
+    let del_pushes = {
+        let mut st = h.engine.lock();
+        let (_, _, p) = st.apply_ops(
+            "ws-meta-legacy",
+            &RoomKey::meta(),
+            &[FlockOp::Delete {
+                key: vec![
+                    wire_value_from_json(&json!("m")).unwrap(),
+                    wire_value_from_json(&json!("session-parent")).unwrap(),
+                ],
+            }],
+            UpdateOrigin::Remote,
+        );
+        p
+    };
+    for msg in del_pushes {
+        drop(h.push_tx.send(msg));
+    }
+    let del_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("delete delta event")
+        .expect("event channel open");
+    let after_del = del_ev.payload["update"]["changes"]["docs"]
+        .as_array()
+        .and_then(|docs| docs.iter().find(|d| d["docId"] == "session-parent"))
+        .expect("parent delete delta");
+    assert!(after_del["meta"].get("machineId").is_none());
+    assert_eq!(after_del["meta"]["title"], json!("Updated Title"));
+    assert_eq!(after_del["meta"]["isArchived"], json!(true));
 }

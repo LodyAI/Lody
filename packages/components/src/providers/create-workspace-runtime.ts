@@ -109,6 +109,7 @@ import { createStreamsCrdt } from '@lody/shared/streams-crdt-factory';
 import { recordStreamsHttpFallback } from '@lody/shared/streams-transport-diagnostics';
 import type { PlatformSyncMode } from '@lody/platform';
 import {
+  createBotTriggersOwnerProofSigner,
   createLoroStreamsJsonStreamClient,
   LoroStreamsLiveModePolicy,
   LoroStreamsMachineRpcClient,
@@ -162,6 +163,7 @@ import {
   type MachineAcpBinaryStatusResponse,
   type MachineAcpBinaryInstallResponse,
   type MachineAcpBinaryProgressMessage,
+  DuplicateMachineDetector,
   getServerNow,
   collectOnlineMachineIdsFromPresence,
   base64ToBytes,
@@ -255,6 +257,7 @@ import { createLocalLoroDataPlaneConnection } from './local-loro-data-plane-conn
 import { createWorkspaceMachineRpcFacade } from './workspace-machine-rpc-facade';
 import {
   createStreamsCodeCollabV3ReadAdapter,
+  issueStreamsRpcIdentity,
   type StreamsReadAccess,
 } from './streams-code-collab-v3-adapter';
 import { createE2eeCodeCollabV3Adapter } from './e2ee-code-collab-v3-adapter';
@@ -445,6 +448,8 @@ type RuntimeDeps = {
   onControlConnectionStateChange?: (state: LodyControlConnectionState) => void;
   onDocMetaPatch?: (roomId: string, patch: unknown) => void;
   onPresenceSnapshot?: (states: LodyPresenceStateMap) => void;
+  /** Machine IDs that two running daemons share in this workspace. */
+  onDuplicateMachineIds?: (machineIds: ReadonlySet<MachineId>) => void;
   /**
    * Health of the presence transport (RoomSyncState). Lets the UI distinguish
    * "machine offline" from "presence not flowing to this client".
@@ -1177,12 +1182,18 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let latestLocalOriginPresenceStates: LodyPresenceStateMap = {};
   let latestCloudPresenceStates: LodyPresenceStateMap = {};
   let latestPresenceStates: LodyPresenceStateMap = {};
+  const duplicateMachines = new DuplicateMachineDetector();
   const publishMergedPresence = (): void => {
     latestPresenceStates = mergePresenceSnapshots(
       latestLocalOriginPresenceStates,
       latestCloudPresenceStates
     );
     deps.onPresenceSnapshot?.(latestPresenceStates);
+  };
+  const acceptCloudPresence = (states: LodyPresenceStateMap): void => {
+    latestCloudPresenceStates = states;
+    deps.onDuplicateMachineIds?.(duplicateMachines.observe(states, getServerNow()));
+    publishMergedPresence();
   };
   const wsAuthPoolKey = loroStreamsWebSocketAuthPoolKey(workspaceId, deps.accountId);
   const ephemeralMode = streamsPlane.kind === 'app-server' ? 'app-server' : 'streams';
@@ -1228,10 +1239,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           createTransport: appServerPresenceAdapter.createTransport,
         }
       : {}),
-    onSnapshot: (states) => {
-      latestCloudPresenceStates = states;
-      publishMergedPresence();
-    },
+    onSnapshot: acceptCloudPresence,
     onWarning: (message, context) => {
       console.warn(message, context);
     },
@@ -1938,6 +1946,37 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       message
     );
   };
+
+  function clearStaleConfigRuntimeProgress(
+    machineId: MachineId,
+    agentType: string,
+    configId: AgentConfigId
+  ): void {
+    const key = getMachineAcpBinaryPendingKey(machineId, agentType);
+    const snapshot = machineAcpBinaryProgressSnapshots.get(key);
+    if (
+      !snapshot ||
+      snapshot.configId !== configId ||
+      (snapshot.status !== 'downloading' &&
+        snapshot.status !== 'verifying' &&
+        snapshot.status !== 'extracting' &&
+        snapshot.status !== 'publishing')
+    ) {
+      return;
+    }
+    machineAcpBinaryProgressSnapshots.delete(key);
+    const listeners = machineAcpBinaryProgressListeners.get(key);
+    if (!listeners) return;
+    for (const listener of Array.from(listeners)) {
+      listener({
+        type: 'machine/acp-binary-progress',
+        machineId,
+        agentType,
+        configId,
+        status: 'not-installed',
+      });
+    }
+  }
 
   function handleMachineAcpBinaryProgress(message: MachineAcpBinaryProgressMessage): void {
     // Model-option reading is progress of one refresh, not runtime install
@@ -2916,8 +2955,30 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     });
   }
 
+  const signBotTriggersOwnerProof =
+    cloudPlaneEnabled &&
+    deps.content.mode === 'plaintext' &&
+    import.meta.env.VITE_CONVEX_SITE_URL?.startsWith('https://') &&
+    globalThis.crypto?.subtle &&
+    typeof globalThis.crypto.randomUUID === 'function'
+      ? createBotTriggersOwnerProofSigner({
+          workspaceId,
+          signal: egressAbort.signal,
+          getLoginToken: () => authToken,
+          issueIdentity: (input, loginToken, signal) =>
+            issueStreamsRpcIdentity(
+              buildLoroStreamsTokenEndpoint(import.meta.env.VITE_CONVEX_SITE_URL),
+              loginToken,
+              input,
+              signal
+            ),
+          now: getServerNow,
+        })
+      : undefined;
+
   const {
     requestSessionAutomationControl,
+    requestSessionInteractions,
     requestSessionLiveStatus,
     requestSessionCancel,
     requestSessionSteer,
@@ -2978,12 +3039,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestMemoryProvider,
     requestMemoryRepo,
     requestMachineGitHostControl,
+    requestMachineBotTriggers,
     requestMachineAgentConfig,
     requestMachinePiExtensions,
     requestPlugin,
   } = createWorkspaceMachineRpcFacade({
     waitForContentAdmission,
     getSessionToken: () => authToken,
+    ...(signBotTriggersOwnerProof ? { signBotTriggersOwnerProof } : {}),
     desktopSessionControl:
       !protectedContent && syncMode !== 'local' && isElectronRenderer()
         ? getIpcServices()?.sessionControl.remote
@@ -3390,6 +3453,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     readonly consumers: Set<{
       readonly onProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
     }>;
+    readonly clearActiveConfigProgress: () => void;
   };
   const inFlightAcpCapabilitiesRefreshes = new Map<string, AcpCapabilitiesRefreshInFlightEntry>();
 
@@ -3560,17 +3624,39 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       const consumers = new Set<{
         readonly onProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
       }>();
+      let activeConfigProgressAgentType: string | undefined;
+      const clearActiveConfigProgress = () => {
+        if (activeConfigProgressAgentType !== undefined) {
+          const agentType = activeConfigProgressAgentType;
+          activeConfigProgressAgentType = undefined;
+          clearStaleConfigRuntimeProgress(message.machineId, agentType, message.configId);
+        }
+      };
       const createdEntry: AcpCapabilitiesRefreshInFlightEntry = {
         controller,
         consumers,
+        clearActiveConfigProgress,
         promise: executeMachineAcpCapabilitiesRefresh(message, {
           signal: controller.signal,
           onProgress: (progress) => {
+            if (progress.configId === message.configId) {
+              if (
+                progress.status === 'downloading' ||
+                progress.status === 'verifying' ||
+                progress.status === 'extracting' ||
+                progress.status === 'publishing'
+              ) {
+                activeConfigProgressAgentType = progress.agentType;
+              } else if (progress.status !== 'reading-model-options') {
+                activeConfigProgressAgentType = undefined;
+              }
+            }
             for (const consumer of consumers) {
               consumer.onProgress?.(progress);
             }
           },
         }).finally(() => {
+          clearActiveConfigProgress();
           if (inFlightAcpCapabilitiesRefreshes.get(dedupeKey) === createdEntry) {
             inFlightAcpCapabilitiesRefreshes.delete(dedupeKey);
           }
@@ -3589,6 +3675,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         if (inFlightAcpCapabilitiesRefreshes.get(dedupeKey) === activeEntry) {
           inFlightAcpCapabilitiesRefreshes.delete(dedupeKey);
         }
+        activeEntry.clearActiveConfigProgress();
         activeEntry.controller.abort();
       }
     };
@@ -5163,8 +5250,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           machineMonitorTransport.stop(),
           promptSuggestions.stop(),
         ]);
-        latestCloudPresenceStates = {};
-        publishMergedPresence();
+        acceptCloudPresence({});
         if (transportAttached) {
           await removeCloudTransport();
         }
@@ -7361,6 +7447,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
   const isEagerSyncSessionVisible = (sessionId: SessionId): boolean =>
     eagerSyncVisibleSessionIds?.has(sessionId) ?? false;
+  const requestSessionPrefetch = (sessionId: SessionId) => {
+    if (disposePromise) return;
+    backgroundSyncCoordinator?.requestPrefetch(sessionId);
+  };
 
   const beginBackgroundSyncCoordinator = () => {
     if (backgroundSyncCoordinator || backgroundSyncCoordinatorStartPromise || disposePromise) {
@@ -8144,6 +8234,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       }),
     setLocalMachineId,
     setEagerSyncVisibleSessionIds,
+    requestSessionPrefetch,
     setAuthToken,
     subscribePromptSuggestion: (machineId, sessionId, listener) =>
       promptSuggestions.subscribeSession(machineId, sessionId, listener),
@@ -8190,7 +8281,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     withScheduleStore: async <T>(
       id: string,
       fn: (store: ScheduleDocStore) => Promise<T> | T,
-      options?: { create?: boolean }
+      options?: { create?: boolean; deletion?: boolean }
     ): Promise<T> => {
       // A provisional ordinary Repo is for local input/read access, not for
       // accepting a scheduled body into a namespace that E2EE may retire.
@@ -8226,6 +8317,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     subscribeMachineAcpBinaryProgress,
     getMachineAcpBinaryProgress,
     requestSessionAutomationControl,
+    requestSessionInteractions,
     requestSessionLiveStatus,
     requestSessionCancel,
     requestSessionSteer,
@@ -8286,6 +8378,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestMemoryProvider,
     requestMemoryRepo,
     requestMachineGitHostControl,
+    requestMachineBotTriggers,
     requestMachineAgentConfig,
     requestMachinePiExtensions,
     requestMachineListForkConflicts,

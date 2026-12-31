@@ -1,5 +1,25 @@
-import { readMessageAuthor, type SessionId, type SessionTurnInputConfig } from '@lody/shared';
+import {
+  hasBotBubbleBody,
+  isRecord,
+  readMessageAuthor,
+  type SessionId,
+  type SessionTurnInputConfig,
+} from '@lody/shared';
 import type { TurnResultAudience } from '@lody/shared/notifications';
+import type { SessionTurnRead } from '@lody/shared/session-data';
+
+/** A card, attachment or notice can be visible in Bot chat without any preview text. */
+export function isQuietBotWatchdogReply(reply: SessionTurnRead): boolean {
+  if (reply.state !== 'ready') return false;
+  const { role, finished, items } = reply.turn;
+  if (role !== 'assistant' || !finished || !items?.length) return false;
+  return !items.some(
+    (item) =>
+      isRecord(item) &&
+      (item.type === 'system_notice' ||
+        (item.type === 'bot_message' && (item.card || hasBotBubbleBody(item))))
+  );
+}
 
 export function isStandaloneCreateInputConfig(inputConfig: unknown): boolean {
   return (

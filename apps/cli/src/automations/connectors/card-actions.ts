@@ -13,8 +13,9 @@ import {
   type ExternalConversationMessage,
   type SessionId,
   type SessionMeta,
+  type VerifiedWorkspaceBot,
 } from '@lody/shared';
-import { readWorkspaceBotByIdFromRepo } from '@/bot/bot-catalog';
+import { readWorkspaceBotByIdFromRepo, resolveBotHostStatus } from '@/bot/bot-catalog';
 import { enqueueBotSessionTurn } from '@/bot/bot-turn-enqueue';
 import { formatErrorMessage } from '@/utils/format-error';
 import {
@@ -234,15 +235,24 @@ async function dispatchClaimedCardAction(args: {
   let enqueued = false;
   try {
     const botId = (connRow.bot_id as BotId | null) ?? (ctxRow.bot_id as BotId | null) ?? null;
-    const botDoc = botId
-      ? await readWorkspaceBotByIdFromRepo(ctx.manager.repo, ctx.workspaceId, botId)
-      : null;
-    if (botDoc?.isArchived) {
-      await abortAction('当前 Bot 已归档，无法执行该操作。');
+    const hostStatus = await resolveBotHostStatus(
+      ctx.manager.repo,
+      ctx.workspaceId,
+      ctx.machineId,
+      botId
+    );
+    if (hostStatus.kind !== 'hosted') {
+      if (hostStatus.kind === 'moved') {
+        ctx.onBotMoved?.(connectionId);
+        await abortAction();
+      } else {
+        await abortAction(hostStatus.transient ? undefined : '当前 Bot 已归档，无法执行该操作。');
+      }
       return;
     }
+    const resolvedVerifiedBot: VerifiedWorkspaceBot | null = hostStatus.bot;
     const primarySessionId =
-      botDoc?.activeSessionId ??
+      resolvedVerifiedBot?.activeSessionId ??
       (ctxRow.primary_session_id as SessionId) ??
       (connRow.bot_session_id as SessionId);
     const primary = await resolveActivePrimaryBotSession(ctx.manager, primarySessionId);
@@ -307,12 +317,14 @@ async function dispatchClaimedCardAction(args: {
       ctxRow.work_item_id || `ch_${connectionId.slice(0, 16)}_${contextSessionId.slice(0, 8)}`;
     const effectiveBotId =
       botId ?? (await resolveBotIdForSession(ctx.manager, ctx.workspaceId, primarySessionId));
-    const effectiveBot =
-      botDoc ??
+    const verifiedBot =
+      resolvedVerifiedBot ??
       (effectiveBotId
-        ? await readWorkspaceBotByIdFromRepo(ctx.manager.repo, ctx.workspaceId, effectiveBotId)
+        ? verifyWorkspaceBot(
+            await readWorkspaceBotByIdFromRepo(ctx.manager.repo, ctx.workspaceId, effectiveBotId),
+            ctx.workspaceId
+          )
         : null);
-    const verifiedBot = verifyWorkspaceBot(effectiveBot, ctx.workspaceId);
     const botMemory = verifiedBot && !verifiedBot.isArchived ? verifiedBot.memory : undefined;
     const providerLabel = pluginDisplayName(ctx.registry, ctxRow.plugin_id);
 

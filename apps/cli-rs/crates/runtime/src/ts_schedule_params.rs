@@ -1,4 +1,5 @@
 use crate::DaemonRuntime;
+use crate::acp_helpers::is_fast_mode_config_id;
 use crate::app_service::git_hosts::protocol::normalize_repo_path_segments;
 use crate::app_service::git_hosts::types::normalize_git_host_base_url;
 use lody_app::{UserId, WorkspaceId};
@@ -428,10 +429,6 @@ pub(crate) fn resolve_schedule_mcp_server_ids(
         .collect()
 }
 
-fn is_fast_mode_config_id(id: &str) -> bool {
-    matches!(id, "fast" | "fast-mode")
-}
-
 fn is_thought_level_config_option(id: &str, category: &str) -> bool {
     category == "thought_level"
         || matches!(
@@ -477,7 +474,6 @@ fn declared_speed_tiers<'a>(capability: &'a Value, model_id: &str) -> Option<Vec
         },
     )
 }
-
 fn select_option_contains_value(opt: &Value, expected: &Value) -> bool {
     let Some(options) = opt.get("options").and_then(Value::as_array) else {
         return true;

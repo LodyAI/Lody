@@ -258,15 +258,7 @@ impl ShutdownCoordinator {
         }
     }
 
-    /// Signals full server shutdown (`Stopped`), preserving compatibility for direct callers.
-    pub fn trigger_shutdown(&self, params: ServerShutdownParams) {
-        {
-            *self.params_slot.lock() = Some(params);
-        }
-        self.advance_to_stopped();
-    }
-
-    /// Returns the captured `server/shutdown` parameters once shutdown has been triggered.
+    /// Waits until `Stopped` has been reached and returns the captured shutdown parameters.
     pub fn shutdown_params(&self) -> Option<ServerShutdownParams> {
         self.params_slot.lock().clone()
     }
@@ -392,6 +384,8 @@ pub struct ConnectionSession {
     control_sem: Arc<Semaphore>,
     host_preempted: Option<CancellationToken>,
     ready_ctx: Option<Arc<ReadySessionContext>>,
+    disconnected: bool,
+    torn_down: bool,
 }
 
 impl ConnectionSession {
@@ -428,6 +422,8 @@ impl ConnectionSession {
             control_sem: Arc::new(Semaphore::new(control_limit)),
             host_preempted: None,
             ready_ctx: None,
+            disconnected: false,
+            torn_down: false,
         }
     }
 
@@ -452,6 +448,10 @@ impl ConnectionSession {
     /// Cleans up per-connection subscriptions, cancels any remaining connection-scoped tasks,
     /// and releases any active `DesktopHost` slot.
     pub fn teardown(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
         self.business_cancel.cancel();
         if let Some(scope) = self.conn_scope.as_ref() {
             scope.cancel();
@@ -469,6 +469,10 @@ impl ConnectionSession {
 
     /// Saves unacknowledged replay state on abrupt transport drop (when not explicitly closed).
     pub fn on_disconnect(&mut self) {
+        if self.disconnected {
+            return;
+        }
+        self.disconnected = true;
         let now_ms = self.server.ports.clock.now_epoch_ms().as_i64();
         let duration_ms =
             u64::try_from(now_ms.saturating_sub(self.connected_at_ms).max(0)).unwrap_or(0);
@@ -513,6 +517,7 @@ impl ConnectionSession {
             );
         }
 
+        self.pending_replay.clear();
         self.teardown();
         if retain_replay
             && let (Some(role), Some(instance_id)) = (role, self.client_instance_id.as_ref())
@@ -562,20 +567,6 @@ impl ConnectionSession {
         }
     }
 
-    /// Processes one reassembled 18-byte hybrid wire message inline (direct test/caller helper).
-    pub async fn handle_wire_message(
-        &mut self,
-        msg: ReassembledWireMessage,
-    ) -> ConnectionDirective {
-        match self.prepare_wire_message(msg) {
-            DispatchOutcome::Done(directive) => directive,
-            DispatchOutcome::AsyncWork(work) => {
-                (*work).execute().await;
-                ConnectionDirective::Continue
-            }
-        }
-    }
-
     /// Processes one inbound JSON-RPC 2.0 text frame inline (direct test/caller helper).
     pub async fn handle_text(&mut self, raw: &str) -> ConnectionDirective {
         match self.prepare_text(raw) {
@@ -588,6 +579,9 @@ impl ConnectionSession {
     }
 
     fn spawn_bounded_work(&self, work: PendingRequestWork) {
+        if self.torn_down || self.disconnected {
+            return;
+        }
         let (sem, limit) = match work.lane() {
             DispatchLane::Business => (
                 &self.business_sem,
@@ -760,6 +754,12 @@ impl ConnectionSession {
                 if !self.handshake.is_ready() {
                     return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
                 }
+                self.send_response(JsonRpcResponse::err(
+                    RequestId::Number(0),
+                    error_codes::INVALID_REQUEST,
+                    "Invalid Request",
+                    None,
+                ));
                 return DispatchOutcome::Done(ConnectionDirective::Continue);
             };
             return self.prepare_request(req);
@@ -1024,29 +1024,27 @@ impl ConnectionSession {
                         PortErrorKind::Conflict,
                         "DesktopHost role does not support connection resume",
                     );
-                    self.record_port_error(
+                    return self.reject_port_error_p0(
                         Some(peer.role),
                         &req_id_str,
                         METHOD_INITIALIZE,
                         None,
                         req_start_ms,
+                        req.id,
                         &err,
                     );
-                    self.send_port_err_p0(req.id, &err);
-                    return DispatchOutcome::Done(ConnectionDirective::Continue);
                 }
                 if !self.supports_binary {
                     let err = PortError::capability_unavailable("raw-pipe-replay");
-                    self.record_port_error(
+                    return self.reject_port_error_p0(
                         Some(peer.role),
                         &req_id_str,
                         METHOD_INITIALIZE,
                         None,
                         req_start_ms,
+                        req.id,
                         &err,
                     );
-                    self.send_port_err_p0(req.id, &err);
-                    return DispatchOutcome::Done(ConnectionDirective::Continue);
                 }
                 let mut retained = match self.server.replays.take_for_resume(
                     resume_id,
@@ -1056,32 +1054,30 @@ impl ConnectionSession {
                 ) {
                     Ok(slot) => slot,
                     Err(err) => {
-                        self.record_port_error(
+                        return self.reject_port_error_p0(
                             Some(peer.role),
                             &req_id_str,
                             METHOD_INITIALIZE,
                             None,
                             req_start_ms,
+                            req.id,
                             &err,
                         );
-                        self.send_port_err_p0(req.id, &err);
-                        return DispatchOutcome::Done(ConnectionDirective::Continue);
                     }
                 };
                 let ack = init_params.last_ack_id.unwrap_or(0);
                 let messages = match retained.replay.drain_since(ack) {
                     Ok(m) => m,
                     Err(err) => {
-                        self.record_port_error(
+                        return self.reject_port_error_p0(
                             Some(peer.role),
                             &req_id_str,
                             METHOD_INITIALIZE,
                             None,
                             req_start_ms,
+                            req.id,
                             &err,
                         );
-                        self.send_port_err_p0(req.id, &err);
-                        return DispatchOutcome::Done(ConnectionDirective::Continue);
                     }
                 };
                 let frame_count: usize = messages.iter().map(|m| m.frames.len()).sum();
@@ -1135,9 +1131,6 @@ impl ConnectionSession {
                     self.doctor_readonly = is_doctor_readonly;
                     self.runner_scope = peer.runner_scope;
                     self.pending_replay = pending_replay;
-                    if peer.role == ClientRole::DesktopHost && !is_doctor_readonly {
-                        self.desktop_epoch = Some(epoch);
-                    }
                     let duration_ms = elapsed_ms(
                         req_start_ms,
                         self.server.ports.clock.now_epoch_ms().as_i64(),
@@ -1159,18 +1152,15 @@ impl ConnectionSession {
                     }
                     DispatchOutcome::Done(ConnectionDirective::Continue)
                 }
-                Err(err) => {
-                    self.record_port_error(
-                        Some(peer.role),
-                        &req_id_str,
-                        METHOD_INITIALIZE,
-                        None,
-                        req_start_ms,
-                        &err,
-                    );
-                    self.send_port_err_p0(req.id, &err);
-                    DispatchOutcome::Done(ConnectionDirective::Continue)
-                }
+                Err(err) => self.reject_port_error_p0(
+                    Some(peer.role),
+                    &req_id_str,
+                    METHOD_INITIALIZE,
+                    None,
+                    req_start_ms,
+                    req.id,
+                    &err,
+                ),
             }
         } else {
             let Ok(role) = self.handshake.require_ready() else {
@@ -1313,6 +1303,22 @@ impl ConnectionSession {
                 req_start_ms,
             }))
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reject_port_error_p0(
+        &self,
+        role: Option<ClientRole>,
+        req_id: &str,
+        method: &str,
+        workspace_id: Option<&str>,
+        start_ms: i64,
+        id: RequestId,
+        err: &PortError,
+    ) -> DispatchOutcome {
+        self.record_port_error(role, req_id, method, workspace_id, start_ms, err);
+        self.send_port_err_p0(id, err);
+        DispatchOutcome::Done(ConnectionDirective::Continue)
     }
 
     fn record_port_error(

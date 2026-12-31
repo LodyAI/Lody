@@ -105,7 +105,9 @@ export function resolveConnectedMemoryAgents(
   reported: readonly MemoryAgent[]
 ): MemoryConnectedAgent[] {
   const matched = buildMemoryAgentRows(configs, reported)
-    .filter((row): row is MemoryAgentRow & { everme: MemoryAgent } => Boolean(row.everme?.connected))
+    .filter((row): row is MemoryAgentRow & { everme: MemoryAgent } =>
+      Boolean(row.everme?.connected)
+    )
     .map((row) => ({
       agentType: row.agentType,
       cliType: row.cliType,

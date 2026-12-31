@@ -74,7 +74,9 @@ loginctl enable-linger "$USER"
 </Tab>
 </Tabs>
 
-The installer verifies checksums, installs `lody` into `~/.local/bin`, pairs the machine, starts the daemon (`lody daemon start`), and registers auto-start on login. See [CLI Reference](/docs/cli) for `npm`/`npx` installs and daemon flags.
+The installer verifies checksums, installs `lody` into `~/.local/bin`, pairs the machine, starts the daemon (`lody daemon start`), and registers auto-start on login. See [CLI Reference](/docs/cli/) for `npm`/`npx` installs and daemon flags.
+
+Running Claude Code or Codex on a headless Linux box and steering them from iOS or Android? See [Remote control Claude Code and Codex from your phone](/blog/guides/remote-control-claude-code-codex-from-phone/) for a comparison with `/rc`, Tailscale + `tmux`, and Happy.
 
 </Step>
 </Steps>
@@ -95,7 +97,7 @@ See [Team & Permissions](/docs/team) for workspace roles and visibility rules.
 Open **Settings → Machines** to inspect and operate every machine connected to the workspace:
 
 - **Search and filter:** Filter the fleet by machine name, owner, or operating system (`Search name, owner, or OS…`) to quickly find a server in larger teams.
-- **Batch updates:** Click **Update all my machines** to roll out the latest release for each machine's configured channel in one step. Every managed daemon verifies startup and rolls back automatically if the new version fails to come up.
+- **Batch updates:** Click **Update all my machines** to roll out the latest release for each machine's configured channel in one step. Every managed daemon verifies startup and rolls back automatically if the new version fails to come up. Intel Macs stay on the version they have: new releases require Apple silicon.
 - **Live resource usage:** Inspect CPU, memory, and resident agent sessions from the machine view — see [Device Resource Monitoring](/docs/device-resource-monitoring).
 
 ### Per-machine controls

@@ -2,8 +2,7 @@ import { BOT_AVATAR_URL_MAX_CHARS } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import { Spinner } from '@lody/ui/spinner';
-import { Laptop, SquarePen } from 'lucide-react';
+import { Laptop } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
@@ -151,6 +150,8 @@ export function LodyBotMascot({ size = 84 }: { size?: number }) {
 
 const topBarStyles = stylex.create({
   bar: {
+    containerName: 'bot-header',
+    containerType: 'inline-size',
     position: 'relative',
     zIndex: 20,
     boxSizing: 'border-box',
@@ -160,10 +161,7 @@ const topBarStyles = stylex.create({
     gap: space[3],
     width: '100%',
     minWidth: 0,
-    paddingInline: space[3],
-    borderBottomWidth: 1,
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.separator,
+    paddingInline: space[4],
     backgroundColor: colors.background,
     flexShrink: 0,
   },
@@ -189,8 +187,9 @@ const topBarStyles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: 7,
+    height: 28,
     minWidth: 0,
-    paddingBlock: 3,
+    paddingBlock: 0,
     paddingInline: 6,
     marginInlineStart: -6,
     borderWidth: 0,
@@ -226,6 +225,8 @@ const topBarStyles = stylex.create({
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
+  sidebarAvatarRail: { width: 36, height: 36 },
+  sidebarAvatarLarge: { width: 28, height: 28 },
   sidebarAvatarIdle: {
     filter: {
       default: 'grayscale(0.6) saturate(0.75)',
@@ -243,27 +244,26 @@ const topBarStyles = stylex.create({
   name: {
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
-    fontWeight: 600,
+    fontWeight: 500,
     color: colors.label,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
-  machinePill: {
+  metadata: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: 5,
-    height: 22,
+    height: 24,
     maxWidth: 180,
-    paddingInline: 8,
-    borderRadius: radius.full,
-    backgroundColor: colors.wellBackground,
+
     color: colors.secondaryLabel,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     minWidth: 0,
     flexShrink: 1,
   },
+  machine: { display: { default: 'inline-flex', '@container bot-header (width < 380px)': 'none' } },
   machineLabel: {
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -275,34 +275,6 @@ const topBarStyles = stylex.create({
     gap: space[1.5],
     flexShrink: 0,
   },
-  newChatButton: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 5,
-    height: 26,
-    paddingInline: 9,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    borderRadius: radius.full,
-    backgroundColor: {
-      default: 'transparent',
-      ':hover': colors.hoverFill,
-    },
-    color: {
-      default: colors.secondaryLabel,
-      ':hover': colors.label,
-    },
-    fontFamily: 'inherit',
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    fontWeight: 500,
-    whiteSpace: 'nowrap',
-    cursor: { default: 'pointer', ':disabled': 'default' },
-    opacity: { default: 1, ':disabled': 0.6 },
-    transitionProperty: 'background-color, color, border-color',
-    transitionDuration: '150ms',
-  },
 });
 
 /**
@@ -313,22 +285,26 @@ const topBarStyles = stylex.create({
 export function BotSidebarAvatar({
   avatarUrl,
   active,
+  size = 16,
 }: {
   avatarUrl?: string | null;
   active: boolean;
+  size?: 16 | 28 | 36;
 }) {
   const src = avatarUrl?.trim() || coordinatorIdleAvatarUrl;
   return (
     <img
       src={src}
       alt=""
-      width={16}
-      height={16}
+      width={size}
+      height={size}
       draggable={false}
       data-bot-sidebar-avatar=""
       {...stylex.props(
         topBarStyles.sidebarAvatar,
-        active ? topBarStyles.sidebarAvatarActive : topBarStyles.sidebarAvatarIdle
+        size === 36 && topBarStyles.sidebarAvatarRail,
+        size === 28 && topBarStyles.sidebarAvatarLarge,
+        active || size === 36 ? topBarStyles.sidebarAvatarActive : topBarStyles.sidebarAvatarIdle
       )}
     />
   );
@@ -347,10 +323,6 @@ export function BotSessionTopBar({
   machineName,
   onIdentityClick,
   identityTitle,
-  onNewConversation,
-  newConversationLabel,
-  newConversationTitle,
-  creatingNewConversation = false,
   leftSlot,
   rightSlot,
   xstyle,
@@ -361,10 +333,6 @@ export function BotSessionTopBar({
   machineName?: string | null;
   onIdentityClick?: () => void;
   identityTitle?: string;
-  onNewConversation?: () => void;
-  newConversationLabel?: string;
-  newConversationTitle?: string;
-  creatingNewConversation?: boolean;
   leftSlot?: ReactNode;
   rightSlot?: ReactNode;
   xstyle?: stylex.StyleXStyles;
@@ -423,7 +391,7 @@ export function BotSessionTopBar({
         )}
         {ownerLabel ? (
           <span
-            {...stylex.props(topBarStyles.machinePill)}
+            {...stylex.props(topBarStyles.metadata)}
             title={ownerLabel}
             data-bot-topbar-owner=""
           >
@@ -431,32 +399,14 @@ export function BotSessionTopBar({
           </span>
         ) : null}
         {machineName ? (
-          <span {...stylex.props(topBarStyles.machinePill)} title={machineName}>
+          <span {...stylex.props(topBarStyles.metadata, topBarStyles.machine)} title={machineName}>
             <Laptop size={11} aria-hidden="true" />
             <span {...stylex.props(topBarStyles.machineLabel)}>{machineName}</span>
           </span>
         ) : null}
       </div>
-      {onNewConversation || rightSlot ? (
+      {rightSlot ? (
         <div className={cn(stylex.props(topBarStyles.right).className, WINDOW_DRAG_EXEMPT_CLASS)}>
-          {onNewConversation ? (
-            <button
-              type="button"
-              disabled={creatingNewConversation}
-              onClick={onNewConversation}
-              title={newConversationTitle ?? newConversationLabel}
-              aria-label={newConversationTitle ?? newConversationLabel ?? 'New conversation'}
-              data-bot-topbar-new-chat=""
-              {...stylex.props(topBarStyles.newChatButton)}
-            >
-              {creatingNewConversation ? (
-                <Spinner size="small" />
-              ) : (
-                <SquarePen size={12.5} aria-hidden="true" />
-              )}
-              {newConversationLabel ? <span>{newConversationLabel}</span> : null}
-            </button>
-          ) : null}
           {rightSlot}
         </div>
       ) : null}

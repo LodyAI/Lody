@@ -138,6 +138,8 @@ export interface InviteMemberDialogProps {
   hasAdminPermission?: boolean;
   /** `undefined` while loading; `null` when seat billing state is unavailable. */
   seatPreview?: SeatInvitePreview | null;
+  onRefreshSeatPreview?: () => void;
+  refreshingSeatPreview?: boolean;
   /** An invitation that failed, to correct and send again. */
   initial?: InviteDraft | null;
   /** Sends in the background; the caller closes the dialog. */
@@ -159,6 +161,8 @@ export function InviteMemberDialog({
   billingUiAvailable = true,
   hasAdminPermission = false,
   seatPreview,
+  onRefreshSeatPreview,
+  refreshingSeatPreview = false,
   initial = null,
   onInvite,
   onOpenBilling,
@@ -198,6 +202,14 @@ export function InviteMemberDialog({
     event.preventDefault();
     submit();
   };
+
+  const openBilling =
+    billingUiAvailable && onOpenBilling
+      ? () => {
+          onOpenChange(false);
+          onOpenBilling();
+        }
+      : undefined;
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -295,7 +307,9 @@ export function InviteMemberDialog({
 
             <SeatCostNotice
               preview={seatPreview}
-              onOpenBilling={billingUiAvailable ? onOpenBilling : undefined}
+              onOpenBilling={openBilling}
+              onRefresh={onRefreshSeatPreview}
+              refreshing={refreshingSeatPreview}
             />
           </div>
         )}
@@ -306,15 +320,8 @@ export function InviteMemberDialog({
           </Button>
           {memberLimitReached ? (
             hasAdminPermission &&
-            billingUiAvailable &&
-            onOpenBilling && (
-              <Button
-                size="small"
-                onClick={() => {
-                  onOpenChange(false);
-                  onOpenBilling();
-                }}
-              >
+            openBilling && (
+              <Button size="small" onClick={openBilling}>
                 <CreditCard {...stylex.props(styles.icon)} />
                 {t('workspace.invite.upgradeButton')}
               </Button>
@@ -338,10 +345,14 @@ export function InviteMemberDialog({
 export function SeatCostNotice({
   preview,
   onOpenBilling,
+  onRefresh,
+  refreshing = false,
   mode = 'invite',
 }: {
   preview?: SeatInvitePreview | null;
   onOpenBilling?: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
   mode?: 'invite' | 'approve';
 }) {
   const { t, i18n } = useTranslation();
@@ -354,12 +365,37 @@ export function SeatCostNotice({
   const formatDate = (value: number) =>
     new Intl.DateTimeFormat(locale, { dateStyle: 'medium' }).format(value);
 
-  if (preview === null)
+  const renderUnavailable = () => {
+    if (refreshing) {
+      return (
+        <div {...stylex.props(surface.formBlock, styles.note, styles.loading)}>
+          <Spinner size="small" />
+          {t('workspace.invite.seat.loading')}
+        </div>
+      );
+    }
+    if (!onRefresh) {
+      return (
+        <p role="status" {...stylex.props(surface.formBlock, styles.note)}>
+          {t('workspace.invite.seat.unavailable')}
+        </p>
+      );
+    }
     return (
-      <p role="status" {...stylex.props(surface.formBlock, styles.note)}>
-        {t('workspace.invite.seat.unavailable')}
-      </p>
+      <div {...stylex.props(surface.formBlock)}>
+        <p role="status" {...stylex.props(styles.note)}>
+          {t('workspace.invite.seat.unavailable')}
+        </p>
+        <div {...stylex.props(styles.billingAction)}>
+          <Button variant="secondary" size="small" onClick={onRefresh}>
+            {t('common.refresh')}
+          </Button>
+        </div>
+      </div>
     );
+  };
+
+  if (preview === null) return renderUnavailable();
 
   if (preview === undefined) {
     return (
@@ -389,12 +425,7 @@ export function SeatCostNotice({
       currency: preview.currency ?? 'usd',
       currencyDisplay: 'narrowSymbol',
     }).format(amount / 100);
-  if (preview.proratedAmount === null)
-    return (
-      <p role="status" {...stylex.props(surface.formBlock, styles.note)}>
-        {t('workspace.invite.seat.unavailable')}
-      </p>
-    );
+  if (preview.proratedAmount === null) return renderUnavailable();
   const yearly = preview.interval === 'year';
   const promoExpired = preview.promoEndsAt != null && getServerNow() >= preview.promoEndsAt;
   const effectiveProratedAmount =

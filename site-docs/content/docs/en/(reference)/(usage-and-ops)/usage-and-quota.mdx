@@ -1,6 +1,6 @@
 ---
 title: Context, Token Usage & Quotas
-description: Monitor in-session context windows and inline /compact progress, inspect token usage and estimated costs, and track subscription rate-limit quotas across providers.
+description: "Monitor in-session context windows and inline /compact progress, inspect token usage and estimated costs, and track provider subscription quotas."
 ---
 
 # Context, Token Usage & Quotas
@@ -24,6 +24,7 @@ Open **Settings → Usage & billing → AI Usage** to inspect token consumption 
 
 - Switch between **24 hours**, **7 days**, **30 days**, and **All history**.
 - Explore the **interactive calendar heatmap**, generate a **shareable usage card**, and break down consumption **by model** and **by member** (click any legend item to isolate that series).
+- On iOS, add the **Token usage** Home Screen widget ([Mobile Access](/docs/mobile/)) to check spend at a glance. During December and January, [Since you came](/docs/since-you-came/) also includes a **Token usage** page showing your daily token drops, personal total, estimated cost, and heaviest day.
 
 <UsagePreview locale="en" />
 
@@ -38,11 +39,16 @@ Tokens from models with no known price still count toward your total token numbe
 
 Lody displays remaining subscription quota windows (such as 5-hour and 7-day windows) and reset countdowns dynamically for any provider that advertises rate-limit telemetry—including **Claude Code**, **Codex**, **Antigravity**, **Grok**, **Kimi Code**, **Dimcode**, and compatible custom ACP adapters.
 
-You can check subscription quotas in three places:
+You can check subscription quotas in four places:
 
 1. **Settings → Machines**: see per-machine quota bars for your own and shared team machines.
 2. **Settings → AI Providers**: inspect provider-level quota windows and click **Refresh** to fetch a fresh snapshot on demand.
 3. **In-session usage popover**: click the composer's dual-ring indicator without leaving your conversation.
+4. **Home Now board & iOS widgets**: track active quota windows on the Home Now board or add the **Agent limits** iOS Home Screen widget ([Mobile Access](/docs/mobile/)).
+
+For eligible Codex subscriptions, Lody also displays third-party **Codex reset forecasts** (`codex-resets.com`) in **Settings → AI Providers**, the **in-session usage popover**, and the **Home Now** board alongside—and independent from—authoritative upstream quota windows and reset times.
+
+If a 5-hour window runs out mid-task, you can wait for automatic recovery or [switch to Codex or Antigravity in the same chat](/blog/guides/switch-claude-code-codex-antigravity/).
 
 <QuotaPreview locale="en" />
 

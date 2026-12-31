@@ -55,6 +55,11 @@ function Probe() {
           })
         }
       />
+      <button
+        type="button"
+        data-testid="add-provider"
+        onClick={() => openSettings('agents', { action: { kind: 'add-provider', tab: 'agents' } })}
+      />
       <button type="button" data-testid="plain" onClick={() => openSettings('agents')} />
       <button
         type="button"
@@ -162,6 +167,15 @@ describe('useOpenSettings', () => {
       action: { kind: 'settings', tab: 'mcp', serverId: 'server-1' },
     });
     expect(typeof store.get(settingsActionIntentAtom)?.id).toBe('number');
+  });
+
+  it('does not reopen a pending provider form on a later ordinary settings visit', async () => {
+    const store = await renderProbe();
+    await click('add-provider');
+    expect(store.get(settingsActiveTabAtom)).toBe('agents');
+    expect(store.get(settingsActionIntentAtom)?.action.kind).toBe('add-provider');
+    await click('plain');
+    expect(store.get(settingsActionIntentAtom)).toBeNull();
   });
 
   it('defaults the machine context from the action machine', async () => {

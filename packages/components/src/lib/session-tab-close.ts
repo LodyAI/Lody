@@ -57,8 +57,7 @@ export function reinsertSidePanelTabOnRollback(
 ): string[] {
   if (currentOrder.includes(tabId)) return [...currentOrder];
   const next = [...currentOrder];
-  const insertAt =
-    originalIndex >= 0 ? Math.min(originalIndex, next.length) : next.length;
+  const insertAt = originalIndex >= 0 ? Math.min(originalIndex, next.length) : next.length;
   next.splice(insertAt, 0, tabId);
   return next;
 }

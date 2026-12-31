@@ -82,42 +82,75 @@ pub(super) fn clean_device_label(raw: &str) -> Option<String> {
     (!final_trimmed.is_empty()).then(|| final_trimmed.to_string())
 }
 
+const DEVICE_NOTES_PULL_COOLDOWN_MS: u64 = 30_000;
+
 async fn load_device_notes(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &WorkspaceId,
     mode: &WorkspaceSecurityMode,
+    caller: &'static str,
 ) -> BTreeMap<String, DecryptedDeviceNote> {
     if !matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
         return BTreeMap::new();
     }
+    let start_ms = engine.clock.now_epoch_ms().as_i64();
+    let now_u64 = u64::try_from(start_ms.max(0)).unwrap_or(0);
     // Unlock and ledger verification precede registration of the new process's
     // grant. Never pull device notes with a stale persisted remote at startup.
     let online = engine.has_content_remote(workspace_id);
+    let should_pull = if !online {
+        false
+    } else if caller == "write_note" {
+        engine
+            .device_notes_last_pull_ms
+            .write()
+            .insert(workspace_id.clone(), now_u64);
+        true
+    } else {
+        let mut last_pulls = engine.device_notes_last_pull_ms.write();
+        let due = last_pulls
+            .get(workspace_id)
+            .is_none_or(|&prev| now_u64.saturating_sub(prev) >= DEVICE_NOTES_PULL_COOLDOWN_MS);
+        if due {
+            last_pulls.insert(workspace_id.clone(), now_u64);
+        }
+        due
+    };
     let Ok(ns) = open_guarded_namespace(
         &engine.repo_client,
         workspace_id,
         mode,
-        online.then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
+        should_pull.then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
     ) else {
         return BTreeMap::new();
     };
     let flock = ns.flock(device_notes_flock_id(workspace_id));
-    let read_mode = if online {
+    let read_mode = if should_pull {
         ReadMode::PullOnce
     } else {
         ReadMode::LocalOnly
     };
+    let read_mode_label = if should_pull {
+        "pull_once"
+    } else {
+        "local_only"
+    };
+    let mut fallback_local_only = false;
     let rows = match flock.scan(FlockScanQuery::default(), read_mode).await {
         Ok(rows) => rows,
-        Err(_) if online => match flock
-            .scan(FlockScanQuery::default(), ReadMode::LocalOnly)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(_) => return BTreeMap::new(),
-        },
+        Err(_) if should_pull => {
+            fallback_local_only = true;
+            match flock
+                .scan(FlockScanQuery::default(), ReadMode::LocalOnly)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(_) => return BTreeMap::new(),
+            }
+        }
         Err(_) => return BTreeMap::new(),
     };
+    let raw_rows = rows.len();
 
     let mut notes: BTreeMap<String, DecryptedDeviceNote> = BTreeMap::new();
     for entry in rows {
@@ -164,6 +197,26 @@ async fn load_device_notes(
             cur.label_by = Some("device");
         }
     }
+    let duration_ms = u64::try_from(
+        engine
+            .clock
+            .now_epoch_ms()
+            .as_i64()
+            .saturating_sub(start_ms)
+            .max(0),
+    )
+    .unwrap_or(0);
+    lody_telemetry::tracing::debug!(
+        workspace_id = %workspace_id.0,
+        caller,
+        online,
+        read_mode = read_mode_label,
+        fallback_local_only,
+        raw_rows,
+        parsed_notes = notes.len(),
+        duration_ms,
+        "e2ee device notes loaded"
+    );
     notes
 }
 
@@ -702,7 +755,7 @@ async fn sample_runtime_and_project(
     };
 
     let notes = if !receiving_held && initialized {
-        load_device_notes(engine, workspace_id, &mode).await
+        load_device_notes(engine, workspace_id, &mode, "project_state").await
     } else {
         BTreeMap::new()
     };
@@ -1117,7 +1170,7 @@ impl LoroE2eeRuntimeEngine {
         if matches!(verified_enc, VerifiedNamespaceEncryption::Encrypted { .. }) {
             drop(self.seal_outbound_bytes(workspace_id, &[]).await?);
         }
-        let existing = load_device_notes(self, workspace_id, &mode).await;
+        let existing = load_device_notes(self, workspace_id, &mode, "write_note").await;
 
         let op: FlockOp = match by {
             "approver" => {

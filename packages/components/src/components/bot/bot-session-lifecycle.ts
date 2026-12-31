@@ -1,14 +1,23 @@
 import {
+  buildBotSessionAgentFields,
+  DEFAULT_MEMORY_INDEX_CONTENT,
+  LODY_MEMORY_PROVIDER_ID,
+  MEMORY_INDEX_FILE,
   createSessionBotMarker,
   getServerNow,
   getSessionRoomId,
+  type AgentConfigId,
   type AgentConfigMeta,
   type BotId,
+  type LocalMemoryRepoDoc,
   type MachineId,
+  type MemoryBinding,
+  type ScheduleRegistryRow,
   type SessionId,
   type SessionMeta,
   type SessionToCreate,
   type WorkspaceBot,
+  type WorkspaceId,
 } from '@lody/shared';
 import { useNavigate } from '@tanstack/react-router';
 import { useAtomValue, useStore } from 'jotai';
@@ -17,7 +26,9 @@ import { useTranslation } from 'react-i18next';
 import { v4 as uuid } from 'uuid';
 import { getAllAgentConfigAtom } from '@/atoms';
 import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
-import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
+import { createBotMemoryRepo, useMemoryRepoActions } from '@/hooks/use-memory-catalog';
 import { useSchedules } from '@/hooks/use-schedules';
 import { useSessionActions, type SessionActions } from '@/hooks/use-session-actions';
 import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
@@ -53,12 +64,7 @@ export function buildBotSessionCreateParams({
   return {
     userId,
     machineId,
-    agentConfigId: agentConfig?.id ?? fallbackAgentConfigId,
-    cliType: agentConfig?.cliType ?? 'builtin',
-    agentType: agentConfig?.agentType ?? 'sorbet',
-    ...(agentConfig?.customAcp ? { customAcp: agentConfig.customAcp } : {}),
-    ...(agentConfig?.runtimeOverrides ? { runtimeOverrides: agentConfig.runtimeOverrides } : {}),
-    ...(agentConfig?.env ? { env: agentConfig.env } : {}),
+    ...buildBotSessionAgentFields(agentConfig, fallbackAgentConfigId),
     title,
     bot: createSessionBotMarker({ botId, ...(contextKey ? { contextKey } : {}) }),
   };
@@ -94,9 +100,7 @@ export async function syncBotAvatarMutation(args: {
 }): Promise<string | undefined> {
   const normalizedNext = args.nextAvatarUrl?.trim() || null;
   const normalizedCurrent = args.currentAvatarUrl?.trim() || null;
-  if (normalizedNext === normalizedCurrent) {
-    return args.currentAvatarRev;
-  }
+  if (normalizedNext === normalizedCurrent) return args.currentAvatarRev;
   if (!normalizedNext) {
     await deleteWorkspaceBotAvatar(args.runtime, args.botId);
     return undefined;
@@ -126,21 +130,157 @@ export async function saveBotProfileAndTitle({
   return next;
 }
 
+async function retargetBotSchedules(args: {
+  readonly runtime: WorkspaceRuntime;
+  readonly scheduleRows: readonly ScheduleRegistryRow[];
+  readonly userId: string;
+  readonly previousSessionId: SessionId;
+  readonly nextSessionId: SessionId;
+  readonly nextMachineId?: MachineId;
+  readonly nextAgentConfigId?: string;
+  readonly nextMemoryBinding?: MemoryBinding;
+  readonly clearLocalProject?: boolean;
+  readonly activityPrefix: 'bot-reset' | 'bot-switch';
+}): Promise<void> {
+  const attached = args.scheduleRows.filter(
+    (row) =>
+      row.ownerId === args.userId &&
+      !row.scheduledMessage &&
+      row.destination.kind === 'existing_session' &&
+      row.destination.sessionId === args.previousSessionId
+  );
+  if (attached.length === 0) return;
+  try {
+    const repo = await openScheduleRepository(args.runtime);
+    const now = getServerNow();
+    for (const row of attached) {
+      await args.runtime
+        .withScheduleStore(row.scheduleId, async () => {
+          const doc = await repo.owned(row.scheduleId, args.userId);
+          const def = doc.definition;
+          const keepProject =
+            Boolean(def.project) && (!args.clearLocalProject || def.project?.kind !== 'local');
+          await repo.save({
+            scheduleId: row.scheduleId,
+            actorId: args.userId,
+            now,
+            activationId: uuid(),
+            activityId: `${args.activityPrefix}-${row.scheduleId}`,
+            draft: {
+              title: def.title,
+              prompt: doc.prompt,
+              trigger: def.trigger,
+              machineId: args.nextMachineId ?? def.machineId,
+              agent: {
+                ...def.agent,
+                ...(args.nextAgentConfigId ? { agentConfigId: args.nextAgentConfigId } : {}),
+                ...(args.nextMemoryBinding !== undefined ? { memory: args.nextMemoryBinding } : {}),
+              },
+              ...(keepProject && def.project ? { project: def.project } : {}),
+              ...(def.mcpServerIds !== undefined ? { mcpServerIds: def.mcpServerIds } : {}),
+              destination: { kind: 'existing_session', sessionId: args.nextSessionId },
+              misfirePolicy: def.misfirePolicy,
+              overlapPolicy: def.overlapPolicy,
+              retryPolicy: def.retryPolicy,
+            },
+          });
+        })
+        .catch(() => {});
+    }
+  } catch {
+    // Best-effort retargeting; never block Bot conversation reset or machine switch.
+  }
+}
+
 /**
- * Creates a fresh underlying conversation for an existing `WorkspaceBot`, updates
- * `bot.activeSessionId` in Workspace Flock (keeping the Bot's identity, persona,
- * and permanent `/bots/$botId` URL intact), and archives the previous shell.
+ * Shared transition hook for Bot conversation reset and Bot machine switching:
+ * `createBotSession -> markSessionRead(max(prev, now)) -> upsertBot -> retargetBotSchedules -> archiveSession`.
  */
-export function useResetBotConversation() {
-  const { t } = useTranslation();
-  const navigate = useNavigate();
+function useCommitBotSessionTransition() {
   const store = useStore();
   const userId = useWorkspaceLocalAccountId();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const schedules = useSchedules();
   const { createSession, archiveSession, markSessionRead } = useSessionActions();
   const { upsert: upsertBot } = useWorkspaceBotActions();
+
+  return useCallback(
+    async (params: {
+      readonly bot: WorkspaceBot;
+      readonly nextMachineId: MachineId;
+      readonly agentConfig?: AgentConfigMeta | null;
+      readonly fallbackAgentConfigId?: AgentConfigId;
+      readonly nextMemoryBinding?: MemoryBinding;
+      readonly clearLocalProject?: boolean;
+      readonly activityPrefix: 'bot-reset' | 'bot-switch';
+    }): Promise<WorkspaceBot> => {
+      if (!userId) throw new Error('Workspace account is unavailable.');
+      const previousSessionId = params.bot.activeSessionId;
+      const prevSession = store.get(sessionMetaCacheAtom)[getSessionRoomId(previousSessionId)] as
+        | SessionMeta
+        | undefined;
+      const prevLastReadAt =
+        typeof prevSession?.lastReadAt === 'number' && Number.isFinite(prevSession.lastReadAt)
+          ? prevSession.lastReadAt
+          : 0;
+
+      const created = await createBotSession(createSession, {
+        userId,
+        machineId: params.nextMachineId,
+        botId: params.bot.id,
+        title: params.bot.name,
+        agentConfig: params.agentConfig,
+        fallbackAgentConfigId: params.fallbackAgentConfigId,
+      });
+
+      await markSessionRead(created.sessionId, Math.max(prevLastReadAt, getServerNow())).catch(
+        () => {}
+      );
+
+      const nextAgentConfigId = params.agentConfig?.id ?? params.fallbackAgentConfigId;
+      const { agentConfigId: _dropped, ...baseBot } = params.bot;
+      const nextBot: WorkspaceBot = {
+        ...baseBot,
+        machineId: params.nextMachineId,
+        activeSessionId: created.sessionId,
+        ...(nextAgentConfigId ? { agentConfigId: nextAgentConfigId } : {}),
+        ...(params.nextMemoryBinding !== undefined ? { memory: params.nextMemoryBinding } : {}),
+        updatedAt: Date.now(),
+        revision: params.bot.revision + 1,
+      };
+      await upsertBot(nextBot);
+
+      if (runtime) {
+        void retargetBotSchedules({
+          runtime,
+          scheduleRows: schedules.rows,
+          userId,
+          previousSessionId,
+          nextSessionId: created.sessionId,
+          nextMachineId: params.nextMachineId,
+          ...(nextAgentConfigId ? { nextAgentConfigId } : {}),
+          ...(params.nextMemoryBinding !== undefined
+            ? { nextMemoryBinding: params.nextMemoryBinding }
+            : {}),
+          clearLocalProject: params.clearLocalProject,
+          activityPrefix: params.activityPrefix,
+        });
+      }
+
+      void archiveSession(previousSessionId, { includeOpenedSessions: false }).catch(() => {});
+      return nextBot;
+    },
+    [archiveSession, createSession, markSessionRead, runtime, schedules.rows, store, upsertBot, userId]
+  );
+}
+
+/** Creates a fresh underlying conversation for an existing `WorkspaceBot` and archives the previous shell. */
+export function useResetBotConversation() {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const userId = useWorkspaceLocalAccountId();
+  const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
+  const commitTransition = useCommitBotSessionTransition();
   const [creating, setCreating] = useState(false);
 
   const resetBotConversation = useCallback(
@@ -151,103 +291,17 @@ export function useResetBotConversation() {
       if (creating || !userId) return null;
       setCreating(true);
       try {
-        const previousSessionId = bot.activeSessionId;
-        const previousSession = store.get(sessionMetaCacheAtom)[
-          getSessionRoomId(previousSessionId)
-        ] as SessionMeta | undefined;
-        const previousLastReadAt =
-          typeof previousSession?.lastReadAt === 'number' &&
-          Number.isFinite(previousSession.lastReadAt)
-            ? previousSession.lastReadAt
-            : 0;
-        const { agentConfig: matchedConfig, fallbackAgentConfigId } = resolveBotAgentConfig(
-          allExecutorConfigs,
-          { machineId: bot.machineId, agentConfigId: bot.agentConfigId }
-        );
-        const created = await createBotSession(createSession, {
-          userId,
+        const { agentConfig, fallbackAgentConfigId } = resolveBotAgentConfig(allExecutorConfigs, {
           machineId: bot.machineId,
-          botId: bot.id,
-          title: bot.name,
-          agentConfig: matchedConfig,
-          fallbackAgentConfigId,
+          agentConfigId: bot.agentConfigId,
         });
-
-        // Seed `lastReadAt` before switching `activeSessionId` so historical settled
-        // cross-member Bot collaboration messages do not resurface as unread on the
-        // brand-new empty session.
-        await markSessionRead(
-          created.sessionId,
-          Math.max(previousLastReadAt, getServerNow())
-        ).catch(() => {});
-
-        const nextAgentConfigId = matchedConfig?.id ?? fallbackAgentConfigId;
-        const nextBot: WorkspaceBot = {
-          ...bot,
-          activeSessionId: created.sessionId,
-          ...(nextAgentConfigId ? { agentConfigId: nextAgentConfigId } : {}),
-          updatedAt: Date.now(),
-          revision: bot.revision + 1,
-        };
-        if (!nextAgentConfigId) {
-          delete (nextBot as { agentConfigId?: WorkspaceBot['agentConfigId'] }).agentConfigId;
-        }
-        await upsertBot(nextBot);
-
-        // Retarget any standing Schedules owned by this user that pointed at the
-        // Bot's previous conversation so scheduled triggers follow the new session.
-        if (runtime) {
-          const attachedSchedules = schedules.rows.filter(
-            (row) =>
-              row.ownerId === userId &&
-              !row.scheduledMessage &&
-              row.destination.kind === 'existing_session' &&
-              row.destination.sessionId === previousSessionId
-          );
-          if (attachedSchedules.length > 0) {
-            void (async () => {
-              try {
-                const repo = await openScheduleRepository(runtime);
-                const now = getServerNow();
-                for (const row of attachedSchedules) {
-                  await runtime
-                    .withScheduleStore(row.scheduleId, async () => {
-                      const doc = await repo.owned(row.scheduleId, userId);
-                      const def = doc.definition;
-                      await repo.save({
-                        scheduleId: row.scheduleId,
-                        actorId: userId,
-                        now,
-                        activationId: uuid(),
-                        activityId: `bot-reset-${row.scheduleId}`,
-                        draft: {
-                          title: def.title,
-                          prompt: doc.prompt,
-                          trigger: def.trigger,
-                          machineId: def.machineId,
-                          agent: def.agent,
-                          ...(def.project ? { project: def.project } : {}),
-                          ...(def.mcpServerIds !== undefined
-                            ? { mcpServerIds: def.mcpServerIds }
-                            : {}),
-                          destination: { kind: 'existing_session', sessionId: created.sessionId },
-                          misfirePolicy: def.misfirePolicy,
-                          overlapPolicy: def.overlapPolicy,
-                          retryPolicy: def.retryPolicy,
-                        },
-                      });
-                    })
-                    .catch(() => {});
-                }
-              } catch {
-                // Best-effort retargeting; never block Bot conversation reset.
-              }
-            })();
-          }
-        }
-
-        void archiveSession(previousSessionId, { includeOpenedSessions: false }).catch(() => {});
-
+        const nextBot = await commitTransition({
+          bot,
+          nextMachineId: bot.machineId,
+          agentConfig,
+          fallbackAgentConfigId,
+          activityPrefix: 'bot-reset',
+        });
         if (options?.onCreated) {
           options.onCreated(bot.id);
         } else if (options?.workspaceSlug) {
@@ -256,7 +310,7 @@ export function useResetBotConversation() {
             params: { workspaceName: options.workspaceSlug, botId: bot.id },
           });
         }
-        return created.sessionId;
+        return nextBot.activeSessionId;
       } catch (error) {
         toast.error(
           error instanceof Error
@@ -268,21 +322,135 @@ export function useResetBotConversation() {
         setCreating(false);
       }
     },
-    [
-      allExecutorConfigs,
-      archiveSession,
-      createSession,
-      creating,
-      markSessionRead,
-      navigate,
-      runtime,
-      schedules.rows,
-      store,
-      t,
-      upsertBot,
-      userId,
-    ]
+    [allExecutorConfigs, commitTransition, creating, navigate, t, userId]
   );
 
   return { resetBotConversation, creating };
+}
+
+export type BotMachineSwitchMemoryPlan =
+  | { readonly kind: 'keep' }
+  | { readonly kind: 'upgrade_to_cloud'; readonly sourceRepo: LocalMemoryRepoDoc }
+  | { readonly kind: 'copy_local'; readonly sourceRepo: LocalMemoryRepoDoc }
+  | { readonly kind: 'create_fresh'; readonly storageKind: 'local' | 'cloud' };
+
+export interface SwitchBotMachineInput {
+  readonly bot: WorkspaceBot;
+  /** Non-null Lody Agent on the target host; target machine is derived from `machineId`. */
+  readonly targetAgentConfig: AgentConfigMeta;
+  readonly memoryPlan: BotMachineSwitchMemoryPlan;
+}
+
+const LOCAL_MEMORY_READ_CONCURRENCY = 4;
+
+/** Switches an existing `WorkspaceBot` onto a new host machine while preserving its identity and URL. */
+export function useSwitchBotMachine() {
+  const userId = useWorkspaceLocalAccountId();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const memoryActions = useMemoryRepoActions();
+  const commitTransition = useCommitBotSessionTransition();
+  const [switching, setSwitching] = useState(false);
+
+  const switchBotMachine = useCallback(
+    async ({ bot, targetAgentConfig, memoryPlan }: SwitchBotMachineInput): Promise<WorkspaceBot> => {
+      if (switching) throw new Error('A machine switch is already in progress.');
+      if (!userId || !runtime || !workspaceId || runtime.workspaceId !== workspaceId) {
+        throw new Error('Workspace runtime is unavailable.');
+      }
+      const targetMachineId = targetAgentConfig.machineId;
+      if (targetMachineId === bot.machineId) return bot;
+
+      setSwitching(true);
+      try {
+        const visibility = bot.kind === 'specialist' ? bot.visibility : 'private';
+        let nextMemoryBinding: MemoryBinding | undefined = bot.memory;
+
+        if (memoryPlan.kind === 'upgrade_to_cloud') {
+          const migrated = await memoryActions.migrateStorage(
+            memoryPlan.sourceRepo.storage.machineId,
+            { memoryId: memoryPlan.sourceRepo.id, targetKind: 'cloud' }
+          );
+          if (!migrated.ok) {
+            throw new Error(migrated.error || 'Could not move memory repository to Cloud.');
+          }
+        } else if (memoryPlan.kind === 'copy_local') {
+          const sourceMachineId = memoryPlan.sourceRepo.storage.machineId;
+          const listed = await memoryActions.listFiles(sourceMachineId, {
+            memoryId: memoryPlan.sourceRepo.id,
+          });
+          if (!listed.ok) {
+            throw new Error(listed.error || 'Could not list files in source memory repository.');
+          }
+          const paths = (listed.entries ?? [])
+            .filter((entry) => entry.kind === 'file')
+            .map((entry) => entry.path);
+          const files: Record<string, string> = {};
+          let cursor = 0;
+          await Promise.all(
+            Array.from(
+              { length: Math.min(LOCAL_MEMORY_READ_CONCURRENCY, Math.max(1, paths.length)) },
+              async () => {
+                while (cursor < paths.length) {
+                  const relPath = paths[cursor++]!;
+                  const res = await memoryActions.readFile(sourceMachineId, {
+                    memoryId: memoryPlan.sourceRepo.id,
+                    path: relPath,
+                  });
+                  if (!res.ok) throw new Error(res.error || `Could not read ${relPath}.`);
+                  if (!res.file) throw new Error(`Could not read ${relPath}.`);
+                  files[relPath] = res.file.content;
+                }
+              }
+            )
+          );
+          if (files[MEMORY_INDEX_FILE] === undefined) {
+            files[MEMORY_INDEX_FILE] = DEFAULT_MEMORY_INDEX_CONTENT;
+          }
+          const created = await memoryActions.createRepo(targetMachineId, {
+            name: memoryPlan.sourceRepo.name,
+            ...(memoryPlan.sourceRepo.description
+              ? { description: memoryPlan.sourceRepo.description }
+              : {}),
+            visibility,
+            storageKind: 'local',
+            initialFiles: files,
+          });
+          if (!created.ok) {
+            throw new Error(created.error || 'Could not copy local memory to the target machine.');
+          }
+          if (!created.repo) {
+            throw new Error('Could not copy local memory to the target machine.');
+          }
+          nextMemoryBinding = { providerId: LODY_MEMORY_PROVIDER_ID, memoryId: created.repo.id };
+        } else if (memoryPlan.kind === 'create_fresh') {
+          const createdMemory = await createBotMemoryRepo({
+            runtime,
+            workspaceId: workspaceId as WorkspaceId,
+            machineId: targetMachineId,
+            name: bot.name,
+            ...(bot.description ? { description: bot.description } : {}),
+            visibility,
+            storageKind: memoryPlan.storageKind,
+          });
+          nextMemoryBinding = createdMemory.binding;
+        }
+
+        return await commitTransition({
+          bot,
+          nextMachineId: targetMachineId,
+          agentConfig: targetAgentConfig,
+          fallbackAgentConfigId: targetAgentConfig.id,
+          nextMemoryBinding,
+          clearLocalProject: true,
+          activityPrefix: 'bot-switch',
+        });
+      } finally {
+        setSwitching(false);
+      }
+    },
+    [commitTransition, memoryActions, runtime, switching, userId, workspaceId]
+  );
+
+  return { switchBotMachine, switching };
 }

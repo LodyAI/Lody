@@ -131,6 +131,7 @@ import {
   pinnedFirstRootRank,
   resolveSidebarRowOpenerRootId,
   resolveSidebarRowParentId,
+  sidebarRowHasUnreadMessages,
   type OpenedBySessionTreeNode,
 } from '@/lib/session-opened-by-tree';
 import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
@@ -1143,9 +1144,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                           isMobile={isMobile}
                           onMarkSectionRead={isMobile ? undefined : onMarkSectionRead}
                           getUnreadIds={() =>
-                            bucket.items
-                              .filter((item) => item.hasUnreadMessages)
-                              .map((item) => item.id)
+                            bucket.items.filter(sidebarRowHasUnreadMessages).map((item) => item.id)
                           }
                           settledItems={
                             bucket.key === 'settled'
@@ -1742,7 +1741,9 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
 
   const readOnly = item.sharing?.access === 'read';
   const canArchive = !readOnly && typeof onArchive === 'function';
-  const canMarkUnread = typeof onMarkUnread === 'function' && !item.hasUnreadMessages;
+  const currentParentId = resolveSidebarRowParentId(item);
+  const canMarkUnread =
+    !currentParentId && typeof onMarkUnread === 'function' && !item.hasUnreadMessages;
   const canRename = !readOnly && typeof onRename === 'function';
   const canSetParent = !readOnly && typeof onSetParentConversation === 'function';
   const canTogglePin = !item.followsParent && typeof onTogglePin === 'function';
@@ -1794,7 +1795,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
     Boolean(pinSectionMenu) &&
     (!readOnly || (item.snoozedUntil == null && item.settledAt == null));
   const openerSessionId = normalizeSessionRowId(item.openedBySessionId);
-  const currentParentId = resolveSidebarRowParentId(item);
+
   const openerRootSessionId = resolveSidebarRowOpenerRootId(item);
   const canGoToOpener = Boolean(openerSessionId && typeof onSelect === 'function');
   const openedByOpener = openedByTree?.kind === 'opener' ? openedByTree : null;
@@ -1902,6 +1903,11 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
         stylex.props(
           stylex.defaultMarker(),
           updatedStyles.row,
+          !isNestedChild &&
+            !isMobile &&
+            (showMetaLine
+              ? updatedStyles.rowContentVisibilityTall
+              : updatedStyles.rowContentVisibilitySnug),
           onSelect ? updatedStyles.clickable : updatedStyles.staticRow,
           sidebarSurface.row,
           showMetaLine ? sidebarSurface.tall : sidebarSurface.snug,
@@ -2017,7 +2023,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
             needsAttention={item.deliveryStalled}
             isWorking={item.isWorking}
             hasFailedTurn={item.hasFailedTurn}
-            hasUnreadMessages={item.hasUnreadMessages}
+            hasUnreadMessages={!currentParentId && item.hasUnreadMessages}
             foldedChildrenActivity={foldedChildrenActivity}
             prStatus={showPr ? prStatus : null}
             fadeClassName={stylex.props(updatedStyles.rowFade).className}
@@ -2512,6 +2518,14 @@ function UpdatedItemRowMenuItems({
 }
 
 const updatedStyles = stylex.create({
+  rowContentVisibilitySnug: {
+    contentVisibility: 'auto',
+    containIntrinsicBlockSize: 'auto 28px',
+  },
+  rowContentVisibilityTall: {
+    contentVisibility: 'auto',
+    containIntrinsicBlockSize: 'auto 46px',
+  },
   swipeRoot: { borderRadius: 'var(--radius-md)' },
   swipeContent: { backgroundColor: 'hsl(var(--sidebar) / 1)' },
   skeletonSpacing: { marginBottom: { default: themeSpace[4], ':last-child': 0 } },

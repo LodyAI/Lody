@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildChatStreamItems } from '../src/components/ai-gui/build-chat-stream-items';
 import {
+  SCROLL_TO_LATEST_HIDE_THRESHOLD_PX,
   SCROLL_TO_LATEST_THRESHOLD_PX,
   SessionChatStreamView,
   shouldShowScrollToLatestFab,
@@ -405,7 +406,7 @@ describe('live agent status', () => {
   it('omits the working ring on the scroll-to-latest button while waiting on permission', async () => {
     await render(
       liveTurn([{ type: 'text', text: 'May I run this?' }]),
-      { label: 'Waiting for permission', tone: 'warning', shimmer: false },
+      { label: 'Waiting for permission', tone: 'warning' },
       { scrollAway: true }
     );
     const button = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
@@ -784,7 +785,39 @@ describe('live agent status', () => {
     expect(document.body.textContent).not.toContain('No configuration recorded');
   });
 
-  it('shows average output speed from effective duration (including reasoning, excluding permission wait) and hides it for live or sub-second turns', async () => {
+  it('excludes overlapping tool waits from output speed without shortening the displayed duration', async () => {
+    const start = Date.parse('2026-09-19T00:00:01Z');
+    await render(
+      liveTurn(
+        [
+          { ...toolCall('build'), startedAtMs: start + 2_000, endedAtMs: start + 10_000 },
+          { ...toolCall('test'), startedAtMs: start + 6_000, endedAtMs: start + 14_435 },
+          { type: 'text', text: 'Done.' },
+        ],
+        {
+          finished: true,
+          endedAt: start + 20_000,
+          tokenUsage: {
+            inputTokens: 100,
+            outputTokens: 600,
+            reasoningOutputTokens: 200,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+          },
+        }
+      ),
+      { label: 'Working' }
+    );
+    await openTurnInfo();
+    expect(popoverValue('Duration')?.textContent).toBe('20s');
+    expect(popoverValue('Output')?.textContent).toBe('800');
+    expect(popoverValue('Output speed')?.textContent).toBe('105.8 tok/s');
+    expect(popoverValue('Output speed')?.getAttribute('title')).toContain(
+      '800 output tokens (including reasoning) ÷ 7.565 s'
+    );
+  });
+
+  it('uses recorded permission wait without tool timings and updates speed in an open popover', async () => {
     const startMs = Date.parse('2026-09-19T00:00:01Z');
     await render(
       liveTurn([{ type: 'text', text: 'Done.' }], {
@@ -803,24 +836,11 @@ describe('live agent status', () => {
       }),
       { label: 'Working' }
     );
-    const openPopover = async () => {
-      const info = container.querySelector<HTMLButtonElement>('[aria-label="Turn configuration"]');
-      await act(async () => {
-        info!
-          .closest('[data-virtual-index]')!
-          .dispatchEvent(new MouseEvent('pointerover', { bubbles: true }));
-      });
-      await act(async () =>
-        container.querySelector<HTMLButtonElement>('[aria-label="Turn configuration"]')!.click()
-      );
-    };
-    const value = (label: string) =>
-      [...document.body.querySelectorAll('dt')].find((dt) => dt.textContent === label)
-        ?.nextElementSibling;
-
-    await openPopover();
-    expect(value('Output speed')?.textContent).toBe('149.3 tok/s');
-    expect(value('Output speed')?.getAttribute('title')).toContain('tool calls');
+    await openTurnInfo();
+    expect(popoverValue('Output speed')?.textContent).toBe('149.3 tok/s');
+    expect(popoverValue('Output speed')?.getAttribute('title')).toContain(
+      '10,752 output tokens (including reasoning) ÷ 72 s'
+    );
 
     // Sub-second turns display 0s duration and omit output speed rather than inflating it.
     await render(
@@ -837,8 +857,8 @@ describe('live agent status', () => {
       }),
       { label: 'Working' }
     );
-    expect(value('Output')?.textContent).toBe('500');
-    expect(value('Output speed')).toBeUndefined();
+    expect(popoverValue('Output')?.textContent).toBe('500');
+    expect(popoverValue('Output speed')).toBeUndefined();
 
     // Very slow multi-tool turns display <0.1 tok/s instead of rounding to 0 tok/s.
     await render(
@@ -855,7 +875,7 @@ describe('live agent status', () => {
       }),
       { label: 'Working' }
     );
-    expect(value('Output speed')?.textContent).toBe('<0.1 tok/s');
+    expect(popoverValue('Output speed')?.textContent).toBe('<0.1 tok/s');
 
     // Live (unfinished) turns never show a finished output speed even if usage arrived early.
     await render(
@@ -872,8 +892,8 @@ describe('live agent status', () => {
       }),
       { label: 'Working' }
     );
-    expect(value('Output')?.textContent).toBe('1K');
-    expect(value('Output speed')).toBeUndefined();
+    expect(popoverValue('Output')?.textContent).toBe('1K');
+    expect(popoverValue('Output speed')).toBeUndefined();
   });
 
   it('keeps a live-expanded thought group open when the turn completes, without snapping the outer group shut on inner collapse', async () => {
@@ -1047,6 +1067,26 @@ describe('live agent status', () => {
         isSticky: true,
       })
     ).toBe(false);
+    // Hysteresis: once visible, the FAB stays steady until scrolled within 48px
+    // of the bottom so streaming around the 120px mark does not flicker it.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 600,
+        scrollTop: 1400 - 600 - (SCROLL_TO_LATEST_HIDE_THRESHOLD_PX + 1),
+        isSticky: false,
+        currentlyVisible: true,
+      })
+    ).toBe(true);
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 600,
+        scrollTop: 1400 - 600 - SCROLL_TO_LATEST_HIDE_THRESHOLD_PX,
+        isSticky: false,
+        currentlyVisible: true,
+      })
+    ).toBe(false);
 
     // Component integration: short chat with reply room never mounts [data-scroll-to-latest]
     // even after releasing follow (`scrollTop: 100` lets `canScroll(true)` enter read mode).
@@ -1081,9 +1121,21 @@ describe('live agent status', () => {
     expect(fab).not.toBeNull();
     expect(fab?.closest('[inert]')).toBeNull();
 
+    // Hysteresis: returning to 80px from bottom keeps the already-visible FAB steady.
     Object.defineProperty(viewport, 'scrollTop', {
       configurable: true,
       get: () => 920,
+      set: () => {},
+    });
+    await act(async () => {
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    expect(container.querySelector('[data-scroll-to-latest]')).not.toBeNull();
+
+    // Returning within 48px (hide threshold) marks the exiting overlay inert and clears [data-scroll-to-latest].
+    Object.defineProperty(viewport, 'scrollTop', {
+      configurable: true,
+      get: () => 960,
       set: () => {},
     });
     await act(async () => {
@@ -1093,5 +1145,41 @@ describe('live agent status', () => {
     expect(
       container.querySelector('[data-scroll-to-latest-state="hidden"]')?.closest('[inert]')
     ).not.toBeNull();
+  });
+
+  it('clears an active viewport text selection and re-enters follow when the scroll-to-bottom FAB is clicked', async () => {
+    await render(
+      liveTurn([{ type: 'text', text: 'Selectable assistant prose.' }], { finished: true }),
+      { label: 'Working' },
+      { scrollAway: true }
+    );
+    const viewport = container.querySelector<HTMLElement>('[data-message-selection-scroll]')!;
+    const fab = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
+    expect(fab).not.toBeNull();
+
+    // Select prose inside the viewport, suppressing auto-follow until cleared.
+    const walker = document.createTreeWalker(viewport, NodeFilter.SHOW_TEXT);
+    let textNode: Node | null = null;
+    while (walker.nextNode()) {
+      if (walker.currentNode.textContent?.includes('Selectable assistant prose.')) {
+        textNode = walker.currentNode;
+        break;
+      }
+    }
+    expect(textNode).not.toBeNull();
+    await act(async () => {
+      document
+        .getSelection()!
+        .setBaseAndExtent(textNode!, 0, textNode!, textNode!.textContent!.length);
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    expect(document.getSelection()!.isCollapsed).toBe(false);
+
+    // Clicking the FAB clears the viewport selection so follow resumes instead of no-oping.
+    await act(async () => {
+      fab!.click();
+    });
+    expect(document.getSelection()!.isCollapsed).toBe(true);
+    expect(container.querySelector('[data-scroll-to-latest]')).toBeNull();
   });
 });

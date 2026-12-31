@@ -74,7 +74,9 @@ loginctl enable-linger "$USER"
 </Tab>
 </Tabs>
 
-腳本會自動校驗安裝包完整性、將 `lody` 安裝到 `~/.local/bin`、完成機器配對、啟動背景守護處理程序（`lody daemon start`）並設定開機自啟。更多 `npm`/`npx` 安裝方式與守護處理程序參數見 [CLI 指令參考](/zh-hant/docs/cli)。
+腳本會自動校驗安裝包完整性、將 `lody` 安裝到 `~/.local/bin`、完成機器配對、啟動背景守護處理程序（`lody daemon start`）並設定開機自啟。更多 `npm`/`npx` 安裝方式與守護處理程序參數見 [CLI 指令參考](/zh-hant/docs/cli/)。
+
+在無介面 Linux 主機上執行 Claude Code 或 Codex，並透過 iOS 或 Android 遠端控制？請參閱[用手機遠端控制 Claude Code 與 Codex](/zh-hant/blog/guides/remote-control-claude-code-codex-from-phone/)，了解與 `/rc`、Tailscale + `tmux` 和 Happy 的比較。
 
 </Step>
 </Steps>
@@ -95,7 +97,7 @@ loginctl enable-linger "$USER"
 開啟 **設定 → 機器**，即可一站式檢視並維運工作區內的所有機器：
 
 - **搜尋與篩選**：透過頂部搜尋框依機器名稱、擁有者或作業系統過濾（`搜尋名稱、擁有者或系統…`），多機協作也能快速定位。
-- **批次升級**：點擊 **更新我的所有機器**，依每台機器各自的發布頻道批次升級到最新版本；新版本若無法正常啟動會自動回滾。
+- **批次升級**：點擊 **更新我的所有機器**，依每台機器各自的發布頻道批次升級到最新版本；新版本若無法正常啟動會自動回滾。Intel Mac 會停留在目前版本，新版本需要 Apple 晶片。
 - **即時資源監控**：隨時檢視各機器的 CPU、記憶體佔用與常駐工作階段數，詳見[裝置資源監控](/zh-hant/docs/device-resource-monitoring)。
 
 ### 單台機器操作一覽

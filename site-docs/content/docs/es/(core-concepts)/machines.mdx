@@ -1,6 +1,6 @@
 ---
 title: "Máquinas y conexiones"
-description: "Conecta ordenadores de escritorio, servidores remotos Linux/macOS/Windows y ordenadores compartidos de compañeros a Lody, y gestiona toda tu flota desde Configuración → Máquinas."
+description: "Conecta ordenadores locales, servidores Linux/macOS/Windows y equipos compartidos a Lody y gestiona tu flota en Configuración → Máquinas."
 ---
 
 # Máquinas y conexiones
@@ -74,7 +74,9 @@ loginctl enable-linger "$USER"
 </Tab>
 </Tabs>
 
-El instalador verifica las sumas de comprobación, instala `lody` en `~/.local/bin`, empareja la máquina, inicia el daemon (`lody daemon start`) y registra el inicio automático al abrir sesión. Consulta la [Referencia CLI](/es/docs/cli) para instalaciones con `npm`/`npx` y opciones del daemon.
+El instalador verifica las sumas de comprobación, instala `lody` en `~/.local/bin`, empareja la máquina, inicia el daemon (`lody daemon start`) y registra el inicio automático al abrir sesión. Consulta la [Referencia CLI](/es/docs/cli/) para instalaciones con `npm`/`npx` y opciones del daemon.
+
+¿Ejecutas Claude Code o Codex en un servidor Linux sin entorno gráfico y los diriges desde iOS o Android? Consulta [Controla Claude Code y Codex desde el móvil](/es/blog/guides/remote-control-claude-code-codex-from-phone/) para ver una comparativa con `/rc`, Tailscale + `tmux` y Happy.
 
 </Step>
 </Steps>
@@ -95,7 +97,7 @@ Consulta [Equipo y permisos](/es/docs/team) para ver los roles del espacio de tr
 Abre **Configuración → Máquinas** para inspeccionar y operar cada máquina conectada al espacio de trabajo:
 
 - **Buscar y filtrar:** Filtra la flota por nombre de máquina, propietario o sistema operativo (`Buscar nombre, propietario o SO…`) para localizar rápido un servidor en equipos grandes.
-- **Actualizaciones por lotes:** Haz clic en **Actualizar todas mis máquinas** para desplegar la última versión del canal configurado de cada máquina en un solo paso. Cada daemon gestionado verifica el arranque y revierte automáticamente si la nueva versión falla al iniciar.
+- **Actualizaciones por lotes:** Haz clic en **Actualizar todas mis máquinas** para desplegar la última versión del canal configurado de cada máquina en un solo paso. Cada daemon gestionado verifica el arranque y revierte automáticamente si la nueva versión falla al iniciar. Los Mac con Intel conservan la versión que tienen: las nuevas requieren Apple Silicon.
 - **Uso de recursos en vivo:** Inspecciona CPU, memoria y sesiones de agente residentes desde la vista de máquina; consulta [Supervisión de recursos del dispositivo](/es/docs/device-resource-monitoring).
 
 ### Controles por máquina

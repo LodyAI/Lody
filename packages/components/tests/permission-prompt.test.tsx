@@ -301,6 +301,46 @@ describe('PermissionPrompt', () => {
     input.remove();
   });
 
+  it('lets the user review the owner’s plan before history arrives and removes the extra copy when it does', async () => {
+    const plan = 'Migrate the database in two phases';
+    const request = makeRequest([ALLOW_ONCE, REJECT_ONCE], {
+      toolCall: { kind: 'switch_mode', title: 'Approve plan', content: [], rawInput: { plan } },
+    });
+    const show = (history: SessionDoc['history'] | undefined) =>
+      act(async () => {
+        root.render(
+          <FloatingPermissionRequest
+            sessionId={'session-test' as SessionId}
+            sessionStatus={{ type: 'requestPermission' }}
+            sessionHistory={history}
+            interactions={{
+              pending: [
+                {
+                  ...request,
+                  interactionId: 'pending-plan',
+                  turnId: 'turn-1',
+                  askQuestionMeta: null,
+                },
+              ],
+              waiting: true,
+              loading: false,
+              failed: false,
+              retry: vi.fn(),
+              respond: vi.fn(),
+            }}
+          />
+        );
+      });
+    await show(undefined);
+    expect(container.textContent).toContain(plan);
+    expect(optionButton('Yes')).toBeDefined();
+    await show([
+      { id: 'turn-1', role: 'assistant', items: [request.toolCall] },
+    ] as unknown as SessionDoc['history']);
+    expect(container.textContent).not.toContain(plan);
+    expect(optionButton('Yes')).toBeDefined();
+  });
+
   it('invokes onRespond when the user clicks an approval option', async () => {
     const onRespond = vi.fn();
     responseBoundary.respond.mockResolvedValue(undefined);
@@ -462,5 +502,88 @@ describe('PermissionPrompt', () => {
     );
     expect(bdiLabels).toContain('السماح لـ origin/main');
     expect(bdiLabels).toContain('pnpm test');
+  });
+
+  it('exposes Stop on AskUserQuestion prompts and respects autoFocus={false} on PermissionPrompt', async () => {
+    const onStop = vi.fn();
+    const { toolCall } = makeRequest(
+      [
+        { optionId: 'answer', name: 'Submit answers', kind: 'allow_once' },
+        { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+      ],
+      {
+        meta: {
+          lody: {
+            elicitation: {
+              version: 1,
+              questions: [
+                {
+                  question: 'Proceed with deploy?',
+                  header: 'Deploy',
+                  options: [{ label: 'Yes', description: '' }],
+                  multiSelect: false,
+                },
+              ],
+            },
+          },
+        },
+        toolCall: { kind: 'think', title: 'Proceed with deploy?', content: [] },
+      }
+    );
+    const history = [
+      { id: 'turn-q', role: 'assistant', items: [toolCall] },
+    ] as unknown as SessionDoc['history'];
+
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-q' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={history}
+          onStop={onStop}
+        />
+      )
+    );
+    const stopButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stop the agent"]'
+    );
+    expect(stopButton).not.toBeNull();
+    await act(async () => stopButton!.click());
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-q' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={history}
+          onStop={onStop}
+          isStopping
+        />
+      )
+    );
+    const stoppingButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stopping…"]'
+    );
+    expect(stoppingButton?.disabled).toBe(true);
+    expect(stoppingButton?.getAttribute('aria-busy')).toBe('true');
+
+    // When autoFocus={false}, an incoming permission prompt does not hijack focus from body.
+    const perm = makeRequest([ALLOW_ONCE, REJECT_ONCE]);
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-p' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={
+            [
+              { id: 'turn-p', role: 'assistant', items: [perm.toolCall] },
+            ] as unknown as SessionDoc['history']
+          }
+          autoFocus={false}
+        />
+      )
+    );
+    expect(document.activeElement).not.toBe(prompt());
   });
 });

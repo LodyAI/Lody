@@ -14,7 +14,6 @@ import {
   ACP_EXTENSION_DSH_SESSION_ROOT_ENV,
 } from 'acp-extension-dsh/profile';
 import { REGISTRY_ACP_AGENTS, CODEX_PROFILE_LEGACY_LAUNCH_GUARD } from '@lody/shared';
-import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { spawn } from 'node:child_process';
 
 import {
@@ -400,12 +399,11 @@ describe('resolveBuiltinACPSetting', () => {
         command: process.execPath,
         args: [expect.stringContaining('stdio-cli.js'), '--example'],
         env: {
-          SORBET_DATA_DIR: join(getLodyDataDir(), 'sorbet'),
           SORBET_OBSERVABILITY_RECORDING: 'false',
           SORBET_OBSERVABILITY_CONFIG: '',
         },
         // The delivered connector remains fixed even with an empty npm cache.
-        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.54+auth-discovery:1',
+        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.55+auth-discovery:1',
       });
       expect(
         await resolveExpectedAcpCapabilitySourceVersion({ cliType: 'builtin', agentType: 'sorbet' })
@@ -421,7 +419,7 @@ describe('resolveBuiltinACPSetting', () => {
         agentType: 'sorbet',
       });
       expect(launch.capabilitySourceVersion).toBe(
-        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.54+auth-discovery:1'
+        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.55+auth-discovery:1'
       );
       // A compatible running service may differ; always probe its capabilities.
       expect(
@@ -440,13 +438,13 @@ describe('resolveBuiltinACPSetting', () => {
     try {
       await expect(
         resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'sorbet' })
-      ).rejects.toThrow('Bundled Lody Agent runtime is missing (@sorbetai/acp@0.1.0-alpha.54).');
+      ).rejects.toThrow('Bundled Lody Agent runtime is missing (@sorbetai/acp@0.1.0-alpha.55).');
     } finally {
       probe.mockRestore();
     }
   });
 
-  it('shares Sorbet state across launches within the selected Lody data directory', async () => {
+  it("leaves Sorbet state at Sorbet's user-level directory instead of the Lody data directory", async () => {
     const previous = process.env.LODY_DATA_DIR;
     try {
       process.env.LODY_DATA_DIR = join(tmpdir(), 'lody-sorbet-profile-a');
@@ -455,11 +453,14 @@ describe('resolveBuiltinACPSetting', () => {
         cliType: 'builtin',
         agentType: 'sorbet',
       });
-      expect(first.env?.SORBET_DATA_DIR).toBe(join(tmpdir(), 'lody-sorbet-profile-a', 'sorbet'));
-      expect(second.env?.SORBET_DATA_DIR).toBe(first.env?.SORBET_DATA_DIR);
+      expect(first.env).not.toHaveProperty('SORBET_DATA_DIR');
+      expect(second.env).toEqual(first.env);
       process.env.LODY_DATA_DIR = join(tmpdir(), 'lody-sorbet-profile-b');
       const other = await resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'sorbet' });
-      expect(other.env?.SORBET_DATA_DIR).toBe(join(tmpdir(), 'lody-sorbet-profile-b', 'sorbet'));
+      expect(other.env).toEqual(first.env);
+      expect(mergeACPProcessEnv(first, { SORBET_DATA_DIR: '/user/sorbet' }).SORBET_DATA_DIR).toBe(
+        '/user/sorbet'
+      );
     } finally {
       if (previous === undefined) delete process.env.LODY_DATA_DIR;
       else process.env.LODY_DATA_DIR = previous;

@@ -37,6 +37,7 @@ import { Menu } from '@lody/ui/menu';
 import { Tooltip } from '@lody/ui/tooltip';
 import { RefreshGlyph } from '@/components/shared/refresh-glyph';
 import { ProviderUsageSummary } from './provider-usage-summary';
+import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import { ProviderProgressButton } from './provider-progress-button';
 import { useAgentBinaryStatus, type BinaryActions } from './use-agent-binary-status';
 import {
@@ -219,6 +220,9 @@ export function ProviderRow({
     return [];
   }, [showRateLimits, machine?.raceLimits, agentType, config.id]);
 
+  // Codex-only: the third-party reset forecast for OpenAI's own usage limits.
+  const showResetForecast = canShowCodexResetForecast({ cliType, agentType, config });
+
   // What kind of provider this is, when it is not one Lody ships: a fact of the
   // meta line, in words, not a pill on every row.
   const kind =
@@ -252,6 +256,7 @@ export function ProviderRow({
   const {
     refreshing,
     modelProgress,
+    runtimeProgress,
     refresh: handleRefresh,
   } = useProviderRefresh({ config, machine, onRefresh });
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -282,7 +287,18 @@ export function ProviderRow({
     refreshing && !managed ? (machine?.id ?? null) : null,
     config.agentType
   );
-  const binaryProgressText = binaryProgress ? formatBinaryProgressText(t, binaryProgress) : null;
+  const matchingBinaryProgress =
+    binaryProgress &&
+    (binaryProgress.configId === undefined || binaryProgress.configId === config.id)
+      ? binaryProgress
+      : null;
+  // Managed builtin rows already render download/verify/extract/publish status
+  // via useAgentBinaryStatus in styles.runtime; keep styles.progress scoped to
+  // unmanaged runtimes (such as cold npx installs) and per-model option reads.
+  const activeRefreshProgress = !managed ? (runtimeProgress ?? matchingBinaryProgress) : null;
+  const binaryProgressText = activeRefreshProgress
+    ? formatRefreshRuntimeProgressText(t, activeRefreshProgress)
+    : null;
 
   const handleDelete = async () => {
     if (!onDelete || deleting) return;
@@ -324,7 +340,7 @@ export function ProviderRow({
   })();
 
   const compact = variant === 'card';
-  const hasUsageSummary = rateLimitWindows.length > 0;
+  const hasUsageSummary = rateLimitWindows.length > 0 || showResetForecast;
   const inset = [compact ? styles.inset : styles.insetList, hasUsageSummary && styles.withUsage];
   const review = config.needsReview
     ? t('settings.agent.machineOwned.needsReview', 'Needs your review before it can run')
@@ -426,7 +442,11 @@ export function ProviderRow({
         )}
         {hasUsageSummary ? (
           <div {...stylex.props(styles.usage, !compact && styles.usageList)}>
-            <ProviderUsageSummary name={config.name} windows={rateLimitWindows} />
+            <ProviderUsageSummary
+              name={config.name}
+              windows={rateLimitWindows}
+              showResetForecast={showResetForecast}
+            />
           </div>
         ) : null}
         <div {...stylex.props(styles.trailing, inset)}>
@@ -537,6 +557,24 @@ export function ProviderRow({
       </AlertDialog.Root>
     </div>
   );
+}
+
+function formatRefreshRuntimeProgressText(
+  t: ReturnType<typeof useTranslation>['t'],
+  progress: Pick<MachineAcpBinaryProgressMessage, 'status' | 'percent'>
+): string | null {
+  if (
+    progress.status === 'downloading' ||
+    progress.status === 'verifying' ||
+    progress.status === 'extracting' ||
+    progress.status === 'publishing'
+  ) {
+    return formatBinaryProgressText(t, progress);
+  }
+  if (progress.status === 'installed') {
+    return t('settings.agent.dialog.probing', 'Probing…');
+  }
+  return null;
 }
 
 function formatBinaryProgressText(

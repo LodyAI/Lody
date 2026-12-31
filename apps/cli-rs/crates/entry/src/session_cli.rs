@@ -53,17 +53,34 @@ pub struct SessionListArgs {
 }
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
+#[command(after_help = "\
+Examples:
+  Local project mode (--local-project <id|name|path>):
+    # Run directly in the local directory (omit --branch to keep current checkout)
+    lody session create --local-project . \"Inspect build errors\"
+
+    # Run in an isolated git worktree from current/default branch (auto-creates session/<id>)
+    lody session create --local-project . --worktree \"Refactor parser\"
+
+    # Run in an isolated git worktree with an explicit new branch name from an existing base
+    lody session create --local-project . --worktree --branch main --new-branch feat/parser \"Refactor parser\"")]
 pub struct SessionCreateArgs {
     #[arg(long, value_name = "ID")]
     pub workspace: Option<String>,
     #[arg(long, visible_alias = "agent-config", value_name = "ID")]
     pub agent: Option<String>,
+    /// Local project id, name, or root path.
     #[arg(long = "local-project", value_name = "ID|PATH")]
     pub local_project: Option<String>,
+    /// Create an isolated git worktree (requires --local-project).
     #[arg(long)]
     pub worktree: bool,
+    /// Existing base branch to start from (must exist in git; omit to use the current/default branch and auto-create session/<id>).
     #[arg(long, value_name = "NAME")]
     pub branch: Option<String>,
+    /// Create a new git branch with this exact name from --branch (or current/default branch).
+    #[arg(long = "new-branch", value_name = "NAME")]
+    pub new_branch: Option<String>,
     #[arg(long, value_name = "MODE")]
     pub mode: Option<String>,
     #[arg(long, value_name = "MODEL")]
@@ -253,6 +270,13 @@ pub(crate) fn validate_create_args(args: &SessionCreateArgs) -> PortResult<()> {
         args.prompt_arg.as_deref(),
     )?);
     drop(parse_mcp_server_ids(args.mcp_server_ids.as_deref())?);
+    let has_local_project = non_empty_trimmed(args.local_project.as_deref()).is_some();
+    drop(lody_ports::validate_local_session_branch_flags(
+        has_local_project,
+        args.worktree,
+        args.branch.as_deref(),
+        args.new_branch.as_deref(),
+    )?);
     Ok(())
 }
 
@@ -1179,13 +1203,17 @@ pub(crate) fn execute_live_create(
     let local_project_id = non_empty_trimmed(args.local_project.as_deref())
         .map(|sel| resolve_live_local_project_id(meta, &workspace_id, &sel));
     let branch = non_empty_trimmed(args.branch.as_deref());
-    if local_project_id.is_some() || branch.is_some() || args.worktree {
+    let new_branch = non_empty_trimmed(args.new_branch.as_deref());
+    if local_project_id.is_some() || branch.is_some() || new_branch.is_some() || args.worktree {
         let mut proj = Map::new();
         if let Some(pid) = local_project_id {
             proj.insert("localProjectId".to_string(), Value::String(pid));
         }
         if let Some(b) = branch {
             proj.insert("branch".to_string(), Value::String(b));
+        }
+        if let Some(nb) = new_branch {
+            proj.insert("newBranch".to_string(), Value::String(nb));
         }
         if args.worktree {
             proj.insert("useWorktree".to_string(), Value::Bool(true));
@@ -1730,5 +1758,52 @@ mod tests {
         .expect_err("unapplied steer must return error");
         assert_eq!(err.kind, PortErrorKind::Conflict);
         assert!(err.message.contains("No active turn"));
+    }
+
+    #[test]
+    fn session_create_validates_worktree_branch_and_new_branch_flags() {
+        let plan = parse_cli_args(&[
+            "session".into(),
+            "create".into(),
+            "--local-project".into(),
+            "proj-1".into(),
+            "--worktree".into(),
+            "--branch".into(),
+            "main".into(),
+            "--new-branch".into(),
+            "feat/custom".into(),
+            "implement feature".into(),
+        ])
+        .expect("parse session create with --branch and --new-branch");
+        let DispatchPlan::OneShot(OneShotAction::SessionCreate(args)) = plan else {
+            panic!("expected SessionCreate");
+        };
+        assert_eq!(args.branch.as_deref(), Some("main"));
+        assert_eq!(args.new_branch.as_deref(), Some("feat/custom"));
+        assert!(args.worktree);
+        validate_create_args(&args).expect("valid create args");
+
+        let mut worktree_without_project = args.clone();
+        worktree_without_project.local_project = None;
+        worktree_without_project.branch = None;
+        worktree_without_project.new_branch = None;
+        let err = validate_create_args(&worktree_without_project).unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::InvalidInput);
+        assert!(err.message.contains("--local-project"));
+
+        let mut new_branch_without_project = args.clone();
+        new_branch_without_project.local_project = None;
+        new_branch_without_project.worktree = false;
+        new_branch_without_project.branch = None;
+        let err = validate_create_args(&new_branch_without_project).unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::InvalidInput);
+        assert!(err.message.contains("--new-branch"));
+
+        let mut bad = args;
+        bad.new_branch = Some("feat..bar".to_string());
+        assert_eq!(
+            validate_create_args(&bad).unwrap_err().kind,
+            PortErrorKind::InvalidInput
+        );
     }
 }

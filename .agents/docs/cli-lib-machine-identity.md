@@ -19,8 +19,7 @@ is changed, because the invariants below bind those modules and their callers.
   1. Valid V3 `credentials.json` (`machine.machineId`)
   2. Persisted `machine-id` file (empty/whitespace files are treated as corrupt and repaired)
   3. Host-fingerprint-verified backup anchor
-  4. Deterministic HMAC-SHA256 UUIDv5 (`namespace` + OS user + raw hardware ID)
-  5. Random `crypto.randomUUID()` fallback
+  4. Random `crypto.randomUUID()` (UUIDv4) fallback
 - Electron main's local file and HTML preview gate (`readLocalMachineId` in
   `apps/electron/src/main/services/local-machine-identity.ts`) reads steps 1–2 read-only and
   never creates either file. Local-only profiles have no `credentials.json`, so step 2 is
@@ -28,16 +27,43 @@ is changed, because the invariants below bind those modules and their callers.
 
 ## Host anchor isolation and migration safety
 
-- Host anchor reads/writes and hardware-backed deterministic derivation apply ONLY to the
-  default installation data directory (`LODY_DATA_DIR` unset and resolved directory equals
-  `getLodyDataDir()`). Custom `LODY_DATA_DIR` invocations never read or modify the user's
-  host anchor.
+- Host anchor reads/writes apply ONLY to the default installation data directory
+  (`LODY_DATA_DIR` unset and resolved directory equals `getLodyDataDir()`). Custom
+  `LODY_DATA_DIR` invocations never read or modify the user's host anchor.
+- When no matching host anchor exists (including fresh installations, full state wipes, or
+  cloned images/containers sharing `/etc/machine-id` and OS username), the CLI generates a
+  fresh random UUIDv4 instead of deriving a deterministic ID from hardware/OS fields.
 - The anchor stores `sha256(platform + rawHardwareId)` as `hostFingerprintHash`, never the
   raw hardware ID. When an anchor's fingerprint does not match the current host (for example,
   a copied home directory or Migration Assistant restore), the anchor is rejected so cloned
   hosts never share a machine identity.
 - Linux container environments (`/.dockerenv`, `/run/.containerenv`) skip `/etc/machine-id`
   to avoid ephemeral or shared container IDs.
+
+## Two daemons with one machine ID
+
+A copied data directory carries `machine-id` and the credentials, so both computers run as one
+machine. Three separate mechanisms cover this; the
+[decision note](../notes/implemented/architecture/2026-12-31-duplicate-machine-daemons.md)
+records why nothing arbitrates between the computers yet.
+
+- **One host per installation.** Every daemon holds the Host endpoint
+  (`packages/shared/src/node/local-cli-host-lease.ts`, and
+  `apps/cli-rs/crates/entry/src/host_lease.rs` for Rust) for its lifetime; the OS frees it on any
+  exit. Rust records carry `runtime: "rust"`. A process that the holder launches verifies that
+  the live endpoint names its launcher and then runs under that lease without its own listener.
+  The desktop lends its lease to `lody-app-server` through `LODY_HOST_LEASE_INSTANCE_ID` and
+  `LODY_HOST_LEASE_PID`, and removes inherited values first.
+- **No shared Loro writer.** A Rust hub draws a random session PeerID each time it opens. A PeerID
+  derived from the machine ID would let two computers issue the same operation IDs. The Roost
+  owner stays bound to the machine, because it owns recorded turns.
+- **A warning, never a stop.** `DuplicateMachineDetector` in `packages/shared` and
+  `cloud_bridge/duplicate_machine.rs` report a duplicate only when both heartbeats advance after
+  each was already seen. A crashed daemon's entry stays fresh for 90 seconds but never advances.
+  Both sample existing presence and publish nothing. The result reaches the daemon log, the
+  runtime issue `duplicate_machine_id:<workspaceId>`, `lody doctor --daemon` and the machine's
+  settings page. Observe one transport only: a Rust daemon uses a different instance ID on the
+  desktop's local plane than in the cloud.
 
 ## Failure containment and startup ordering
 

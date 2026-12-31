@@ -3,7 +3,8 @@ use crate::handshake::{
     ClientRole, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_INITIALIZED_LEGACY,
 };
 use lody_ports::{
-    LocalProjectId, MachineId, PortError, PortErrorKind, PortResult, SessionId, TurnId, WorkspaceId,
+    E2eeAction, LocalProjectId, MachineId, PortError, PortErrorKind, PortResult, SessionId, TurnId,
+    WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1238,20 +1239,243 @@ pub const AGENT_RUNNER_ALLOWED_MACHINE_RPC_METHODS: &[&str] = &[
     "session/steer",
 ];
 
+/// Exhaustively classifies whether `role` is permitted to invoke `action`.
+pub const fn is_e2ee_action_allowed_for_role(role: ClientRole, action: E2eeAction) -> bool {
+    match role {
+        ClientRole::UiClient => match action {
+            E2eeAction::DesktopPrepareCreation
+            | E2eeAction::DesktopRecordCreated
+            | E2eeAction::DesktopOpen
+            | E2eeAction::DesktopClose
+            | E2eeAction::DesktopStatus
+            | E2eeAction::DesktopRefresh
+            | E2eeAction::DesktopReadIdentity
+            | E2eeAction::DesktopUpgradeHalt
+            | E2eeAction::DesktopIngestLedgerRecords
+            | E2eeAction::DesktopLedgerView
+            | E2eeAction::DesktopResetIdentity
+            | E2eeAction::DesktopContentStreamsToken
+            | E2eeAction::DesktopPrivate
+            | E2eeAction::DesktopSeal
+            | E2eeAction::DesktopOpenContent
+            | E2eeAction::DesktopPrepareDispatch
+            | E2eeAction::DesktopAcceptDispatchResponse
+            | E2eeAction::DesktopPrepareFeatureRpc
+            | E2eeAction::DesktopAcceptFeatureRpcResponse
+            | E2eeAction::DesktopSignPermissionResponse
+            | E2eeAction::DesktopSignScheduleDeclaration
+            | E2eeAction::DesktopSignForkClaimResolution
+            | E2eeAction::DesktopPrepareLocalAgent
+            | E2eeAction::DesktopAdmitLocalAgent
+            | E2eeAction::DesktopResetLocalAgent
+            | E2eeAction::DesktopRequestAccountPairing
+            | E2eeAction::DesktopAccountPairingRequest
+            | E2eeAction::DesktopCancelAccountPairing
+            | E2eeAction::DesktopAccountPairingCode
+            | E2eeAction::DesktopInspectAccountPairing
+            | E2eeAction::DesktopApproveAccountPairing
+            | E2eeAction::DesktopDeclineAccountPairing
+            | E2eeAction::DesktopManagementState
+            | E2eeAction::DesktopUpdateKeys
+            | E2eeAction::DesktopRevokeDevice
+            | E2eeAction::DesktopRevokeDeviceAndRotate
+            | E2eeAction::DesktopCreateMemberInvitation
+            | E2eeAction::DesktopRevokeMemberInvitation
+            | E2eeAction::DesktopPrepareMemberJoin
+            | E2eeAction::DesktopClaimMemberJoin
+            | E2eeAction::DesktopPendingMemberJoin
+            | E2eeAction::DesktopCancelPendingMemberJoin
+            | E2eeAction::DesktopMemberJoinRequests
+            | E2eeAction::DesktopApproveMemberJoin
+            | E2eeAction::DesktopRejectMemberJoin
+            | E2eeAction::DesktopMemberKeyDeliveries
+            | E2eeAction::DesktopRetryMemberKeyDelivery
+            | E2eeAction::DesktopRemoveMember
+            | E2eeAction::DesktopSetMemberRole
+            | E2eeAction::DesktopTransferOwnership
+            | E2eeAction::DesktopRecoveryReplacementPlan
+            | E2eeAction::DesktopRecentAccountSecurityEvents
+            | E2eeAction::DesktopRecoveryPasskeyAvailable
+            | E2eeAction::DesktopRecoveryPasskeyDefaultLabel
+            | E2eeAction::DesktopCreateRecoveryVault
+            | E2eeAction::DesktopSaveRecoveryVaultFile
+            | E2eeAction::DesktopSetRecoveryPassword
+            | E2eeAction::DesktopRemoveRecoveryPassword
+            | E2eeAction::DesktopSetupWorkspaceRecovery
+            | E2eeAction::DesktopSetupRecoveryForWorkspaces
+            | E2eeAction::DesktopListRecoveryPasskeys
+            | E2eeAction::DesktopAddRecoveryPasskey
+            | E2eeAction::DesktopRemoveRecoveryPasskey
+            | E2eeAction::DesktopBeginRecoveryReplacement
+            | E2eeAction::DesktopReplaceRecoveryVault
+            | E2eeAction::DesktopContinueRecoveryReplacement
+            | E2eeAction::DesktopAbandonRecoveryReplacement
+            | E2eeAction::DesktopInspectRecoveryFile
+            | E2eeAction::DesktopRestoreFromRecoveryFile
+            | E2eeAction::DesktopReadMachineSharing
+            | E2eeAction::DesktopUpdateMachineSharing
+            | E2eeAction::DesktopBeginRemoteMachinePairing
+            | E2eeAction::DesktopInspectRemoteMachinePairing
+            | E2eeAction::DesktopApproveRemoteMachinePairing
+            | E2eeAction::DesktopCancelRemoteMachinePairing => true,
+            E2eeAction::PinSecurityMode
+            | E2eeAction::Status
+            | E2eeAction::GetState
+            | E2eeAction::CreateGroup
+            | E2eeAction::SyncLedger
+            | E2eeAction::SyncEnvelopes
+            | E2eeAction::PairInitiate
+            | E2eeAction::PairApprove
+            | E2eeAction::PairComplete
+            | E2eeAction::PairListPending
+            | E2eeAction::PairWithdraw
+            | E2eeAction::PairDecline
+            | E2eeAction::InviteMember
+            | E2eeAction::AdmitMember
+            | E2eeAction::RotateEpoch
+            | E2eeAction::ResumePendingRotations
+            | E2eeAction::RevokeDevice
+            | E2eeAction::RemoveMember
+            | E2eeAction::ListDevices
+            | E2eeAction::WriteDeviceNote
+            | E2eeAction::ExportNotificationKeys
+            | E2eeAction::RpcSecretSend
+            | E2eeAction::AgentConfig
+            | E2eeAction::VaultCreate
+            | E2eeAction::VaultUnlock
+            | E2eeAction::VaultAddSlot
+            | E2eeAction::VaultRemoveSlot
+            | E2eeAction::RewrapKek
+            | E2eeAction::Lock
+            | E2eeAction::Unlock
+            | E2eeAction::CompletePendingWipe
+            | E2eeAction::ResetRevokedIdentity
+            | E2eeAction::SecurityCode => false,
+        },
+        ClientRole::DesktopHost => match action {
+            E2eeAction::PinSecurityMode
+            | E2eeAction::Status
+            | E2eeAction::GetState
+            | E2eeAction::CreateGroup
+            | E2eeAction::SyncLedger
+            | E2eeAction::SyncEnvelopes
+            | E2eeAction::PairInitiate
+            | E2eeAction::PairApprove
+            | E2eeAction::PairComplete
+            | E2eeAction::PairListPending
+            | E2eeAction::PairWithdraw
+            | E2eeAction::PairDecline
+            | E2eeAction::InviteMember
+            | E2eeAction::AdmitMember
+            | E2eeAction::RotateEpoch
+            | E2eeAction::ResumePendingRotations
+            | E2eeAction::RevokeDevice
+            | E2eeAction::RemoveMember
+            | E2eeAction::ListDevices
+            | E2eeAction::WriteDeviceNote
+            | E2eeAction::ExportNotificationKeys
+            | E2eeAction::RpcSecretSend
+            | E2eeAction::AgentConfig
+            | E2eeAction::VaultCreate
+            | E2eeAction::VaultUnlock
+            | E2eeAction::VaultAddSlot
+            | E2eeAction::VaultRemoveSlot
+            | E2eeAction::RewrapKek
+            | E2eeAction::Lock
+            | E2eeAction::Unlock
+            | E2eeAction::CompletePendingWipe
+            | E2eeAction::SecurityCode
+            | E2eeAction::DesktopPrepareCreation
+            | E2eeAction::DesktopRecordCreated
+            | E2eeAction::DesktopOpen
+            | E2eeAction::DesktopClose
+            | E2eeAction::DesktopStatus
+            | E2eeAction::DesktopRefresh
+            | E2eeAction::DesktopReadIdentity
+            | E2eeAction::DesktopUpgradeHalt
+            | E2eeAction::DesktopIngestLedgerRecords
+            | E2eeAction::DesktopLedgerView
+            | E2eeAction::DesktopResetIdentity
+            | E2eeAction::DesktopContentStreamsToken
+            | E2eeAction::DesktopPrivate
+            | E2eeAction::DesktopSeal
+            | E2eeAction::DesktopOpenContent
+            | E2eeAction::DesktopPrepareDispatch
+            | E2eeAction::DesktopAcceptDispatchResponse
+            | E2eeAction::DesktopPrepareFeatureRpc
+            | E2eeAction::DesktopAcceptFeatureRpcResponse
+            | E2eeAction::DesktopSignPermissionResponse
+            | E2eeAction::DesktopSignScheduleDeclaration
+            | E2eeAction::DesktopSignForkClaimResolution
+            | E2eeAction::DesktopPrepareLocalAgent
+            | E2eeAction::DesktopAdmitLocalAgent
+            | E2eeAction::DesktopResetLocalAgent
+            | E2eeAction::DesktopRequestAccountPairing
+            | E2eeAction::DesktopAccountPairingRequest
+            | E2eeAction::DesktopCancelAccountPairing
+            | E2eeAction::DesktopAccountPairingCode
+            | E2eeAction::DesktopInspectAccountPairing
+            | E2eeAction::DesktopApproveAccountPairing
+            | E2eeAction::DesktopDeclineAccountPairing
+            | E2eeAction::DesktopManagementState
+            | E2eeAction::DesktopUpdateKeys
+            | E2eeAction::DesktopRevokeDevice
+            | E2eeAction::DesktopRevokeDeviceAndRotate
+            | E2eeAction::DesktopCreateMemberInvitation
+            | E2eeAction::DesktopRevokeMemberInvitation
+            | E2eeAction::DesktopPrepareMemberJoin
+            | E2eeAction::DesktopClaimMemberJoin
+            | E2eeAction::DesktopPendingMemberJoin
+            | E2eeAction::DesktopCancelPendingMemberJoin
+            | E2eeAction::DesktopMemberJoinRequests
+            | E2eeAction::DesktopApproveMemberJoin
+            | E2eeAction::DesktopRejectMemberJoin
+            | E2eeAction::DesktopMemberKeyDeliveries
+            | E2eeAction::DesktopRetryMemberKeyDelivery
+            | E2eeAction::DesktopRemoveMember
+            | E2eeAction::DesktopSetMemberRole
+            | E2eeAction::DesktopTransferOwnership
+            | E2eeAction::DesktopRecoveryReplacementPlan
+            | E2eeAction::DesktopRecentAccountSecurityEvents
+            | E2eeAction::DesktopRecoveryPasskeyAvailable
+            | E2eeAction::DesktopRecoveryPasskeyDefaultLabel
+            | E2eeAction::DesktopCreateRecoveryVault
+            | E2eeAction::DesktopSaveRecoveryVaultFile
+            | E2eeAction::DesktopSetRecoveryPassword
+            | E2eeAction::DesktopRemoveRecoveryPassword
+            | E2eeAction::DesktopSetupWorkspaceRecovery
+            | E2eeAction::DesktopSetupRecoveryForWorkspaces
+            | E2eeAction::DesktopListRecoveryPasskeys
+            | E2eeAction::DesktopAddRecoveryPasskey
+            | E2eeAction::DesktopRemoveRecoveryPasskey
+            | E2eeAction::DesktopBeginRecoveryReplacement
+            | E2eeAction::DesktopReplaceRecoveryVault
+            | E2eeAction::DesktopContinueRecoveryReplacement
+            | E2eeAction::DesktopAbandonRecoveryReplacement
+            | E2eeAction::DesktopInspectRecoveryFile
+            | E2eeAction::DesktopRestoreFromRecoveryFile
+            | E2eeAction::DesktopReadMachineSharing
+            | E2eeAction::DesktopUpdateMachineSharing
+            | E2eeAction::DesktopBeginRemoteMachinePairing
+            | E2eeAction::DesktopInspectRemoteMachinePairing
+            | E2eeAction::DesktopApproveRemoteMachinePairing
+            | E2eeAction::DesktopCancelRemoteMachinePairing => true,
+            E2eeAction::ResetRevokedIdentity => false,
+        },
+        ClientRole::AgentRunner => false,
+    }
+}
+
 /// Enforces role-based E2EE action allowlisting (`export_notification_keys` is `DesktopHost`-only).
 pub fn authorize_e2ee_action(role: ClientRole, action: &str) -> PortResult<()> {
-    let normalized = action.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
+    if action.trim().is_empty() {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
             "e2ee action must not be empty",
         ));
     }
-    let allowed = match role {
-        ClientRole::DesktopHost => DESKTOP_HOST_ALLOWED_E2EE_ACTIONS.contains(&normalized.as_str()),
-        ClientRole::UiClient => UI_CLIENT_ALLOWED_E2EE_ACTIONS.contains(&normalized.as_str()),
-        ClientRole::AgentRunner => false,
-    };
+    let allowed = E2eeAction::parse_wire(action)
+        .is_some_and(|parsed| is_e2ee_action_allowed_for_role(role, parsed));
     if !allowed {
         return Err(PortError::new(
             PortErrorKind::Forbidden,

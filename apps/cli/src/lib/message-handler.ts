@@ -22,10 +22,12 @@ import {
   type SessionHistorySubscription,
   type SessionHistorySubscriptionRequest,
   isBotBackgroundContextSession,
+  isBotWatchdogTurn,
   isContainedSession,
   resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
 } from '@lody/shared';
+import { dispatchBotTriggersAction } from '@/automations/connectors/service';
 import type { BotChannelMediaStore } from '@/automations/connectors/types';
 import { createBotChannelMediaStore } from '@/lib/bot-channel-media-store';
 import { getDefaultGitHostService, handleMachineGitHostControl } from '@/lib/git-hosts';
@@ -74,6 +76,7 @@ import {
   readLatestUserId,
   summarizeHistoryQuery,
   type PermissionRequestTarget,
+  type SessionTurn,
 } from '@lody/shared/session-data';
 import {
   readEncryptedAttachment,
@@ -99,7 +102,6 @@ import { projectGroupDirectory } from '@/session/worktree/project-worktrees';
 import { archiveProjectGroup } from '@/session/worktree/project-worktree-archive';
 import {
   resolveNotificationPresentation,
-  notificationReplyPreview,
   type NotificationPresentation,
 } from '@lody/shared/notifications';
 import type { SessionActivePresencePhase } from './loro/session-active-presence';
@@ -162,6 +164,7 @@ import {
   LoroStreamsRpcResponseDispatcher,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LORO_STREAMS_RPC_VERSION,
+  verifyBotTriggersOwnerProof,
   type LoroStreamsJsonStreamClient,
   type LocalProjectGitStateRpcResponse,
   type LocalProjectListBranchesRpcResponse,
@@ -172,6 +175,11 @@ import {
   HistoryEntryWriteSchema,
   parseHistoryWrite,
   PermissionOutcomeSchema,
+  PendingInteractionSchema,
+  type PendingInteraction,
+  type InteractionReply,
+  type InteractionResult,
+  type InteractionCommand,
   applyPermissionRequestToToolCall,
   extractPermissionResponsePrompt,
   extractPermissionResponsePromptFromRequest,
@@ -971,6 +979,18 @@ export type MessageDispatchContext = {
   send: (message: unknown) => void;
 };
 
+type ActiveInteraction = {
+  interaction: PendingInteraction;
+  respond: (reply: InteractionReply) => Promise<boolean>;
+};
+
+type ACPUpdateGroup = {
+  readonly target: ACPUpdateTarget;
+  readonly updates: BufferedACPUpdate[];
+  /** Only committed or explicitly rejected updates advance this group's ordered prefix. */
+  consumed: number;
+};
+
 type ControlMessage = LocalSessionControlRequestValidated;
 type ConversationTurnGateContext = {
   dispatchSource?: SessionDispatchSource;
@@ -1124,6 +1144,8 @@ export class MessageHandler {
   // and stay as independent tracking. All other per-session state lives in this.store.
   private sessionLifecycleWatchHandles: RepoWatchHandle[] = [];
   private readonly deletedSessionIds = new Set<SessionId>();
+  /** Machine conditions already written to a conversation since this daemon started. */
+  private readonly toldMachineConditions = new Set<string>();
   /**
    * Latest output time and running tool title per Session, for on-demand live
    * activity reads. One small entry per Session; never published.
@@ -1190,7 +1212,58 @@ export class MessageHandler {
   private static readonly CODE_COLLAB_EVIDENCE_RETRY_MAX_DELAY_MS = 1_600;
   private static readonly CONTEXT_WINDOW_USAGE_THROTTLE_MS = 10_000;
   private readonly permissionRequestStartTimes = new Map<string, number>();
-  private readonly pendingPermissionRequests = new Map<SessionId, Set<string>>();
+  private readonly pendingPermissionRequests = new Map<SessionId, Map<string, ActiveInteraction>>();
+  private readonly interactionReceipts = new Map<string, string>();
+  private readonly interactionResponses = new Map<string, Promise<boolean>>();
+
+  /** Same registry for RPC, history responses, provider deadlines and Stop. */
+  async sessionInteractions(
+    sessionId: SessionId,
+    command: InteractionCommand
+  ): Promise<InteractionResult> {
+    const pending = this.pendingPermissionRequests.get(sessionId);
+    if (command.action === 'list') {
+      return {
+        type: 'session/list-interactions_response',
+        sessionId,
+        pending: Array.from(pending?.values() ?? [], (wait) => wait.interaction),
+      };
+    }
+    const { reply } = command;
+    const result = {
+      type: 'session/respond-interaction_response' as const,
+      sessionId,
+      responseId: reply.responseId,
+    };
+    const receipt = crypto
+      .createHash('sha256')
+      .update(JSON.stringify([sessionId, reply]))
+      .digest('hex');
+    const prior = this.interactionReceipts.get(reply.interactionId);
+    if (prior) return { ...result, disposition: prior === receipt ? 'accepted' : 'stale' };
+    const inFlight = this.interactionResponses.get(receipt);
+    if (inFlight) return { ...result, disposition: (await inFlight) ? 'accepted' : 'rejected' };
+    const wait = pending?.get(reply.requestId);
+    if (
+      !wait ||
+      wait.interaction.interactionId !== reply.interactionId ||
+      wait.interaction.turnId !== reply.turnId
+    )
+      return { ...result, disposition: 'stale' };
+    const delivery = wait.respond(reply);
+    this.interactionResponses.set(receipt, delivery);
+    try {
+      if (!(await delivery)) return { ...result, disposition: 'rejected' };
+    } finally {
+      this.interactionResponses.delete(receipt);
+    }
+    this.interactionReceipts.set(reply.interactionId, receipt);
+    if (this.interactionReceipts.size > 256) {
+      const oldest = this.interactionReceipts.keys().next().value;
+      if (oldest) this.interactionReceipts.delete(oldest);
+    }
+    return { ...result, disposition: 'accepted' };
+  }
   private readonly authenticToolCallsBySession = new Map<
     SessionId,
     Map<string, SessionHistoryInput>
@@ -2331,8 +2404,9 @@ export class MessageHandler {
       agentConfigId?: AgentConfigId | null;
       skipProviderSessionDefaults?: boolean;
       signal?: AbortSignal;
+      deferPublish?: boolean;
     }
-  ): Promise<void> {
+  ): Promise<(() => void) | void> {
     const targetAgentConfigId =
       context.agentConfigId !== undefined
         ? context.agentConfigId
@@ -2366,42 +2440,52 @@ export class MessageHandler {
       targetAgentConfigId
     );
 
-    if (runtimeConfigPatch && context.basedOnUserTurnId) {
-      const basedOnUserTurnId = context.basedOnUserTurnId;
-      state.configGeneration += 1;
-      const persistRuntimeConfig = async (): Promise<void> => {
-        await this.awaitTurnHistoryGate(session.sessionId);
-        if (context.signal?.aborted) return;
-        const backend = await this.getSessionBackend(context.sessionDoc);
-        // Read commands at write time: one advertised after the run config was applied found
-        // no snapshot for this ACP session yet, so this write is the one that must carry it.
-        const availableCommands = session.agentClient?.getAvailableCommandsForSession(
-          runtimeConfigPatch.acpSessionId
-        );
-        await backend.applyAcpRuntimeConfigPatch(
-          basedOnUserTurnId,
-          availableCommands === undefined
-            ? runtimeConfigPatch
-            : { ...runtimeConfigPatch, availableCommands }
-        );
-      };
-      void persistRuntimeConfig().catch((error) => {
-        this.logger.warn(
-          `[${session.sessionId}] Failed to persist ACP runtime config: ${formatErrorMessage(error)}`
-        );
-      });
-    }
+    let published = false;
+    const publish = (): void => {
+      if (published) return;
+      published = true;
+      if (runtimeConfigPatch && context.basedOnUserTurnId) {
+        const basedOnUserTurnId = context.basedOnUserTurnId;
+        state.configGeneration += 1;
+        const persistRuntimeConfig = async (): Promise<void> => {
+          await this.awaitTurnHistoryGate(session.sessionId);
+          if (context.signal?.aborted) return;
+          const backend = await this.getSessionBackend(context.sessionDoc);
+          // Read commands at write time: one advertised after the run config was applied found
+          // no snapshot for this ACP session yet, so this write is the one that must carry it.
+          const availableCommands = session.agentClient?.getAvailableCommandsForSession(
+            runtimeConfigPatch.acpSessionId
+          );
+          await backend.applyAcpRuntimeConfigPatch(
+            basedOnUserTurnId,
+            availableCommands === undefined
+              ? runtimeConfigPatch
+              : { ...runtimeConfigPatch, availableCommands }
+          );
+        };
+        void persistRuntimeConfig().catch((error) => {
+          this.logger.warn(
+            `[${session.sessionId}] Failed to persist ACP runtime config: ${formatErrorMessage(error)}`
+          );
+        });
+      }
 
-    if (warningSelections.length > 0) {
-      // Not awaited: this is reporting, and the prompt hot path must not block
-      // on a history write.
-      void this.recordAgentWarning(session.sessionId, {
-        message: `The agent rejected part of the requested run configuration (${warningSelections.join(
-          ', '
-        )}) and is using its own values instead. Reasoning effort and fast mode depend on the selected model.`,
-        source: 'configWarning',
-      });
+      if (warningSelections.length > 0) {
+        // Not awaited: this is reporting, and the prompt hot path must not block
+        // on a history write.
+        void this.recordAgentWarning(session.sessionId, {
+          message: `The agent rejected part of the requested run configuration (${warningSelections.join(
+            ', '
+          )}) and is using its own values instead. Reasoning effort and fast mode depend on the selected model.`,
+          source: 'configWarning',
+        });
+      }
+    };
+
+    if (context.deferPublish) {
+      return publish;
     }
+    publish();
   }
 
   private resolveServerBaseUrl(): string {
@@ -4455,6 +4539,7 @@ export class MessageHandler {
       holdSessionActivePresence: (sessionId, phase) =>
         this.sessionActivePresence.native.hold(sessionId, phase),
       clearSessionActivePresence: (sessionId) => this.clearSessionActivePresence(sessionId),
+      outOfTurnPresence: this.sessionActivePresence.native,
       setSessionActivePresencePhase: (sessionId, phase, detail) =>
         this.setSessionActivePresencePhase(sessionId, phase, detail),
       beginACPReplaySuppression: (sessionId) => this.beginACPReplaySuppression(sessionId),
@@ -4846,6 +4931,7 @@ export class MessageHandler {
         writer: this.codeCollabV2Service,
         diffStore: this.diffBlobStoreReader,
         resolveWorkspace: this.resolveEncryptedCodeCollabV2Workspace,
+        canDownloadLargeFiles: this.canDownloadLargeFiles,
       });
     }
     const streamsTokens = config.encryptedWorkspace ? null : this.cloudPort.streamsTokens;
@@ -4979,6 +5065,11 @@ export class MessageHandler {
                   listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
                   allowMachineOwnerGitHubCredentials: false,
                 }),
+          controlBotTriggers:
+            this.encryptedAttachments || !authorize
+              ? undefined
+              : (operation, meta) =>
+                  this.verifyAndControlRemoteBotTriggers(operation, meta, authorize),
           controlAgentConfig: this.encryptedAttachments
             ? undefined
             : async (operation) => this.controlMachineAgents(operation),
@@ -6952,25 +7043,6 @@ export class MessageHandler {
     }
   }
 
-  private shouldMarkSessionUnread(messages: readonly AcpSessionNotification[]): boolean {
-    return messages.some((message) => {
-      switch (message.update.sessionUpdate) {
-        case 'agent_message_chunk':
-          return true;
-        case 'agent_thought_chunk':
-        case 'tool_call':
-        case 'tool_call_update':
-        case 'plan':
-        case 'available_commands_update':
-        case 'user_message_chunk':
-        case 'current_mode_update':
-        case 'session_info_update':
-        default:
-          return false;
-      }
-    });
-  }
-
   private summarizeACPUpdateBatch(batch: readonly AcpSessionNotification[]): string {
     const bySessionUpdate: Record<string, number> = {};
     const contentTypes: Record<string, number> = {};
@@ -7009,21 +7081,16 @@ export class MessageHandler {
     });
   }
 
-  private getACPUpdateTargetKey(target: ACPUpdateTarget): string {
-    return `${target.assistantEntryId}\0${target.turnEpoch}\0${target.source}`;
-  }
-
-  private groupBufferedACPUpdates(
-    queue: readonly BufferedACPUpdate[]
-  ): Array<{ target: ACPUpdateTarget; updates: BufferedACPUpdate[] }> {
-    const groups = new Map<string, { target: ACPUpdateTarget; updates: BufferedACPUpdate[] }>();
+  private groupBufferedACPUpdates(queue: readonly BufferedACPUpdate[]): ACPUpdateGroup[] {
+    const groups = new Map<string, ACPUpdateGroup>();
     for (const item of queue) {
-      const key = this.getACPUpdateTargetKey(item.target);
+      const { assistantEntryId, turnEpoch, source } = item.target;
+      const key = `${assistantEntryId}\0${turnEpoch}\0${source}`;
       const existing = groups.get(key);
       if (existing) {
         existing.updates.push(item);
       } else {
-        groups.set(key, { target: item.target, updates: [item] });
+        groups.set(key, { target: item.target, updates: [item], consumed: 0 });
       }
     }
     return [...groups.values()];
@@ -7255,21 +7322,13 @@ export class MessageHandler {
     return undefined;
   }
 
-  private async appendACPUpdatesToAssistantEntry(args: {
-    sessionId: SessionId;
-    sessionDoc: SessionDocument;
-    updates: BufferedACPUpdate[];
-    assistantEntryId: string;
-    turnId: string;
-    targetSource: ACPUpdateTarget['source'];
-    modelInfo?: ModelInfo;
-    // Counts consumed notifications (committed or explicitly rejected) in
-    // `args.updates` order. Text batches and rich-content uploads interleave inside one
-    // call, so a mid-group failure leaves a persisted prefix; the caller must
-    // only re-queue past this watermark or short text chunks (intentionally not
-    // deduplicated) would duplicate on retry.
-    progress?: { persistedNotifications: number };
-  }): Promise<void> {
+  private async appendACPUpdatesToAssistantEntry(
+    sessionDoc: SessionDocument,
+    group: ACPUpdateGroup,
+    modelInfo?: ModelInfo
+  ): Promise<void> {
+    const { sessionId } = sessionDoc;
+    const { target } = group;
     const persistNotifications = async (updates: BufferedACPUpdate[]) => {
       if (updates.length === 0) {
         return;
@@ -7277,11 +7336,11 @@ export class MessageHandler {
       const notifications = updates.map(({ notification }) => notification);
       const lateEvidenceOwners = new Set<string>();
       try {
-        const backend = await this.getSessionBackend(args.sessionDoc);
+        const backend = await this.getSessionBackend(sessionDoc);
         await appendACPNotificationsToAssistantEntry(
-          args.sessionDoc,
+          sessionDoc,
           notifications,
-          args.assistantEntryId,
+          target.assistantEntryId,
           {
             logger: this.logger,
             operationIds: updates.map(({ operationId }) => operationId),
@@ -7290,26 +7349,26 @@ export class MessageHandler {
               // standard ACP diff blocks. Collect them so the turn-end persist can gap-fill
               // them into the diff store (old text chained from the prior recorded state),
               // keeping the turn-diff badge and its clickable content from the same source.
-              const ownerTurnId = assistantEntryId ?? args.turnId;
-              this.collectCodeCollabEditEvidence(args.sessionId, ownerTurnId, edits);
-              if (ownerTurnId !== args.turnId) lateEvidenceOwners.add(ownerTurnId);
+              const ownerTurnId = assistantEntryId ?? target.turnId;
+              this.collectCodeCollabEditEvidence(sessionId, ownerTurnId, edits);
+              if (ownerTurnId !== target.turnId) lateEvidenceOwners.add(ownerTurnId);
             },
             standardDiffCallback: async (diffs, assistantEntryId) => {
-              const ownerTurnId = assistantEntryId ?? args.turnId;
-              await this.collectCodeCollabStandardDiffs(args.sessionId, ownerTurnId, diffs);
-              if (ownerTurnId !== args.turnId) lateEvidenceOwners.add(ownerTurnId);
+              const ownerTurnId = assistantEntryId ?? target.turnId;
+              await this.collectCodeCollabStandardDiffs(sessionId, ownerTurnId, diffs);
+              if (ownerTurnId !== target.turnId) lateEvidenceOwners.add(ownerTurnId);
             },
             onPersistedBatch: (persistedBatch, targetAssistantEntryId) => {
               this.recordAuthenticEncryptedToolCalls(
-                args.sessionId,
-                targetAssistantEntryId ?? args.assistantEntryId,
+                sessionId,
+                targetAssistantEntryId ?? target.assistantEntryId,
                 persistedBatch,
-                args.modelInfo
+                modelInfo
               );
             },
             backend,
           },
-          args.modelInfo
+          modelInfo
         );
       } catch (error) {
         if (!(error instanceof HistoryWriteError)) throw error;
@@ -7319,21 +7378,16 @@ export class MessageHandler {
           for (const update of updates) await persistNotifications([update]);
           return;
         }
-        this.logger.error(
-          `[${args.sessionId}] Rejected ACP history notification: ${error.message}`
-        );
-        if (args.progress) args.progress.persistedNotifications += 1;
+        this.logger.error(`[${sessionId}] Rejected ACP history notification: ${error.message}`);
+        group.consumed += 1;
         return;
       }
-      if (args.progress) {
-        args.progress.persistedNotifications += notifications.length;
-      }
-      await this.markACPNotificationsUnread(args.sessionId, args.sessionDoc, notifications);
-      if (args.targetSource === 'finalized_turn') {
-        await this.persistLateCodeCollabTurnDiffs(args.sessionId, args.turnId);
+      await this.recordCommittedACPNotifications(sessionDoc, group, notifications);
+      if (target.source === 'finalized_turn') {
+        await this.persistLateCodeCollabTurnDiffs(sessionId, target.turnId);
       }
       for (const ownerTurnId of lateEvidenceOwners) {
-        await this.persistLateCodeCollabTurnDiffs(args.sessionId, ownerTurnId);
+        await this.persistLateCodeCollabTurnDiffs(sessionId, ownerTurnId);
       }
     };
 
@@ -7342,7 +7396,7 @@ export class MessageHandler {
       // reference, so a retried write never saves the same image again.
       for (const update of updates) {
         update.notification = await materializeToolImages(update.notification, {
-          save: async (image) => await this.saveToolImage(args.sessionId, image),
+          save: async (image) => await this.saveToolImage(sessionId, image),
           logger: this.logger,
         });
       }
@@ -7367,19 +7421,19 @@ export class MessageHandler {
       if (contents.length === 0) {
         return;
       }
-      const backend = await this.getSessionBackend(args.sessionDoc);
+      const backend = await this.getSessionBackend(sessionDoc);
       await backend.applyAgentBatch({
         contents,
         operationIds,
-        targetAssistantEntryId: args.assistantEntryId,
-        createId: () => args.assistantEntryId,
+        targetAssistantEntryId: target.assistantEntryId,
+        createId: () => target.assistantEntryId,
         now: () => new Date(getServerNow()).toISOString(),
-        ...(args.modelInfo ? { model: args.modelInfo } : {}),
+        ...(modelInfo ? { model: modelInfo } : {}),
       });
     };
 
     let pendingNotifications: BufferedACPUpdate[] = [];
-    for (const update of args.updates) {
+    for (const update of group.updates) {
       const { notification } = update;
       if (!isACPAgentRichContentNotification(notification)) {
         pendingNotifications.push(update);
@@ -7393,7 +7447,7 @@ export class MessageHandler {
         update.materializedContents ??
         (await materializeACPAgentRichContent({
           workspaceId: this.workspaceId,
-          sessionId: args.sessionId,
+          sessionId,
           notification,
           logger: this.logger,
           resolveSessionWorkspaceRoot: (sessionId) => this.resolveSessionWorkspaceRoot(sessionId),
@@ -7417,15 +7471,12 @@ export class MessageHandler {
       } catch (error) {
         if (!(error instanceof HistoryWriteError)) throw error;
         this.logger.error(
-          `[${args.sessionId}] Rejected ACP rich-content history notification: ${error.message}`
+          `[${sessionId}] Rejected ACP rich-content history notification: ${error.message}`
         );
-        if (args.progress) args.progress.persistedNotifications += 1;
+        group.consumed += 1;
         continue;
       }
-      if (args.progress) {
-        args.progress.persistedNotifications += 1;
-      }
-      await this.markACPNotificationsUnread(args.sessionId, args.sessionDoc, [notification]);
+      await this.recordCommittedACPNotifications(sessionDoc, group, [notification]);
     }
 
     await flushNotifications(pendingNotifications);
@@ -7465,83 +7516,45 @@ export class MessageHandler {
     const modelInfo = session?.agentClient?.currentModel;
     const modelInfoForHistory = this.sanitizeModelInfoForHistory(modelInfo);
     let sessionDoc: SessionDocument | undefined;
-    const writtenTargetKeys = new Set<string>();
-    // A group can fail after part of it persisted (text batches and rich-content
-    // uploads interleave inside appendACPUpdatesToAssistantEntry), so failure
-    // progress is tracked per notification, not per group: re-queueing an
-    // already-persisted text prefix would duplicate short chunks, which the
-    // stream merge intentionally does not deduplicate.
-    let failedGroupKey: string | null = null;
-    let failedGroupPersisted = 0;
     try {
       sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const backend = await this.getSessionBackend(sessionDoc);
       for (const group of groups) {
-        const progress = { persistedNotifications: 0 };
-        try {
-          for (const buffered of group.updates) {
-            if (buffered.notification.update.sessionUpdate === 'config_option_update') {
-              this.recordSessionObservedModelConfigOptions(
-                sessionId,
-                normalizeConfigOptions(buffered.notification.update.configOptions),
-                sessionDoc
-              );
-            }
-          }
-          const runtimeConfigPatch = mergeAcpRuntimeConfigUpdates(
-            group.updates
-              .filter(
-                ({ configGeneration }) =>
-                  configGeneration === undefined || configGeneration === state.configGeneration
-              )
-              .map((update) => update.notification)
-          );
-          if (runtimeConfigPatch && group.target.userTurnId) {
-            await backend.applyAcpRuntimeConfigPatch(group.target.userTurnId, runtimeConfigPatch);
-          } else if (runtimeConfigPatch) {
-            this.logger.debug(
-              `[${sessionId}] Ignoring ACP runtime config update without a driving user turn`
+        for (const buffered of group.updates) {
+          if (buffered.notification.update.sessionUpdate === 'config_option_update') {
+            this.recordSessionObservedModelConfigOptions(
+              sessionId,
+              normalizeConfigOptions(buffered.notification.update.configOptions),
+              sessionDoc
             );
           }
-          await this.appendACPUpdatesToAssistantEntry({
-            sessionId,
-            sessionDoc,
-            updates: group.updates,
-            assistantEntryId: group.target.assistantEntryId,
-            turnId: group.target.turnId,
-            targetSource: group.target.source,
-            modelInfo: modelInfoForHistory,
-            progress,
-          });
-        } catch (error) {
-          failedGroupKey = this.getACPUpdateTargetKey(group.target);
-          failedGroupPersisted = progress.persistedNotifications;
-          throw error;
         }
-        writtenTargetKeys.add(this.getACPUpdateTargetKey(group.target));
+        const runtimeConfigPatch = mergeAcpRuntimeConfigUpdates(
+          group.updates
+            .filter(
+              ({ configGeneration }) =>
+                configGeneration === undefined || configGeneration === state.configGeneration
+            )
+            .map((update) => update.notification)
+        );
+        if (runtimeConfigPatch && group.target.userTurnId) {
+          await backend.applyAcpRuntimeConfigPatch(group.target.userTurnId, runtimeConfigPatch);
+        } else if (runtimeConfigPatch) {
+          this.logger.debug(
+            `[${sessionId}] Ignoring ACP runtime config update without a driving user turn`
+          );
+        }
+        await this.appendACPUpdatesToAssistantEntry(sessionDoc, group, modelInfoForHistory);
       }
       span.end();
     } catch (error) {
       // A global-budget rejection is recoverable: unload idle docs now so the
       // retry below can fit, instead of waiting for the next idle sweep.
       reportIfLoroMemoryLimit(error);
-      // At-least-once: re-queue every update that was not persisted at the head
-      // of the buffer (ahead of updates enqueued during this flush), so a later
-      // flush — scheduled, forced, or the finalize drain — retries instead of
-      // silently losing a window of streamed output. The failed group's
-      // persisted prefix is skipped (grouping preserves per-target queue order).
-      let skipPersistedOfFailedGroup = failedGroupPersisted;
-      const unwritten = queue.filter((item) => {
-        const key = this.getACPUpdateTargetKey(item.target);
-        if (writtenTargetKeys.has(key)) {
-          return false;
-        }
-        if (key === failedGroupKey && skipPersistedOfFailedGroup > 0) {
-          skipPersistedOfFailedGroup -= 1;
-          return false;
-        }
-        return true;
-      });
+      // A target can fail between text and attachment writes. Filter the original queue by
+      // object identity so interleaved targets retain their order ahead of newly arrived input.
+      const consumed = new Set(groups.flatMap((group) => group.updates.slice(0, group.consumed)));
+      const unwritten = queue.filter((item) => !consumed.has(item));
       if (unwritten.length > 0) {
         state.acpUpdateBuffer = [...unwritten, ...state.acpUpdateBuffer];
       }
@@ -7575,20 +7588,25 @@ export class MessageHandler {
     }
   }
 
-  private async markACPNotificationsUnread(
-    sessionId: SessionId,
+  private async recordCommittedACPNotifications(
     sessionDoc: SessionDocument,
+    group: ACPUpdateGroup,
     notifications: readonly AcpSessionNotification[]
   ): Promise<void> {
-    if (!this.shouldMarkSessionUnread(notifications)) {
-      return;
-    }
+    // Once history commits, a later bookkeeping failure must never replay the content.
+    group.consumed += notifications.length;
+    const { sessionId } = sessionDoc;
+    if (!notifications.some(({ update }) => update.sessionUpdate === 'agent_message_chunk')) return;
     const state = this.store.get(sessionId);
     if (state.turn.phase !== 'idle' || this.hasSessionActivePresence(sessionId)) {
       return;
     }
     try {
-      await sessionDoc.setLastMessageAt();
+      // Explicit Bot bubbles and failures alert independently of private late ACP output.
+      const { userTurnId } = group.target;
+      await sessionDoc.setLastMessageAt(undefined, (meta) => ({
+        alertUser: !userTurnId || !isBotWatchdogTurn(meta, userTurnId),
+      }));
     } catch (error) {
       this.logger.debug(
         `[${sessionId}] Failed to persist unread marker for out-of-turn ACP update: ${formatErrorMessage(error)}`
@@ -9586,6 +9604,70 @@ export class MessageHandler {
   }
 
   /** The one place that changes this machine's Agents, whichever route a request took. */
+  private async controlBotTriggers(
+    operation: import('@lody/shared').MachineBotTriggersOperation,
+    actorUserId: string
+  ): Promise<import('@lody/shared').SessionBotTriggersResponse> {
+    return await dispatchBotTriggersAction(this.botRuntime.getTriggers(), operation, {
+      actorUserId,
+    });
+  }
+
+  /** Ordinary Streams carries no caller auth: verify operation-bound owner proof before dispatch. */
+  private async verifyAndControlRemoteBotTriggers(
+    operation: import('@lody/shared').MachineBotTriggersSealedOperation,
+    meta: {
+      readonly requestId: string;
+      readonly runtimeNonce: string;
+      readonly signal: AbortSignal;
+    },
+    authorize: import('@lody/loro-streams-rpc').BotTriggersOwnerAuthorizer
+  ): Promise<import('@lody/shared').SessionBotTriggersResponse> {
+    const sessionMeta = await this.resolveCodeCollabOwnerSessionMeta(operation.sessionId);
+    const parentId =
+      typeof sessionMeta?.parentSessionId === 'string'
+        ? (sessionMeta.parentSessionId as SessionId)
+        : undefined;
+    const parentMeta = parentId
+      ? await this.resolveCodeCollabOwnerSessionMeta(parentId)
+      : undefined;
+    const isChild =
+      parentId &&
+      parentMeta &&
+      sessionMeta &&
+      isContainedSession(
+        { ...sessionMeta, id: operation.sessionId },
+        { ...parentMeta, id: parentId }
+      );
+    const ownerMeta = isChild ? parentMeta : sessionMeta;
+    const verified = await verifyBotTriggersOwnerProof({
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      expectedOwnerUserId: this.userId,
+      requestId: meta.requestId,
+      runtimeNonce: meta.runtimeNonce,
+      ownerSessionId: isChild ? parentId : operation.sessionId,
+      localProjectId:
+        ownerMeta?.project?.kind === 'local' ? ownerMeta.project.localProjectId : undefined,
+      operation,
+      authorize,
+      signal: meta.signal,
+      now: getServerNow,
+    });
+    if (!verified.ok) {
+      return {
+        type: 'session/bot-triggers_response',
+        sessionId: operation.sessionId,
+        ok: false,
+        error: verified.error,
+      };
+    }
+    return await this.controlBotTriggers(
+      { sessionId: operation.sessionId, action: operation.action },
+      verified.subjectUserId
+    );
+  }
+
   private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
     const store = getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId);
     if (!store) throw new Error('This machine does not own its Agents in this workspace');
@@ -10048,7 +10130,7 @@ export class MessageHandler {
   async handleLocalMachineRpc(
     request: LocalMachineRpcRequestValidated,
     signal?: AbortSignal,
-    options?: { allowMachineOwnerGitHubCredentials?: boolean }
+    options?: { allowMachineOwnerGitHubCredentials?: boolean; verifiedActorUserId?: string }
   ): Promise<LocalMachineRpcResponse> {
     if (!isPluginMachineRequest(request) && isCodeCollabV3Method(request.method)) {
       const reader = this.collabReads;
@@ -10071,7 +10153,7 @@ export class MessageHandler {
           const result =
             method === 'code-collab/v3-context'
               ? reader.local
-              : await reader.run(method, params, 'local', target);
+              : await reader.run(method, params, 'local', target, { remote: false });
           if (
             signal?.aborted ||
             this.cleanedUp ||
@@ -10306,7 +10388,7 @@ export class MessageHandler {
   private async dispatchLocalMachineRpc(
     request: Exclude<LocalMachineRpcRequestValidated, PluginMachineRequest>,
     signal?: AbortSignal,
-    options?: { allowMachineOwnerGitHubCredentials?: boolean }
+    options?: { allowMachineOwnerGitHubCredentials?: boolean; verifiedActorUserId?: string }
   ): Promise<LocalMachineRpcResult> {
     const assertOwner = async (sessionId: SessionId): Promise<void> => {
       if (!request.ownerSessionId) {
@@ -10354,6 +10436,16 @@ export class MessageHandler {
           workspaceId: this.workspaceId,
           ...request.params,
         });
+      case 'session/list-interactions':
+      case 'session/respond-interaction':
+        if (request.machineId !== this.machineId || request.workspaceId !== this.workspaceId)
+          throw new Error('Interaction target mismatch');
+        return this.sessionInteractions(
+          request.params.sessionId as SessionId,
+          request.method === 'session/list-interactions'
+            ? { action: 'list' }
+            : { action: 'respond', reply: request.params.reply }
+        );
       case 'session/live-status':
         return await this.readSessionLiveStatus(
           request.params.sessionId as SessionId,
@@ -10931,6 +11023,19 @@ export class MessageHandler {
           allowMachineOwnerGitHubCredentials: options?.allowMachineOwnerGitHubCredentials ?? true,
           signal,
         });
+      case 'machine/bot-triggers': {
+        if (
+          request.ownerSessionId ||
+          request.workspaceId !== this.workspaceId ||
+          request.machineId !== this.machineId
+        ) {
+          throw new Error('Bot trigger scope mismatch');
+        }
+        return await this.controlBotTriggers(
+          request.params,
+          options?.verifiedActorUserId ?? this.userId
+        );
+      }
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(
           request.params.configId as AgentConfigId | undefined
@@ -14128,6 +14233,7 @@ export class MessageHandler {
         extractPermissionResponsePromptFromRequest(requestId, request, toolCall)
       );
     };
+    let promptTool: unknown;
     let unsubscribeAuthenticToolCall: (() => void) | undefined;
     if (this.workspaceDocument.isEncryptedWorkspace?.()) {
       unsubscribeAuthenticToolCall = this.subscribeAuthenticEncryptedToolCall(
@@ -14142,31 +14248,64 @@ export class MessageHandler {
         request
       );
       recordAuthenticToolCallPrompt(initialToolCall);
+      promptTool = initialToolCall;
     }
 
-    const pendingRequests = this.pendingPermissionRequests.get(sessionId) ?? new Set<string>();
-    pendingRequests.add(requestId);
-    this.pendingPermissionRequests.set(sessionId, pendingRequests);
-    permissionHold?.beginPermissionWait(requestId);
+    // Preserve streamed details (command, paths, plan) even if no renderer has
+    // hydrated this turn. Encrypted prompts always come from the ACP owner.
+    let ownerId = permissionAssistantEntryId;
+    if (!ownerId) {
+      // Legacy and background adapters can request approval outside an active turn.
+      const [owner] = await backend
+        .readHistorySelection((rows) => {
+          const index = rows.findIndex(
+            (row) =>
+              row.role === 'assistant' &&
+              row.items?.some(
+                (item) =>
+                  item.type === 'tool_call' &&
+                  (item.permissionRequest as { requestId?: unknown } | undefined)?.requestId ===
+                    requestId
+              )
+          );
+          return index < 0 ? [] : [index];
+        })
+        .catch(() => []);
+      ownerId = owner?.id;
+    }
+    if (
+      !promptTool &&
+      permissionAssistantEntryId &&
+      !this.workspaceDocument.isEncryptedWorkspace?.()
+    ) {
+      const read = await backend.readTurn(permissionAssistantEntryId).catch(() => undefined);
+      if (read?.state === 'ready') {
+        promptTool = (read.turn as SessionHistoryInput).items?.find(
+          (item) => item.type === 'tool_call' && item.toolCallId === request.toolCall.toolCallId
+        );
+      }
+    }
+    const parsed = PendingInteractionSchema.safeParse({
+      interactionId: crypto.randomUUID(),
+      turnId: ownerId,
+      createdAt: getServerNow(),
+      toolCall: applyPermissionRequestToToolCall(requestId, request, promptTool),
+    });
+    if (
+      !parsed.success ||
+      signal?.aborted ||
+      this.deletedSessionIds.has(sessionId) ||
+      (permissionHold && !permissionHold.isCurrentTurn())
+    ) {
+      unsubscribeAuthenticToolCall?.();
+      await persistCancellationIfNeeded();
+      this.logger.warn(`[${sessionId}] Cannot publish permission request, cancelling`);
+      return { outcome: { outcome: 'cancelled' } };
+    }
+    const pendingRequests =
+      this.pendingPermissionRequests.get(sessionId) ?? new Map<string, ActiveInteraction>();
 
     let releasePermissionPresence: (() => void) | undefined;
-    try {
-      // The durable marker rides the same meta write as the status. Status is
-      // repaired to idle by the heartbeat TTL; this is not, because an offline
-      // machine mid-question is still waiting on the user.
-      await doc.setStatus(SessionStatusFactory.requestPermission(), {
-        awaitingUserSince: getServerNow(),
-      });
-      this.setSessionActivePresencePhase(sessionId, 'requestPermission');
-      releasePermissionPresence = this.sessionActivePresence?.beginPermissionWait?.(sessionId);
-    } catch (error) {
-      this.logger.error(
-        `[${sessionId}] Failed to mark session as waiting for permission: ${formatErrorMessage(
-          error
-        )}`
-      );
-    }
-
     let resolved = false;
     const permissionUserId = historyUserId ?? metaUserId ?? this.userId;
 
@@ -14184,47 +14323,6 @@ export class MessageHandler {
       toolKind: request.toolCall.kind ?? undefined,
       requestKind: requestKind === 'ask_user_question' ? requestKind : undefined,
     };
-    const permissionInboxRecordPromise = notificationService
-      ? notificationService.recordPermissionRequested(notificationInput)
-      : Promise.resolve();
-    if (notificationService) {
-      void this.runTurnCloudSideEffect(
-        sessionId,
-        'permission inbox record',
-        () => permissionInboxRecordPromise
-      );
-    }
-
-    if (notificationService) {
-      // Ordinary push owns the alert. Live Activity remains a silent projection;
-      // provider acceptance is not proof that the user saw a permission request.
-      void this.runTurnCloudSideEffect(sessionId, 'permission notification', async () => {
-        if (this.isRecipientDesktopOpen(permissionUserId)) {
-          // The open Lody desktop shows the request; only the mobile push is skipped.
-          this.logger.debug(`[${sessionId}] Permission push skipped: recipient desktop is open`);
-          return;
-        }
-        const invocation = this.executionService.getActiveInvocationContext(sessionId);
-        const presentation =
-          invocation && invocation.requesterUserId === permissionUserId
-            ? await this.buildNotificationPresentation(
-                sessionId,
-                invocation.notificationOriginTurnIds.length
-                  ? invocation.notificationOriginTurnIds
-                  : [invocation.sourceTurnId]
-              )
-            : undefined;
-        if (!resolved)
-          await notificationService.notifyPermissionRequested({
-            ...notificationInput,
-            presentation,
-          });
-      });
-      void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
-    }
-
-    this.permissionRequestStartTimes.set(requestId, Date.now());
-
     return new Promise<RequestPermissionResponse>((resolve) => {
       let unsubscribe: (() => void) | null = null;
       let unsubscribeConfig: (() => void) | undefined;
@@ -14256,10 +14354,12 @@ export class MessageHandler {
 
       const resolveWithOutcome = async (
         outcome: RequestPermissionResponse['outcome'],
-        persistOutcome = false
-      ) => {
-        if (resolved || resolving) return;
+        persistOutcome = false,
+        directReply = false
+      ): Promise<boolean> => {
+        if (resolved || resolving) return false;
         resolving = true;
+        let accepted = true;
         let effectiveOutcome = stripPermissionOutcomeE2eeIntent(
           outcome as PermissionOutcome
         ) as RequestPermissionResponse['outcome'];
@@ -14273,19 +14373,25 @@ export class MessageHandler {
             ) {
               const storedOutcome = stopSignal?.aborted ? undefined : await readStoredOutcome();
               if (storedOutcome) {
+                accepted = false;
                 effectiveOutcome = stripPermissionOutcomeE2eeIntent(
                   storedOutcome as PermissionOutcome
                 ) as RequestPermissionResponse['outcome'];
               }
             } else {
-              const applied = await updatePermissionOutcomeInHistory(
-                doc,
-                requestId,
-                effectiveOutcome,
-                this.logger,
-                backend
-              );
+              const applied = directReply
+                ? await backend.respondPermission(requestId, outcome as PermissionOutcome, {
+                    turnId: ownerId,
+                  })
+                : await updatePermissionOutcomeInHistory(
+                    doc,
+                    requestId,
+                    effectiveOutcome,
+                    this.logger,
+                    backend
+                  );
               if (!applied && !stopSignal?.aborted) {
+                accepted = false;
                 // A user decision may have committed while the automatic path was
                 // awaiting its history read. The history writer is conditional;
                 // adopt the already-persisted outcome instead of returning the
@@ -14302,6 +14408,7 @@ export class MessageHandler {
             this.logger.error(
               `[${sessionId}] Failed to persist automatic permission outcome: ${formatErrorMessage(error)}`
             );
+            accepted = false;
             effectiveOutcome = { outcome: 'cancelled' };
           }
         }
@@ -14311,16 +14418,31 @@ export class MessageHandler {
         // (if sealed) so all devices converge even when concurrent responses race.
         if (backend.kind === 'roost' && backend.adoptPermissionOutcome) {
           try {
-            await backend.adoptPermissionOutcome(requestId, effectiveOutcome, {
-              ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
-            });
+            const adopted = await backend.adoptPermissionOutcome(
+              requestId,
+              directReply && accepted ? outcome : effectiveOutcome,
+              {
+                ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
+              }
+            );
+            if (directReply && this.workspaceDocument.isEncryptedWorkspace?.() && !adopted) {
+              accepted = false;
+              effectiveOutcome = { outcome: 'cancelled' };
+            }
           } catch (error) {
+            if (directReply && this.workspaceDocument.isEncryptedWorkspace?.()) {
+              accepted = false;
+              effectiveOutcome = { outcome: 'cancelled' };
+            }
             this.logger.debug(
               `[${sessionId}] Failed to persist adopted Roost permission outcome ${requestId}: ${formatErrorMessage(error)}`
             );
           }
         }
 
+        // Publication may still be in flight when a second device answers.
+        // Finish it before releasing presence and restoring the running state.
+        await waitingStatus;
         resolved = true;
         resolving = false;
         cleanup();
@@ -14338,8 +14460,11 @@ export class MessageHandler {
         }
 
         // A drained tool must not clear a still-pending question's waiting state.
-        pendingRequests.delete(requestId);
-        if (pendingRequests.size === 0) {
+        if (pendingRequests.get(requestId) === wait) pendingRequests.delete(requestId);
+        if (
+          pendingRequests.size === 0 &&
+          this.pendingPermissionRequests.get(sessionId) === pendingRequests
+        ) {
           this.pendingPermissionRequests.delete(sessionId);
           try {
             await doc.clearAwaitingUser();
@@ -14423,7 +14548,8 @@ export class MessageHandler {
 
         // A decision can finish persisting concurrently with Stop. Never release
         // an approval to the adapter once its owning turn has been stopped.
-        resolve({ outcome: stopSignal?.aborted ? { outcome: 'cancelled' } : effectiveOutcome });
+        resolve({ outcome: signal?.aborted ? { outcome: 'cancelled' } : effectiveOutcome });
+        return accepted && !signal?.aborted;
       };
 
       // Check if outcome already exists (e.g., from a previous device). Reads the
@@ -14537,6 +14663,98 @@ export class MessageHandler {
           checkingHistory = false;
         }
       };
+
+      const wait: ActiveInteraction = {
+        interaction: parsed.data,
+        respond: async ({ outcome }) => {
+          if (
+            outcome.outcome === 'selected' &&
+            !request.options.some((o) => o.optionId === outcome.optionId)
+          )
+            return false;
+          if (this.workspaceDocument.isEncryptedWorkspace?.()) {
+            const prompt = extractPermissionResponsePrompt(wait.interaction.toolCall);
+            if (!prompt) return false;
+            const verified = await this.workspaceDocument.verifyEncryptedPermissionResponse({
+              sessionId,
+              requestId,
+              prompt,
+              outcome: outcome as PermissionOutcome,
+              localProjectIds: await this.resolveSessionExecutionScope(sessionId),
+            });
+            if (!verified.allowed) return false;
+          }
+          if (
+            signal?.aborted ||
+            this.deletedSessionIds.has(sessionId) ||
+            this.pendingPermissionRequests.get(sessionId)?.get(requestId) !== wait ||
+            (permissionHold && !permissionHold.isCurrentTurn())
+          )
+            return false;
+          return resolveWithOutcome(outcome as PermissionOutcome, true, true);
+        },
+      };
+      pendingRequests.set(requestId, wait);
+      this.pendingPermissionRequests.set(sessionId, pendingRequests);
+      permissionHold?.beginPermissionWait(requestId);
+      const waitingStatus = (async () => {
+        try {
+          // The durable marker rides the same meta write as the status. Status is
+          // repaired to idle by the heartbeat TTL; this is not, because an offline
+          // machine mid-question is still waiting on the user.
+          await doc.setStatus(SessionStatusFactory.requestPermission(), {
+            awaitingUserSince: getServerNow(),
+          });
+          this.setSessionActivePresencePhase(sessionId, 'requestPermission');
+          releasePermissionPresence = this.sessionActivePresence?.beginPermissionWait?.(sessionId);
+        } catch (error) {
+          this.logger.error(
+            `[${sessionId}] Failed to mark session as waiting for permission: ${formatErrorMessage(
+              error
+            )}`
+          );
+        }
+      })();
+      const permissionInboxRecordPromise = notificationService
+        ? notificationService.recordPermissionRequested(notificationInput)
+        : Promise.resolve();
+      if (notificationService) {
+        void this.runTurnCloudSideEffect(
+          sessionId,
+          'permission inbox record',
+          () => permissionInboxRecordPromise
+        );
+      }
+
+      if (notificationService) {
+        // Ordinary push owns the alert. Live Activity remains a silent projection;
+        // provider acceptance is not proof that the user saw a permission request.
+        void this.runTurnCloudSideEffect(sessionId, 'permission notification', async () => {
+          if (this.isRecipientDesktopOpen(permissionUserId)) {
+            // The open Lody desktop shows the request; only the mobile push is skipped.
+            this.logger.debug(`[${sessionId}] Permission push skipped: recipient desktop is open`);
+            return;
+          }
+          const invocation = this.executionService.getActiveInvocationContext(sessionId);
+          const presentation =
+            invocation && invocation.requesterUserId === permissionUserId
+              ? await this.buildNotificationPresentation(
+                  sessionId,
+                  invocation.notificationOriginTurnIds.length
+                    ? invocation.notificationOriginTurnIds
+                    : [invocation.sourceTurnId]
+                )
+              : undefined;
+          if (!resolved)
+            await notificationService.notifyPermissionRequested({
+              ...notificationInput,
+              presentation,
+            });
+        });
+        void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
+      }
+
+      this.permissionRequestStartTimes.set(requestId, Date.now());
 
       unsubscribe = subscribeSessionChanges(doc, () => {
         void checkForOutcome();
@@ -14714,13 +14932,21 @@ export class MessageHandler {
    * Persists runtime and host-control warnings as system notices, keeping titles
    * and replay prompts free of diagnostic text. Ordinary runtime warnings dedupe
    * by message; a supplied notice identity upserts an exact turn/phase diagnostic
-   * so a later turn can still report the same error.
+   * so a later turn can still report the same error. A machine condition is told
+   * in one conversation only: Settings keeps showing a missing sandbox, and a daemon restart
+   * tells it again.
    */
   private async recordAgentWarning(
     sessionId: SessionId,
     warning: AgentSessionWarning,
     options?: { noticeId: string }
   ): Promise<void> {
+    const condition = warning.machineCondition ? `${warning.source}\0${warning.message}` : null;
+    if (condition && this.toldMachineConditions.has(condition)) {
+      this.logger.debug(`[${sessionId}] Machine condition already told: ${warning.message}`);
+      return;
+    }
+    if (condition) this.toldMachineConditions.add(condition);
     try {
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       // Order the notice after the user turn that triggered it (RPC fast-path turns).
@@ -14734,6 +14960,7 @@ export class MessageHandler {
           message: warning.message,
           ...(warning.source ? { source: warning.source } : {}),
           ...(warning.branch ? { branch: warning.branch } : {}),
+          ...(warning.machineCondition ? { machineCondition: true } : {}),
         },
       };
       const systemNotice: SessionHistoryInput = {
@@ -14757,6 +14984,7 @@ export class MessageHandler {
         message: warning.message,
       });
     } catch (error) {
+      if (condition) this.toldMachineConditions.delete(condition);
       this.logger.debug(
         `[${sessionId}] Failed to record agent warning: ${formatErrorMessage(error)}`
       );
@@ -15049,18 +15277,21 @@ export class MessageHandler {
       }
 
       const addedProject = this.localProjectControlService.prepareProject(request.rootPath);
-      await this.upsertLocalProjectMetaInCurrentWorkspace({
-        localProjectId: addedProject.localProjectId,
-        name: addedProject.name,
-        rootPath: addedProject.rootPath,
-      });
+      const stored = await this.upsertLocalProjectMetaInCurrentWorkspace(
+        {
+          localProjectId: addedProject.localProjectId,
+          name: addedProject.name,
+          rootPath: addedProject.rootPath,
+        },
+        request.name
+      );
 
       return {
         ok: true,
         type: 'local-project/add',
         result: {
           localProjectId: addedProject.localProjectId,
-          name: addedProject.name,
+          name: stored.name,
           rootPath: addedProject.rootPath,
           workspaceIds: [this.workspaceId],
         },
@@ -15120,11 +15351,10 @@ export class MessageHandler {
     return rootPaths as Record<LocalProjectId, string>;
   }
 
-  private async upsertLocalProjectMetaInCurrentWorkspace(entry: {
-    localProjectId: LocalProjectId;
-    name: string;
-    rootPath: string;
-  }): Promise<void> {
+  private async upsertLocalProjectMetaInCurrentWorkspace(
+    entry: { localProjectId: LocalProjectId; name: string; rootPath: string },
+    requestedName?: string
+  ): Promise<{ name: string }> {
     const existing = await readMachineLocalProjects(
       this.workspaceDocument.repo,
       this.workspaceId,
@@ -15133,14 +15363,14 @@ export class MessageHandler {
     const previous = existing[entry.localProjectId];
     const nowMs = getServerNow();
 
-    await upsertMachineLocalProject(
+    return await upsertMachineLocalProject(
       this.workspaceDocument.repo,
       this.workspaceId,
       this.machineId,
       {
         ...(previous ?? {}),
         id: entry.localProjectId,
-        name: entry.name,
+        name: previous?.name ?? entry.name,
         rootPath: entry.rootPath,
         createdAtMs: previous?.createdAtMs ?? nowMs,
         lastOpenedAtMs: nowMs,
@@ -15151,6 +15381,7 @@ export class MessageHandler {
         reason: 'local-project-add',
         refreshGitHubRemote: true,
         standaloneVisible: true,
+        name: requestedName,
       }
     );
   }
@@ -15699,18 +15930,19 @@ export class MessageHandler {
           /* The repository name remains a useful fallback. */
         }
       }
-      const presentation = resolveNotificationPresentation(meta, inputs, projectName);
+      let reply: SessionTurn | undefined;
       if (assistantTurnId) {
         try {
-          const reply = await backend.history.readTurn(assistantTurnId);
-          if (reply.state === 'ready') {
-            presentation.replyPreview = notificationReplyPreview(reply.turn);
-          }
+          const read = await backend.history.readTurn(assistantTurnId);
+          if (read.state === 'ready') reply = read.turn;
         } catch {
           // An unavailable reply must not discard the existing display context.
         }
       }
-      return presentation;
+      return resolveNotificationPresentation(meta, inputs, {
+        localProjectName: projectName,
+        reply,
+      });
     } catch {
       return undefined;
     }

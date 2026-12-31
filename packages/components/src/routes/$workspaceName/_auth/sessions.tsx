@@ -14,7 +14,8 @@ export function SessionsRoute() {
   // Pending router updates re-render this route while chat loads. Redirect
   // once per index visit, without re-submitting the pending navigation.
   useEffect(() => {
-    if (isIndex) void navigate({ to: '/$workspaceName/chat', params: { workspaceName }, replace: true });
+    if (isIndex)
+      void navigate({ to: '/$workspaceName/chat', params: { workspaceName }, replace: true });
   }, [isIndex, navigate, workspaceName]);
 
   return isIndex ? null : <Outlet />;

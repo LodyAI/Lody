@@ -1,7 +1,9 @@
+import { usePendingInteractions } from '@/components/sessions/use-pending-interactions';
 import * as stylex from '@stylexjs/stylex';
 import {
   canManageWorkspaceBot,
   extractPromptPreviewFromInputBlocks,
+  findManagedActiveWorkspaceBot,
   normalizeSessionInputBlocks,
   resolveActiveAssistantTurnId,
   resolveSessionConversationConfig,
@@ -26,9 +28,7 @@ import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
 import {
   forwardRef,
-  lazy,
   memo,
-  Suspense,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -47,9 +47,9 @@ import {
 } from '@/atoms';
 import { browserOnlineAtom } from '@/atoms/control-connection';
 import { localMachineIdAtom } from '@/atoms/local-probe';
+import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { developerModeEnabledAtom } from '@/atoms/settings';
 import {
   ConversationLoadFailed,
   ConversationSkeleton,
@@ -149,10 +149,6 @@ import { ConnectorSetupDialog, type ConnectorSetupCompletedEvent } from './conne
 
 const NOOP_CAPTURE_RUN_CONFIG = () => undefined;
 
-const LazyBotObservabilityHeaderButton = lazy(() =>
-  import('./bot-observability-panel').then((m) => ({ default: m.BotObservabilityHeaderButton }))
-);
-
 const DISPATCHING_TIMEOUT_MS = 3000;
 const TITLE_SYNCING_INDICATOR_DELAY_MS = 400;
 
@@ -181,7 +177,7 @@ interface BotChatSurfaceProps {
   onNavigateSession?: (target: SessionNavigationTarget) => void;
   onRestoreSession?: () => void | Promise<void>;
   onThreadHostStateChange?: (state: BotThreadHostState) => void;
-  /** Optional portal container in the top bar for the observability button. */
+  /** Optional portal container in the top bar for `toolbarEndSlot`. */
   toolbarContainer?: HTMLElement | null;
   /** Optional slot rendered at the end of the top bar toolbar (e.g. sidebar toggle). */
   toolbarEndSlot?: React.ReactNode;
@@ -292,7 +288,6 @@ export const BotChatSurface = memo(
     const conversationFontSize = useAtomValue(conversationFontSizeAtom);
     const queuedMessageBehavior = useAtomValue(queuedMessageBehaviorAtom);
     const steerForceInterrupt = useAtomValue(steerForceInterruptAtom);
-    const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
 
     const { members: workspaceMembers, isMultiMember } = useWorkspaceMembers();
     const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
@@ -567,14 +562,27 @@ export const BotChatSurface = memo(
     const permissionSessionHistory = sessionHistory as Parameters<
       typeof FloatingPermissionRequest
     >[0]['sessionHistory'];
-    const isAwaitingQuestion = hasPendingAskUserQuestion(
-      liveSessionStatus ?? undefined,
-      permissionSessionHistory
-    );
+    const interactions = usePendingInteractions({
+      runtime,
+      machineId: session.machineId,
+      sessionId: session.id,
+      userId: currentUserId,
+      supported:
+        !isArchivedSession && (sessionMachine?.protocolCapabilities?.pendingInteractions ?? 0) >= 1,
+      visible: isVisible,
+      connection: sessionMachineOnlineStatus,
+      status: liveSessionStatus?.type,
+      awaitingUserSince: session.awaitingUserSince,
+    });
+    const isAwaitingQuestion = interactions
+      ? interactions.pending.some((entry) => entry.askQuestionMeta !== null)
+      : hasPendingAskUserQuestion(liveSessionStatus ?? undefined, permissionSessionHistory);
     const shouldReplaceComposerWithPermission =
       !isArchivedSession &&
-      (hasPendingPermissionRequest(liveSessionStatus ?? undefined, permissionSessionHistory) ||
-        isAwaitingQuestion);
+      (interactions
+        ? interactions.pending.length > 0
+        : hasPendingPermissionRequest(liveSessionStatus ?? undefined, permissionSessionHistory) ||
+          isAwaitingQuestion);
 
     const pendingSenderUserId = currentUserId;
     const pendingSender = useWorkspaceSenderProfile({
@@ -878,16 +886,17 @@ export const BotChatSurface = memo(
       ]
     );
 
+    const stopTurnId = interactions?.pending[0]?.turnId ?? activeAssistantTurnId;
     const handleStop = useCallback(async () => {
-      if (!activeAssistantTurnId) return;
+      if (!stopTurnId) return;
       try {
-        await requestSessionCancel(session.id, activeAssistantTurnId);
+        await requestSessionCancel(session.id, stopTurnId);
       } catch (error) {
         toast.error(t('sessions.stopError', 'Failed to stop'), {
           description: getErrorMessage(error),
         });
       }
-    }, [activeAssistantTurnId, requestSessionCancel, session.id, t]);
+    }, [stopTurnId, requestSessionCancel, session.id, t]);
 
     const handleRemoveQueueItem = useCallback(
       async (itemId: string) => {
@@ -961,17 +970,6 @@ export const BotChatSurface = memo(
         ? t('bot.runConfig.ownerOnly', 'Only the Bot owner can change model settings')
         : undefined;
 
-    const observabilityNode = developerModeEnabled ? (
-      <Suspense fallback={null}>
-        <LazyBotObservabilityHeaderButton
-          coordinatorSessionId={session.id}
-          machineId={session.machineId}
-          history={sessionHistory}
-          conversationView={conversationView ?? null}
-        />
-      </Suspense>
-    ) : null;
-
     const leadingColleagueItem =
       isOwnPrimaryBot && leadingColleagueBotId
         ? (botMentionItems.find(
@@ -1004,18 +1002,36 @@ export const BotChatSurface = memo(
     const showInitialSkeleton =
       contentSyncState === 'cold' && sessionHistoryLength === 0 && !sessionDocSynced;
 
+    const connectorTargetBot = useMemo(
+      () =>
+        findManagedActiveWorkspaceBot(
+          workspaceBots,
+          connectorSetupRequest?.botId,
+          workspaceId as WorkspaceId | undefined,
+          currentUserId
+        ),
+      [connectorSetupRequest?.botId, currentUserId, workspaceBots, workspaceId]
+    );
+    const connectorTargetMachine = useAtomValue(
+      getMachineMetaByIdAtomFamily(connectorTargetBot?.machineId ?? undefined)
+    );
+
     const handleConnectorSetupCompleted = useCallback(
       (event: ConnectorSetupCompletedEvent) => {
         const label = event.remoteBotName
           ? `${event.pluginId} (${event.remoteBotName})`
           : event.pluginId;
+        const targetBotNote =
+          connectorTargetBot && connectorTargetBot.id !== bot?.id
+            ? ` for Bot "${connectorTargetBot.name}" (botId: ${connectorTargetBot.id})`
+            : '';
         const prompt =
           event.kind === 'connected'
-            ? `Connected ${label} (connectionId: ${event.connectionId}).`
-            : `Owner paired for ${label} (connectionId: ${event.connectionId}).`;
+            ? `Connected ${label}${targetBotNote} (connectionId: ${event.connectionId}).`
+            : `Owner paired for ${label}${targetBotNote} (connectionId: ${event.connectionId}).`;
         void dispatchInputBlocks([{ type: 'text', text: prompt }]);
       },
-      [dispatchInputBlocks]
+      [bot?.id, connectorTargetBot, dispatchInputBlocks]
     );
 
     const handleGenuiSendPrompt = useCallback(
@@ -1036,9 +1052,26 @@ export const BotChatSurface = memo(
           toast.error(t('bot.triggers.ownerOnly', 'Only the Bot owner can configure connectors'));
           return;
         }
+        if (
+          request.botId &&
+          !findManagedActiveWorkspaceBot(
+            workspaceBots,
+            request.botId,
+            workspaceId as WorkspaceId | undefined,
+            currentUserId
+          )
+        ) {
+          toast.error(
+            t(
+              'bot.triggers.targetBotUnavailable',
+              'Target Bot is not available or not owned by you'
+            )
+          );
+          return;
+        }
         setConnectorSetupRequest(request);
       },
-      [canManageBot, t]
+      [canManageBot, currentUserId, t, workspaceBots, workspaceId]
     );
 
     const genuiHost = useSessionGenuiHost(genuiTurnNotes, {
@@ -1053,13 +1086,10 @@ export const BotChatSurface = memo(
     });
 
     return (
-      <SessionLinkProvider enabled={Boolean(onNavigateSession)} onNavigate={onNavigateSession}>
+      <SessionLinkProvider enabled={Boolean(onNavigateSession)}>
         {toolbarContainer
           ? createPortal(
-              <div {...stylex.props(styles.toolbarRow)}>
-                {observabilityNode}
-                {toolbarEndSlot}
-              </div>,
+              <div {...stylex.props(styles.toolbarRow)}>{toolbarEndSlot}</div>,
               toolbarContainer
             )
           : null}
@@ -1124,6 +1154,7 @@ export const BotChatSurface = memo(
                 liftAboveKeyboard={isMobile}
                 sessionId={session.id}
                 sessionStatus={liveSessionStatus ?? undefined}
+                interactions={interactions}
                 sessionHistory={permissionSessionHistory}
                 onStop={() => {
                   void handleStop();
@@ -1225,15 +1256,29 @@ export const BotChatSurface = memo(
             </div>
           </div>
         </SessionConversationPage>
-        {canManageBot && !isArchivedSession && workspaceId && connectorSetupRequest ? (
+        {canManageBot &&
+        !isArchivedSession &&
+        workspaceId &&
+        connectorSetupRequest &&
+        (!connectorSetupRequest.botId || connectorTargetBot) ? (
           <ConnectorSetupDialog
-            key={`${connectorSetupRequest.pluginId}:${connectorSetupRequest.mode}:${connectorSetupRequest.connectionId ?? ''}`}
+            key={`${connectorSetupRequest.botId ?? ''}:${connectorSetupRequest.pluginId}:${connectorSetupRequest.mode}:${connectorSetupRequest.connectionId ?? ''}`}
             request={connectorSetupRequest}
-            coordinatorSessionId={session.id}
-            machineId={session.machineId}
+            coordinatorSessionId={
+              connectorTargetBot ? connectorTargetBot.activeSessionId : session.id
+            }
+            machineId={connectorTargetBot ? connectorTargetBot.machineId : session.machineId}
             workspaceId={workspaceId as WorkspaceId}
-            botName={botProfile?.name || bot?.name || session.title || 'Bot'}
-            machineName={sessionMachine?.name || session.machineId}
+            botName={
+              connectorTargetBot
+                ? connectorTargetBot.name
+                : botProfile?.name || bot?.name || session.title || 'Bot'
+            }
+            machineName={
+              connectorTargetBot
+                ? connectorTargetMachine?.name || connectorTargetBot.machineId
+                : sessionMachine?.name || session.machineId
+            }
             onClose={() =>
               setConnectorSetupRequest((current) =>
                 current === connectorSetupRequest ? null : current

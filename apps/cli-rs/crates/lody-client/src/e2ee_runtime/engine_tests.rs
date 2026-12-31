@@ -38,6 +38,8 @@ fn content_grant_is_never_the_raw_credential_empty_or_expired() {
     let grant = |token: &str, expires_at_epoch_ms| lody_ports::StreamsSyncToken {
         token: token.to_string(),
         sync_url: "https://streams.invalid".to_string(),
+        shard_host_suffix: None,
+        route_candidates: Vec::new(),
         expires_at_epoch_ms,
     };
     assert!(is_usable_content_grant(
@@ -2122,6 +2124,227 @@ async fn clear_runtime_secrets_scrubs_sync_state_and_bounds_contended_async_lock
     drop(_vault_hold);
 }
 
+#[tokio::test]
+async fn pairing_session_store_isolated_between_engines_and_cleared_on_logout() {
+    use lody_core::{
+        AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, ServerId, ServerProfile,
+        StreamsTokenPort, WellKnownDiscoveryDoc,
+    };
+    use lody_ports::{
+        MachineAccessCheck, MachineAccessDecision, MachineId, StreamsSyncToken, UserId,
+        VirtualClock,
+    };
+    use loro_e2ee::CustodyScope;
+
+    struct StubBackend(ServerProfile);
+    #[async_trait]
+    impl AuthAndAccessPort for StubBackend {
+        async fn verify_machine_access(
+            &self,
+            _: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn verify_delegated_machine_access(
+            &self,
+            _: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(None)
+        }
+    }
+    #[async_trait]
+    impl StreamsTokenPort for StubBackend {
+        async fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("offline"))
+        }
+    }
+    impl LodyControlBackend for StubBackend {
+        fn profile(&self) -> &ServerProfile {
+            &self.0
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+    }
+    struct StubBridge;
+    #[async_trait]
+    impl ClientHostBridge for StubBridge {
+        async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    let make_engine = || {
+        let profile = ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-pair-iso".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let (client_io, _server_io) = tokio::io::duplex(4 * 1024);
+        let repo = RepoClient::new(
+            Box::new(loro_repo_client::FramedStreamTransport::new(client_io)),
+            loro_repo_client::ClientOptions::default(),
+        );
+        LoroE2eeRuntimeEngine::new(
+            repo,
+            Arc::new(StubBackend(profile)) as Arc<dyn LodyControlBackend>,
+            Arc::new(StubBridge),
+            Arc::new(loro_e2ee::MemE2eeStore::default()) as Arc<dyn loro_e2ee::E2eeStore>,
+            Arc::new(VirtualClock::new(10_000)),
+        )
+    };
+
+    let engine_a = make_engine();
+    let engine_b = make_engine();
+    let ws = WorkspaceId("ws-pair-isolation".to_string());
+
+    let started = engine_a
+        .handle_s5_rpc(
+            "e2eePairStart",
+            serde_json::json!({
+                "mode": "approver",
+                "workspaceId": ws.0,
+            }),
+        )
+        .await
+        .expect("start approver pairing on engine_a");
+    let session_a = started["pairingSessionId"]
+        .as_str()
+        .expect("pairingSessionId")
+        .to_string();
+
+    let scope = CustodyScope {
+        server_id: ServerId::official_cloud().as_str().to_string(),
+        group_id: [0x22u8; 32],
+    };
+    engine_a
+        .pairing_sessions
+        .insert_approver_shows_requester_for_test(
+            "req-secret-a".to_string(),
+            ws.clone(),
+            scope.clone(),
+        );
+
+    assert!(!engine_a.pairing_sessions.is_empty());
+    assert!(
+        engine_b.pairing_sessions.is_empty(),
+        "two LoroE2eeRuntimeEngine instances must never share pairing state"
+    );
+    let poll_on_b = engine_b
+        .handle_s5_rpc(
+            "e2eePairPoll",
+            serde_json::json!({ "pairingSessionId": session_a }),
+        )
+        .await
+        .expect_err("engine_b must not observe engine_a's pairing session");
+    assert_eq!(poll_on_b.kind, PortErrorKind::InvalidInput);
+
+    engine_a.clear_runtime_secrets().await;
+    assert!(
+        engine_a.pairing_sessions.is_empty(),
+        "clear_runtime_secrets must clear all in-flight pairing state"
+    );
+    assert!(
+        !engine_a
+            .pairing_sessions
+            .has_approver_shows_requester("req-secret-a")
+    );
+    let poll_after_clear = engine_a
+        .handle_s5_rpc(
+            "e2eePairPoll",
+            serde_json::json!({ "pairingSessionId": session_a }),
+        )
+        .await
+        .expect_err("cleared engine_a must not retain pairing session");
+    assert_eq!(poll_after_clear.kind, PortErrorKind::InvalidInput);
+
+    engine_b
+        .pairing_sessions
+        .insert_approver_shows_requester_for_test("req-secret-b".to_string(), ws.clone(), scope);
+    assert!(!engine_b.pairing_sessions.is_empty());
+    engine_b
+        .execute_e2ee_command(&ws, "lock", serde_json::json!({ "reason": "logout" }))
+        .await
+        .expect("logout lock succeeds");
+    assert!(
+        engine_b.pairing_sessions.is_empty(),
+        "logout path must clear PairingSessionStore"
+    );
+}
+
+#[tokio::test]
+async fn local_only_offline_backend_rejects_remote_calls_and_captures_bootstrap_only() {
+    use super::custody::LocalOnlyOfflineBackend;
+    use loro_e2ee::{BackendError, E2eeBackend as _};
+
+    let gid = [0x99u8; 32];
+    let offline = LocalOnlyOfflineBackend::offline();
+    assert!(matches!(
+        offline.fetch_ledger_events(&gid, 0, 4).await,
+        Err(BackendError::Unsupported("local_only_offline"))
+    ));
+    assert!(matches!(
+        offline.append_ledger_event(&gid, 0, vec![1, 2]).await,
+        Err(BackendError::Unsupported("local_only_offline"))
+    ));
+    assert!(matches!(
+        offline.fetch_latest_snapshot(&gid).await,
+        Err(BackendError::Unsupported("local_only_offline"))
+    ));
+
+    let capture = LocalOnlyOfflineBackend::local_create_capture();
+    let rec0 = vec![10u8, 20, 30];
+    let rec1 = vec![40u8, 50];
+    assert!(matches!(
+        capture.append_ledger_event(&gid, 1, rec0.clone()).await,
+        Err(BackendError::Conflict)
+    ));
+    let r0 = capture
+        .append_ledger_event(&gid, 0, rec0.clone())
+        .await
+        .expect("append seq 0");
+    assert_eq!(r0.seq, 1);
+    let r1 = capture
+        .append_ledger_event(&gid, 1, rec1.clone())
+        .await
+        .expect("append seq 1");
+    assert_eq!(r1.seq, 2);
+    let page = capture
+        .fetch_ledger_events(&gid, 0, 4)
+        .await
+        .expect("fetch captured bootstrap events");
+    assert_eq!(page.events.len(), 2);
+    assert_eq!(page.events[0].signed_event_cbor, rec0);
+    assert_eq!(page.events[1].signed_event_cbor, rec1);
+    assert!(matches!(
+        capture.fetch_latest_snapshot(&gid).await,
+        Err(BackendError::Unsupported("local_only_offline"))
+    ));
+}
+
 mod rotate_epoch_staging_tests {
     use super::*;
     use crate::host_bridge::{ClientHostBridge, KekCustodyPort};
@@ -2162,6 +2385,7 @@ mod rotate_epoch_staging_tests {
     use parking_lot::Mutex;
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use zeroize::Zeroizing;
 
     struct TestControlBackend(ServerProfile);
 

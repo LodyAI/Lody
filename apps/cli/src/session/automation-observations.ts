@@ -1,19 +1,15 @@
 import { createHash } from 'node:crypto';
 import type { RateLimitsSnapshot } from 'acp-extension-core';
-import type {
-  AcpCommandSummary,
-  SessionId,
-  SessionMeta,
-  SessionTurnInputConfig,
-  SessionContextWindowUsage,
-  SessionPromptCacheObservation,
+import {
+  supportsNativeCompact,
+  type SessionId,
+  type SessionMeta,
+  type SessionTurnInputConfig,
+  type SessionContextWindowUsage,
+  type SessionPromptCacheObservation,
 } from '@lody/shared';
 
-/** A same-named skill takes precedence when the client expands slash commands. */
-export function supportsNativeCompact(commands: readonly AcpCommandSummary[] | undefined): boolean {
-  const matches = commands?.filter(({ name }) => name === 'compact' || name === '/compact');
-  return !!matches?.length && matches.every(({ kind }) => kind !== 'skill');
-}
+export { supportsNativeCompact };
 
 export type ProviderBinding = { bindingId: string; fingerprint: string };
 

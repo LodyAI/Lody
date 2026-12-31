@@ -89,7 +89,7 @@ import { toast } from '@/lib/toast';
 import SessionChatStream from '../ai-gui';
 import { WorkspaceUserImageBlock, WorkspaceSessionFileGroup } from '../ai-gui/view';
 import { SessionReadonlyContext } from '../ai-gui/session-readonly-context';
-import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
   useMacTrafficLightRowPadStyle,
@@ -691,7 +691,7 @@ export function SessionHistoryReader({
   });
   const accountId = useWorkspaceLocalAccountId();
   const router = useRouter();
-  const fullscreen = useElectronFullscreen();
+  const macWindowControlsOverPage = useMacWindowControlsOverPage();
   const nativeApp = isNativeAppShell();
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
@@ -731,12 +731,9 @@ export function SessionHistoryReader({
   const tabChildSessions = useMemo(
     () =>
       isWorkspaceArchived
-        ? [
-            ...containedChildren,
-            ...containedArchivedChildren,
-            ...workspaceSideSessions,
-          ].sort((left, right) =>
-            left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0
+        ? [...containedChildren, ...containedArchivedChildren, ...workspaceSideSessions].sort(
+            (left, right) =>
+              left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0
           )
         : containedChildren,
     [isWorkspaceArchived, containedChildren, containedArchivedChildren, workspaceSideSessions]
@@ -752,11 +749,7 @@ export function SessionHistoryReader({
     const closedMainAndTopTabs = mainAndTopTabs.filter((item) =>
       isSessionTabClosed(item, isWorkspaceArchived)
     );
-    if (
-      isWorkspaceArchived &&
-      rootMeta &&
-      closedMainAndTopTabs.length === mainAndTopTabs.length
-    ) {
+    if (isWorkspaceArchived && rootMeta && closedMainAndTopTabs.length === mainAndTopTabs.length) {
       return closed.filter((item) => item.id !== rootMeta.id);
     }
     return closed;
@@ -1150,9 +1143,7 @@ export function SessionHistoryReader({
         onBack={onMobileBack}
         leftSlot={leftSidebarExpandButton}
         nativeApp={nativeApp}
-        reserveMacTrafficLightInset={
-          !nativeApp && isLeftSidebarHidden && isMacOSElectronRenderer() && !fullscreen
-        }
+        reserveMacTrafficLightInset={isLeftSidebarHidden && macWindowControlsOverPage}
         onSelect={(id) => {
           if (runtime)
             void router.navigate({

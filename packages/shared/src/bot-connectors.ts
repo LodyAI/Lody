@@ -104,6 +104,7 @@ export const GenuiConnectorSetupRequestSchema = z
     pluginId: ConnectorPluginIdSchema,
     mode: ConnectorSetupModeSchema.default('credentials'),
     connectionId: z.string().trim().min(1).max(128).optional(),
+    botId: z.string().trim().min(1).max(200).optional(),
   })
   .strict();
 export type GenuiConnectorSetupRequest = z.infer<typeof GenuiConnectorSetupRequestSchema>;
@@ -374,7 +375,12 @@ export const BotConnectionDocSchema = z
     pluginId: ConnectorPluginIdSchema,
     title: z.string().max(160),
     enabled: z.boolean(),
-    machineId: z.string().trim().min(1).max(128),
+    machineId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .transform((value) => value as MachineId),
     config: BotConnectionConfigSchema,
     accountLabel: z.string().max(BOT_CONNECTION_ACCOUNT_LABEL_MAX_CHARS).optional(),
     remoteBotName: z.string().max(BOT_CONNECTION_REMOTE_BOT_NAME_MAX_CHARS).optional(),
@@ -392,18 +398,14 @@ export const BotConnectionDocSchema = z
   });
 
 /**
- * Non-sensitive projection of a persistent Connector Connection stored in
- * Workspace Flock (`['botConnection', botId, connectionId]`).
+ * Non-sensitive projection of a persistent Connector Connection stored in host SQLite
+ * and returned on demand via `machine/bot-triggers`.
  *
  * One Connection owns the persistent external transport and serves both
  * bidirectional Channel conversations and event-driven Triggers without
  * duplicating connections or leaking secrets.
  */
-export type BotConnectionDoc = Readonly<
-  Omit<z.infer<typeof BotConnectionDocSchema>, 'machineId'> & {
-    machineId: MachineId;
-  }
->;
+export type BotConnectionDoc = Readonly<z.infer<typeof BotConnectionDocSchema>>;
 
 export const BotConnectionRuntimeStatusSchema = z
   .object({
@@ -432,7 +434,12 @@ export const BotChannelContextSummarySchema = z
   .object({
     connectionId: z.string().trim().min(1).max(128),
     conversationKey: z.string().trim().min(1).max(200),
-    contextSessionId: z.string().trim().min(1).max(128),
+    contextSessionId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .transform((value) => value as SessionId),
     pluginId: ConnectorPluginIdSchema,
     chatType: z.enum(['p2p', 'group']),
     title: z.string().trim().min(1).max(160),
@@ -441,12 +448,7 @@ export const BotChannelContextSummarySchema = z
     lastUsedAt: z.number().finite().nonnegative(),
   })
   .strict();
-export type BotChannelContextSummary = Omit<
-  z.infer<typeof BotChannelContextSummarySchema>,
-  'contextSessionId'
-> & {
-  contextSessionId: SessionId;
-};
+export type BotChannelContextSummary = z.infer<typeof BotChannelContextSummarySchema>;
 
 export const BotConnectionGroupSummarySchema = z
   .object({

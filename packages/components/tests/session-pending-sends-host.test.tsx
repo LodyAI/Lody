@@ -174,4 +174,24 @@ describe('SessionPendingSendsHost', () => {
     expect(store.get(sessionMetaCacheAtom)[roomId]).toBeUndefined();
     expect(leaving()).toBe(false);
   });
+
+  it('publishes placeholder metadata synchronously on enqueue before effects flush', async () => {
+    const h = harness();
+    await mount(h.runtime);
+
+    // Enqueue outside act() — atoms must already contain the placeholder so an
+    // immediate route transition to SessionDetail renders activeSession on commit 1.
+    h.hold();
+
+    expect(store.get(pendingSendSessionMetasAtom)[roomId]).toMatchObject({ id: sessionId });
+    expect(store.get(sessionSendStatusesAtom)[sessionId]).toMatchObject({
+      state: 'sending',
+      unsentNewConversation: true,
+    });
+    expect(leaving()).toBe(true);
+
+    await act(async () => {
+      await h.pendingSends.cancel(entry.id);
+    });
+  });
 });

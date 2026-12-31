@@ -724,6 +724,11 @@ describe('createGenuiCapabilities and event-only guard', () => {
     caps.openConnectorSetup('discord');
     caps.openConnectorSetup({ pluginId: 'feishu' });
     caps.openConnectorSetup({ pluginId: 'discord', mode: 'pairing', connectionId: 'conn_1' });
+    caps.openConnectorSetup({
+      pluginId: 'discord',
+      mode: 'credentials',
+      botId: 'bot:specialist:u1:abc',
+    });
     caps.openConnectorSetup({ pluginId: '../etc/passwd', mode: 'credentials' });
     caps.openConnectorSetup({ pluginId: 'discord', mode: 'invalid_mode' });
     caps.openConnectorSetup(null);
@@ -731,6 +736,7 @@ describe('createGenuiCapabilities and event-only guard', () => {
       { pluginId: 'discord', mode: 'credentials' },
       { pluginId: 'feishu', mode: 'credentials' },
       { pluginId: 'discord', mode: 'pairing', connectionId: 'conn_1' },
+      { pluginId: 'discord', mode: 'credentials', botId: 'bot:specialist:u1:abc' },
     ]);
 
     caps.downloadText('../report:2026.csv', 'a,b\n1,2');

@@ -3,6 +3,7 @@ import { Suspense, useRef } from 'react';
 import { createFileRoute, redirect } from '@tanstack/react-router';
 import { AppThemeShell } from '@/components/app-theme-shell';
 import { getSessionDetailComponent } from '@/components/session-detail-code';
+import { BotHostedSessionGate } from '@/components/bot/bot-hosted-session';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { readStoredLastActiveTabState } from '@/lib/session-draft-tabs';
 import { formatSessionTabSearch } from '@/lib/session-tab-url';
@@ -24,6 +25,8 @@ export type SessionDetailSearch = {
   browser?: boolean;
   /** When true, opens the full-screen iOS Simulator view on mobile. */
   simulator?: boolean;
+  /** A Bot's conversation asked for on its own page instead of beside the Bot. */
+  full?: boolean;
 };
 
 const SessionDetailRoute = () => {
@@ -52,20 +55,29 @@ const SessionDetailRoute = () => {
     return null;
   }
 
+  // The side panel has no pull request, browser or simulator view of a conversation.
+  const full =
+    search.full === true ||
+    search.pr !== undefined ||
+    search.browser === true ||
+    search.simulator === true;
+
   return (
-    <AppThemeShell>
-      <Suspense fallback={null}>
-        <SessionDetail
-          sessionId={sessionId as SessionId}
-          urlTab={search.tab}
-          urlPrNumber={search.pr}
-          urlPrRepo={search.prRepo}
-          urlPrBaseUrl={search.prBaseUrl}
-          urlBrowser={search.browser}
-          urlSimulator={search.simulator}
-        />
-      </Suspense>
-    </AppThemeShell>
+    <BotHostedSessionGate sessionId={sessionId} full={full}>
+      <AppThemeShell>
+        <Suspense fallback={null}>
+          <SessionDetail
+            sessionId={sessionId as SessionId}
+            urlTab={search.tab}
+            urlPrNumber={search.pr}
+            urlPrRepo={search.prRepo}
+            urlPrBaseUrl={search.prBaseUrl}
+            urlBrowser={search.browser}
+            urlSimulator={search.simulator}
+          />
+        </Suspense>
+      </AppThemeShell>
+    </BotHostedSessionGate>
   );
 };
 
@@ -80,7 +92,7 @@ const parsePrNumber = (value: unknown): number | undefined => {
   return undefined;
 };
 
-const parseBrowserFlag = (value: unknown): boolean | undefined => {
+const parseFlag = (value: unknown): boolean | undefined => {
   if (value === true || value === 1) return true;
   if (typeof value === 'string') {
     const normalized = value.toLowerCase();
@@ -99,8 +111,9 @@ export const Route = createFileRoute('/$workspaceName/_auth/sessions/$sessionId'
       pr,
       prRepo: pr !== undefined ? parsePrRepoSearchParam(search.prRepo) : undefined,
       prBaseUrl: pr !== undefined ? parsePrBaseUrlSearchParam(search.prBaseUrl) : undefined,
-      browser: parseBrowserFlag(search.browser),
-      simulator: parseBrowserFlag(search.simulator),
+      browser: parseFlag(search.browser),
+      simulator: parseFlag(search.simulator),
+      full: parseFlag(search.full),
     };
   },
   /* Entry-scoped last-active-tab restoration. An ABSENT `?tab` means "no

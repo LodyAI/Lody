@@ -118,6 +118,7 @@ const PullRequestNodeSchema = Schema.Struct({
   headRepository: Schema.optional(Schema.NullOr(Schema.Struct({ nameWithOwner: Schema.String }))),
   mergeable: Schema.NullOr(Schema.String),
   mergeStateStatus: Schema.NullOr(Schema.String),
+  isMergeQueueEnabled: Schema.optional(Schema.Boolean),
   isInMergeQueue: Schema.optional(Schema.Boolean),
   mergeQueueEntry: Schema.optional(
     Schema.NullOr(
@@ -187,29 +188,48 @@ function parseResetAtMs(resetAt: string): number | null {
 
 const NON_FAILURE_REMOVAL_REASONS: ReadonlySet<string> = new Set([
   'merged',
+  'already_merged',
   'manual',
   'dequeued',
   'removed_by_user',
   'closed',
   'converted_to_draft',
   'head_ref_updated',
+  'head_ref_deleted',
+  'base_ref_changed',
+  'reviews_changed',
+  'review_required',
+  'missing_approvals',
+  'branch_protection',
   'stack_out_of_order',
   'stack_invalidated',
 ]);
 
 function classifyMergeQueueRemoval(
   reason: string | null | undefined,
-  beforeCommitRollup: SessionPullRequestCiState | null
+  beforeCommitRollup: SessionPullRequestCiState | null,
+  baseMergeState: SessionPullRequestMergeState | null
 ): 'failed_checks' | 'conflicts' | null {
   const normalized = reason?.trim().toLowerCase() ?? '';
   if (NON_FAILURE_REMOVAL_REASONS.has(normalized)) return null;
   if (normalized === 'invalid_merge_commit' || normalized.includes('conflict')) return 'conflicts';
+  if (normalized === 'unmergeable') {
+    return baseMergeState === 'b' || baseMergeState === 'h' ? null : 'failed_checks';
+  }
   if (
     normalized === 'ci_failed' ||
+    normalized.includes('ci_fail') ||
+    normalized.includes('ci_error') ||
     normalized.includes('failed_check') ||
     normalized.includes('check_fail') ||
-    normalized.includes('checks_timed_out') ||
+    normalized.includes('checks_fail') ||
+    normalized.includes('required_status_checks') ||
     normalized.includes('build_fail') ||
+    normalized === 'timeout' ||
+    normalized.includes('timed_out') ||
+    normalized.includes('timeout') ||
+    normalized === 'failed_to_merge' ||
+    normalized === 'merge_failed' ||
     beforeCommitRollup === 'f' ||
     beforeCommitRollup === 'e'
   ) {
@@ -259,17 +279,29 @@ function resolveMergeQueueProjection(
     const beforeRollup = mapStatusCheckRollupState(
       latestEvent.beforeCommit?.statusCheckRollup?.state
     );
-    const classification = classifyMergeQueueRemoval(latestEvent.reason, beforeRollup);
+    const normalizedReason = latestEvent.reason?.trim().toLowerCase() ?? '';
+    const classification = classifyMergeQueueRemoval(
+      latestEvent.reason,
+      beforeRollup,
+      baseMergeState
+    );
     if (classification === 'conflicts') {
       return { ciState: baseCiState, mergeState: 'd', queuedForMerge: false };
     }
     if (classification === 'failed_checks') {
       const commitSha = latestEvent.beforeCommit?.oid ?? undefined;
+      const mqReason =
+        normalizedReason && normalizedReason !== 'failed_checks' && normalizedReason !== 'ci_failed'
+          ? normalizedReason
+          : undefined;
       return {
         ciState: beforeRollup === 'e' ? 'e' : 'f',
         mergeState: baseMergeState,
         queuedForMerge: false,
-        mergeQueueFailure: commitSha ? { commitSha } : {},
+        mergeQueueFailure: {
+          ...(commitSha ? { commitSha } : {}),
+          ...(mqReason ? { reason: mqReason } : {}),
+        },
       };
     }
   }
@@ -302,8 +334,11 @@ function projectPullRequestNode(
     headRepository: node.headRepository?.nameWithOwner.toLowerCase(),
     updatedAt: node.updatedAt,
     ciState: projected.ciState,
+    ...(node.isMergeQueueEnabled === true ? { mergeQueueEnabled: true as const } : {}),
     ...(projected.queuedForMerge ? { queuedForMerge: true as const } : {}),
-    ...(projected.mergeQueueFailure ? { mergeQueueFailure: projected.mergeQueueFailure } : {}),
+    ...(projected.mergeQueueFailure
+      ? { mergeQueueFailure: projected.mergeQueueFailure, headCiState: baseCiState }
+      : {}),
     mergeState: projected.mergeState,
   };
 }

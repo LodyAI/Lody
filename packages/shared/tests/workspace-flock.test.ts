@@ -97,10 +97,16 @@ import {
   canReadWorkspaceBot,
   createSpecialistBotId,
   derivePrimaryBotId,
-  findBotMemberChatSession,
+  findManagedActiveWorkspaceBot,
   findPrimaryWorkspaceBot,
+  isChildSessionInBotScope,
+  isOwnedActivePrimaryBot,
+  isSharedTeamBot,
+  isSharedTeamBotThread,
   listColleaguePrimaryWorkspaceBots,
   listMentionableWorkspaceBots,
+  resolveBotChildSessionScope,
+  resolveBotWorkItemsFlockBotId,
   verifyWorkspaceBot,
   verifyWorkspaceBotOwnership,
   findWorkspaceBotBySessionId,
@@ -110,7 +116,8 @@ import {
   toBotProfile,
   type WorkspaceBot,
 } from '../src/workspace-bot';
-import type { SessionMeta } from '../src/schema';
+import { selectBotAgentConfig } from '../src/bot-session';
+import type { AgentConfigMeta, SessionMeta } from '../src/schema';
 import {
   buildGitHubNoreplyEmail,
   resolveConfiguredLodyGitIdentity,
@@ -736,7 +743,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
     ).toEqual({ '550e8400-e29b-41d4-a716-446655440000': 'turn-1' });
   });
 
-  it('lists team-shared specialist Bots, resolves per-member chat sessions, and enforces live visibility revocation', () => {
+  it('lists team-shared specialist Bots, resolves shared thread scope/WorkItems, and enforces live visibility revocation', () => {
     const alicePrimary = makeBot({
       id: derivePrimaryBotId('ws-team', 'alice'),
       kind: 'primary',
@@ -804,71 +811,79 @@ describe('WorkspaceBot first-class catalog rows', () => {
         bot: { version: 1, botId: aliceSharedRelease.id, contextKind: 'trigger' },
       } as SessionMeta,
       {
-        id: 'sess-bob-member-old' as SessionId,
-        machineId: 'machine-alice' as MachineId,
-        userId: 'bob',
-        createdAt: '2026-12-10T01:00:00.000Z',
-        lastMessageAt: 1000,
-        isArchived: false,
-        bot: { version: 1, botId: aliceSharedRelease.id, contextKey: 'member:bob' },
-      } as SessionMeta,
-      {
-        id: 'sess-bob-member-new' as SessionId,
+        id: 'sess-stale-or-other' as SessionId,
         machineId: 'machine-alice' as MachineId,
         userId: 'bob',
         createdAt: '2026-12-10T02:00:00.000Z',
         lastMessageAt: 2000,
         isArchived: false,
-        bot: { version: 1, botId: aliceSharedRelease.id, contextKey: 'member:bob' },
+        bot: { version: 1, botId: aliceSharedRelease.id },
       } as SessionMeta,
     ];
 
-    expect(findBotMemberChatSession(sessions, aliceSharedRelease, 'alice')?.id).toBe(
-      'sess-alice-rel'
+    // Owner and teammates share the single active thread (`bot.activeSessionId`) of a shared Team Bot.
+    expect(isSharedTeamBot(aliceSharedRelease)).toBe(true);
+    expect(isSharedTeamBot(alicePrivate)).toBe(false);
+    expect(isSharedTeamBot(aliceArchived)).toBe(false);
+    expect(isSharedTeamBot(alicePrimary)).toBe(false);
+    expect(isOwnedActivePrimaryBot(alicePrimary, 'alice')).toBe(true);
+    expect(isOwnedActivePrimaryBot(alicePrimary, 'bob')).toBe(false);
+    expect(isSharedTeamBotThread(aliceSharedRelease, sessions[0])).toBe(true);
+    expect(isSharedTeamBotThread(aliceSharedRelease, sessions[1])).toBe(false);
+    expect(isSharedTeamBotThread(aliceSharedRelease, sessions[2])).toBe(false);
+    expect(resolveBotWorkItemsFlockBotId(aliceSharedRelease, sessions[0])).toBe(
+      aliceSharedRelease.id
     );
-    expect(findBotMemberChatSession(sessions, aliceSharedRelease, 'bob')?.id).toBe(
-      'sess-bob-member-new'
-    );
-    expect(findBotMemberChatSession(sessions, aliceSharedRelease, 'carol')).toBeNull();
+    expect(resolveBotWorkItemsFlockBotId(aliceSharedRelease, sessions[2])).toBeNull();
+    const sharedScope = resolveBotChildSessionScope(aliceSharedRelease, sessions[0])!;
+    expect(sharedScope).toEqual({ kind: 'team_shared' });
+    expect(isChildSessionInBotScope({ userId: 'bob' }, sharedScope)).toBe(true);
+    const privateScope = resolveBotChildSessionScope(alicePrivate, sessions[0])!;
+    expect(privateScope).toEqual({ kind: 'owner_only', ownerUserId: 'alice' });
+    expect(isChildSessionInBotScope({ userId: 'bob' }, privateScope)).toBe(false);
 
     expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[0], 'alice')).toEqual({
       allowed: true,
     });
-    expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[3], 'bob')).toEqual({
+    expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[0], 'bob')).toEqual({
       allowed: true,
     });
-    expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[0], 'bob')).toEqual({
-      allowed: false,
-      reason: 'bot_owner_only',
-    });
+    // Background contexts and non-active sessions stay owner-only.
     expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[1], 'bob')).toEqual({
       allowed: false,
       reason: 'bot_owner_only',
     });
-    expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[3], 'carol')).toEqual({
+    expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[2], 'bob')).toEqual({
       allowed: false,
       reason: 'bot_owner_only',
     });
+    // Unauthenticated callers cannot access the shared thread.
+    expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[0], '')).toEqual({
+      allowed: false,
+      reason: 'bot_owner_only',
+    });
+    // Colleague Primary Bots stay strictly owner-only even on their active session.
     expect(
       canAccessBotSessionForUser(
         alicePrimary,
         {
-          id: 'sess-bob-on-primary' as SessionId,
-          userId: 'bob',
+          id: alicePrimary.activeSessionId,
+          userId: 'alice',
           bot: { version: 1, botId: alicePrimary.id },
         },
         'bob'
       )
     ).toEqual({ allowed: false, reason: 'bot_owner_only' });
+    // Switching back to private or archiving revokes teammate access to the shared thread immediately.
     expect(
       canAccessBotSessionForUser(
         { ...aliceSharedRelease, visibility: 'private' },
-        sessions[3],
+        sessions[0],
         'bob'
       )
     ).toEqual({ allowed: false, reason: 'bot_private' });
     expect(
-      canAccessBotSessionForUser({ ...aliceSharedRelease, isArchived: true }, sessions[3], 'bob')
+      canAccessBotSessionForUser({ ...aliceSharedRelease, isArchived: true }, sessions[0], 'bob')
     ).toEqual({ allowed: false, reason: 'bot_archived' });
   });
 
@@ -1161,5 +1176,72 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(deleteMemoryRepoFromFlock(flock, 'ops-runbook')).toBe(false);
     expect(deleteMemoryRepoFromFlock(flock, '../bad')).toBe(false);
     expect(readMemoryReposFromFlock(flock)).toEqual([repoB]);
+  });
+
+  it('fails closed in findManagedActiveWorkspaceBot and drops retired agents in selectBotAgentConfig', () => {
+    const wsId = 'ws-verify-1' as WorkspaceId;
+    const ownedSpecId = createSpecialistBotId('user-1', 'discord');
+    const archivedSpecId = createSpecialistBotId('user-1', 'old');
+    const forgedSpecId = 'bot:spec:user-2:forged' as BotId;
+    const bots = [
+      makeBot({ id: ownedSpecId, ownerUserId: 'user-1', name: 'Discord Ops' }),
+      makeBot({ id: archivedSpecId, ownerUserId: 'user-1', name: 'Old Ops', isArchived: true }),
+      makeBot({ id: forgedSpecId, ownerUserId: 'user-1', name: 'Forged' }),
+    ];
+
+    expect(findManagedActiveWorkspaceBot(bots, ownedSpecId, wsId, 'user-1')?.id).toBe(ownedSpecId);
+    expect(findManagedActiveWorkspaceBot(bots, ownedSpecId, undefined, 'user-1')).toBeNull();
+    expect(findManagedActiveWorkspaceBot(bots, ownedSpecId, wsId, 'user-2')).toBeNull();
+    expect(findManagedActiveWorkspaceBot(bots, archivedSpecId, wsId, 'user-1')).toBeNull();
+    expect(findManagedActiveWorkspaceBot(bots, forgedSpecId, wsId, 'user-1')).toBeNull();
+
+    const m1 = 'machine-1' as MachineId;
+    const sorbet: AgentConfigMeta = {
+      id: 'cfg-sorbet' as AgentConfigId,
+      machineId: m1,
+      name: 'Lody Agent',
+      description: '',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      env: {},
+    };
+    const retiredPi: AgentConfigMeta = {
+      id: 'cfg-pi' as AgentConfigId,
+      machineId: m1,
+      name: 'Pi',
+      description: '',
+      cliType: 'builtin',
+      agentType: 'pi',
+      env: {},
+    };
+    const e2eAgent: AgentConfigMeta = {
+      id: 'cfg-e2e' as AgentConfigId,
+      machineId: m1,
+      name: 'E2E',
+      description: '',
+      cliType: 'custom',
+      agentType: 'custom-e2e-bot',
+      env: {},
+    };
+
+    expect(selectBotAgentConfig([retiredPi, sorbet], { machineId: m1, agentConfigId: retiredPi.id })).toEqual({
+      agentConfig: sorbet,
+      fallbackAgentConfigId: sorbet.id,
+    });
+    // When only a retired config is present, its ID is explicitly dropped instead of carried forward.
+    expect(selectBotAgentConfig([retiredPi], { machineId: m1, agentConfigId: retiredPi.id })).toEqual({
+      agentConfig: undefined,
+      fallbackAgentConfigId: undefined,
+    });
+    expect(selectBotAgentConfig([e2eAgent], { machineId: m1, agentConfigId: e2eAgent.id })).toEqual({
+      agentConfig: undefined,
+      fallbackAgentConfigId: undefined,
+    });
+    expect(
+      selectBotAgentConfig([e2eAgent], { machineId: m1, agentConfigId: e2eAgent.id }, { allowE2eScripted: true })
+    ).toEqual({
+      agentConfig: e2eAgent,
+      fallbackAgentConfigId: e2eAgent.id,
+    });
   });
 });

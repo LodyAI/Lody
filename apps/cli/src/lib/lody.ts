@@ -26,12 +26,13 @@ import { Logger } from '@/utils/logger';
 import {
   getServerNow,
   type AgentConfigId,
-  CliType,
+  type AutoRegisteredBuiltinAgentType,
+  getBuiltinAgentByAgentType,
   getScheduleRoomId,
   getSessionRoomId,
+  isAutoRegisteredBuiltinAgentType,
   type SessionMeta,
   type ScheduleAuthorizationRequest,
-  getManagedBuiltinRuntimeByAgentType,
   type LocalProjectId,
   MachineId,
   type SessionId,
@@ -94,7 +95,7 @@ interface LodyOptions {
     }) => Promise<import('@lody/shared/automations').RemoteAutomationRpcResult>;
   };
   logger: Logger;
-  builtinAgentConfigCliTypes?: CliType[];
+  builtinAgentConfigCliTypes?: AutoRegisteredBuiltinAgentType[];
   supportRegistryAgentTypes?: string[];
   workspaceId: WorkspaceId;
   contentMode?: string;
@@ -123,6 +124,7 @@ interface LodyOptions {
   ) => Promise<void>;
   onFatalAuthFailure?: (error: Error) => void;
   onStorageWriteFailure?: (error: Error) => void;
+  onDuplicateMachineChange?: (duplicate: boolean) => void;
   onInboxAvailabilityChange?: (message: string | undefined) => void;
   /** Drain this owner on confirmed member removal or device revocation.
    * `member-removed` ends the account's membership; `device-revoked` retires only
@@ -166,7 +168,7 @@ export class Lody {
   private clientLossReceipt?: ReturnType<typeof daemonLossObserver.register>;
   private clientLossRpcStopped = false;
   private builtinAgentConfigRetryTimer: ReturnType<typeof setTimeout> | undefined;
-  private pendingBuiltinAgentConfigRetryCliTypes = new Set<CliType>();
+  private pendingBuiltinAgentConfigRetryCliTypes = new Set<AutoRegisteredBuiltinAgentType>();
   private builtinAgentConfigRetryAttempt = 0;
   private builtinAgentRegistrationStarted = false;
   /** Publishes this machine's Sorbet store to its Machine Flock; see `sorbet-store-mirror.ts`. */
@@ -415,6 +417,7 @@ export class Lody {
           localMachineId: options.machineId,
           ownerHistoryRouter,
           onStorageWriteFailure: options.onStorageWriteFailure,
+          onDuplicateMachineChange: options.onDuplicateMachineChange,
         })
     ).catch(async (error) => {
       resolveRemovalOwner(null);
@@ -801,7 +804,7 @@ export class Lody {
     this.sorbetStoreMirror.start();
   }
 
-  async registerAgent(cliTypes: CliType[]): Promise<void> {
+  async registerAgent(cliTypes: AutoRegisteredBuiltinAgentType[]): Promise<void> {
     if (this.cleanedUp) {
       return;
     }
@@ -850,7 +853,9 @@ export class Lody {
     }
   }
 
-  private async ensureBuiltinAgentConfigsOrRetry(cliTypes: CliType[]): Promise<void> {
+  private async ensureBuiltinAgentConfigsOrRetry(
+    cliTypes: AutoRegisteredBuiltinAgentType[]
+  ): Promise<void> {
     if (this.cleanedUp) {
       return;
     }
@@ -867,7 +872,9 @@ export class Lody {
     this.builtinAgentConfigRetryAttempt = 0;
   }
 
-  private async ensureBuiltinAgentConfigs(cliTypes: CliType[]): Promise<boolean> {
+  private async ensureBuiltinAgentConfigs(
+    cliTypes: AutoRegisteredBuiltinAgentType[]
+  ): Promise<boolean> {
     const agentStore = this.documentManager.getMachineAgentStore();
     if (agentStore?.migrated) await this.documentManager.removeImportedAgentRecords();
     if (agentStore?.damaged || (cliTypes.length === 0 && agentStore?.migrated !== false)) {
@@ -896,8 +903,10 @@ export class Lody {
     let completed = true;
     for (const cliType of cliTypes) {
       try {
-        const builtinRuntime = getManagedBuiltinRuntimeByAgentType(cliType);
-        if (!builtinRuntime) {
+        const builtinAgent = isAutoRegisteredBuiltinAgentType(cliType)
+          ? getBuiltinAgentByAgentType(cliType)
+          : undefined;
+        if (!builtinAgent) {
           continue;
         }
         if (optedOut.has(cliType)) {
@@ -921,7 +930,7 @@ export class Lody {
             'builtin',
             cliType,
             this.machineId,
-            builtinRuntime.displayName
+            builtinAgent.displayName
           );
         }
       } catch (error) {
@@ -941,7 +950,7 @@ export class Lody {
     }
   }
 
-  private scheduleBuiltinAgentConfigRetry(cliTypes: CliType[]): void {
+  private scheduleBuiltinAgentConfigRetry(cliTypes: AutoRegisteredBuiltinAgentType[]): void {
     const agentStore = this.documentManager.getMachineAgentStore();
     if ((cliTypes.length === 0 && agentStore?.migrated !== false) || this.cleanedUp) {
       return;
@@ -1140,6 +1149,12 @@ export class Lody {
 
   hasAutomationSessionWork(sessionId: SessionId): boolean {
     return this.runtime.getMessageHandler()?.hasAutomationSessionWork(sessionId) ?? true;
+  }
+
+  sessionInteractions(sessionId: SessionId, command: import('@lody/shared').InteractionCommand) {
+    const handler = this.runtime.getMessageHandler();
+    if (!handler) throw new Error('Session owner unavailable');
+    return handler.sessionInteractions(sessionId, command);
   }
 
   getAutomationSessionAuthority() {

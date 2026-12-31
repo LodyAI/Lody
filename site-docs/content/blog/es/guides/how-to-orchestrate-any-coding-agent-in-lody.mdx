@@ -1,11 +1,13 @@
 ---
 title: 'Cómo coordinar cualquier agente de programación en Lody'
 date: 2026-12-24
-description: 'Desde un solo chat, encarga a un agente que reparta tareas entre otros. Combina agentes distintos o abre varias sesiones del mismo rol, cada una con su propio árbol de trabajo de Git.'
+description: "Desde un solo chat, haz que un agente coordine a otros. Combina agentes distintos o lanza copias paralelas del mismo rol en worktrees Git aislados."
 tag: 'Guía'
 ---
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
+
+*Última revisión: diciembre de 2026.*
 
 <figure className="guide-media">
   <video
@@ -79,5 +81,12 @@ Cada corrección queda en su propia rama. Antes de fusionarlas, pide al coordina
 
 Si las tareas dependen unas de otras, empieza por el cambio común. Si solo quieres que otro agente retome una tarea a medias, [cambia de agente en el chat actual](/es/blog/guides/switch-claude-code-codex-antigravity/).
 
+Para ver más plantillas de coordinación —como clasificación de PRs, correcciones entre repositorios y ciclos de revisión y corrección— consulta [Colaboración multiagente](/es/docs/agent-collaboration/).
+
 [Probar en Lody](/es/download/)
 
+## Guías relacionadas
+
+- [Alternativa móvil a Conductor para Git worktrees en paralelo](/es/blog/guides/mobile-conductor-alternative/) — Compara herramientas de worktrees paralelos en macOS, Windows, Linux, iOS y Android.
+- [Controla Claude Code y Codex desde tu móvil](/es/blog/guides/remote-control-claude-code-codex-from-phone/) — Compara apps oficiales, SSH + tmux, Happy y Lody para revisar diffs y aprobar permisos.
+- [Compartir y traspasar una sesión de Claude Code en equipo](/es/blog/handoff-claude-code-session/) — Guía práctica para invitar a un compañero a la misma sesión activa, diffs y worktree.

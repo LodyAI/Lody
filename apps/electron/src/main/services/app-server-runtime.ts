@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { app, safeStorage, type IpcMainEvent } from 'electron'
+import { app, ipcMain, safeStorage, type IpcMainEvent } from 'electron'
 import type { CliOutputEvent, CliRuntimeState, ElectronCliState } from '@lody/shared'
 import type { LocalE2eeResetRequest } from '@lody/shared/e2ee-local-pairing'
 import {
@@ -18,6 +18,7 @@ import {
   type IncompatibleE2eeWorkspace
 } from '../../shared/rust-e2ee-incompatibility'
 import {
+  APP_SERVER_BRIDGE_ACQUIRE_CHANNEL,
   LOCAL_WORKSPACES_SCOPE,
   type AppServerWindowScope,
   type InitializeResult
@@ -35,7 +36,9 @@ import {
   registerBridgePortBroker,
   type AppServerBridgeConfig,
   type AppServerBridgeManagerOptions,
+  type BridgeAcquireEventLike,
   type BridgeRecoveryEvent,
+  type BridgeSenderFrameLike,
   type BridgeSenderLike
 } from './app-server-bridge-manager'
 import {
@@ -104,6 +107,12 @@ export interface BridgeManagerLike {
   start(): Promise<void>
   reconfigure?(): Promise<void>
   retryRecovery?(): Promise<void>
+  acquireWindowPort?(
+    event: BridgeAcquireEventLike,
+    nonce: unknown,
+    scope: AppServerWindowScope,
+    resolveLatestScope?: () => Promise<AppServerWindowScope> | AppServerWindowScope
+  ): Promise<{ ok: true; windowId: number } | { ok: false; reason: string }>
   updateAccessFence(
     accountEpoch: number,
     workspaceEpoch: number,
@@ -147,6 +156,7 @@ export interface HostControlLike {
 export interface AuthIdentitySource {
   getCachedSessionIdentity(): { userId: string | null; generation: number }
   getVerifiedSessionAccountId?(): string | null
+  getCachedBootstrapSession?(): { token: string; userId: string | null } | null
   subscribeCachedSessionIdentity?(listener: () => void): () => void
   getSessionToken?(options?: unknown, signal?: AbortSignal): Promise<string | null>
   getBootstrapSession?(
@@ -197,6 +207,9 @@ export interface AppServerRuntimeOptions {
     manager: BridgeManagerLike,
     resolveScope: (event: IpcMainEvent) => Promise<AppServerWindowScope> | AppServerWindowScope
   ) => () => void
+  readonly subscribePortAcquire?: (
+    listener: (event: IpcMainEvent, nonce: unknown) => void
+  ) => () => void
   readonly subscribeNativeEpoch?: (
     listener: (event: {
       kind: 'account' | 'workspace'
@@ -213,6 +226,173 @@ export interface AppServerRuntimeOptions {
   readonly onAgentSubsystemStateChanged?: () => void
   readonly logWarn?: (message: string, detail?: unknown) => void
   readonly logInfo?: (message: string, detail?: unknown) => void
+}
+
+type ReadyDiscovery = Extract<AppServerDesktopDiscoveryResult, { status: 'ready' }>
+
+export type ServerOwnershipState =
+  | { readonly kind: 'none' }
+  | {
+      readonly kind: 'spawned'
+      readonly handle: SpawnedAppServerHandle
+      exited: boolean
+    }
+  | { readonly kind: 'attached' }
+
+export type HostSlotState =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'active'; readonly control: HostControlLike }
+  | { readonly kind: 'preempted'; readonly control: HostControlLike; readonly reason: string }
+
+export type UpgradeStatus =
+  | { readonly state: 'idle'; readonly message: null }
+  | { readonly state: 'upgraded'; readonly message: null }
+  | { readonly state: 'pending_active_turns'; readonly message: string }
+  | { readonly state: 'preempted'; readonly message: string }
+
+export type RecoveryState =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'scheduled'; readonly timer: ReturnType<typeof setTimeout> }
+  | {
+      readonly kind: 'running'
+      readonly promise: Promise<boolean>
+      pendingReason: string | null
+    }
+
+/**
+ * Explicit runtime lifecycle state machine. Resources (`manager`, `host`,
+ * `ownership`, `discovery`, `recovery`, `workspaceClientSession`) only exist
+ * while `kind === 'active'`, making half-open and half-closed states
+ * unrepresentable at the type level.
+ */
+export interface ActiveRuntimeState {
+  readonly kind: 'active'
+  readonly generation: number
+  startPromise: Promise<boolean> | null
+  readonly manager: BridgeManagerLike
+  host: HostSlotState
+  ownership: ServerOwnershipState
+  discovery: ReadyDiscovery
+  readonly dataDir: string
+  serverInstanceId: string | null
+  connectionEpoch: number | null
+  upgrade: UpgradeStatus
+  readonly activeAgentTurns: number | null
+  runningServerVersion: string | null
+  readonly targetServerVersion: string | null
+  recovery: RecoveryState
+  recoveryRequired: BridgeRecoveryEvent | null
+  bridgeNeedsReconfigure: boolean
+  workspaceClientNeedsRestore: boolean
+  /**
+   * Live workspace client/agent session state: `null` when stopped or not yet started,
+   * `{ accountId: null }` when started unauthenticated (local-only or pre-session-resolution),
+   * or `{ accountId }` when started for an authenticated account.
+   */
+  workspaceClientSession: { readonly accountId: string | null } | null
+  lastReadAutoStart: (() => boolean) | null
+  bridgeRestartedCount: number
+  unregisterBroker: (() => void) | null
+  unsubscribers: Array<() => void>
+}
+
+export type RuntimeState =
+  | { readonly kind: 'stopped' }
+  | {
+      readonly kind: 'starting'
+      readonly generation: number
+      readonly promise: Promise<boolean>
+    }
+  | ActiveRuntimeState
+  | { readonly kind: 'shutting_down'; readonly generation: number }
+
+export type AgentSubsystemState =
+  | {
+      readonly phase: 'stopped'
+      readonly message: string | undefined
+      readonly updatedAtMs: number
+    }
+  | {
+      readonly phase: 'starting'
+      readonly message: undefined
+      readonly updatedAtMs: number
+    }
+  | {
+      readonly phase: 'stopping'
+      readonly message: undefined
+      readonly updatedAtMs: number
+    }
+  | {
+      readonly phase: 'offline'
+      readonly message: string | undefined
+      readonly updatedAtMs: number
+    }
+  | {
+      readonly phase: 'running'
+      readonly daemonPid: number | null
+      readonly machineId: string | null
+      readonly cloudSyncActive: boolean
+      readonly connectedWorkspaces: Array<{ id: string; name: string }> | undefined
+      readonly e2eeState: Record<string, unknown> | undefined
+      readonly issues: CliRuntimeState['issues']
+      readonly message: undefined
+      readonly updatedAtMs: number
+    }
+
+function getHostControl(state: RuntimeState): HostControlLike | null {
+  if (state.kind !== 'active' || state.host.kind === 'none') return null
+  return state.host.control
+}
+
+function isHostPreempted(state: ActiveRuntimeState): boolean {
+  if (state.host.kind === 'preempted') return true
+  return state.host.kind === 'active' && Boolean(state.host.control.isPreempted)
+}
+
+function isHostSlotActive(state: RuntimeState): state is ActiveRuntimeState & {
+  host: { readonly kind: 'active'; readonly control: HostControlLike }
+} {
+  return state.kind === 'active' && state.host.kind === 'active' && !state.host.control.isPreempted
+}
+
+function getSpawnedHandle(state: ActiveRuntimeState): SpawnedAppServerHandle | null {
+  return state.ownership.kind === 'spawned' ? state.ownership.handle : null
+}
+
+function isSpawnedServerExited(state: ActiveRuntimeState): boolean {
+  return state.ownership.kind === 'spawned' && state.ownership.exited
+}
+
+function isServerDead(state: ActiveRuntimeState, isPidAlive: (pid: number) => boolean): boolean {
+  if (isSpawnedServerExited(state)) return true
+  const pid = getSpawnedHandle(state)?.pid
+  return pid !== undefined && !isPidAlive(pid)
+}
+
+function createStoppedAgentState(
+  updatedAtMs = Date.now(),
+  message: string | undefined = undefined
+): AgentSubsystemState {
+  return { phase: 'stopped', message, updatedAtMs }
+}
+
+function createOfflineAgentState(reason: string, updatedAtMs = Date.now()): AgentSubsystemState {
+  return { phase: 'offline', message: reason, updatedAtMs }
+}
+
+function sameRecoveryEvent(
+  left: BridgeRecoveryEvent | null,
+  right: BridgeRecoveryEvent | null
+): boolean {
+  return (
+    left === right ||
+    (left !== null &&
+      right !== null &&
+      left.reason === right.reason &&
+      left.fatal === right.fatal &&
+      left.crashCount === right.crashCount &&
+      left.detail === right.detail)
+  )
 }
 
 function parseVersionOutput(raw: string): string | null {
@@ -295,8 +475,6 @@ export class AppServerRuntime {
   private readonly probeDaemonState?: () => Promise<CliRuntimeState | null>
   private readonly resetDaemonE2eeIdentity?: (message: LocalE2eeResetRequest) => Promise<unknown>
   private readonly outputBuffer: CliOutputEvent[] = []
-  private agentSubsystemE2eeState: Record<string, unknown> | undefined
-  private agentSubsystemIssues: CliRuntimeState['issues'] = []
   private readonly isPidAlive: (pid: number) => boolean
   private readonly probeEndpoint: (ipcPath: string) => Promise<AppServerEndpointProbeResult>
   private readonly waitForServerExitFn?: (
@@ -331,6 +509,9 @@ export class AppServerRuntime {
     manager: BridgeManagerLike,
     resolveScope: (event: IpcMainEvent) => Promise<AppServerWindowScope> | AppServerWindowScope
   ) => () => void
+  private readonly subscribePortAcquire: (
+    listener: (event: IpcMainEvent, nonce: unknown) => void
+  ) => () => void
   private readonly subscribeNativeEpoch: (
     listener: (event: {
       kind: 'account' | 'workspace'
@@ -348,56 +529,25 @@ export class AppServerRuntime {
   private readonly logWarn: (message: string, detail?: unknown) => void
   private readonly logInfo: (message: string, detail?: unknown) => void
 
-  private manager: BridgeManagerLike | null = null
-  private hostControl: HostControlLike | null = null
-  private spawnedServer: SpawnedAppServerHandle | null = null
-  private unregisterBroker: (() => void) | null = null
-  private unsubscribers: Array<() => void> = []
+  private state: RuntimeState = { kind: 'stopped' }
+  private agentSubsystem: AgentSubsystemState = createStoppedAgentState()
   private accountEpoch = 1
   private workspaceEpoch = 1
-  private active = false
-  private started = false
-  private startPromise: Promise<boolean> | null = null
   private startGeneration = 0
-  private ownership: AppServerOwnership = 'none'
-  private serverInstanceId: string | null = null
-  private connectionEpoch: number | null = null
-  private upgradeState: AppServerUpgradeState = 'idle'
-  private upgradeMessage: string | null = null
-  private daemonPid: number | null = null
-  private agentSubsystemPhase: ElectronCliState['phase'] = 'stopped'
-  private agentSubsystemMachineId: string | null = null
-  private agentSubsystemCloudSyncActive = false
-  private agentSubsystemConnectedWorkspaces: Array<{ id: string; name: string }> | undefined =
-    undefined
-  private agentSubsystemMessage: string | undefined = undefined
-  private agentSubsystemUpdatedAtMs = Date.now()
   private agentControlQueue: Promise<void> = Promise.resolve()
   private readonly daemonCredentialStore = createDesktopDaemonCredentialStore()
-  private activeDataDir: string | null = null
-  private activeAgentTurns: number | null = null
-  private runningServerVersion: string | null = null
-  private targetServerVersion: string | null = null
-  private hostPreempted = false
-  private shuttingDown = false
-  private spawnedServerExited = false
-  private activeDiscovery: Extract<AppServerDesktopDiscoveryResult, { status: 'ready' }> | null =
-    null
-  private lastReadAutoStart: (() => boolean) | null = null
-  private recoveryTimer: ReturnType<typeof setTimeout> | null = null
-  private recoveryPromise: Promise<boolean> | null = null
-  private pendingRecoveryReason: string | null = null
-  private bridgeNeedsReconfigure = false
-  private workspaceClientNeedsRestore = false
-  private bridgeRestartedCount = 0
   private readonly serverCrashTracker: BridgeCrashTracker
-  private recoveryRequired: BridgeRecoveryEvent | null = null
-  /**
-   * Live workspace client/agent session state: `null` when stopped or not yet started,
-   * `{ accountId: null }` when started unauthenticated (local-only or pre-session-resolution),
-   * or `{ accountId }` when started for an authenticated account.
-   */
-  private workspaceClientSession: { readonly accountId: string | null } | null = null
+  private unsubscribeEarlyPortAcquire: (() => void) | null = null
+  private readonly pendingPortAcquires = new Map<
+    number,
+    {
+      readonly sender: BridgeSenderLike
+      readonly senderFrame: BridgeSenderFrameLike | null
+      readonly initialUrl: string | undefined
+      readonly nonce: unknown
+      readonly detach: () => void
+    }
+  >()
 
   constructor(options: AppServerRuntimeOptions = {}) {
     this.getCutoverSwitch = options.getCutoverSwitch ?? (() => initAppServerCutoverSwitch())
@@ -422,7 +572,10 @@ export class AppServerRuntime {
           'LODY_SERVER_URL',
           'SITE_URL',
           'LODY_LORO_STREAMS_BASE_URL',
-          'LODY_DESKTOP_SELFHOST_ORIGIN'
+          'LODY_DESKTOP_SELFHOST_ORIGIN',
+          // Only this desktop may lend its Host lease, and only through the overrides below.
+          'LODY_HOST_LEASE_INSTANCE_ID',
+          'LODY_HOST_LEASE_PID'
         ]) {
           delete spawnEnv[key]
         }
@@ -523,6 +676,14 @@ export class AppServerRuntime {
     this.registerPortBroker =
       options.registerPortBroker ??
       ((mgr, resolveScope) => registerBridgePortBroker(mgr as AppServerBridgeManager, resolveScope))
+    this.subscribePortAcquire =
+      options.subscribePortAcquire ??
+      ((listener) => {
+        ipcMain.on(APP_SERVER_BRIDGE_ACQUIRE_CHANNEL, listener)
+        return () => {
+          ipcMain.removeListener(APP_SERVER_BRIDGE_ACQUIRE_CHANNEL, listener)
+        }
+      })
     this.subscribeNativeEpoch = options.subscribeNativeEpoch ?? onNativeBridgeEpochEvent
     this.devRendererUrl = options.devRendererUrl ?? process.env['ELECTRON_RENDERER_URL']
     this.daemonRunFilePath = options.daemonRunFilePath
@@ -538,22 +699,31 @@ export class AppServerRuntime {
     this.logInfo = options.logInfo ?? ((msg, detail) => console.info(msg, detail ?? ''))
   }
 
+  private get activeState(): ActiveRuntimeState | null {
+    return this.state.kind === 'active' ? this.state : null
+  }
+
+  private getStartPromise(): Promise<boolean> | null {
+    if (this.state.kind === 'starting') return this.state.promise
+    if (this.state.kind === 'active') return this.state.startPromise
+    return null
+  }
+
   get isActive(): boolean {
-    return this.active
+    return this.state.kind === 'active'
   }
 
   get isBridgeReady(): boolean {
-    return Boolean(this.active && this.manager?.isReady)
+    return this.state.kind === 'active' && Boolean(this.state.manager.isReady)
   }
 
   get isHostControlActive(): boolean {
-    return Boolean(
-      this.active && this.hostControl && !this.hostPreempted && !this.hostControl.isPreempted
-    )
+    return isHostSlotActive(this.state)
   }
 
-  private get isRecovering(): boolean {
-    return this.recoveryTimer !== null || this.recoveryPromise !== null
+  private transitionAgentState(next: AgentSubsystemState): void {
+    this.agentSubsystem = next
+    this.onAgentSubsystemStateChanged?.()
   }
 
   /**
@@ -564,7 +734,7 @@ export class AppServerRuntime {
    */
   isE2eeCutoverActive(): boolean {
     const cutover = this.getCutoverSwitch()
-    return cutover.enabled && (this.started || this.active || this.isRecovering)
+    return cutover.enabled && this.state.kind === 'active'
   }
 
   /**
@@ -573,18 +743,20 @@ export class AppServerRuntime {
    * starts a host or exposes paths, messages, or identifiers.
    */
   async collectDiagnostics(_workspaceId: string) {
-    if (!this.isHostControlActive || !this.hostControl) return null
+    if (!isHostSlotActive(this.state)) return null
+    const state = this.state
+    const hostControl = state.host.control
     const cutover = this.getCutoverSwitch()
-    const snapshot = this.hostControl.request
-      ? await this.hostControl
+    const snapshot = hostControl.request
+      ? await hostControl
           .request<{ readonly version?: string }>('daemon/debug-snapshot', {}, { timeoutMs: 5_000 })
           .catch(() => null)
       : null
     const rawVersion =
       typeof snapshot?.version === 'string'
         ? snapshot.version
-        : typeof this.runningServerVersion === 'string'
-          ? this.runningServerVersion
+        : typeof state.runningServerVersion === 'string'
+          ? state.runningServerVersion
           : undefined
     const version =
       rawVersion && /^[A-Za-z0-9._:/-]{1,64}$/.test(rawVersion) ? rawVersion : undefined
@@ -614,46 +786,41 @@ export class AppServerRuntime {
 
   getStatus(): AppServerBridgeStatus {
     const cutover = this.getCutoverSwitch()
+    const active = this.activeState
+    const daemonPid = this.agentSubsystem.phase === 'running' ? this.agentSubsystem.daemonPid : null
     return {
       cutoverEnabled: cutover.enabled,
-      active: this.active,
+      active: active !== null,
       bridgeReady: this.isBridgeReady,
       hostControlActive: this.isHostControlActive,
       accountEpoch: this.accountEpoch,
       workspaceEpoch: this.workspaceEpoch,
       source: cutover.source,
-      ownership: this.ownership,
-      serverInstanceId: this.serverInstanceId,
-      connectionEpoch: this.connectionEpoch,
-      upgradeState: this.upgradeState,
-      upgradeMessage: this.upgradeMessage,
-      daemonPid: this.daemonPid,
-      activeAgentTurns: this.activeAgentTurns,
-      runningServerVersion: this.runningServerVersion,
-      targetServerVersion: this.targetServerVersion,
-      recovery: this.recoveryRequired
+      ownership: active ? active.ownership.kind : 'none',
+      serverInstanceId: active?.serverInstanceId ?? null,
+      connectionEpoch: active?.connectionEpoch ?? null,
+      upgradeState: active?.upgrade.state ?? 'idle',
+      upgradeMessage: active?.upgrade.message ?? null,
+      daemonPid,
+      activeAgentTurns: active?.activeAgentTurns ?? null,
+      runningServerVersion: active?.runningServerVersion ?? null,
+      targetServerVersion: active?.targetServerVersion ?? null,
+      recovery: active?.recoveryRequired ?? null
     }
   }
 
-  private setRecoveryRequired(event: BridgeRecoveryEvent | null): void {
-    const unchanged =
-      this.recoveryRequired === event ||
-      (this.recoveryRequired !== null &&
-        event !== null &&
-        this.recoveryRequired.reason === event.reason &&
-        this.recoveryRequired.fatal === event.fatal &&
-        this.recoveryRequired.crashCount === event.crashCount &&
-        this.recoveryRequired.detail === event.detail)
-    this.recoveryRequired = event
+  private setRecoveryRequired(state: ActiveRuntimeState, event: BridgeRecoveryEvent | null): void {
+    const unchanged = sameRecoveryEvent(state.recoveryRequired, event)
+    state.recoveryRequired = event
     if (!unchanged) {
       this.onRecoveryStateChanged?.(event)
     }
   }
 
-  private clearRecoveryTimer(): void {
-    if (this.recoveryTimer !== null) {
-      clearTimeout(this.recoveryTimer)
-      this.recoveryTimer = null
+  private clearRecoveryTimer(state: ActiveRuntimeState | null = this.activeState): void {
+    if (state?.recovery.kind === 'scheduled') {
+      clearTimeout(state.recovery.timer)
+      state.recovery = { kind: 'idle' }
     }
   }
 
@@ -681,26 +848,29 @@ export class AppServerRuntime {
     code: number | null,
     signal: NodeJS.Signals | string | null
   ): void {
-    if (this.startGeneration !== gen || this.shuttingDown || !this.active) return
-    if (spawnedHandle && this.spawnedServer !== spawnedHandle) return
+    const state = this.state
+    if (state.kind !== 'active' || state.generation !== gen) return
+    if (state.ownership.kind !== 'spawned') return
+    if (spawnedHandle && state.ownership.handle !== spawnedHandle) return
     const reason = `app_server_exited:${signal ?? code ?? 'unknown'}`
-    this.spawnedServerExited = true
+    state.ownership.exited = true
     this.markAgentSubsystemOffline(reason)
-    if (this.hostPreempted || this.hostControl?.isPreempted) return
+    if (isHostPreempted(state)) return
     this.scheduleServerRecovery(reason)
   }
 
   private scheduleServerRecovery(reason: string): void {
-    if (this.shuttingDown || !this.active || this.hostPreempted || this.hostControl?.isPreempted) {
+    const state = this.state
+    if (state.kind !== 'active' || isHostPreempted(state)) {
       return
     }
-    if (this.recoveryPromise) {
-      if (!this.pendingRecoveryReason || reason.startsWith('app_server_exited:')) {
-        this.pendingRecoveryReason = reason
+    if (state.recovery.kind === 'running') {
+      if (!state.recovery.pendingReason || reason.startsWith('app_server_exited:')) {
+        state.recovery.pendingReason = reason
       }
       return
     }
-    if (this.recoveryTimer !== null) {
+    if (state.recovery.kind === 'scheduled') {
       return
     }
     const decision = this.serverCrashTracker.recordCrash(reason)
@@ -712,41 +882,42 @@ export class AppServerRuntime {
         detail: reason
       }
       this.logWarn('[app-server-runtime] app-server recovery circuit breaker opened', event)
-      this.setRecoveryRequired(event)
+      this.setRecoveryRequired(state, event)
       this.onRecoveryRequired?.(event)
       return
     }
-    const gen = this.startGeneration
+    const gen = state.generation
     this.logWarn('[app-server-runtime] scheduling app-server recovery', {
       reason,
       delayMs: decision.delayMs,
       crashCount: decision.crashCount
     })
-    this.recoveryTimer = setTimeout(() => {
-      this.recoveryTimer = null
-      if (
-        this.startGeneration !== gen ||
-        this.shuttingDown ||
-        !this.active ||
-        this.hostPreempted ||
-        this.hostControl?.isPreempted
-      ) {
+    const timer = setTimeout(() => {
+      const current = this.state
+      if (current.kind !== 'active' || current.generation !== gen) {
+        return
+      }
+      if (current.recovery.kind === 'scheduled' && current.recovery.timer === timer) {
+        current.recovery = { kind: 'idle' }
+      }
+      if (isHostPreempted(current)) {
         return
       }
       void this.triggerServerRecovery(gen, reason, true).catch((error) => {
         this.logWarn('[app-server-runtime] app-server recovery failed', error)
       })
     }, decision.delayMs)
-    this.recoveryTimer.unref?.()
+    timer.unref?.()
+    state.recovery = { kind: 'scheduled', timer }
   }
 
-  private async isCurrentServerReachable(): Promise<boolean> {
-    if (this.spawnedServerExited) return false
-    const pid = this.spawnedServer?.pid ?? this.activeDiscovery?.metadata?.pid
+  private async isCurrentServerReachable(state: ActiveRuntimeState): Promise<boolean> {
+    if (isSpawnedServerExited(state)) return false
+    const pid = getSpawnedHandle(state)?.pid ?? state.discovery.metadata?.pid
     if (pid !== undefined && !this.isPidAlive(pid)) {
       return false
     }
-    const ipcPath = this.activeDiscovery?.ipcPath
+    const ipcPath = state.discovery.ipcPath
     if (ipcPath) {
       const probe = await this.probeEndpoint(ipcPath)
       if (probe.status === 'not_listening') {
@@ -759,27 +930,20 @@ export class AppServerRuntime {
   private async restoreWorkspaceAndAgentAfterRecovery(
     gen: number
   ): Promise<{ ok: boolean; retryReason?: string }> {
-    if (
-      this.startGeneration !== gen ||
-      this.shuttingDown ||
-      this.hostPreempted ||
-      !this.isHostControlActive
-    ) {
+    const state = this.state
+    if (state.kind !== 'active' || state.generation !== gen || !isHostSlotActive(state)) {
       return { ok: false }
     }
-    const readAutoStart = this.lastReadAutoStart ?? this.getLocalAgentAutoStartEnabled
-    const owner = this.hostControl
-    if (!owner) {
-      return { ok: false, retryReason: 'host_control_disconnected' }
-    }
+    const readAutoStart = state.lastReadAutoStart ?? this.getLocalAgentAutoStartEnabled
+    const owner = state.host.control
     if (owner.startDaemon) {
       const started = await this.enqueueAgentControl(async () => {
+        const current = this.state
         if (
-          this.startGeneration !== gen ||
-          this.shuttingDown ||
-          this.hostPreempted ||
-          !this.isHostControlActive ||
-          owner !== this.hostControl ||
+          current.kind !== 'active' ||
+          current.generation !== gen ||
+          !isHostSlotActive(current) ||
+          current.host.control !== owner ||
           !owner.startDaemon
         ) {
           return false
@@ -793,11 +957,15 @@ export class AppServerRuntime {
         return false
       })
       if (!started) {
-        this.workspaceClientNeedsRestore = true
+        if (this.state.kind === 'active' && this.state.generation === gen) {
+          this.state.workspaceClientNeedsRestore = true
+        }
         return { ok: false, retryReason: 'workspace_client_restore_failed' }
       }
     }
-    this.workspaceClientNeedsRestore = false
+    if (this.state.kind === 'active' && this.state.generation === gen) {
+      this.state.workspaceClientNeedsRestore = false
+    }
 
     if (readAutoStart()) {
       try {
@@ -814,11 +982,22 @@ export class AppServerRuntime {
     triggerReason: string,
     rescheduleOnFailure: boolean
   ): Promise<boolean> {
-    if (this.recoveryPromise) {
-      return await this.recoveryPromise
+    const initial = this.state
+    if (initial.kind !== 'active' || initial.generation !== gen) {
+      return false
     }
+    if (initial.recovery.kind === 'running') {
+      return await initial.recovery.promise
+    }
+    this.clearRecoveryTimer(initial)
     let retryReason: string | null = null
-    const promise = this.runServerRecovery(gen, triggerReason)
+    let queuedReason: string | null = null
+    let resolveRecovery!: (ok: boolean) => void
+    const promise = new Promise<boolean>((resolve) => {
+      resolveRecovery = resolve
+    })
+    initial.recovery = { kind: 'running', promise, pendingReason: null }
+    this.runServerRecovery(gen, triggerReason)
       .then((result) => {
         if (!result.ok && rescheduleOnFailure && result.retryReason) {
           retryReason = result.retryReason
@@ -833,16 +1012,21 @@ export class AppServerRuntime {
         return false
       })
       .finally(() => {
-        if (this.recoveryPromise === promise) {
-          this.recoveryPromise = null
+        const current = this.state
+        if (
+          current.kind === 'active' &&
+          current.generation === gen &&
+          current.recovery.kind === 'running' &&
+          current.recovery.promise === promise
+        ) {
+          queuedReason = current.recovery.pendingReason
+          current.recovery = { kind: 'idle' }
         }
       })
-    this.recoveryPromise = promise
+      .then(resolveRecovery)
     const ok = await promise
-    const queuedReason = this.pendingRecoveryReason
-    this.pendingRecoveryReason = null
     const nextReason = retryReason ?? queuedReason
-    if (nextReason && this.startGeneration === gen) {
+    if (nextReason && this.state.kind === 'active' && this.state.generation === gen) {
       if (rescheduleOnFailure || queuedReason) {
         this.scheduleServerRecovery(nextReason)
       }
@@ -851,19 +1035,16 @@ export class AppServerRuntime {
   }
 
   private async reconfigureBridgeAfterRecovery(
+    state: ActiveRuntimeState,
     isCancelled: () => boolean
   ): Promise<{ ok: boolean; retryReason?: string }> {
-    const manager = this.manager
-    if (!manager) {
-      this.bridgeNeedsReconfigure = false
-      return { ok: true }
-    }
-    const restartedBefore = this.bridgeRestartedCount
+    const manager = state.manager
+    const restartedBefore = state.bridgeRestartedCount
     try {
       if (typeof manager.reconfigure === 'function') {
         await manager.reconfigure()
         if (isCancelled()) return { ok: false }
-        if (this.bridgeRestartedCount === restartedBefore) {
+        if (state.bridgeRestartedCount === restartedBefore) {
           await manager.reissueActiveWindowPorts?.(() => this.resolveWindowScope())
         }
       } else {
@@ -877,40 +1058,39 @@ export class AppServerRuntime {
     if (!manager.isReady) {
       return { ok: false, retryReason: 'bridge_not_ready' }
     }
-    this.bridgeNeedsReconfigure = false
+    state.bridgeNeedsReconfigure = false
     return { ok: true }
   }
 
-  private checkPostRecoveryState(): { ok: boolean; retryReason?: string } {
-    const serverDead =
-      this.spawnedServerExited ||
-      (this.spawnedServer?.pid !== undefined && !this.isPidAlive(this.spawnedServer.pid))
-    if (serverDead) {
+  private checkPostRecoveryState(state: ActiveRuntimeState): { ok: boolean; retryReason?: string } {
+    const pendingReason = state.recovery.kind === 'running' ? state.recovery.pendingReason : null
+    if (isServerDead(state, this.isPidAlive)) {
       return {
         ok: false,
-        retryReason: this.pendingRecoveryReason ?? 'app_server_exited:during_recovery'
+        retryReason: pendingReason ?? 'app_server_exited:during_recovery'
       }
     }
-    if (!this.hostControl || this.hostControl.isConnected === false) {
+    const hostControl = getHostControl(state)
+    if (!hostControl || hostControl.isConnected === false) {
       return {
         ok: false,
-        retryReason: this.pendingRecoveryReason ?? 'host_control_disconnected'
+        retryReason: pendingReason ?? 'host_control_disconnected'
       }
     }
-    if (this.bridgeNeedsReconfigure || (this.manager && !this.manager.isReady)) {
+    if (state.bridgeNeedsReconfigure || !state.manager.isReady) {
       return {
         ok: false,
-        retryReason: this.pendingRecoveryReason ?? 'bridge_reconfigure_incomplete'
+        retryReason: pendingReason ?? 'bridge_reconfigure_incomplete'
       }
     }
-    if (this.workspaceClientNeedsRestore) {
+    if (state.workspaceClientNeedsRestore) {
       return {
         ok: false,
-        retryReason: this.pendingRecoveryReason ?? 'workspace_client_restore_failed'
+        retryReason: pendingReason ?? 'workspace_client_restore_failed'
       }
     }
-    if (this.pendingRecoveryReason) {
-      return { ok: false, retryReason: this.pendingRecoveryReason }
+    if (pendingReason) {
+      return { ok: false, retryReason: pendingReason }
     }
     return { ok: true }
   }
@@ -920,32 +1100,31 @@ export class AppServerRuntime {
     triggerReason: string
   ): Promise<{ ok: boolean; retryReason?: string }> {
     const isCancelled = (): boolean =>
-      this.startGeneration !== gen ||
-      this.shuttingDown ||
-      !this.active ||
-      this.hostPreempted ||
-      Boolean(this.hostControl?.isPreempted)
+      this.state.kind !== 'active' || this.state.generation !== gen || isHostPreempted(this.state)
 
     if (isCancelled()) return { ok: false }
+    const state = this.state as ActiveRuntimeState
 
-    const serverExited = triggerReason.startsWith('app_server_exited:') || this.spawnedServerExited
+    const serverExited =
+      triggerReason.startsWith('app_server_exited:') || isSpawnedServerExited(state)
 
     if (!serverExited) {
-      const reachable = await this.isCurrentServerReachable()
+      const reachable = await this.isCurrentServerReachable(state)
       if (isCancelled()) return { ok: false }
-      if (reachable && this.hostControl) {
-        let hostReady = this.hostControl.isConnected === true
-        if (!hostReady && this.hostControl.connect) {
+      const currentHost = getHostControl(state)
+      if (reachable && currentHost) {
+        let hostReady = currentHost.isConnected === true
+        if (!hostReady && currentHost.connect) {
           try {
-            const initRes = await this.hostControl.connect()
+            const initRes = await currentHost.connect()
             if (isCancelled()) return { ok: false }
-            this.serverInstanceId = initRes.serverInstanceId ?? initRes.assignedConnectionId
-            this.connectionEpoch = initRes.connectionEpoch
+            state.serverInstanceId = initRes.serverInstanceId ?? initRes.assignedConnectionId
+            state.connectionEpoch = initRes.connectionEpoch
             hostReady = true
           } catch (err) {
             if (isCancelled()) return { ok: false }
             this.logWarn('[app-server-runtime] DesktopHost reconnect failed', err)
-            const stillReachable = await this.isCurrentServerReachable()
+            const stillReachable = await this.isCurrentServerReachable(state)
             if (isCancelled()) return { ok: false }
             if (stillReachable) {
               return { ok: false, retryReason: 'host_reconnect_failed' }
@@ -953,15 +1132,15 @@ export class AppServerRuntime {
           }
         }
         if (hostReady) {
-          if (this.bridgeNeedsReconfigure || (this.manager && !this.manager.isReady)) {
-            const bridgeRes = await this.reconfigureBridgeAfterRecovery(isCancelled)
+          if (state.bridgeNeedsReconfigure || !state.manager.isReady) {
+            const bridgeRes = await this.reconfigureBridgeAfterRecovery(state, isCancelled)
             if (!bridgeRes.ok) {
               return bridgeRes
             }
           }
           const restoreRes = await this.restoreWorkspaceAndAgentAfterRecovery(gen)
           if (isCancelled()) return { ok: false }
-          const postState = this.checkPostRecoveryState()
+          const postState = this.checkPostRecoveryState(state)
           if (!restoreRes.ok) {
             return !postState.ok && postState.retryReason?.startsWith('app_server_exited:')
               ? postState
@@ -970,33 +1149,32 @@ export class AppServerRuntime {
           if (!postState.ok) {
             return postState
           }
-          this.setRecoveryRequired(null)
+          this.setRecoveryRequired(state, null)
           return { ok: true }
         }
       }
     }
 
     // Full coordinated respawn/reattach of lody-app-server + DesktopHost + bridge.
-    this.bridgeNeedsReconfigure = true
-    this.workspaceClientNeedsRestore = true
-    this.pendingRecoveryReason = null
-    const previousHost = this.hostControl
-    this.hostControl = null
+    state.bridgeNeedsReconfigure = true
+    state.workspaceClientNeedsRestore = true
+    if (state.recovery.kind === 'running') {
+      state.recovery.pendingReason = null
+    }
+    const previousHost = getHostControl(state)
+    state.host = { kind: 'none' }
     if (previousHost) {
       try {
         previousHost.close('server_recovery_replace')
       } catch {}
     }
 
-    const previousSpawned = this.spawnedServer
-    this.spawnedServer = null
-    const previousSpawnedExited = this.spawnedServerExited
-    this.spawnedServerExited = false
-    this.ownership = 'none'
-    this.serverInstanceId = null
-    this.connectionEpoch = null
-    if (previousSpawned && !previousSpawnedExited) {
-      await previousSpawned.stop().catch(() => {})
+    const previousOwnership = state.ownership
+    state.ownership = { kind: 'none' }
+    state.serverInstanceId = null
+    state.connectionEpoch = null
+    if (previousOwnership.kind === 'spawned' && !previousOwnership.exited) {
+      await previousOwnership.handle.stop().catch(() => {})
     }
     if (isCancelled()) return { ok: false }
 
@@ -1069,13 +1247,12 @@ export class AppServerRuntime {
       } else {
         discovery = readyDiscovery
       }
-      this.spawnedServer = spawned
-      this.ownership = 'spawned'
-      this.runningServerVersion =
-        this.targetServerVersion ?? readyDiscovery.metadata?.version ?? null
+      state.ownership = { kind: 'spawned', handle: spawned, exited: false }
+      state.runningServerVersion =
+        state.targetServerVersion ?? readyDiscovery.metadata?.version ?? null
     } else if (discovery.status === 'ready') {
-      this.ownership = 'attached'
-      this.runningServerVersion = discovery.metadata?.version ?? null
+      state.ownership = { kind: 'attached' }
+      state.runningServerVersion = discovery.metadata?.version ?? null
     } else {
       return { ok: false, retryReason: 'app_server_endpoint_unavailable' }
     }
@@ -1084,9 +1261,9 @@ export class AppServerRuntime {
       return { ok: false, retryReason: 'app_server_credentials_unavailable' }
     }
 
-    this.activeDiscovery = discovery
+    state.discovery = discovery
     const hostControl = this.buildHostControlInstance(discovery)
-    this.hostControl = hostControl
+    state.host = hostControl ? { kind: 'active', control: hostControl } : { kind: 'none' }
 
     if (hostControl?.connect) {
       try {
@@ -1095,8 +1272,8 @@ export class AppServerRuntime {
           hostControl.close('recovery_cancelled')
           return { ok: false }
         }
-        this.serverInstanceId = initRes.serverInstanceId ?? initRes.assignedConnectionId
-        this.connectionEpoch = initRes.connectionEpoch
+        state.serverInstanceId = initRes.serverInstanceId ?? initRes.assignedConnectionId
+        state.connectionEpoch = initRes.connectionEpoch
       } catch (err) {
         if (isCancelled()) {
           hostControl.close('recovery_cancelled')
@@ -1107,14 +1284,14 @@ export class AppServerRuntime {
       }
     }
 
-    const bridgeRes = await this.reconfigureBridgeAfterRecovery(isCancelled)
+    const bridgeRes = await this.reconfigureBridgeAfterRecovery(state, isCancelled)
     if (!bridgeRes.ok) {
       return bridgeRes
     }
 
     const restoreRes = await this.restoreWorkspaceAndAgentAfterRecovery(gen)
     if (isCancelled()) return { ok: false }
-    const postState = this.checkPostRecoveryState()
+    const postState = this.checkPostRecoveryState(state)
     if (!restoreRes.ok) {
       return !postState.ok && postState.retryReason?.startsWith('app_server_exited:')
         ? postState
@@ -1123,7 +1300,7 @@ export class AppServerRuntime {
     if (!postState.ok) {
       return postState
     }
-    this.setRecoveryRequired(null)
+    this.setRecoveryRequired(state, null)
     return { ok: true }
   }
 
@@ -1136,42 +1313,53 @@ export class AppServerRuntime {
     if (!this.getCutoverSwitch().enabled) {
       return { ok: false, error: 'cutover_disabled' }
     }
-    if (this.hostPreempted || this.hostControl?.isPreempted) {
+    const active = this.activeState
+    if (active && isHostPreempted(active)) {
       return { ok: false, error: 'host_preempted' }
     }
-    this.clearRecoveryTimer()
+    if (active) {
+      this.clearRecoveryTimer(active)
+    }
     this.serverCrashTracker.reset()
     try {
-      const serverDead =
-        this.spawnedServerExited ||
-        (this.spawnedServer?.pid !== undefined && !this.isPidAlive(this.spawnedServer.pid))
-      const hostDisconnected = !this.hostControl || this.hostControl.isConnected === false
-      if (
-        this.active &&
-        (serverDead ||
+      if (active) {
+        const hostControl = getHostControl(active)
+        const hostDisconnected = !hostControl || hostControl.isConnected === false
+        if (
+          isServerDead(active, this.isPidAlive) ||
           hostDisconnected ||
-          this.bridgeNeedsReconfigure ||
-          this.workspaceClientNeedsRestore)
-      ) {
-        const recovered = await this.triggerServerRecovery(
-          this.startGeneration,
-          'manual_retry',
-          false
-        )
-        if (recovered) {
-          this.setRecoveryRequired(null)
+          active.bridgeNeedsReconfigure ||
+          active.workspaceClientNeedsRestore
+        ) {
+          const recovered = await this.triggerServerRecovery(
+            active.generation,
+            'manual_retry',
+            false
+          )
+          if (recovered) {
+            const current = this.activeState
+            if (current && current.generation === active.generation) {
+              this.setRecoveryRequired(current, null)
+            }
+            return { ok: true }
+          }
+          return { ok: false, error: 'app_server_unavailable' }
+        }
+        if (active.manager.retryRecovery) {
+          await active.manager.retryRecovery()
+          const current = this.activeState
+          if (current && current.generation === active.generation) {
+            this.setRecoveryRequired(current, null)
+          }
           return { ok: true }
         }
-        return { ok: false, error: 'app_server_unavailable' }
-      }
-      if (this.manager && this.active && this.manager.retryRecovery) {
-        await this.manager.retryRecovery()
-        this.setRecoveryRequired(null)
-        return { ok: true }
       }
       const started = await this.start()
       if (started) {
-        this.setRecoveryRequired(null)
+        const current = this.activeState
+        if (current) {
+          this.setRecoveryRequired(current, null)
+        }
         return { ok: true }
       }
       return { ok: false, error: 'app_server_unavailable' }
@@ -1183,6 +1371,92 @@ export class AppServerRuntime {
   }
 
   /**
+   * Arms an early IPC listener before the initial window loads so port requests
+   * arriving while `lody-app-server` is still starting are buffered and fulfilled
+   * as soon as the bridge manager activates, instead of timing out after 15s.
+   */
+  preparePortBroker(): void {
+    if (!this.getCutoverSwitch().enabled) return
+    if (this.state.kind === 'active' || this.unsubscribeEarlyPortAcquire) return
+    this.unsubscribeEarlyPortAcquire = this.subscribePortAcquire((event, nonce) => {
+      if (this.state.kind === 'active') return
+      const sender = event.sender as unknown as BridgeSenderLike
+      if (!sender || sender.isDestroyed()) return
+      const senderFrame = event.senderFrame as unknown as BridgeSenderFrameLike | null
+      const windowId = sender.id
+      const previous = this.pendingPortAcquires.get(windowId)
+      if (previous) {
+        previous.detach()
+        this.pendingPortAcquires.delete(windowId)
+      }
+      const drop = (): void => {
+        const current = this.pendingPortAcquires.get(windowId)
+        if (current && current.nonce === nonce) {
+          current.detach()
+          this.pendingPortAcquires.delete(windowId)
+        }
+      }
+      sender.on('destroyed', drop)
+      sender.on('did-navigate', drop)
+      sender.on('render-process-gone', drop)
+      const detach = (): void => {
+        sender.removeListener?.('destroyed', drop)
+        sender.removeListener?.('did-navigate', drop)
+        sender.removeListener?.('render-process-gone', drop)
+      }
+      this.pendingPortAcquires.set(windowId, {
+        sender,
+        senderFrame,
+        initialUrl: senderFrame?.url,
+        nonce,
+        detach
+      })
+    })
+  }
+
+  private disarmEarlyPortBroker(): void {
+    if (this.unsubscribeEarlyPortAcquire) {
+      try {
+        this.unsubscribeEarlyPortAcquire()
+      } catch {}
+      this.unsubscribeEarlyPortAcquire = null
+    }
+  }
+
+  private clearEarlyPortBroker(): void {
+    this.disarmEarlyPortBroker()
+    for (const pending of this.pendingPortAcquires.values()) {
+      pending.detach()
+    }
+    this.pendingPortAcquires.clear()
+  }
+
+  private flushPendingPortAcquires(manager: BridgeManagerLike): void {
+    if (this.pendingPortAcquires.size === 0) return
+    const queued = [...this.pendingPortAcquires.values()]
+    this.pendingPortAcquires.clear()
+    for (const pending of queued) {
+      pending.detach()
+      if (pending.sender.isDestroyed()) continue
+      if (pending.senderFrame?.url !== pending.initialUrl) continue
+      if (typeof manager.acquireWindowPort !== 'function') continue
+      void Promise.resolve(this.resolveWindowScope())
+        .then((scope) =>
+          manager.acquireWindowPort!(
+            {
+              sender: pending.sender,
+              senderFrame: pending.senderFrame
+            },
+            pending.nonce,
+            scope,
+            () => this.resolveWindowScope()
+          )
+        )
+        .catch(() => {})
+    }
+  }
+
+  /**
    * Starts `AppServerHostControl` and `AppServerBridgeManager` only when the
    * D4-A cutover switch is enabled AND an `app-server` endpoint is available
    * (or spawnable). Coalesces concurrent `start()` calls and runs R4 2A
@@ -1190,17 +1464,28 @@ export class AppServerRuntime {
    * When disabled (default Stable), performs zero work and spawns zero processes.
    */
   async start(): Promise<boolean> {
-    if (this.started && this.active) return true
-    if (this.startPromise) {
-      return await this.startPromise
+    if (this.state.kind === 'active') return true
+    if (this.state.kind === 'starting') {
+      return await this.state.promise
     }
     const gen = ++this.startGeneration
-    this.startPromise = this.startInternal(gen).finally(() => {
-      if (this.startGeneration === gen) {
-        this.startPromise = null
-      }
+    let resolveStart!: (ok: boolean) => void
+    let rejectStart!: (error: unknown) => void
+    const promise = new Promise<boolean>((resolve, reject) => {
+      resolveStart = resolve
+      rejectStart = reject
     })
-    return await this.startPromise
+    this.state = { kind: 'starting', generation: gen, promise }
+    this.startInternal(gen)
+      .then(resolveStart, rejectStart)
+      .finally(() => {
+        if (this.state.kind === 'starting' && this.state.generation === gen) {
+          this.state = { kind: 'stopped' }
+        } else if (this.state.kind === 'active' && this.state.generation === gen) {
+          this.state.startPromise = null
+        }
+      })
+    return await promise
   }
 
   /**
@@ -1214,29 +1499,29 @@ export class AppServerRuntime {
   }): Promise<void> {
     if (this.getCutoverSwitch().enabled) {
       const generation = this.startGeneration
-      if (this.startPromise) await this.startPromise.catch(() => false)
+      const pendingStart = this.getStartPromise()
+      if (pendingStart) await pendingStart.catch(() => false)
       if (generation !== this.startGeneration) return
-      if (this.isHostControlActive) {
+      if (isHostSlotActive(this.state)) {
         const readAutoStart = () =>
           cli.getCliAutoStartEnabled
             ? cli.getCliAutoStartEnabled()
             : this.getLocalAgentAutoStartEnabled()
         await this.enqueueAgentControl(async () => {
-          if (generation !== this.startGeneration || !this.isHostControlActive) return
-          const owner = this.hostControl
-          if (!owner) return
+          if (generation !== this.startGeneration || !isHostSlotActive(this.state)) return
+          const owner = this.state.host.control
           if (!readAutoStart()) {
-            await this.startWorkspaceClientLocked(owner)
+            await this.startWorkspaceClientLocked(this.state, owner)
             return
           }
-          if (this.agentSubsystemPhase === 'running' || this.agentSubsystemPhase === 'starting') {
+          if (this.agentSubsystem.phase === 'running' || this.agentSubsystem.phase === 'starting') {
             await this.runAgentSubsystemToggle(false).catch((error) => {
               this.logWarn('[app-server-runtime] failed to stop embedded agent on auth', error)
             })
           }
-          if (generation !== this.startGeneration || !this.isHostControlActive) return
+          if (generation !== this.startGeneration || !isHostSlotActive(this.state)) return
           if (!readAutoStart()) {
-            await this.startWorkspaceClientLocked(owner)
+            await this.startWorkspaceClientLocked(this.state, owner)
             return
           }
           await this.runAgentSubsystemToggle(true).catch((error) => {
@@ -1255,7 +1540,7 @@ export class AppServerRuntime {
    * subsystem so the signed-out account's cloud sync halts immediately.
    */
   async prepareSignOut(): Promise<void> {
-    const dataDir = this.activeDataDir ?? this.discoverEndpoint().dataDir
+    const dataDir = this.activeState?.dataDir ?? this.discoverEndpoint().dataDir
     if (dataDir && !this.checkLocalPlatform() && this.authService) {
       await revokeDesktopDaemonCredential({
         dataDir,
@@ -1272,14 +1557,15 @@ export class AppServerRuntime {
         this.logWarn('[app-server-runtime] failed to revoke daemon credential on sign-out', error)
       })
     }
-    if (this.isHostControlActive) {
+    if (isHostSlotActive(this.state)) {
       await this.enqueueAgentControl(async () => {
-        const owner = this.hostControl
-        if (!this.isHostControlActive || !owner) return
+        if (!isHostSlotActive(this.state)) return
+        const state = this.state
+        const owner = state.host.control
         await this.runAgentSubsystemToggle(false).catch((error) => {
           this.logWarn('[app-server-runtime] failed to stop embedded agent on sign-out', error)
         })
-        if (owner === this.hostControl && owner.stopDaemon) {
+        if (this.state === state && getHostControl(state) === owner && owner.stopDaemon) {
           await owner.stopDaemon({}).catch((error) => {
             this.logWarn(
               '[app-server-runtime] failed to stop lody-client daemon on sign-out',
@@ -1287,14 +1573,15 @@ export class AppServerRuntime {
             )
           })
         }
-        if (owner === this.hostControl) {
-          this.workspaceClientSession = null
+        if (this.state === state && getHostControl(state) === owner) {
+          state.workspaceClientSession = null
         }
       })
     }
   }
 
   private async resumeWorkspaceClientLocked(
+    state: ActiveRuntimeState,
     owner: HostControlLike,
     nextUserId: string | null
   ): Promise<void> {
@@ -1309,7 +1596,7 @@ export class AppServerRuntime {
         )
       })
     } else {
-      await this.startWorkspaceClientLocked(owner, nextUserId ?? undefined)
+      await this.startWorkspaceClientLocked(state, owner, nextUserId ?? undefined)
     }
   }
 
@@ -1319,25 +1606,26 @@ export class AppServerRuntime {
    * `prepareSignOut()` ran (for example after automatic session expiry).
    */
   async finishSignOut(): Promise<void> {
-    if (!this.isHostControlActive || !localWorkspacesAvailable()) return
+    if (!isHostSlotActive(this.state) || !localWorkspacesAvailable()) return
     await this.enqueueAgentControl(async () => {
-      const owner = this.hostControl
-      if (!this.isHostControlActive || !owner) return
-      if (this.workspaceClientSession !== null) return
-      await this.resumeWorkspaceClientLocked(owner, null)
+      if (!isHostSlotActive(this.state)) return
+      const state = this.state
+      if (state.workspaceClientSession !== null) return
+      await this.resumeWorkspaceClientLocked(state, state.host.control, null)
     })
   }
 
   private async handleAccountIdentityChange(nextUserId: string | null): Promise<void> {
-    if (!this.isHostControlActive) return
+    if (!isHostSlotActive(this.state)) return
     await this.enqueueAgentControl(async () => {
-      const owner = this.hostControl
-      if (!this.isHostControlActive || !owner) return
-      if (this.workspaceClientSession?.accountId === nextUserId) return
+      if (!isHostSlotActive(this.state)) return
+      const state = this.state
+      const owner = state.host.control
+      if (state.workspaceClientSession?.accountId === nextUserId) return
       await owner.agentSubsystem.setEnabled(false).catch((error) => {
         this.logWarn('[app-server-runtime] failed to stop embedded agent on account change', error)
       })
-      if (owner === this.hostControl && owner.stopDaemon) {
+      if (this.state === state && getHostControl(state) === owner && owner.stopDaemon) {
         await owner.stopDaemon({}).catch((error) => {
           this.logWarn(
             '[app-server-runtime] failed to stop lody-client daemon on account change',
@@ -1345,30 +1633,16 @@ export class AppServerRuntime {
           )
         })
       }
-      if (owner !== this.hostControl) return
-      this.workspaceClientSession = null
-      this.daemonPid = null
-      this.agentSubsystemMachineId = null
-      this.agentSubsystemCloudSyncActive = false
-      this.agentSubsystemConnectedWorkspaces = undefined
-      this.agentSubsystemPhase = 'stopped'
-      this.agentSubsystemMessage = undefined
-      this.agentSubsystemUpdatedAtMs = Date.now()
-      this.onAgentSubsystemStateChanged?.()
+      if (this.state !== state || getHostControl(state) !== owner) return
+      state.workspaceClientSession = null
+      this.transitionAgentState(createStoppedAgentState())
 
-      await this.resumeWorkspaceClientLocked(owner, nextUserId)
+      await this.resumeWorkspaceClientLocked(state, owner, nextUserId)
     })
   }
 
   private markAgentSubsystemOffline(reason: string): void {
-    this.agentSubsystemPhase = 'offline'
-    this.agentSubsystemCloudSyncActive = false
-    this.agentSubsystemConnectedWorkspaces = undefined
-    this.agentSubsystemMachineId = null
-    this.daemonPid = null
-    this.agentSubsystemMessage = reason
-    this.agentSubsystemUpdatedAtMs = Date.now()
-    this.onAgentSubsystemStateChanged?.()
+    this.transitionAgentState(createOfflineAgentState(reason))
   }
 
   private enqueueAgentControl<T>(task: () => Promise<T>): Promise<T> {
@@ -1406,24 +1680,21 @@ export class AppServerRuntime {
         ...this.hostRequestHandlers
       },
       onDisconnected: (reason) => {
-        if (this.hostControl !== createdHost || !this.active) return
+        const state = this.state
+        if (state.kind !== 'active' || getHostControl(state) !== createdHost) return
         this.logWarn('[app-server-runtime] DesktopHost disconnected', { reason })
         this.markAgentSubsystemOffline(reason)
-        if (this.hostPreempted || createdHost?.isPreempted || this.shuttingDown) return
+        if (isHostPreempted(state)) return
         this.scheduleServerRecovery(reason)
       },
       onPreempted: (notice) => {
-        this.hostPreempted = true
-        this.clearRecoveryTimer()
-        this.upgradeState = 'preempted'
-        this.upgradeMessage = `DesktopHost preempted: ${notice.reason}`
-        this.agentSubsystemPhase = 'stopped'
-        this.agentSubsystemCloudSyncActive = false
-        this.agentSubsystemMachineId = null
-        this.agentSubsystemMessage = this.upgradeMessage
-        this.agentSubsystemUpdatedAtMs = Date.now()
-        this.daemonPid = null
-        this.onAgentSubsystemStateChanged?.()
+        const state = this.state
+        if (state.kind !== 'active' || !createdHost || getHostControl(state) !== createdHost) return
+        this.clearRecoveryTimer(state)
+        const message = `DesktopHost preempted: ${notice.reason}`
+        state.host = { kind: 'preempted', control: createdHost, reason: notice.reason }
+        state.upgrade = { state: 'preempted', message }
+        this.transitionAgentState(createStoppedAgentState(Date.now(), message))
         this.logWarn('[app-server-runtime] DesktopHost preempted', notice)
         this.bumpAccessFence('account', `host_preempted:${notice.reason}`)
       }
@@ -1782,37 +2053,37 @@ export class AppServerRuntime {
       return false
     }
 
-    this.shuttingDown = false
-    this.hostPreempted = false
-    this.spawnedServerExited = false
-    this.pendingRecoveryReason = null
-    this.bridgeNeedsReconfigure = false
-    this.workspaceClientNeedsRestore = false
-    this.clearRecoveryTimer()
+    const nextUpgrade: UpgradeStatus =
+      nextUpgradeState === 'pending_active_turns'
+        ? { state: 'pending_active_turns', message: nextUpgradeMessage ?? '' }
+        : nextUpgradeState === 'upgraded'
+          ? { state: 'upgraded', message: null }
+          : { state: 'idle', message: null }
+    const nextOwnershipState: ServerOwnershipState =
+      nextOwnership === 'spawned' && nextSpawned
+        ? { kind: 'spawned', handle: nextSpawned, exited: false }
+        : nextOwnership === 'attached'
+          ? { kind: 'attached' }
+          : { kind: 'none' }
+    const nextHostState: HostSlotState = hostControl
+      ? { kind: 'active', control: hostControl }
+      : { kind: 'none' }
+    const previousStartPromise =
+      this.state.kind === 'starting' && this.state.generation === gen ? this.state.promise : null
+    const previousRecovery = this.state.kind === 'active' ? this.state.recoveryRequired : null
+
     this.serverCrashTracker.reset()
-    this.setRecoveryRequired(null)
-    this.spawnedServer = nextSpawned
-    this.ownership = nextOwnership
-    this.serverInstanceId = nextServerInstanceId
-    this.connectionEpoch = nextConnectionEpoch
-    this.upgradeState = nextUpgradeState
-    this.upgradeMessage = nextUpgradeMessage
-    this.activeAgentTurns = nextActiveAgentTurns
-    this.runningServerVersion = nextRunningServerVersion
-    this.targetServerVersion = nextTargetServerVersion
-    this.activeDataDir = discovery.dataDir
-    this.activeDiscovery = discovery
-    this.started = true
-    this.hostControl = hostControl
     const resolveConfig = async (): Promise<AppServerBridgeConfig> => {
-      const currentDiscovery = this.activeDiscovery
-      if (!currentDiscovery) {
+      const currentState = this.activeState
+      if (!currentState) {
         throw new Error('app_server_endpoint_unavailable')
       }
+      const currentDiscovery = currentState.discovery
       let uiToken = currentDiscovery.uiToken
-      const currentHost = this.hostControl
-      if (currentHost && !this.hostPreempted && !currentHost.isPreempted) {
-        const minted = await currentHost.mintUiToken({ windowLabel: 'app-server-bridge' })
+      if (isHostSlotActive(currentState)) {
+        const minted = await currentState.host.control.mintUiToken({
+          windowLabel: 'app-server-bridge'
+        })
         uiToken = minted.uiToken
       }
       if (!uiToken) {
@@ -1848,29 +2119,67 @@ export class AppServerRuntime {
         }
       },
       onReady: (info) => {
-        if (info.connectionEpoch > 0) {
-          this.connectionEpoch = info.connectionEpoch
+        const current = this.activeState
+        if (current && current.generation === gen) {
+          if (info.connectionEpoch > 0) {
+            current.connectionEpoch = info.connectionEpoch
+          }
+          current.serverInstanceId ??= info.assignedConnectionId
+          this.setRecoveryRequired(current, null)
         }
-        this.serverInstanceId ??= info.assignedConnectionId
-        this.setRecoveryRequired(null)
         this.logInfo('[app-server-runtime] utility bridge ready', info)
       },
       onBridgeRestarted: () => {
-        this.bridgeRestartedCount += 1
+        const current = this.activeState
+        if (current && current.generation === gen) {
+          current.bridgeRestartedCount += 1
+        }
         this.logInfo('[app-server-runtime] utility bridge restarted; reissuing window ports')
         void manager.reissueActiveWindowPorts?.(() => this.resolveWindowScope())
       },
       onRecoveryRequired: (event) => {
         this.logWarn('[app-server-runtime] utility bridge recovery required', event)
-        this.setRecoveryRequired(event)
+        const current = this.activeState
+        if (current && current.generation === gen) {
+          this.setRecoveryRequired(current, event)
+        }
         this.onRecoveryRequired?.(event)
       }
     })
-    this.manager = manager
-    this.unregisterBroker = this.registerPortBroker(manager, () => this.resolveWindowScope())
-    this.installFenceSubscriptions()
+    const activeState: ActiveRuntimeState = {
+      kind: 'active',
+      generation: gen,
+      startPromise: previousStartPromise,
+      manager,
+      host: nextHostState,
+      ownership: nextOwnershipState,
+      discovery,
+      dataDir: discovery.dataDir,
+      serverInstanceId: nextServerInstanceId,
+      connectionEpoch: nextConnectionEpoch,
+      upgrade: nextUpgrade,
+      activeAgentTurns: nextActiveAgentTurns,
+      runningServerVersion: nextRunningServerVersion,
+      targetServerVersion: nextTargetServerVersion,
+      recovery: { kind: 'idle' },
+      recoveryRequired: null,
+      bridgeNeedsReconfigure: false,
+      workspaceClientNeedsRestore: false,
+      workspaceClientSession: null,
+      lastReadAutoStart: null,
+      bridgeRestartedCount: 0,
+      unregisterBroker: null,
+      unsubscribers: []
+    }
+    this.state = activeState
+    if (previousRecovery !== null) {
+      this.onRecoveryStateChanged?.(null)
+    }
+    this.disarmEarlyPortBroker()
+    activeState.unregisterBroker = this.registerPortBroker(manager, () => this.resolveWindowScope())
+    this.installFenceSubscriptions(activeState)
+    this.flushPendingPortAcquires(manager)
 
-    this.active = true
     try {
       await manager.start()
       return this.startGeneration === gen
@@ -1897,37 +2206,33 @@ export class AppServerRuntime {
     } else {
       this.workspaceEpoch += 1
     }
+    const manager = this.activeState?.manager
     if (scopedWorkspaceId) {
-      this.manager?.updateAccessFence(
-        this.accountEpoch,
-        this.workspaceEpoch,
-        reason,
-        scopedWorkspaceId
-      )
+      manager?.updateAccessFence(this.accountEpoch, this.workspaceEpoch, reason, scopedWorkspaceId)
       return
     }
-    this.manager?.updateAccessFence(this.accountEpoch, this.workspaceEpoch, reason)
+    manager?.updateAccessFence(this.accountEpoch, this.workspaceEpoch, reason)
     if (reason !== 'account_signed_out' || localWorkspacesAvailable()) {
-      void this.manager?.reissueActiveWindowPorts?.(() => this.resolveWindowScope())
+      void manager?.reissueActiveWindowPorts?.(() => this.resolveWindowScope())
     }
   }
 
   setDataPlaneEnabled(enabled: boolean): void {
-    this.manager?.setDataPlaneEnabled?.(enabled)
+    this.activeState?.manager.setDataPlaneEnabled?.(enabled)
   }
 
   wakeDataPlane(): void {
-    this.manager?.wakeDataPlane?.()
+    this.activeState?.manager.wakeDataPlane?.()
   }
 
   getAgentSubsystemCliState(options: {
     readonly localAgentEnabled: boolean
     readonly preventSleepEnabled: boolean
   }): ElectronCliState {
-    const hostDisconnected = this.hostControl?.isConnected === false
-    let phase: ElectronCliState['phase'] = this.isHostControlActive
-      ? this.agentSubsystemPhase
-      : 'stopped'
+    const active = this.activeState
+    const hostDisconnected = active ? getHostControl(active)?.isConnected === false : false
+    const agent = this.agentSubsystem
+    let phase: ElectronCliState['phase'] = this.isHostControlActive ? agent.phase : 'stopped'
     if (hostDisconnected && (phase === 'running' || phase === 'starting')) {
       phase = 'offline'
     }
@@ -1936,9 +2241,9 @@ export class AppServerRuntime {
       phase,
       desiredState,
       localAgentEnabled: options.localAgentEnabled,
-      updatedAtMs: this.agentSubsystemUpdatedAtMs,
+      updatedAtMs: agent.updatedAtMs,
       preventSleepEnabled: options.preventSleepEnabled,
-      ...(this.agentSubsystemMessage ? { message: this.agentSubsystemMessage } : {})
+      ...(agent.message ? { message: agent.message } : {})
     }
     if (phase === 'starting') {
       return {
@@ -1954,19 +2259,19 @@ export class AppServerRuntime {
         runtimeOwnership: 'owned'
       }
     }
-    if (phase === 'running') {
-      const pid = this.daemonPid ?? this.spawnedServer?.pid ?? process.pid
-      const connectivity =
-        this.checkLocalPlatform() || this.agentSubsystemCloudSyncActive ? 'online' : 'offline'
+    if (phase === 'running' && agent.phase === 'running') {
+      const pid =
+        agent.daemonPid ?? (active ? getSpawnedHandle(active)?.pid : undefined) ?? process.pid
+      const connectivity = this.checkLocalPlatform() || agent.cloudSyncActive ? 'online' : 'offline'
       const runtime: CliRuntimeState = {
         schemaVersion: 1,
         phase: 'running',
         startupStage: 'ready',
         connectivity,
-        ...(this.agentSubsystemMachineId ? { machineId: this.agentSubsystemMachineId } : {}),
-        ...(this.agentSubsystemConnectedWorkspaces
+        ...(agent.machineId ? { machineId: agent.machineId } : {}),
+        ...(agent.connectedWorkspaces
           ? {
-              connectedWorkspaces: this.agentSubsystemConnectedWorkspaces.map((ws) => ({
+              connectedWorkspaces: agent.connectedWorkspaces.map((ws) => ({
                 id: ws.id,
                 name: ws.name,
                 slug: null,
@@ -1977,13 +2282,13 @@ export class AppServerRuntime {
             }
           : {}),
         pid,
-        updatedAtMs: this.agentSubsystemUpdatedAtMs,
-        issues: this.agentSubsystemIssues,
-        ...(this.agentSubsystemE2eeState ? { e2ee: this.agentSubsystemE2eeState } : {}),
-        ...(this.serverInstanceId
+        updatedAtMs: agent.updatedAtMs,
+        issues: agent.issues,
+        ...(agent.e2eeState ? { e2ee: agent.e2eeState } : {}),
+        ...(active?.serverInstanceId
           ? {
               supervisor: {
-                instanceId: this.serverInstanceId,
+                instanceId: active.serverInstanceId,
                 pid,
                 launchMode: 'electron' as const
               }
@@ -2007,32 +2312,38 @@ export class AppServerRuntime {
    * subsystem state changes without a background polling timer.
    */
   async refreshAgentSubsystemStatus(): Promise<void> {
-    const owner = this.hostControl
+    if (!isHostSlotActive(this.state)) {
+      return
+    }
+    const state = this.state
+    const owner = state.host.control
     if (
-      !this.isHostControlActive ||
-      !owner ||
       owner.isConnected === false ||
-      this.agentSubsystemPhase === 'starting' ||
-      this.agentSubsystemPhase === 'stopping'
+      this.agentSubsystem.phase === 'starting' ||
+      this.agentSubsystem.phase === 'stopping'
     ) {
       return
     }
     try {
       const status = await owner.agentSubsystem.status()
-      if (owner !== this.hostControl || this.hostControl.isConnected === false) return
+      const currentHost = getHostControl(state)
+      if (this.state !== state || currentHost !== owner || currentHost.isConnected === false) {
+        return
+      }
       if (status.running) {
-        const nextPid = status.pid ?? this.spawnedServer?.pid ?? this.daemonPid
+        const prev = this.agentSubsystem.phase === 'running' ? this.agentSubsystem : null
+        const nextPid = status.pid ?? getSpawnedHandle(state)?.pid ?? prev?.daemonPid ?? null
         const nextMachineId =
           typeof status.machineId === 'string' && status.machineId.length > 0
             ? status.machineId
-            : this.agentSubsystemMachineId
+            : (prev?.machineId ?? null)
         const nextCloudActive =
           typeof status.cloudSyncActive === 'boolean'
             ? status.cloudSyncActive
-            : this.agentSubsystemCloudSyncActive
+            : (prev?.cloudSyncActive ?? false)
         const nextConnectedWorkspaces = Array.isArray(status.connectedWorkspaces)
           ? status.connectedWorkspaces
-          : this.agentSubsystemConnectedWorkspaces
+          : prev?.connectedWorkspaces
         const probedState = this.probeDaemonState
           ? await this.probeDaemonState().catch(() => null)
           : null
@@ -2041,45 +2352,38 @@ export class AppServerRuntime {
             (probedState as Record<string, unknown>).e2ee !== null
             ? ((probedState as Record<string, unknown>).e2ee as Record<string, unknown>)
             : undefined
-          : this.agentSubsystemE2eeState
+          : prev?.e2eeState
         const nextIssues = probedState
           ? Array.isArray((probedState as Record<string, unknown>).issues)
             ? ((probedState as Record<string, unknown>).issues as CliRuntimeState['issues'])
             : []
-          : this.agentSubsystemIssues
+          : (prev?.issues ?? [])
         const changed =
-          this.agentSubsystemPhase !== 'running' ||
-          this.agentSubsystemCloudSyncActive !== nextCloudActive ||
-          this.daemonPid !== nextPid ||
-          this.agentSubsystemMachineId !== nextMachineId ||
-          JSON.stringify(this.agentSubsystemConnectedWorkspaces) !==
-            JSON.stringify(nextConnectedWorkspaces) ||
-          JSON.stringify(this.agentSubsystemE2eeState) !== JSON.stringify(nextE2ee) ||
-          JSON.stringify(this.agentSubsystemIssues) !== JSON.stringify(nextIssues) ||
-          this.agentSubsystemMessage !== undefined
-        this.daemonPid = nextPid
-        this.agentSubsystemMachineId = nextMachineId
-        this.agentSubsystemCloudSyncActive = nextCloudActive
-        this.agentSubsystemConnectedWorkspaces = nextConnectedWorkspaces
-        this.agentSubsystemE2eeState = nextE2ee
-        this.agentSubsystemIssues = nextIssues
-        this.agentSubsystemPhase = 'running'
-        this.agentSubsystemMessage = undefined
+          !prev ||
+          prev.cloudSyncActive !== nextCloudActive ||
+          prev.daemonPid !== nextPid ||
+          prev.machineId !== nextMachineId ||
+          JSON.stringify(prev.connectedWorkspaces) !== JSON.stringify(nextConnectedWorkspaces) ||
+          JSON.stringify(prev.e2eeState) !== JSON.stringify(nextE2ee) ||
+          JSON.stringify(prev.issues) !== JSON.stringify(nextIssues) ||
+          this.agentSubsystem.message !== undefined
+        const nextState: Extract<AgentSubsystemState, { phase: 'running' }> = {
+          phase: 'running',
+          daemonPid: nextPid,
+          machineId: nextMachineId,
+          cloudSyncActive: nextCloudActive,
+          connectedWorkspaces: nextConnectedWorkspaces,
+          e2eeState: nextE2ee,
+          issues: nextIssues,
+          message: undefined,
+          updatedAtMs: changed ? Date.now() : this.agentSubsystem.updatedAtMs
+        }
+        this.agentSubsystem = nextState
         if (changed) {
-          this.agentSubsystemUpdatedAtMs = Date.now()
           this.onAgentSubsystemStateChanged?.()
         }
-      } else if (this.agentSubsystemPhase === 'running') {
-        this.daemonPid = null
-        this.agentSubsystemMachineId = null
-        this.agentSubsystemCloudSyncActive = false
-        this.agentSubsystemConnectedWorkspaces = undefined
-        this.agentSubsystemE2eeState = undefined
-        this.agentSubsystemIssues = []
-        this.agentSubsystemPhase = 'stopped'
-        this.agentSubsystemMessage = undefined
-        this.agentSubsystemUpdatedAtMs = Date.now()
-        this.onAgentSubsystemStateChanged?.()
+      } else if (this.agentSubsystem.phase === 'running') {
+        this.transitionAgentState(createStoppedAgentState())
       }
     } catch {
       // Keep the existing reported state if the on-demand query fails.
@@ -2119,7 +2423,9 @@ export class AppServerRuntime {
     incompatibleWorkspaces: IncompatibleE2eeWorkspace[]
   }> {
     await this.refreshAgentSubsystemStatus()
-    const machineId = this.agentSubsystemMachineId ?? (await input.fallbackMachineId?.()) ?? null
+    const currentMachineId =
+      this.agentSubsystem.phase === 'running' ? this.agentSubsystem.machineId : null
+    const machineId = currentMachineId ?? (await input.fallbackMachineId?.()) ?? null
     if (!machineId) {
       throw new Error('e2ee_local_agent_unavailable')
     }
@@ -2154,17 +2460,29 @@ export class AppServerRuntime {
   }
 
   private async startWorkspaceClientLocked(
+    state: ActiveRuntimeState,
     owner: HostControlLike,
     explicitAccountId?: string
   ): Promise<void> {
-    if (!owner.startDaemon || owner !== this.hostControl || owner.isPreempted) return
+    if (
+      !owner.startDaemon ||
+      this.state !== state ||
+      getHostControl(state) !== owner ||
+      owner.isPreempted
+    ) {
+      return
+    }
     const accountId = explicitAccountId ?? this.resolveVerifiedAccountId()
     const params: DaemonStartParams = accountId ? { accountId } : {}
     const session = { accountId: accountId ?? null }
-    this.workspaceClientSession = session
+    state.workspaceClientSession = session
     await owner.startDaemon(params).catch((error) => {
-      if (owner === this.hostControl && this.workspaceClientSession === session) {
-        this.workspaceClientSession = null
+      if (
+        this.state === state &&
+        getHostControl(state) === owner &&
+        state.workspaceClientSession === session
+      ) {
+        state.workspaceClientSession = null
       }
       this.logWarn('[app-server-runtime] failed to start workspace client runtime', error)
     })
@@ -2175,11 +2493,10 @@ export class AppServerRuntime {
    * E2EE workspace routes work even when the local-agent subsystem is disabled.
    */
   async ensureWorkspaceClientStarted(explicitAccountId?: string): Promise<void> {
-    if (!this.isHostControlActive || !this.hostControl) return
+    if (!isHostSlotActive(this.state)) return
     await this.enqueueAgentControl(async () => {
-      const owner = this.hostControl
-      if (!this.isHostControlActive || !owner) return
-      await this.startWorkspaceClientLocked(owner, explicitAccountId)
+      if (!isHostSlotActive(this.state)) return
+      await this.startWorkspaceClientLocked(this.state, this.state.host.control, explicitAccountId)
     })
   }
 
@@ -2189,8 +2506,8 @@ export class AppServerRuntime {
    * setting, and enables the local agent when auto-start is on.
    */
   async initializeWorkspaceAndAgent(readAutoStart: () => boolean): Promise<void> {
-    this.lastReadAutoStart = readAutoStart
-    if (!this.isHostControlActive || !this.hostControl) return
+    if (!isHostSlotActive(this.state)) return
+    this.state.lastReadAutoStart = readAutoStart
     if (readAutoStart()) {
       await this.setAgentSubsystemEnabled(true)
       return
@@ -2202,19 +2519,22 @@ export class AppServerRuntime {
     enabled: boolean,
     options?: DaemonStartParams & DaemonStopParams
   ): Promise<DaemonStatusResult | DaemonStopResult | null> {
-    if (!this.isHostControlActive || !this.hostControl) {
+    if (!isHostSlotActive(this.state)) {
       return null
     }
-    const owner = this.hostControl
-    this.agentSubsystemPhase = enabled ? 'starting' : 'stopping'
-    this.agentSubsystemMessage = undefined
-    this.agentSubsystemUpdatedAtMs = Date.now()
-    this.onAgentSubsystemStateChanged?.()
+    const state = this.state
+    const owner = state.host.control
+    const previousRunning = this.agentSubsystem.phase === 'running' ? this.agentSubsystem : null
+    this.transitionAgentState({
+      phase: enabled ? 'starting' : 'stopping',
+      message: undefined,
+      updatedAtMs: Date.now()
+    })
     const effectiveAccountId = enabled
       ? (options?.accountId ?? this.resolveVerifiedAccountId())
       : undefined
     const session = enabled ? { accountId: effectiveAccountId ?? null } : null
-    if (session) this.workspaceClientSession = session
+    if (session) state.workspaceClientSession = session
     const effectiveOptions = effectiveAccountId
       ? {
           ...options,
@@ -2223,46 +2543,45 @@ export class AppServerRuntime {
       : options
     try {
       const result = await owner.agentSubsystem.setEnabled(enabled, effectiveOptions)
-      if (owner === this.hostControl) {
+      if (this.state === state && getHostControl(state) === owner) {
         if (enabled && 'running' in result && result.running) {
-          this.daemonPid = result.pid ?? this.spawnedServer?.pid ?? this.daemonPid
-          this.agentSubsystemMachineId =
-            typeof result.machineId === 'string' && result.machineId.length > 0
-              ? result.machineId
-              : this.agentSubsystemMachineId
-          this.agentSubsystemCloudSyncActive =
-            typeof result.cloudSyncActive === 'boolean'
-              ? result.cloudSyncActive
-              : this.checkLocalPlatform()
-          this.agentSubsystemConnectedWorkspaces = Array.isArray(result.connectedWorkspaces)
-            ? result.connectedWorkspaces
-            : this.agentSubsystemConnectedWorkspaces
-          this.agentSubsystemPhase = 'running'
+          this.transitionAgentState({
+            phase: 'running',
+            daemonPid:
+              result.pid ?? getSpawnedHandle(state)?.pid ?? previousRunning?.daemonPid ?? null,
+            machineId:
+              typeof result.machineId === 'string' && result.machineId.length > 0
+                ? result.machineId
+                : (previousRunning?.machineId ?? null),
+            cloudSyncActive:
+              typeof result.cloudSyncActive === 'boolean'
+                ? result.cloudSyncActive
+                : this.checkLocalPlatform(),
+            connectedWorkspaces: Array.isArray(result.connectedWorkspaces)
+              ? result.connectedWorkspaces
+              : previousRunning?.connectedWorkspaces,
+            e2eeState: previousRunning?.e2eeState,
+            issues: previousRunning?.issues ?? [],
+            message: undefined,
+            updatedAtMs: Date.now()
+          })
         } else {
-          if (enabled && this.workspaceClientSession === session) {
-            this.workspaceClientSession = null
+          if (enabled && state.workspaceClientSession === session) {
+            state.workspaceClientSession = null
           }
-          this.daemonPid = null
-          this.agentSubsystemMachineId = null
-          this.agentSubsystemCloudSyncActive = false
-          this.agentSubsystemConnectedWorkspaces = undefined
-          this.agentSubsystemPhase = 'stopped'
+          this.transitionAgentState(createStoppedAgentState())
         }
-        this.agentSubsystemUpdatedAtMs = Date.now()
-        this.onAgentSubsystemStateChanged?.()
       }
       return result
     } catch (error) {
-      if (owner === this.hostControl) {
-        if (enabled && this.workspaceClientSession === session) {
-          this.workspaceClientSession = null
+      if (this.state === state && getHostControl(state) === owner) {
+        if (enabled && state.workspaceClientSession === session) {
+          state.workspaceClientSession = null
         }
-        this.agentSubsystemPhase = enabled ? 'offline' : 'stopped'
-        this.agentSubsystemCloudSyncActive = false
-        this.agentSubsystemConnectedWorkspaces = undefined
-        this.agentSubsystemMessage = error instanceof Error ? error.message : String(error)
-        this.agentSubsystemUpdatedAtMs = Date.now()
-        this.onAgentSubsystemStateChanged?.()
+        const message = error instanceof Error ? error.message : String(error)
+        this.transitionAgentState(
+          enabled ? createOfflineAgentState(message) : createStoppedAgentState(Date.now(), message)
+        )
       }
       throw error
     }
@@ -2277,21 +2596,21 @@ export class AppServerRuntime {
     enabled: boolean,
     options?: DaemonStartParams & DaemonStopParams
   ): Promise<DaemonStatusResult | DaemonStopResult | null> {
-    if (!this.isHostControlActive || !this.hostControl) {
+    if (!isHostSlotActive(this.state)) {
       return null
     }
     return await this.enqueueAgentControl(async () => {
-      if (!this.isHostControlActive) return null
+      if (!isHostSlotActive(this.state)) return null
       return await this.runAgentSubsystemToggle(enabled, options)
     })
   }
 
   async restartAgentSubsystem(shouldEnable: () => boolean): Promise<void> {
-    if (!this.isHostControlActive || !this.hostControl) return
+    if (!isHostSlotActive(this.state)) return
     await this.enqueueAgentControl(async () => {
-      if (!this.isHostControlActive) return
+      if (!isHostSlotActive(this.state)) return
       await this.runAgentSubsystemToggle(false)
-      if (!this.isHostControlActive || !shouldEnable()) return
+      if (!isHostSlotActive(this.state) || !shouldEnable()) return
       await this.runAgentSubsystemToggle(true)
     })
   }
@@ -2304,120 +2623,105 @@ export class AppServerRuntime {
   }
 
   async shutdown(reason = 'runtime_shutdown'): Promise<void> {
-    this.shuttingDown = true
-    this.startGeneration += 1
-    this.startPromise = null
-    this.clearRecoveryTimer()
+    const gen = ++this.startGeneration
+    const previousState = this.state
+    const active = previousState.kind === 'active' ? previousState : null
+    if (active) {
+      this.clearRecoveryTimer(active)
+    }
+    this.clearEarlyPortBroker()
     this.serverCrashTracker.reset()
-    this.spawnedServerExited = false
-    this.pendingRecoveryReason = null
-    this.bridgeNeedsReconfigure = false
-    this.workspaceClientNeedsRestore = false
-    this.activeDiscovery = null
-    this.lastReadAutoStart = null
-    const wasActive =
-      this.active ||
-      this.started ||
-      this.manager !== null ||
-      this.hostControl !== null ||
-      this.spawnedServer !== null
-    this.active = false
-    this.started = false
-    this.workspaceClientSession = null
-    this.setRecoveryRequired(null)
+    this.state = { kind: 'shutting_down', generation: gen }
 
-    for (const unsub of this.unsubscribers.splice(0, this.unsubscribers.length)) {
-      try {
-        unsub()
-      } catch {}
-    }
+    try {
+      if (active && active.recoveryRequired !== null) {
+        this.onRecoveryStateChanged?.(null)
+      }
 
-    if (this.unregisterBroker) {
-      try {
-        this.unregisterBroker()
-      } catch {}
-      this.unregisterBroker = null
-    }
+      if (active) {
+        for (const unsub of active.unsubscribers.splice(0, active.unsubscribers.length)) {
+          try {
+            unsub()
+          } catch {}
+        }
+        if (active.unregisterBroker) {
+          try {
+            active.unregisterBroker()
+          } catch {}
+          active.unregisterBroker = null
+        }
+      }
 
-    const dataDirForQuit = this.activeDataDir ?? this.discoverEndpoint().dataDir
-    if (
-      reason === 'app_quit' &&
-      dataDirForQuit &&
-      !this.checkLocalPlatform() &&
-      this.authService &&
-      this.daemonCredentialStore.inMemory.size > 0
-    ) {
-      await revokeEphemeralDesktopDaemonCredentials({
-        dataDir: dataDirForQuit,
-        packaged: app.isPackaged,
-        devCustody: process.env.LODY_E2E === '1' && process.env.LODY_E2EE_DEV_CUSTODY === '1',
-        safeStorage,
-        authService: this.authService,
-        selfhostOrigin: this.selfhostOrigin,
-        authSiteOrigin: this.authSiteOrigin,
-        controlApiOrigin: this.controlApiOrigin,
-        credentialStore: this.daemonCredentialStore,
-        ...(this.fetchFn ? { fetchFn: this.fetchFn } : {})
-      }).catch((error) => {
-        this.logWarn(
-          '[app-server-runtime] failed to revoke ephemeral daemon credentials on quit',
-          error
-        )
-      })
-    }
+      const dataDirForQuit = active?.dataDir ?? this.discoverEndpoint().dataDir
+      if (
+        reason === 'app_quit' &&
+        dataDirForQuit &&
+        !this.checkLocalPlatform() &&
+        this.authService &&
+        this.daemonCredentialStore.inMemory.size > 0
+      ) {
+        await revokeEphemeralDesktopDaemonCredentials({
+          dataDir: dataDirForQuit,
+          packaged: app.isPackaged,
+          devCustody: process.env.LODY_E2E === '1' && process.env.LODY_E2EE_DEV_CUSTODY === '1',
+          safeStorage,
+          authService: this.authService,
+          selfhostOrigin: this.selfhostOrigin,
+          authSiteOrigin: this.authSiteOrigin,
+          controlApiOrigin: this.controlApiOrigin,
+          credentialStore: this.daemonCredentialStore,
+          ...(this.fetchFn ? { fetchFn: this.fetchFn } : {})
+        }).catch((error) => {
+          this.logWarn(
+            '[app-server-runtime] failed to revoke ephemeral daemon credentials on quit',
+            error
+          )
+        })
+      }
 
-    if (!wasActive) return
+      if (!active) return
 
-    const manager = this.manager
-    this.manager = null
-    const hostControl = this.hostControl
-    this.hostControl = null
-    this.daemonPid = null
-    this.agentSubsystemPhase = 'stopped'
-    this.agentSubsystemCloudSyncActive = false
-    this.agentSubsystemMachineId = null
-    this.agentSubsystemMessage = undefined
-    this.activeDataDir = null
-    this.agentSubsystemUpdatedAtMs = Date.now()
-    this.onAgentSubsystemStateChanged?.()
-    const spawned = this.spawnedServer
-    this.spawnedServer = null
-    const wasSpawnedOwner = this.ownership === 'spawned'
-    this.ownership = 'none'
-    this.serverInstanceId = null
-    this.connectionEpoch = null
+      const manager = active.manager
+      const hostControl = getHostControl(active)
+      const hostWasPreempted = isHostPreempted(active)
+      const spawned = getSpawnedHandle(active)
+      const wasSpawnedOwner = active.ownership.kind === 'spawned'
+      this.transitionAgentState(createStoppedAgentState())
 
-    if (manager) {
       try {
         await manager.shutdown()
       } catch (err) {
         this.logWarn('[app-server-runtime] bridge shutdown error', err)
       }
-    }
 
-    let exited = false
-    if (wasSpawnedOwner && hostControl && !this.hostPreempted && !hostControl.isPreempted) {
-      try {
-        const ack = await hostControl.shutdownServer?.({
-          reason: reason === 'app_quit' ? 'user_exit' : 'host_restart'
-        })
-        if (ack?.accepted && ack.shuttingDown && spawned?.pid) {
-          exited = await this.waitForOldServerExit(spawned.pid, this.shutdownHandoffTimeoutMs)
+      let exited = false
+      if (wasSpawnedOwner && hostControl && !hostWasPreempted) {
+        try {
+          const ack = await hostControl.shutdownServer?.({
+            reason: reason === 'app_quit' ? 'user_exit' : 'host_restart'
+          })
+          if (ack?.accepted && ack.shuttingDown && spawned?.pid) {
+            exited = await this.waitForOldServerExit(spawned.pid, this.shutdownHandoffTimeoutMs)
+          }
+        } catch {}
+      }
+
+      if (hostControl) {
+        try {
+          hostControl.close(reason)
+        } catch {}
+      }
+
+      if (wasSpawnedOwner && spawned && !exited) {
+        try {
+          await spawned.stop()
+        } catch (err) {
+          this.logWarn('[app-server-runtime] failed to stop spawned lody-app-server', err)
         }
-      } catch {}
-    }
-
-    if (hostControl) {
-      try {
-        hostControl.close(reason)
-      } catch {}
-    }
-
-    if (wasSpawnedOwner && spawned && !exited) {
-      try {
-        await spawned.stop()
-      } catch (err) {
-        this.logWarn('[app-server-runtime] failed to stop spawned lody-app-server', err)
+      }
+    } finally {
+      if (this.state.kind === 'shutting_down' && this.state.generation === gen) {
+        this.state = { kind: 'stopped' }
       }
     }
   }
@@ -2442,7 +2746,7 @@ export class AppServerRuntime {
     }
   }
 
-  private installFenceSubscriptions(): void {
+  private installFenceSubscriptions(state: ActiveRuntimeState): void {
     if (this.authService?.subscribeCachedSessionIdentity) {
       let lastIdentity = this.authService.getCachedSessionIdentity()
       const unsubAuth = this.authService.subscribeCachedSessionIdentity(() => {
@@ -2457,18 +2761,18 @@ export class AppServerRuntime {
         const needsClientReauth =
           previousUserId !== null ||
           (next.userId !== null &&
-            this.workspaceClientSession !== null &&
-            this.workspaceClientSession.accountId !== next.userId)
+            state.workspaceClientSession !== null &&
+            state.workspaceClientSession.accountId !== next.userId)
         if (next.userId !== previousUserId && this.isHostControlActive && needsClientReauth) {
           void this.handleAccountIdentityChange(next.userId)
         }
       })
-      this.unsubscribers.push(unsubAuth)
+      state.unsubscribers.push(unsubAuth)
     }
 
     const unsubNative = this.subscribeNativeEpoch((event) => {
       this.bumpAccessFence(event.kind, event.reason, event.workspaceId)
     })
-    this.unsubscribers.push(unsubNative)
+    state.unsubscribers.push(unsubNative)
   }
 }

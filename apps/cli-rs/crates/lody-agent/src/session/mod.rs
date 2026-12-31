@@ -21,9 +21,9 @@ use handshake::{
 };
 use lody_ports::{
     AcpEventSink, AcpFailure, AcpForkRequest, AcpGoalCapability, AcpGoalControlResult,
-    AcpInboundEvent, AcpObservedSessionCapabilities, AcpPhase, AcpPromptBlock, AcpProtocolVersion,
-    AcpSessionPort, AcpSpawnSpec, PermissionDecision, PortError, PortErrorKind, PortResult,
-    SteerVerdict,
+    AcpInboundEvent, AcpLiveConfigOption, AcpObservedSessionCapabilities, AcpPhase, AcpPromptBlock,
+    AcpProtocolVersion, AcpSessionPort, AcpSpawnSpec, PermissionDecision, PortError, PortErrorKind,
+    PortResult, SteerConfigPolicy, SteerVerdict,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -129,13 +129,9 @@ pub(crate) fn classify_prompt_rpc_error(
     data: Option<Value>,
 ) -> AcpFailure {
     match AcpFailure::from_rpc_error("session/prompt", code, message, data) {
-        AcpFailure::AgentRpc {
-            code: -32001,
-            message,
-            ..
-        } => AcpFailure::SessionNotFound {
+        AcpFailure::SessionNotFound { detail, .. } => AcpFailure::SessionNotFound {
             session_id: session_id.unwrap_or("").to_string(),
-            detail: message,
+            detail,
         },
         AcpFailure::AgentRpc { code: -32800, .. } => AcpFailure::TurnCancelled,
         other => other,
@@ -565,6 +561,7 @@ impl ConnState {
                         ..
                     } if *prompt_rpc_id == rpc_id => {
                         *v2_prompt_accepted = true;
+                        effects.push(ConnEffect::EmitEvent(AcpInboundEvent::PromptAccepted));
                     }
                     _ => {}
                 }
@@ -1480,6 +1477,23 @@ impl StdioAcpSession {
         }
     }
 
+    fn apply_set_config_option_response(&self, res: &Value, config_id: &str, value: &Value) {
+        if let Some(opts) = res.get("configOptions").and_then(Value::as_array) {
+            self.rpc.state.lock().quirks.update_config_options(opts);
+            self.rpc
+                .sink
+                .on_acp_event(AcpInboundEvent::ConfigOptionsUpdated {
+                    config_options: opts.clone(),
+                });
+        } else {
+            self.rpc
+                .state
+                .lock()
+                .quirks
+                .retain_config_option_value(config_id, value);
+        }
+    }
+
     fn set_single_config_option(&self, config_id: &str, value: &Value) -> PortResult<()> {
         if self.protocol_version == AcpProtocolVersion::V2 {
             let params = if let Some(b) = value.as_bool() {
@@ -1501,14 +1515,7 @@ impl StdioAcpSession {
                 .rpc
                 .call_blocking("session/set_config_option", params, Duration::from_secs(10))
                 .map_err(PortError::from)?;
-            if let Some(opts) = res.get("configOptions").and_then(Value::as_array) {
-                self.rpc.state.lock().quirks.update_config_options(opts);
-                self.rpc
-                    .sink
-                    .on_acp_event(AcpInboundEvent::ConfigOptionsUpdated {
-                        config_options: opts.clone(),
-                    });
-            }
+            self.apply_set_config_option_response(&res, config_id, value);
             return Ok(());
         }
 
@@ -1545,14 +1552,7 @@ impl StdioAcpSession {
             Duration::from_secs(10),
         );
         if let Ok(ref ok_val) = res {
-            if let Some(opts) = ok_val.get("configOptions").and_then(Value::as_array) {
-                self.rpc.state.lock().quirks.update_config_options(opts);
-                self.rpc
-                    .sink
-                    .on_acp_event(AcpInboundEvent::ConfigOptionsUpdated {
-                        config_options: opts.clone(),
-                    });
-            }
+            self.apply_set_config_option_response(ok_val, config_id, value);
             return Ok(());
         }
         if (config_id == "mode" || config_id == "permission_mode")
@@ -1588,6 +1588,11 @@ impl StdioAcpSession {
                     )
                     .map_err(PortError::from)?,
             );
+            self.rpc
+                .state
+                .lock()
+                .quirks
+                .retain_config_option_value("model", value);
             return Ok(());
         }
         res.map(|_| ()).map_err(PortError::from)
@@ -1628,6 +1633,23 @@ impl AcpSessionPort for StdioAcpSession {
 
     fn observed_capabilities(&self) -> Option<AcpObservedSessionCapabilities> {
         Some(self.observed_capabilities.clone())
+    }
+
+    fn steer_config_policy(&self) -> Option<SteerConfigPolicy> {
+        if self.protocol_version == AcpProtocolVersion::V2 {
+            Some(
+                self.steer_capability
+                    .as_ref()
+                    .map(|cap| cap.config_policy)
+                    .unwrap_or(SteerConfigPolicy::Active),
+            )
+        } else {
+            self.steer_capability.as_ref().map(|cap| cap.config_policy)
+        }
+    }
+
+    fn current_config_options(&self) -> Vec<AcpLiveConfigOption> {
+        self.rpc.state.lock().quirks.live_config_options()
     }
 
     fn advertises_session_activity(&self) -> bool {

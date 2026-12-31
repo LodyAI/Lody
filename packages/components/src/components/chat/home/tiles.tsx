@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
-import { ChevronsUpDown } from 'lucide-react';
+import { ChevronsUpDown, Info } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Menu } from '@lody/ui/menu';
+import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { formatDistance, type Locale } from 'date-fns';
 import { getDateFnsLocale } from '@/lib/date-fns-locale';
-import type { HomeWeekUsage, HomeWeekUsageSource } from '@/lib/home-week-usage';
+import { toIntlLocale as toCanonicalIntlLocale } from '@/lib/intl-locale';
+import type { HomeWeekForecast, HomeWeekUsage, HomeWeekUsageSource } from '@/lib/home-week-usage';
 import {
   formatAgentRateLimitWindowLabel,
   formatRateLimitWindowDurationLabel,
@@ -164,6 +166,40 @@ export const tileStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  /** The usage tile and Codex reset forecast side by side inside one Now column. */
+  usagePair: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+    gap: space[1.5],
+    minWidth: 0,
+  },
+  /** The small mark that says where the reset data comes from. */
+  info: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 0,
+    borderWidth: 0,
+    borderRadius: radius.small,
+    backgroundColor: 'transparent',
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${colors.accent}` },
+    outlineStyle: 'none',
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    cursor: 'help',
+  },
+  infoGlyph: { width: '13px', height: '13px' },
+  /**
+   * The right side of a tile's head: the plan's name and, beside it, when its other window comes
+   * back. Both shrink, so a half tile clips the tail rather than pushing the source picker out.
+   */
+  headEnd: {
+    display: 'flex',
+    alignItems: 'baseline',
+    justifyContent: 'flex-end',
+    gap: space[2],
+    minWidth: 0,
+  },
   /**
    * A plan's two segments side by side — the 5-hour one and the week — each whole: its name and
    * percent used, its own track and when it comes back. Two columns are the same height as one
@@ -300,24 +336,49 @@ export function Count({
 }
 
 /** "Resets in about 2 hours", counted from `nowMs`. */
-export function useFormatResetTime(nowMs: number) {
-  const { i18n } = useTranslation();
+function useFormatReset(nowMs: number) {
+  const { t, i18n } = useTranslation();
   const dateLocale: Locale = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
-  return (resetsAtEpochSeconds: number | null): string | null =>
-    resetsAtEpochSeconds
-      ? formatDistance(new Date(resetsAtEpochSeconds * 1_000), new Date(nowMs), {
-          addSuffix: true,
-          locale: dateLocale,
-        })
-      : null;
+  return (resetsAtEpochSeconds: number | null): string | null => {
+    if (!resetsAtEpochSeconds) return null;
+    const time = formatDistance(new Date(resetsAtEpochSeconds * 1_000), new Date(nowMs), {
+      addSuffix: true,
+      locale: dateLocale,
+    });
+    return t('machines.rateLimits.resetsAt', 'Resets {{time}}', { time });
+  };
 }
 
-export function useFormatReset(nowMs: number) {
-  const { t } = useTranslation();
-  const formatTime = useFormatResetTime(nowMs);
-  return (resetsAtEpochSeconds: number | null): string | null => {
-    const time = formatTime(resetsAtEpochSeconds);
-    return time ? t('machines.rateLimits.resetsAt', 'Resets {{time}}', { time }) : null;
+/**
+ * Compact countdown ("20h", "4d") for the plan's other window in the half-width tile head
+ * beside a Codex reset forecast. Only runs when a forecast tile is shown (`otherWindow != null`).
+ */
+function useOtherWindowCountdown(
+  otherWindow: AgentRateLimitWindow | null,
+  nowMs: number
+): { name: string; time: string } | null {
+  const { t, i18n } = useTranslation();
+  if (!otherWindow?.resetsAtEpochSeconds) return null;
+  const intlLocale = toCanonicalIntlLocale(i18n.resolvedLanguage ?? i18n.language);
+  const seconds = Math.max(0, otherWindow.resetsAtEpochSeconds - nowMs / 1_000);
+  const [value, unit] =
+    seconds >= 24 * 60 * 60
+      ? [Math.round(seconds / (24 * 60 * 60)), 'day' as const]
+      : seconds >= 60 * 60
+        ? [Math.round(seconds / (60 * 60)), 'hour' as const]
+        : [Math.max(1, Math.round(seconds / 60)), 'minute' as const];
+  const time = new Intl.NumberFormat(intlLocale, {
+    style: 'unit',
+    unit,
+    unitDisplay: 'narrow',
+  }).format(value);
+  return {
+    name: formatAgentRateLimitWindowLabel(
+      otherWindow,
+      formatRateLimitWindowDurationLabel(otherWindow.windowDurationSeconds, t),
+      t
+    ),
+    time,
   };
 }
 
@@ -435,17 +496,21 @@ export type UsageProps = {
   usageSources?: readonly HomeWeekUsageSource[];
   usageSourceId?: string | null;
   onUsageSourceChange?: (id: string) => void;
+  /** A Codex reset that is forecast or scheduled, in a tile of its own beside the usage. */
+  forecast?: HomeWeekForecast | null;
 };
 
 /**
- * The chosen provider's plan usage — its meters and when each window comes back. Renders nothing
- * without usage: the board decides what takes the space.
+ * The chosen provider's plan usage — its meters and when each window comes back — and beside it,
+ * when the forecast knows one, the Codex reset as a tile of its own (never squeezed into the
+ * usage). Renders nothing without usage: the board decides what takes the space.
  */
 export function UsageTiles({
   usage = null,
   usageSources = [],
   usageSourceId = null,
   onUsageSourceChange,
+  forecast = null,
   agentIcon,
   nowMs,
   animate = true,
@@ -456,9 +521,22 @@ export function UsageTiles({
 }) {
   const { t } = useTranslation();
   const formatReset = useFormatReset(nowMs);
+  const hasSide = forecast != null;
+  /* Two meters need a full tile: beside the Codex forecast a half tile has room for one meter and
+     the other window's countdown in its head, not for two columns of labels. */
+  const pair = usage?.otherWindow != null && !hasSide;
+  const otherReset = useOtherWindowCountdown(hasSide ? (usage?.otherWindow ?? null) : null, nowMs);
   if (!usage) return null;
   const usageSource = usageSources.find((candidate) => candidate.id === usageSourceId) ?? null;
-  return (
+  const forecastSource = t(
+    'home.week.forecastSource',
+    'Third-party forecast from codex-resets.com, loaded when this page opens. No account data is sent. For reference only.'
+  );
+  const otherResetText = otherReset
+    ? t('home.week.otherWindowResetsShort', '{{name}} in {{time}}', otherReset)
+    : null;
+  const showLabel = !usageSource || !hasSide;
+  const usageTile = (
     <Tile testId="home-week-usage">
       <div {...stylex.props(tileStyles.head)}>
         {usageSource ? (
@@ -469,17 +547,28 @@ export function UsageTiles({
             onChange={onUsageSourceChange}
           />
         ) : null}
-        <p {...stylex.props(tileStyles.label)}>
-          {usage.name
-            ? t('home.week.usageNamed', 'Plan usage · {{name}}', { name: usage.name })
-            : t('home.week.usage', 'Plan usage')}
-        </p>
+        {showLabel || otherResetText ? (
+          <div {...stylex.props(tileStyles.headEnd)}>
+            {showLabel ? (
+              <p {...stylex.props(tileStyles.label)}>
+                {usage.name
+                  ? t('home.week.usageNamed', 'Plan usage · {{name}}', { name: usage.name })
+                  : t('home.week.usage', 'Plan usage')}
+              </p>
+            ) : null}
+            {otherResetText ? (
+              <p data-testid="home-week-usage-other-window" {...stylex.props(tileStyles.label)}>
+                {otherResetText}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
       </div>
-      {usage.otherWindow ? (
+      {pair ? (
         <div {...stylex.props(tileStyles.meters)}>
           <UsageMeter window={usage.window} index={0} formatReset={formatReset} animate={animate} />
           <UsageMeter
-            window={usage.otherWindow}
+            window={usage.otherWindow!}
             index={1}
             formatReset={formatReset}
             animate={animate}
@@ -489,5 +578,37 @@ export function UsageTiles({
         <UsageMeter window={usage.window} index={0} formatReset={formatReset} animate={animate} />
       )}
     </Tile>
+  );
+
+  if (!forecast) return usageTile;
+
+  return (
+    <div {...stylex.props(tileStyles.usagePair)}>
+      {usageTile}
+      <Tile testId="home-week-forecast">
+        <div {...stylex.props(tileStyles.head)}>
+          <p {...stylex.props(tileStyles.label)}>{forecast.title}</p>
+          <Tooltip.Root>
+            <Tooltip.Trigger
+              data-testid="home-week-forecast-source"
+              aria-label={forecastSource}
+              render={<button type="button" {...stylex.props(tileStyles.info)} />}
+            >
+              <Info aria-hidden="true" {...stylex.props(tileStyles.infoGlyph)} />
+            </Tooltip.Trigger>
+            <Tooltip.Content side="top">{forecastSource}</Tooltip.Content>
+          </Tooltip.Root>
+        </div>
+        {forecast.chancePercent != null ? (
+          <p {...stylex.props(tileStyles.value)}>
+            {forecast.chancePercent}%
+            <span {...stylex.props(tileStyles.unit)}>
+              {t('home.week.forecastChance', 'chance')}
+            </span>
+          </p>
+        ) : null}
+        <p {...stylex.props(tileStyles.note)}>{forecast.when}</p>
+      </Tile>
+    </div>
   );
 }

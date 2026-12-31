@@ -478,9 +478,13 @@ describe('rust-local-session-ipc', () => {
       await createLocalSessionViaRustIpc(target, 'hello', {
         localProject: 'my-app',
         worktree: true,
+        branch: 'main',
+        newBranch: 'feat/ipc-new',
       });
       expect(createReq?.project).toEqual({
         localProjectId: 'proj-resolved-id',
+        branch: 'main',
+        newBranch: 'feat/ipc-new',
         useWorktree: true,
       });
     } finally {

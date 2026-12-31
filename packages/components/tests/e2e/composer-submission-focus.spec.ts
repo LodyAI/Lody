@@ -88,6 +88,27 @@ test.describe('permission option wrapping', () => {
   }
 });
 
+test('the owner serves an approval without history and late history cannot reopen it', async ({
+  page,
+}) => {
+  await page.goto(
+    '/iframe.html?id=sessions-floatingpermissionrequest--owner-recovery&viewMode=story'
+  );
+  const retry = page.getByRole('button', { name: 'Retry' });
+  await expect(page.getByText('Could not load the request from the agent.')).toBeVisible({
+    timeout: 30000,
+  });
+  await expect(retry).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stop the agent' })).toBeVisible();
+  await page.getByRole('button', { name: 'Reconnect owner' }).click();
+  await retry.click();
+  const allow = page.getByRole('button', { name: 'Allow once', exact: true });
+  await expect(allow).toBeVisible();
+  await allow.click();
+  await expect(page.getByText('Approval delivered')).toBeVisible();
+  await expect(allow).toHaveCount(0);
+});
+
 test.describe('permission controls in the chat footer', () => {
   for (const viewport of [
     { width: 1280, height: 800 },
@@ -112,13 +133,16 @@ test.describe('permission controls in the chat footer', () => {
         return {
           role: button.parentElement?.getAttribute('role'),
           gap: arrowBox.left - mainBox.right,
+          seam: parseFloat(getComputedStyle(arrow).borderInlineStartWidth),
           mainInnerRadius: parseFloat(getComputedStyle(button).borderTopRightRadius),
           arrowInnerRadius: parseFloat(getComputedStyle(arrow).borderTopLeftRadius),
           bottom: mainBox.bottom,
         };
       });
       expect(segments.role).toBe('group');
-      expect(segments.gap).toBeCloseTo(1, 0);
+      // ButtonGroup draws the separator inside the second button.
+      expect(segments.gap).toBeCloseTo(0, 0);
+      expect(segments.seam).toBe(1);
       expect(segments.mainInnerRadius).toBe(0);
       expect(segments.arrowInnerRadius).toBe(0);
       expect(segments.bottom).toBeGreaterThan(viewport.height - 120);

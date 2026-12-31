@@ -9,15 +9,21 @@ Translation: current
 
 Authentication recovery capped its delay but not its attempts, leaving clients in
 an endless loading loop when session and Convex identity disagreed. The supervisor
-now permits six attempts, bounds each attempt to 15 seconds, and displays a
-persistent dialog with explicit retry and sign-in actions after exhaustion. It
-retains page state and does not equate network failure with session revocation.
-A sustained healthy interval resets the budget; brief success does not.
+permits six attempts of up to 15 seconds each. A disconnected Convex socket
+pauses new attempts even when the browser reports it is online. The page stays
+mounted and offers retry and sign-in actions after exhaustion. Only sustained
+healthy authentication restores the automatic budget for the same session.
 
 ## Decision and evidence
 
-The provider owns scheduling, timeout retirement and session fencing. Loading,
-offline and visibility transitions do not replenish attempts. Timed-out session
+The [supervisor](../../../../packages/components/src/lib/auth-recovery-supervisor.ts)
+owns scheduling, timeouts and session fencing. When a proxy fails,
+`navigator.onLine` can stay true for the entire outage. Using it alone spent all
+six attempts before the network returned. Convex reconnects its own socket.
+While disconnected, the supervisor pauses new attempts and cancels the healthy
+interval. Reconnection resumes any remaining attempts when visible and online.
+It neither confirms identity nor replenishes attempts. Loading and visibility
+changes also preserve the budget. Timed-out session
 requests may still finish in the underlying SDK, but cannot restart Convex through
 this supervisor. The deadline also covers a missing Convex loading transition.
 A new session retires old work before starting a fresh budget.
@@ -25,16 +31,19 @@ A new session retires old work before starting a fresh budget.
 Immediate sign-out was rejected because authentication mismatch does not prove
 that the underlying session is invalid. Keeping infinite capped backoff was
 rejected because it provides no stable failure or user-controlled escape.
-The dialog preserves the mounted route and uses the existing sign-out action.
+The [sidebar entry](../feature/2026-10-25-nonblocking-auth-recovery.md)
+preserves the mounted route and uses the existing sign-out action.
 The [behavior contract](../../../../specs/auth-recovery.md) remains a draft.
 This complements the [telemetry filter](2026-10-09-posthog-auth-error-filter.md),
 which does not control recovery itself.
 
-Fake-timer provider tests cover rejection, hanging requests, missing auth-reset
-transitions, stale completions, session replacement, offline transitions,
-transient authentication success, exhaustion and explicit retry. Related query,
-session and token-provider tests pass. Live credential expiry remains outside
-these deterministic tests; deployment is not performed by this change.
+## Verification
+
+[Provider tests](../../../../packages/components/tests/authenticated-convex-provider.test.tsx)
+cover a prolonged socket outage with no browser online event, repeated disconnects,
+hanging requests, stale completions, session replacement, transient authentication
+success, exhaustion and explicit retry. They simulate SDK events and do not test
+live credential expiry.
 
 ## Ablation evidence
 

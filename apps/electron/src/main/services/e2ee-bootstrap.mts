@@ -316,7 +316,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
       : { ...(yield* successor(String(prior))), prior: String(prior) }
   })
   type ActiveDevice = Effect.Success<ReturnType<typeof active>>
-  const withActive = <A,>(
+  const withActive = <A extends unknown>(
     workspaceId: string,
     work: (device: ActiveDevice) => Effect.Effect<A, unknown>
   ) => withLock(Effect.flatMap(active(workspaceId), work))

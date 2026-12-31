@@ -22,6 +22,7 @@ import {
   recoverWorkspacePresenceShutdown,
   type PresenceRemoteOptions,
   type WorkspacePresence,
+  type WorkspacePresenceOptions,
 } from './workspace-presence';
 
 /** Third-party WS callback bridge. Token producers remain owned by the provider Scope. */
@@ -56,7 +57,7 @@ export const bindWorkspacePresenceApplicationLegacy = (
  */
 export const createCliPresenceRuntimeLegacy = async (
   workspaceId: WorkspaceId,
-  replicaOptions: { minimal?: boolean } = {}
+  options: WorkspacePresenceOptions = {}
 ) => {
   const root = application;
   if (!root || root.isClosing()) throw new Error('Presence application owner unavailable');
@@ -66,7 +67,7 @@ export const createCliPresenceRuntimeLegacy = async (
     return exit.value;
   };
   const acquired = await root.runtime.runPromiseExit(
-    Effect.flatMap(WorkspacePresenceOwners, (owners) => owners.create(workspaceId, replicaOptions))
+    Effect.flatMap(WorkspacePresenceOwners, (owners) => owners.create(workspaceId, options))
   );
   if (Exit.isFailure(acquired)) throw new WorkspacePresenceLegacyFailure(acquired.cause);
   const owner: WorkspacePresence = acquired.value;

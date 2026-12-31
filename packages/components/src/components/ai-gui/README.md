@@ -35,7 +35,7 @@ the reasoning behind those rules.
   work) and a hover preview; `conversation-outline-arrival-intent.ts` decides when
   a pointer heading for a tick counts as arrival.
 - `markdown-renderer.tsx` renders finished text with react-markdown and a
-  streaming turn with `@lobehub/streamdown`. Finished static text uses
+  streaming turn with `@lobehub/streamdown`. Finished assistant text uses
   `lib/markdown-parse-cache.ts` to reuse only the raw syntax tree across remounts.
   Each parser configuration retains at most 64 entries, 1,048,576 source characters
   and 8,192 AST nodes; an input above 131,072 characters is not retained. Each
@@ -49,6 +49,9 @@ the reasoning behind those rules.
   `lib/session-chat-search.ts`'s CommonMark/GFM text extraction, preserving literal
   punctuation in prose and code while removing parsed formatting delimiters.
   [Decision and synthetic acceptance evidence](../../../../../.agents/notes/implemented/bug-fix/2026-10-07-session-search-literal-punctuation.md).
+  User bubbles use `user-message-markdown.tsx` to protect send-time spans during
+  parsing and restore interactive chips with their attachment and quote targets.
+  Matched user messages show the original text so search offsets stay valid.
   Conversation paragraphs use start alignment during and after streaming; see
   [conversation Markdown alignment](../../../../../.agents/notes/implemented/simplification/2026-09-29-remove-cjk-markdown-justification.md).
   Rendering and search extraction share CJK-friendly emphasis parsing, so bold
@@ -71,7 +74,15 @@ the reasoning behind those rules.
   `message-quote-markdown.ts`, `message-quote-navigation.ts`, and `markdown-table.tsx`.
   GitHub reference chips pair their body and localized `aria-label` structurally
   through `useGitHubReferenceChip` rather than emitting an inline visually-hidden
-  text node. See the
+  text node. A pull request chip takes the shared status icon, colour and label
+  (`getGitHostPresentation`) once its status is known; otherwise it keeps the plain
+  icon and stays an ordinary link. Chips only declare their PR in
+  `lib/pull-request-link-status.ts`. One `PullRequestLinkStatusHost` in the workspace
+  layout answers for all of them: from Session metadata where a visible Session
+  tracks the PR, else through `useRepoPullRequests`, which reads hosted repositories
+  by number in one batch and machine or public ones from their recent and open lists
+  (an older merged or closed PR there keeps the plain icon). Read-only shares mount no
+  host and ask nothing. See the
   [selection copy decision](../../../../../.agents/notes/implemented/feature/2026-12-22-markdown-selection-copy.md).
   `markdown-code-block.tsx` owns fenced
   blocks, wrap, and Markdown-fence preview (`markdown-code-highlight.ts` the Highlights
@@ -128,6 +139,16 @@ the reasoning behind those rules.
   syncing, disconnected, or waiting on the user. `view.tsx` passes all of this
   through `LiveTurnContext`. Thresholds are constants in the module.
   [Decision](../../../../../.agents/notes/implemented/feature/2026-10-15-turn-timing-liveness.md).
+- Output speed estimates output and reasoning tokens per second for the open
+  turn popover. It merges completed and failed tool intervals and explicit retry
+  waits within the turn. Thinking and compaction stay in the denominator.
+  An approval can overlap a running tool, and history stores only the total
+  approval time. Deduct the larger of that total and the merged intervals once.
+  Separate waits can therefore leave the estimate low. Duration stays unchanged.
+  [DSH](https://cdn.jsdelivr.net/npm/@deepseek-ai/dsh-experimental-client-ui-stats@0.3.0-rc.4/src/client/stats-fold.ts)
+  times each step from its first token. Lody lacks those timestamps, so its
+  estimate includes first-token latency. Samples under one second after
+  deductions, live turns and turns with no output omit the rate.
 - The stream and `SessionChatInterface` derive the last completed assistant id
   directly from the same `resolveLastAssistantTurnIds` index query. The parent
   uses its existing conversation-version subscription; the stream does not copy
@@ -555,3 +576,11 @@ already represented by progress. Hide their entire batch row when every member i
 present and hidden. Preserve concrete session cards, failure/cancellation details,
 unknown delivery and headers for omitted preview members. This is presentation-only;
 history and model delivery retain the original results.
+
+## Connector setup cards
+
+The CLI persists the preset GenUI template and connection context. Each client
+resolves `lody.connectorCopy` lazily from [its label map](./genui/connector-card-copy.ts)
+in the current language. Only strings enter the evaluation scope. Language changes
+refresh derived labels without replacing form state. Editable defaults use a null
+state until the first edit so user input survives language changes.

@@ -68,6 +68,8 @@ export interface ChannelConnectorSetupRenderContext {
   readonly boundIdentityCount: number;
   readonly pendingPairingsCount: number;
   readonly knownGroups: readonly ConnectorSetupRenderGroup[];
+  readonly targetBotId?: string;
+  readonly targetBotName?: string;
 }
 
 /**
@@ -82,6 +84,8 @@ export interface TriggerConnectorSetupRenderContext {
   readonly authSource: string | null;
   readonly suggestedRepos: readonly string[];
   readonly existingTriggers: readonly ConnectorSetupRenderTrigger[];
+  readonly targetBotId?: string;
+  readonly targetBotName?: string;
 }
 
 export type ConnectorSetupRenderContext =
@@ -202,8 +206,14 @@ export function buildConnectorSetupRenderContext(args: {
   readonly triggers?: readonly BotTriggerDoc[];
   readonly pendingPairingsCount?: number;
   readonly knownGroups?: readonly BotConnectionGroupSummary[];
+  readonly targetBotId?: string;
+  readonly targetBotName?: string;
 }): ConnectorSetupRenderContext {
   const { plugin, connection, runtimeStatus, pluginStatus } = args;
+  const targetBotFields = {
+    ...(args.targetBotId ? { targetBotId: args.targetBotId } : {}),
+    ...(args.targetBotName ? { targetBotName: args.targetBotName } : {}),
+  };
 
   if (!isChannelConnectorPlugin(plugin)) {
     const suggestedRepos = (pluginStatus?.hints?.suggestedRepos ?? []).slice(0, 32);
@@ -228,6 +238,7 @@ export function buildConnectorSetupRenderContext(args: {
       authSource: pluginStatus?.source ?? null,
       suggestedRepos,
       existingTriggers,
+      ...targetBotFields,
     };
   }
 
@@ -278,6 +289,7 @@ export function buildConnectorSetupRenderContext(args: {
     boundIdentityCount: connection ? getBotConnectionBoundIdentityCount(connection) : 0,
     pendingPairingsCount: args.pendingPairingsCount ?? 0,
     knownGroups: groups,
+    ...targetBotFields,
   };
 }
 

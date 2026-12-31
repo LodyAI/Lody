@@ -183,6 +183,64 @@ it('releases a cancelled touch candidate when scrolling produces no native selec
   expect(viewport.textContent).toContain('live update');
 });
 
+it('does not retain or freeze streaming prose on plain pointerdown or nested-swipe pointercancel', async () => {
+  const rows = [row('a', 0)];
+  await act(async () => root.render(<Probe rows={rows} />));
+
+  // Ordinary pointerdown without starting a text selection must not freeze prose.
+  await act(async () => {
+    viewport.querySelector('span')!.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+  });
+  expect(state.keepMounted).toEqual([]);
+  expect(state.activeRef.current).toBe(false);
+  await act(async () => root.render(<Probe rows={rows} text="mid-press stream" />));
+  expect(viewport.textContent).toContain('mid-press stream');
+
+  // Even if selectstart fired before pointercancel (e.g. aborted touch / nested
+  // horizontal swipe where the outer viewport never scrolls), pointercancel
+  // releases immediately when no native selection range exists.
+  await act(async () => {
+    viewport.querySelector('span')!.dispatchEvent(new Event('selectstart', { bubbles: true }));
+  });
+  expect(state.keepMounted).toEqual([1]);
+  expect(state.activeRef.current).toBe(true);
+
+  await act(async () => {
+    document.dispatchEvent(new Event('pointercancel'));
+  });
+  expect(state.keepMounted).toEqual([]);
+  expect(state.activeRef.current).toBe(false);
+  await act(async () => root.render(<Probe rows={rows} text="resumed stream" />));
+  expect(viewport.textContent).toContain('resumed stream');
+});
+
+it('clearSelection collapses an active viewport selection synchronously and ignores outside selections', async () => {
+  const rows = [row('a', 0), row('b', 1)];
+  await act(async () => root.render(<Probe rows={rows} />));
+  await act(async () => select(0, 1));
+  expect(state.activeRef.current).toBe(true);
+  expect(state.keepMounted).toEqual([1, 2]);
+
+  await act(async () => state.clearSelection());
+  expect(state.activeRef.current).toBe(false);
+  expect(state.keepMounted).toEqual([]);
+  expect(document.getSelection()!.isCollapsed).toBe(true);
+
+  const outside = document.createElement('div');
+  outside.textContent = 'composer selection';
+  document.body.appendChild(outside);
+  try {
+    document
+      .getSelection()!
+      .setBaseAndExtent(outside.firstChild!, 0, outside.firstChild!, outside.textContent.length);
+    await act(async () => state.clearSelection());
+    expect(document.getSelection()!.toString()).toBe('composer selection');
+  } finally {
+    document.getSelection()!.removeAllRanges();
+    outside.remove();
+  }
+});
+
 it('keeps a selected turn pinned and its node in place when a later turn lands', async () => {
   const doc = reimport(buildSessionDoc(buildFixtureHistory(20)));
   const view = await openReaderView(doc, {

@@ -2,11 +2,13 @@ import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import {
+  openAnnualReviewAtom,
   currentWorkspaceSlugAtom,
   moveDesktopSettingsHistoryAtom,
   settingsDialogOpenAtom,
   toggleZenLayoutModeAtom,
 } from '@/atoms';
+import { isAnnualReviewSeason } from '@/lib/annual-review';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
 import {
@@ -37,6 +39,7 @@ export function AppCommands() {
   const { openSettings, closeSettings } = useOpenSettings();
   const { theme, setTheme } = useTheme();
   const toggleZenLayoutMode = useSetAtom(toggleZenLayoutModeAtom);
+  const openAnnualReview = useSetAtom(openAnnualReviewAtom);
 
   const moveHistory = (direction: 'back' | 'forward') => {
     if (!isMobile && store.get(settingsDialogOpenAtom)) {
@@ -107,6 +110,19 @@ export function AppCommands() {
       openSchedule('new');
     },
   });
+
+  useCommand(
+    {
+      id: 'annualReview.open',
+      title: t('commands.annualReview.open', 'Since You Came'),
+      titleKey: 'commands.annualReview.open',
+      category: 'View',
+      keybindings: [],
+      when: () => !!workspaceSlug && isAnnualReviewSeason(),
+      run: () => openAnnualReview(),
+    },
+    isAnnualReviewSeason()
+  );
 
   // ⌘, toggles settings: open from anywhere (remembering where we came from so the
   // close can return there), or — when already on a settings page — close back to it.

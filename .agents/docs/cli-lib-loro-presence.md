@@ -63,9 +63,9 @@ before validating the permitted fields, so a legacy detail cannot drop valid liv
 
 The ID fields also have format bounds: session IDs must be UUIDs (36 chars).
 Internally generated instance IDs also allow the legacy browser timestamp/base36
-form (at most 30); machine IDs are UUIDs or
-64 lowercase hex characters; user IDs are 32 alphanumerics, UUIDs, or `local:` plus
-32 lowercase hex characters. These are syntax checks, not proof of session existence
+form (at most 30). Machine IDs are UUIDs or strings of 32 or 64 lowercase hex
+characters. User IDs are 32 alphanumerics, UUIDs, or `local:` plus 32 lowercase
+hex characters. These are syntax checks, not proof of session existence
 or identity. Non-UUID session IDs do not publish presence in minimal mode: the
 shape of a legacy fallback cannot prove its provenance. Supporting an actual legacy
 session would require trusted local session-record confirmation, not a route value.
@@ -130,8 +130,7 @@ liveness over the local plane while offline.
 `session-active-presence.ts` alone owns session active presence. It owns visible Turn leases, native agent `running` activity (self-initiated model turns, permission waits, and detached background subagents), and bounded late-stream activity. Turn phases take precedence; after
 a Turn releases, native `running` activity remains visible until the agent leaves `running`
 (including dropping to auxiliary `background` work such as a dev server terminal, which stays
-GC-protected without showing the conversation as running) or its process exits. For agents that do not advertise Core `sessionActivity`, visible post-turn ACP output (`noteLateActivity`) holds a 30-second sliding presence pulse that auto-expires on silence and clears on new Turn start, stop/teardown, or retire. Both native and late-stream levels reconcile on the same one-second timer and
-heartbeat while active, so repeated agent notifications cannot flood the shared channel.
+GC-protected without showing the conversation as running) or its process exits. For agents that do not advertise Core `sessionActivity`, visible post-turn ACP output (`noteLateActivity`) holds a 30-second sliding presence pulse that auto-expires on silence and clears on new Turn start, stop/teardown, or retire. Repeated `setNativeWork` and `noteLateActivity` updates reconcile on the same one-second timer and heartbeat while active so agent notifications cannot flood the shared channel, while explicit lifecycle clears (`clearOutOfTurnActivity`, consumed via `OutOfTurnPresencePort` during Stop/retirement) flush `host.clear` immediately without disturbing an active Turn lease.
 A Turn lease clears only on the owning Effect release. Never publish or clear session presence from `setStatus`, RPC
 dispatch, permission or image callbacks, or watcher recovery paths — a second writer
 makes the clear path unreliable and leaves sessions showing work that ended.

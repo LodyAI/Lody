@@ -3,14 +3,16 @@ use crate::assembly::{
     METHOD_AGENT_SUBSYSTEM_ENABLE, METHOD_AGENT_SUBSYSTEM_STATUS,
 };
 use crate::diagnostics::{
-    collect_recent_sync_logs, emit_rpc_error_diagnostic, port_error_class, port_error_data,
+    SLOW_RPC_WARN_MS, collect_recent_sync_logs, emit_rpc_error_diagnostic,
+    emit_rpc_error_diagnostic_with_op, emit_slow_rpc_diagnostic, port_error_class, port_error_data,
     rpc_protocol_error_class,
 };
 use crate::ports::{from_lody_client_reply, to_lody_client_command};
 use crate::queue::{OutboundMessageSpec, OutboundQueue};
 use crate::router::{AppServerState, ConnectionDirective, ServerPhase};
 use crate::router_helpers::{
-    authorize_app_server_ui_command, elapsed_ms, handle_forward_enqueue_err, is_priority_p0_command,
+    authorize_app_server_ui_command, elapsed_ms, extract_client_command_trace_meta,
+    handle_forward_enqueue_err, is_priority_p0_command,
 };
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientExecuteParams, ClientExecuteResult, ClientRole,
@@ -29,6 +31,7 @@ use lody_client::desktop_workspace::{
 use lody_client::{ClientCommand, ClientReply};
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use lody_telemetry::ErrorClass;
+use lody_telemetry::tracing::Instrument;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -174,6 +177,47 @@ pub(crate) struct ReadySessionContext {
     pub(crate) subscriptions: Arc<ConnectionSubscriptions>,
     pub(crate) business_cancel: CancellationToken,
     pub(crate) host_preempted: Option<CancellationToken>,
+}
+
+/// Per-call RPC metadata shared across dispatch, scope validation, and reply helpers.
+pub(crate) struct RpcCall<'a> {
+    pub(crate) id: RequestId,
+    pub(crate) req_id_str: &'a str,
+    pub(crate) method: &'a str,
+    pub(crate) workspace_id: Option<&'a str>,
+    pub(crate) start_ms: i64,
+}
+
+/// Wire priority and diagnostic logging policy for an RPC reply.
+#[derive(Clone, Copy)]
+pub(crate) struct RpcReplyPolicy {
+    pub(crate) ok_priority: WirePriority,
+    pub(crate) err_p0_emergency: bool,
+    pub(crate) info_summary: Option<&'static str>,
+}
+
+impl RpcReplyPolicy {
+    pub(crate) const STANDARD: Self = Self {
+        ok_priority: WirePriority::P1,
+        err_p0_emergency: false,
+        info_summary: None,
+    };
+
+    pub(crate) const fn info(summary: &'static str) -> Self {
+        Self {
+            ok_priority: WirePriority::P1,
+            err_p0_emergency: false,
+            info_summary: Some(summary),
+        }
+    }
+
+    pub(crate) const fn control_p0(summary: &'static str) -> Self {
+        Self {
+            ok_priority: WirePriority::P0,
+            err_p0_emergency: true,
+            info_summary: Some(summary),
+        }
+    }
 }
 
 /// Synchronous classification result returned by `ConnectionSession` read-loop intake.
@@ -448,15 +492,14 @@ impl ReadySessionContext {
         params: Value,
         req_start_ms: i64,
     ) {
-        let Ok(_parsed) = self.parse_rpc_params::<DaemonDebugSnapshotParams>(
-            self.role,
+        let call = RpcCall {
+            id,
             req_id_str,
-            METHOD_DAEMON_DEBUG_SNAPSHOT,
-            None,
-            req_start_ms,
-            &id,
-            params,
-        ) else {
+            method: METHOD_DAEMON_DEBUG_SNAPSHOT,
+            workspace_id: None,
+            start_ms: req_start_ms,
+        };
+        let Ok(_parsed) = self.parse_rpc_params::<DaemonDebugSnapshotParams>(&call, params) else {
             return;
         };
         let now_ms = self.server.ports.clock.now_epoch_ms().as_i64();
@@ -485,7 +528,7 @@ impl ReadySessionContext {
             recent_events = snapshot.recent_events.len(),
             "served daemon/debug-snapshot"
         );
-        self.send_ok(id, &snapshot);
+        self.send_ok(call.id, &snapshot);
     }
 
     async fn dispatch_desktop_host(
@@ -497,149 +540,77 @@ impl ReadySessionContext {
         workspace_id: Option<&str>,
         req_start_ms: i64,
     ) {
+        let call = RpcCall {
+            id,
+            req_id_str,
+            method,
+            workspace_id,
+            start_ms: req_start_ms,
+        };
         let epoch = self.desktop_epoch.unwrap_or(0);
         if let Err(err) = self
             .server
             .coordinator
             .require_active_host(epoch, &self.connection_id)
         {
-            self.record_port_error(
-                Some(ClientRole::DesktopHost),
-                req_id_str,
-                method,
-                workspace_id,
-                req_start_ms,
-                &err,
-            );
-            self.send_port_err_p0(id, &err);
+            self.finish_rpc::<Value>(call, RpcReplyPolicy::control_p0(""), Err(err));
             return;
         }
         match method {
             METHOD_DAEMON_START => {
-                let Ok(parsed) = self.parse_rpc_params::<DaemonStartParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
+                self.handle_rpc(
+                    call,
                     params,
-                ) else {
-                    return;
-                };
-                match self
-                    .server
-                    .ports
-                    .host_control
-                    .start_daemon(parsed, epoch)
-                    .await
-                {
-                    Ok(mut res) => {
+                    RpcReplyPolicy::info("daemon started"),
+                    |parsed: DaemonStartParams| async move {
+                        let mut res = self
+                            .server
+                            .ports
+                            .host_control
+                            .start_daemon(parsed, epoch)
+                            .await?;
                         res.active_agent_turns =
                             self.server.agent_subsystem.active_agent_turns().await;
                         res.server_version = self.server.server_version.clone();
                         res.protocol_version = APP_PROTOCOL_VERSION;
-                        self.record_rpc_info(
-                            ClientRole::DesktopHost,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            "daemon started",
-                        );
-                        self.send_ok(id, &res);
-                    }
-                    Err(err) => self.record_and_send_port_err(
-                        Some(ClientRole::DesktopHost),
-                        req_id_str,
-                        method,
-                        workspace_id,
-                        req_start_ms,
-                        id,
-                        &err,
-                    ),
-                }
+                        Ok(res)
+                    },
+                )
+                .await;
             }
             METHOD_DAEMON_STOP => {
-                let Ok(parsed) = self.parse_rpc_params::<DaemonStopParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
+                self.handle_rpc(
+                    call,
                     params,
-                ) else {
-                    return;
-                };
-                match self.server.ports.host_control.stop_daemon(parsed).await {
-                    Ok(res) => {
+                    RpcReplyPolicy::control_p0("daemon stopped"),
+                    |parsed: DaemonStopParams| async move {
+                        let drain_timeout_ms = parsed.drain_timeout_ms;
+                        let res = self.server.ports.host_control.stop_daemon(parsed).await?;
                         drop(
                             self.server
                                 .agent_subsystem
-                                .disable(AgentSubsystemDisableParams::default(), epoch)
+                                .disable(AgentSubsystemDisableParams { drain_timeout_ms }, epoch)
                                 .await,
                         );
-                        self.record_rpc_info(
-                            ClientRole::DesktopHost,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            "daemon stopped",
-                        );
-                        self.send_ok_with_priority(WirePriority::P0, id, &res);
-                    }
-                    Err(err) => {
-                        self.record_port_error(
-                            Some(ClientRole::DesktopHost),
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            &err,
-                        );
-                        self.send_port_err_p0(id, &err);
-                    }
-                }
+                        Ok(res)
+                    },
+                )
+                .await;
             }
             METHOD_DAEMON_STATUS => {
-                match self.server.ports.host_control.daemon_status(epoch).await {
-                    Ok(mut res) => {
-                        res.active_agent_turns =
-                            self.server.agent_subsystem.active_agent_turns().await;
-                        res.server_version = self.server.server_version.clone();
-                        res.protocol_version = APP_PROTOCOL_VERSION;
-                        self.record_rpc_debug(
-                            ClientRole::DesktopHost,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                        );
-                        self.send_ok(id, &res);
-                    }
-                    Err(err) => self.record_and_send_port_err(
-                        Some(ClientRole::DesktopHost),
-                        req_id_str,
-                        method,
-                        workspace_id,
-                        req_start_ms,
-                        id,
-                        &err,
-                    ),
+                let res = async {
+                    let mut res = self.server.ports.host_control.daemon_status(epoch).await?;
+                    res.active_agent_turns = self.server.agent_subsystem.active_agent_turns().await;
+                    res.server_version = self.server.server_version.clone();
+                    res.protocol_version = APP_PROTOCOL_VERSION;
+                    Ok(res)
                 }
+                .await;
+                self.finish_rpc(call, RpcReplyPolicy::STANDARD, res);
             }
             METHOD_SERVER_SHUTDOWN => {
-                let Ok(parsed) = self.parse_rpc_params::<ServerShutdownParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
+                let Ok(parsed) = self.parse_rpc_params::<ServerShutdownParams>(&call, params)
+                else {
                     return;
                 };
                 let _shutdown_guard = self.server.shutdown.lock_shutdown_transition().await;
@@ -655,7 +626,7 @@ impl ReadySessionContext {
                     self.graceful_closed.store(true, Ordering::Release);
                     self.business_cancel.cancel();
                     self.server.replays.discard(&self.connection_id);
-                    self.send_ok_with_priority(WirePriority::P0, id, &ack);
+                    self.send_ok_with_priority(WirePriority::P0, call.id, &ack);
                     self.outbound
                         .enqueue_close(Some("server_shutdown".to_string()));
                     return;
@@ -687,7 +658,7 @@ impl ReadySessionContext {
                     );
                     self.send_ok_with_priority(
                         WirePriority::P0,
-                        id,
+                        call.id,
                         &ServerShutdownResult {
                             disposition: ServerShutdownDisposition::Busy,
                             accepted: false,
@@ -738,7 +709,7 @@ impl ReadySessionContext {
                 // keeping the outbound queue open to flush the shutdown Ack and Close frame.
                 self.business_cancel.cancel();
                 self.server.replays.discard(&self.connection_id);
-                self.send_ok_with_priority(WirePriority::P0, id, &ack);
+                self.send_ok_with_priority(WirePriority::P0, call.id, &ack);
 
                 let drain_budget = parsed
                     .drain_timeout_ms
@@ -761,133 +732,55 @@ impl ReadySessionContext {
                 }
             }
             METHOD_AGENT_SUBSYSTEM_ENABLE => {
-                let Ok(parsed) = self.parse_rpc_params::<AgentSubsystemEnableParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
+                self.handle_rpc(
+                    call,
                     params,
-                ) else {
-                    return;
-                };
-                match self.server.agent_subsystem.enable(parsed, epoch).await {
-                    Ok(res) => {
-                        self.record_rpc_info(
-                            ClientRole::DesktopHost,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            "agentSubsystem enabled",
-                        );
-                        self.send_ok(id, &res);
-                    }
-                    Err(err) => self.record_and_send_port_err(
-                        Some(ClientRole::DesktopHost),
-                        req_id_str,
-                        method,
-                        workspace_id,
-                        req_start_ms,
-                        id,
-                        &err,
-                    ),
-                }
+                    RpcReplyPolicy::info("agentSubsystem enabled"),
+                    |parsed: AgentSubsystemEnableParams| {
+                        self.server.agent_subsystem.enable(parsed, epoch)
+                    },
+                )
+                .await;
             }
             METHOD_AGENT_SUBSYSTEM_DISABLE => {
-                let Ok(parsed) = self.parse_rpc_params::<AgentSubsystemDisableParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
+                self.handle_rpc(
+                    call,
                     params,
-                ) else {
-                    return;
-                };
-                match self.server.agent_subsystem.disable(parsed, epoch).await {
-                    Ok(res) => {
-                        self.record_rpc_info(
-                            ClientRole::DesktopHost,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            "agentSubsystem disabled",
-                        );
-                        self.send_ok_with_priority(WirePriority::P0, id, &res);
-                    }
-                    Err(err) => {
-                        self.record_port_error(
-                            Some(ClientRole::DesktopHost),
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            &err,
-                        );
-                        self.send_port_err_p0(id, &err);
-                    }
-                }
+                    RpcReplyPolicy::control_p0("agentSubsystem disabled"),
+                    |parsed: AgentSubsystemDisableParams| {
+                        self.server.agent_subsystem.disable(parsed, epoch)
+                    },
+                )
+                .await;
             }
             METHOD_AGENT_SUBSYSTEM_STATUS => {
                 let res = self.server.agent_subsystem.status(epoch).await;
-                self.finish_rpc_result(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    id,
-                    res,
-                );
+                self.finish_rpc(call, RpcReplyPolicy::STANDARD, res);
             }
             METHOD_UI_MINT_TOKEN => {
-                let Ok(parsed) = self.parse_rpc_params::<UiMintTokenParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
+                self.handle_rpc(
+                    call,
                     params,
-                ) else {
-                    return;
-                };
-                let (ui_token, expires_at_epoch_ms) = self.server.tokens.mint_ui_token(
-                    self.server.ports.ids.as_ref(),
-                    self.server.ports.clock.as_ref(),
-                    parsed.window_label,
-                    parsed.ttl_ms,
-                );
-                self.record_rpc_debug(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                );
-                self.send_ok(
-                    id,
-                    &UiMintTokenResult {
-                        ui_token,
-                        role: ClientRole::UiClient,
-                        expires_at_epoch_ms,
+                    RpcReplyPolicy::STANDARD,
+                    |parsed: UiMintTokenParams| async move {
+                        let (ui_token, expires_at_epoch_ms) = self.server.tokens.mint_ui_token(
+                            self.server.ports.ids.as_ref(),
+                            self.server.ports.clock.as_ref(),
+                            parsed.window_label,
+                            parsed.ttl_ms,
+                        );
+                        Ok(UiMintTokenResult {
+                            ui_token,
+                            role: ClientRole::UiClient,
+                            expires_at_epoch_ms,
+                        })
                     },
-                );
+                )
+                .await;
             }
             METHOD_RUNNER_MINT_TOKEN => {
-                let Ok(parsed) = self.parse_rpc_params::<RunnerMintTokenParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
+                let Ok(parsed) = self.parse_rpc_params::<RunnerMintTokenParams>(&call, params)
+                else {
                     return;
                 };
                 let scope = match (parsed.workspace_id, parsed.session_id) {
@@ -900,15 +793,15 @@ impl ReadySessionContext {
                     _ => {
                         self.record_rpc_error(
                             Some(ClientRole::DesktopHost),
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
+                            call.req_id_str,
+                            call.method,
+                            call.workspace_id,
+                            call.start_ms,
                             error_codes::INVALID_PARAMS,
                             "runner/mint-token scope requires both workspaceId and sessionId",
                         );
                         self.send_response(JsonRpcResponse::err(
-                            id,
+                            call.id,
                             error_codes::INVALID_PARAMS,
                             "runner/mint-token scope requires both workspaceId and sessionId",
                             None,
@@ -923,39 +816,19 @@ impl ReadySessionContext {
                         scope,
                         parsed.ttl_ms,
                     );
-                self.record_rpc_debug(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                );
-                self.send_ok(
-                    id,
-                    &RunnerMintTokenResult {
+                self.finish_rpc(
+                    call,
+                    RpcReplyPolicy::STANDARD,
+                    Ok(RunnerMintTokenResult {
                         runner_token,
                         invocation_token,
                         role: ClientRole::AgentRunner,
                         expires_at_epoch_ms,
-                    },
+                    }),
                 );
             }
             _ => {
-                self.record_rpc_error(
-                    Some(ClientRole::DesktopHost),
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    error_codes::METHOD_NOT_FOUND,
-                    "unknown DesktopHost method",
-                );
-                self.send_response(JsonRpcResponse::err(
-                    id,
-                    error_codes::METHOD_NOT_FOUND,
-                    format!("unknown DesktopHost method '{method}'"),
-                    None,
-                ));
+                self.finish_unknown_method(call);
             }
         }
     }
@@ -969,94 +842,79 @@ impl ReadySessionContext {
         workspace_id: Option<&str>,
         req_start_ms: i64,
     ) {
+        let call = RpcCall {
+            id,
+            req_id_str,
+            method,
+            workspace_id,
+            start_ms: req_start_ms,
+        };
         match method {
             METHOD_CLIENT_EXECUTE => {
-                let Ok(parsed) = self.parse_rpc_params::<ClientExecuteParams>(
-                    ClientRole::UiClient,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
+                let Ok(parsed) = self.parse_rpc_params::<ClientExecuteParams>(&call, params) else {
                     return;
                 };
                 if let Err(err) = authorize_app_server_ui_command(&parsed.command) {
-                    self.record_and_send_port_err(
-                        Some(ClientRole::UiClient),
-                        req_id_str,
-                        method,
-                        workspace_id,
-                        req_start_ms,
-                        id,
-                        &err,
+                    self.finish_rpc::<ClientExecuteResult>(
+                        call,
+                        RpcReplyPolicy::STANDARD,
+                        Err(err),
                     );
                     return;
                 }
                 let cmd = to_lody_client_command(parsed.command);
-                let reply_prio = if is_priority_p0_command(&cmd) {
+                let (op_label, cmd_ws, cmd_session_id) = extract_client_command_trace_meta(&cmd);
+                let ws_eff = call.workspace_id.or(cmd_ws.as_deref());
+                let ok_priority = if is_priority_p0_command(&cmd) {
                     WirePriority::P0
                 } else {
                     WirePriority::P1
                 };
-                let result = match cmd {
-                    ClientCommand::Extended {
-                        namespace,
-                        action,
-                        payload,
-                        ..
-                    } if namespace == DESKTOP_WORKSPACE_NAMESPACE => {
-                        self.execute_desktop_workspace(&action, payload).await
+                let rpc_span = lody_telemetry::tracing::debug_span!(
+                    "lody.rpc",
+                    conn_id = %self.connection_id,
+                    role = self.role.as_str(),
+                    req_id = %call.req_id_str,
+                    method = call.method,
+                    op = %op_label,
+                    workspace_id = ws_eff.unwrap_or(""),
+                    session_id = cmd_session_id.as_deref().unwrap_or(""),
+                );
+                let result = async {
+                    match cmd {
+                        ClientCommand::Extended {
+                            namespace,
+                            action,
+                            payload,
+                            ..
+                        } if namespace == DESKTOP_WORKSPACE_NAMESPACE => {
+                            self.execute_desktop_workspace(&action, payload).await
+                        }
+                        cmd => self.execute_authorized_ui_command(cmd).await,
                     }
-                    cmd => self.execute_authorized_ui_command(cmd).await,
-                };
-                match result {
-                    Ok(reply) => {
-                        self.record_rpc_debug(
-                            ClientRole::UiClient,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                        );
-                        self.send_ok_with_priority(
-                            reply_prio,
-                            id,
-                            &ClientExecuteResult {
-                                reply: from_lody_client_reply(reply),
-                            },
-                        );
-                    }
-                    Err(err) => {
-                        self.record_and_send_port_err(
-                            Some(ClientRole::UiClient),
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            id,
-                            &err,
-                        );
-                    }
+                    .map(|reply| ClientExecuteResult {
+                        reply: from_lody_client_reply(reply),
+                    })
                 }
+                .instrument(rpc_span)
+                .await;
+                self.finish_rpc_with_op(
+                    RpcCall {
+                        workspace_id: ws_eff,
+                        ..call
+                    },
+                    Some(op_label.as_str()),
+                    cmd_session_id.as_deref(),
+                    RpcReplyPolicy {
+                        ok_priority,
+                        err_p0_emergency: false,
+                        info_summary: None,
+                    },
+                    result,
+                );
             }
             _ => {
-                self.record_rpc_error(
-                    Some(ClientRole::UiClient),
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    error_codes::METHOD_NOT_FOUND,
-                    "unknown UiClient method",
-                );
-                self.send_response(JsonRpcResponse::err(
-                    id,
-                    error_codes::METHOD_NOT_FOUND,
-                    format!("unknown UiClient method '{method}'"),
-                    None,
-                ));
+                self.finish_unknown_method(call);
             }
         }
     }
@@ -1196,30 +1054,24 @@ impl ReadySessionContext {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn parse_rpc_params<T: DeserializeOwned>(
         &self,
-        role: ClientRole,
-        req_id: &str,
-        method: &str,
-        workspace_id: Option<&str>,
-        start_ms: i64,
-        id: &RequestId,
+        call: &RpcCall<'_>,
         value: Value,
     ) -> Result<T, ()> {
         serde_json::from_value(value).map_err(|err| {
             let msg = format!("invalid params: {err}");
             self.record_rpc_error(
-                Some(role),
-                req_id,
-                method,
-                workspace_id,
-                start_ms,
+                Some(self.role),
+                call.req_id_str,
+                call.method,
+                call.workspace_id,
+                call.start_ms,
                 error_codes::INVALID_PARAMS,
                 &msg,
             );
             self.send_response(JsonRpcResponse::err(
-                id.clone(),
+                call.id.clone(),
                 error_codes::INVALID_PARAMS,
                 msg,
                 None,
@@ -1227,49 +1079,108 @@ impl ReadySessionContext {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish_rpc_result<T: Serialize>(
+    pub(crate) async fn handle_rpc<P, R, F, Fut>(
         &self,
-        role: ClientRole,
-        req_id: &str,
-        method: &str,
-        workspace_id: Option<&str>,
-        start_ms: i64,
-        id: RequestId,
+        call: RpcCall<'_>,
+        params: Value,
+        policy: RpcReplyPolicy,
+        handler: F,
+    ) where
+        P: DeserializeOwned,
+        R: Serialize,
+        F: FnOnce(P) -> Fut,
+        Fut: std::future::Future<Output = PortResult<R>>,
+    {
+        let Ok(parsed) = self.parse_rpc_params::<P>(&call, params) else {
+            return;
+        };
+        let res = handler(parsed).await;
+        self.finish_rpc(call, policy, res);
+    }
+
+    pub(crate) fn finish_rpc<T: Serialize>(
+        &self,
+        call: RpcCall<'_>,
+        policy: RpcReplyPolicy,
+        res: PortResult<T>,
+    ) {
+        self.finish_rpc_with_op(call, None, None, policy, res);
+    }
+
+    pub(crate) fn finish_rpc_with_op<T: Serialize>(
+        &self,
+        call: RpcCall<'_>,
+        op: Option<&str>,
+        session_id: Option<&str>,
+        policy: RpcReplyPolicy,
         res: PortResult<T>,
     ) {
         match res {
             Ok(val) => {
-                self.record_rpc_debug(role, req_id, method, workspace_id, start_ms);
-                self.send_ok(id, &val);
+                if let Some(summary) = policy.info_summary {
+                    self.record_rpc_info(
+                        self.role,
+                        call.req_id_str,
+                        call.method,
+                        call.workspace_id,
+                        call.start_ms,
+                        summary,
+                    );
+                } else {
+                    self.record_rpc_debug_with_op(
+                        self.role,
+                        call.req_id_str,
+                        call.method,
+                        op,
+                        call.workspace_id,
+                        session_id,
+                        call.start_ms,
+                    );
+                }
+                self.send_ok_with_priority(policy.ok_priority, call.id, &val);
             }
             Err(err) => {
-                self.record_and_send_port_err(
-                    Some(role),
-                    req_id,
-                    method,
-                    workspace_id,
-                    start_ms,
-                    id,
+                self.record_port_error_with_op(
+                    Some(self.role),
+                    call.req_id_str,
+                    call.method,
+                    op,
+                    call.workspace_id,
+                    session_id,
+                    call.start_ms,
                     &err,
                 );
+                if policy.err_p0_emergency {
+                    self.send_port_err_p0(call.id, &err);
+                } else {
+                    self.send_port_err(call.id, &err);
+                }
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_and_send_port_err(
-        &self,
-        role: Option<ClientRole>,
-        req_id: &str,
-        method: &str,
-        workspace_id: Option<&str>,
-        start_ms: i64,
-        id: RequestId,
-        err: &PortError,
-    ) {
-        self.record_port_error(role, req_id, method, workspace_id, start_ms, err);
-        self.send_port_err(id, err);
+    pub(crate) fn finish_unknown_method(&self, call: RpcCall<'_>) {
+        let role_label = match self.role {
+            ClientRole::DesktopHost => "DesktopHost",
+            ClientRole::UiClient => "UiClient",
+            ClientRole::AgentRunner => "AgentRunner",
+        };
+        let summary = format!("unknown {role_label} method");
+        self.record_rpc_error(
+            Some(self.role),
+            call.req_id_str,
+            call.method,
+            call.workspace_id,
+            call.start_ms,
+            error_codes::METHOD_NOT_FOUND,
+            &summary,
+        );
+        self.send_response(JsonRpcResponse::err(
+            call.id,
+            error_codes::METHOD_NOT_FOUND,
+            format!("unknown {role_label} method '{}'", call.method),
+            None,
+        ));
     }
 
     fn record_rpc_info(
@@ -1312,36 +1223,72 @@ impl ReadySessionContext {
         workspace_id: Option<&str>,
         start_ms: i64,
     ) {
+        self.record_rpc_debug_with_op(role, req_id, method, None, workspace_id, None, start_ms);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_rpc_debug_with_op(
+        &self,
+        role: ClientRole,
+        req_id: &str,
+        method: &str,
+        op: Option<&str>,
+        workspace_id: Option<&str>,
+        session_id: Option<&str>,
+        start_ms: i64,
+    ) {
         let now_ms = self.server.ports.clock.now_epoch_ms().as_i64();
         let duration_ms = elapsed_ms(start_ms, now_ms);
+        if duration_ms >= SLOW_RPC_WARN_MS {
+            emit_slow_rpc_diagnostic(
+                &self.server.diagnostics,
+                now_ms,
+                &self.connection_id,
+                role,
+                req_id,
+                method,
+                op,
+                workspace_id,
+                session_id,
+                duration_ms,
+            );
+            return;
+        }
         lody_telemetry::tracing::debug!(
             conn_id = %self.connection_id,
             role = role.as_str(),
             req_id = %req_id,
             method = %method,
+            op = op.unwrap_or(""),
             workspace_id = workspace_id.unwrap_or(""),
+            session_id = session_id.unwrap_or(""),
             duration_ms,
             "rpc completed"
         );
     }
 
-    fn record_port_error(
+    #[allow(clippy::too_many_arguments)]
+    fn record_port_error_with_op(
         &self,
         role: Option<ClientRole>,
         req_id: &str,
         method: &str,
+        op: Option<&str>,
         workspace_id: Option<&str>,
+        session_id: Option<&str>,
         start_ms: i64,
         err: &PortError,
     ) {
-        emit_rpc_error_diagnostic(
+        emit_rpc_error_diagnostic_with_op(
             &self.server.diagnostics,
             self.server.ports.clock.as_ref(),
             &self.connection_id,
             role,
             req_id,
             method,
+            op,
             workspace_id,
+            session_id,
             start_ms,
             port_error_class(err),
             err.code().app_rpc_code(),

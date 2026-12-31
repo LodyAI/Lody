@@ -395,7 +395,7 @@ export const cmdRetryProviderSetupAtom = atom(null, async (get, set, setupId: Ag
     operationId: crypto.randomUUID(),
     id: setupId,
   });
-  const { failureCode: _failureCode, ...retryableSetup } = setup;
+  const { failureCode: _failureCode, failureDetail: _failureDetail, ...retryableSetup } = setup;
   set(showMachineAgentRowAtom, {
     key: machineFlockKeys.providerSetup(setupId),
     value: {

@@ -1,6 +1,6 @@
 ---
 title: "Proveedores de IA"
-description: "Configura los 11 proveedores de IA integrados, 3 preajustes compatibles con Claude, perfiles multicuenta aislados, entornos del ACP Registry y comandos ACP personalizados en cada máquina."
+description: "Configura los 11 proveedores integrados, 3 preajustes de Claude, perfiles multicuenta aislados, ACP Registry y comandos ACP personalizados."
 ---
 
 # Proveedores de IA
@@ -15,22 +15,26 @@ Lody ofrece soporte de primera clase para 11 proveedores integrados bajo dos mod
 
 | Proveedor | Gestión del entorno | Notas |
 | --- | --- | --- |
-| **Codex** | Gestionado por Lody | Descargado y actualizado automáticamente por Lody; admite perfiles multicuenta aislados |
-| **Claude Code** | Gestionado por Lody | Descargado y actualizado automáticamente por Lody; admite perfiles multicuenta aislados |
-| **Antigravity** | Gestionado por Lody | Descargado y actualizado automáticamente por Lody; solo inicio de sesión predeterminado de la máquina |
-| **Grok** | Gestionado por Lody | Descargado y actualizado automáticamente por Lody; admite perfiles multicuenta aislados |
-| **Pi** | Gestionado por Lody | Descargado y actualizado automáticamente por Lody |
-| **Kimi Code** | Gestionado por Lody | Descargado y actualizado automáticamente por Lody; solo inicio de sesión predeterminado de la máquina |
-| **Devin** | Gestionado por Lody | Descargado y actualizado automáticamente por Lody |
-| **DeepSeek Harness** | Integrado / local (`lody dsh`) | Se ejecuta mediante `lody dsh`; gestiona plugins con [`lody dsh plugin`](/es/docs/cli-automation#lody-dsh) |
+| **Codex** | Gestionado por Lody | Descargado en el primer uso y actualizado por Lody; admite perfiles multicuenta aislados |
+| **Claude Code** | Gestionado por Lody | Descargado en el primer uso y actualizado por Lody; admite perfiles multicuenta aislados |
+| **Antigravity** | Gestionado por Lody | Descargado en el primer uso y actualizado por Lody; configuración local detectada automáticamente; solo inicio de sesión predeterminado de la máquina |
+| **Grok** | Gestionado por Lody | Descargado en el primer uso y actualizado por Lody; admite perfiles multicuenta aislados |
+| **Pi** | Gestionado por Lody | Descargado en el primer uso y actualizado por Lody; configuración local detectada automáticamente |
+| **Kimi Code** | Gestionado por Lody | Descargado en el primer uso y actualizado por Lody; solo inicio de sesión predeterminado de la máquina |
+| **Devin** | Gestionado por Lody | Descargado en el primer uso y actualizado por Lody; configuración local detectada automáticamente |
+| **DeepSeek Harness** | Integrado / local (`lody dsh`) | Se ejecuta mediante `lody dsh`; se registra automáticamente al detectar `DEEPSEEK_API_KEY` o `($DSH_HOME \|\| ~/.dsh)/settings.yaml` (también admite `lody start --cli-types deepseek`); gestiona plugins con [`lody dsh plugin`](/es/docs/cli-automation/#lody-dsh) |
 | **Bub** | CLI local (`bub acp`) | Usa la CLI `bub` y el plugin ACP instalados en la máquina anfitriona |
 | **Dimcode** | CLI local (`dimcode acp`) | Usa el binario `dimcode` instalado en la máquina anfitriona |
 | **MiniMax Code** | CLI local (`mcode`) | Usa la CLI `mcode` instalada por el usuario detrás del proxy de compatibilidad de Lody; admite perfiles aislados |
+
+Para la instalación de escritorio de DeepSeek Harness, el emparejamiento por QR con Tailscale y `dsh web`, la comparativa con Liveshare y el uso compartido en equipo, consulta [DeepSeek Harness en escritorio, móvil y hosts compartidos](/es/blog/guides/deepseek-harness-desktop-mobile-remote/).
 
 ### Actualizar entornos gestionados por Lody
 
 Para los 7 proveedores gestionados por Lody, **Configuración → Proveedores de IA** muestra la versión instalada junto a cada entrada:
 
+- **Primera descarga bajo demanda:** La incorporación inicial, añadir un agente y las actualizaciones automáticas de capacidades ya no descargan por adelantado los entornos gestionados. Lody descarga un entorno gestionado en su primer uso, o cuando haces clic explícitamente en **Descargar**, **Probar**, **Actualizar** o inicias sesión. Los entornos ya instalados siguen actualizándose en segundo plano.
+- **Detección local automática:** Al conectar la máquina, ambos daemons detectan y registran automáticamente las configuraciones locales de **Antigravity**, **Devin**, **Pi** y **DeepSeek Harness** (mediante `DEEPSEEK_API_KEY` o `($DSH_HOME || ~/.dsh)/settings.yaml`, y mediante `lody start --cli-types deepseek`).
 - Haz clic en **Descargar** para una primera instalación, **Actualizar a** cuando haya una versión compatible más nueva o **Reintentar descarga** tras un error de red.
 - Varias configuraciones que usan el mismo entorno gestionado en la misma máquina comparten una única descarga verificada.
 - Las sesiones ya en ejecución conservan su versión actual del entorno; el siguiente inicio cambia automáticamente a la versión actualizada.
@@ -131,5 +135,11 @@ Lody divide el **Comando de inicio** en un binario y una lista de argumentos y l
   </Card>
   <Card href="/es/docs/mcp" title="Servidores MCP">
     Conecta integraciones oficiales de MCP en un clic o servidores personalizados stdio / Streamable HTTP.
+  </Card>
+  <Card href="/es/blog/guides/switch-claude-code-codex-antigravity/" title="Cambiar entre Claude Code, Codex y Antigravity">
+    Continúa en la misma conversación y worktree cuando alcanzas el límite de uso.
+  </Card>
+  <Card href="/es/blog/guides/deepseek-harness-desktop-mobile-remote/" title="DeepSeek Harness en escritorio, móvil y hosts compartidos">
+    Instala DeepSeek Harness, conecta tu móvil y compara opciones de acceso remoto.
   </Card>
 </Cards>

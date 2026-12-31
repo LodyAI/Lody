@@ -5,14 +5,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { gunzipSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
-export const platforms = [
-  'darwin-arm64',
-  'darwin-x64',
-  'linux-arm64',
-  'linux-x64',
-  'win32-arm64',
-  'win32-x64',
-];
+export const platforms = ['darwin-arm64', 'linux-arm64', 'linux-x64', 'win32-arm64', 'win32-x64'];
 const digest = (b) => createHash('sha256').update(b).digest('hex');
 const hex = (value, length) =>
   typeof value === 'string' && new RegExp(`^[a-f0-9]{${length}}$`).test(value);
@@ -47,7 +40,7 @@ export const nodeDaemonProfile = {
   },
   artifacts: (manifest) => [manifest.capsule, manifest.node],
 };
-export const rustPlatforms = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64'];
+export const rustPlatforms = ['darwin-arm64', 'linux-arm64', 'linux-x64'];
 /** The strict `RustDaemonReleaseSchema` of `@lody/shared`, which the installer route also enforces. */
 export const rustDaemonProfile = {
   platforms: rustPlatforms,

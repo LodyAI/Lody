@@ -65,7 +65,10 @@ export function resolveSessionNativeSteerSupport(args: {
   readonly agentConfigId: AgentConfigId | null | undefined;
   readonly sessionMachine: ReturnType<typeof useSessionAcpSelectorContext>['sessionMachine'];
   readonly capabilityAuthority: Parameters<typeof resolveNativeSteerSupport>[0];
-  readonly runtime: Pick<WorkspaceRuntime, 'contentMode' | 'protectedRpcAvailable'> | null | undefined;
+  readonly runtime:
+    | Pick<WorkspaceRuntime, 'contentMode' | 'protectedRpcAvailable'>
+    | null
+    | undefined;
   readonly allowNativeSteer: boolean;
   readonly switchesCommittedAgent?: boolean;
 }) {

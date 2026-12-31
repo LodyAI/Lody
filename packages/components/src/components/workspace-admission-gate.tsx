@@ -1,7 +1,7 @@
 import { runtimeInitializingAtom } from '@/atoms/control-connection';
 import { useE2eeAccountId } from '@/lib/e2ee-account';
 import * as stylex from '@stylexjs/stylex';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
@@ -11,7 +11,8 @@ import { space } from '@lody/ui/tokens/scales.stylex';
 import { BootNavigate } from '@/components/boot-navigate';
 import { RouteMessage } from '@/components/route-message';
 import { BlockingWaitPlaceholder } from '@/components/blocking-wait-placeholder';
-import { userAtom } from '@/atoms';
+import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
+import { isListedEncryptedWorkspace } from '@/components/e2ee/encrypted-workspace-mark';
 import {
   getPreferredOrdinaryWorkspaceSlug,
   isNavigableWorkspaceSlug,
@@ -33,6 +34,9 @@ import {
 import {
   E2eeLocalEvidenceConflictError,
   E2eeLocalEvidenceCorruptError,
+  hasPendingE2eeCreationForSlug,
+  readWorkspaceModeEvidence,
+  readWorkspaceModeProof,
   repairUnreadableE2eeCaches,
   recoverE2eeWorkspaceIdentity,
 } from '@/lib/e2ee-workspace-storage';
@@ -67,6 +71,8 @@ function showsEncryptionDetail(
 }
 
 const WAIT_BACK_DELAY_MS = 6_000;
+const noopSubscribe = () => () => {};
+const getUndefinedSnapshot = () => undefined;
 
 const styles = stylex.create({
   failureShell: { position: 'relative' },
@@ -87,6 +93,39 @@ const styles = stylex.create({
   },
 });
 
+function hasVerifiedLocalOrdinaryModeProof(input: {
+  accountId: string | null;
+  workspaceId: string | null;
+  workspaceSlug: string;
+  workspacesState:
+    | ReturnType<NonNullable<ReturnType<typeof usePlatform>['workspaces']>['state']['get']>
+    | undefined;
+}): boolean {
+  const { accountId, workspaceId, workspaceSlug, workspacesState } = input;
+  if (!accountId || !workspaceId) return false;
+  if (
+    workspacesState?.status === 'ready' &&
+    workspacesState.workspaces.some(
+      (item) =>
+        (item.slug === workspaceSlug || item.id === workspaceId) && isListedEncryptedWorkspace(item)
+    )
+  ) {
+    return false;
+  }
+  const storage = safeStorage();
+  if (!storage) return false;
+  try {
+    if (hasPendingE2eeCreationForSlug(storage, accountId, workspaceSlug)) return false;
+    const evidence = readWorkspaceModeEvidence(storage, accountId, workspaceId);
+    if (evidence.encrypted || evidence.rejected) return false;
+    const descriptor = readWorkspaceModeProof(storage, accountId, workspaceId, workspaceSlug);
+    if (!descriptor) return false;
+    return !('contentMode' in descriptor) || descriptor.contentMode === 'plaintext';
+  } catch {
+    return false;
+  }
+}
+
 /** Holds the routed workspace until the runtime's admission verdict exists.
  * Ordinary workspaces receive a provisional verdict immediately and render as
  * before E2EE; only workspaces with encryption evidence wait here.
@@ -100,6 +139,7 @@ export function WorkspaceAdmissionGate({
 }) {
   const platform = usePlatform();
   const mode = useAtomValue(workspaceContentModeAtom);
+  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const user = useAtomValue(userAtom);
   const runtime = useAtomValue(runtimeAtom);
   const initializing = useAtomValue(runtimeInitializingAtom);
@@ -117,19 +157,52 @@ export function WorkspaceAdmissionGate({
   const { t } = useTranslation();
   const navigate = useNavigate();
   const recoveryScope = JSON.stringify([accountId, workspaceName, failure]);
-  const currentScope = useRef<string | null>(recoveryScope);
-  currentScope.current = recoveryScope;
+  const currentScope = useRef<string | null>(null);
   const [recheckScope, setRecheckScope] = useState<string | null>(null);
   const [showWaitBack, setShowWaitBack] = useState(false);
+  const workspacesStore = platform.workspaces?.state;
+  const workspacesState = useSyncExternalStore(
+    workspacesStore ? workspacesStore.subscribe : noopSubscribe,
+    workspacesStore ? workspacesStore.get : getUndefinedSnapshot,
+    workspacesStore ? workspacesStore.get : getUndefinedSnapshot
+  );
   const modeMissing = !mode || mode.workspaceSlug !== workspaceName || mode.accountId !== accountId;
   const runtimeReadyForEncrypted =
     encrypted &&
     runtime?.workspaceId === mode?.workspaceId &&
     runtime?.accountId === mode?.accountId &&
     runtime?.contentMode === 'e2ee';
+  const currentlyEncrypted = encrypted || runtime?.contentMode === 'e2ee';
+  const [wasAdmittedEncrypted, setWasAdmittedEncrypted] = useState(() => currentlyEncrypted);
+  const leavingEncryptedWorkspace = currentlyEncrypted
+    ? true
+    : modeMissing
+      ? wasAdmittedEncrypted
+      : false;
+  if (leavingEncryptedWorkspace !== wasAdmittedEncrypted) {
+    setWasAdmittedEncrypted(leavingEncryptedWorkspace);
+  }
+  const verifiedLocalOrdinaryModeProof = useMemo(
+    () =>
+      hasVerifiedLocalOrdinaryModeProof({
+        accountId,
+        workspaceId: currentWorkspaceId,
+        workspaceSlug: workspaceName,
+        workspacesState,
+      }),
+    [accountId, currentWorkspaceId, workspaceName, workspacesState]
+  );
+  // Keep MainLayout/sidebar mounted across ordinary cloud workspace switches only
+  // when verified local ordinary-mode proof matches currentWorkspaceIdAtom; never
+  // carry children across an exit from an admitted E2EE workspace.
+  const cachedOrdinaryMode =
+    modeMissing &&
+    !leavingEncryptedWorkspace &&
+    failure?.workspaceSlug !== workspaceName &&
+    verifiedLocalOrdinaryModeProof;
   const waitingForAdmission =
     Boolean(platform.e2eeWorkspaces) &&
-    ((modeMissing && failure?.workspaceSlug !== workspaceName) ||
+    ((modeMissing && !cachedOrdinaryMode && failure?.workspaceSlug !== workspaceName) ||
       (!modeMissing && encrypted && !runtimeReadyForEncrypted && initializing));
   useEffect(() => {
     if (!waitingForAdmission) {
@@ -248,6 +321,7 @@ export function WorkspaceAdmissionGate({
   if (!platform.e2eeWorkspaces) return children;
   if (!mode || mode.workspaceSlug !== workspaceName || mode.accountId !== accountId) {
     if (failure?.workspaceSlug !== workspaceName) {
+      if (cachedOrdinaryMode) return children;
       return (
         <BlockingWaitPlaceholder
           gate="workspace_admission"

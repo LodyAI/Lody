@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Provider, createStore, type Store } from 'jotai';
 
 import {
   currentWorkspaceSlugAtom as workspaceSlugForTest,
   navigateDesktopSettingsAtom,
   settingsActiveTabAtom,
+  settingsLocationAtom,
   settingsPluginTargetAtom,
 } from '../src/atoms';
 import { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } from '../src/atoms/settings';
@@ -19,7 +20,7 @@ import {
   SettingsModalNav,
   SettingsPaneTitle,
 } from '../src/components/settings/desktop-settings-modal';
-import { preloadSettingsPanel } from '../src/components/settings/settings-code';
+import { peekSettingsPanel, preloadSettingsPanel } from '../src/components/settings/settings-code';
 import { SettingsPaneHeaderProvider } from '../src/components/settings/settings-page-header';
 import { SettingsSubpageRow } from '../src/components/settings/settings-subpage-row';
 import {
@@ -39,6 +40,37 @@ import { initI18n } from '../src/i18n';
 import { PlatformContext } from '@lody/platform/react';
 import { LOCAL_PLATFORM_CAPABILITIES, type PlatformProvider } from '@lody/platform';
 import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
+
+const promptsCode = vi.hoisted(() => Promise.withResolvers<void>());
+const feedbackCode = vi.hoisted(() => Promise.withResolvers<void>());
+const memoryCode = vi.hoisted(() => Promise.withResolvers<void>());
+const machinePanel = vi.hoisted(() => ({
+  resolve: undefined as ((machine: MachineId | null) => void) | undefined,
+}));
+vi.mock('../src/components/settings/machine-agent-settings', () => ({
+  MachineAgentSettings: ({
+    selectedMachineId,
+    onSelectedMachineResolve,
+  }: {
+    selectedMachineId: MachineId | null;
+    onSelectedMachineResolve: (machine: MachineId | null) => void;
+  }) => {
+    machinePanel.resolve = onSelectedMachineResolve;
+    return <p>Selected machine: {selectedMachineId}</p>;
+  },
+}));
+vi.mock('../src/components/settings/memory-setting', async () => {
+  await memoryCode.promise;
+  return { MemorySetting: () => <p>Memory page</p> };
+});
+vi.mock('../src/components/settings/prompt-shortcuts-setting', async () => {
+  await promptsCode.promise;
+  return { PromptShortcutsSetting: () => <p>Prompts page</p> };
+});
+vi.mock('../src/components/settings/feedback-setting', async () => {
+  await feedbackCode.promise;
+  return { FeedbackSettingsComponent: () => <p>Feedback page</p> };
+});
 
 vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => vi.fn(),
@@ -67,6 +99,10 @@ describe('desktop settings navigation', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
   let store: Store;
+
+  beforeAll(async () => {
+    await Promise.all([preloadSettingsPanel('preferences'), preloadSettingsPanel('about')]);
+  }, 15_000);
 
   beforeEach(async () => {
     await initI18n('en');
@@ -420,12 +456,7 @@ describe('desktop settings navigation', () => {
     expect(container!.querySelector('h2')?.textContent).toBe('Projects');
   });
 
-  it('handles mouse history inside Settings, resets pane scroll, and closes on browser popstate', async () => {
-    // The plugin destination is visible only when both developer gates are enabled.
-    store.set(developerModeEnabledAtom, true);
-    store.set(internalExtensionsBetaEnabledAtom, true);
-    store.set(navigateDesktopSettingsAtom, { tab: 'preferences' });
-    store.set(navigateDesktopSettingsAtom, { tab: 'plugins', plugin: { pluginId: 'demo-plugin' } });
+  async function renderModal() {
     const unexpectedCloudCommand = async () => {
       throw new Error('Navigating settings must not run a cloud command');
     };
@@ -474,6 +505,79 @@ describe('desktop settings navigation', () => {
         </PlatformContext.Provider>
       );
     });
+  }
+
+  it('opens on a page whose code is still loading without an empty reveal', async () => {
+    store.set(navigateDesktopSettingsAtom, { tab: 'prompt-shortcuts' });
+    await renderModal();
+    const surface = document.body.querySelector<HTMLElement>('[data-settings-surface]')!;
+    expect(surface.querySelector('h2')?.textContent).toBe('Prompts');
+    const status = surface.querySelector('[role="status"]');
+    expect(status).not.toBeNull();
+    expect(status!.closest('[inert]')).toBeNull();
+
+    await act(async () => promptsCode.resolve());
+    await act(async () => preloadSettingsPanel('prompt-shortcuts'));
+    expect(surface.textContent).toContain('Prompts page');
+    expect(surface.querySelector('[role="status"]')).toBeNull();
+  });
+
+  it('keeps the current page in place until the selected page has loaded', async () => {
+    store.set(navigateDesktopSettingsAtom, { tab: 'about' });
+    await renderModal();
+    const surface = document.body.querySelector<HTMLElement>('[data-settings-surface]')!;
+    const aboutPage = () =>
+      surface.querySelector<HTMLElement>('[aria-label="Share app usage data"]');
+    const feedbackTab = document.body.querySelector<HTMLElement>(
+      '[data-settings-tab-id="feedback"]'
+    )!;
+
+    await act(async () => feedbackTab.click());
+    expect(feedbackTab.getAttribute('aria-current')).toBe('page');
+    expect(surface.querySelector('h2')?.textContent).toBe('About');
+    expect(aboutPage()?.closest<HTMLElement>('[style*="display: none"]')).toBeNull();
+    expect(aboutPage()?.closest('[inert]')).not.toBeNull();
+
+    await act(async () => feedbackCode.resolve());
+    await act(async () => preloadSettingsPanel('feedback'));
+    expect(surface.querySelector('h2')?.textContent).toBe('Feedback');
+    expect(surface.textContent).toContain('Feedback page');
+    expect(aboutPage()).toBeNull();
+    expect(surface.querySelector('[inert]')).toBeNull();
+  });
+
+  it('keeps callbacks from a deferred machine page bound to its previous visit', async () => {
+    const previousMachine = 'machine-before' as MachineId;
+    await act(async () => preloadSettingsPanel('machines'));
+    store.set(navigateDesktopSettingsAtom, { tab: 'machines', machineId: previousMachine });
+    await renderModal();
+    const surface = document.body.querySelector<HTMLElement>('[data-settings-surface]')!;
+    expect(surface.textContent).toContain('Selected machine: machine-before');
+
+    await act(async () => {
+      store.set(navigateDesktopSettingsAtom, { tab: 'memory' });
+    });
+    expect(surface.textContent).toContain('Selected machine: machine-before');
+    expect(surface.querySelector('[inert]')).not.toBeNull();
+
+    // A late automatic resolution from the still-mounted old panel must not
+    // attach a machine to the new destination or alter its history.
+    await act(async () => machinePanel.resolve?.('machine-late' as MachineId));
+    expect(store.get(settingsLocationAtom)).toEqual({ tab: 'memory' });
+
+    await act(async () => memoryCode.resolve());
+    await act(async () => preloadSettingsPanel('memory'));
+    expect(surface.textContent).toContain('Memory page');
+    expect(surface.querySelector('[inert]')).toBeNull();
+  });
+
+  it('handles mouse history inside Settings, resets pane scroll, and closes on browser popstate', async () => {
+    // The plugin destination is visible only when both developer gates are enabled.
+    store.set(developerModeEnabledAtom, true);
+    store.set(internalExtensionsBetaEnabledAtom, true);
+    store.set(navigateDesktopSettingsAtom, { tab: 'preferences' });
+    store.set(navigateDesktopSettingsAtom, { tab: 'plugins', plugin: { pluginId: 'demo-plugin' } });
+    await renderModal();
 
     expect(store.get(settingsDialogOpenAtom)).toBe(true);
     const dialog = document.querySelector<HTMLElement>('[data-desktop-settings]');
@@ -503,8 +607,9 @@ describe('desktop settings navigation', () => {
     expect(typeof AboutSettingsComponent).toBe('function');
     await act(async () => {
       store.set(navigateDesktopSettingsAtom, { tab: 'about' });
-      await preloadSettingsPanel('about');
     });
+    // `about` was preloaded in beforeAll, so peekSettingsPanel resolves synchronously without suspending.
+    expect(peekSettingsPanel('about')).toBeTypeOf('function');
     expect(viewport!.querySelector('[aria-label="Share app usage data"]')).not.toBeNull();
     expect(viewport!.scrollTop).toBe(0);
 

@@ -771,7 +771,7 @@ test(
       metaFlock.free?.();
 
       await t.test(
-        'ordinary Code Collab signs and resumes saves through the real Rust host',
+        'ordinary Code Collab signs and resumes saves by default through the real Rust host',
         async () => {
           const machineId = server.readyInfo.machineId;
           const context = await waitUntil(async () => {

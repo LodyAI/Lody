@@ -92,7 +92,12 @@ import {
 import { Kbd } from '@/components/commands/kbd';
 import { Kbd as KbdPrimitive } from '@lody/ui/kbd';
 import { commands, formatKeyBinding } from '@/lib/commands';
-import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import {
+  clearImeCompositionEnd,
+  isImeComposingKeyboardEvent,
+  recordImeCompositionEnd,
+} from '@/lib/ime';
+import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import * as stylex from '@stylexjs/stylex';
 import {
   text as textScale,
@@ -257,12 +262,6 @@ const styles = stylex.create({
   /* The dialog composer box, which has no container of its own. */
   dialogBox: { display: 'flex', width: '100%', flexDirection: 'column' },
   mentionSurface: { '--mention-chip-surface': card.background, '--mention-chip-overlay': 'none' },
-  fieldFocus: {
-    boxShadow: {
-      default: card.shadow,
-      ':has(textarea:focus)': `0 0 0 2px ${colors.accent}, ${card.shadow}`,
-    },
-  },
   boxDropping: { boxShadow: `0 0 0 2px ${colors.accent}, ${card.shadow}` },
   /* The attachment strips. */
   referenceStrip: {
@@ -1179,7 +1178,6 @@ export function ChatComposer({
   const { getRewrites: getMentionPromptRewrites } = useMentionPromptExpansion({
     source: mentionSource,
     skillAgent,
-    promptValue,
     currentSessionId,
     botMentionScope,
     excludeBotId,
@@ -1545,11 +1543,20 @@ export function ChatComposer({
       if (promptDisabled) event.preventDefault();
       else onPromptPaste?.(event);
     },
-    onCompositionStart: () => setPromptComposing(true),
-    onCompositionEnd: () => setPromptComposing(false),
+    onCompositionStart: (event: React.CompositionEvent<ComposerInputElement>) => {
+      clearImeCompositionEnd(event.currentTarget);
+      setPromptComposing(true);
+    },
+    onCompositionEnd: (event: React.CompositionEvent<ComposerInputElement>) => {
+      recordImeCompositionEnd(event.currentTarget);
+      setPromptComposing(false);
+    },
     // A blur can end the textarea's composition without a compositionend in some
     // engines; never leave the hint hidden behind a stale flag.
-    onBlur: () => setPromptComposing(false),
+    onBlur: (event: React.FocusEvent<ComposerInputElement>) => {
+      clearImeCompositionEnd(event.currentTarget);
+      setPromptComposing(false);
+    },
   };
 
   const canHandleInternalAttachmentDrop = Boolean(inlineAttachmentsPolicy) && !promptDisabled;
@@ -1667,19 +1674,19 @@ export function ChatComposer({
     ]
   );
 
-  // Auto-resize effect: adjust textarea height based on content
+  // Auto-resize effect: adjust textarea height based on content.
+  const resizeAutoHeightRef = useRef<() => boolean>(() => false);
+  const prevMentionCountForResizeRef = useRef(0);
   useLayoutEffect(() => {
-    if (!autoResize) return;
+    if (!autoResize) return undefined;
 
-    // Get the textarea element from the ref
     const textarea =
       promptRef && typeof promptRef === 'object' && 'current' in promptRef
         ? promptRef.current
         : null;
-    if (!textarea) return;
+    if (!textarea) return undefined;
 
-    const resize = () => {
-      // Calculate line height and max height
+    const resize = (): boolean => {
       const computedStyle = getComputedStyle(textarea);
       const lineHeight = parseInt(computedStyle.lineHeight || '24', 10) || 24;
       const paddingTop = parseInt(computedStyle.paddingTop || '0', 10);
@@ -1698,25 +1705,39 @@ export function ChatComposer({
         // a wrapped hint never runs over the footer.
         const suggestionHeight =
           promptSuggestionHeight > 0 ? promptSuggestionHeight + paddingTop + paddingBottom : 0;
-        textarea.style.height = `${Math.min(maxHeight, Math.max(minHeight, suggestionHeight))}px`;
-        textarea.style.overflowY = 'hidden';
-        return;
+        const emptyHeight = `${Math.min(maxHeight, Math.max(minHeight, suggestionHeight))}px`;
+        if (textarea.style.height !== emptyHeight) textarea.style.height = emptyHeight;
+        if (textarea.style.overflowY !== 'hidden') textarea.style.overflowY = 'hidden';
+        return false;
       }
 
       // Measure outside the flex layout. A temporary height:auto on the live
       // textarea expands the conversation viewport and can clamp its scrollTop.
       const scrollHeight = measureComposerContentHeight(textarea, computedStyle);
-      const newHeight = Math.max(minHeight, Math.min(scrollHeight, maxHeight));
+      const newHeight = `${Math.max(minHeight, Math.min(scrollHeight, maxHeight))}px`;
+      const overflowing = scrollHeight > maxHeight;
+      const nextOverflowY = overflowing ? 'auto' : 'hidden';
 
-      textarea.style.height = `${newHeight}px`;
-      textarea.style.overflowY = scrollHeight > maxHeight ? 'auto' : 'hidden';
+      if (textarea.style.height !== newHeight) textarea.style.height = newHeight;
+      if (textarea.style.overflowY !== nextOverflowY) textarea.style.overflowY = nextOverflowY;
+      return overflowing;
     };
-    resize();
-    // Lexical commits externally inserted chips after the owner's layout effect.
-    // Measure that committed layout as well, before restoring caret visibility.
+
+    resizeAutoHeightRef.current = resize;
+    const overflowing = resize();
+    const mentionCount = mentionRanges.length;
+    const mentionsChanged = mentionCount !== prevMentionCountForResizeRef.current;
+    prevMentionCountForResizeRef.current = mentionCount;
+
+    // Only schedule a post-commit rAF when an overflowed editor needs caret
+    // scroll clamping or when mention chips changed (Lexical portals chips
+    // after the owner's layout effect). Plain typing avoids a second reflow
+    // and DOM Range caret measurement on every keystroke.
+    if (!overflowing && !mentionsChanged) return undefined;
+
     const frame = requestAnimationFrame(() => {
-      resize();
-      if (textarea.ownerDocument.activeElement !== textarea) return;
+      const stillOverflowing = mentionsChanged ? resize() : overflowing;
+      if (!stillOverflowing || textarea.ownerDocument.activeElement !== textarea) return;
       const caret = getComposerCaretRect(textarea, getComposerSelection(textarea).end);
       const bounds = textarea.getBoundingClientRect();
       const top = bounds.top + textarea.clientTop;
@@ -1733,16 +1754,34 @@ export function ChatComposer({
     maxRows,
     promptSuggestionHeight,
     conversationFontSize,
+    mentionRanges.length,
   ]);
+
+  // Re-measure wrapped line height whenever the composer's inline width changes
+  // (window resize, side panel toggle/drag) without waiting for the next keystroke.
+  useLayoutEffect(() => {
+    if (!autoResize) return undefined;
+    const textarea =
+      promptRef && typeof promptRef === 'object' && 'current' in promptRef
+        ? promptRef.current
+        : null;
+    if (!textarea) return undefined;
+    let lastWidth = -1;
+    return observeResizeOnAnimationFrame(textarea, (entries) => {
+      const width = Math.round(entries[0]?.contentRect.width ?? 0);
+      if (width <= 0 || width === lastWidth) return;
+      const isInitial = lastWidth === -1;
+      lastWidth = width;
+      if (!isInitial) {
+        resizeAutoHeightRef.current();
+      }
+    });
+  }, [autoResize, promptRef]);
 
   const boxTextareaStyles = getChatComposerTextareaStyles({ tone, variant, isMobile });
   const mentionContainerClassName = !isLanding
-    ? stylex.props(
-        styles.dialogBox,
-        composerSurfaceStyles.composerElevation,
-        styles.mentionSurface,
-        styles.fieldFocus
-      ).className
+    ? stylex.props(styles.dialogBox, composerSurfaceStyles.composerElevation, styles.mentionSurface)
+        .className
     : undefined;
   const dialogTextareaStyles: stylex.StyleXStyles = [
     typography.prompt,
@@ -1765,14 +1804,12 @@ export function ChatComposer({
           styles.landingBox,
           styles.mentionSurface,
           composerSurfaceStyles.composerElevation,
-          styles.fieldFocus,
           isImageDropActive && styles.boxDropping
         )
       : stylex.props(
           composerSurfaceStyles.sessionSurface,
           styles.mentionSurface,
           composerSurfaceStyles.composerElevation,
-          styles.fieldFocus,
           isImageDropActive && styles.boxDropping
         );
   const modalBoxStyle = isModal ? stylex.props(modalStyles.box, styles.mentionSurface) : undefined;

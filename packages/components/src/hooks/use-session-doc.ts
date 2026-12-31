@@ -25,6 +25,7 @@ import {
   type SessionDocInput,
   type SessionDocState,
   type SessionDocStore,
+  type WorkspaceRuntime,
 } from '@/atoms/runtime';
 import { browserOnlineAtom } from '@/atoms/control-connection';
 import type { RoomSyncState } from '@/lib/room-sync-state';
@@ -574,6 +575,53 @@ export function useSessionDoc(
   };
 }
 
+type SessionDocSyncStateFields = {
+  ready: boolean;
+  syncState: RoomSyncState;
+  hasLocalHistory: boolean;
+  forkBlockedByAgentSwitch: boolean;
+};
+
+type SessionDocSyncStateSnapshot = SessionDocSyncStateFields & {
+  sessionId: SessionId;
+  runtime: WorkspaceRuntime | null;
+  enabled: boolean;
+};
+
+function readSessionDocSyncStateFields(
+  store: SessionDocStore | null | undefined
+): SessionDocSyncStateFields {
+  if (!store) {
+    return {
+      ready: false,
+      syncState: 'idle',
+      hasLocalHistory: false,
+      forkBlockedByAgentSwitch: false,
+    };
+  }
+  return {
+    ready: true,
+    syncState: store.getSyncState(),
+    hasLocalHistory: store.history.turnCount > 0,
+    forkBlockedByAgentSwitch: isLatestAssistantForkBlockedByAgentSwitch(store.history),
+  };
+}
+
+function sameSessionDocSyncStateSnapshot(
+  prev: SessionDocSyncStateSnapshot,
+  next: SessionDocSyncStateSnapshot
+): boolean {
+  return (
+    prev.sessionId === next.sessionId &&
+    prev.runtime === next.runtime &&
+    prev.enabled === next.enabled &&
+    prev.ready === next.ready &&
+    prev.syncState === next.syncState &&
+    prev.hasLocalHistory === next.hasLocalHistory &&
+    prev.forkBlockedByAgentSwitch === next.forkBlockedByAgentSwitch
+  );
+}
+
 export function useSessionDocSyncState(
   sessionId: SessionId,
   options: UseSessionDocOptions = {}
@@ -581,10 +629,15 @@ export function useSessionDocSyncState(
   const enabled = options.enabled ?? true;
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const browserOnline = useAtomValue(browserOnlineAtom);
-  const [ready, setReady] = useState(false);
-  const [syncState, setSyncState] = useState<RoomSyncState>('idle');
-  const [hasLocalHistory, setHasLocalHistory] = useState(false);
-  const [forkBlockedByAgentSwitch, setForkBlockedByAgentSwitch] = useState(false);
+  // Peek any already-open store synchronously so switching between cached
+  // sessions or tabs does not flash a 1-frame reset of sync/fork state.
+  const peekedStore = enabled ? (runtime?.peekSessionStore?.(sessionId) ?? null) : null;
+  const [snapshot, setSnapshot] = useState<SessionDocSyncStateSnapshot>(() => ({
+    sessionId,
+    runtime,
+    enabled,
+    ...readSessionDocSyncStateFields(peekedStore),
+  }));
 
   useEffect(() => {
     let cancelled = false;
@@ -592,10 +645,17 @@ export function useSessionDocSyncState(
     let releaseSync: (() => void) | null = null;
     let unsubscribeStore: (() => void) | null = null;
     let unsubscribeSyncState: (() => void) | null = null;
-    setReady(false);
-    setSyncState('idle');
-    setHasLocalHistory(false);
-    setForkBlockedByAgentSwitch(false);
+
+    const openStore = enabled ? (runtime?.peekSessionStore?.(sessionId) ?? null) : null;
+    const initialSnapshot: SessionDocSyncStateSnapshot = {
+      sessionId,
+      runtime,
+      enabled,
+      ...readSessionDocSyncStateFields(openStore),
+    };
+    setSnapshot((prev) =>
+      sameSessionDocSyncStateSnapshot(prev, initialSnapshot) ? prev : initialSnapshot
+    );
 
     if (!enabled || !runtime) {
       return () => {};
@@ -611,32 +671,35 @@ export function useSessionDocSyncState(
           return;
         }
 
-        const readHasLocalHistory = () => store.history.turnCount > 0;
-        const readForkBlockedByAgentSwitch = () =>
-          isLatestAssistantForkBlockedByAgentSwitch(store.history);
-        setHasLocalHistory(readHasLocalHistory());
-        setForkBlockedByAgentSwitch(readForkBlockedByAgentSwitch());
-        setSyncState(store.getSyncState());
-        setReady(true);
+        const commitFromStore = () => {
+          const next: SessionDocSyncStateSnapshot = {
+            sessionId,
+            runtime,
+            enabled,
+            ...readSessionDocSyncStateFields(store),
+          };
+          setSnapshot((prev) => (sameSessionDocSyncStateSnapshot(prev, next) ? prev : next));
+        };
+        commitFromStore();
         releaseSync = store.acquireSync();
         unsubscribeStore = subscribeOnFrame(
           (listener) => store.history.subscribe(listener),
           () => {
             if (!cancelled) {
-              const nextHasLocalHistory = readHasLocalHistory();
-              setHasLocalHistory((prev) =>
-                prev === nextHasLocalHistory ? prev : nextHasLocalHistory
-              );
-              const nextForkBlocked = readForkBlockedByAgentSwitch();
-              setForkBlockedByAgentSwitch((prev) =>
-                prev === nextForkBlocked ? prev : nextForkBlocked
-              );
+              commitFromStore();
             }
           }
         );
         unsubscribeSyncState = store.subscribeSyncState((nextState) => {
           if (!cancelled) {
-            setSyncState((prev) => (prev === nextState ? prev : nextState));
+            setSnapshot((prev) =>
+              prev.sessionId === sessionId &&
+              prev.runtime === runtime &&
+              prev.enabled === enabled &&
+              prev.syncState === nextState
+                ? prev
+                : { ...prev, sessionId, runtime, enabled, syncState: nextState }
+            );
           }
         });
       } catch (error) {
@@ -661,11 +724,16 @@ export function useSessionDocSyncState(
     };
   }, [enabled, runtime, sessionId]);
 
+  const effective =
+    snapshot.sessionId === sessionId && snapshot.runtime === runtime && snapshot.enabled === enabled
+      ? snapshot
+      : readSessionDocSyncStateFields(peekedStore);
+
   return {
-    ready,
-    syncState,
-    synced: browserOnline && syncState === 'synced',
-    hasLocalHistory,
-    forkBlockedByAgentSwitch,
+    ready: effective.ready,
+    syncState: effective.syncState,
+    synced: browserOnline && effective.syncState === 'synced',
+    hasLocalHistory: effective.hasLocalHistory,
+    forkBlockedByAgentSwitch: effective.forkBlockedByAgentSwitch,
   };
 }

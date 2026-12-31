@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import type { AgentConfigId, MachineId } from '@lody/shared';
 import { SorbetRemoteControlOperationSchema } from '@lody/shared/local-machine-rpc';
 import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
-import { getSorbetDataDirectory, readSorbetStore } from '@/lib/sorbet-store-mirror';
+import { readSorbetStore } from '@/lib/sorbet-store-mirror';
 
 export const SORBET_STORE_MIRROR_METHOD = 'store-mirror';
 
@@ -24,7 +24,7 @@ export async function runSorbetControlCommand(raw: {
   params?: Record<string, unknown>;
 }): Promise<unknown> {
   if (raw.method === SORBET_STORE_MIRROR_METHOD) {
-    return await readSorbetStore(getSorbetDataDirectory());
+    return await readSorbetStore();
   }
   const machineWide =
     /^sorbet\/(?:host-settings|plugins)-/u.test(raw.method) ||
