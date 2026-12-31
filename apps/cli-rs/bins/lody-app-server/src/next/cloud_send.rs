@@ -3,6 +3,7 @@
 
 use super::{Directory, Error, Observation, Scope, Window, reader_error, wire};
 use async_trait::async_trait;
+use lody_app_service::ticket::InputTicket;
 use lody_client::desktop_workspace::NextCloudHistory;
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -73,16 +74,10 @@ impl Sender for NextCloudHistory {
     }
 }
 
-#[derive(Default)]
-struct Grant {
-    input: Option<String>,
-    turn: Option<String>,
-}
-
 /// One connection, one history generation. An input ID is no longer a send
 /// capability once consumed, even if the caller never gets the reply.
 #[derive(Default)]
-pub(super) struct Ticket(Mutex<Grant>);
+pub(super) struct Ticket(Mutex<InputTicket>);
 
 impl Ticket {
     async fn execute(&self, sender: &dyn Sender, action: Action) -> Result<Value, Error> {
@@ -110,31 +105,17 @@ impl Ticket {
         match action {
             Action::State => {
                 let (can_send, turn) = sender.availability().await?;
-                let mut grant = self.0.lock();
-                if can_send {
-                    grant
-                        .input
-                        .get_or_insert_with(|| Uuid::new_v4().to_string());
-                } else {
-                    grant.input = None;
-                }
-                grant.turn = turn;
+                let offer = self
+                    .0
+                    .lock()
+                    .offer(can_send, turn, true, || Uuid::new_v4().to_string());
                 wire(json!({
-                    "targetId": target_id, "inputId": grant.input,
-                    "canSend": can_send, "activeTurnId": grant.turn, "canStop": grant.turn.is_some(),
+                    "targetId": target_id, "inputId": offer.input_id,
+                    "canSend": can_send, "activeTurnId": offer.active_turn_id, "canStop": offer.active_turn_id.is_some(),
                 }))
             }
-            Action::Submit { id, text, .. } => {
-                if text.len() > 8192 || text.trim().is_empty() {
-                    return Err(Error::InvalidRequest);
-                }
-                {
-                    let mut grant = self.0.lock();
-                    if grant.input.as_deref() != Some(id.as_str()) {
-                        return Err(Error::Stale);
-                    }
-                    grant.input = None;
-                }
+            Action::Submit { target, id, text } => {
+                self.0.lock().take_submit(&target, &id, &text)?;
                 receipt(&id, sender.submit(&id, &text).await)
             }
             Action::Receipt { id, .. } => {
@@ -144,13 +125,7 @@ impl Ticket {
                 receipt(&id, sender.receipt(&id).await)
             }
             Action::Stop { expected, .. } => {
-                {
-                    let mut grant = self.0.lock();
-                    if grant.turn.as_deref() != Some(expected.as_str()) {
-                        return Err(Error::Stale);
-                    }
-                    grant.turn = None;
-                }
+                self.0.lock().take_stop_for_turn(&expected)?;
                 let state = match sender.stop(&expected).await {
                     Ok(true) => "acknowledged",
                     Ok(false) | Err(Error::Unconfirmed) => "unknown",

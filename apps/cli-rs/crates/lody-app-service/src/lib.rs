@@ -22,6 +22,7 @@ pub mod delivery;
 mod history;
 pub mod plugin;
 pub mod plugin_tools;
+pub mod ticket;
 
 pub use history::{IndexedMessage, LocalRead, LocalWindow, read};
 

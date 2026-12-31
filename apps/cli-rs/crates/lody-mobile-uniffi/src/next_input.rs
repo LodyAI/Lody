@@ -4,7 +4,8 @@
 
 use super::{Error, HistoryState, MobileNextSession, NextCloudHistory, port, validate_session_id};
 use crate::MobileLodyClient;
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use lody_app_service::ticket::InputTicket;
+use std::{sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -69,11 +70,9 @@ impl<S> Reply<S> {
 pub(super) struct Input {
     delivered: Option<u32>,
     pending: Option<oneshot::Sender<()>>,
-    submit: Option<String>,
-    stop: Option<(String, String)>,
     // Retain only IDs and the native target fingerprint. A new observation of
     // this same session may prove a write after its own seal woke the reader.
-    attempts: VecDeque<(String, String)>,
+    ticket: InputTicket,
 }
 
 impl Input {
@@ -82,8 +81,7 @@ impl Input {
         // Releasing the history can leave its scene alive. Drop pending work
         // even when a remote preflight still holds a reference to the reader.
         self.pending = None;
-        self.submit = None;
-        self.stop = None;
+        self.ticket.retire();
     }
 
     pub(super) fn present(&mut self, revision: u32) {
@@ -92,18 +90,12 @@ impl Input {
     }
 
     fn offer(&mut self, can_send: bool, active: Option<String>) -> MobileNextInputState {
-        if can_send && active.is_none() {
-            self.submit
-                .get_or_insert_with(|| Uuid::new_v4().to_string());
-        } else {
-            self.submit = None;
-        }
-        if self.stop.as_ref().map(|(_, turn)| turn) != active.as_ref() {
-            self.stop = active.map(|turn| (Uuid::new_v4().to_string(), turn));
-        }
+        let offer = self
+            .ticket
+            .offer(can_send, active, false, || Uuid::new_v4().to_string());
         MobileNextInputState {
-            input_id: self.submit.clone(),
-            stop_id: self.stop.as_ref().map(|(id, _)| id.clone()),
+            input_id: offer.input_id,
+            stop_id: offer.stop_id,
         }
     }
 
@@ -111,34 +103,17 @@ impl Input {
         match action {
             Request::State => Ok(Operation::State),
             Request::Submit { id, text } => {
-                if text.len() > 8192 || text.trim().is_empty() {
-                    return Err(Error::InvalidRequest);
-                }
-                if self.submit.as_ref() != Some(&id) {
-                    return Err(Error::Stale);
-                }
-                self.submit = None;
-                if self.attempts.len() >= 32 {
-                    self.attempts.pop_front();
-                }
-                self.attempts.push_back((target.to_owned(), id.clone()));
+                self.ticket.take_submit(target, &id, &text)?;
                 Ok(Operation::Submit { id, text })
             }
             Request::Receipt { id } => {
-                if !self
-                    .attempts
-                    .iter()
-                    .any(|(key, prior)| key == target && prior == &id)
-                {
+                if !self.ticket.has_attempt(target, &id) {
                     return Err(Error::Stale);
                 }
                 Ok(Operation::Receipt { id })
             }
             Request::Stop { id } => {
-                if self.stop.as_ref().map(|(key, _)| key) != Some(&id) {
-                    return Err(Error::Stale);
-                }
-                let (_, expected) = self.stop.take().ok_or(Error::Stale)?;
+                let expected = self.ticket.take_stop_by_id(&id)?;
                 Ok(Operation::Stop { expected })
             }
         }
