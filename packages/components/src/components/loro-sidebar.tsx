@@ -414,6 +414,7 @@ const shellStyles = stylex.create({
   /** The navigation rows' column. */
   navColumn: { display: 'flex', flexDirection: 'column', gap: '1px' },
   navColumnDesktop: { paddingInline: themeSpace[1.5] },
+  navColumnAboveFilter: { marginBottom: themeSpace[1.5] },
   navColumnMobile: {
     marginTop: themeSpace[2],
     paddingInlineStart: 'calc(12px + var(--safe-area-left))',
@@ -2760,7 +2761,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                 // when both are selected-adjacent or hover-highlighted.
                 stylex.props(
                   shellStyles.navColumn,
-                  isMobile ? shellStyles.navColumnMobile : shellStyles.navColumnDesktop
+                  isMobile ? shellStyles.navColumnMobile : shellStyles.navColumnDesktop,
+                  !isMobile && Boolean(desktopFilterBar) && shellStyles.navColumnAboveFilter
                 ).className
               )}
             >
