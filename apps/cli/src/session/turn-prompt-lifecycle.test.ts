@@ -10,6 +10,7 @@
 
 import { asAgentWireSessionId } from '@lody/shared/agent-domain';
 import {
+  AgentPromptDisconnectedBeforeSendError,
   AgentPromptRejectedBeforeInsertError,
   AgentPromptTransportAmbiguousError,
 } from '@/agent/runtime/session-runtime';
@@ -83,6 +84,25 @@ describe('turn-prompt-lifecycle (L5 Effect v4)', () => {
         submissionOutcome: { status: 'inserted', messageId: 'msg-1' },
       })
     ).toBe('settled');
+
+    const preSendDisconnect = new AgentPromptDisconnectedBeforeSendError({
+      sessionId: String(wireSessionId),
+      message: 'ACP connection closed: transport disconnected before prompt submission',
+    });
+    expect(classifyTurnSubmissionFailure(preSendDisconnect)).toEqual({
+      disconnectedTransport: true,
+      provablyNotInserted: true,
+      isAuthRequired: false,
+      isAmbiguousTransport: false,
+    });
+    expect(
+      resolveOperationBatchDeliveryStatus({
+        promptStarted: true,
+        promptFailed: true,
+        outcome: 'unhandled-error-recorded',
+        provablyNotInserted: true,
+      })
+    ).toBe('not_submitted');
   });
 
   it('drains cancelled prompts deterministically with TestClock: settles in time, escalates on timeout, and retains termination failure', async () => {

@@ -106,14 +106,37 @@ export class AgentPromptTransportAmbiguousError extends Data.TaggedError(
   readonly cause?: unknown;
 }> {}
 
+/** Tagged error raised when the local ACP transport was already disconnected before sending `session/prompt`. */
+export class AgentPromptDisconnectedBeforeSendError extends Data.TaggedError(
+  'AgentPromptDisconnectedBeforeSendError'
+)<{
+  readonly sessionId: string;
+  readonly message: string;
+}> {}
+
 /** Closed typed failure union for `AgentSessionRuntime.submitForegroundTurn`. */
 export type ForegroundTurnError =
   | AgentRuntimeClosedError
   | AgentTurnAlreadyActiveError
   | AgentPromptRejectedBeforeInsertError
   | AgentPromptTransportAmbiguousError
+  | AgentPromptDisconnectedBeforeSendError
   | AgentTurnAbortedError
   | AgentWireOperationError;
+
+/** True when `error` (or any link in its `.cause` chain) failed before writing `session/prompt` to the wire. */
+export const isDisconnectedBeforeSendError = (error: unknown): boolean => {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (typeof current === 'object' && current !== null && !seen.has(current)) {
+    if (current instanceof AgentPromptDisconnectedBeforeSendError) {
+      return true;
+    }
+    seen.add(current);
+    current = 'cause' in current ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return false;
+};
 
 /** Extract a provable `SubmissionOutcome` failure verdict directly from a thrown turn error. */
 export const getSubmissionOutcomeFromError = (

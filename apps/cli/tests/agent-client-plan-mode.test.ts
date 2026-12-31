@@ -1777,6 +1777,28 @@ describe('builtin Antigravity end-turn token accounting', () => {
     expect(await client.prompt('acp-test' as ACPSessionId, [])).toBe(value);
     expect(rows).toEqual([]);
   });
+
+  it('rejects with a recognizable transport-disconnect error instead of returning undefined when prompt runs after unexpected process exit or closed V1 connection', async () => {
+    const { client: disconnectedClient } = createTestClient({ agentType: 'codex' });
+    attachV1TestTransport(disconnectedClient, {});
+    disconnectedClient.handleUnexpectedProcessExit(1, null);
+
+    await expect(
+      disconnectedClient.prompt('acp-test' as ACPSessionId, [{ type: 'text', text: 'hello' }])
+    ).rejects.toThrow(/ACP connection closed/i);
+
+    const { client: closedV1Client } = createTestClient({ agentType: 'codex' });
+    attachV1TestTransport(closedV1Client, {
+      prompt: () => undefined,
+    });
+
+    await expect(
+      closedV1Client.prompt('acp-test' as ACPSessionId, [{ type: 'text', text: 'hello' }])
+    ).rejects.toThrow(/ACP connection closed/i);
+
+    await disconnectedClient.shutdownRuntime();
+    await closedV1Client.shutdownRuntime();
+  });
 });
 
 describe('Antigravity context capacity in usage records', () => {

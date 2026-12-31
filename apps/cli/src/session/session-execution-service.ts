@@ -36,6 +36,7 @@ import { resolveProjectFileRoots } from './worktree/project-member-access';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import { queryLocalAcpRateLimits, AcpQuotaCleanupError } from '@/agent/acp-runner';
 import type { SubmissionOutcome } from '@lody/shared/agent-domain';
+import { isDisconnectedBeforeSendError } from '@/agent/runtime/session-runtime';
 import {
   awaitPromptHandoffTailEffect,
   classifyTurnSubmissionFailure,
@@ -167,6 +168,7 @@ import {
   usesManagedBuiltinRuntime,
   hasRecentResumeNotice,
   isAgentIdentityDifferent,
+  isAgentSwitchedEntry,
   isReplayEntryExcluded,
   isSessionCollaborationStopped,
   type IssuePRMention,
@@ -562,6 +564,7 @@ type TurnRuntimeState = {
   rawPromptCompletion?: Promise<void>;
   /** Authoritative L3 submission verdict (`inserted` | `rejected_before_insert` | `transport_ambiguous`). */
   submissionOutcome?: SubmissionOutcome;
+  provablyNotInserted?: boolean;
   disconnectedTransport?: boolean;
   inboxOwner?: InboxExecutionHandle;
   /** Withdraw rather than release the unsubmitted Inbox execution at turn end. */
@@ -6732,6 +6735,7 @@ export class SessionExecutionService {
                             }
                             runtime.promptStarted = true;
                             runtime.submissionOutcome = undefined;
+                            runtime.provablyNotInserted = undefined;
                             const raw = agentClient.prompt(acpSessionId, promptBlocks, {
                               signal,
                               ...(runtime.goalControl ? { goalControl: runtime.goalControl } : {}),
@@ -6739,6 +6743,12 @@ export class SessionExecutionService {
                                 ? {
                                     onSubmissionOutcome: (outcome) => {
                                       runtime.submissionOutcome = outcome;
+                                      if (outcome.status === 'inserted' && runtime.userTurnId) {
+                                        self.recordConfirmedInsertedUserTurn(
+                                          sessionId,
+                                          runtime.userTurnId
+                                        );
+                                      }
                                     },
                                   }
                                 : {}),
@@ -6757,6 +6767,7 @@ export class SessionExecutionService {
                                 if (classified.outcome && !runtime.submissionOutcome) {
                                   runtime.submissionOutcome = classified.outcome;
                                 }
+                                runtime.provablyNotInserted = classified.provablyNotInserted;
                                 runtime.disconnectedTransport = classified.disconnectedTransport;
                               }
                             );
@@ -7059,6 +7070,7 @@ export class SessionExecutionService {
     if (submissionClassification.outcome && !runtime.submissionOutcome) {
       runtime.submissionOutcome = submissionClassification.outcome;
     }
+    runtime.provablyNotInserted = submissionClassification.provablyNotInserted;
     runtime.capacityFailure = classifyCapacityFailure(error);
     runtime.notificationOutcome = submissionClassification.isAuthRequired
       ? { kind: 'failed', code: 'acp_auth_required' }
@@ -7066,7 +7078,11 @@ export class SessionExecutionService {
         ? { kind: 'unknown', code: 'agent_disconnected' }
         : {
             kind: 'failed',
-            code: parsedError ? mapACPErrorToFailureReason(parsedError) : errorContext.code,
+            code: parsedError
+              ? mapACPErrorToFailureReason(parsedError)
+              : submissionClassification.disconnectedTransport
+                ? 'agent_disconnected'
+                : errorContext.code,
           };
     await this.handleVisibleTurnUnhandledError({
       sessionId,
@@ -7229,6 +7245,7 @@ export class SessionExecutionService {
                   promptFailed: runtime.promptFailed,
                   outcome,
                   submissionOutcome: runtime.submissionOutcome,
+                  provablyNotInserted: runtime.provablyNotInserted,
                 }),
               });
             })
@@ -8012,6 +8029,163 @@ export class SessionExecutionService {
   private async getSessionHistoryQuery(sessionDoc: SessionDocument) {
     const backend = await this.getSessionBackend(sessionDoc, sessionDoc.sessionId);
     return await backend.readHistoryQuery();
+  }
+
+  private readonly confirmedInsertedUserTurns = new Map<SessionId, Set<string>>();
+
+  private recordConfirmedInsertedUserTurn(sessionId: SessionId, userTurnId: string): void {
+    let set = this.confirmedInsertedUserTurns.get(sessionId);
+    if (!set) {
+      if (this.confirmedInsertedUserTurns.size >= 256) {
+        const oldestSession = this.confirmedInsertedUserTurns.keys().next().value;
+        if (oldestSession !== undefined) {
+          this.confirmedInsertedUserTurns.delete(oldestSession);
+        }
+      }
+      set = new Set<string>();
+      this.confirmedInsertedUserTurns.set(sessionId, set);
+    }
+    if (set.size >= 64 && !set.has(userTurnId)) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    set.add(userTurnId);
+  }
+
+  private clearConfirmedInsertedUserTurns(sessionId: SessionId): void {
+    this.confirmedInsertedUserTurns.delete(sessionId);
+  }
+
+  /**
+   * Reconstruct context missed by an existing/resumed ACP session (`acpSessionId`
+   * already persisted or mounted) when prior durable user turns failed before
+   * reaching that ACP session:
+   * - If ZERO prior turns in the current agent lineage ever reached the ACP
+   *   session, return the full history replay (the ACP session is empty).
+   * - If at least one prior turn reached the ACP session, return a delta replay
+   *   covering only trailing `failed` user turns after the last delivered turn,
+   *   avoiding duplicate replay of already-delivered turns.
+   */
+  private async buildUndeliveredHistoryReplay(args: {
+    sessionId: SessionId;
+    sessionDoc: SessionDocument;
+    excludeTurnId?: string;
+    meta?: SessionMeta;
+  }): Promise<ReplayPromptResult | null> {
+    const { sessionId, sessionDoc, excludeTurnId, meta } = args;
+    if (!excludeTurnId) return null;
+    const mayHaveUndelivered =
+      Boolean(meta?.lastFailedUserMsgId) ||
+      (!meta?.lastHandledUserMsgId &&
+        [meta?.processingUserMsgId, meta?.latestUserMsgId].some(
+          (id) => !!id && id !== excludeTurnId
+        ));
+    if (!mayHaveUndelivered) return null;
+
+    try {
+      const confirmedInserted = this.confirmedInsertedUserTurns.get(sessionId);
+      const backend = await this.getSessionBackend(sessionDoc, sessionId);
+      type PendingTurnCandidate = {
+        user: SessionHistoryInput;
+        failed: boolean;
+      };
+      const folded = await backend.foldHistory(
+        () => ({
+          reachedExclude: false,
+          sawDeliveredTurn: false,
+          priorUserTurnCount: 0,
+          trailingUndelivered: [] as PendingTurnCandidate[],
+        }),
+        (state, entry) => {
+          if (state.reachedExclude) return;
+          if (isReplayEntryExcluded(entry, excludeTurnId)) {
+            state.reachedExclude = true;
+            return;
+          }
+          if (isAgentSwitchedEntry(entry)) {
+            state.sawDeliveredTurn = false;
+            state.priorUserTurnCount = 0;
+            state.trailingUndelivered.length = 0;
+            return;
+          }
+          if (entry.role === 'user') {
+            state.priorUserTurnCount += 1;
+            const delivered =
+              entry.status === 'handled' || confirmedInserted?.has(entry.id) === true;
+            if (delivered) {
+              state.sawDeliveredTurn = true;
+              state.trailingUndelivered.length = 0;
+            } else {
+              state.trailingUndelivered.push({
+                user: entry,
+                failed: entry.status === 'failed',
+              });
+            }
+            return;
+          }
+          if (entry.role === 'assistant') {
+            const hasAgentContent = (entry.items?.length ?? 0) > 0 || (entry.plan?.length ?? 0) > 0;
+            if (!hasAgentContent) return;
+            const targetUserId =
+              entry.userTurnId ??
+              (entry.id.startsWith('assistant:') ? entry.id.slice('assistant:'.length) : undefined);
+            const idx = targetUserId
+              ? state.trailingUndelivered.findIndex((t) => t.user.id === targetUserId)
+              : state.trailingUndelivered.length - 1;
+            state.sawDeliveredTurn = true;
+            if (idx >= 0) {
+              state.trailingUndelivered.splice(0, idx + 1);
+            } else {
+              state.trailingUndelivered.length = 0;
+            }
+            return;
+          }
+          if (entry.role === 'system' && Array.isArray(entry.items)) {
+            for (const item of entry.items) {
+              if (item?.type !== 'system_notice' || item.name !== 'chat_failed') continue;
+              const reason = (item.meta as { reason?: unknown } | undefined)?.reason;
+              const targetIdx = entry.userTurnId
+                ? state.trailingUndelivered.findIndex((t) => t.user.id === entry.userTurnId)
+                : state.trailingUndelivered.length - 1;
+              if (reason === 'agent_no_output') {
+                // `recordSilentTurnFailure` runs only when `prompt()` resolved normally.
+                state.sawDeliveredTurn = true;
+                if (targetIdx >= 0) {
+                  state.trailingUndelivered.splice(0, targetIdx + 1);
+                } else {
+                  state.trailingUndelivered.length = 0;
+                }
+              } else if (targetIdx >= 0) {
+                state.trailingUndelivered[targetIdx]!.failed = true;
+              }
+            }
+          }
+        }
+      );
+
+      if (folded.priorUserTurnCount === 0) {
+        return null;
+      }
+      if (!folded.sawDeliveredTurn) {
+        const fullReplay = await this.buildHistoryReplay(sessionDoc, excludeTurnId);
+        return fullReplay.stats.messagesIncluded > 0 ? fullReplay : null;
+      }
+      const missedUsers = folded.trailingUndelivered.filter((t) => t.failed).map((t) => t.user);
+      if (missedUsers.length === 0) {
+        return null;
+      }
+      const deltaBuilder = createReplayPromptBuilder({ excludeTurnId });
+      for (const userEntry of missedUsers) {
+        deltaBuilder.add(userEntry);
+      }
+      const deltaReplay = deltaBuilder.finish();
+      return deltaReplay.stats.messagesIncluded > 0 ? deltaReplay : null;
+    } catch (error) {
+      this.deps.logger.warn(
+        `[${sessionId}] Continuing without undelivered-turn history replay: ${formatErrorMessage(error)}`
+      );
+      return null;
+    }
   }
 
   private async buildHistoryReplay(
@@ -8945,14 +9119,43 @@ export class SessionExecutionService {
             usedHistoryReplay = false;
           }
         } else if (restorePlan.kind === 'resume') {
+          const resumedSameSession = actual === restorePlan.acpSessionId;
           self.deps.logger.debug(
-            `[${sessionId}] Session restore result (requestedAcpSessionId=${restorePlan.acpSessionId} actualAcpSessionId=${actual ?? 'null'} resumed=${actual === restorePlan.acpSessionId ? 'yes' : 'no'})`
+            `[${sessionId}] Session restore result (requestedAcpSessionId=${restorePlan.acpSessionId} actualAcpSessionId=${actual ?? 'null'} resumed=${resumedSameSession ? 'yes' : 'no'})`
           );
+          if (!resumedSameSession) {
+            self.clearConfirmedInsertedUserTurns(sessionId);
+            replayPromptResult = yield* self.tryPromise(() =>
+              self.buildHistoryReplay(sessionDoc, message.userTurnId)
+            );
+            if (replayPromptResult.stats.messagesIncluded > 0) {
+              usedHistoryReplay = true;
+            } else {
+              replayPromptResult = null;
+            }
+          } else {
+            const missedReplay = yield* self.tryPromise(() =>
+              self.buildUndeliveredHistoryReplay({
+                sessionId,
+                sessionDoc,
+                excludeTurnId: message.userTurnId,
+                meta: meta ?? undefined,
+              })
+            );
+            if (missedReplay) {
+              replayPromptResult = missedReplay;
+              usedHistoryReplay = true;
+              self.deps.logger.debug(
+                `[${sessionId}] Built replay prompt for undelivered turns on resumed ACP session (chars=${missedReplay.stats.usedChars} messages=${missedReplay.stats.messagesIncluded})`
+              );
+            }
+          }
         } else if (restorePlan.kind === 'materialize-fork') {
           self.deps.logger.debug(
             `[${sessionId}] Deferred ACP fork materialized (sourceAcpSessionId=${restorePlan.pendingAcpFork.sourceAcpSessionId} forkSessionTurnId=${restorePlan.pendingAcpFork.forkSessionTurnId} actualAcpSessionId=${actual ?? 'null'})`
           );
         } else {
+          self.clearConfirmedInsertedUserTurns(sessionId);
           self.deps.logger.debug(
             `[${sessionId}] Session restore result (requestedAcpSessionId=none actualAcpSessionId=${actual ?? 'null'})`
           );
@@ -9319,7 +9522,9 @@ export class SessionExecutionService {
           Effect.catch((error) =>
             Effect.gen(function* () {
               const hasPromptEvents =
-                (self.deps.hasPromptEventsForTurn?.(sessionId, runtime.turnId) ?? true) ||
+                (isDisconnectedBeforeSendError(error)
+                  ? Boolean(self.deps.hasPromptEventsForTurn?.(sessionId, runtime.turnId))
+                  : (self.deps.hasPromptEventsForTurn?.(sessionId, runtime.turnId) ?? true)) ||
                 runtime.submissionOutcome?.status === 'inserted';
               const failureClassification = classifyTurnSubmissionFailure(
                 error,
@@ -9859,6 +10064,23 @@ export class SessionExecutionService {
             readySession = yield* restoreMissingSession(ctx, initialRetirePlan);
           } else {
             ctx.bindSession(readySession);
+            if (!isActiveHandoverPlan(handoverPlan) && !usedHistoryReplay) {
+              const missedReplay = yield* self.tryPromise(() =>
+                self.buildUndeliveredHistoryReplay({
+                  sessionId,
+                  sessionDoc,
+                  excludeTurnId: message.userTurnId,
+                  meta: botAccessMeta,
+                })
+              );
+              if (missedReplay) {
+                replayPromptResult = missedReplay;
+                usedHistoryReplay = true;
+                self.deps.logger.debug(
+                  `[${sessionId}] Built replay prompt for undelivered turns on mounted ACP session (chars=${missedReplay.stats.usedChars} messages=${missedReplay.stats.messagesIncluded})`
+                );
+              }
+            }
           }
 
           yield* ctx.abortIfCancelled();
@@ -10504,6 +10726,94 @@ export class SessionExecutionService {
           }
           yield* abortIfCancelled();
 
+          let staleAcpStartRecoveryAttempted = false;
+          const promptStartWithStaleACPRecovery = (
+            initialBlocks: ContentBlock[]
+          ): Effect.Effect<void, unknown, Scope.Scope> =>
+            prompt(initialBlocks).pipe(
+              Effect.catch((error) =>
+                Effect.gen(function* () {
+                  const hasPromptEvents =
+                    (isDisconnectedBeforeSendError(error)
+                      ? Boolean(self.deps.hasPromptEventsForTurn?.(sessionId, runtime.turnId))
+                      : (self.deps.hasPromptEventsForTurn?.(sessionId, runtime.turnId) ?? true)) ||
+                    runtime.submissionOutcome?.status === 'inserted';
+                  const failureClassification = classifyTurnSubmissionFailure(
+                    error,
+                    runtime.submissionOutcome
+                  );
+                  if (
+                    validation === 'retired' ||
+                    self.deps.encryptedWorkspace ||
+                    Boolean(self.deps.encryptedExecution) ||
+                    dispatchOptions?.dispatchSource === 'inbox' ||
+                    Boolean(dispatchOptions?.inboxBatch) ||
+                    Boolean(runtime.inboxOwner?.batch) ||
+                    runtime.turnId !== turnId ||
+                    !shouldRecoverStaleACPConnectionPrompt({
+                      error,
+                      alreadyAttempted: staleAcpStartRecoveryAttempted,
+                      hasPromptOutput: hasPromptEvents,
+                      isHandoverTurn: isActiveHandoverPlan(handoverPlan),
+                      submissionOutcome: failureClassification.outcome,
+                    })
+                  ) {
+                    return yield* Effect.fail(error);
+                  }
+
+                  staleAcpStartRecoveryAttempted = true;
+                  self.deps.logger.warn(
+                    `[${sessionId}] ACP prompt failed during initial start because the connection was stale; recreating session before one retry`
+                  );
+                  yield* abortIfCancelled();
+                  runtime.disconnectedTransport = true;
+                  yield* self.tryPromise(() =>
+                    self.deps.sessionManager.retireSessionForReconfiguration(session)
+                  );
+                  runtime.disconnectedTransport = false;
+                  runtime.cancellationDrain = undefined;
+                  runtime.session = undefined;
+                  runtime.pendingSession = undefined;
+                  self.clearConfirmedInsertedUserTurns(sessionId);
+                  yield* abortIfCancelled();
+                  session = (yield* self.openSessionWithRecovery({
+                    sessionId,
+                    runtime,
+                    config: { ...sessionConfig, resume: true },
+                    createOptions: deferStartHandoverPersistence
+                      ? { deferAcpSessionIdPersistence: true }
+                      : undefined,
+                    retryTransientErrors: true,
+                    retryDegradedStartup: true,
+                    publishCapabilities: true,
+                    trackPendingSession,
+                    bindSession,
+                    abortIfCancelled,
+                  })).session;
+                  self.deps.setSessionActivePresencePhase(sessionId, 'thinking');
+                  yield* self.tryPromise(() =>
+                    sessionDoc.setStatus(SessionStatusFactory.running())
+                  );
+                  self.scheduleLiveActivitySummarySync(sessionConfig.requesterUserId, {
+                    sessionId,
+                    triggerReason: 'stale_acp_recovery',
+                    status: 'running',
+                  });
+                  yield* configurePrompt(session);
+                  yield* self.tryPromise(() =>
+                    self.deps.sessionManager.validateSessionCredentials(
+                      session,
+                      sessionConfig.requesterUserId
+                    )
+                  );
+                  runtime.promptFailed = false;
+                  runtime.provablyNotInserted = undefined;
+                  yield* abortIfCancelled();
+                  return yield* prompt(initialBlocks);
+                })
+              )
+            );
+
           yield* self.runHandoverPrompt({
             sessionId,
             sessionDoc,
@@ -10512,8 +10822,12 @@ export class SessionExecutionService {
             promptState: {
               hasPromptStarted: () => runtime.promptStarted === true,
               getSubmissionOutcome: () => runtime.submissionOutcome,
+              hasPriorPromptAttempt: () => staleAcpStartRecoveryAttempted,
             },
-            runPrompt: prompt(promptBlocks),
+            runPrompt:
+              validation === 'retired' || isActiveHandoverPlan(handoverPlan)
+                ? prompt(promptBlocks)
+                : promptStartWithStaleACPRecovery(promptBlocks),
           });
 
           const completedTurnId = runtime.turnId;

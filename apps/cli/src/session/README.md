@@ -70,6 +70,18 @@ arrives. A genuinely new turn skips that history read. The
 [context recovery decision](../../../../.agents/notes/implemented/bug-fix/2026-09-09-oauth-expiry-context-loss.md)
 explains why missing native state does not imply an empty conversation.
 
+When `meta.acpSessionId` already exists — because an ACP process exited or rejected
+submission during post-establishment prompt preparation, or a later turn failed
+before reaching an established ACP session — `continue` checks durable delivery
+evidence once whenever metadata indicates a prior failure or uncompleted start:
+an ACP session with zero delivered turns receives the full history replay, while an
+established ACP session receives a delta replay of only the trailing failed user
+turns after the last delivered turn. Ordinary `startSession` turns also share
+`continueSession`'s single pre-output stale-ACP recovery retry, and pre-send
+transport closures reject with `AgentPromptDisconnectedBeforeSendError` rather than
+resolving `undefined`
+([pre-submit disconnect and replay decision](../../../../.agents/notes/implemented/bug-fix/2026-12-31-pre-submit-disconnect-and-undelivered-turn-replay.md)).
+
 ## ACP command exit
 
 `terminal-manager.ts` records the direct process's `exit` status immediately.
@@ -1248,7 +1260,8 @@ In-place mid-session agent switching runs through the Effect v4 handover workflo
      notice lands, Fork and Edit & Resend treat that pending switch boundary as switching too.
   2. **Prompt fence & durable non-submission revert**: Marks `stage = 'prompt_submitted'` and
      flushes (both interruptible, 10-second bounded) before `runPrompt`, disabling stale-ACP
-     auto-retry on active handovers and `transport_ambiguous` outcomes. On pre-start failure or
+     auto-retry on active handovers and `transport_ambiguous` outcomes. On pre-start failure,
+     pre-send disconnected transport (`AgentPromptDisconnectedBeforeSendError`), or
      first-attempt `rejected_before_insert`, `onExit` runs three independent 2-second bounded
      best-effort steps (without skipping Loro durability after a forward flush failure/timeout):
      revert `stage = 'committed'`, append `acpSessionId` to `notSubmittedAcpSessionIds` on
