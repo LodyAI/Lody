@@ -49,6 +49,13 @@ and `ossSha` fields both contain the single public commit.
 `_nightly-version.json`, immutable build artifacts, installer checks, and the feed
 transaction journal retain the existing recovery behavior.
 
+Emergency mode intentionally skips validation and E2E. Every downstream build
+and publisher uses an explicit cancellation check and requires its mandatory
+direct dependencies to succeed: GitHub's implicit `success()` also considers
+skipped ancestors and would suppress publication after a successful reservation.
+The optional Rust daemon and desktop-before-iOS scheduling dependencies retain
+their existing non-gating failure behavior.
+
 `release-clients.yml` uses linked Release Please components on `release` (stable)
 and `main` (`next`). It publishes only when Release Please created a release.
 Both workflows validate with three parallel Ubuntu matrix lanes: `lint`,

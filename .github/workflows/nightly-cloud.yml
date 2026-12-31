@@ -204,7 +204,11 @@ jobs:
     needs:
       - candidate
       - prepare
-    if: needs.prepare.outputs.publish == 'true'
+    if: >-
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: cloud-nightly
     outputs:
@@ -298,7 +302,12 @@ jobs:
       - candidate
       - prepare
       - compile-desktop
-    if: needs.prepare.outputs.publish == 'true'
+    if: >-
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.compile-desktop.result == 'success' &&
+      needs.prepare.outputs.publish == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -818,7 +827,11 @@ jobs:
     needs:
       - candidate
       - prepare
-    if: needs.prepare.outputs.publish == 'true'
+    if: >-
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: cloud-nightly
     env:
@@ -973,7 +986,12 @@ jobs:
       - candidate
       - prepare
       - publish-daemon
-    if: needs.prepare.outputs.publish == 'true'
+    if: >-
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.publish-daemon.result == 'success' &&
+      needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: cloud-nightly
     permissions:
@@ -1018,6 +1036,14 @@ jobs:
       - build
       - build-macos
       - verify-daemon-installation
+    if: >-
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.build-macos.result == 'success' &&
+      needs.verify-daemon-installation.result == 'success' &&
+      needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: cloud-nightly
     steps:
@@ -1079,6 +1105,13 @@ jobs:
       - prepare
       - build-android
       - verify-daemon-installation
+    if: >-
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.build-android.result == 'success' &&
+      needs.verify-daemon-installation.result == 'success' &&
+      needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: cloud-nightly
     steps:
@@ -1117,7 +1150,12 @@ jobs:
       - candidate
       - prepare
       - verify-daemon-installation
-    if: needs.prepare.outputs.publish == 'true'
+    if: >-
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.verify-daemon-installation.result == 'success' &&
+      needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment: cloud-nightly
     permissions:
@@ -1230,7 +1268,11 @@ jobs:
     needs:
       - candidate
       - prepare
-    if: needs.prepare.outputs.publish == 'true'
+    if: >-
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.publish == 'true'
     uses: ./.github/workflows/publish-daemon-sea.yml
     with:
       source-sha: ${{ needs.candidate.outputs.private-sha }}
@@ -1249,7 +1291,12 @@ jobs:
       - candidate
       - prepare
       - publish-daemon
-    if: needs.prepare.outputs.publish == 'true'
+    if: >-
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.publish-daemon.result == 'success' &&
+      needs.prepare.outputs.publish == 'true'
     uses: ./.github/workflows/publish-daemon-rs.yml
     with:
       source-sha: ${{ needs.candidate.outputs.private-sha }}
@@ -1264,7 +1311,16 @@ jobs:
       - publish-ios
       - publish-cli
       - publish-daemon
-    if: needs.prepare.outputs.publish == 'true'
+    if: >-
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.publish.result == 'success' &&
+      needs.publish-android.result == 'success' &&
+      needs.publish-ios.result == 'success' &&
+      needs.publish-cli.result == 'success' &&
+      needs.publish-daemon.result == 'success' &&
+      needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
