@@ -1532,7 +1532,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
           title: 'Manage Bot Inbox cards',
           description:
             'Manage Needs-you inbox cards across the full lifecycle (actions: list, create, update, adjust, snooze, close). ' +
-            'Supports approval (single confirm button), decision (2 to 4 options with 1 recommended), freeform (0 to 3 quick-reply buttons), and fyi cards, typed pr/doc/change subjects, and automatic effort escalation. File a PR card only when the human must act; update an existing card rather than filing another. Use github_merge_pr for an in-card merge approval. Engagement fields are read-only; only human actions can mark a card as human-engaged.',
+            'Supports approval (single confirm button), decision (2 to 4 options with 1 recommended), freeform (0 to 3 quick-reply buttons), and fyi cards, typed pr/doc/change subjects, and automatic effort escalation. File a PR card only when the human must act; update an existing card rather than filing another. Engagement fields are read-only; only human actions can mark a card as human-engaged.',
           inputSchema: BotInboxManageInputSchema,
           exemptFromHelp: true,
         },
