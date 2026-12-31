@@ -14615,14 +14615,24 @@ export class MessageHandler {
         await waitingStatus;
         resolved = true;
         resolving = false;
+        const selectedOption =
+          (effectiveOutcome as { outcome?: string; optionId?: string }).outcome === 'selected'
+            ? request.options.find(
+                (candidate) =>
+                  candidate.optionId === (effectiveOutcome as { optionId?: string }).optionId
+              )
+            : undefined;
+        const permissionOutcome =
+          (effectiveOutcome as { outcome?: string }).outcome === 'cancelled'
+            ? 'cancelled'
+            : selectedOption?.kind?.startsWith('reject')
+              ? 'rejected'
+              : 'approved';
         void this.botDomainCards
           .settlePermissionInteraction({
             sessionId,
             interactionId: requestId,
-            outcome:
-              (effectiveOutcome as { outcome?: string }).outcome === 'cancelled'
-                ? 'cancelled'
-                : 'approved',
+            outcome: permissionOutcome,
           })
           .catch(() => {});
         cleanup();
@@ -14910,12 +14920,22 @@ export class MessageHandler {
         .getDocMeta(getSessionRoomId(sessionId))
         .then((record) => {
           const meta = record?.meta as SessionMeta | undefined;
-          const botId = meta?.bot?.botId;
+          const botId = meta?.bot?.botId ?? meta?.openedByBotId;
           if (!botId) return undefined;
+          const toolTitle =
+            typeof request.toolCall.title === 'string' && request.toolCall.title.trim()
+              ? request.toolCall.title.trim().slice(0, 60)
+              : undefined;
+          const toolKind =
+            typeof request.toolCall.kind === 'string' && request.toolCall.kind.trim()
+              ? request.toolCall.kind.trim()
+              : undefined;
           return this.botDomainCards.syncPermissionRequest({
             sessionId,
             botId,
             interactionId: requestId,
+            ...(toolTitle ? { title: toolTitle } : {}),
+            ...(toolKind ? { summary: `Tool: ${toolKind}` } : {}),
           });
         })
         .catch(() => {});

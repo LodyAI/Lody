@@ -453,14 +453,6 @@ export class BotInboxService {
       this.deps.logger.debug(`[bot-inbox] persist failed: ${formatErrorMessage(error)}`);
       return response(sessionId, { ok: false, error: formatErrorMessage(error) });
     }
-    if (
-      saved.kind === 'permission' ||
-      saved.kind === 'secret' ||
-      saved.kind === 'pr_gate' ||
-      saved.kind === 'question'
-    ) {
-      return response(sessionId, { ok: true, cardId: saved.id, card: saved });
-    }
     if (action.kind === 'resolve') {
       try {
         await this.maybeWakeForResolution(saved);

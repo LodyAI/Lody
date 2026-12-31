@@ -270,7 +270,7 @@ describe('BotInboxService', () => {
       optionId: 'allow',
     });
     expect(rejected.ok).toBe(false);
-    expect(rejected.error).toMatch(/domain inbox cards/);
+    expect(rejected.error).toMatch(/domain inbox cards/i);
   });
 
   it('rejects foreign owners and exposes the tool only to owner/background contexts', async () => {

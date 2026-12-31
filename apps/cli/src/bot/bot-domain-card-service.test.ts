@@ -1,0 +1,156 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { LoroRepo } from 'loro-repo';
+import {
+  getSessionRoomId,
+  type MachineId,
+  type SessionId,
+  type SessionMeta,
+  type WorkspaceId,
+} from '@lody/shared';
+import type { LoroDocumentManager } from '@/lib/loro/doc';
+import type { Logger } from '@/utils/logger';
+import { BotDomainCardService } from './bot-domain-card-service';
+import { BotInboxService } from './bot-inbox-service';
+
+const noop = () => {};
+const silentLogger: Logger = {
+  debug: noop,
+  trace: noop,
+  info: noop,
+  warn: noop,
+  error: noop,
+  success: noop,
+  setLevel: noop,
+  setDebug: noop,
+  child: () => silentLogger,
+  close: async () => {},
+};
+
+const workspaceId = 'ws-domain-1' as WorkspaceId;
+const machineId = 'machine-alice' as MachineId;
+const sessionId = 'sess-alice-bot' as SessionId;
+const botId = 'bot:primary:ws-domain-1:alice' as const;
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!();
+});
+
+async function createHarness(now: { value: number }) {
+  const repo = await LoroRepo.create({});
+  cleanups.push(async () => {
+    await repo.destroy();
+  });
+  const manager = {
+    repo,
+    isEncryptedWorkspace: () => false,
+  } as unknown as LoroDocumentManager;
+  const meta: SessionMeta = {
+    id: sessionId,
+    machineId,
+    userId: 'alice',
+    createdAt: '2026-12-20T00:00:00.000Z',
+    cliType: 'builtin',
+    agentType: 'sorbet',
+    bot: { version: 1, botId },
+  };
+  await repo.upsertDocMeta(getSessionRoomId(sessionId), meta as never);
+  const domain = new BotDomainCardService({
+    workspaceId,
+    machineId,
+    userId: 'alice',
+    manager,
+    logger: silentLogger,
+    now: () => now.value,
+  });
+  const inbox = new BotInboxService({
+    workspaceId,
+    machineId,
+    userId: 'alice',
+    manager,
+    logger: silentLogger,
+    now: () => now.value,
+  });
+  return { domain, inbox };
+}
+
+describe('BotDomainCardService', () => {
+  it('syncs permission cards idempotently and settles approved/rejected/cancelled accurately', async () => {
+    const now = { value: 1_000 };
+    const { domain, inbox } = await createHarness(now);
+
+    const first = await domain.syncPermissionRequest({
+      sessionId,
+      botId,
+      interactionId: 'perm-1',
+      title: 'Run pnpm test',
+      summary: 'Tool: execute',
+    });
+    expect(first?.title).toBe('Run pnpm test');
+    expect(first?.summary).toBe('Tool: execute');
+
+    now.value = 2_000;
+    const second = await domain.syncPermissionRequest({
+      sessionId,
+      botId,
+      interactionId: 'perm-1',
+      title: 'Run pnpm check',
+      summary: 'Tool: execute',
+    });
+    expect(second?.id).toBe(first?.id);
+    expect(second?.engagedAt).toBe(1_000);
+    expect(second?.title).toBe('Run pnpm check');
+
+    const generic = await inbox.handleAction(sessionId, { kind: 'resolve', cardId: first!.id });
+    expect(generic.ok).toBe(false);
+
+    const rejected = await domain.settlePermissionInteraction({
+      sessionId,
+      interactionId: 'perm-1',
+      outcome: 'rejected',
+    });
+    expect(rejected?.status).toBe('resolved');
+    expect(rejected?.resolution).toMatchObject({
+      settledBy: 'human',
+      outcome: 'failed',
+      status: 'rejected',
+    });
+  });
+
+  it('guards PR card settlement by expectedHeadSha and closes on conflict', async () => {
+    const now = { value: 1_000 };
+    const { domain, inbox } = await createHarness(now);
+    const prUrl = 'https://github.com/LodyAI/Lody/pull/42';
+
+    const card = await domain.syncPrCard({
+      sessionId,
+      botId,
+      prUrl,
+      title: 'Merge PR #42',
+      headSha: 'abc12345',
+      base: 'main',
+    });
+    expect(card?.kind).toBe('pr_gate');
+    expect(card?.subject?.headSha).toBe('abc12345');
+
+    const generic = await inbox.handleAction(sessionId, { kind: 'dismiss', cardId: card!.id });
+    expect(generic.ok).toBe(false);
+
+    await expect(
+      domain.settlePrCard({
+        sessionId,
+        prUrl,
+        outcome: 'merged',
+        expectedHeadSha: 'stale000',
+      })
+    ).rejects.toThrow(/head commit changed/i);
+
+    const conflict = await domain.settlePrCard({
+      sessionId,
+      prUrl,
+      outcome: 'conflict',
+    });
+    expect(conflict?.status).toBe('closed');
+    expect(conflict?.resolution?.status).toBe('conflict');
+  });
+});

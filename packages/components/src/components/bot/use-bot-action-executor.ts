@@ -399,6 +399,15 @@ export function useBotActionExecutor(options: {
             if (resolved.url) void openExternalUrl(resolved.url);
             return;
           }
+          const expectedHeadSha = readParamString(params, 'headSha');
+          if (expectedHeadSha && prDetails.headSha !== expectedHeadSha) {
+            throw new Error(
+              t(
+                'bot.actions.error.prHeadChanged',
+                'The pull request has new commits since this card was created. Review the latest head before merging.'
+              )
+            );
+          }
           const result = await withGitHubOperationTokenRetry(
             currentWorkspaceId,
             resolved.repoFullName,
