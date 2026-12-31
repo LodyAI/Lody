@@ -2571,6 +2571,7 @@ dependencies = [
  "lody-engine",
  "lody-entry",
  "lody-env",
+ "lody-mobile-projection",
  "lody-ports",
  "lody-runtime",
  "lody-sandbox",
@@ -2822,8 +2823,10 @@ dependencies = [
 name = "lody-mobile-projection"
 version = "0.1.0"
 dependencies = [
+ "lody-app-protocol",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
 ]
 
@@ -2839,6 +2842,7 @@ dependencies = [
  "jni 0.21.1",
  "jni 0.22.4",
  "lody-app-protocol",
+ "lody-app-service",
  "lody-backend",
  "lody-client",
  "lody-client-sdk",

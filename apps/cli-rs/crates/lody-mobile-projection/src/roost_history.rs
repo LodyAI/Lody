@@ -285,7 +285,7 @@ fn value_nesting_depth(value: &Value) -> usize {
     max_depth
 }
 
-fn entry_business_id(entry: &Value) -> Option<&str> {
+pub(crate) fn entry_business_id(entry: &Value) -> Option<&str> {
     entry
         .get("id")
         .or_else(|| entry.get("lodyTurnId"))

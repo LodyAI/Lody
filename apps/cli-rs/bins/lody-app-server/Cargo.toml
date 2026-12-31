@@ -16,7 +16,7 @@ harness = false
 
 [features]
 default = []
-desktop-next = ["dep:chrono", "dep:lody-app-service"]
+desktop-next = ["dep:chrono", "dep:lody-app-service", "dep:lody-mobile-projection"]
 connected = ["dep:lody-backend", "dep:lody", "dep:reqwest", "dep:url", "lody/connected"]
 embedded-js = ["lody-agent/embedded-js"]
 dev-custody = ["lody-core/dev-custody", "lody-backend?/dev-custody", "lody?/dev-custody"]
@@ -39,6 +39,7 @@ lody-core.workspace = true
 lody-engine.workspace = true
 lody-entry.workspace = true
 lody-env.workspace = true
+lody-mobile-projection = { workspace = true, optional = true }
 lody-ports.workspace = true
 lody-runtime.workspace = true
 lody-sandbox.workspace = true

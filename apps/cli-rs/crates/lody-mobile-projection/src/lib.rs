@@ -8,6 +8,20 @@
 
 pub mod catalog;
 mod js_text;
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::panic,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::unreachable,
+        clippy::indexing_slicing,
+        clippy::panic_in_result_fn,
+        clippy::exit,
+        clippy::mem_forget
+    )
+)]
+pub mod next_message;
 pub mod publication;
 pub mod roost_history;
 mod roost_history_blocks;

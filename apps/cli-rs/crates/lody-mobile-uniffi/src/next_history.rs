@@ -7,16 +7,18 @@
 use super::{MobileNextSession, port};
 use crate::{MobileNextError as Error, MobileNextPage};
 use lody_app_protocol::next::{
-    Consistency, Coverage, MESSAGE_BYTES, Message, Page, PageInfo, Position, Reply, Revision,
-    RowDetail, Snapshot, Sync as PageSync, TurnId, Window,
+    Capabilities, ClientRole, Consistency, Coverage, Error as ProtocolError, MESSAGE_BYTES,
+    Message, Page, PageInfo, PageRequest, Position, Projection, Query, Reply, Revision, RowDetail,
+    SessionId as ProtocolSessionId, Snapshot, Sync as PageSync, TurnId, Window, WorkspaceId,
 };
+use lody_app_service::{Access, Authority, IndexedMessage, LocalRead, LocalWindow};
 use lody_client::desktop_workspace::{
     NextCloudHistory, NextCloudReader, NextPrimary, NextRoostPage,
 };
 use lody_client_sdk::PendingRead;
+use lody_mobile_projection::next_message;
 use lody_ports::{MonotonicMs, SessionId};
-use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{cell::Cell, collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 #[path = "next_input.rs"]
@@ -26,12 +28,17 @@ pub use input::{MobileNextInputOutcome, MobileNextInputState, MobileNextInputTar
 const MAX_HISTORY_ROWS: u8 = 40;
 const MAX_SHOWN_SESSIONS: usize = 128;
 const MAX_CURSOR_BYTES: usize = 96;
-const MAX_BODY_BYTES: usize = 16 * 1024;
 const MAX_DELIVERY_MS: u64 = 5_000;
-const ROW_OVERHEAD_BYTES: usize = 128;
-const PAGE_BUDGET_BYTES: usize = MESSAGE_BYTES.saturating_sub(512) as usize;
 const HISTORY_TICKET_TAG: u64 = 1u64 << 63;
 const MAX_HISTORY_SCOPE: u32 = 1u32 << 31;
+const READ_ONLY_CAPS: Capabilities = Capabilities {
+    role: ClientRole::UiClient,
+    history: true,
+    submit: false,
+    input_receipt: false,
+    turn_stop: false,
+    view_delta: None,
+};
 
 /// One bounded, single-use history page bound to the originating scene,
 /// session, `history_id`, `epoch`, and Roost `source_revision`.
@@ -183,19 +190,24 @@ impl HistoryState {
     }
 }
 
-struct HistoryRead {
+struct HistoryPageRequest {
     id: u32,
     guard: PendingRead,
+    workspace_id: WorkspaceId,
     session_id: String,
     machine_id: String,
     shown_revision: u64,
     shown_visibility: [u8; 32],
-    reader: NextCloudReader,
-    active: Option<(u64, u64, Arc<NextCloudHistory>)>,
     reverse: bool,
     boundary: Option<String>,
     expected_cursor: Option<HistoryCursor>,
-    limit: usize,
+    window: Window,
+}
+
+struct HistoryRead {
+    page: HistoryPageRequest,
+    reader: NextCloudReader,
+    active: Option<(u64, u64, Arc<NextCloudHistory>)>,
     access: watch::Receiver<u64>,
 }
 
@@ -218,114 +230,54 @@ fn validate_session_id(raw: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn truncate_utf8(raw: &str, max_bytes: usize) -> (&str, bool) {
-    if raw.len() <= max_bytes {
-        return (raw, false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    (raw.get(..end).unwrap_or_default(), true)
+struct SingleShotAuthority {
+    scope: lody_app_protocol::next::ScopeId,
+    query: Query,
 }
 
-fn fnv1a_32(parts: &[&str]) -> u32 {
-    let mut hash: u32 = 0x811c_9dc5;
-    for part in parts {
-        for &b in part.as_bytes() {
-            hash ^= u32::from(b);
-            hash = hash.wrapping_mul(0x0100_0193);
+impl Authority for SingleShotAuthority {
+    fn check(&self, query: &Query) -> Access {
+        if query == &self.query {
+            Access::Allowed(self.scope)
+        } else {
+            Access::Denied
         }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(0x0100_0193);
     }
-    hash
 }
 
-fn extract_visible_text(entry: &Value) -> String {
-    let mut out = String::new();
-    if let Some(items) = entry.get("items").and_then(Value::as_array) {
-        for item in items {
-            if item.get("type").and_then(Value::as_str) != Some("text") {
-                continue;
-            }
-            if let Some(text) = item.get("text").and_then(Value::as_str)
-                && !text.is_empty()
-            {
-                if !out.is_empty() {
-                    out.push_str("\n\n");
-                }
-                out.push_str(text);
-                if out.len() >= MAX_BODY_BYTES {
-                    break;
-                }
-            }
-        }
-    } else if let Some(text) = entry.get("content").and_then(Value::as_str) {
-        out.push_str(text);
-    }
-    out
+struct SingleShotWindow {
+    revision: Revision,
+    info: PageInfo,
+    rows: Cell<Option<Vec<IndexedMessage>>>,
 }
 
-fn project_primary(
+impl LocalWindow for SingleShotWindow {
+    fn snapshot(&self, read: &LocalRead<'_>) -> Result<Page, ProtocolError> {
+        let rows = self.rows.take().ok_or(ProtocolError::Busy)?;
+        read.page(self.revision, self.info.clone(), rows.into_iter().map(Ok))
+    }
+}
+
+fn project_primary_messages(
     primary: NextPrimary,
-    remaining_bytes: usize,
-) -> Option<(String, Message, usize)> {
+    source_revision: u64,
+    reverse: bool,
+) -> (String, Vec<Message>) {
     let key = primary.key;
-    let max_body = remaining_bytes
-        .saturating_sub(ROW_OVERHEAD_BYTES)
-        .min(MAX_BODY_BYTES);
     let Some(entry) = primary.entry else {
-        if remaining_bytes < ROW_OVERHEAD_BYTES {
-            return None;
-        }
-        let ver = Revision(fnv1a_32(&[&key, "unavailable"]));
         let msg = Message {
             id: TurnId(key.clone()),
-            version: ver,
+            version: Revision(source_revision as u32),
             body: String::new(),
             detail: Some(RowDetail::Unavailable {}),
         };
-        return Some((key, msg, ROW_OVERHEAD_BYTES));
+        return (key, vec![msg]);
     };
-    if remaining_bytes < ROW_OVERHEAD_BYTES {
-        return None;
+    let mut projected = next_message::project(&entry);
+    if reverse {
+        projected.reverse();
     }
-    let id = entry
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && s.len() <= 256)
-        .unwrap_or(&key)
-        .to_owned();
-    let role = match entry.get("role").and_then(Value::as_str) {
-        Some("user") => "user",
-        Some("system") => "system",
-        _ => "assistant",
-    };
-    let turn_id = entry
-        .get("turnId")
-        .or_else(|| entry.get("userTurnId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && s.len() <= 256)
-        .map(ToOwned::to_owned);
-    let raw_text = extract_visible_text(&entry);
-    let (body_slice, truncated) = truncate_utf8(&raw_text, max_body);
-    let body = body_slice.to_owned();
-    let cost = ROW_OVERHEAD_BYTES
-        .saturating_add(id.len())
-        .saturating_add(body.len());
-    let ver = Revision(fnv1a_32(&[&id, role, &body]));
-    let msg = Message {
-        id: TurnId(id),
-        version: ver,
-        body,
-        detail: Some(RowDetail::Message {
-            role: role.to_owned(),
-            turn_id,
-            truncated,
-        }),
-    };
-    Some((key, msg, cost))
+    (key, projected)
 }
 
 fn format_cursor(dir: char, history_id: u64, epoch: u64, boundary: &str) -> String {
@@ -334,7 +286,7 @@ fn format_cursor(dir: char, history_id: u64, epoch: u64, boundary: &str) -> Stri
 
 fn project_history_page(
     scope: lody_app_protocol::next::ScopeId,
-    read: HistoryRead,
+    read: HistoryPageRequest,
     history_id: u64,
     epoch: u64,
     roost_page: NextRoostPage,
@@ -352,89 +304,137 @@ fn project_history_page(
         return Err(Error::Stale);
     }
 
-    let mut entries = roost_page.entries;
-    if read.reverse {
-        // `reverse == true` returns newest-to-oldest; emit oldest-to-newest so
-        // `items.first()` is oldest (`before`) and `items.last()` is newest (`after`).
-        entries.reverse();
-    }
+    let has_near = read.boundary.is_some();
+    let entry_count = roost_page.entries.len();
+    let mut rows: Vec<IndexedMessage> = Vec::with_capacity(entry_count);
+    let mut token_to_key: BTreeMap<String, String> = BTreeMap::new();
+    let mut insert_cursor = |dir: char, key: &str| {
+        let tok = format_cursor(dir, history_id, epoch, key);
+        token_to_key.insert(tok.clone(), key.to_owned());
+        tok
+    };
 
-    let mut remaining = PAGE_BUDGET_BYTES;
-    let mut emitted_keys: Vec<String> = Vec::with_capacity(entries.len());
-    let mut items: Vec<Message> = Vec::with_capacity(entries.len());
-    let mut budget_trimmed = false;
-
-    if read.reverse {
-        // Preserve the newest messages when trimming for byte budget.
-        for primary in entries.into_iter().rev() {
-            match project_primary(primary, remaining) {
-                Some((key, msg, cost)) => {
-                    remaining = remaining.saturating_sub(cost);
-                    emitted_keys.push(key);
-                    items.push(msg);
+    for (entry_idx, primary) in roost_page.entries.into_iter().enumerate() {
+        let (key, logical) = project_primary_messages(primary, source_revision, read.reverse);
+        let is_last_entry = entry_idx + 1 == entry_count;
+        let msg_count = logical.len();
+        for (msg_idx, message) in logical.into_iter().enumerate() {
+            let is_very_last = is_last_entry && msg_idx + 1 == msg_count;
+            let far_key = if is_very_last {
+                if roost_page.more {
+                    roost_page.continuation.as_deref().unwrap_or(&key)
+                } else {
+                    ""
                 }
-                None => {
-                    budget_trimmed = true;
-                    break;
-                }
-            }
-        }
-        emitted_keys.reverse();
-        items.reverse();
-    } else {
-        for primary in entries {
-            match project_primary(primary, remaining) {
-                Some((key, msg, cost)) => {
-                    remaining = remaining.saturating_sub(cost);
-                    emitted_keys.push(key);
-                    items.push(msg);
-                }
-                None => {
-                    budget_trimmed = true;
-                    break;
-                }
-            }
+            } else {
+                &key
+            };
+            let (before, after) = if read.reverse {
+                let before = (!far_key.is_empty()).then(|| insert_cursor('o', far_key));
+                let after = has_near.then(|| insert_cursor('n', &key));
+                (before, after)
+            } else {
+                let before = has_near.then(|| insert_cursor('o', &key));
+                let after = (!far_key.is_empty()).then(|| insert_cursor('n', far_key));
+                (before, after)
+            };
+            rows.push(IndexedMessage {
+                message,
+                before,
+                after,
+            });
         }
     }
 
-    let has_older = if read.reverse {
-        budget_trimmed || roost_page.more
-    } else {
-        read.boundary.is_some()
+    let mut initial_info = PageInfo {
+        before: None,
+        after: None,
+        consistency: Consistency::Snapshot,
+        coverage: if roost_page.partial {
+            Coverage::Partial
+        } else {
+            Coverage::Complete
+        },
+        sync: PageSync::Local,
     };
-    let has_newer = if read.reverse {
-        read.boundary.is_some()
-    } else {
-        budget_trimmed || roost_page.more
+    if rows.is_empty()
+        && roost_page.more
+        && let Some(cont) = roost_page.continuation.as_deref()
+    {
+        if read.reverse {
+            initial_info.before = Some(insert_cursor('o', cont));
+        } else {
+            initial_info.after = Some(insert_cursor('n', cont));
+        }
+    }
+
+    let query = Query::History {
+        workspace_id: read.workspace_id,
+        session_id: ProtocolSessionId(read.session_id.clone()),
+        projection: Projection::Messages,
+    };
+    let authority = SingleShotAuthority { scope, query: query.clone() };
+    let request = PageRequest {
+        query,
+        window: read.window,
+    };
+    let revision = Revision(read.id);
+    let total_rows = rows.len();
+    let limit = usize::from(request.window.rows);
+    let mut truncated_for_budget = false;
+
+    let mut page = loop {
+        // Mirror cloud_projection.rs: let lody_app_service::read enforce exact
+        // encoded_len wire budgeting; if even the nearest row exceeds the budget,
+        // halve its UTF-8 body preview while preserving its original version and edges.
+        let first_row = rows
+            .first()
+            .map(|r| (r.message.clone(), r.before.clone(), r.after.clone()));
+        let window = SingleShotWindow {
+            revision,
+            info: initial_info.clone(),
+            rows: Cell::new(Some(rows)),
+        };
+        match lody_app_service::read(&authority, &window, READ_ONLY_CAPS, read.id, &request) {
+            Ok(reply) => break reply.result.page,
+            Err(ProtocolError::BudgetTooSmall) => {}
+            Err(err) => return Err(err.into()),
+        }
+        let (mut msg, before, after) = first_row.ok_or(Error::BudgetTooSmall)?;
+        let Some(RowDetail::Message { truncated, .. }) = msg.detail.as_mut() else {
+            return Err(Error::BudgetTooSmall);
+        };
+        let mut end = msg.body.len() / 2;
+        while !msg.body.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        if end == 0 {
+            return Err(Error::BudgetTooSmall);
+        }
+        msg.body.truncate(end);
+        *truncated = true;
+        truncated_for_budget = true;
+        rows = vec![IndexedMessage {
+            message: msg,
+            before,
+            after,
+        }];
     };
 
-    let older_boundary = if has_older {
-        if read.reverse && !budget_trimmed {
-            roost_page
-                .continuation
-                .clone()
-                .or_else(|| emitted_keys.first().cloned())
-        } else {
-            emitted_keys.first().cloned()
-        }
-    } else {
-        None
-    };
-    let newer_boundary = if has_newer {
-        if !read.reverse && !budget_trimmed {
-            roost_page
-                .continuation
-                .clone()
-                .or_else(|| emitted_keys.last().cloned())
-        } else {
-            emitted_keys.last().cloned()
-        }
-    } else {
-        None
-    };
+    if truncated_for_budget || (page.items.len() < total_rows && page.items.len() < limit) {
+        page.info.coverage = Coverage::Partial;
+    }
 
-    let before = older_boundary.map(|b| (format_cursor('o', history_id, epoch, &b), b));
-    let after = newer_boundary.map(|b| (format_cursor('n', history_id, epoch, &b), b));
+    let before = page
+        .info
+        .before
+        .as_ref()
+        .and_then(|tok| token_to_key.get(tok).map(|key| (tok.clone(), key.clone())));
+    let after = page
+        .info
+        .after
+        .as_ref()
+        .and_then(|tok| token_to_key.get(tok).map(|key| (tok.clone(), key.clone())));
     let next_cursor = HistoryCursor {
         history_id,
         epoch,
@@ -443,30 +443,14 @@ fn project_history_page(
         shown_visibility: read.shown_visibility,
         session_id: read.session_id.clone(),
         machine_id: read.machine_id.clone(),
-        before: before.clone(),
-        after: after.clone(),
+        before,
+        after,
     };
 
-    let coverage = if budget_trimmed || roost_page.partial {
-        Coverage::Partial
-    } else {
-        Coverage::Complete
-    };
-    let revision = Revision(read.id);
     let snapshot = Snapshot {
         scope_id: scope,
         push: None,
-        page: Page {
-            items,
-            revision,
-            info: PageInfo {
-                before: before.map(|(tok, _)| tok),
-                after: after.map(|(tok, _)| tok),
-                consistency: Consistency::Snapshot,
-                coverage,
-                sync: PageSync::Local,
-            },
-        },
+        page,
     };
     let checked = read.guard.receive(Reply {
         id: read.id,
@@ -565,15 +549,12 @@ impl MobileNextSession {
         };
 
         let id = state.history.request.checked_add(1).ok_or(Error::Closed)?;
-        let guard = PendingRead::in_process(
-            self.scope,
-            id,
-            Window {
-                at,
-                rows: u16::from(limit),
-                bytes: MESSAGE_BYTES,
-            },
-        )?;
+        let window = Window {
+            at,
+            rows: u16::from(limit),
+            bytes: MESSAGE_BYTES,
+        };
+        let guard = PendingRead::in_process(self.scope, id, window.clone())?;
         // A cloud history owns a single tail snapshot. A fresh tail must
         // replace both its observation and any cursors issued for that snapshot.
         if expected_cursor.is_none() {
@@ -598,18 +579,21 @@ impl MobileNextSession {
         state.history.input.retire();
         state.history.ready = None;
         Ok(HistoryRead {
-            id,
-            guard,
-            session_id,
-            machine_id,
-            shown_revision,
-            shown_visibility,
+            page: HistoryPageRequest {
+                id,
+                guard,
+                workspace_id: self.workspace.clone(),
+                session_id,
+                machine_id,
+                shown_revision,
+                shown_visibility,
+                reverse,
+                boundary,
+                expected_cursor,
+                window,
+            },
             reader,
             active,
-            reverse,
-            boundary,
-            expected_cursor,
-            limit: usize::from(limit),
             access,
         })
     }
@@ -646,15 +630,15 @@ impl MobileNextSession {
             Some((hid, ep, h)) if h.current() => (h.clone(), *hid, *ep),
             _ => {
                 // Explicit cursor navigation cannot silently reopen a new history epoch.
-                if read.expected_cursor.is_some() {
+                if read.page.expected_cursor.is_some() {
                     return Err(Error::Stale);
                 }
                 // `NextCloudHistory::drop` cancels this internal token when retired.
                 let h = read
                     .reader
                     .history(
-                        SessionId(read.session_id.clone()),
-                        &read.machine_id,
+                        SessionId(read.page.session_id.clone()),
+                        &read.page.machine_id,
                         Default::default(),
                     )
                     .await
@@ -663,7 +647,11 @@ impl MobileNextSession {
             }
         };
         let page = handle
-            .page(read.reverse, read.boundary.as_deref(), read.limit)
+            .page(
+                read.page.reverse,
+                read.page.boundary.as_deref(),
+                usize::from(read.page.window.rows),
+            )
             .await
             .map_err(port)?;
         handle.verify().await.map_err(port)?;
@@ -695,16 +683,16 @@ impl MobileNextSession {
     ) -> Result<u64, Error> {
         let mut locked = self.lock()?;
         let state = locked.as_mut().ok_or(Error::Closed)?;
-        if read.id != state.history.request || !state.history.busy {
+        if read.page.id != state.history.request || !state.history.busy {
             return Err(Error::Stale);
         }
         state.history.busy = false;
         state.check_access()?;
         if !state.history.matches_shown(
-            &read.session_id,
-            &read.machine_id,
-            read.shown_revision,
-            &read.shown_visibility,
+            &read.page.session_id,
+            &read.page.machine_id,
+            read.page.shown_revision,
+            &read.page.shown_visibility,
         ) {
             state.history.close();
             return Err(Error::Stale);
@@ -719,12 +707,12 @@ impl MobileNextSession {
             let hid = state.history.allocate_history_id()?;
             (hid, 1)
         };
-        let session_id = read.session_id.clone();
-        let machine_id = read.machine_id.clone();
-        let shown_revision = read.shown_revision;
-        let shown_visibility = read.shown_visibility;
+        let session_id = read.page.session_id.clone();
+        let machine_id = read.page.machine_id.clone();
+        let shown_revision = read.page.shown_revision;
+        let shown_visibility = read.page.shown_visibility;
         let (page, next_cursor) =
-            project_history_page(self.scope, read, history_id, epoch, fetched.page)?;
+            project_history_page(self.scope, read.page, history_id, epoch, fetched.page)?;
         let ticket = self.history_ticket(page.page.revision)?;
         state.history.active = Some(ActiveHistory {
             session_id: session_id.clone(),
@@ -871,40 +859,269 @@ mod tests {
     }
 
     #[test]
-    fn project_primary_preserves_unavailable_and_truncates_utf8_safely() {
-        let (k, unavail, cost) = project_primary(
+    fn project_primary_preserves_unavailable_and_matches_shared_projection() {
+        let (k, unavail) = project_primary_messages(
             NextPrimary {
                 key: "k1".into(),
                 entry: None,
             },
-            ROW_OVERHEAD_BYTES,
-        )
-        .expect("unavailable row");
+            42,
+            true,
+        );
         assert_eq!(k, "k1");
-        assert_eq!(cost, ROW_OVERHEAD_BYTES);
-        assert_eq!(unavail.detail, Some(RowDetail::Unavailable {}));
+        assert_eq!(unavail.len(), 1);
+        assert_eq!(unavail[0].id, TurnId("k1".into()));
+        assert_eq!(unavail[0].version, Revision(42));
+        assert!(unavail[0].body.is_empty());
+        assert_eq!(unavail[0].detail, Some(RowDetail::Unavailable {}));
 
-        let big = "中".repeat(MAX_BODY_BYTES);
-        let (_, msg, _) = project_primary(
+        // Long escaped UTF-8 body matches next_message::project SHA-256 revision & truncation.
+        let big = "中\"\\\n🎉".repeat(6_000);
+        let long_entry = json!({
+            "id": "m2",
+            "role": "assistant",
+            "userTurnId": "u2",
+            "items": [{ "type": "text", "text": big }]
+        });
+        let expected_long = next_message::project(&long_entry);
+        let (_, actual_long) = project_primary_messages(
             NextPrimary {
                 key: "k2".into(),
-                entry: Some(json!({
-                    "id": "m2",
-                    "role": "assistant",
-                    "items": [{ "type": "text", "text": big }]
-                })),
+                entry: Some(long_entry.clone()),
             },
-            PAGE_BUDGET_BYTES,
-        )
-        .expect("truncated row");
-        assert!(msg.body.len() <= MAX_BODY_BYTES);
+            42,
+            true,
+        );
+        assert_eq!(actual_long, expected_long);
+        assert_eq!(actual_long.len(), 1);
+        assert!(
+            lody_app_protocol::next::encoded_len(
+                &actual_long[0].body,
+                next_message::MAX_BODY_ESCAPED_BYTES as u32,
+            )
+            .is_ok()
+        );
         assert!(matches!(
-            msg.detail,
+            actual_long[0].detail,
             Some(RowDetail::Message {
                 truncated: true,
                 ..
             })
         ));
+
+        // Media labels, operation completions, system notices, hidden entries, and legacy compact turns.
+        let media = json!({
+            "id": "u-media",
+            "role": "user",
+            "items": [
+                { "type": "text", "text": "See attached" },
+                { "type": "image", "name": "pic.png" },
+                { "type": "file", "fileName": "report.pdf", "sourcePath": "/secret/path" }
+            ]
+        });
+        let op = json!({
+            "id": "sys-op",
+            "role": "system",
+            "items": [{
+                "type": "operation_completion",
+                "operationId": "op-9",
+                "operationKind": "session_create",
+                "completion": { "type": "result", "value": { "items": [{ "status": "succeeded", "target": { "sessionId": "s-2" } }] } }
+            }]
+        });
+        let notice = json!({
+            "id": "sys-switch",
+            "role": "system",
+            "items": [{ "type": "system_notice", "name": "agent_switched", "meta": { "secret": true } }]
+        });
+        let hidden = json!({
+            "id": "a-hidden",
+            "role": "assistant",
+            "items": [{ "type": "tool_call", "title": "Bash", "rawInput": { "cmd": "env" } }]
+        });
+        let compact = json!({
+            "lodyTurnId": "cmp-1",
+            "userPrompt": "question",
+            "assistantBlocks": [{ "kind": "text", "text": "answer" }]
+        });
+        for entry in [media, op, notice, hidden] {
+            let expected = next_message::project(&entry);
+            let (_, actual) = project_primary_messages(
+                NextPrimary {
+                    key: "k".into(),
+                    entry: Some(entry),
+                },
+                9,
+                true,
+            );
+            assert_eq!(actual, expected);
+        }
+        let mut expected_compact_rev = next_message::project(&compact);
+        expected_compact_rev.reverse();
+        assert_eq!(expected_compact_rev.len(), 2);
+        let (_, actual_compact_rev) = project_primary_messages(
+            NextPrimary {
+                key: "kc".into(),
+                entry: Some(compact),
+            },
+            9,
+            true,
+        );
+        assert_eq!(actual_compact_rev, expected_compact_rev);
+    }
+
+    #[test]
+    fn project_history_page_enforces_exact_wire_budget_and_cursor_semantics() {
+        let scope = ScopeId(1);
+        let ws = WorkspaceId("ws-test".into());
+
+        let make_req = |id: u32,
+                        reverse: bool,
+                        boundary: Option<&str>,
+                        window: Window,
+                        expected_cursor: Option<HistoryCursor>| {
+            let guard = PendingRead::in_process(scope, id, window.clone()).expect("guard");
+            HistoryPageRequest {
+                id,
+                guard,
+                workspace_id: ws.clone(),
+                session_id: "s-1".into(),
+                machine_id: "m-1".into(),
+                shown_revision: 7,
+                shown_visibility: [1u8; 32],
+                reverse,
+                boundary: boundary.map(ToOwned::to_owned),
+                expected_cursor,
+                window,
+            }
+        };
+
+        // 3 rows of ~28 KiB each: exact encoded_len budget keeps the newest 2 and trims the oldest.
+        let body = "a".repeat(28 * 1024);
+        let entries = vec![
+            NextPrimary {
+                key: "k3".into(),
+                entry: Some(json!({ "id": "m3", "role": "assistant", "items": [{ "type": "text", "text": &body }] })),
+            },
+            NextPrimary {
+                key: "k2".into(),
+                entry: Some(json!({ "id": "m2", "role": "user", "items": [{ "type": "text", "text": &body }] })),
+            },
+            NextPrimary {
+                key: "k1".into(),
+                entry: Some(json!({ "id": "m1", "role": "assistant", "items": [{ "type": "text", "text": &body }] })),
+            },
+        ];
+        let roost = NextRoostPage {
+            revision: 100,
+            scanned: entries.len(),
+            entries,
+            more: false,
+            partial: false,
+            continuation: None,
+        };
+        let window = Window {
+            at: Position::Tail,
+            rows: 10,
+            bytes: MESSAGE_BYTES,
+        };
+        let (page, cursor) =
+            project_history_page(scope, make_req(1, true, None, window, None), 1, 1, roost)
+                .expect("budgeted page");
+        assert_eq!(page.page.items.len(), 2);
+        assert_eq!(page.page.items[0].id, "m2");
+        assert_eq!(page.page.items[1].id, "m3");
+        assert_eq!(
+            cursor.before,
+            Some((format_cursor('o', 1, 1, "k2"), "k2".into()))
+        );
+        assert!(cursor.after.is_none());
+        assert_eq!(page.page.info.coverage, crate::MobileNextCoverage::Partial);
+
+        // Single oversized row under a tight budget triggers UTF-8 safe halving while preserving version.
+        let utf8_body = "你好世界".repeat(200);
+        let raw_entry = json!({
+            "id": "m-big",
+            "role": "assistant",
+            "userTurnId": "u-big",
+            "items": [{ "type": "text", "text": utf8_body }]
+        });
+        let expected_ver = next_message::project(&raw_entry)[0].version;
+        let tight = Window {
+            at: Position::Tail,
+            rows: 1,
+            bytes: 1024,
+        };
+        let (shrunk, _) = project_history_page(
+            scope,
+            make_req(2, true, None, tight, None),
+            1,
+            1,
+            NextRoostPage {
+                revision: 101,
+                scanned: 1,
+                entries: vec![NextPrimary {
+                    key: "kb".into(),
+                    entry: Some(raw_entry),
+                }],
+                more: false,
+                partial: false,
+                continuation: None,
+            },
+        )
+        .expect("halved page");
+        assert_eq!(shrunk.page.items.len(), 1);
+        assert_eq!(shrunk.page.items[0].version, expected_ver.0);
+        assert!(matches!(
+            shrunk.page.items[0].detail,
+            Some(crate::MobileNextDetail::Message {
+                truncated: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            shrunk.page.info.coverage,
+            crate::MobileNextCoverage::Partial
+        );
+
+        // Empty hidden-only page with continuation preserves outgoing cursor.
+        let (empty_page, empty_cursor) = project_history_page(
+            scope,
+            make_req(
+                3,
+                true,
+                None,
+                Window {
+                    at: Position::Tail,
+                    rows: 10,
+                    bytes: MESSAGE_BYTES,
+                },
+                None,
+            ),
+            1,
+            1,
+            NextRoostPage {
+                revision: 102,
+                scanned: 1,
+                entries: vec![NextPrimary {
+                    key: "kh".into(),
+                    entry: Some(json!({
+                        "id": "h1",
+                        "role": "assistant",
+                        "items": [{ "type": "tool_call", "title": "Read" }]
+                    })),
+                }],
+                more: true,
+                partial: false,
+                continuation: Some("kh".into()),
+            },
+        )
+        .expect("empty continuation page");
+        assert!(empty_page.page.items.is_empty());
+        assert_eq!(
+            empty_cursor.before,
+            Some((format_cursor('o', 1, 1, "kh"), "kh".into()))
+        );
     }
 
     #[test]
