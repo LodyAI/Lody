@@ -1,12 +1,16 @@
 #![cfg(feature = "desktop-next")]
 #![forbid(unsafe_code)]
 
+use lody_app_protocol::navigation::{
+    NavigationGroupBy, NavigationList, NavigationPart, NavigationScope,
+};
 use lody_app_protocol::next::{
     MESSAGE_BYTES, MachineFlockRow, Page, PageRequest, Position, Query, Read, RowDetail, SessionId,
     Window, WorkspaceAttachResult, WorkspaceCatalogRow,
 };
 use lody_app_protocol::workspace_commands::{
-    SessionBatchResult, SessionRenameResult, SessionSetArchivedResult, SessionSetPinnedResult,
+    NavigationMoveSectionResult, NavigationMoveSessionResult, SessionBatchResult,
+    SessionCreateTabResult, SessionRenameResult, SessionSetArchivedResult, SessionSetPinnedResult,
     SettingsChangeResult,
 };
 use lody_app_protocol::{
@@ -248,6 +252,10 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
                     &json!({ "label": "Pinned Work", "orderKey": "a0", "collapsed": false, "revision": 2 }),
                 ),
                 (
+                    &["pinSection", "sec-2"],
+                    &json!({ "id": "sec-2", "name": "Second Work", "orderKey": "B0", "collapsed": false, "revision": 1 }),
+                ),
+                (
                     &["mcpServer", "mcp-1"],
                     &json!({
                         "name": "GitHub MCP",
@@ -318,6 +326,7 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
                 (
                     &["localProject", "lp-1"],
                     &json!({
+                        "id": "lp-1",
                         "name": "Lody Repo",
                         "rootPath": "/Users/secret/lody",
                         "repoFullName": "lodyai/lody",
@@ -432,9 +441,34 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
                 ("title".to_owned(), json!("Initial Title")),
                 ("titleSource".to_owned(), json!("user")),
                 ("bot".to_owned(), json!({ "version": 1, "botId": bot_id })),
+                (
+                    "project".to_owned(),
+                    json!({ "kind": "local", "localProjectId": "lp-1", "name": "Lody Repo", "rootPath": "/Users/secret/lody" }),
+                ),
             ]),
         )
         .expect("seed session");
+        hub.create_loro_session_meta(
+            &ws,
+            "s-p3e-2",
+            &BTreeMap::from([
+                ("id".to_owned(), json!("s-p3e-2")),
+                ("machineId".to_owned(), json!(machine_id.0)),
+                ("userId".to_owned(), json!("local:owner")),
+                ("historyBackend".to_owned(), json!("roost")),
+                ("cliType".to_owned(), json!("builtin")),
+                ("agentType".to_owned(), json!("codex")),
+                ("agentConfigId".to_owned(), json!("ag-1")),
+                ("status".to_owned(), json!({ "type": "idle" })),
+                ("title".to_owned(), json!("Second Session")),
+                ("titleSource".to_owned(), json!("user")),
+                (
+                    "project".to_owned(),
+                    json!({ "kind": "local", "localProjectId": "lp-1", "name": "Lody Repo", "rootPath": "/Users/secret/lody" }),
+                ),
+            ]),
+        )
+        .expect("seed second session");
         hub.suspend_storage().await.expect("suspend seed hub");
     }
 
@@ -524,7 +558,7 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
         Position::Head,
     )
     .await;
-    assert_eq!(cat_page.items.len(), 6);
+    assert_eq!(cat_page.items.len(), 7);
     let cat_wire = serde_json::to_string(&cat_page).expect("encode cat");
     for forbidden in [
         "ghp_super_secret",
@@ -804,17 +838,258 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
         .await;
     assert_eq!(cross["error"]["code"], error_codes::UNAUTHORIZED);
 
+    // Real navigation/moveSection, navigation/moveSession, and session/createTab over UDS
+    let nav_list = NavigationList::Active {
+        scope: NavigationScope::Mine,
+        owners: None,
+        machines: None,
+        projects: None,
+        group_by: NavigationGroupBy::Status,
+        zone: "UTC".to_owned(),
+        search: None,
+    };
+    let groups_before = read_page(
+        &mut ui,
+        50,
+        Query::Navigation {
+            workspace_id: ws.clone(),
+            list: Box::new(nav_list.clone()),
+            part: Box::new(NavigationPart::Groups {}),
+        },
+        32,
+        Position::Head,
+    )
+    .await;
+    let sec_keys_before: Vec<String> = groups_before
+        .items
+        .iter()
+        .filter_map(|r| match r.detail.as_ref() {
+            Some(RowDetail::NavGroup(g)) if g.key.starts_with("pinSection:") => Some(g.key.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sec_keys_before, vec!["pinSection:sec-1", "pinSection:sec-2"]);
+    let initial_layout_rev = u64::from(groups_before.revision.0);
+
+    let moved_sec = ui
+        .request(
+            51,
+            METHOD_NAVIGATION_MOVE_SECTION,
+            json!({
+                "workspaceId": ws.0,
+                "sectionId": "sec-2",
+                "beforeSectionId": "sec-1",
+                "expectedLayoutRevision": initial_layout_rev
+            }),
+        )
+        .await;
+    assert!(moved_sec.get("error").is_none(), "{moved_sec}");
+    let moved_sec_res: NavigationMoveSectionResult =
+        serde_json::from_value(moved_sec["result"].clone()).expect("moveSection result");
+    assert_eq!(moved_sec_res.section_id, "sec-2");
+    let new_sec_key = moved_sec_res.order_key.expect("orderKey");
+    assert_eq!(
+        lody_mobile_projection::status_rules::compare_fractional_indices(&new_sec_key, "a0"),
+        std::cmp::Ordering::Less
+    );
+    let after_sec_rev = moved_sec_res.layout_revision;
+
+    let stale_sec = ui
+        .request(
+            52,
+            METHOD_NAVIGATION_MOVE_SECTION,
+            json!({
+                "workspaceId": ws.0,
+                "sectionId": "sec-1",
+                "beforeSectionId": "sec-2",
+                "expectedLayoutRevision": initial_layout_rev
+            }),
+        )
+        .await;
+    assert_eq!(stale_sec["error"]["data"]["code"], "stale", "{stale_sec}");
+
+    let groups_after = read_page(
+        &mut ui,
+        53,
+        Query::Navigation {
+            workspace_id: ws.clone(),
+            list: Box::new(nav_list.clone()),
+            part: Box::new(NavigationPart::Groups {}),
+        },
+        32,
+        Position::Head,
+    )
+    .await;
+    let sec_keys_after: Vec<String> = groups_after
+        .items
+        .iter()
+        .filter_map(|r| match r.detail.as_ref() {
+            Some(RowDetail::NavGroup(g)) if g.key.starts_with("pinSection:") => Some(g.key.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sec_keys_after, vec!["pinSection:sec-2", "pinSection:sec-1"]);
+
+    let move_s1 = ui
+        .request(
+            54,
+            METHOD_NAVIGATION_MOVE_SESSION,
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "targetGroup": "pinned:sec-2",
+                "expectedLayoutRevision": after_sec_rev
+            }),
+        )
+        .await;
+    assert!(move_s1.get("error").is_none(), "{move_s1}");
+    let move_s1_res: NavigationMoveSessionResult =
+        serde_json::from_value(move_s1["result"].clone()).expect("moveSession s1");
+    let s1_key = move_s1_res.order_key.expect("s1 orderKey");
+
+    let stale_sess = ui
+        .request(
+            55,
+            METHOD_NAVIGATION_MOVE_SESSION,
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": "s-p3e-2",
+                "targetGroup": "pinned:sec-2",
+                "expectedLayoutRevision": initial_layout_rev
+            }),
+        )
+        .await;
+    assert_eq!(stale_sess["error"]["data"]["code"], "stale", "{stale_sess}");
+
+    let move_s2 = ui
+        .request(
+            56,
+            METHOD_NAVIGATION_MOVE_SESSION,
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": "s-p3e-2",
+                "targetGroup": "pinned:sec-2",
+                "beforeSessionId": sid,
+                "expectedLayoutRevision": move_s1_res.layout_revision
+            }),
+        )
+        .await;
+    assert!(move_s2.get("error").is_none(), "{move_s2}");
+    let move_s2_res: NavigationMoveSessionResult =
+        serde_json::from_value(move_s2["result"].clone()).expect("moveSession s2");
+    let s2_key = move_s2_res.order_key.expect("s2 orderKey");
+    assert_eq!(
+        lody_mobile_projection::status_rules::compare_fractional_indices(&s2_key, &s1_key),
+        std::cmp::Ordering::Less
+    );
+
+    let sec2_roots = read_page(
+        &mut ui,
+        57,
+        Query::Navigation {
+            workspace_id: ws.clone(),
+            list: Box::new(nav_list.clone()),
+            part: Box::new(NavigationPart::Roots {
+                group: "pinSection:sec-2".to_owned(),
+                layout: move_s2_res.layout_revision,
+            }),
+        },
+        32,
+        Position::Head,
+    )
+    .await;
+    let sec2_ids: Vec<String> = sec2_roots
+        .items
+        .iter()
+        .filter_map(|r| match r.detail.as_ref() {
+            Some(RowDetail::NavSession(s)) => Some(s.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sec2_ids, vec!["s-p3e-2", sid]);
+
+    let tab_id = "11111111-1111-4111-8111-111111111111";
+    let create_tab = ui
+        .request(
+            58,
+            METHOD_SESSION_CREATE_TAB,
+            json!({
+                "workspaceId": ws.0,
+                "parentSessionId": sid,
+                "tabSessionId": tab_id,
+                "title": "Child Tab"
+            }),
+        )
+        .await;
+    assert!(create_tab.get("error").is_none(), "{create_tab}");
+    let tab_res: SessionCreateTabResult =
+        serde_json::from_value(create_tab["result"].clone()).expect("createTab result");
+    assert_eq!(tab_res.parent_session_id, SessionId(sid.to_owned()));
+    assert_eq!(tab_res.tab_session_id, SessionId(tab_id.to_owned()));
+    assert!(tab_res.created);
+
+    let groups_after_tab = read_page(
+        &mut ui,
+        59,
+        Query::Navigation {
+            workspace_id: ws.clone(),
+            list: Box::new(nav_list.clone()),
+            part: Box::new(NavigationPart::Groups {}),
+        },
+        32,
+        Position::Head,
+    )
+    .await;
+    let layout_with_tab = u64::from(groups_after_tab.revision.0);
+    let tab_meta_page = read_page(
+        &mut ui,
+        60,
+        Query::Session {
+            workspace_id: ws.clone(),
+            session_id: SessionId(tab_id.to_owned()),
+        },
+        1,
+        Position::Tail,
+    )
+    .await;
+    assert_eq!(tab_meta_page.items.len(), 1);
+    assert_eq!(tab_meta_page.items[0].id.0, tab_id);
+    assert_eq!(tab_meta_page.items[0].body, "Child Tab");
+    assert!(matches!(
+        tab_meta_page.items[0].detail,
+        Some(RowDetail::Session { .. })
+    ));
+
+    let roots_with_tab = read_page(
+        &mut ui,
+        61,
+        Query::Navigation {
+            workspace_id: ws.clone(),
+            list: Box::new(nav_list),
+            part: Box::new(NavigationPart::Roots {
+                group: "pinSection:sec-2".to_owned(),
+                layout: layout_with_tab,
+            }),
+        },
+        16,
+        Position::Head,
+    )
+    .await;
+    assert!(roots_with_tab.items.iter().any(|r| matches!(
+        r.detail.as_ref(),
+        Some(RowDetail::NavSession(s))
+            if s.id == sid && s.tab_summary.is_some_and(|ts| ts.count == 1)
+    )));
+
     // Honest unsupported local operations
     for (idx, (method, params)) in [
         (METHOD_SESSION_DELETE, json!({ "workspaceId": ws.0, "sessionId": sid })),
-        (METHOD_SESSION_CREATE_TAB, json!({ "workspaceId": ws.0, "parentSessionId": sid, "tabSessionId": "s-tab" })),
         (METHOD_SESSION_NEW_CHILD, json!({ "workspaceId": ws.0, "parentSessionId": sid, "childSessionId": "s-child" })),
-        (METHOD_NAVIGATION_MOVE_SESSION, json!({ "workspaceId": ws.0, "sessionId": sid })),
-        (METHOD_NAVIGATION_MOVE_SECTION, json!({ "workspaceId": ws.0, "sectionId": "sec-1" })),
+        (METHOD_SESSION_CREATE_TAB, json!({ "workspaceId": ws.0, "parentSessionId": sid, "tabSessionId": "22222222-2222-4222-8222-222222222222", "agentConfigId": "ag-other" })),
         (METHOD_PROJECT_ARCHIVE, json!({ "workspaceId": ws.0, "machineId": machine_id.0, "projectId": "lp-1", "archived": true })),
         (METHOD_PROJECT_ENABLE, json!({ "workspaceId": ws.0, "machineId": machine_id.0, "projectId": "lp-1", "enabled": false })),
         (METHOD_PROJECT_STOP, json!({ "workspaceId": ws.0, "machineId": machine_id.0, "projectId": "lp-1" })),
-        (METHOD_CATALOG_CREATE, json!({ "workspaceId": ws.0, "kind": "pinSection", "id": "sec-2", "fields": { "label": "X" } })),
+        (METHOD_CATALOG_CREATE, json!({ "workspaceId": ws.0, "kind": "pinSection", "id": "sec-3", "fields": { "label": "X" } })),
     ]
     .into_iter()
     .enumerate()

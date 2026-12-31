@@ -44,6 +44,10 @@ fn field_ops(
                         | "isArchived"
                         | "status"
                         | "isPinned"
+                        | "pinSectionId"
+                        | "orderKey"
+                        | "snoozedUntil"
+                        | "settledAt"
                         | "lastReadAt"
                         | "unreadMessageAt"
                         | "lastSeenFailedUserMsgId"
@@ -80,6 +84,46 @@ fn field_ops(
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "invalid parentConversationId",
+                ));
+            }
+            if model_root.is_none()
+                && field == "pinSectionId"
+                && !(value.is_null()
+                    || value.as_str().is_some_and(|s| {
+                        !s.is_empty()
+                            && s.trim() == s
+                            && s.len() <= 200
+                            && !s.chars().any(char::is_control)
+                    }))
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "invalid pinSectionId",
+                ));
+            }
+            if model_root.is_none()
+                && field == "orderKey"
+                && !value.as_str().is_some_and(|s| {
+                    !s.is_empty()
+                        && s.len() <= 512
+                        && lody_mobile_projection::status_rules::is_pin_order_key(s)
+                })
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "invalid orderKey",
+                ));
+            }
+            if model_root.is_none()
+                && matches!(field.as_str(), "snoozedUntil" | "settledAt")
+                && !(value.is_null()
+                    || value
+                        .as_u64()
+                        .is_some_and(|at| (1..=MAX_SAFE_INT_MS).contains(&at)))
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "invalid status timestamp",
                 ));
             }
             let key = flock_key(&["m", &doc, &field])?;
@@ -398,6 +442,62 @@ mod tests {
                 Map::from_iter([("parentConversationId".to_owned(), bad)]),
             )]);
             assert!(field_ops(patches, None, None).is_err());
+        }
+    }
+
+    #[test]
+    fn navigation_ordering_fields_validate_strictly_and_stay_closed_to_model_edit() {
+        let valid = BTreeMap::from([(
+            "one".to_owned(),
+            Map::from_iter([
+                ("pinSectionId".to_owned(), json!("sec-1")),
+                ("orderKey".to_owned(), json!("A080")),
+                ("snoozedUntil".to_owned(), Value::Null),
+                ("settledAt".to_owned(), Value::Null),
+            ]),
+        )]);
+        assert!(field_ops(valid.clone(), Some("one"), None).is_err());
+        let ops = field_ops(valid, None, None).expect("valid navigation ordering ops");
+        assert_eq!(ops.len(), 4);
+
+        let clear_section = BTreeMap::from([(
+            "one".to_owned(),
+            Map::from_iter([
+                ("pinSectionId".to_owned(), Value::Null),
+                ("snoozedUntil".to_owned(), json!(1_760_000_000_000u64)),
+                ("settledAt".to_owned(), json!(1_760_000_000_000u64)),
+            ]),
+        )]);
+        assert_eq!(
+            field_ops(clear_section, None, None)
+                .expect("clear section and set timestamps")
+                .len(),
+            3
+        );
+
+        for (field, bad) in [
+            ("pinSectionId", json!("")),
+            ("pinSectionId", json!(" padded")),
+            ("pinSectionId", json!("bad\nid")),
+            ("pinSectionId", json!("a".repeat(201))),
+            ("orderKey", Value::Null),
+            ("orderKey", json!("")),
+            ("orderKey", json!("00")),
+            ("orderKey", json!("not-hex")),
+            ("snoozedUntil", json!(0)),
+            ("snoozedUntil", json!(-5)),
+            ("snoozedUntil", json!("100")),
+            ("settledAt", json!(0)),
+            ("settledAt", json!((1u64 << 53) + 1)),
+        ] {
+            let patches = BTreeMap::from([(
+                "one".to_owned(),
+                Map::from_iter([(field.to_owned(), bad)]),
+            )]);
+            assert!(
+                field_ops(patches, None, None).is_err(),
+                "{field} must reject invalid value"
+            );
         }
     }
 }

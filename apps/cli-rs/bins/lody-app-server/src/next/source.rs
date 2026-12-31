@@ -131,13 +131,13 @@ fn badge_frame(revision: u32, unread: u32, waiting: u32) -> Frame {
     }
 }
 
-pub(super) struct ListIndex {
-    pub(super) owner: Owner,
+pub(crate) struct ListIndex {
+    pub(crate) owner: Owner,
     // Identity only. Use the caller's live handle for every read so closing
     // the first window never cancels the other readers.
     source: NextMeta,
     state: Mutex<IndexState>,
-    pub(super) nav: Mutex<super::navigation_source::NavCache>,
+    pub(crate) nav: Mutex<super::navigation_source::NavCache>,
     readers: ReaderGroup<Host>,
 }
 
@@ -835,6 +835,7 @@ impl Host {
             WorkspaceDomain::Catalog => self.catalog(payload).await,
             WorkspaceDomain::Projects => self.projects(payload).await,
             WorkspaceDomain::ProjectDialog => self.project_dialog(payload).await,
+            WorkspaceDomain::Branch => self.branch(payload).await,
         }
     }
 }

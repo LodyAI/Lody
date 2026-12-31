@@ -639,3 +639,153 @@ pub fn resolve_depth1_tree_parents<'a>(
     }
     resolved
 }
+
+/// Error returned when planning a `navigation/moveSection` or `navigation/moveSession` order key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MovePlacementError {
+    /// Referenced `before` or `after` neighbor does not exist in the target list.
+    NeighborNotFound,
+    /// `before` and `after` constraints cannot form a valid contiguous placement.
+    InvalidOrder,
+}
+
+/// Computes the deterministic fractional-index `orderKey` for placing `moving_id`
+/// in `ordered_items` (`(id, optional orderKey)` in display order) relative to
+/// optional `before_id` / `after_id` neighbors.
+///
+/// Mirrors `planPinnedSessionMove` / `planManualOrderMove` in
+/// `packages/shared/src/status-view/command.ts`: when unkeyed items precede the
+/// drop point, deterministic backfill keys are returned for those predecessors
+/// so callers can persist them atomically alongside the moved item.
+pub fn plan_move_order_key(
+    ordered_items: &[(&str, Option<&str>)],
+    moving_id: &str,
+    before_id: Option<&str>,
+    after_id: Option<&str>,
+) -> Result<(String, Vec<(String, String)>), MovePlacementError> {
+    if before_id == Some(moving_id) || after_id == Some(moving_id) {
+        return Err(MovePlacementError::InvalidOrder);
+    }
+    if before_id.is_some() && before_id == after_id {
+        return Err(MovePlacementError::InvalidOrder);
+    }
+    let others: Vec<(&str, Option<&str>)> = ordered_items
+        .iter()
+        .copied()
+        .filter(|(id, _)| *id != moving_id)
+        .collect();
+    let to_index = match (before_id, after_id) {
+        (Some(before), None) => others
+            .iter()
+            .position(|(id, _)| *id == before)
+            .ok_or(MovePlacementError::NeighborNotFound)?,
+        (None, Some(after)) => others
+            .iter()
+            .position(|(id, _)| *id == after)
+            .ok_or(MovePlacementError::NeighborNotFound)?
+            .saturating_add(1),
+        (Some(before), Some(after)) => {
+            let pos_after = others
+                .iter()
+                .position(|(id, _)| *id == after)
+                .ok_or(MovePlacementError::NeighborNotFound)?;
+            let pos_before = others
+                .iter()
+                .position(|(id, _)| *id == before)
+                .ok_or(MovePlacementError::NeighborNotFound)?;
+            if pos_after.saturating_add(1) != pos_before {
+                return Err(MovePlacementError::InvalidOrder);
+            }
+            pos_before
+        }
+        (None, None) => others.len(),
+    };
+    let mut backfills: Vec<(String, String)> = Vec::new();
+    let mut lower: Option<String> = None;
+    for &(id, raw_key) in others.get(..to_index).unwrap_or(&[]) {
+        if let Some(valid) = raw_key.filter(|k| is_pin_order_key(k)) {
+            lower = Some(valid.to_owned());
+        } else {
+            let next = fractional_index_key_between(lower.as_deref(), None);
+            backfills.push((id.to_owned(), next.clone()));
+            lower = Some(next);
+        }
+    }
+    let upper = others
+        .get(to_index)
+        .and_then(|(_, raw_key)| raw_key.filter(|k| is_pin_order_key(k)));
+    let order_key = fractional_index_key_between(lower.as_deref(), upper);
+    Ok((order_key, backfills))
+}
+
+/// Computes the deterministic fractional-index `orderKey` for reordering a pin
+/// section relative to optional `before_section_id` / `after_section_id`.
+pub fn plan_section_move_order_key(
+    sections: &[(&str, &str)],
+    section_id: &str,
+    before_section_id: Option<&str>,
+    after_section_id: Option<&str>,
+) -> Result<String, MovePlacementError> {
+    let mut sorted: Vec<(&str, &str)> = sections.to_vec();
+    sorted.sort_by(|a, b| compare_fractional_indices(a.1, b.1).then_with(|| a.0.cmp(b.0)));
+    let ordered: Vec<(&str, Option<&str>)> = sorted
+        .into_iter()
+        .map(|(id, key)| (id, Some(key)))
+        .collect();
+    let (order_key, _backfills) =
+        plan_move_order_key(&ordered, section_id, before_section_id, after_section_id)?;
+    Ok(order_key)
+}
+
+#[cfg(test)]
+mod move_order_tests {
+    use super::*;
+
+    #[test]
+    fn plan_section_move_orders_before_after_between_and_end() {
+        let sections = [("sec-a", "A0"), ("sec-b", "B0"), ("sec-c", "C0")];
+        let before_a = plan_section_move_order_key(&sections, "sec-c", Some("sec-a"), None)
+            .expect("before sec-a");
+        assert_eq!(compare_fractional_indices(&before_a, "A0"), Ordering::Less);
+
+        let between = plan_section_move_order_key(&sections, "sec-c", Some("sec-b"), Some("sec-a"))
+            .expect("between a and b");
+        assert_eq!(compare_fractional_indices("A0", &between), Ordering::Less);
+        assert_eq!(compare_fractional_indices(&between, "B0"), Ordering::Less);
+
+        let after_c = plan_section_move_order_key(&sections, "sec-a", None, Some("sec-c"))
+            .expect("after sec-c");
+        assert_eq!(compare_fractional_indices("C0", &after_c), Ordering::Less);
+
+        let end = plan_section_move_order_key(&sections, "sec-a", None, None).expect("end");
+        assert_eq!(compare_fractional_indices("C0", &end), Ordering::Less);
+
+        assert_eq!(
+            plan_section_move_order_key(&sections, "sec-a", Some("missing"), None),
+            Err(MovePlacementError::NeighborNotFound)
+        );
+        assert_eq!(
+            plan_section_move_order_key(&sections, "sec-c", Some("sec-a"), Some("sec-b")),
+            Err(MovePlacementError::InvalidOrder)
+        );
+    }
+
+    #[test]
+    fn plan_move_order_key_backfills_unkeyed_predecessors() {
+        let items = [("s1", None), ("s2", None), ("s3", Some("C0"))];
+        let (key, backfills) =
+            plan_move_order_key(&items, "moved", Some("s3"), None).expect("before s3");
+        assert_eq!(backfills.len(), 2);
+        assert_eq!(backfills[0].0, "s1");
+        assert_eq!(backfills[1].0, "s2");
+        assert_eq!(
+            compare_fractional_indices(&backfills[0].1, &backfills[1].1),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_fractional_indices(&backfills[1].1, &key),
+            Ordering::Less
+        );
+        assert_eq!(compare_fractional_indices(&key, "C0"), Ordering::Less);
+    }
+}

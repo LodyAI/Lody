@@ -26,7 +26,7 @@ use std::sync::Arc;
 pub(crate) mod next_commands;
 
 #[cfg(feature = "desktop-next")]
-#[path = "router_helpers_workspace.rs"]
+#[path = "router_helpers_workspace/mod.rs"]
 pub(crate) mod workspace_commands;
 
 #[cfg(feature = "desktop-next")]

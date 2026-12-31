@@ -367,6 +367,8 @@ impl Connection {
 }
 
 impl Host {
+    pub(crate) fn window(&self) -> &Arc<DesktopWindow> { &self.window }
+    pub(crate) fn list_index(&self) -> Option<Arc<source::ListIndex>> { self.list_index.lock().clone() }
     pub(super) fn notify_canonical(&self, notice: Notice) {
         (self.canonical_sink)(notice);
     }

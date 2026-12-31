@@ -18,6 +18,7 @@ const MAX_ENTRY_JSON_MACROS: usize = 233;
 const MAX_RUNTIME_MESSAGE_MATCHING: usize = 0;
 const MAX_DESKTOP_NEXT_ACTION_VARIANTS: usize = 1;
 const MAX_APP_SERVER_NEXT_PROD_LOC: usize = 30_592;
+const MAX_APP_SERVER_ROUTER_HELPERS_PROD_LOC: usize = 6_050;
 
 const DAEMON_CRATES: [&str; 8] = [
     "lody-kernel",
@@ -2394,6 +2395,40 @@ fn desktop_next_action_variants_never_grow() {
     );
 }
 
+fn app_server_router_helpers_prod_loc(root: &Path) -> usize {
+    let src_dir = root.join("bins/lody-app-server/src");
+    let mut files = Vec::new();
+    if let Ok(entries) = fs::read_dir(&src_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if path.is_file() && name.starts_with("router_helpers") && name.ends_with(".rs") {
+                files.push(path);
+            }
+        }
+    }
+    let ws_dir = src_dir.join("router_helpers_workspace");
+    if ws_dir.is_dir() {
+        collect_rs_files(&ws_dir, &mut files);
+    }
+    let test_modules = cfg_test_path_modules(&files);
+    files
+        .into_iter()
+        .filter(|file| {
+            !test_modules.contains(&fs::canonicalize(file).unwrap_or_else(|_| file.clone()))
+        })
+        .map(|file| {
+            let content = fs::read_to_string(&file).expect("read router_helpers rs file");
+            strip_cfg_test_items(&content)
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+        })
+        .sum()
+}
+
 #[test]
 fn app_server_next_prod_loc_never_grows() {
     let root = workspace_root();
@@ -2402,5 +2437,16 @@ fn app_server_next_prod_loc_never_grows() {
         loc <= MAX_APP_SERVER_NEXT_PROD_LOC,
         "bins/lody-app-server/src/next production LOC ratchet exceeded: {loc} > {MAX_APP_SERVER_NEXT_PROD_LOC}. \
          Do not grow bins/lody-app-server/src/next; move domain logic into lody-app-service, lody-mobile-projection, or lody-client instead."
+    );
+}
+
+#[test]
+fn app_server_router_helpers_prod_loc_does_not_exceed_ratchet() {
+    let root = workspace_root();
+    let loc = app_server_router_helpers_prod_loc(&root);
+    assert!(
+        loc <= MAX_APP_SERVER_ROUTER_HELPERS_PROD_LOC,
+        "bins/lody-app-server/src/router_helpers production LOC ratchet exceeded: {loc} > {MAX_APP_SERVER_ROUTER_HELPERS_PROD_LOC}. \
+         Do not grow router_helpers; move domain logic into lody-app-service, lody-mobile-projection, or lody-client instead."
     );
 }
