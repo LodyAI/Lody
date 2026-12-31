@@ -111,7 +111,7 @@ function monthlySparkline(report: Report, style: Style): string {
     .join('');
 }
 
-function punchline(report: Report, lang: Lang): string | undefined {
+function punchlineParts(report: Report, lang: Lang): string[] {
   const { typedChars, replyChars } = report.totals;
   const parts: string[] = [];
   if (typedChars > 0 && replyChars > 0) {
@@ -135,6 +135,11 @@ function punchline(report: Report, lang: Lang): string | undefined {
       lang === 'en' ? `Longest session ran ${hours} hours.` : `最长一个会话干了 ${hours} 小时。`
     );
   }
+  return parts;
+}
+
+function punchline(report: Report, lang: Lang): string | undefined {
+  const parts = punchlineParts(report, lang);
   return parts.length > 0 ? parts.join('  ') : undefined;
 }
 
@@ -277,10 +282,13 @@ function imprint(report: Report, width: number, style: Style, lang: Lang): strin
     }
   }
   const left = wide ? width - slots * slot : width;
-  const lines = seal.map(
-    (row, i) => row + '  ' + padRight(truncate(texts[i]!, left - 10), left - 10)
-  );
-  return wide ? lines.map((line, i) => line + stats[i]) : [...lines, '', ...stats];
+  if (wide) {
+    return seal.map(
+      (row, i) => row + '  ' + padRight(truncate(texts[i]!, left - 10), left - 10) + stats[i]
+    );
+  }
+  // When stacked vertically there is no right-hand column to align against, so let seal lines render untruncated.
+  return [...seal.map((row, i) => row + '  ' + texts[i]!), '', ...stats];
 }
 
 function rhythm(report: Report, width: number, style: Style, lang: Lang): string[] {
@@ -445,14 +453,14 @@ function layout(meta: SummaryMeta) {
   const width = screen - margin.length * 2;
   const style = createStyle(meta.color);
   const fit = (row: string) => margin + truncate(row, width);
-  return { width, style, fit };
+  return { width, margin, style, fit };
 }
 
 /** The persistent report goes to stderr. stdout remains a plain, pipeable URL. */
 export function renderSummary(report: Report, meta: SummaryMeta): string {
   const lang = meta.lang ?? 'zh';
   const en = lang === 'en';
-  const { width, style, fit } = layout(meta);
+  const { width, margin, style } = layout(meta);
   const framed = width >= 64;
   const inner = framed ? width - 6 : width;
   const lines = ['', heading(report, meta, width, style, lang), ''];
@@ -461,8 +469,12 @@ export function renderSummary(report: Report, meta: SummaryMeta): string {
   const body = activity(report, inner, style, lang);
   const ranks = rankings(report, inner, style, lang);
   if (ranks.length) body.push(style.border('─'.repeat(inner)), ...ranks);
-  const note = punchline(report, lang);
-  if (note) body.push('', style.stone(note));
+  const parts = punchlineParts(report, lang);
+  if (parts.length > 0) {
+    const joined = parts.join('  ');
+    if (framed && displayWidth(joined) > inner) body.push('', ...parts.map(style.stone));
+    else body.push('', style.stone(joined));
+  }
   lines.push(...(framed ? box(body, width, style.border) : body), '');
 
   const url = LODY_BRAND[lang].url;
@@ -517,7 +529,7 @@ export function renderSummary(report: Report, meta: SummaryMeta): string {
   const info = style.muted(stats.join('   '));
   if (displayWidth(action + info) + 2 <= width) lines.push(edges(action, info, width));
   else lines.push(info, action);
-  return lines.map(fit).join('\n') + '\n';
+  return lines.map((row) => margin + row).join('\n') + '\n';
 }
 
 /** Keep the selected day and keyboard hints on screen before adding optional sections. */
