@@ -19,6 +19,9 @@ export interface FeedbackTriageCopy {
     readonly assignee: string;
     readonly allAssignees: string;
     readonly unassigned: string;
+    readonly source: string;
+    readonly allSources: string;
+    readonly clear: string;
   };
   readonly sort: {
     readonly label: string;
@@ -55,11 +58,16 @@ export interface FeedbackTriageCopy {
     readonly background: string;
     readonly nextSteps: string;
     readonly originalExcerpt: string;
+    readonly suggests: (label: string) => string;
   };
   readonly status: {
     readonly remaining: (count: number) => string;
     readonly emptyDeck: string;
     readonly emptyList: string;
+    readonly emptyFiltered: string;
+    readonly pending: string;
+    readonly archived: string;
+    readonly tally: (dispatched: number, skipped: number) => string;
     readonly machineDisabled: string;
     readonly noMachine: string;
     readonly noOnlineMachine: string;
@@ -128,6 +136,9 @@ const EN_COPY: FeedbackTriageCopy = {
     assignee: 'Assignee',
     allAssignees: 'Anyone',
     unassigned: 'Unassigned',
+    source: 'Source',
+    allSources: 'All sources',
+    clear: 'Clear filters',
   },
   sort: {
     label: 'Sort by',
@@ -141,7 +152,7 @@ const EN_COPY: FeedbackTriageCopy = {
   actions: {
     openIntake: 'Intake session',
     syncing: 'Starting…',
-    syncCards: 'Analyze & Pull',
+    syncCards: 'Pull new feedback',
     openSettings: 'Settings',
     openSource: 'Open source',
     assign: 'Assign',
@@ -164,11 +175,16 @@ const EN_COPY: FeedbackTriageCopy = {
     background: 'Background',
     nextSteps: 'Next steps',
     originalExcerpt: 'Original excerpt',
+    suggests: (label) => `Agent suggests “${label}”`,
   },
   status: {
     remaining: (count) => `${count} remaining`,
-    emptyDeck: 'No pending cards',
+    emptyDeck: 'Every card is reviewed',
     emptyList: 'No cards in this view',
+    emptyFiltered: 'No cards match these filters',
+    pending: 'Pending',
+    archived: 'Archived',
+    tally: (dispatched, skipped) => `${dispatched} dispatched, ${skipped} skipped`,
     machineDisabled: 'Enable Feedback Triage on this machine in Settings → Plugins.',
     noMachine: 'Connect a machine before configuring Feedback Triage.',
     noOnlineMachine: 'Connect an online machine with Feedback Triage enabled.',
@@ -237,6 +253,9 @@ const ZH_COPY: FeedbackTriageCopy = {
     assignee: '指派人',
     allAssignees: '所有人',
     unassigned: '未指派',
+    source: '来源',
+    allSources: '全部来源',
+    clear: '清除筛选',
   },
   sort: {
     label: '排序方式',
@@ -250,7 +269,7 @@ const ZH_COPY: FeedbackTriageCopy = {
   actions: {
     openIntake: '查看采集会话',
     syncing: '启动中…',
-    syncCards: '让 Agent 拉取分析',
+    syncCards: '拉取新反馈',
     openSettings: '插件设置',
     openSource: '打开来源链接',
     assign: '指派',
@@ -273,11 +292,16 @@ const ZH_COPY: FeedbackTriageCopy = {
     background: '问题背景',
     nextSteps: '建议下一步',
     originalExcerpt: '原始内容摘录',
+    suggests: (label) => `Agent 建议「${label}」`,
   },
   status: {
     remaining: (count) => `剩余 ${count} 张`,
-    emptyDeck: '暂无待审阅卡片',
+    emptyDeck: '反馈都看完了',
     emptyList: '当前视图暂无卡片',
+    emptyFiltered: '没有符合筛选条件的卡片',
+    pending: '待审阅',
+    archived: '已归档',
+    tally: (dispatched, skipped) => `已派发 ${dispatched} 张，已跳过 ${skipped} 张`,
     machineDisabled: '请先在「设置 → 插件」中为当前机器启用反馈审阅插件。',
     noMachine: '请先连接一台机器后再配置反馈审阅插件。',
     noOnlineMachine: '请先连接在线机器并启用反馈审阅插件。',
@@ -303,7 +327,7 @@ const ZH_COPY: FeedbackTriageCopy = {
     defaultRepo: '默认 GitHub 仓库',
     defaultSortBy: '默认排序方式',
     leftSection: '左滑动作',
-    rightSection: '右滑动作（下拉菜单预设）',
+    rightSection: '右滑动作',
     addAction: '新增动作',
     newActionLabel: '自定义动作',
     defaultRight: '默认右滑',

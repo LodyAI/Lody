@@ -1,12 +1,8 @@
 import { useMemo, useState } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
 import { ClientHostProvider, type LodyClient } from '@lody/plugin-sdk/client';
-import type {
-  CreateSessionRequest,
-  MachineRef,
-  SessionRef,
-  WorkspaceRef,
-} from '@lody/plugin-sdk';
+import type { MatchedToolRenderProps } from '@lody/plugin-sdk/client';
+import type { CreateSessionRequest, MachineRef, SessionRef, WorkspaceRef } from '@lody/plugin-sdk';
 import {
   DEFAULT_TRIAGE_SETTINGS,
   FEEDBACK_TRIAGE_DESCRIPTOR_IDS,
@@ -16,7 +12,9 @@ import {
   type TriageGetDeckInput,
   type TriageSortBy,
 } from '@lody/shared/plugins/feedback-triage';
+import { InlineUpsertCardPreview } from '@/plugins/builtins/feedback-triage';
 import { FeedbackTriageScreen } from '@/plugins/builtins/feedback-triage/triage-deck-screen';
+import { FeedbackTriageSettingsPage } from '@/plugins/builtins/feedback-triage/triage-settings';
 import { SettingsStoryProviders } from './settings-story-shell';
 
 const STORY_WORKSPACE_ID = 'story-feedback-triage';
@@ -55,7 +53,8 @@ const INITIAL_CARDS: TriageCard[] = [
       '3. Verify mobile Safari wake recovery shares the same reset boundary.',
     ].join('\n'),
     suggestedAction: 'right',
-    suggestedReason: 'Reproducible P0 reconnect stall with clear root cause in transport lifecycle.',
+    suggestedReason:
+      'Reproducible P0 reconnect stall with clear root cause in transport lifecycle.',
     rawExcerpt:
       'Every morning when I open my MacBook, the running session spins on "Reconnecting..." until I press Cmd+R.',
     status: 'pending',
@@ -82,7 +81,8 @@ const INITIAL_CARDS: TriageCard[] = [
     nextSteps:
       '- Review cancellation semantics when switching away mid-fetch.\n- Confirm no stale cache survives daemon restart.',
     suggestedAction: 'right',
-    suggestedReason: 'Small, focused perf win; worth a quick agent review on invalidation edge cases.',
+    suggestedReason:
+      'Small, focused perf win; worth a quick agent review on invalidation edge cases.',
     status: 'pending',
     history: [],
     createdAt: Date.parse('2026-12-30T18:00:00Z'),
@@ -161,7 +161,13 @@ function sortStoryCards(cards: TriageCard[], sortBy: TriageSortBy): TriageCard[]
   return copy;
 }
 
-function FeedbackTriageStoryHarness({ initialCards }: { initialCards: TriageCard[] }) {
+function FeedbackTriageStoryHarness({
+  initialCards,
+  surface = 'deck',
+}: {
+  initialCards: TriageCard[];
+  surface?: 'deck' | 'settings' | 'transcript';
+}) {
   const [cards, setCards] = useState<TriageCard[]>(initialCards);
 
   const bindings = useMemo(
@@ -286,6 +292,9 @@ function FeedbackTriageStoryHarness({ initialCards }: { initialCards: TriageCard
             refresh: () => {},
           };
         }
+        if (descriptor.id === FEEDBACK_TRIAGE_DESCRIPTOR_IDS.getSettings) {
+          return { status: 'ready' as const, data: DEFAULT_TRIAGE_SETTINGS, refresh: () => {} };
+        }
         return { status: 'loading' as const };
       },
       useMutation: (_target: unknown, descriptor: { id: string }) => ({
@@ -338,12 +347,14 @@ function FeedbackTriageStoryHarness({ initialCards }: { initialCards: TriageCard
             setCards((prev) => prev.filter((card) => card.sourceKey !== sourceKey));
             return { deleted: true };
           }
+          if (descriptor.id === FEEDBACK_TRIAGE_DESCRIPTOR_IDS.saveSettings) return input;
           return {};
         },
       }),
       useLody: () =>
         ({
           settings: { open: () => {} },
+          screens: { open: () => {} },
           ui: {
             toast: () => {},
             confirm: async () => true,
@@ -368,11 +379,64 @@ function FeedbackTriageStoryHarness({ initialCards }: { initialCards: TriageCard
     <div style={{ height: '100vh', width: '100vw', overflow: 'hidden' }}>
       <SettingsStoryProviders>
         <ClientHostProvider value={bindings as never}>
-          <FeedbackTriageScreen workspace={WORKSPACE_REF} params={{}} />
+          {surface === 'deck' ? (
+            <FeedbackTriageScreen workspace={WORKSPACE_REF} params={{}} />
+          ) : (
+            <div style={{ height: '100%', overflowY: 'auto' }}>
+              <div style={{ maxWidth: 720, margin: '0 auto', padding: 24 }}>
+                {surface === 'settings' ? (
+                  <FeedbackTriageSettingsPage
+                    pluginId={FEEDBACK_TRIAGE_PLUGIN_ID}
+                    version="0.1.0"
+                    workspace={WORKSPACE_REF}
+                  />
+                ) : (
+                  <TranscriptCards />
+                )}
+              </div>
+            </div>
+          )}
         </ClientHostProvider>
       </SettingsStoryProviders>
     </div>
   );
+}
+
+/** What an Agent's `upsert_card` call looks like in the conversation: saving, saved, duplicate. */
+function TranscriptCards() {
+  const [saving, added, duplicate] = INITIAL_CARDS;
+  const session = {
+    workspaceId: STORY_WORKSPACE_ID,
+    machineId: STORY_MACHINE_ID,
+    sessionId: 'story-analyzer-1',
+  } as SessionRef;
+  const calls = [
+    { card: saving!, status: 'running', rawOutput: undefined },
+    {
+      card: added!,
+      status: 'completed',
+      rawOutput: { created: true, deduplicated: false, sourceKey: added!.sourceKey, card: added },
+    },
+    {
+      card: duplicate!,
+      status: 'completed',
+      rawOutput: {
+        created: false,
+        deduplicated: true,
+        sourceKey: duplicate!.sourceKey,
+        card: duplicate,
+      },
+    },
+  ];
+  return calls.map(({ card, status, rawOutput }) => (
+    <InlineUpsertCardPreview
+      key={card.sourceKey}
+      {...({
+        session,
+        call: { title: 'upsert_card', status, rawInput: card, rawOutput },
+      } as unknown as MatchedToolRenderProps)}
+    />
+  ));
 }
 
 const meta: Meta<typeof FeedbackTriageStoryHarness> = {
@@ -396,4 +460,12 @@ export const InboxZero: Story = {
   args: {
     initialCards: INITIAL_CARDS.filter((card) => card.status !== 'pending'),
   },
+};
+
+export const Settings: Story = {
+  args: { initialCards: INITIAL_CARDS, surface: 'settings' },
+};
+
+export const TranscriptPreview: Story = {
+  args: { initialCards: INITIAL_CARDS, surface: 'transcript' },
 };

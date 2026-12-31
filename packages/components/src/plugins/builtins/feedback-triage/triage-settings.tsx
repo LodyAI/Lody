@@ -1,7 +1,7 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { Plus, RotateCcw, Star, Trash2 } from 'lucide-react';
+import { ChevronRight, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import {
   lodyQueries,
   useLody,
@@ -16,11 +16,12 @@ import {
 import { Alert } from '@lody/ui/alert';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
+import { Collapsible } from '@lody/ui/collapsible';
 import { Input } from '@lody/ui/input';
 import { Select } from '@lody/ui/select';
 import { Textarea } from '@lody/ui/textarea';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { duration, ease, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   DEFAULT_TRIAGE_SETTINGS,
   type TriageActionPreset,
@@ -48,42 +49,67 @@ const styles = stylex.create({
     width: { default: '100%', '@media (min-width: 640px)': '260px' },
     maxWidth: '100%',
   },
-  presetStack: {
+  presetHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    minHeight: '44px',
+    paddingInlineEnd: space[3],
+  },
+  presetTrigger: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    flex: '1 1 0%',
+    minWidth: 0,
+    alignSelf: 'stretch',
+    paddingBlock: 0,
+    paddingInlineStart: space[4],
+    paddingInlineEnd: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: colors.label,
+    fontFamily: 'inherit',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    textAlign: 'start',
+    cursor: 'pointer',
+  },
+  presetName: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    flexShrink: 0,
+    maxWidth: '50%',
+  },
+  presetHint: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: text.footnoteSize,
+    color: colors.tertiaryLabel,
+  },
+  presetChevron: {
+    color: colors.tertiaryLabel,
+    transitionProperty: 'transform',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
+  },
+  presetChevronOpen: { transform: 'rotate(90deg)' },
+  presetFields: {
     display: 'flex',
     flexDirection: 'column',
     gap: space[3],
     paddingInline: space[4],
-    paddingBlock: space[3],
-  },
-  presetCard: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[3],
-    padding: space[3],
-    borderRadius: radius.medium,
-    cornerShape: corner.shape,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.background,
-  },
-  presetHeader: {
-    display: 'flex',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: space[2],
+    paddingTop: space[1],
+    paddingBottom: space[4],
   },
   presetInputsRow: {
     display: 'grid',
     gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
     gap: space[2],
     width: '100%',
-  },
-  presetActions: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[1.5],
   },
   fieldStack: {
     display: 'flex',
@@ -118,6 +144,7 @@ const styles = stylex.create({
   icon14: {
     width: '14px',
     height: '14px',
+    flexShrink: 0,
   },
 });
 
@@ -139,6 +166,98 @@ function makePresetId(label: string, existing: readonly TriageActionPreset[]): s
   return `${slug}-${suffix}`;
 }
 
+/** One swipe action: a line that names it, opening onto what it sends. */
+function ActionPresetRow({
+  preset,
+  roleItems,
+  roleAriaLabel,
+  open,
+  onOpenChange,
+  onChange,
+  copy,
+  children,
+}: {
+  preset: TriageActionPreset;
+  roleItems: ReadonlyArray<{ value: string; label: string }>;
+  roleAriaLabel: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onChange: (patch: Partial<TriageActionPreset>) => void;
+  copy: FeedbackTriageCopy;
+  /** Controls that belong to the line itself, such as removing it. */
+  children?: ReactNode;
+}) {
+  return (
+    <Collapsible.Root open={open} onOpenChange={onOpenChange}>
+      <div {...stylex.props(styles.presetHeader)}>
+        <Collapsible.Trigger
+          render={(props) => (
+            <button {...props} type="button" {...stylex.props(styles.presetTrigger)}>
+              <ChevronRight
+                aria-hidden="true"
+                {...stylex.props(
+                  styles.icon14,
+                  styles.presetChevron,
+                  open && styles.presetChevronOpen
+                )}
+              />
+              <span {...stylex.props(styles.presetName)}>{preset.label}</span>
+              {open ? null : (
+                <span {...stylex.props(styles.presetHint)}>
+                  {preset.promptTemplate.split('\n')[0]}
+                </span>
+              )}
+            </button>
+          )}
+        />
+        {children}
+      </div>
+      <Collapsible.Panel>
+        <div {...stylex.props(styles.presetFields)}>
+          <div {...stylex.props(styles.presetInputsRow)}>
+            <label {...stylex.props(styles.fieldStack)}>
+              <span {...stylex.props(styles.fieldLabel)}>{copy.settings.buttonLabel}</span>
+              <Input
+                value={preset.label}
+                onChange={(event) => onChange({ label: event.currentTarget.value })}
+              />
+            </label>
+            <div {...stylex.props(styles.fieldStack)}>
+              <span {...stylex.props(styles.fieldLabel)}>{copy.settings.roleOverride}</span>
+              <Select.Root
+                items={roleItems}
+                value={preset.roleId ?? UNSET_VALUE}
+                onValueChange={(next) =>
+                  onChange({ roleId: next && next !== UNSET_VALUE ? next : undefined })
+                }
+              >
+                <Select.Trigger aria-label={roleAriaLabel}>
+                  <Select.Value />
+                </Select.Trigger>
+                <Select.Content>
+                  {roleItems.map((item) => (
+                    <Select.Item key={item.value} value={item.value}>
+                      {item.label}
+                    </Select.Item>
+                  ))}
+                </Select.Content>
+              </Select.Root>
+            </div>
+          </div>
+          <label {...stylex.props(styles.fieldStack)}>
+            <span {...stylex.props(styles.fieldLabel)}>{copy.settings.promptTemplate}</span>
+            <Textarea
+              rows={5}
+              value={preset.promptTemplate}
+              onChange={(event) => onChange({ promptTemplate: event.currentTarget.value })}
+            />
+          </label>
+        </div>
+      </Collapsible.Panel>
+    </Collapsible.Root>
+  );
+}
+
 function MachineTriageSettingsForm({
   machine,
   roles,
@@ -156,6 +275,15 @@ function MachineTriageSettingsForm({
 
   const [draft, setDraft] = useState<TriageSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [openPresets, setOpenPresets] = useState<ReadonlySet<string>>(() => new Set());
+  const setPresetOpen = (key: string, open: boolean) => {
+    setOpenPresets((prev) => {
+      const next = new Set(prev);
+      if (open) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  };
 
   const serverSettings = settingsQuery.status === 'ready' ? settingsQuery.data : null;
 
@@ -237,22 +365,16 @@ function MachineTriageSettingsForm({
   };
 
   const addRightPreset = () => {
-    setDraft((prev) => {
-      const base = prev ?? settingsQuery.data;
-      const label = copy.settings.newActionLabel;
-      const id = makePresetId(label, base.rightActions);
-      return {
-        ...base,
-        rightActions: [
-          ...base.rightActions,
-          {
-            id,
-            label,
-            promptTemplate: 'Follow up on this item:\n\n{{card}}',
-          },
-        ],
-      };
+    const label = copy.settings.newActionLabel;
+    const id = makePresetId(label, current.rightActions);
+    setDraft({
+      ...current,
+      rightActions: [
+        ...current.rightActions,
+        { id, label, promptTemplate: 'Follow up on this item:\n\n{{card}}' },
+      ],
     });
+    setPresetOpen(`right:${id}`, true);
   };
 
   const removeRightPreset = (index: number) => {
@@ -279,10 +401,13 @@ function MachineTriageSettingsForm({
     }));
     if (!current.leftAction.label.trim() || !current.leftAction.promptTemplate.trim()) {
       setError(copy.settings.validationLeft);
+      setPresetOpen('left', true);
       return;
     }
-    if (cleanedRight.some((action) => !action.label || !action.promptTemplate)) {
+    const incomplete = cleanedRight.find((action) => !action.label || !action.promptTemplate);
+    if (incomplete) {
       setError(copy.settings.validationRight);
+      setPresetOpen(`right:${incomplete.id}`, true);
       return;
     }
     const payload: TriageSettings = {
@@ -381,9 +506,7 @@ function MachineTriageSettingsForm({
               aria-label={copy.settings.defaultRepo}
               value={current.defaultRepo ?? ''}
               placeholder="LodyAI/Lody"
-              onChange={(event) =>
-                setDraft({ ...current, defaultRepo: event.currentTarget.value })
-              }
+              onChange={(event) => setDraft({ ...current, defaultRepo: event.currentTarget.value })}
             />
           </div>
         </CompactRow>
@@ -416,160 +539,64 @@ function MachineTriageSettingsForm({
       </CompactSection>
 
       <CompactSection boxed title={copy.settings.leftSection}>
-        <div {...stylex.props(styles.presetStack)}>
-          <div {...stylex.props(styles.presetInputsRow)}>
-            <label {...stylex.props(styles.fieldStack)}>
-              <span {...stylex.props(styles.fieldLabel)}>{copy.settings.buttonLabel}</span>
-              <Input
-                value={current.leftAction.label}
-                onChange={(event) =>
-                  setDraft({
-                    ...current,
-                    leftAction: { ...current.leftAction, label: event.currentTarget.value },
-                  })
-                }
-              />
-            </label>
-            <div {...stylex.props(styles.fieldStack)}>
-              <span {...stylex.props(styles.fieldLabel)}>{copy.settings.roleOverride}</span>
-              <Select.Root
-                items={overrideRoleItems}
-                value={current.leftAction.roleId ?? UNSET_VALUE}
-                onValueChange={(next) =>
-                  setDraft({
-                    ...current,
-                    leftAction: {
-                      ...current.leftAction,
-                      roleId: next && next !== UNSET_VALUE ? next : undefined,
-                    },
-                  })
-                }
-              >
-                <Select.Trigger aria-label={copy.settings.leftRoleOverride}>
-                  <Select.Value />
-                </Select.Trigger>
-                <Select.Content>
-                  {overrideRoleItems.map((item) => (
-                    <Select.Item key={item.value} value={item.value}>
-                      {item.label}
-                    </Select.Item>
-                  ))}
-                </Select.Content>
-              </Select.Root>
-            </div>
-          </div>
-          <label {...stylex.props(styles.fieldStack)}>
-            <span {...stylex.props(styles.fieldLabel)}>{copy.settings.promptTemplate}</span>
-            <Textarea
-              rows={4}
-              value={current.leftAction.promptTemplate}
-              onChange={(event) =>
-                setDraft({
-                  ...current,
-                  leftAction: {
-                    ...current.leftAction,
-                    promptTemplate: event.currentTarget.value,
-                  },
-                })
-              }
-            />
-          </label>
-        </div>
+        <ActionPresetRow
+          preset={current.leftAction}
+          roleItems={overrideRoleItems}
+          roleAriaLabel={copy.settings.leftRoleOverride}
+          open={openPresets.has('left')}
+          onOpenChange={(open) => setPresetOpen('left', open)}
+          onChange={(patch) =>
+            setDraft({ ...current, leftAction: { ...current.leftAction, ...patch } })
+          }
+          copy={copy}
+        />
       </CompactSection>
 
       <CompactSection
         boxed
         title={copy.settings.rightSection}
         actions={
-          <Button size="mini" variant="secondary" onClick={addRightPreset}>
+          <Button icon={false} size="small" variant="ghost" onClick={addRightPreset}>
             <Plus {...stylex.props(styles.icon14)} />
             {copy.settings.addAction}
           </Button>
         }
       >
-        <div {...stylex.props(styles.presetStack)}>
-          {current.rightActions.map((preset, index) => {
-            const isDefault = preset.id === current.defaultRightActionId;
-            return (
-              <div key={preset.id} {...stylex.props(styles.presetCard)}>
-                <div {...stylex.props(styles.presetHeader)}>
-                  <Badge tone={isDefault ? 'running' : 'neutral'}>
-                    {isDefault ? copy.settings.defaultRight : `#${index + 1}`}
-                  </Badge>
-                  <div {...stylex.props(styles.presetActions)}>
-                    {!isDefault ? (
-                      <Button
-                        size="mini"
-                        variant="ghost"
-                        onClick={() =>
-                          setDraft({ ...current, defaultRightActionId: preset.id })
-                        }
-                      >
-                        <Star {...stylex.props(styles.icon14)} />
-                        {copy.settings.setDefault}
-                      </Button>
-                    ) : null}
-                    {current.rightActions.length > 1 ? (
-                      <Button
-                        icon
-                        size="mini"
-                        variant="ghost"
-                        aria-label={copy.actions.delete}
-                        onClick={() => removeRightPreset(index)}
-                      >
-                        <Trash2 {...stylex.props(styles.icon14)} />
-                      </Button>
-                    ) : null}
-                  </div>
-                </div>
-                <div {...stylex.props(styles.presetInputsRow)}>
-                  <label {...stylex.props(styles.fieldStack)}>
-                    <span {...stylex.props(styles.fieldLabel)}>{copy.settings.buttonLabel}</span>
-                    <Input
-                      value={preset.label}
-                      onChange={(event) =>
-                        updateRightPreset(index, { label: event.currentTarget.value })
-                      }
-                    />
-                  </label>
-                  <div {...stylex.props(styles.fieldStack)}>
-                    <span {...stylex.props(styles.fieldLabel)}>{copy.settings.roleOverride}</span>
-                    <Select.Root
-                      items={overrideRoleItems}
-                      value={preset.roleId ?? UNSET_VALUE}
-                      onValueChange={(next) =>
-                        updateRightPreset(index, {
-                          roleId: next && next !== UNSET_VALUE ? next : undefined,
-                        })
-                      }
-                    >
-                      <Select.Trigger aria-label={`${preset.label} role`}>
-                        <Select.Value />
-                      </Select.Trigger>
-                      <Select.Content>
-                        {overrideRoleItems.map((item) => (
-                          <Select.Item key={item.value} value={item.value}>
-                            {item.label}
-                          </Select.Item>
-                        ))}
-                      </Select.Content>
-                    </Select.Root>
-                  </div>
-                </div>
-                <label {...stylex.props(styles.fieldStack)}>
-                  <span {...stylex.props(styles.fieldLabel)}>{copy.settings.promptTemplate}</span>
-                  <Textarea
-                    rows={3}
-                    value={preset.promptTemplate}
-                    onChange={(event) =>
-                      updateRightPreset(index, { promptTemplate: event.currentTarget.value })
-                    }
-                  />
-                </label>
-              </div>
-            );
-          })}
-        </div>
+        {current.rightActions.map((preset, index) => (
+          <ActionPresetRow
+            key={preset.id}
+            preset={preset}
+            roleItems={overrideRoleItems}
+            roleAriaLabel={`${preset.label} role`}
+            open={openPresets.has(`right:${preset.id}`)}
+            onOpenChange={(open) => setPresetOpen(`right:${preset.id}`, open)}
+            onChange={(patch) => updateRightPreset(index, patch)}
+            copy={copy}
+          >
+            {preset.id === current.defaultRightActionId ? (
+              <Badge>{copy.settings.defaultRight}</Badge>
+            ) : (
+              <Button
+                size="mini"
+                variant="ghost"
+                onClick={() => setDraft({ ...current, defaultRightActionId: preset.id })}
+              >
+                {copy.settings.setDefault}
+              </Button>
+            )}
+            {current.rightActions.length > 1 ? (
+              <Button
+                icon
+                size="mini"
+                variant="ghost"
+                aria-label={`${copy.actions.delete} ${preset.label}`}
+                onClick={() => removeRightPreset(index)}
+              >
+                <Trash2 {...stylex.props(styles.icon14)} />
+              </Button>
+            ) : null}
+          </ActionPresetRow>
+        ))}
       </CompactSection>
 
       <CompactSection boxed title={copy.settings.replySection}>
@@ -577,7 +604,7 @@ function MachineTriageSettingsForm({
           <label {...stylex.props(styles.fieldStack)}>
             <span {...stylex.props(styles.fieldLabel)}>{copy.settings.replyTemplateLabel}</span>
             <Textarea
-              rows={3}
+              rows={5}
               value={current.customReplyTemplate}
               onChange={(event) =>
                 setDraft({ ...current, customReplyTemplate: event.currentTarget.value })
@@ -665,9 +692,7 @@ function MachineTriageSettingsForm({
   );
 }
 
-export function FeedbackTriageSettingsPage({
-  workspace,
-}: Omit<MachineSettingsProps, 'machine'>) {
+export function FeedbackTriageSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine'>) {
   const { i18n } = useTranslation();
   const copy = useMemo(
     () => getFeedbackTriageCopy(i18n.resolvedLanguage ?? i18n.language),
@@ -713,8 +738,7 @@ export function FeedbackTriageSettingsPage({
 
   const machineItems = rows.map((row) => ({
     value: row.machine.machineId,
-    label:
-      row.presence === 'online' ? row.name : copy.status.machineOfflineLabel(row.name),
+    label: row.presence === 'online' ? row.name : copy.status.machineOfflineLabel(row.name),
   }));
 
   return (
@@ -730,10 +754,7 @@ export function FeedbackTriageSettingsPage({
                   if (next) setChosenMachine(next);
                 }}
               >
-                <Select.Trigger
-                  aria-label={copy.settings.machine}
-                  aria-labelledby={machineLabelId}
-                >
+                <Select.Trigger aria-label={copy.settings.machine} aria-labelledby={machineLabelId}>
                   <Select.Value />
                 </Select.Trigger>
                 <Select.Content>

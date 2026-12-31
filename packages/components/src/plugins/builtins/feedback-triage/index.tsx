@@ -2,14 +2,7 @@ import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import i18next from 'i18next';
 import * as stylex from '@stylexjs/stylex';
-import {
-  CircleDot,
-  ExternalLink,
-  GitPullRequest,
-  Layers,
-  MessageSquareText,
-  Sparkles,
-} from 'lucide-react';
+import { Layers } from 'lucide-react';
 import {
   SidebarRow,
   defineClientPlugin,
@@ -24,7 +17,7 @@ import {
 } from '@lody/plugin-sdk/client';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
-import { colors, shadow, sheen } from '@lody/ui/tokens/colors.stylex';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   FEEDBACK_TRIAGE_PLUGIN_ID,
@@ -32,6 +25,8 @@ import {
   TriageUpsertCardInputSchema,
   TriageUpsertCardOutputSchema,
 } from '@lody/shared/plugins/feedback-triage';
+import { renderInlineMarkdown } from '../../../components/settings/skill-markdown';
+import { PriorityBadge, SourceMark } from './card-parts';
 import { getFeedbackTriageCopy } from './copy';
 import { getDeckDescriptor, triageMachineInstallations } from './descriptors';
 import { FeedbackTriageScreen } from './triage-deck-screen';
@@ -42,28 +37,15 @@ const styles = stylex.create({
     width: '16px',
     height: '16px',
   },
+  // The same card the deck deals, small enough to sit in a conversation.
   toolCard: {
-    position: 'relative',
     marginTop: space[2],
+    paddingBlock: space[3],
+    paddingInline: space[4],
     borderRadius: radius.large,
     cornerShape: corner.shape,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: `color-mix(in oklab, transparent, ${colors.accent} 24%)`,
-    backgroundColor: colors.raisedBackground,
-    backgroundImage: sheen.raised,
+    backgroundColor: colors.elevatedBackground,
     boxShadow: shadow.card,
-    overflow: 'hidden',
-    display: 'flex',
-    flexDirection: 'column',
-  },
-  toolAccentBar: {
-    height: '2px',
-    width: '100%',
-    backgroundImage: `linear-gradient(90deg, ${colors.accent}, ${colors.success})`,
-  },
-  toolBody: {
-    padding: space[3],
     display: 'flex',
     flexDirection: 'column',
     gap: space[2],
@@ -72,31 +54,33 @@ const styles = stylex.create({
     display: 'flex',
     flexWrap: 'wrap',
     alignItems: 'center',
-    justifyContent: 'space-between',
     gap: space[2],
+    minHeight: '24px',
   },
-  toolMeta: {
-    display: 'flex',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    gap: space[1.5],
-  },
-  toolTitle: {
-    margin: 0,
-    fontSize: text.bodySize,
-    lineHeight: text.bodyLeading,
-    fontWeight: 600,
-    color: colors.label,
-  },
-  toolSummary: {
-    margin: 0,
+  toolStatus: {
+    marginInlineStart: 'auto',
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
-  icon14: {
-    width: '14px',
-    height: '14px',
+  toolTitle: {
+    margin: 0,
+    fontSize: text.calloutSize,
+    lineHeight: text.calloutLeading,
+    fontWeight: 600,
+    letterSpacing: text.headingTracking,
+    textWrap: 'balance',
+    color: colors.label,
+  },
+  toolSummary: {
+    margin: 0,
+    display: '-webkit-box',
+    WebkitBoxOrient: 'vertical',
+    WebkitLineClamp: 3,
+    overflow: 'hidden',
+    fontSize: text.subheadlineSize,
+    lineHeight: 1.55,
+    color: colors.secondaryLabel,
   },
 });
 
@@ -146,27 +130,9 @@ function InlineUpsertCardPreview({ call, session }: MatchedToolRenderProps) {
   const output =
     call.status === 'completed' ? TriageUpsertCardOutputSchema.safeParse(call.rawOutput) : null;
 
-  const sourceKind = output?.success
-    ? output.data.card.sourceKind
-    : input.success
-      ? input.data.sourceKind
-      : null;
-  const priority = output?.success
-    ? output.data.card.priority
-    : input.success
-      ? input.data.priority
-      : undefined;
-  const title = output?.success
-    ? output.data.card.title
-    : input.success
-      ? input.data.title
-      : call.title;
-  const summary = output?.success
-    ? output.data.card.summary
-    : input.success
-      ? input.data.summary
-      : undefined;
-  const badgeText = output?.success
+  // The saved card wins; until it exists, show what the Agent is writing.
+  const card = output?.success ? output.data.card : input.success ? input.data : null;
+  const statusText = output?.success
     ? output.data.deduplicated
       ? copy.status.deduplicated
       : output.data.created
@@ -178,55 +144,28 @@ function InlineUpsertCardPreview({ call, session }: MatchedToolRenderProps) {
 
   return (
     <div {...stylex.props(styles.toolCard)}>
-      <div {...stylex.props(styles.toolAccentBar)} aria-hidden="true" />
-      <div {...stylex.props(styles.toolBody)}>
-        <div {...stylex.props(styles.toolHeader)}>
-          <div {...stylex.props(styles.toolMeta)}>
-            {badgeText ? (
-              <Badge tone={output?.success && output.data.deduplicated ? 'neutral' : 'running'}>
-                {sourceKind === 'github_issue' ? (
-                  <CircleDot {...stylex.props(styles.icon14)} />
-                ) : sourceKind === 'github_pr' ? (
-                  <GitPullRequest {...stylex.props(styles.icon14)} />
-                ) : sourceKind === 'lody_feedback' ? (
-                  <MessageSquareText {...stylex.props(styles.icon14)} />
-                ) : (
-                  <Sparkles {...stylex.props(styles.icon14)} />
-                )}
-                {badgeText}
-              </Badge>
-            ) : null}
-            {priority ? (
-              <Badge
-                tone={
-                  priority === 'p0'
-                    ? 'danger'
-                    : priority === 'p1'
-                      ? 'warning'
-                      : priority === 'p2'
-                        ? 'running'
-                        : 'neutral'
-                }
-              >
-                {priority.toUpperCase()}
-              </Badge>
-            ) : null}
-            {output?.success ? <Badge tone="neutral">{output.data.sourceKey}</Badge> : null}
-          </div>
-          <Button
-            size="mini"
-            variant="secondary"
-            onClick={() =>
-              lody.screens.open({ workspaceId: session.workspaceId } as WorkspaceRef, 'deck')
-            }
-          >
-            <ExternalLink {...stylex.props(styles.icon14)} />
-            {copy.actions.openDeck}
-          </Button>
-        </div>
-        <p {...stylex.props(styles.toolTitle)}>{title}</p>
-        {summary ? <p {...stylex.props(styles.toolSummary)}>{summary}</p> : null}
+      <div {...stylex.props(styles.toolHeader)}>
+        {card ? (
+          <>
+            <SourceMark kind={card.sourceKind} sourceId={card.sourceId} copy={copy} />
+            <PriorityBadge priority={card.priority} />
+          </>
+        ) : null}
+        <span {...stylex.props(styles.toolStatus)}>{statusText}</span>
+        <Button
+          size="mini"
+          variant="secondary"
+          onClick={() =>
+            lody.screens.open({ workspaceId: session.workspaceId } as WorkspaceRef, 'deck')
+          }
+        >
+          {copy.actions.openDeck}
+        </Button>
       </div>
+      <p {...stylex.props(styles.toolTitle)}>{card?.title ?? call.title}</p>
+      {card ? (
+        <p {...stylex.props(styles.toolSummary)}>{renderInlineMarkdown(card.summary, 'summary')}</p>
+      ) : null}
     </div>
   );
 }
@@ -261,4 +200,9 @@ export default defineClientPlugin((lody) => {
   });
 });
 
-export { FeedbackTriageScreen, FeedbackTriageSettingsPage, FeedbackTriageSidebarEntry };
+export {
+  FeedbackTriageScreen,
+  FeedbackTriageSettingsPage,
+  FeedbackTriageSidebarEntry,
+  InlineUpsertCardPreview,
+};

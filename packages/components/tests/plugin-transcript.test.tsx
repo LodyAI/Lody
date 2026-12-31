@@ -2062,9 +2062,8 @@ it('replaces router history when opening or closing a plugin panel on the active
 });
 
 it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Agent and rolls back on failure', async () => {
-  const { FeedbackTriageScreen } = await import(
-    '../src/plugins/builtins/feedback-triage/triage-deck-screen'
-  );
+  const { FeedbackTriageScreen } =
+    await import('../src/plugins/builtins/feedback-triage/triage-deck-screen');
   const { SettingsStoryProviders } = await import('../src/stories/settings-story-shell');
   const { DEFAULT_TRIAGE_SETTINGS, FEEDBACK_TRIAGE_DESCRIPTOR_IDS, FEEDBACK_TRIAGE_PLUGIN_ID } =
     await import('@lody/shared/plugins/feedback-triage');
@@ -2114,7 +2113,10 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
     },
   ];
 
-  const createdSessions: Array<{ target: unknown; request: import('@lody/plugin-sdk').CreateSessionRequest }> = [];
+  const createdSessions: Array<{
+    target: unknown;
+    request: import('@lody/plugin-sdk').CreateSessionRequest;
+  }> = [];
   const appliedMutations: unknown[] = [];
   const deckQueryInputs: unknown[] = [];
   let failNextSessionCreate = false;
@@ -2142,7 +2144,14 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
         return {
           status: 'ready' as const,
           data: {
-            items: [{ machine: machineRef, name: 'Local Mac', presence: 'online' as const, agentConfigs: [] }],
+            items: [
+              {
+                machine: machineRef,
+                name: 'Local Mac',
+                presence: 'online' as const,
+                agentConfigs: [],
+              },
+            ],
           },
           refresh: () => {},
         };
@@ -2221,7 +2230,10 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
         },
         sessions: {
           open: () => {},
-          create: async (target: unknown, request: import('@lody/plugin-sdk').CreateSessionRequest) => {
+          create: async (
+            target: unknown,
+            request: import('@lody/plugin-sdk').CreateSessionRequest
+          ) => {
             if (failNextSessionCreate) {
               failNextSessionCreate = false;
               throw new Error('daemon offline');
@@ -2281,7 +2293,9 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
     vi.useFakeTimers();
 
     // Trigger right action ("Review it") and advance past the fly-out timer.
-    const rightBtn = container.querySelector<HTMLButtonElement>('[data-testid="triage-right-action"]');
+    const rightBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="triage-right-action"]'
+    );
     expect(rightBtn).not.toBeNull();
     await act(async () => {
       rightBtn!.click();
@@ -2329,6 +2343,27 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
     expect(container.textContent).toContain('daemon offline');
     expect(container.textContent).toContain('Sidebar unread indicator stays on attached chat');
     expect(replyInput!.value).toBe('Check desktop + web tabs');
+
+    // Arrow keys that move between tabs are not decisions; the same key on the page is.
+    const press = (target: EventTarget, key: string) =>
+      act(async () => {
+        target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    await press(container.querySelector('[role="tab"]')!, 'ArrowLeft');
+    expect(createdSessions).toHaveLength(1);
+    await press(document.body, 'ArrowLeft');
+    expect(createdSessions).toHaveLength(2);
+    expect(appliedMutations.at(-1)).toEqual(
+      expect.objectContaining({
+        input: expect.objectContaining({
+          direction: 'left',
+          actionLabel: 'Not planned',
+          sourceKey: 'lody:feedback:fb_77',
+        }),
+      })
+    );
+    expect(container.querySelector('[data-testid="triage-active-card"]')).toBeNull();
   } finally {
     vi.useRealTimers();
     await act(async () => root.unmount());

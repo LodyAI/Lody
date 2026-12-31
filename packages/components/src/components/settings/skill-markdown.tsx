@@ -107,6 +107,8 @@ const styles = stylex.create({
     lineHeight: 1.625,
     color: colors.label,
   },
+  reading: { fontSize: uiText.subheadlineSize, lineHeight: 1.6 },
+  readingList: { marginTop: { default: space[2], ':first-child': 0 } },
 });
 
 /** Parse a single line of inline Markdown into React nodes. */
@@ -205,11 +207,18 @@ function inlineText(nodes: React.ReactNode): string {
     .join('');
 }
 
-export function SkillMarkdownFallback({ content }: { content: string }) {
-  return renderSkillMarkdown(content, new GithubSlugger());
+export function SkillMarkdownFallback({
+  content,
+  size = 'compact',
+}: {
+  content: string;
+  /** `reading` sets prose one step up, for a surface whose job is reading it. */
+  size?: 'compact' | 'reading';
+}) {
+  return renderSkillMarkdown(content, new GithubSlugger(), size === 'reading');
 }
 
-function renderSkillMarkdown(content: string, slugger: GithubSlugger) {
+function renderSkillMarkdown(content: string, slugger: GithubSlugger, reading: boolean) {
   const lines = content.replace(/\r\n/g, '\n').split('\n');
   const blocks: React.ReactNode[] = [];
   let index = 0;
@@ -275,7 +284,7 @@ function renderSkillMarkdown(content: string, slugger: GithubSlugger) {
       }
       blocks.push(
         <blockquote key={key++} {...stylex.props(styles.quote)}>
-          {renderSkillMarkdown(quoted.join('\n'), slugger)}
+          {renderSkillMarkdown(quoted.join('\n'), slugger, reading)}
         </blockquote>
       );
       continue;
@@ -289,7 +298,14 @@ function renderSkillMarkdown(content: string, slugger: GithubSlugger) {
         index += 1;
       }
       blocks.push(
-        <ul key={key++} {...stylex.props(styles.list, styles.bullets)}>
+        <ul
+          key={key++}
+          {...stylex.props(
+            styles.list,
+            styles.bullets,
+            reading && [styles.reading, styles.readingList]
+          )}
+        >
           {items.map((item, itemIndex) => (
             <li key={itemIndex} {...stylex.props(styles.item)}>
               {renderInlineMarkdown(item, `ul${key}-${itemIndex}`)}
@@ -308,7 +324,14 @@ function renderSkillMarkdown(content: string, slugger: GithubSlugger) {
         index += 1;
       }
       blocks.push(
-        <ol key={key++} {...stylex.props(styles.list, styles.numbers)}>
+        <ol
+          key={key++}
+          {...stylex.props(
+            styles.list,
+            styles.numbers,
+            reading && [styles.reading, styles.readingList]
+          )}
+        >
           {items.map((item, itemIndex) => (
             <li key={itemIndex} {...stylex.props(styles.item)}>
               {renderInlineMarkdown(item, `ol${key}-${itemIndex}`)}
@@ -336,7 +359,7 @@ function renderSkillMarkdown(content: string, slugger: GithubSlugger) {
       index += 1;
     }
     blocks.push(
-      <p key={key++} {...stylex.props(styles.paragraph)}>
+      <p key={key++} {...stylex.props(styles.paragraph, reading && styles.reading)}>
         {renderInlineMarkdown(paragraph.join(' '), `p${key}`)}
       </p>
     );
