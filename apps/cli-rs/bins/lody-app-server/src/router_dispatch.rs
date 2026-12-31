@@ -45,12 +45,15 @@ use lody_app_protocol::{
 };
 #[cfg(feature = "desktop-next")]
 use lody_app_protocol::{
-    METHOD_AGENT_DELETE, METHOD_AGENT_RENAME, METHOD_AGENT_SELECT_SESSION_MODEL,
-    METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE, METHOD_AUTOMATION_CANCEL,
-    METHOD_AUTOMATION_CONFIGURE, METHOD_CALL_CANCEL, METHOD_CATALOG_CREATE, METHOD_CATALOG_DELETE,
-    METHOD_CATALOG_UPDATE, METHOD_DRAFT_CLEAR, METHOD_DRAFT_SAVE, METHOD_INPUT_ABANDON,
-    METHOD_INPUT_RETRY, METHOD_INPUT_SUBMIT, METHOD_INTERACTION_RESPOND,
-    METHOD_NAVIGATION_MOVE_SECTION, METHOD_NAVIGATION_MOVE_SESSION, METHOD_PROJECT_ADD,
+    METHOD_ADMISSION_DECIDE, METHOD_AGENT_DELETE, METHOD_AGENT_RENAME,
+    METHOD_AGENT_SELECT_SESSION_MODEL, METHOD_ATTACHMENT_CANCEL, METHOD_ATTACHMENT_STAGE,
+    METHOD_AUTH_CANCEL, METHOD_AUTH_RETRY, METHOD_AUTH_SIGN_OUT, METHOD_AUTH_START,
+    METHOD_AUTOMATION_CANCEL, METHOD_AUTOMATION_CONFIGURE, METHOD_CALL_CANCEL,
+    METHOD_CATALOG_CREATE, METHOD_CATALOG_DELETE, METHOD_CATALOG_UPDATE, METHOD_DRAFT_CLEAR,
+    METHOD_DRAFT_SAVE, METHOD_INPUT_ABANDON, METHOD_INPUT_RETRY, METHOD_INPUT_SUBMIT,
+    METHOD_INTERACTION_RESPOND, METHOD_LEDGER_AUDIT, METHOD_LEDGER_COMPARE,
+    METHOD_MACHINE_RESOLVE_CONFLICTS, METHOD_NAVIGATION_MOVE_SECTION,
+    METHOD_NAVIGATION_MOVE_SESSION, METHOD_PAIRING_START, METHOD_PROJECT_ADD,
     METHOD_PROJECT_ARCHIVE, METHOD_PROJECT_ENABLE, METHOD_PROJECT_REMOVE, METHOD_PROJECT_STOP,
     METHOD_PROVIDER_AUTHENTICATE, METHOD_PROVIDER_INSTALL, METHOD_PROVIDER_PROBE,
     METHOD_QUEUE_EDIT, METHOD_QUEUE_MOVE, METHOD_QUEUE_PROMOTE, METHOD_QUEUE_WITHDRAW,
@@ -58,8 +61,8 @@ use lody_app_protocol::{
     METHOD_SESSION_CREATE_TAB, METHOD_SESSION_DELETE, METHOD_SESSION_NEW_CHILD,
     METHOD_SESSION_RENAME, METHOD_SESSION_SET_ARCHIVED, METHOD_SESSION_SET_PINNED,
     METHOD_SETTINGS_CHANGE, METHOD_TURN_STOP, METHOD_VIEW_READ, METHOD_VIEW_WATCH,
-    METHOD_WATCH_CLOSE, METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_DETACH,
-    is_canonical_ui_control_method,
+    METHOD_WATCH_CLOSE, METHOD_WORKSPACE_ATTACH, METHOD_WORKSPACE_CREATE, METHOD_WORKSPACE_DETACH,
+    METHOD_WORKSPACE_RECONNECT, METHOD_WORKSPACE_SELECT, is_canonical_ui_control_method,
 };
 use lody_client::desktop_workspace::{
     DESKTOP_WORKSPACE_NAMESPACE, DesktopEventSink, DesktopWindow,
@@ -1544,6 +1547,37 @@ impl ReadySessionContext {
                         params,
                     ),
                 )
+                .await
+                {
+                    Ok(res) => self.send_next_ok(&call, priority, &res),
+                    Err(err) => self.send_next_err(&call, err, None, priority),
+                }
+                return;
+            }
+            METHOD_AUTH_START
+            | METHOD_AUTH_CANCEL
+            | METHOD_AUTH_RETRY
+            | METHOD_AUTH_SIGN_OUT
+            | METHOD_WORKSPACE_SELECT
+            | METHOD_WORKSPACE_CREATE
+            | METHOD_WORKSPACE_RECONNECT
+            | METHOD_PAIRING_START
+            | METHOD_ADMISSION_DECIDE
+            | METHOD_MACHINE_RESOLVE_CONFLICTS
+            | METHOD_LEDGER_AUDIT
+            | METHOD_LEDGER_COMPARE => {
+                let priority = if matches!(call.method, METHOD_AUTH_CANCEL | METHOD_AUTH_SIGN_OUT) {
+                    WirePriority::P0
+                } else {
+                    WirePriority::P1
+                };
+                let window = self.desktop_window();
+                match Box::pin(crate::router_helpers::cloud_commands::run_cloud_command(
+                    self,
+                    window,
+                    call.method,
+                    params,
+                ))
                 .await
                 {
                     Ok(res) => self.send_next_ok(&call, priority, &res),

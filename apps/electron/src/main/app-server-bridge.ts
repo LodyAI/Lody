@@ -31,11 +31,16 @@ import {
   JSONRPC_VERSION,
   LOCAL_WORKSPACES_SCOPE,
   MAX_CONTROL_MESSAGE_BYTES,
+  METHOD_ADMISSION_DECIDE,
   METHOD_AGENT_DELETE,
   METHOD_AGENT_RENAME,
   METHOD_AGENT_SELECT_SESSION_MODEL,
   METHOD_ATTACHMENT_CANCEL,
   METHOD_ATTACHMENT_STAGE,
+  METHOD_AUTH_CANCEL,
+  METHOD_AUTH_RETRY,
+  METHOD_AUTH_SIGN_OUT,
+  METHOD_AUTH_START,
   METHOD_AUTOMATION_CANCEL,
   METHOD_AUTOMATION_CONFIGURE,
   METHOD_CALL_CANCEL,
@@ -52,8 +57,12 @@ import {
   METHOD_INPUT_RETRY,
   METHOD_INPUT_SUBMIT,
   METHOD_INTERACTION_RESPOND,
+  METHOD_LEDGER_AUDIT,
+  METHOD_LEDGER_COMPARE,
+  METHOD_MACHINE_RESOLVE_CONFLICTS,
   METHOD_NAVIGATION_MOVE_SECTION,
   METHOD_NAVIGATION_MOVE_SESSION,
+  METHOD_PAIRING_START,
   METHOD_PROJECT_ADD,
   METHOD_PROJECT_ARCHIVE,
   METHOD_PROJECT_ENABLE,
@@ -85,7 +94,10 @@ import {
   METHOD_VIEW_WATCH,
   METHOD_WATCH_CLOSE,
   METHOD_WORKSPACE_ATTACH,
+  METHOD_WORKSPACE_CREATE,
   METHOD_WORKSPACE_DETACH,
+  METHOD_WORKSPACE_RECONNECT,
+  METHOD_WORKSPACE_SELECT,
   WINDOW_CONNECTION_LOST,
   WireFrameReassembler,
   WireFrameStreamDecoder,
@@ -355,7 +367,21 @@ const WORKSPACE_SCOPED_CANONICAL_METHODS = new Set<string>([
   METHOD_PROJECT_STOP,
   METHOD_AGENT_RENAME,
   METHOD_AGENT_DELETE,
-  METHOD_AGENT_SELECT_SESSION_MODEL
+  METHOD_AGENT_SELECT_SESSION_MODEL,
+  METHOD_WORKSPACE_SELECT,
+  METHOD_WORKSPACE_RECONNECT,
+  METHOD_ADMISSION_DECIDE,
+  METHOD_MACHINE_RESOLVE_CONFLICTS,
+  METHOD_LEDGER_AUDIT,
+  METHOD_LEDGER_COMPARE
+])
+
+const ACCOUNT_SCOPED_CANONICAL_METHODS = new Set<string>([
+  METHOD_AUTH_START,
+  METHOD_AUTH_CANCEL,
+  METHOD_AUTH_RETRY,
+  METHOD_AUTH_SIGN_OUT,
+  METHOD_WORKSPACE_CREATE
 ])
 
 // Matches Rust `router_dispatch.rs` (`action.starts_with("next")`) without
@@ -730,6 +756,24 @@ export function authorizeUiClientRpc(
       }
     }
     workspaceId = ws
+  } else if (ACCOUNT_SCOPED_CANONICAL_METHODS.has(normalized)) {
+    if (!isPlainObject(params)) {
+      return { ok: false, message: `${normalized} requires a params object` }
+    }
+    allowEmptyWorkspaceScope = true
+  } else if (normalized === METHOD_PAIRING_START) {
+    if (!isPlainObject(params)) {
+      return { ok: false, message: 'pairing/start requires a params object' }
+    }
+    if (Object.hasOwn(params, 'workspaceId') && params.workspaceId !== undefined) {
+      const ws = readNonEmptyString(params.workspaceId)
+      if (!ws) {
+        return { ok: false, message: 'pairing/start workspaceId must be a non-empty string' }
+      }
+      workspaceId = ws
+    } else {
+      allowEmptyWorkspaceScope = true
+    }
   } else if (WORKSPACE_SCOPED_CANONICAL_METHODS.has(normalized)) {
     if (!isPlainObject(params)) {
       return { ok: false, message: `${normalized} requires a params object` }

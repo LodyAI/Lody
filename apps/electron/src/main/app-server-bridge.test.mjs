@@ -21,11 +21,16 @@ import {
   JSONRPC_ERROR_CODES,
   JSONRPC_VERSION,
   LOCAL_WORKSPACES_SCOPE,
+  METHOD_ADMISSION_DECIDE,
   METHOD_AGENT_DELETE,
   METHOD_AGENT_RENAME,
   METHOD_AGENT_SELECT_SESSION_MODEL,
   METHOD_ATTACHMENT_CANCEL,
   METHOD_ATTACHMENT_STAGE,
+  METHOD_AUTH_CANCEL,
+  METHOD_AUTH_RETRY,
+  METHOD_AUTH_SIGN_OUT,
+  METHOD_AUTH_START,
   METHOD_AUTOMATION_CANCEL,
   METHOD_AUTOMATION_CONFIGURE,
   METHOD_CALL_CANCEL,
@@ -44,8 +49,12 @@ import {
   METHOD_INPUT_RETRY,
   METHOD_INPUT_SUBMIT,
   METHOD_INTERACTION_RESPOND,
+  METHOD_LEDGER_AUDIT,
+  METHOD_LEDGER_COMPARE,
+  METHOD_MACHINE_RESOLVE_CONFLICTS,
   METHOD_NAVIGATION_MOVE_SECTION,
   METHOD_NAVIGATION_MOVE_SESSION,
+  METHOD_PAIRING_START,
   METHOD_PROJECT_ADD,
   METHOD_PROJECT_ARCHIVE,
   METHOD_PROJECT_ENABLE,
@@ -78,7 +87,10 @@ import {
   METHOD_VIEW_WATCH,
   METHOD_WATCH_CLOSE,
   METHOD_WORKSPACE_ATTACH,
+  METHOD_WORKSPACE_CREATE,
   METHOD_WORKSPACE_DETACH,
+  METHOD_WORKSPACE_RECONNECT,
+  METHOD_WORKSPACE_SELECT,
   WIRE_FLAG_FIN,
   WireFrameReassembler,
   WireFrameStreamDecoder,
@@ -3541,11 +3553,16 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
   assert.equal(JSONRPC_ERROR_CODES.NOT_FOUND, -32008)
   assert.equal(JSONRPC_ERROR_CODES.CANCELLED, -32009)
   assert.deepEqual([...CANONICAL_UI_REQUEST_METHODS].sort(), [
+    'admission/decide',
     'agent/delete',
     'agent/rename',
     'agent/selectSessionModel',
     'attachment/cancel',
     'attachment/stage',
+    'auth/cancel',
+    'auth/retry',
+    'auth/signOut',
+    'auth/start',
     'automation/cancel',
     'automation/configure',
     'call/cancel',
@@ -3558,8 +3575,12 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
     'input/retry',
     'input/submit',
     'interaction/respond',
+    'ledger/audit',
+    'ledger/compare',
+    'machine/resolveConflicts',
     'navigation/moveSection',
     'navigation/moveSession',
+    'pairing/start',
     'project/add',
     'project/archive',
     'project/enable',
@@ -3588,7 +3609,10 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
     'view/watch',
     'watch/close',
     'workspace/attach',
-    'workspace/detach'
+    'workspace/create',
+    'workspace/detach',
+    'workspace/reconnect',
+    'workspace/select'
   ])
   assert.deepEqual([...CANONICAL_UI_CLIENT_NOTIFICATIONS], ['view/ack'])
   assert.deepEqual([...CANONICAL_UI_SERVER_NOTIFICATIONS].sort(), [
@@ -3597,6 +3621,8 @@ void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix
   ])
   assert.deepEqual([...CANONICAL_UI_CONTROL_METHODS].sort(), [
     'attachment/cancel',
+    'auth/cancel',
+    'auth/signOut',
     'automation/cancel',
     'call/cancel',
     'input/abandon',
@@ -4578,4 +4604,121 @@ void test('Phase 1C: scope/invalidated bypasses full CreditChannel backpressure 
     (m) => m.type === 'rpc-notification' && m.method === METHOD_SCOPE_INVALIDATED
   ).length
   assert.equal(afterFenceCount, beforeFenceCount + 1)
+})
+
+void test('Phase 4.1: all 12 Spec §3.2 cloud & E2EE canonical methods enforce auth scope and control lane', () => {
+  const emptyScope = { accountId: '', workspaceIds: [], accountEpoch: 1, workspaceEpoch: 1 }
+  const wsScope = {
+    accountId: 'acct-1',
+    workspaceIds: ['ws-a'],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+
+  // Account/window-scoped canonical methods allow empty workspaceIds but require object params.
+  const accountScoped = [
+    [METHOD_AUTH_START, { attemptId: 'att-1', method: 'browser' }],
+    [METHOD_AUTH_CANCEL, { attemptId: 'att-1' }],
+    [METHOD_AUTH_RETRY, {}],
+    [METHOD_AUTH_SIGN_OUT, { scope: 'currentAccount' }],
+    [
+      METHOD_WORKSPACE_CREATE,
+      { requestId: 'req-1', name: 'Vault', slug: 'vault', mode: 'encrypted' }
+    ]
+  ]
+  for (const [method, params] of accountScoped) {
+    assert.equal(CANONICAL_UI_REQUEST_METHODS.has(method), true, method)
+    assert.deepEqual(
+      authorizeUiClientRpc(method, params, emptyScope, true, true),
+      { ok: true, workspaceId: undefined },
+      `${method} should allow account-scoped empty workspaceIds`
+    )
+    assert.equal(
+      authorizeUiClientRpc(method, null, emptyScope, true, true).ok,
+      false,
+      `${method} must reject non-object params`
+    )
+  }
+
+  // Control lane classification for auth/cancel & auth/signOut only.
+  assert.equal(CANONICAL_UI_CONTROL_METHODS.has(METHOD_AUTH_CANCEL), true)
+  assert.equal(CANONICAL_UI_CONTROL_METHODS.has(METHOD_AUTH_SIGN_OUT), true)
+  assert.equal(CANONICAL_UI_CONTROL_METHODS.has(METHOD_AUTH_START), false)
+  assert.equal(CANONICAL_UI_CONTROL_METHODS.has(METHOD_AUTH_RETRY), false)
+
+  // Strictly workspace-scoped canonical methods reject missing, blank, and foreign workspaceIds.
+  const workspaceScoped = [
+    METHOD_WORKSPACE_SELECT,
+    METHOD_WORKSPACE_RECONNECT,
+    METHOD_ADMISSION_DECIDE,
+    METHOD_MACHINE_RESOLVE_CONFLICTS,
+    METHOD_LEDGER_AUDIT,
+    METHOD_LEDGER_COMPARE
+  ]
+  for (const method of workspaceScoped) {
+    assert.equal(CANONICAL_UI_REQUEST_METHODS.has(method), true, method)
+    assert.deepEqual(
+      authorizeUiClientRpc(method, { workspaceId: 'ws-a' }, wsScope, true, true),
+      { ok: true, workspaceId: 'ws-a' },
+      `${method} authorized workspace`
+    )
+    assert.equal(
+      authorizeUiClientRpc(method, { workspaceId: 'ws-foreign' }, wsScope, true, true).ok,
+      false,
+      `${method} foreign workspace rejected`
+    )
+    assert.equal(
+      authorizeUiClientRpc(method, {}, wsScope, true, true).ok,
+      false,
+      `${method} missing workspaceId rejected`
+    )
+    assert.equal(
+      authorizeUiClientRpc(method, { workspaceId: '   ' }, wsScope, true, true).ok,
+      false,
+      `${method} blank workspaceId rejected`
+    )
+    assert.equal(
+      authorizeUiClientRpc(method, null, wsScope, true, true).ok,
+      false,
+      `${method} non-object params rejected`
+    )
+  }
+
+  // pairing/start allows omitted workspaceId (account pairing per Spec §6.3),
+  // but strictly checks non-empty + authorized scope when workspaceId is provided.
+  assert.deepEqual(
+    authorizeUiClientRpc(METHOD_PAIRING_START, { attemptId: 'pair-1' }, emptyScope, true, true),
+    { ok: true, workspaceId: undefined }
+  )
+  assert.deepEqual(
+    authorizeUiClientRpc(
+      METHOD_PAIRING_START,
+      { workspaceId: 'ws-a', attemptId: 'pair-2' },
+      wsScope,
+      true,
+      true
+    ),
+    { ok: true, workspaceId: 'ws-a' }
+  )
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_PAIRING_START,
+      { workspaceId: 'ws-foreign', attemptId: 'pair-3' },
+      wsScope,
+      true,
+      true
+    ).ok,
+    false
+  )
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_PAIRING_START,
+      { workspaceId: '   ', attemptId: 'pair-4' },
+      wsScope,
+      true,
+      true
+    ).ok,
+    false
+  )
+  assert.equal(authorizeUiClientRpc(METHOD_PAIRING_START, null, wsScope, true, true).ok, false)
 })

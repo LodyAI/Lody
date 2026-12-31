@@ -197,6 +197,19 @@ export const METHOD_AGENT_RENAME = 'agent/rename' as const;
 export const METHOD_AGENT_DELETE = 'agent/delete' as const;
 export const METHOD_AGENT_SELECT_SESSION_MODEL = 'agent/selectSessionModel' as const;
 
+export const METHOD_AUTH_START = 'auth/start' as const;
+export const METHOD_AUTH_CANCEL = 'auth/cancel' as const;
+export const METHOD_AUTH_RETRY = 'auth/retry' as const;
+export const METHOD_AUTH_SIGN_OUT = 'auth/signOut' as const;
+export const METHOD_WORKSPACE_SELECT = 'workspace/select' as const;
+export const METHOD_WORKSPACE_CREATE = 'workspace/create' as const;
+export const METHOD_WORKSPACE_RECONNECT = 'workspace/reconnect' as const;
+export const METHOD_PAIRING_START = 'pairing/start' as const;
+export const METHOD_ADMISSION_DECIDE = 'admission/decide' as const;
+export const METHOD_MACHINE_RESOLVE_CONFLICTS = 'machine/resolveConflicts' as const;
+export const METHOD_LEDGER_AUDIT = 'ledger/audit' as const;
+export const METHOD_LEDGER_COMPARE = 'ledger/compare' as const;
+
 export const CANONICAL_UI_REQUEST_METHODS: ReadonlySet<string> = new Set<string>([
   METHOD_WORKSPACE_ATTACH,
   METHOD_WORKSPACE_DETACH,
@@ -246,6 +259,18 @@ export const CANONICAL_UI_REQUEST_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_AGENT_RENAME,
   METHOD_AGENT_DELETE,
   METHOD_AGENT_SELECT_SESSION_MODEL,
+  METHOD_AUTH_START,
+  METHOD_AUTH_CANCEL,
+  METHOD_AUTH_RETRY,
+  METHOD_AUTH_SIGN_OUT,
+  METHOD_WORKSPACE_SELECT,
+  METHOD_WORKSPACE_CREATE,
+  METHOD_WORKSPACE_RECONNECT,
+  METHOD_PAIRING_START,
+  METHOD_ADMISSION_DECIDE,
+  METHOD_MACHINE_RESOLVE_CONFLICTS,
+  METHOD_LEDGER_AUDIT,
+  METHOD_LEDGER_COMPARE,
 ]);
 
 export const CANONICAL_UI_CLIENT_NOTIFICATIONS: ReadonlySet<string> = new Set<string>([
@@ -265,6 +290,8 @@ export const CANONICAL_UI_CONTROL_METHODS: ReadonlySet<string> = new Set<string>
   METHOD_ATTACHMENT_CANCEL,
   METHOD_INPUT_ABANDON,
   METHOD_AUTOMATION_CANCEL,
+  METHOD_AUTH_CANCEL,
+  METHOD_AUTH_SIGN_OUT,
   METHOD_VIEW_ACK,
 ]);
 

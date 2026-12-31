@@ -110,6 +110,21 @@ pub const METHOD_AGENT_RENAME: &str = "agent/rename";
 pub const METHOD_AGENT_DELETE: &str = "agent/delete";
 pub const METHOD_AGENT_SELECT_SESSION_MODEL: &str = "agent/selectSessionModel";
 
+/// Canonical Phase 4.1 cloud, account, pairing, governance, and ledger methods
+/// (`specs/rust-app-server-protocol.md` §3.2).
+pub const METHOD_AUTH_START: &str = "auth/start";
+pub const METHOD_AUTH_CANCEL: &str = "auth/cancel";
+pub const METHOD_AUTH_RETRY: &str = "auth/retry";
+pub const METHOD_AUTH_SIGN_OUT: &str = "auth/signOut";
+pub const METHOD_WORKSPACE_SELECT: &str = "workspace/select";
+pub const METHOD_WORKSPACE_CREATE: &str = "workspace/create";
+pub const METHOD_WORKSPACE_RECONNECT: &str = "workspace/reconnect";
+pub const METHOD_PAIRING_START: &str = "pairing/start";
+pub const METHOD_ADMISSION_DECIDE: &str = "admission/decide";
+pub const METHOD_MACHINE_RESOLVE_CONFLICTS: &str = "machine/resolveConflicts";
+pub const METHOD_LEDGER_AUDIT: &str = "ledger/audit";
+pub const METHOD_LEDGER_COMPARE: &str = "ledger/compare";
+
 /// Returns `true` when `method` is one of the canonical `UiClient` wire methods.
 pub fn is_canonical_ui_method(method: &str) -> bool {
     matches!(
@@ -165,6 +180,18 @@ pub fn is_canonical_ui_method(method: &str) -> bool {
             | METHOD_AGENT_RENAME
             | METHOD_AGENT_DELETE
             | METHOD_AGENT_SELECT_SESSION_MODEL
+            | METHOD_AUTH_START
+            | METHOD_AUTH_CANCEL
+            | METHOD_AUTH_RETRY
+            | METHOD_AUTH_SIGN_OUT
+            | METHOD_WORKSPACE_SELECT
+            | METHOD_WORKSPACE_CREATE
+            | METHOD_WORKSPACE_RECONNECT
+            | METHOD_PAIRING_START
+            | METHOD_ADMISSION_DECIDE
+            | METHOD_MACHINE_RESOLVE_CONFLICTS
+            | METHOD_LEDGER_AUDIT
+            | METHOD_LEDGER_COMPARE
     )
 }
 
@@ -179,6 +206,8 @@ pub fn is_canonical_ui_control_method(method: &str) -> bool {
             | METHOD_ATTACHMENT_CANCEL
             | METHOD_INPUT_ABANDON
             | METHOD_AUTOMATION_CANCEL
+            | METHOD_AUTH_CANCEL
+            | METHOD_AUTH_SIGN_OUT
             | METHOD_VIEW_ACK
     )
 }
@@ -955,6 +984,102 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         result_type: Some("AgentSelectSessionModelResult"),
         summary: "Update the allowlisted agent/model selection for a session.",
     },
+    MethodDescriptor {
+        method: METHOD_AUTH_START,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "AuthStartParams",
+        result_type: Some("AuthStartResult"),
+        summary: "Start a supported account sign-in or verification attempt (secret-free).",
+    },
+    MethodDescriptor {
+        method: METHOD_AUTH_CANCEL,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "AuthCancelParams",
+        result_type: Some("AuthCancelResult"),
+        summary: "Cancel an in-flight authentication attempt on the control lane.",
+    },
+    MethodDescriptor {
+        method: METHOD_AUTH_RETRY,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "AuthRetryParams",
+        result_type: Some("AuthRetryResult"),
+        summary: "Recheck current account verification and directory status.",
+    },
+    MethodDescriptor {
+        method: METHOD_AUTH_SIGN_OUT,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "AuthSignOutParams",
+        result_type: Some("AuthSignOutResult"),
+        summary: "Sign out the current account generation on the control lane.",
+    },
+    MethodDescriptor {
+        method: METHOD_WORKSPACE_SELECT,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "WorkspaceSelectParams",
+        result_type: Some("WorkspaceSelectResult"),
+        summary: "Select an authorized or locked workspace for the current window.",
+    },
+    MethodDescriptor {
+        method: METHOD_WORKSPACE_CREATE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "WorkspaceCreateParams",
+        result_type: Some("WorkspaceCreateResult"),
+        summary: "Initiate or resume workspace creation with separated stage states.",
+    },
+    MethodDescriptor {
+        method: METHOD_WORKSPACE_RECONNECT,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "WorkspaceReconnectParams",
+        result_type: Some("WorkspaceReconnectResult"),
+        summary: "Start or join a reconnection check for an explicit workspace.",
+    },
+    MethodDescriptor {
+        method: METHOD_PAIRING_START,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "PairingStartParams",
+        result_type: Some("PairingStartResult"),
+        summary: "Start a secret-free personal device pairing attempt.",
+    },
+    MethodDescriptor {
+        method: METHOD_ADMISSION_DECIDE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "AdmissionDecideParams",
+        result_type: Some("AdmissionDecideResult"),
+        summary: "Approve or reject a member admission bound to device and key package version.",
+    },
+    MethodDescriptor {
+        method: METHOD_MACHINE_RESOLVE_CONFLICTS,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "MachineResolveConflictsParams",
+        result_type: Some("MachineResolveConflictsResult"),
+        summary: "Resolve owner-observed machine fork conflicts without exposing signing payloads.",
+    },
+    MethodDescriptor {
+        method: METHOD_LEDGER_AUDIT,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "LedgerAuditParams",
+        result_type: Some("LedgerAuditResult"),
+        summary: "Run a read-only ledger integrity and gap audit (no raw records).",
+    },
+    MethodDescriptor {
+        method: METHOD_LEDGER_COMPARE,
+        direction: MethodDirection::ClientToServerRequest,
+        allowed_roles: &[ClientRole::UiClient],
+        params_type: "LedgerCompareParams",
+        result_type: Some("LedgerCompareResult"),
+        summary: "Compare ledger positions and report relationship and proven prefix.",
+    },
 ];
 
 // ============================================================================
@@ -1707,8 +1832,16 @@ pub fn is_handshake_method(method: &str) -> bool {
 
 /// Returns `true` when `method` is forbidden on `UiClient` / `AgentRunner` app-server surfaces
 /// (key custody, KEK wrap/unwrap, passkey assertion, device pairing/recovery).
+///
+/// The canonical secret-free `pairing/start` request (`METHOD_PAIRING_START`) is narrowly
+/// exempted for `UiClient` per Spec §3.2 / §6.3; all other `pairing/*` methods and case
+/// variants remain strictly forbidden.
 pub fn is_app_server_ui_forbidden_method(method: &str) -> bool {
-    let lower = method.trim().to_ascii_lowercase();
+    let trimmed = method.trim();
+    if trimmed == METHOD_PAIRING_START {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
     APP_SERVER_UI_FORBIDDEN_METHODS.contains(&lower.as_str())
         || lower.starts_with("host/")
         || lower.starts_with("e2ee/")
