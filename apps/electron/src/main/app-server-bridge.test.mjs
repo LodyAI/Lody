@@ -13,16 +13,32 @@ import {
   APP_SERVER_PORT_MAX_QUEUE_BYTES,
   APP_SERVER_PORT_REPLENISH_THRESHOLD,
   APP_SERVER_PORT_WINDOW_BYTES,
+  CANONICAL_UI_CLIENT_NOTIFICATIONS,
+  CANONICAL_UI_CONTROL_METHODS,
+  CANONICAL_UI_REQUEST_METHODS,
+  CANONICAL_UI_SERVER_NOTIFICATIONS,
   CreditChannel,
+  JSONRPC_ERROR_CODES,
   JSONRPC_VERSION,
   LOCAL_WORKSPACES_SCOPE,
+  METHOD_CALL_CANCEL,
   METHOD_CLIENT_EXECUTE,
   METHOD_DAEMON_START,
   METHOD_DAEMON_STOP,
   METHOD_DESKTOP_WORKSPACE_EVENT,
   METHOD_INITIALIZE,
   METHOD_INITIALIZED,
+  METHOD_INPUT_SUBMIT,
+  METHOD_SCOPE_INVALIDATED,
+  METHOD_TURN_STOP,
   METHOD_UI_MINT_TOKEN,
+  METHOD_VIEW_ACK,
+  METHOD_VIEW_CHANGED,
+  METHOD_VIEW_READ,
+  METHOD_VIEW_WATCH,
+  METHOD_WATCH_CLOSE,
+  METHOD_WORKSPACE_ATTACH,
+  METHOD_WORKSPACE_DETACH,
   WIRE_FLAG_FIN,
   WireFrameReassembler,
   WireFrameStreamDecoder,
@@ -273,10 +289,14 @@ function makeFakeUdsServer(options = {}) {
           if (parsed.method === METHOD_INITIALIZED) {
             continue
           }
+          if (options.onRpc?.(parsed, sendRpcResponse, sock)) {
+            continue
+          }
           if (deferResponseIds.has(String(parsed.id)) || parsed.params?.defer === true) {
-            deferredReplies.set(String(parsed.id), () =>
-              sendRpcResponse(parsed.id, { ok: true, deferred: true })
-            )
+            const key = String(parsed.id)
+            const list = deferredReplies.get(key) ?? []
+            list.push(() => sendRpcResponse(parsed.id, { ok: true, deferred: true }))
+            deferredReplies.set(key, list)
             continue
           }
           if (
@@ -349,7 +369,7 @@ function makeFakeUdsServer(options = {}) {
       )
       const frames = splitIntoWireChunks({
         kind: 'rpc_json',
-        streamId: 0,
+        streamId: body.byteLength > 64 * 1024 ? 1 : 0,
         ackId: 0,
         payload: body,
         nextSeq: () => nextServerSeq++
@@ -375,11 +395,17 @@ function makeFakeUdsServer(options = {}) {
     },
     flushDeferred(id) {
       if (id !== undefined) {
-        deferredReplies.get(String(id))?.()
-        deferredReplies.delete(String(id))
+        const key = String(id)
+        const list = deferredReplies.get(key)
+        if (list) {
+          for (const fn of list) fn()
+          deferredReplies.delete(key)
+        }
         return
       }
-      for (const fn of deferredReplies.values()) fn()
+      for (const list of deferredReplies.values()) {
+        for (const fn of list) fn()
+      }
       deferredReplies.clear()
     },
     deferAllMatching(predicate) {
@@ -3343,4 +3369,822 @@ test('explicit Next cloud restricts UiClient to nextCloud, validates envelope, a
     ),
     false
   )
+})
+
+void test('Phase 1C: canonical wire constants and strict fail-closed auth matrix', () => {
+  assert.equal(JSONRPC_ERROR_CODES.PAYLOAD_TOO_LARGE, -32007)
+  assert.equal(JSONRPC_ERROR_CODES.NOT_FOUND, -32008)
+  assert.equal(JSONRPC_ERROR_CODES.CANCELLED, -32009)
+  assert.deepEqual([...CANONICAL_UI_REQUEST_METHODS].sort(), [
+    'call/cancel',
+    'input/submit',
+    'turn/stop',
+    'view/read',
+    'view/watch',
+    'watch/close',
+    'workspace/attach',
+    'workspace/detach'
+  ])
+  assert.deepEqual([...CANONICAL_UI_CLIENT_NOTIFICATIONS], ['view/ack'])
+  assert.deepEqual([...CANONICAL_UI_SERVER_NOTIFICATIONS].sort(), [
+    'scope/invalidated',
+    'view/changed'
+  ])
+  assert.deepEqual([...CANONICAL_UI_CONTROL_METHODS].sort(), [
+    'call/cancel',
+    'turn/stop',
+    'view/ack',
+    'watch/close',
+    'workspace/detach'
+  ])
+
+  const localScope = {
+    accountId: 'local:1',
+    workspaceIds: [LOCAL_WORKSPACES_SCOPE],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+  const wsScope = {
+    accountId: 'acct:1',
+    workspaceIds: ['ws-a'],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+  const attachedScopes = new Map([[11, 'ws-a']])
+  const activeWatches = new Map([[7, 'ws-a']])
+  const pendingRpcIds = new Set(['9'])
+  const ctx = { attachedScopes, activeWatches, pendingRpcIds, messageKind: 'request' }
+
+  for (const isNextBuild of [false, true]) {
+    // workspace/attach allows omitting workspaceId only for local isolated scope.
+    assert.equal(
+      authorizeUiClientRpc(METHOD_WORKSPACE_ATTACH, {}, localScope, isNextBuild).ok,
+      true
+    )
+    assert.equal(authorizeUiClientRpc(METHOD_WORKSPACE_ATTACH, {}, wsScope, isNextBuild).ok, false)
+    assert.equal(
+      authorizeUiClientRpc(METHOD_WORKSPACE_ATTACH, { workspaceId: '' }, localScope, isNextBuild)
+        .ok,
+      false
+    )
+    assert.equal(
+      authorizeUiClientRpc(METHOD_WORKSPACE_ATTACH, { workspaceId: 'ws-a' }, wsScope, isNextBuild)
+        .ok,
+      true
+    )
+    assert.equal(
+      authorizeUiClientRpc(METHOD_WORKSPACE_ATTACH, { workspaceId: 'ws-b' }, wsScope, isNextBuild)
+        .ok,
+      false
+    )
+
+    // workspace/detach requires attached scopeId.
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_WORKSPACE_DETACH,
+        { scopeId: 11 },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      true
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_WORKSPACE_DETACH,
+        { scopeId: 99 },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      false
+    )
+
+    // view/read supports Page, Point (InputReceipt), and Refresh by active watchId.
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_VIEW_READ,
+        {
+          query: { kind: 'badge', workspaceId: 'ws-a' },
+          window: { at: 'tail', rows: 1, bytes: 1024 }
+        },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      true
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_VIEW_READ,
+        {
+          query: {
+            kind: 'inputReceipt',
+            target: { workspaceId: 'ws-a', sessionId: 's1', machineId: 'm1' },
+            inputId: 'i1'
+          }
+        },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      true
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_VIEW_READ,
+        { watchId: 7, seenSeq: 0, ifRevision: 1 },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      true
+    )
+    // Fail closed for missing workspaceId, wrong workspace, unknown watchId.
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_VIEW_READ,
+        { query: { kind: 'badge' } },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      false
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_VIEW_READ,
+        { query: { kind: 'badge', workspaceId: 'ws-b' } },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      false
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_VIEW_READ,
+        { watchId: 999, seenSeq: 0, ifRevision: 1 },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      false
+    )
+
+    // view/watch checks workspaceId and replace ownership.
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_VIEW_WATCH,
+        {
+          query: { kind: 'badge', workspaceId: 'ws-a' },
+          window: { at: 'tail', rows: 1, bytes: 1024 },
+          replace: 7
+        },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      true
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_VIEW_WATCH,
+        {
+          query: { kind: 'badge', workspaceId: 'ws-b' },
+          window: { at: 'tail', rows: 1, bytes: 1024 },
+          replace: 7
+        },
+        { ...wsScope, workspaceIds: ['ws-a', 'ws-b'] },
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      false
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_VIEW_WATCH,
+        {
+          query: { kind: 'badge', workspaceId: 'ws-a' },
+          window: { at: 'tail', rows: 1, bytes: 1024 },
+          replace: 88
+        },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      false
+    )
+
+    // watch/close, call/cancel, input/submit, turn/stop.
+    assert.equal(
+      authorizeUiClientRpc(METHOD_WATCH_CLOSE, { watchId: 7 }, wsScope, isNextBuild, false, ctx).ok,
+      true
+    )
+    assert.equal(
+      authorizeUiClientRpc(METHOD_WATCH_CLOSE, { watchId: 8 }, wsScope, isNextBuild, false, ctx).ok,
+      false
+    )
+    assert.equal(
+      authorizeUiClientRpc(METHOD_CALL_CANCEL, { id: 9 }, wsScope, isNextBuild, false, ctx).ok,
+      true
+    )
+    assert.equal(
+      authorizeUiClientRpc(METHOD_CALL_CANCEL, { id: 10 }, wsScope, isNextBuild, false, ctx).ok,
+      false
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_INPUT_SUBMIT,
+        {
+          target: { workspaceId: 'ws-a', sessionId: 's1', machineId: 'm1' },
+          inputId: 'i1',
+          text: 'hi'
+        },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      true
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_INPUT_SUBMIT,
+        {
+          target: { workspaceId: 'ws-b', sessionId: 's1', machineId: 'm1' },
+          inputId: 'i1',
+          text: 'hi'
+        },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      false
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_TURN_STOP,
+        { target: { sessionId: 's1', machineId: 'm1' }, expectedTurnId: 't1' },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      false
+    )
+
+    // view/ack is permitted only as C→S notification for an active watch.
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_VIEW_ACK,
+        { watchId: 7, seenSeq: 1, revision: 2 },
+        wsScope,
+        isNextBuild,
+        false,
+        ctx
+      ).ok,
+      false
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_VIEW_ACK,
+        { watchId: 7, seenSeq: 1, revision: 2 },
+        wsScope,
+        isNextBuild,
+        false,
+        {
+          ...ctx,
+          messageKind: 'notification'
+        }
+      ).ok,
+      true
+    )
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_VIEW_ACK,
+        { watchId: 8, seenSeq: 1, revision: 2 },
+        wsScope,
+        isNextBuild,
+        false,
+        {
+          ...ctx,
+          messageKind: 'notification'
+        }
+      ).ok,
+      false
+    )
+  }
+
+  // S→C notifications fail closed for unknown watchId / scopeId or unauthorized workspace.
+  assert.equal(
+    authorizeUiClientNotification(
+      METHOD_VIEW_CHANGED,
+      { watchId: 7, seq: 1, state: 'dirty' },
+      wsScope,
+      true,
+      false,
+      {
+        attachedScopes,
+        activeWatches
+      }
+    ),
+    true
+  )
+  assert.equal(
+    authorizeUiClientNotification(
+      METHOD_VIEW_CHANGED,
+      { watchId: 99, seq: 1, state: 'dirty' },
+      wsScope,
+      true,
+      false,
+      {
+        attachedScopes,
+        activeWatches
+      }
+    ),
+    false
+  )
+  assert.equal(
+    authorizeUiClientNotification(
+      METHOD_VIEW_CHANGED,
+      { watchId: 7, seq: 1, state: 'dirty' },
+      { ...wsScope, workspaceIds: ['ws-other'] },
+      true,
+      false,
+      { attachedScopes, activeWatches }
+    ),
+    false
+  )
+  assert.equal(
+    authorizeUiClientNotification(METHOD_SCOPE_INVALIDATED, { scopeId: 11 }, wsScope, true, false, {
+      attachedScopes,
+      activeWatches
+    }),
+    true
+  )
+  // Revocation must still be delivered even after scope.workspaceIds has been narrowed or emptied.
+  assert.equal(
+    authorizeUiClientNotification(
+      METHOD_SCOPE_INVALIDATED,
+      { scopeId: 11 },
+      { ...wsScope, workspaceIds: [] },
+      true,
+      false,
+      { attachedScopes, activeWatches }
+    ),
+    true
+  )
+  assert.equal(
+    authorizeUiClientNotification(
+      METHOD_SCOPE_INVALIDATED,
+      { scopeId: 11 },
+      { ...wsScope, workspaceIds: ['ws-other'] },
+      true,
+      false,
+      { attachedScopes, activeWatches }
+    ),
+    true
+  )
+  assert.equal(
+    authorizeUiClientNotification(METHOD_SCOPE_INVALIDATED, { scopeId: 12 }, wsScope, true, false, {
+      attachedScopes,
+      activeWatches
+    }),
+    false
+  )
+})
+
+void test('Phase 1C: preserves numeric RequestId, enforces scope/watch lifecycle, and sets p0 control priority', async (t) => {
+  const server = makeFakeUdsServer({
+    onRpc(parsed, sendRpcResponse) {
+      if (parsed.method === METHOD_WORKSPACE_ATTACH) {
+        const ws = parsed.params?.workspaceId
+        if (ws === 'ws-evil') {
+          sendRpcResponse(parsed.id, { scopeId: 50, workspaceId: 'ws-evil' })
+          return true
+        }
+        sendRpcResponse(parsed.id, { scopeId: 11, workspaceId: ws })
+        return true
+      }
+      if (parsed.method === METHOD_VIEW_WATCH) {
+        if (parsed.params?.query?.sessionId === 'fail-watch') {
+          sendRpcResponse(parsed.id, undefined, { code: -32008, message: 'not found' })
+          return true
+        }
+        sendRpcResponse(parsed.id, {
+          scopeId: 11,
+          push: null,
+          page: {
+            revision: 1,
+            items: [],
+            before: null,
+            after: null,
+            consistency: 'snapshot',
+            coverage: 'complete',
+            sync: 'local'
+          }
+        })
+        return true
+      }
+      if (parsed.method === METHOD_VIEW_READ && parsed.params?.defer === true) {
+        return false
+      }
+      if (
+        parsed.method === METHOD_WATCH_CLOSE ||
+        parsed.method === METHOD_CALL_CANCEL ||
+        parsed.method === METHOD_TURN_STOP ||
+        parsed.method === METHOD_WORKSPACE_DETACH
+      ) {
+        sendRpcResponse(parsed.id, { ok: true })
+        return true
+      }
+      return false
+    }
+  })
+  await server.start()
+  t.after(() => server.close())
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({ parentPort, isNextBuild: true })
+  t.after(() => runtime.shutdown('test_cleanup'))
+
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: server.sockPath,
+    uiToken: 'ui-p1c-token',
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+  const pair = new MockPortPair()
+  const client = new AppServerBridgeClient()
+  t.after(() => client.close('test_done'))
+  const notes = []
+  client.onNotification((ev) => notes.push(ev))
+  client.attachPort(pair.port1)
+  const ready = new Promise((resolve) => client.onReady(resolve))
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 910,
+      scope: { accountId: 'acct-1', workspaceIds: ['ws-a'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair.port2]
+  )
+  await ready
+
+  const serverSock = server.getSockets()[0]
+  assert.ok(serverSock)
+
+  // Invalid u32 IDs fail closed without hitting the server.
+  const badIdReply = await new Promise((resolve) => {
+    const prev = client.onNotification
+    void prev
+    const orig = pair.port1.onmessage
+    pair.port1.onmessage = (ev) => {
+      if (ev.data?.type === 'rpc-response' && ev.data?.id === 0) {
+        pair.port1.onmessage = orig
+        resolve(ev.data)
+        return
+      }
+      orig?.(ev)
+    }
+    pair.port1.postMessage({
+      type: 'rpc-request',
+      id: 0,
+      method: METHOD_VIEW_WATCH,
+      params: {
+        query: { kind: 'badge', workspaceId: 'ws-a' },
+        window: { at: 'tail', rows: 1, bytes: 1024 }
+      }
+    })
+  })
+  assert.equal(badIdReply.error?.code, JSONRPC_ERROR_CODES.INVALID_REQUEST)
+
+  // 1. workspace/attach with numeric id 1 populates attachedScopes (11 -> ws-a).
+  const attachRes = await client.request(
+    METHOD_WORKSPACE_ATTACH,
+    { workspaceId: 'ws-a' },
+    { id: 1 }
+  )
+  assert.deepEqual(attachRes, { scopeId: 11, workspaceId: 'ws-a' })
+  assert.equal(server.receivedRpcs.find((r) => r.method === METHOD_WORKSPACE_ATTACH)?.id, 1)
+
+  // 2. view/watch with numeric id 7 preserves exact id on wire.
+  const watchRes = await client.request(
+    METHOD_VIEW_WATCH,
+    { query: { kind: 'badge', workspaceId: 'ws-a' }, window: { at: 'tail', rows: 1, bytes: 1024 } },
+    { id: 7 }
+  )
+  assert.equal(watchRes.scopeId, 11)
+  assert.equal(server.receivedRpcs.find((r) => r.method === METHOD_VIEW_WATCH)?.id, 7)
+
+  // 3. view/changed for active watchId 7 is forwarded; unknown watchId 999 is dropped.
+  server.sendNotification(serverSock, METHOD_VIEW_CHANGED, { watchId: 7, seq: 1, state: 'dirty' })
+  server.sendNotification(serverSock, METHOD_VIEW_CHANGED, { watchId: 999, seq: 1, state: 'dirty' })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].method, METHOD_VIEW_CHANGED)
+  assert.equal(notes[0].params.watchId, 7)
+
+  // 4. view/ack C→S notification is forwarded with p0 header.
+  client.notify(METHOD_VIEW_ACK, { watchId: 7, seenSeq: 1, revision: 1 })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const ackFrame = server.receivedFrames.find((f) => {
+    if (f.kind !== 'rpc_json') return false
+    const parsed = JSON.parse(decodeWireText(f.payload))
+    return parsed.method === METHOD_VIEW_ACK
+  })
+  assert.ok(ackFrame, 'expected view/ack frame on server socket')
+  assert.equal(ackFrame.header?.priority, 'p0')
+
+  // 5. Failed replace watch preserves watch 7; successful replace swaps 7 -> 8.
+  await assert.rejects(
+    client.request(
+      METHOD_VIEW_WATCH,
+      {
+        query: {
+          kind: 'history',
+          workspaceId: 'ws-a',
+          sessionId: 'fail-watch',
+          projection: 'messages'
+        },
+        window: { at: 'tail', rows: 1, bytes: 1024 },
+        replace: 7
+      },
+      { id: 12 }
+    ),
+    /not found/
+  )
+  // Watch 7 is still active after failed replace.
+  server.sendNotification(serverSock, METHOD_VIEW_CHANGED, { watchId: 7, seq: 2, state: 'dirty' })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(notes.length, 2)
+
+  // Successful replace atomically retires watch 7 and activates watch 8.
+  await client.request(
+    METHOD_VIEW_WATCH,
+    {
+      query: { kind: 'badge', workspaceId: 'ws-a' },
+      window: { at: 'tail', rows: 1, bytes: 1024 },
+      replace: 7
+    },
+    { id: 8 }
+  )
+  server.sendNotification(serverSock, METHOD_VIEW_CHANGED, { watchId: 7, seq: 3, state: 'dirty' })
+  server.sendNotification(serverSock, METHOD_VIEW_CHANGED, { watchId: 8, seq: 1, state: 'dirty' })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(notes.length, 3)
+  assert.equal(notes[2].params.watchId, 8)
+
+  // 6. view/read deferred + duplicate id rejected + call/cancel succeeds with p0.
+  const pendingRead = client.request(
+    METHOD_VIEW_READ,
+    {
+      query: { kind: 'badge', workspaceId: 'ws-a' },
+      window: { at: 'tail', rows: 1, bytes: 1024 },
+      defer: true
+    },
+    { id: 20 }
+  )
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  const dupReply = await new Promise((resolve) => {
+    const orig = pair.port1.onmessage
+    pair.port1.onmessage = (ev) => {
+      if (ev.data?.type === 'rpc-response' && ev.data?.id === 20) {
+        pair.port1.onmessage = orig
+        resolve(ev.data)
+        return
+      }
+      orig?.(ev)
+    }
+    pair.port1.postMessage({
+      type: 'rpc-request',
+      id: 20,
+      method: METHOD_VIEW_READ,
+      params: {
+        query: { kind: 'badge', workspaceId: 'ws-a' },
+        window: { at: 'tail', rows: 1, bytes: 1024 }
+      }
+    })
+  })
+  assert.equal(dupReply.error?.code, JSONRPC_ERROR_CODES.INVALID_REQUEST)
+
+  await client.request(METHOD_CALL_CANCEL, { id: 20 }, { id: 21 })
+  const cancelFrame = server.receivedFrames.find((f) => {
+    if (f.kind !== 'rpc_json') return false
+    const parsed = JSON.parse(decodeWireText(f.payload))
+    return parsed.method === METHOD_CALL_CANCEL
+  })
+  assert.equal(cancelFrame?.header?.priority, 'p0')
+  server.flushDeferred(20)
+  await pendingRead
+
+  // 7. watch/close, turn/stop, workspace/detach carry p0 header.
+  await client.request(METHOD_WATCH_CLOSE, { watchId: 8 }, { id: 22 })
+  await client.request(
+    METHOD_TURN_STOP,
+    { target: { workspaceId: 'ws-a', sessionId: 's1', machineId: 'm1' }, expectedTurnId: 't1' },
+    { id: 23 }
+  )
+  await client.request(METHOD_WORKSPACE_DETACH, { scopeId: 11 }, { id: 24 })
+  for (const method of [METHOD_WATCH_CLOSE, METHOD_TURN_STOP, METHOD_WORKSPACE_DETACH]) {
+    const frame = server.receivedFrames.find((f) => {
+      if (f.kind !== 'rpc_json') return false
+      const parsed = JSON.parse(decodeWireText(f.payload))
+      return parsed.method === method
+    })
+    assert.equal(frame?.header?.priority, 'p0', `expected ${method} to carry p0 priority`)
+  }
+
+  // After detach, watch 8 and scope 11 are no longer authorized.
+  await assert.rejects(
+    client.request(METHOD_WORKSPACE_DETACH, { scopeId: 11 }, { id: 25 }),
+    /Unknown or unattached/
+  )
+
+  // 8. view/changed with state: 'closed' evicts the watch immediately.
+  await client.request(
+    METHOD_VIEW_WATCH,
+    { query: { kind: 'badge', workspaceId: 'ws-a' }, window: { at: 'tail', rows: 1, bytes: 1024 } },
+    { id: 30 }
+  )
+  server.sendNotification(serverSock, METHOD_VIEW_CHANGED, { watchId: 30, seq: 1, state: 'closed' })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const notesBefore = notes.length
+  server.sendNotification(serverSock, METHOD_VIEW_CHANGED, { watchId: 30, seq: 2, state: 'dirty' })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(notes.length, notesBefore, 'closed watch must not receive further view/changed')
+  await assert.rejects(
+    client.request(METHOD_WATCH_CLOSE, { watchId: 30 }, { id: 31 }),
+    /Unknown or inactive/
+  )
+})
+
+void test('Phase 1C: scope/invalidated bypasses full CreditChannel backpressure and access fence synthesizes it', async (t) => {
+  const server = makeFakeUdsServer({
+    onRpc(parsed, sendRpcResponse) {
+      if (parsed.method === METHOD_WORKSPACE_ATTACH) {
+        sendRpcResponse(parsed.id, { scopeId: 33, workspaceId: parsed.params.workspaceId })
+        return true
+      }
+      if (parsed.method === METHOD_VIEW_WATCH) {
+        sendRpcResponse(parsed.id, {
+          scopeId: 33,
+          push: null,
+          page: {
+            revision: 1,
+            items: [],
+            before: null,
+            after: null,
+            consistency: 'snapshot',
+            coverage: 'complete',
+            sync: 'local'
+          }
+        })
+        return true
+      }
+      return false
+    }
+  })
+  await server.start()
+  t.after(() => server.close())
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({
+    parentPort,
+    isNextBuild: true,
+    maxWindowQueueBytes: 4096,
+    maxWindowQueueMessages: 4
+  })
+  t.after(() => runtime.shutdown('test_cleanup'))
+
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: server.sockPath,
+    uiToken: 'ui-p1c-fence',
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+  const pair = new MockPortPair()
+  const received = []
+  let resolveReady
+  const readyPromise = new Promise((resolve) => {
+    resolveReady = resolve
+  })
+  pair.port1.onmessage = (ev) => {
+    received.push(ev.data)
+    if (ev.data?.type === 'ready') resolveReady(ev.data)
+  }
+  pair.port1.start()
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 911,
+      scope: { accountId: 'acct-1', workspaceIds: ['ws-a'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair.port2]
+  )
+  await readyPromise
+
+  const serverSock = server.getSockets()[0]
+  assert.ok(serverSock)
+
+  // Attach scope 33 and open watch 1.
+  pair.port1.postMessage({
+    type: 'rpc-request',
+    id: 100,
+    method: METHOD_WORKSPACE_ATTACH,
+    params: { workspaceId: 'ws-a' }
+  })
+  pair.port1.postMessage({
+    type: 'rpc-request',
+    id: 1,
+    method: METHOD_VIEW_WATCH,
+    params: {
+      query: { kind: 'badge', workspaceId: 'ws-a' },
+      window: { at: 'tail', rows: 1, bytes: 1024 }
+    }
+  })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+
+  // Exhaust bridge outboundCredit completely WITHOUT overflowing the queue or sending ACKs.
+  server.sendNotification(serverSock, METHOD_VIEW_CHANGED, {
+    watchId: 1,
+    seq: 1,
+    state: 'dirty',
+    pad: 'x'.repeat(APP_SERVER_PORT_WINDOW_BYTES - 2048)
+  })
+  server.sendNotification(serverSock, METHOD_VIEW_CHANGED, {
+    watchId: 1,
+    seq: 2,
+    state: 'dirty',
+    pad: 'y'.repeat(2048)
+  })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.equal(
+    received.some(
+      (m) =>
+        m.type === 'rpc-notification' && m.method === METHOD_VIEW_CHANGED && m.params?.seq === 2
+    ),
+    false,
+    'expected seq 2 to be held behind exhausted outbound credit'
+  )
+
+  // Now send scope/invalidated while data credit is exhausted: it MUST bypass backpressure immediately!
+  server.sendNotification(serverSock, METHOD_SCOPE_INVALIDATED, { scopeId: 33 })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  const invalidatedMsg = received.find(
+    (m) => m.type === 'rpc-notification' && m.method === METHOD_SCOPE_INVALIDATED
+  )
+  assert.ok(invalidatedMsg, 'expected scope/invalidated to bypass full outbound credit')
+  assert.equal(invalidatedMsg.control, true)
+  assert.equal(invalidatedMsg.params?.scopeId, 33)
+
+  // Re-attach scope 33 and trigger an access fence: bridge synthesizes scope/invalidated.
+  pair.port1.postMessage({
+    type: 'credit',
+    connectionEpoch: 42,
+    totalConsumedBytes: APP_SERVER_PORT_WINDOW_BYTES,
+    bytes: APP_SERVER_PORT_WINDOW_BYTES
+  })
+  pair.port1.postMessage({
+    type: 'rpc-request',
+    id: 101,
+    method: METHOD_WORKSPACE_ATTACH,
+    params: { workspaceId: 'ws-a' }
+  })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  const beforeFenceCount = received.filter(
+    (m) => m.type === 'rpc-notification' && m.method === METHOD_SCOPE_INVALIDATED
+  ).length
+  parentPort.deliver({
+    type: 'bridge:access-fence',
+    accountEpoch: 2,
+    workspaceEpoch: 2,
+    reason: 'revoked'
+  })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  const afterFenceCount = received.filter(
+    (m) => m.type === 'rpc-notification' && m.method === METHOD_SCOPE_INVALIDATED
+  ).length
+  assert.equal(afterFenceCount, beforeFenceCount + 1)
 })

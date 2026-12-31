@@ -144,6 +144,48 @@ export const METHOD_RUNNER_MINT_TOKEN = 'runner/mint-token' as const;
 export const METHOD_CLIENT_EXECUTE = 'client/execute' as const;
 export const METHOD_DESKTOP_WORKSPACE_EVENT = 'desktop-workspace/event' as const;
 
+export const METHOD_WORKSPACE_ATTACH = 'workspace/attach' as const;
+export const METHOD_WORKSPACE_DETACH = 'workspace/detach' as const;
+export const METHOD_VIEW_WATCH = 'view/watch' as const;
+export const METHOD_VIEW_READ = 'view/read' as const;
+export const METHOD_WATCH_CLOSE = 'watch/close' as const;
+export const METHOD_CALL_CANCEL = 'call/cancel' as const;
+export const METHOD_INPUT_SUBMIT = 'input/submit' as const;
+export const METHOD_TURN_STOP = 'turn/stop' as const;
+export const METHOD_VIEW_CHANGED = 'view/changed' as const;
+export const METHOD_VIEW_ACK = 'view/ack' as const;
+export const METHOD_SCOPE_INVALIDATED = 'scope/invalidated' as const;
+
+export const CANONICAL_UI_REQUEST_METHODS: ReadonlySet<string> = new Set<string>([
+  METHOD_WORKSPACE_ATTACH,
+  METHOD_WORKSPACE_DETACH,
+  METHOD_VIEW_WATCH,
+  METHOD_VIEW_READ,
+  METHOD_WATCH_CLOSE,
+  METHOD_CALL_CANCEL,
+  METHOD_INPUT_SUBMIT,
+  METHOD_TURN_STOP,
+]);
+
+export const CANONICAL_UI_CLIENT_NOTIFICATIONS: ReadonlySet<string> = new Set<string>([
+  METHOD_VIEW_ACK,
+]);
+
+export const CANONICAL_UI_SERVER_NOTIFICATIONS: ReadonlySet<string> = new Set<string>([
+  METHOD_VIEW_CHANGED,
+  METHOD_SCOPE_INVALIDATED,
+]);
+
+export const CANONICAL_UI_CONTROL_METHODS: ReadonlySet<string> = new Set<string>([
+  METHOD_WORKSPACE_DETACH,
+  METHOD_WATCH_CLOSE,
+  METHOD_CALL_CANCEL,
+  METHOD_TURN_STOP,
+  METHOD_VIEW_ACK,
+]);
+
+export const MAX_CONTROL_MESSAGE_BYTES = 4096 as const;
+
 export type ClientRole = 'desktop_host' | 'ui_client' | 'agent_runner';
 
 export interface RunnerInvocationScope {
@@ -199,6 +241,9 @@ export const JSONRPC_ERROR_CODES = {
   CONFLICT: -32004,
   UNAVAILABLE: -32005,
   UNAUTHORIZED: -32006,
+  PAYLOAD_TOO_LARGE: -32007,
+  NOT_FOUND: -32008,
+  CANCELLED: -32009,
 } as const;
 
 /**
@@ -274,6 +319,7 @@ export type AppServerPortClientMessage =
       params?: unknown;
       creditBytes?: number;
       creditEpoch?: number;
+      control?: boolean;
     }
   | {
       type: 'rpc-notification';
@@ -281,6 +327,7 @@ export type AppServerPortClientMessage =
       params?: unknown;
       creditBytes?: number;
       creditEpoch?: number;
+      control?: boolean;
     }
   | {
       type: 'binary';
@@ -321,6 +368,7 @@ export type AppServerPortServerMessage =
       params?: unknown;
       creditBytes?: number;
       creditEpoch?: number;
+      control?: boolean;
     }
   | {
       type: 'binary';
@@ -1273,11 +1321,15 @@ export function parsePortClientMessage(raw: unknown): AppServerPortClientMessage
       ) {
         return null;
       }
+      if (raw.control !== undefined && typeof raw.control !== 'boolean') {
+        return null;
+      }
       return {
         type: 'rpc-request',
         id: raw.id,
         method: raw.method,
         ...(raw.params !== undefined ? { params: raw.params } : {}),
+        ...(raw.control !== undefined ? { control: raw.control } : {}),
         ...metaFields,
       };
     }
@@ -1285,10 +1337,14 @@ export function parsePortClientMessage(raw: unknown): AppServerPortClientMessage
       if (typeof raw.method !== 'string' || raw.method.trim().length === 0) {
         return null;
       }
+      if (raw.control !== undefined && typeof raw.control !== 'boolean') {
+        return null;
+      }
       return {
         type: 'rpc-notification',
         method: raw.method,
         ...(raw.params !== undefined ? { params: raw.params } : {}),
+        ...(raw.control !== undefined ? { control: raw.control } : {}),
         ...metaFields,
       };
     }
@@ -1400,10 +1456,14 @@ export function parsePortServerMessage(raw: unknown): AppServerPortServerMessage
       if (typeof raw.method !== 'string' || raw.method.length === 0) {
         return null;
       }
+      if (raw.control !== undefined && typeof raw.control !== 'boolean') {
+        return null;
+      }
       return {
         type: 'rpc-notification',
         method: raw.method,
         ...(raw.params !== undefined ? { params: raw.params } : {}),
+        ...(raw.control !== undefined ? { control: raw.control } : {}),
         ...metaFields,
       };
     }

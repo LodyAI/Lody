@@ -2,8 +2,14 @@ import {
   APP_SERVER_BRIDGE_REISSUE_CHANNEL,
   APP_SERVER_PORT_REPLENISH_THRESHOLD,
   APP_SERVER_PORT_WINDOW_BYTES,
+  CANONICAL_UI_CONTROL_METHODS,
   CreditChannel,
+  JSONRPC_ERROR_CODES,
+  MAX_CONTROL_MESSAGE_BYTES,
   MAX_REASSEMBLED_MESSAGE_BYTES,
+  METHOD_CALL_CANCEL,
+  METHOD_SCOPE_INVALIDATED,
+  METHOD_WATCH_CLOSE,
   estimateJsonWireBytes,
   measurePortMessageBytes,
   parsePortServerMessage,
@@ -11,6 +17,17 @@ import {
   type JsonRpcError,
   type RequestId
 } from '@lody/shared/app-server-wire'
+
+const MAX_U32_REQUEST_ID = 0xffff_ffff
+
+function isValidU32Id(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 1 &&
+    value <= MAX_U32_REQUEST_ID
+  )
+}
 
 // Precomputed UTF-8 byte lengths of fixed JSON-RPC 2.0 envelope framing:
 // '{"jsonrpc":"2.0","id":' (22) + id + ',"method":' (10) + method + [',"params":' (10) + params] + '}' (1)
@@ -82,10 +99,12 @@ export class BufferedEmitter<T> {
   private readonly listeners = new Set<(event: T) => void>()
   private readonly buffer: T[] = []
   private readonly maxBuffer: number
+  private readonly isPriority?: (event: T) => boolean
   private draining = false
 
-  constructor(maxBuffer = 256) {
+  constructor(maxBuffer = 256, isPriority?: (event: T) => boolean) {
     this.maxBuffer = maxBuffer
+    this.isPriority = isPriority
   }
 
   on(listener: (event: T) => void): () => void {
@@ -96,7 +115,7 @@ export class BufferedEmitter<T> {
       queueMicrotask(() => {
         this.draining = false
         if (this.listeners.size === 0) return
-        const pending = this.buffer.splice(0, this.buffer.length)
+        const pending = this.drainOrdered()
         for (const item of pending) {
           this.dispatch(item)
         }
@@ -110,13 +129,24 @@ export class BufferedEmitter<T> {
   emit(event: T): void {
     if (this.listeners.size === 0) {
       if (this.buffer.length >= this.maxBuffer) {
-        this.buffer.shift()
+        if (this.isPriority) {
+          const dropIdx = this.buffer.findIndex((item) => !this.isPriority!(item))
+          if (dropIdx >= 0) {
+            this.buffer.splice(dropIdx, 1)
+          } else if (this.isPriority(event)) {
+            this.buffer.shift()
+          } else {
+            return
+          }
+        } else {
+          this.buffer.shift()
+        }
       }
       this.buffer.push(event)
       return
     }
     if (this.buffer.length > 0) {
-      const pending = this.buffer.splice(0, this.buffer.length)
+      const pending = this.drainOrdered()
       for (const item of pending) {
         this.dispatch(item)
       }
@@ -127,6 +157,21 @@ export class BufferedEmitter<T> {
   clear(): void {
     this.buffer.length = 0
     this.listeners.clear()
+  }
+
+  private drainOrdered(): T[] {
+    const pending = this.buffer.splice(0, this.buffer.length)
+    if (!this.isPriority) return pending
+    const priorityItems: T[] = []
+    const normalItems: T[] = []
+    for (const item of pending) {
+      if (this.isPriority(item)) {
+        priorityItems.push(item)
+      } else {
+        normalItems.push(item)
+      }
+    }
+    return priorityItems.length > 0 ? [...priorityItems, ...normalItems] : pending
   }
 
   private dispatch(event: T): void {
@@ -140,6 +185,16 @@ interface PendingClientRpc {
   resolve: (value: unknown) => void
   reject: (reason: Error) => void
   timer: ReturnType<typeof setTimeout>
+}
+
+export interface BridgeRequestOptions {
+  timeoutMs?: number
+  control?: boolean
+  id?: number
+}
+
+export interface BridgeNotifyOptions {
+  control?: boolean
 }
 
 export interface AppServerBridgeClientOptions {
@@ -175,7 +230,10 @@ export class AppServerBridgeClient {
   private stopReissueListener: (() => void) | null = null
 
   private readonly readyEmitter = new BufferedEmitter<BridgeReadyEvent>()
-  private readonly notificationEmitter = new BufferedEmitter<BridgeNotificationEvent>()
+  private readonly notificationEmitter = new BufferedEmitter<BridgeNotificationEvent>(
+    256,
+    (event) => event.method === METHOD_SCOPE_INVALIDATED
+  )
   private readonly fenceEmitter = new BufferedEmitter<BridgeFenceEvent>()
   private readonly errorEmitter = new BufferedEmitter<{ code: string; message: string }>()
 
@@ -383,16 +441,97 @@ export class AppServerBridgeClient {
     return cleanup
   }
 
+  /**
+   * Atomically withdraws a still-queued outbound request before it hits the wire
+   * and settles its local promise with JSON-RPC CANCELLED (-32009).
+   */
+  cancelQueuedRequest(id: RequestId): boolean {
+    const key = String(id)
+    if (!this.queuedRpcIds.has(key)) {
+      return false
+    }
+    const removed = this.outboundCredit.removeQueuedById(key)
+    this.queuedRpcIds.delete(key)
+    if (!removed) {
+      return false
+    }
+    const pending = this.pendingRpcs.get(key)
+    if (pending) {
+      this.pendingRpcs.delete(key)
+      clearTimeout(pending.timer)
+      pending.reject(
+        new BridgeRpcClientError({
+          code: JSONRPC_ERROR_CODES.CANCELLED,
+          message: `Queued request '${key}' cancelled before send`
+        })
+      )
+    }
+    return true
+  }
+
   request<TResult = unknown>(
     method: string,
     params?: unknown,
-    timeoutMs = this.defaultRequestTimeoutMs
+    timeoutMsOrOptions?: number | BridgeRequestOptions
   ): Promise<TResult> {
     if (this.closed || !this.port) {
       return Promise.reject(new BridgePortClosedError())
     }
-    const id: RequestId = this.nextRpcId++
+    const opts: BridgeRequestOptions =
+      typeof timeoutMsOrOptions === 'number'
+        ? { timeoutMs: timeoutMsOrOptions }
+        : (timeoutMsOrOptions ?? {})
+    const timeoutMs = opts.timeoutMs ?? this.defaultRequestTimeoutMs
+    const isControl = opts.control ?? CANONICAL_UI_CONTROL_METHODS.has(method.trim())
+
+    // Views §5.2 rule 4: close/cancel must never overtake a still-queued open/read.
+    if (params !== null && typeof params === 'object' && !Array.isArray(params)) {
+      const paramsObj = params as Record<string, unknown>
+      if (method === METHOD_CALL_CANCEL && isValidU32Id(paramsObj.id)) {
+        if (this.cancelQueuedRequest(paramsObj.id)) {
+          return Promise.resolve({} as TResult)
+        }
+      } else if (method === METHOD_WATCH_CLOSE && isValidU32Id(paramsObj.watchId)) {
+        if (this.cancelQueuedRequest(paramsObj.watchId)) {
+          return Promise.resolve({} as TResult)
+        }
+      }
+    }
+
+    let id: RequestId
+    if (opts.id !== undefined) {
+      if (!isValidU32Id(opts.id)) {
+        return Promise.reject(
+          new BridgeRpcClientError({
+            code: JSONRPC_ERROR_CODES.INVALID_REQUEST,
+            message: `Invalid u32 request id: ${String(opts.id)}`
+          })
+        )
+      }
+      id = opts.id
+      if (opts.id + 1 > this.nextRpcId) {
+        this.nextRpcId = opts.id + 1
+      }
+    } else {
+      if (this.nextRpcId > MAX_U32_REQUEST_ID) {
+        return Promise.reject(
+          new BridgeRpcClientError({
+            code: JSONRPC_ERROR_CODES.INVALID_REQUEST,
+            message: 'Bridge RPC request ID space exhausted (u32 max)'
+          })
+        )
+      }
+      id = this.nextRpcId++
+    }
     const key = String(id)
+    if (this.pendingRpcs.has(key)) {
+      return Promise.reject(
+        new BridgeRpcClientError({
+          code: JSONRPC_ERROR_CODES.CONFLICT,
+          message: `Duplicate in-flight request id '${key}'`
+        })
+      )
+    }
     const baseCost =
       RPC_REQUEST_ENVELOPE_BASE_BYTES + estimateJsonWireBytes(id) + estimateJsonWireBytes(method)
     let rawCost = baseCost
@@ -427,16 +566,16 @@ export class AppServerBridgeClient {
         timer
       })
 
-      const sentOrQueued = this.enqueueOrSend(
-        {
-          type: 'rpc-request',
-          id,
-          method,
-          ...(params !== undefined ? { params } : {})
-        },
-        byteCost,
-        key
-      )
+      const message: Exclude<AppServerPortClientMessage, { type: 'credit' }> = {
+        type: 'rpc-request',
+        id,
+        method,
+        ...(params !== undefined ? { params } : {})
+      }
+      const sentOrQueued =
+        isControl && byteCost <= MAX_CONTROL_MESSAGE_BYTES
+          ? this.sendControl(message)
+          : this.enqueueOrSend(message, byteCost, key)
       if (!sentOrQueued) {
         this.pendingRpcs.delete(key)
         clearTimeout(timer)
@@ -445,10 +584,11 @@ export class AppServerBridgeClient {
     })
   }
 
-  notify(method: string, params?: unknown): void {
+  notify(method: string, params?: unknown, options?: BridgeNotifyOptions): void {
     if (this.closed || !this.port) {
       throw new BridgePortClosedError()
     }
+    const isControl = options?.control ?? CANONICAL_UI_CONTROL_METHODS.has(method.trim())
     const baseCost = RPC_NOTIFICATION_ENVELOPE_BASE_BYTES + estimateJsonWireBytes(method)
     let rawCost = baseCost
     if (params !== undefined) {
@@ -463,14 +603,16 @@ export class AppServerBridgeClient {
           : MAX_REASSEMBLED_MESSAGE_BYTES
     }
     const byteCost = Math.max(1, Math.min(MAX_REASSEMBLED_MESSAGE_BYTES, rawCost))
-    this.enqueueOrSend(
-      {
-        type: 'rpc-notification',
-        method,
-        ...(params !== undefined ? { params } : {})
-      },
-      byteCost
-    )
+    const message: Exclude<AppServerPortClientMessage, { type: 'credit' }> = {
+      type: 'rpc-notification',
+      method,
+      ...(params !== undefined ? { params } : {})
+    }
+    if (isControl && byteCost <= MAX_CONTROL_MESSAGE_BYTES) {
+      this.sendControl(message)
+      return
+    }
+    this.enqueueOrSend(message, byteCost)
   }
 
   close(reason = 'Bridge client closed'): void {
@@ -502,6 +644,18 @@ export class AppServerBridgeClient {
         activePort.close()
       } catch {}
     }
+  }
+
+  private sendControl(message: Exclude<AppServerPortClientMessage, { type: 'credit' }>): boolean {
+    if (!this.port || this.closed) return false
+    if (message.type === 'rpc-request' || message.type === 'rpc-notification') {
+      this.port.postMessage({
+        ...message,
+        control: true
+      })
+      return true
+    }
+    return false
   }
 
   private enqueueOrSend(
@@ -577,6 +731,11 @@ export class AppServerBridgeClient {
     }
 
     const inboundCost = measurePortMessageBytes(msg)
+    const isControlBypass =
+      msg.creditBytes === undefined &&
+      msg.type === 'rpc-notification' &&
+      (msg.control === true || msg.method === METHOD_SCOPE_INVALIDATED) &&
+      inboundCost <= MAX_CONTROL_MESSAGE_BYTES
     try {
       switch (msg.type) {
         case 'ready':
@@ -619,11 +778,13 @@ export class AppServerBridgeClient {
           break
       }
     } finally {
-      const ack = this.inboundCredit.recordConsumed(inboundCost, true)
-      if (ack && this.port) {
-        this.port.postMessage({ type: 'credit', ...ack })
-      } else if (this.inboundCredit.hasPendingAck) {
-        this.scheduleInboundAckFlush()
+      if (!isControlBypass) {
+        const ack = this.inboundCredit.recordConsumed(inboundCost, true)
+        if (ack && this.port) {
+          this.port.postMessage({ type: 'credit', ...ack })
+        } else if (this.inboundCredit.hasPendingAck) {
+          this.scheduleInboundAckFlush()
+        }
       }
     }
   }

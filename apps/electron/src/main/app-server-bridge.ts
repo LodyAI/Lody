@@ -23,13 +23,30 @@ import {
   APP_PROTOCOL_VERSION,
   APP_SERVER_PORT_MAX_QUEUE_BYTES,
   APP_SERVER_PORT_MAX_QUEUE_MESSAGES,
+  CANONICAL_UI_CLIENT_NOTIFICATIONS,
+  CANONICAL_UI_CONTROL_METHODS,
+  CANONICAL_UI_REQUEST_METHODS,
   CreditChannel,
+  JSONRPC_ERROR_CODES,
   JSONRPC_VERSION,
-  WINDOW_CONNECTION_LOST,
+  LOCAL_WORKSPACES_SCOPE,
+  MAX_CONTROL_MESSAGE_BYTES,
+  METHOD_CALL_CANCEL,
   METHOD_CLIENT_EXECUTE,
   METHOD_DESKTOP_WORKSPACE_EVENT,
   METHOD_INITIALIZE,
   METHOD_INITIALIZED,
+  METHOD_INPUT_SUBMIT,
+  METHOD_SCOPE_INVALIDATED,
+  METHOD_TURN_STOP,
+  METHOD_VIEW_ACK,
+  METHOD_VIEW_CHANGED,
+  METHOD_VIEW_READ,
+  METHOD_VIEW_WATCH,
+  METHOD_WATCH_CLOSE,
+  METHOD_WORKSPACE_ATTACH,
+  METHOD_WORKSPACE_DETACH,
+  WINDOW_CONNECTION_LOST,
   WireFrameReassembler,
   WireFrameStreamDecoder,
   WireSeqAckWindow,
@@ -43,7 +60,6 @@ import {
   measurePortMessageBytes,
   parsePortClientMessage,
   splitIntoWireChunks,
-  LOCAL_WORKSPACES_SCOPE,
   type AppServerPortServerMessage,
   type AppServerWindowScope,
   type InitializeParams,
@@ -243,6 +259,7 @@ const LOCAL_IPC_MAX_BODY_BYTES = 16 * 1024 * 1024
 
 const LEGACY_ALLOWED_UI_METHODS = new Set<string>([
   METHOD_CLIENT_EXECUTE,
+  ...CANONICAL_UI_REQUEST_METHODS,
   METHOD_TERMINAL_LIST,
   METHOD_TERMINAL_OPEN,
   METHOD_TERMINAL_ATTACH,
@@ -257,8 +274,17 @@ const LEGACY_ALLOWED_UI_METHODS = new Set<string>([
 ])
 
 // Desktop Next has no renderer-owned replica, terminal socket, or direct
-// local-project read channel. All calls flow through closed `next*` actions.
-const NEXT_ALLOWED_UI_METHODS = new Set<string>([METHOD_CLIENT_EXECUTE])
+// local-project read channel. Calls use canonical top-level methods or closed `next*` actions during transition.
+const NEXT_ALLOWED_UI_METHODS = new Set<string>([
+  METHOD_CLIENT_EXECUTE,
+  ...CANONICAL_UI_REQUEST_METHODS
+])
+
+const U32_ID_REQUIRED_METHODS = new Set<string>([
+  METHOD_VIEW_WATCH,
+  METHOD_WATCH_CLOSE,
+  METHOD_CALL_CANCEL
+])
 
 // Matches Rust `router_dispatch.rs` (`action.starts_with("next")`) without
 // duplicating per-action allowlists; rejects whitespace/case/punctuation tricks.
@@ -347,6 +373,28 @@ export const UI_CLIENT_ALLOWED_E2EE_ACTIONS: ReadonlySet<string> = new Set<strin
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isValidU32Id(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 0xffff_ffff
+}
+
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+export interface UiClientAuthContext {
+  attachedScopes?: ReadonlyMap<number, string>
+  activeWatches?: ReadonlyMap<number, string>
+  pendingRpcIds?: ReadonlySet<string>
+  messageKind?: 'request' | 'notification'
+}
+
+export interface UiClientNotificationAuthContext {
+  attachedScopes?: ReadonlyMap<number, string>
+  activeWatches?: ReadonlyMap<number, string>
 }
 
 function readOptionalStringField(
@@ -443,9 +491,27 @@ export function authorizeUiClientRpc(
   params: unknown,
   scope: AppServerWindowScope,
   isNextBuild: boolean = nextBuild,
-  isNextCloudBuild: boolean = nextCloudBuild
+  isNextCloudBuild: boolean = nextCloudBuild,
+  context?: UiClientAuthContext
 ): { ok: true; workspaceId?: string; docId?: string } | { ok: false; message: string } {
   const normalized = method.trim()
+  const messageKind = context?.messageKind ?? 'request'
+  if (messageKind === 'notification' && CANONICAL_UI_CLIENT_NOTIFICATIONS.has(normalized)) {
+    if (normalized === METHOD_VIEW_ACK) {
+      if (!isPlainObject(params) || !isValidU32Id(params.watchId)) {
+        return { ok: false, message: 'view/ack requires a valid u32 watchId' }
+      }
+      const watchWs = context?.activeWatches?.get(params.watchId)
+      if (!watchWs) {
+        return { ok: false, message: `Unknown or inactive watchId '${params.watchId}'` }
+      }
+      if (!isWorkspaceAuthorizedForScope(scope, watchWs)) {
+        return { ok: false, message: `Window scope forbids workspace '${watchWs}'` }
+      }
+      return { ok: true, workspaceId: watchWs }
+    }
+  }
+
   const allowedMethods = isNextBuild ? NEXT_ALLOWED_UI_METHODS : LEGACY_ALLOWED_UI_METHODS
   if (!allowedMethods.has(normalized)) {
     return { ok: false, message: `UiClient is forbidden from invoking '${normalized}'` }
@@ -454,7 +520,105 @@ export function authorizeUiClientRpc(
   let workspaceId: string | undefined
   let allowEmptyWorkspaceScope = false
 
-  if (normalized === METHOD_CLIENT_EXECUTE) {
+  if (normalized === METHOD_WORKSPACE_ATTACH) {
+    if (params !== undefined && !isPlainObject(params)) {
+      return { ok: false, message: 'workspace/attach requires an object or omitted params' }
+    }
+    if (
+      isPlainObject(params) &&
+      Object.hasOwn(params, 'workspaceId') &&
+      params.workspaceId !== undefined
+    ) {
+      const ws = readNonEmptyString(params.workspaceId)
+      if (!ws) {
+        return { ok: false, message: 'workspace/attach workspaceId must be a non-empty string' }
+      }
+      workspaceId = ws
+    } else if (scope.workspaceIds.includes(LOCAL_WORKSPACES_SCOPE)) {
+      allowEmptyWorkspaceScope = true
+    } else {
+      return { ok: false, message: 'workspace/attach requires workspaceId outside local scope' }
+    }
+  } else if (normalized === METHOD_WORKSPACE_DETACH) {
+    if (!isPlainObject(params) || !isValidU32Id(params.scopeId)) {
+      return { ok: false, message: 'workspace/detach requires a valid u32 scopeId' }
+    }
+    const scopeWs = context?.attachedScopes?.get(params.scopeId)
+    if (!scopeWs) {
+      return { ok: false, message: `Unknown or unattached scopeId '${params.scopeId}'` }
+    }
+    workspaceId = scopeWs
+  } else if (normalized === METHOD_VIEW_READ) {
+    if (!isPlainObject(params)) {
+      return { ok: false, message: 'view/read requires a params object' }
+    }
+    if (isPlainObject(params.query)) {
+      const queryWs = readNonEmptyString(params.query.workspaceId)
+      const targetWs = isPlainObject(params.query.target)
+        ? readNonEmptyString(params.query.target.workspaceId)
+        : undefined
+      const ws = queryWs ?? targetWs
+      if (!ws) {
+        return { ok: false, message: 'view/read query requires a non-empty workspaceId' }
+      }
+      workspaceId = ws
+    } else if (params.query === undefined && isValidU32Id(params.watchId)) {
+      const watchWs = context?.activeWatches?.get(params.watchId)
+      if (!watchWs) {
+        return { ok: false, message: `Unknown or inactive watchId '${params.watchId}'` }
+      }
+      workspaceId = watchWs
+    } else {
+      return { ok: false, message: 'view/read requires a valid query or active watchId' }
+    }
+  } else if (normalized === METHOD_VIEW_WATCH) {
+    if (!isPlainObject(params) || !isPlainObject(params.query)) {
+      return { ok: false, message: 'view/watch requires a query object' }
+    }
+    const ws = readNonEmptyString(params.query.workspaceId)
+    if (!ws) {
+      return { ok: false, message: 'view/watch query requires a non-empty workspaceId' }
+    }
+    if (Object.hasOwn(params, 'replace') && params.replace !== undefined) {
+      if (!isValidU32Id(params.replace)) {
+        return { ok: false, message: 'view/watch replace must be a valid u32 watchId' }
+      }
+      const replacedWs = context?.activeWatches?.get(params.replace)
+      if (!replacedWs || replacedWs !== ws) {
+        return {
+          ok: false,
+          message: `view/watch replace watchId '${params.replace}' is not active for workspace '${ws}'`
+        }
+      }
+    }
+    workspaceId = ws
+  } else if (normalized === METHOD_WATCH_CLOSE) {
+    if (!isPlainObject(params) || !isValidU32Id(params.watchId)) {
+      return { ok: false, message: 'watch/close requires a valid u32 watchId' }
+    }
+    const watchWs = context?.activeWatches?.get(params.watchId)
+    if (!watchWs) {
+      return { ok: false, message: `Unknown or inactive watchId '${params.watchId}'` }
+    }
+    workspaceId = watchWs
+  } else if (normalized === METHOD_CALL_CANCEL) {
+    if (!isPlainObject(params) || !isValidU32Id(params.id)) {
+      return { ok: false, message: 'call/cancel requires a valid u32 id' }
+    }
+    if (!context?.pendingRpcIds?.has(String(params.id))) {
+      return { ok: false, message: `call/cancel target id '${params.id}' is not in flight` }
+    }
+    allowEmptyWorkspaceScope = true
+  } else if (normalized === METHOD_INPUT_SUBMIT || normalized === METHOD_TURN_STOP) {
+    if (!isPlainObject(params) || !isPlainObject(params.target)) {
+      return { ok: false, message: `${normalized} requires a target object` }
+    }
+    const ws = readNonEmptyString(params.target.workspaceId)
+    if (!ws) {
+      return { ok: false, message: `${normalized} requires a non-empty target.workspaceId` }
+    }
+    workspaceId = ws
+  } else if (normalized === METHOD_CLIENT_EXECUTE) {
     if (!isPlainObject(params) || !isPlainObject(params.command)) {
       return { ok: false, message: 'client/execute requires a command object' }
     }
@@ -632,8 +796,25 @@ export function authorizeUiClientNotification(
   params: unknown,
   scope: AppServerWindowScope,
   isNextBuild: boolean = nextBuild,
-  isNextCloudBuild: boolean = nextCloudBuild
+  isNextCloudBuild: boolean = nextCloudBuild,
+  context?: UiClientNotificationAuthContext
 ): boolean {
+  if (method === METHOD_VIEW_CHANGED) {
+    if (!isPlainObject(params) || !isValidU32Id(params.watchId)) {
+      return false
+    }
+    const watchWs = context?.activeWatches?.get(params.watchId)
+    if (!watchWs) return false
+    return isWorkspaceAuthorizedForScope(scope, watchWs)
+  }
+  if (method === METHOD_SCOPE_INVALIDATED) {
+    if (!isPlainObject(params) || !isValidU32Id(params.scopeId)) {
+      return false
+    }
+    // Always deliver clear-data revocation for a scope this window attached,
+    // even if `scope.workspaceIds` has already been narrowed or emptied.
+    return context?.attachedScopes?.has(params.scopeId) === true
+  }
   if (isNextBuild) {
     if (isNextCloudBuild) return false
     if (method !== METHOD_DESKTOP_WORKSPACE_EVENT) return false
@@ -717,6 +898,10 @@ interface PendingBridgeRpc {
   method: string
   accountEpoch: number
   workspaceEpoch: number
+  workspaceId?: string
+  scopeId?: number
+  watchId?: number
+  replaceWatchId?: number
 }
 
 interface PendingTerminalRpc {
@@ -772,6 +957,9 @@ class WindowBridgeConnection {
     workspaceEpoch: number
   }>()
   private readonly accessedWorkspaceIds = new Set<string>()
+  private readonly attachedScopes = new Map<number, string>()
+  private readonly activeWatches = new Map<number, string>()
+  private readonly watchScopes = new Map<number, number>()
   private readonly attachedTerminalIds = new Set<string>()
   private readonly terminalChannel: LocalTerminalChannel<Uint8Array>
   private readonly dataPlaneChannel: LocalDataPlaneChannel<Uint8Array>
@@ -885,7 +1073,57 @@ class WindowBridgeConnection {
   }
 
   hasAccessedWorkspace(workspaceId: string): boolean {
-    return this.accessedWorkspaceIds.has(workspaceId)
+    if (this.accessedWorkspaceIds.has(workspaceId)) return true
+    for (const wsId of this.attachedScopes.values()) {
+      if (wsId === workspaceId) return true
+    }
+    for (const wsId of this.activeWatches.values()) {
+      if (wsId === workspaceId) return true
+    }
+    return false
+  }
+
+  private evictScope(scopeId: number): string | undefined {
+    const workspaceId = this.attachedScopes.get(scopeId)
+    this.attachedScopes.delete(scopeId)
+    for (const [watchId, watchWsId] of [...this.activeWatches.entries()]) {
+      const boundScope = this.watchScopes.get(watchId)
+      if (
+        boundScope === scopeId ||
+        (boundScope === undefined && workspaceId !== undefined && watchWsId === workspaceId)
+      ) {
+        this.activeWatches.delete(watchId)
+        this.watchScopes.delete(watchId)
+      }
+    }
+    return workspaceId
+  }
+
+  private clearScopesAndWatches(): number[] {
+    const scopeIds = [...this.attachedScopes.keys()]
+    this.attachedScopes.clear()
+    this.activeWatches.clear()
+    this.watchScopes.clear()
+    return scopeIds
+  }
+
+  private postControlToWindow(
+    message: Extract<AppServerPortServerMessage, { type: 'rpc-notification' }>
+  ): boolean {
+    if (this.closed) return false
+    try {
+      this.port.postMessage({
+        ...message,
+        control: true
+      })
+      return true
+    } catch {
+      this.handleSocketDrop(
+        'control_delivery_failed',
+        `Failed to deliver control notification '${message.method}'`
+      )
+      return false
+    }
   }
 
   private recordAccessedWorkspace(workspaceId: string | undefined): void {
@@ -1079,6 +1317,7 @@ class WindowBridgeConnection {
 
     const pendingList = [...this.pendingRpcs.values()]
     this.pendingRpcs.clear()
+    this.clearScopesAndWatches()
 
     for (const pending of pendingList) {
       try {
@@ -1193,7 +1432,72 @@ class WindowBridgeConnection {
           this.scope.accountEpoch !== currentAccountEpoch ||
           this.scope.workspaceEpoch !== currentWorkspaceEpoch
         ) {
+          if (pending.watchId !== undefined && parsed.error) {
+            this.activeWatches.delete(pending.watchId)
+            this.watchScopes.delete(pending.watchId)
+          }
           return
+        }
+
+        if (pending.method === METHOD_WORKSPACE_ATTACH && parsed.error === undefined) {
+          const resultObj = isPlainObject(parsed.result) ? parsed.result : undefined
+          const scopeId = resultObj?.scopeId
+          const resWorkspaceId = readNonEmptyString(resultObj?.workspaceId)
+          if (
+            !isValidU32Id(scopeId) ||
+            !resWorkspaceId ||
+            !isWorkspaceAuthorizedForScope(this.scope, resWorkspaceId) ||
+            (pending.workspaceId !== undefined && pending.workspaceId !== resWorkspaceId)
+          ) {
+            this.postToWindowWithBackpressure({
+              type: 'rpc-response',
+              id: pending.originalId,
+              error: {
+                code: JSONRPC_ERROR_CODES.FORBIDDEN,
+                message: 'workspace/attach returned invalid or unauthorized scope'
+              }
+            })
+            return
+          }
+          this.attachedScopes.set(scopeId, resWorkspaceId)
+          this.recordAccessedWorkspace(resWorkspaceId)
+        } else if (
+          pending.method === METHOD_WORKSPACE_DETACH &&
+          parsed.error === undefined &&
+          pending.scopeId !== undefined
+        ) {
+          this.evictScope(pending.scopeId)
+        } else if (pending.method === METHOD_VIEW_WATCH && pending.watchId !== undefined) {
+          if (parsed.error !== undefined) {
+            this.activeWatches.delete(pending.watchId)
+            this.watchScopes.delete(pending.watchId)
+          } else {
+            const resultObj = isPlainObject(parsed.result) ? parsed.result : undefined
+            const resultScopeId = resultObj?.scopeId
+            if (isValidU32Id(resultScopeId)) {
+              const attachedWs = this.attachedScopes.get(resultScopeId)
+              if (attachedWs !== undefined && attachedWs !== pending.workspaceId) {
+                this.activeWatches.delete(pending.watchId)
+                this.watchScopes.delete(pending.watchId)
+                this.postToWindowWithBackpressure({
+                  type: 'rpc-response',
+                  id: pending.originalId,
+                  error: {
+                    code: JSONRPC_ERROR_CODES.FORBIDDEN,
+                    message: 'view/watch returned scopeId bound to a different workspace'
+                  }
+                })
+                return
+              }
+              if (this.activeWatches.has(pending.watchId)) {
+                this.watchScopes.set(pending.watchId, resultScopeId)
+              }
+            }
+            if (pending.replaceWatchId !== undefined) {
+              this.activeWatches.delete(pending.replaceWatchId)
+              this.watchScopes.delete(pending.replaceWatchId)
+            }
+          }
         }
 
         this.postToWindowWithBackpressure(
@@ -1221,10 +1525,35 @@ class WindowBridgeConnection {
             parsed.params,
             this.scope,
             this.ctx.isNextBuild,
-            this.ctx.isNextCloudBuild
+            this.ctx.isNextCloudBuild,
+            {
+              attachedScopes: this.attachedScopes,
+              activeWatches: this.activeWatches
+            }
           )
         ) {
           return
+        }
+        if (parsed.method === METHOD_SCOPE_INVALIDATED && isPlainObject(parsed.params)) {
+          const scopeId = parsed.params.scopeId
+          if (isValidU32Id(scopeId)) {
+            this.evictScope(scopeId)
+          }
+          this.postControlToWindow({
+            type: 'rpc-notification',
+            method: parsed.method,
+            params: parsed.params
+          })
+          return
+        }
+        if (
+          parsed.method === METHOD_VIEW_CHANGED &&
+          isPlainObject(parsed.params) &&
+          parsed.params.state === 'closed' &&
+          isValidU32Id(parsed.params.watchId)
+        ) {
+          this.activeWatches.delete(parsed.params.watchId)
+          this.watchScopes.delete(parsed.params.watchId)
         }
         this.postToWindowWithBackpressure(
           {
@@ -1293,6 +1622,11 @@ class WindowBridgeConnection {
     }
 
     const inboundCost = msg.creditBytes ?? measurePortMessageBytes(msg)
+    const isControlBypass =
+      msg.creditBytes === undefined &&
+      (msg.type === 'rpc-request' || msg.type === 'rpc-notification') &&
+      CANONICAL_UI_CONTROL_METHODS.has(msg.method.trim()) &&
+      inboundCost <= MAX_CONTROL_MESSAGE_BYTES
     let wroteToSocket = false
     let writeOk = true
 
@@ -1464,27 +1798,62 @@ class WindowBridgeConnection {
       }
 
       if (msg.type === 'rpc-request') {
+        const normalizedMethod = msg.method.trim()
+        const isCanonical = CANONICAL_UI_REQUEST_METHODS.has(normalizedMethod)
+        if (U32_ID_REQUIRED_METHODS.has(normalizedMethod) && !isValidU32Id(msg.id)) {
+          this.postToWindowWithBackpressure({
+            type: 'rpc-response',
+            id: msg.id,
+            error: {
+              code: JSONRPC_ERROR_CODES.INVALID_REQUEST,
+              message: `${normalizedMethod} requires a u32 integer request id in [1, 0xffffffff]`
+            }
+          })
+          return
+        }
         const authz = authorizeUiClientRpc(
           msg.method,
           msg.params,
           this.scope,
           this.ctx.isNextBuild,
-          this.ctx.isNextCloudBuild
+          this.ctx.isNextCloudBuild,
+          {
+            attachedScopes: this.attachedScopes,
+            activeWatches: this.activeWatches,
+            pendingRpcIds: new Set(this.pendingRpcs.keys()),
+            messageKind: 'request'
+          }
         )
         if (!authz.ok) {
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
             id: msg.id,
-            error: { code: -32002, message: authz.message }
+            error: { code: JSONRPC_ERROR_CODES.FORBIDDEN, message: authz.message }
           })
           return
         }
         this.recordAccessedWorkspace(authz.workspaceId)
 
-        const bridgeId = `w${this.windowId}:${this.nextRpcSeq++}`
+        const wireId: RequestId =
+          isCanonical || typeof msg.id === 'number'
+            ? msg.id
+            : `w${this.windowId}:${this.nextRpcSeq++}`
+        const pendingKey = String(wireId)
+        if (this.pendingRpcs.has(pendingKey)) {
+          this.postToWindowWithBackpressure({
+            type: 'rpc-response',
+            id: msg.id,
+            error: {
+              code: JSONRPC_ERROR_CODES.INVALID_REQUEST,
+              message: `Duplicate in-flight request id '${pendingKey}'`
+            }
+          })
+          return
+        }
+
         const req: JsonRpcRequest = {
           jsonrpc: JSONRPC_VERSION,
-          id: bridgeId,
+          id: wireId,
           method: msg.method,
           ...(msg.params !== undefined ? { params: msg.params } : {})
         }
@@ -1495,22 +1864,45 @@ class WindowBridgeConnection {
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
             id: msg.id,
-            error: { code: -32602, message: 'Invalid JSON-RPC request payload' }
+            error: {
+              code: JSONRPC_ERROR_CODES.INVALID_PARAMS,
+              message: 'Invalid JSON-RPC request payload'
+            }
           })
           return
         }
-        this.pendingRpcs.set(bridgeId, {
+
+        const paramsObj = isPlainObject(msg.params) ? msg.params : undefined
+        const pendingEntry: PendingBridgeRpc = {
           originalId: msg.id,
-          method: msg.method,
+          method: normalizedMethod,
           accountEpoch: currentAccountEpoch,
-          workspaceEpoch: currentWorkspaceEpoch
-        })
+          workspaceEpoch: currentWorkspaceEpoch,
+          ...(authz.workspaceId !== undefined ? { workspaceId: authz.workspaceId } : {})
+        }
+        if (normalizedMethod === METHOD_WORKSPACE_DETACH && isValidU32Id(paramsObj?.scopeId)) {
+          pendingEntry.scopeId = paramsObj.scopeId
+        } else if (
+          normalizedMethod === METHOD_VIEW_WATCH &&
+          isValidU32Id(wireId) &&
+          authz.workspaceId !== undefined
+        ) {
+          pendingEntry.watchId = wireId
+          if (isValidU32Id(paramsObj?.replace)) {
+            pendingEntry.replaceWatchId = paramsObj.replace
+          }
+          this.activeWatches.set(wireId, authz.workspaceId)
+        }
+        this.pendingRpcs.set(pendingKey, pendingEntry)
+
         const reqBytes = encodeWireText(reqJson)
         const ackId = this.seqAck.lastReceivedSeqId
+        const isControl = CANONICAL_UI_CONTROL_METHODS.has(normalizedMethod)
         const frames = splitIntoWireChunks({
           kind: 'rpc_json',
           streamId: reqBytes.byteLength > 64 * 1024 ? this.allocateStreamId() : 0,
           ackId,
+          ...(isControl ? { header: { priority: 'p0' as const } } : {}),
           payload: reqBytes,
           nextSeq: () => this.allocateSeq()
         })
@@ -1519,17 +1911,34 @@ class WindowBridgeConnection {
         writeOk = res.allOk
         if (res.wrote) {
           this.seqAck.markAckSent(ackId)
+          if (normalizedMethod === METHOD_WATCH_CLOSE && isValidU32Id(paramsObj?.watchId)) {
+            this.activeWatches.delete(paramsObj.watchId)
+            this.watchScopes.delete(paramsObj.watchId)
+          }
+        } else {
+          this.pendingRpcs.delete(pendingKey)
+          if (pendingEntry.watchId !== undefined) {
+            this.activeWatches.delete(pendingEntry.watchId)
+            this.watchScopes.delete(pendingEntry.watchId)
+          }
         }
         return
       }
 
       if (msg.type === 'rpc-notification') {
+        const normalizedMethod = msg.method.trim()
         const authz = authorizeUiClientRpc(
           msg.method,
           msg.params,
           this.scope,
           this.ctx.isNextBuild,
-          this.ctx.isNextCloudBuild
+          this.ctx.isNextCloudBuild,
+          {
+            attachedScopes: this.attachedScopes,
+            activeWatches: this.activeWatches,
+            pendingRpcIds: new Set(this.pendingRpcs.keys()),
+            messageKind: 'notification'
+          }
         )
         if (!authz.ok) {
           this.postToWindowWithBackpressure({
@@ -1558,10 +1967,12 @@ class WindowBridgeConnection {
         }
         const noteBytes = encodeWireText(noteJson)
         const ackId = this.seqAck.lastReceivedSeqId
+        const isControl = CANONICAL_UI_CONTROL_METHODS.has(normalizedMethod)
         const frames = splitIntoWireChunks({
           kind: 'rpc_json',
           streamId: noteBytes.byteLength > 64 * 1024 ? this.allocateStreamId() : 0,
           ackId,
+          ...(isControl ? { header: { priority: 'p0' as const } } : {}),
           payload: noteBytes,
           nextSeq: () => this.allocateSeq()
         })
@@ -1574,7 +1985,9 @@ class WindowBridgeConnection {
         return
       }
     } finally {
-      if (wroteToSocket && !writeOk) {
+      if (isControlBypass) {
+        // Sent on reserved control bypass without charging sender outboundCredit.
+      } else if (wroteToSocket && !writeOk) {
         this.inboundCredit.recordConsumed(inboundCost, false)
       } else if (this.waitingForSocketDrain) {
         this.inboundCredit.recordConsumed(inboundCost, false)
@@ -1922,6 +2335,7 @@ class WindowBridgeConnection {
 
   applyAccessFence(accountEpoch: number, workspaceEpoch: number, reason?: string): void {
     if (this.closed) return
+    const invalidatedScopeIds = this.clearScopesAndWatches()
     this.accessedWorkspaceIds.clear()
     for (const [bridgeId, pending] of this.pendingRpcs.entries()) {
       if (pending.accountEpoch !== accountEpoch || pending.workspaceEpoch !== workspaceEpoch) {
@@ -1930,6 +2344,17 @@ class WindowBridgeConnection {
     }
     this.teardownTerminal('access_fence_invalidated')
     this.teardownDataPlane()
+    for (const scopeId of invalidatedScopeIds) {
+      if (
+        !this.postControlToWindow({
+          type: 'rpc-notification',
+          method: METHOD_SCOPE_INVALIDATED,
+          params: { scopeId }
+        })
+      ) {
+        return
+      }
+    }
     this.postToWindowWithBackpressure({
       type: 'fence-updated',
       accountEpoch,
@@ -1956,6 +2381,7 @@ class WindowBridgeConnection {
     this.inboundCredit.close()
     this.pendingRpcs.clear()
     this.pendingLocalProjectReads.clear()
+    this.clearScopesAndWatches()
     this.accessedWorkspaceIds.clear()
     this.teardownTerminal(closeReason)
     this.teardownDataPlane()
