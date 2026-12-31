@@ -52,8 +52,10 @@ tombstone. All map changes serialize in the execution service. The watcher proje
 before selecting work. Applied steers never return to ordinary dispatch.
 [Roost repair](../architecture/2026-12-30-roost-turn-control-isolation.md) reconciles
 a recorded outcome with the bound input and reply. A released input can be
-ineligible for replay while its outcome is unknown. Only legacy recovery without
-Inbox evidence treats abandoned applied processing as handled. Unknown delivery
+ineligible for replay while its outcome is unknown. A managed reply records the actual handoff independently of provider delivery.
+The owner aborts an accepted prompt if it cannot complete that transfer. Only a
+legacy source without a work disposition or Inbox evidence permits recovery to
+treat abandoned applied processing as handled. Unknown delivery
 uses `delivery_unknown` and is excluded from dispatch and edit-and-resend.
 Its dialog warns about possible duplicate work before authorizing a new user turn.
 

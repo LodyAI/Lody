@@ -423,7 +423,7 @@ export class CoordinatorWorkflow {
       inputId: string,
       output: SessionHistoryInput[]
     ): Effect.fn.Return<SteerHandoffOutcome | undefined, unknown> {
-      let sealed: SessionHistoryInput | undefined;
+      let legacySource: SessionHistoryInput | undefined;
       for (let hop = 0; hop <= MAX_STEER_HANDOFF_HOPS; hop += 1) {
         const user = output.find((entry) => entry.id === inputId && entry.role === 'user');
         const assistant = output.find(
@@ -440,29 +440,40 @@ export class CoordinatorWorkflow {
           };
         if (user?.status === 'canceled')
           return { _tag: 'Cancelled', cancellationReason: user.cancellationReason };
-        if (sealed && !assistant) {
+        if (legacySource && !assistant) {
           // A stale steer or a failure before handoff leaves the original
           // reply intact. An input still in transit can yet start a successor.
           return user?.status === 'handled' || user?.status === 'failed'
-            ? { _tag: 'Done', assistant: sealed }
+            ? { _tag: 'Done', assistant: legacySource }
             : { _tag: 'Running' };
         }
         if (user?.status === 'failed')
           return { _tag: 'Failed', error: targetFailureError(output, assistant?.id, this.now()) };
         if (!assistant || !isTerminalAssistantEntry(assistant))
-          return sealed ? { _tag: 'Running' } : undefined;
-        // The executor publishes an applied handoff before sealing its source.
-        // Observe the ledger after each sealed reply, including intermediate hops.
+          return hop > 0 ? { _tag: 'Running' } : undefined;
+        // A managed reply carries its own disposition. Only old replies
+        // need the provider ledger, which can be delayed or evicted.
         const current = yield* this.ports.metadata(sessionId);
         if (!current || current.meta.historyBackend !== backend.meta.historyBackend)
           return { _tag: 'Running' };
         // Roost can finish a reply before the input verdict is repaired.
         if (current.meta.historyBackend === 'roost' && user?.status !== 'handled')
           return { _tag: 'Running' };
-        const next = findSteerSuccessor(current.meta, assistant.id);
-        if (next === undefined) return { _tag: 'Done', assistant };
+        let next: string | undefined;
+        if (assistant.workEnd === undefined) {
+          next = findSteerSuccessor(current.meta, assistant.id);
+          if (next === undefined) return { _tag: 'Done', assistant };
+          legacySource = assistant;
+        } else {
+          if (user?.status !== 'handled') return { _tag: 'Running' };
+          if (assistant.workEnd === 'final') return { _tag: 'Done', assistant };
+          if (typeof assistant.workEnd !== 'string' || !assistant.workEnd.startsWith('continued:'))
+            return { _tag: 'Running' };
+          next = assistant.workEnd.slice('continued:'.length);
+          if (!next || next === inputId) return { _tag: 'Running' };
+          legacySource = undefined;
+        }
         if (hop === MAX_STEER_HANDOFF_HOPS) break;
-        sealed = assistant;
         inputId = next;
         output = yield* backend.readTurnOutput(next);
       }

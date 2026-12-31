@@ -203,11 +203,7 @@ export const isTerminalAssistantEntry = (entry: SessionHistoryInput): boolean =>
 /** Bounds a handoff walk so a malformed steer ledger cannot loop reconciliation. */
 export const MAX_STEER_HANDOFF_HOPS = 16;
 
-/**
- * The steered input that took over an assistant turn's work. An applied steer
- * seals the running assistant turn and continues the same work under the steered
- * input, so a delegated target completes with that successor's final reply.
- */
+/** Compatibility for replies written before the durable handoff disposition. */
 export const findSteerSuccessor = (
   meta: Pick<SessionMeta, 'steerOperationLedger'>,
   assistantTurnId: string

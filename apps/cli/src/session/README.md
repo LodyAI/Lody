@@ -309,10 +309,17 @@ status change would not wake an idle watcher, while reusing the latest pointer c
 newer send. The shared activation predicate includes these exact-id pending records; ordinary
 claim and missing-history failure acknowledge only that record. The same map retains steer
 status/provenance until the exact history row arrives. Terminal projections clear their
-records. The local Roost owner checks Inbox decisions before inferring an outcome
-for an applied steer. An interrupted input cannot run again. With no recorded
-outcome, Stop can still cancel its released reply. Legacy recovery without
-Inbox evidence treats an abandoned applied steer as handled.
+records. A provider ACK survives execution failure. Only an older reply without
+an explicit work disposition or Inbox evidence allows recovery to infer a
+handled input from an abandoned ACK. A repeated offer cannot reactivate
+a retired input, even after the delivery ledger evicts it.
+
+[Roost settlement](../orchestration/README.md#roost-turn-settlement) releases
+`processingUserMsgId` and sets idle together. If an input arrives late, repair
+can correct `lastFailedUserMsgId` only while that input remains the last
+handled one and no execution holds a claim. This correction cannot set idle.
+On Stop, an exact released legacy target can acquire a repair record under
+the rewrite lease. An already canceled input still needs its claim retired.
 
 The execution service does not decide that interruption means non-delivery. AgentClient returns
 `applied`, `not-applied`, or `unknown`; only `not-applied` can move a steer back to ordinary
@@ -333,6 +340,9 @@ lane. A submitted request keeps its late verdict outside that lane and its rewri
 Raw prompt/steer requests and configuration work remain in the owner's five-second drain;
 termination failure keeps ownership. Steer configuration checks the local signal before each
 subsequent mutation. Already-applied handoff commits before queued completion can run.
+A fiber interrupt bypasses that queue. Prompt teardown joins a local Roost transfer already
+in progress before capturing the terminal input and reply. The cancellation signal and
+the provider verdict wait are outside this join.
 
 Workspace-reading diff/gap-fill, Git flags, branch/PR statistics and Code Collab scans finish before release under one 20-second budget shared by normal, error, cancellation and yielded finalization; Stop cannot restart it. Generated-image waits use this deadline and shutdown signal too; uploads continue as owned work and write only to their captured turn. Shutdown also skips error-path diff/usage. After six seconds, shutdown alone directly writes failed Inbox receipts for remaining owners and clears live IDs, without waiting for finalization or replaying input. Timeout or shutdown cancels the attempt and skips remaining steps; late results cannot publish into a successor.
 Presentation, batch-history projection, completion analytics and owned image uploads may follow release; yielded bookkeeping retains its 30-second upper wait. Failed release detaches the old Agent and admits fresh input without replay.
@@ -436,8 +446,10 @@ changes who owns the processing claim, and completion never publishes an activat
   never closed this way: it still owes its crash-recovery run on the same entry. Dispatch
   checks skip idle scans. A promoted queue row triggers one bounded tail check for an
   orphaned assistant whose input has already settled.
-- Interrupt & Send targets the observed assistant with `pauseInbox: false`. An
-  ownerless interrupt rechecks the queue immediately. A live owner rechecks on
+- Interrupt & Send targets the observed assistant with `pauseInbox: false`.
+  Stop and interrupt signal the same captured execution once cancellation commits,
+  even if Steer publishes its next reply before the signal. An ownerless interrupt
+  rechecks the queue immediately. A live owner rechecks on
   release even if the queue signal arrived while busy. The ACP cancellation and
   termination waits each use their own five-second budget. Termination success
   unwinds the owner even if the original prompt never returns. On failure the

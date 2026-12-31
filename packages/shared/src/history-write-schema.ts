@@ -18,6 +18,9 @@ export const HistoryEntryWriteSchema = z.object({
   timestamp: z.string(),
   userTurnId: z.string().optional(),
   acpTurnId: z.string().optional(),
+  workEnd: z
+    .union([z.literal('pending'), z.literal('final'), z.string().regex(/^continued:.+$/s)])
+    .optional(),
   items: z.array(MessageContentSchema).optional(),
   plan: z.array(PlanEntrySchema).optional(),
   startedAt: z.number().optional(),

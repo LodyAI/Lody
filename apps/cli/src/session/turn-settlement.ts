@@ -20,7 +20,8 @@ export type InputSettlement = Pick<InboxTurnDecision, 'generation' | 'inputId' |
   cancellationReason?: 'user_stop' | 'machine_update';
   deliveredSteer?: boolean;
 };
-export type TurnSettlement = InputSettlement & Pick<InboxTurnDecision, 'assistantId' | 'endedAt'>;
+export type TurnSettlement = InputSettlement &
+  Pick<InboxTurnDecision, 'assistantId' | 'endedAt' | 'continuedBy'>;
 
 export type InputSettlementResult =
   | 'settled'
@@ -62,10 +63,14 @@ export function planInputSettlement(
   };
 }
 
-export type DispatchAuthority = 'claimed' | 'activated' | { beforeStart: string | undefined };
+export type DispatchAuthority =
+  | 'claimed'
+  | 'activated'
+  | { beforeStart: string | undefined }
+  | { repair: string };
 type DispatchPointers = Pick<
   SessionMeta,
-  'processingUserMsgId' | 'lastHandledUserMsgId' | 'latestUserMsgId'
+  'processingUserMsgId' | 'lastHandledUserMsgId' | 'lastFailedUserMsgId' | 'latestUserMsgId'
 >;
 
 export function dispatchAuthority(
@@ -99,6 +104,17 @@ export function terminalDispatchPatch(
   if (hasOtherDispatchClaim(current, inputId)) return;
   const claimed = current?.processingUserMsgId === inputId;
   if (!claimed) {
+    // A missing primary may have released its claim with a provisional
+    // verdict. Only the outstanding decision for that still-current result
+    // can correct its failure mark. It cannot retire another claim or idle it.
+    if (typeof authority === 'object' && 'repair' in authority) {
+      if (
+        current?.lastHandledUserMsgId !== inputId ||
+        (current.lastFailedUserMsgId === inputId) === (status === 'failed')
+      )
+        return;
+      return { lastFailedUserMsgId: status === 'failed' ? inputId : undefined };
+    }
     if (authority === 'claimed') return;
     if (
       authority === 'activated'
@@ -107,9 +123,51 @@ export function terminalDispatchPatch(
     )
       return;
   }
+  // For a claimed handoff, only a verified successor within this
+  // execution can supply the effective terminal result.
+  const settledId =
+    claimed && typeof authority === 'object' && 'repair' in authority ? authority.repair : inputId;
   return {
     ...(claimed ? { processingUserMsgId: undefined } : {}),
-    lastHandledUserMsgId: inputId,
-    ...(status === 'failed' ? { lastFailedUserMsgId: inputId } : {}),
+    lastHandledUserMsgId: settledId,
+    ...(status === 'failed'
+      ? { lastFailedUserMsgId: settledId }
+      : current?.lastFailedUserMsgId === settledId
+        ? { lastFailedUserMsgId: undefined }
+        : {}),
   };
+}
+
+export type ObservedTurn = {
+  decision: InboxTurnDecision;
+  result: TurnHistoryRepairResult;
+  status?: TerminalInputStatus;
+};
+
+/** Follow committed edges only while retiring this execution's claim. A
+ * previous metadata write may have failed before moving it to the next
+ * input. Once retired we can only correct the exact last handled input. */
+export function pendingDispatchPatch(
+  current: DispatchPointers | undefined,
+  observed: ReadonlyMap<string, ObservedTurn>
+): Partial<SessionMeta> | undefined {
+  const inputId = current?.processingUserMsgId ?? current?.lastHandledUserMsgId;
+  if (!inputId) return;
+  let turn = observed.get(inputId);
+  if (!turn?.status) return;
+  if (current?.processingUserMsgId === inputId) {
+    // SQLite returns bindings in insertion order. A single forward pass
+    // cannot revisit a source, even if the control data is malformed.
+    for (const next of observed.values()) {
+      if (
+        next.status &&
+        next.decision.inputId === turn.decision.continuedBy &&
+        next.decision.executionId === turn.decision.executionId &&
+        next.decision.generation === turn.decision.generation
+      )
+        turn = next;
+    }
+  }
+  if (!turn.status) return;
+  return terminalDispatchPatch(current, inputId, turn.status, { repair: turn.decision.inputId });
 }

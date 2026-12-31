@@ -917,6 +917,82 @@ describe('Inbox recovery and retained settlement', () => {
     db.close();
   });
 
+  it('upgrades an outstanding pre-handoff decision once and keeps it repairable', () => {
+    const f = fixture();
+    const { workspaceId, sessionId, inputId } = f.input;
+    const binding = {
+      sessionId,
+      inputId,
+      executionId: 'execution-1',
+      assistantId: 'reply',
+      generation: 'old',
+    };
+    f.start();
+    f.sql.bindTurn(workspaceId, 'owner', binding, true);
+    const decision = { ...binding, status: 'handled' as const, endedAt: 7 };
+    f.sql.decideTurn(workspaceId, 'owner', decision);
+    f.release();
+    const db = new Database(f.filename);
+    try {
+      db.exec('ALTER TABLE inbox_turn_history DROP COLUMN continued_by');
+      InboxSqlite.migrate(db);
+      db.exec('BEGIN IMMEDIATE');
+      f.sql['db'].pragma('busy_timeout = 0');
+      InboxSqlite.migrate(f.sql['db']);
+      expect(f.sql.pendingTurns(workspaceId, sessionId)).toEqual([decision]);
+      db.exec('ROLLBACK');
+      f.sql.acknowledgeTurn(workspaceId, 'owner', decision);
+      expect(f.sql.pendingTurns(workspaceId, sessionId)).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each(['writer lock', 'binding failure'] as const)(
+    'keeps the old reply stoppable when a handoff transaction fails at %s',
+    (fault) => {
+      const f = fixture();
+      const { workspaceId, sessionId, inputId } = f.input;
+      const executionId = 'execution-1';
+      const first = {
+        sessionId,
+        executionId,
+        inputId,
+        assistantId: 'first-reply',
+        generation: 'g',
+      };
+      const next = { ...f.input, inputId: 'second' };
+      const second = { ...first, inputId: next.inputId, assistantId: 'second-reply' };
+      f.start();
+      f.sql.bindTurn(workspaceId, 'owner', first, true);
+      const writer = new Database(f.filename);
+      try {
+        f.sql['db'].pragma('busy_timeout = 0');
+        if (fault === 'writer lock') writer.exec('BEGIN IMMEDIATE');
+        else
+          writer.exec(`CREATE TRIGGER reject_binding BEFORE INSERT ON inbox_turn_history
+        WHEN NEW.input_id='second' BEGIN SELECT RAISE(ABORT,'second binding'); END`);
+        expect(() => f.sql.adoptExecution(f.input, next, executionId, 'owner', second)).toThrow(
+          fault === 'writer lock' ? /locked/ : /second binding/
+        );
+      } finally {
+        writer.close();
+      }
+      expect(f.sql.canSubmit(f.input, executionId, 'owner')).toBe(true);
+      expect(f.sql.activeExecution(workspaceId, sessionId)).toMatchObject({ executionId, inputId });
+      expect(f.sql.inputKind(next, next.inputId)).toBeUndefined();
+      expect(f.sql.pendingTurns(workspaceId, sessionId)).toEqual([]);
+      expect(f.sql.pauseTarget(workspaceId, sessionId, second.assistantId)).toBeUndefined();
+      expect(f.sql.pauseTarget(workspaceId, sessionId, first.assistantId)).toMatchObject({
+        executionId,
+      });
+      expect(f.sql.pause(f.input, executionId)).toBe(true);
+      expect(f.sql.pendingTurns(workspaceId, sessionId)).toEqual([
+        expect.objectContaining({ ...first, status: 'canceled' }),
+      ]);
+    }
+  );
+
   it('applied human steer transfers authority without changing the actual execution identity', () => {
     const f = fixture();
     f.start();
@@ -926,13 +1002,29 @@ describe('Inbox recovery and retained settlement', () => {
       inputId: 'steered-user',
       config: { prompt: 'new request', chainDepth: 0 },
     };
-    expect(f.sql.adoptExecution(f.input, next, 'execution-1')).toBe(true);
+    expect(f.sql.adoptExecution(f.input, next, 'execution-1', 'owner')).toBe(true);
     expect(f.sql.canSubmit(next, 'execution-1', 'owner')).toBe(true);
     expect(f.sql.pause(next, 'display-assistant-2')).toBe(false);
     expect(f.sql.pause(next, 'execution-1')).toBe(true);
     f.sql.release({ ...next, executionId: 'execution-1', outcome: 'user_stop' });
     expect(f.sql.pending('workspace')).toEqual([]);
     expect(f.sql.inputCanceled(next.workspaceId, next.sessionId, next.inputId)).toBe(true);
+  });
+
+  it('interrupts the committed input after a requester change without pausing a fresh send', () => {
+    const f = fixture();
+    f.start();
+    const next = { ...f.input, userId: 'other-human', inputId: 'steered' };
+    const fresh = { ...next, inputId: 'queued' };
+    expect(f.sql.adoptExecution(f.input, next, 'execution-1', 'owner')).toBe(true);
+    expect(f.sql.accept(fresh)).toBe(true);
+    expect(f.sql.cancelExecution(f.input, 'execution-1', 'owner')).toBe(true);
+    expect(f.sql.inputCanceled('workspace', 'A', next.inputId)).toBe(true);
+    expect(f.sql.inputCanceled('workspace', 'A', fresh.inputId)).toBe(false);
+    f.sql.release({ ...next, executionId: 'execution-1', outcome: 'failed' });
+    expect(f.sql.begin(fresh, 'execution-2', 'owner')).toBe(true);
+    expect(f.sql.cancelExecution(f.input, 'execution-1', 'owner')).toBe(false);
+    expect(f.sql.canSubmit(fresh, 'execution-2', 'owner')).toBe(true);
   });
 
   it('retains a failed settlement and retries only its SQL receipt after the outage', async () => {
@@ -1375,10 +1467,12 @@ it('duplicate Stop delivery cannot pause a fresh input, but a new Stop can', () 
 it('internal cancellation vetoes the old input without persisting a message pause', () => {
   const f = fixture();
   f.start();
-  expect(f.sql.cancelExecution(f.input, 'execution-1')).toBe(true);
+  expect(f.sql.cancelExecution(f.input, 'execution-1', 'retired-owner')).toBe(false);
+  expect(f.sql.canSubmit(f.input, 'execution-1', 'owner')).toBe(true);
+  expect(f.sql.cancelExecution(f.input, 'execution-1', 'owner')).toBe(true);
   const fresh = { ...f.input, inputId: 'fresh' };
   f.sql.accept(fresh);
-  expect(f.sql.adoptExecution(f.input, fresh, 'execution-1')).toBe(false);
+  expect(f.sql.adoptExecution(f.input, fresh, 'execution-1', 'owner')).toBe(false);
   expect(f.sql.canSubmit(f.input, 'execution-1', 'owner')).toBe(false);
   f.release('failed');
   const task = { ...f.input, inputId: 'new-task', kind: 'task' as const };
@@ -1851,7 +1945,7 @@ describe('manual Stop receipts', () => {
     const target = { ...f.input, sessionId: 'B', inputId: 'b-input' };
     f.sql.accept(target);
     f.sql.begin(target, 'b-execution');
-    f.sql.cancelExecution(target, 'b-execution');
+    f.sql.cancelExecution(target, 'b-execution', 'owner');
     expect(f.sql.inputCancellationReason('workspace', 'B', 'b-input')).toBeUndefined();
     f.add('agent-cancel', 0, [{ status: 'cancelled', target: stopped.target }]);
     expect(f.sql.pending('workspace')).toHaveLength(1);

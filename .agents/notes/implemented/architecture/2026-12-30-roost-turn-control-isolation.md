@@ -55,8 +55,11 @@ own next read independently of dispatch.
 
 An earlier host may have left no binding to repair. A pause alone cannot
 acknowledge Stop while the rewrite lease prevents checking the orphan reply.
-The watcher retries the same request and target. A newer shared release from
-Rust supersedes the Node target without changing the saved Stop boundary.
+The watcher retries the same request and target. Once the owner verifies
+the latest release and its claimed pair, it retains the decision before
+touching either record. An already canceled input can still owe retirement
+after restart. A newer Rust release replaces the Node target and preserves
+the saved Stop boundary.
 
 For a newly discovered identity the owner checks its primary creation against
 the saved cursor, including a retained generation when a branch changes. Admission
@@ -68,8 +71,18 @@ the sending device.
 ## Deciding once and repairing history
 
 The Inbox binds an execution to its input, assistant and history generation.
-Steer can move the visible pair while retaining the execution ID. Submission is
-recorded at the transport fence. The first decision fixes the terminal status
+Steer keeps that execution ID. Admission commits the source's successor,
+the next binding and the ownership transfer together. Output flush and
+publication follow outside admission. A Stop on the still-visible reply
+can pause the execution during this interval. An accepted Stop signals the
+captured handle across publication. A new request for the old reply is stale.
+An interrupt can bypass the queue that normally serializes completion with
+Steer. After signaling, prompt cleanup waits for the local transfer already
+underway before choosing the terminal pair. Otherwise shutdown or a failed
+Stop write could seal the predecessor as final. The wait excludes the
+provider verdict, original prompt completion and both index rebuilds.
+
+Submission is recorded at the transport fence. The first decision fixes the terminal status
 and end time. Ambiguous transport failure records `delivery_unknown` and prevents
 automatic replay. A later Stop can still pause pending work. Diagnostic release
 receipts can be absent after a successful release. They cannot distinguish
@@ -89,29 +102,36 @@ transfer ownership. ACP still flushes and finishes a live reply.
 After release, on a watcher wake or on restart, the owner retries terminal work
 under the rewrite lease without sending another prompt. It checks the generation,
 roles, input link and existing terminal evidence before patching missing fields.
-Only matching processing metadata retires. A terminal input alone cannot
+The owner can follow committed edges within this execution and generation
+if a metadata handoff was lost. It retires the matching claim and sets idle
+together. After release, a late primary can correct the failure pointer only
+for the last handled input while no claim is active. This correction grants
+no right to set idle. A terminal input alone cannot
 confirm that the reply is finished. Repair closes a verified unfinished reply
 even when the input already had a different verdict. If either record arrives
 late, repair settles the other when authorized and retains the decision.
 Dispatch checks for that decision again after reading history. A late input
 cannot be marked missing or failed merely because its execution already ended.
 
-An applied Steer records provider acceptance. Its execution can still fail
-or be canceled. While an Inbox decision awaits repair, only the bound pair
-can establish its outcome. Repair keeps the delivery marker on a late input,
-records the observed verdict and clears the transient status before
-acknowledgment. A released binding without a verdict stays interruptible.
-A superseded binding cannot assign a verdict to its replacement.
+A provider ACK proves acceptance. It survives failure and cancellation.
+A local fault before the transfer aborts the same prompt and the accepted
+input cannot be promoted for replay. Repair uses the primary verdict to
+settle the applied Steer and clear its transient status. It retains the
+decision until the pair, claim, projection and any required notice agree.
+A released binding without a verdict stays interruptible.
 
 The [Operation coordinator](../../../../apps/cli/src/orchestration/coordinator-workflow.ts)
 can read between the two terminal writes. A finished reply alone cannot
 establish success while its input still awaits repair. Progress cards and
-results check the Steer ledger after each terminal reply and require a
-handled Roost input at every completed hop. Clock skew can sort the reply
+results require a handled Roost input at each completed hop. A new reply
+starts with `workEnd=pending`. Even a closed reply waits for `final` or
+`continued:<inputId>`. Only a legacy reply without this field uses the
+bounded Steer ledger, which may already have evicted a record. Clock skew can sort the reply
 before its input. If no following reply matches, readers check the Node and
 Rust reply IDs, role and input link. Local reads check execution ownership
 at the same cursor and remain available during an index rebuild.
-Failure notices have a stable ID for each binding. A lost acknowledgement
+The writer confirms the failure on the input before publishing a notice
+with a stable ID for the binding. A lost acknowledgement
 preserves the detailed notice. A missing notice gets a generic explanation,
 keeping provider messages out of control storage. Once the pair and its claim
 have settled, a failed notice can retry while fresh input proceeds.
@@ -126,6 +146,7 @@ hold checkpoint or rebuild operations open through completion, failure and Stop.
 They reopen partial results, exercise a reply with 2,230 tool calls, and keep
 dispatch blocked through a failed repair, a busy rewrite lease and the arrival
 of a missing reply during a read. [Watcher tests](../../../../apps/cli/tests/session-dispatch-watcher.test.ts)
-exercise repeated Stop requests and stale queue observations. These tests use a
-simulated Agent. They do not establish recovery from an unavailable database,
+exercise repeated Stop requests and stale queue observations. Tests also
+inject a writer lock, a failed transfer and a disconnect through the v2
+adapter with a synthetic Agent connection. They do not establish recovery from an unavailable database,
 a blocked Native request lane or a provider that ignores cancellation.

@@ -118,23 +118,27 @@ clears that pause and carries saved results, and a failed/unreleased execution c
 
 #### Roost turn settlement
 
-For local Roost turns, `inbox_turn_history` binds the execution to each input,
-assistant and history generation. Submission and the first terminal decision are
-durable. Stop decides cancellation in the pause transaction. A later Stop still
-pauses pending work but preserves a decided result. Ambiguous transport failure
-stays `delivery_unknown`. Acknowledgement waits for both records, any failure
-notice and the applied Steer projection. A superseded binding retires its
-projection without applying the old verdict to replacement history.
+For local Roost turns, `inbox_turn_history` binds each input, reply and
+history generation to a stable execution ID. An accepted Steer transfers
+ownership, binds the next pair and records the source's `continued_by`
+in one transaction under Session admission. After admission the old output
+can flush before the handle exposes the new reply. An accepted Stop follows
+the captured execution across that switch. A later stale Stop cannot.
 
-Operation results and progress follow the same Steer handoffs. A finished
-Roost reply can precede a failed or uncertain input write. Success therefore
-requires a handled input and a terminal reply. The local coordinator reads
-both at one history cursor. It prefers the first linked reply following the
+Stop pauses the queue and records cancellation unless a first result already
+exists. Uncertain delivery stays `delivery_unknown`. Acknowledgment waits
+for the verified pair, retirement, Steer projection and any matching failure
+notice. A superseded binding retires its projection without changing the
+new history.
+
+Operation results and progress follow the same Steer handoffs. A reply's
+`workEnd` starts as `pending`. A targeted finish or repair writes
+`continued:<inputId>` or `final`. Closing output alone leaves the disposition
+pending. Each completed Roost hop requires a handled input and a terminal
+reply. Only legacy replies without this field use the delivery ledger.
+The local coordinator reads the pair at one history cursor. It prefers the first linked reply following the
 input. When a peer's input sorts after its reply, it checks the Node and Rust
-reply IDs and verifies the input link and execution authority. The host records
-an applied Steer before sealing its source, so the coordinator checks the
-ledger after each terminal reply, including intermediate replies. Progress
-updates use authoritative members to include legacy duplicate cards during
+reply IDs and verifies the input link and execution authority. Progress updates use authoritative members to include legacy duplicate cards during
 index repair.
 
 `inbox_turn_control` retains the Node release target even if the diagnostic

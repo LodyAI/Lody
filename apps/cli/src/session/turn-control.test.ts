@@ -231,6 +231,44 @@ describe('TurnControl', () => {
       })
   );
 
+  it.effect(
+    'delivers a committed Stop across reply publication but never to another execution',
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* makeTurnRegistry<null>();
+        for (const replace of [false, true]) {
+          const handle = (yield* registry.tryRegister(sessionA, 'turn-b', () => null))!;
+          yield* handle.setPhase('prompting');
+          const { ports, events } = makeRecordingPorts<null>({
+            prepareActiveStop: () =>
+              Effect.gen(function* () {
+                yield* handle.advanceTurn('turn-c');
+                if (replace) {
+                  yield* handle.release();
+                  yield* registry.tryRegister(sessionA, 'turn-d', () => null);
+                }
+                return { _tag: 'ExecutionStopCommitted' } as const;
+              }),
+          });
+          const result = yield* cancelTurnWorkflow(
+            registry,
+            { sessionId: sessionA, turnId: 'turn-b', reason: defaultUserStop },
+            ports
+          );
+          expect(result.success).toBe(true);
+          const current = registry.get(sessionA)!;
+          expect(current.turnId).toBe(replace ? 'turn-d' : 'turn-c');
+          expect(current.isCancelled).toBe(!replace);
+          expect(events).toEqual(
+            replace
+              ? ['requested:turn-b']
+              : ['requested:turn-b', 'apply:turn-c:prompting:first=true']
+          );
+          yield* current.release();
+        }
+      })
+  );
+
   it.effect('skips fail-safe abort if the handle already released during a failing pause', () =>
     Effect.gen(function* () {
       const registry = yield* makeTurnRegistry<null>();

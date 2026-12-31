@@ -34,6 +34,7 @@ import {
   type PermissionOutcome,
 } from '@lody/shared';
 import {
+  assistantWorkEnd,
   isAssistantTurnFinished,
   planHistoryAction as planDomainHistoryAction,
   historyActionTarget,
@@ -4903,12 +4904,20 @@ const createNodeServicesForLease = async (
             // ACP. Recovery can safely finish the verified pair in one commit.
             const before = [user, assistant].filter((entry) => entry !== undefined);
             let after = plan.action ? planDomainHistoryAction(before, plan.action).turns : before;
-            if (assistant && !isAssistantTurnFinished(assistant)) {
-              after = planDomainHistoryAction(after, {
-                kind: 'finish-assistant',
-                turnId: assistant.id,
-                endedAt: decision.endedAt,
-              }).turns;
+            // Timing alone can be written by teardown. Resolve pending work
+            // from the same durable decision even when the reply already closed.
+            if (assistant) {
+              const seal =
+                assistant.workEnd === 'pending' ||
+                (assistant.workEnd === undefined && decision.continuedBy !== undefined);
+              if (seal || !isAssistantTurnFinished(assistant)) {
+                after = planDomainHistoryAction(after, {
+                  kind: 'finish-assistant',
+                  turnId: assistant.id,
+                  ...(seal ? { workEnd: assistantWorkEnd(decision.continuedBy) } : {}),
+                  endedAt: decision.endedAt,
+                }).turns;
+              }
             }
             result = { input: plan.result, replyPresent: !!assistant };
             return before === after
@@ -4919,9 +4928,10 @@ const createNodeServicesForLease = async (
         },
         async ensureFailureNotice(decision, notice) {
           await withWrites(`failure:${notice.id}`, async () => {
-            // A live failure can report before the ordinary input write.
-            const { result } = await readSettlementInput(decision);
-            if (result === 'superseded' || typeof result === 'object') return false;
+            // A plan with a pending action has not committed its verdict.
+            // The input may still arrive or settle with a different result.
+            const plan = await readSettlementInput(decision);
+            if (plan.result !== 'settled' || plan.action) return false;
             // A lost append reply leaves the original detailed notice intact.
             const prior = await readPrivateTurn(notice.id);
             if (prior.state === 'ready') return false;
@@ -5608,10 +5618,13 @@ const createNodeServicesForLease = async (
           const read = await readPrivateTurn(input.turnId);
           before = read.state === 'ready' ? (read.turn as SessionHistoryInput) : undefined;
         }
+        // New execution replies distinguish an outstanding result from a
+        // legacy reply which has no explicit handoff evidence.
+        const work = turnSettlement && input.userTurnId ? { workEnd: 'pending' } : {};
         if (!before) {
           await updateTurn(
             undefined,
-            createAssistantTurn(input) as SessionHistoryInput,
+            { ...createAssistantTurn(input), ...work } as SessionHistoryInput,
             `open:${input.turnId}`,
             { ignoreForeignDuplicate }
           );
@@ -5619,7 +5632,7 @@ const createNodeServicesForLease = async (
         }
         if (before.role !== 'assistant')
           throw new Error(`Roost turn ${input.turnId} is not assistant`);
-        const next = { ...before } as Record<string, unknown>;
+        const next = { ...before, ...work } as Record<string, unknown>;
         applyOpenAssistantTurn(next, input);
         await updateTurn(before, next as SessionHistoryInput, `open:${input.turnId}`);
       });

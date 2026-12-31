@@ -389,9 +389,10 @@ Consumption and retention are implemented in
 `apps/cli/src/orchestration/operation-coordinator.ts`. Their owning suites cover
 transport failure, claim/settlement races, restart and result expiry.
 
-Steer handoff completion follows applied records in the Session's
-`steerOperationLedger` (`findSteerSuccessor` in `coordinator-model.ts`), covered by
-the `steer handoff` cases in `operation-coordinator.test.ts`. Delivery receipts are
+For Steer handoff, `followSteerHandoff` in `coordinator-workflow.ts` follows
+explicit reply dispositions. It reads `steerOperationLedger` through
+`findSteerSuccessor` only for legacy replies. The cases in
+`operation-coordinator.test.ts` cover both formats. Delivery receipts are
 mapped by `deliveryFromSteerResponse` in `apps/cli/src/commands/session.ts` and
 covered by `session-default-fallback.test.ts`.
 

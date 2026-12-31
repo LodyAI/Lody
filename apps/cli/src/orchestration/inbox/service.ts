@@ -8,6 +8,7 @@ import {
   type InboxRelease,
   type InboxScope,
   type InboxStopInputs,
+  type InboxTurnBinding,
 } from './model';
 
 type Repository = {
@@ -21,9 +22,16 @@ type Repository = {
   cancelExecution(
     scope: InboxScope,
     id: string,
+    owner: string,
     reason?: 'user_stop'
   ): Effect.Effect<boolean, unknown>;
-  adopt(previous: InboxInput, next: InboxInput, id: string): Effect.Effect<boolean, unknown>;
+  adopt(
+    previous: InboxInput,
+    next: InboxInput,
+    id: string,
+    owner: string,
+    binding?: InboxTurnBinding
+  ): Effect.Effect<boolean, unknown>;
   canSubmit(scope: InboxScope, executionId: string, owner: string): Effect.Effect<boolean, unknown>;
   accept(input: InboxInput): Effect.Effect<boolean, unknown>;
   begin(scope: InboxScope, executionId: string, owner?: string): Effect.Effect<boolean, unknown>;
@@ -32,7 +40,8 @@ type Repository = {
     scope: InboxScope,
     executionId: string,
     pendingIds?: InboxStopInputs,
-    cancelId?: string
+    cancelId?: string,
+    owner?: string
   ): Effect.Effect<boolean, unknown>;
   release(event: InboxRelease): Effect.Effect<void, unknown>;
   prepare(
@@ -75,7 +84,8 @@ export class OperationInbox extends Context.Service<
       previous: InboxInput,
       next: InboxInput,
       id: string,
-      update: () => void
+      update: () => void,
+      binding?: InboxTurnBinding
     ): Effect.Effect<void, unknown>;
     abandon(
       workspaceId: string,
@@ -409,13 +419,14 @@ export class OperationInbox extends Context.Service<
             previous: InboxInput,
             next: InboxInput,
             id: string,
-            update: () => void
+            update: () => void,
+            binding?: InboxTurnBinding
           ) {
             yield* withGate(
               previous,
               Effect.uninterruptible(
                 Effect.gen(function* () {
-                  if (!(yield* repo.adopt(previous, next, id)))
+                  if (!(yield* repo.adopt(previous, next, id, owner, binding)))
                     yield* Effect.fail(new Error('INBOX_HANDOFF_REJECTED'));
                   yield* Effect.sync(update);
                 })
@@ -437,7 +448,8 @@ export class OperationInbox extends Context.Service<
               })
             )
           ),
-          cancelExecution: (s, id, reason) => withGate(s, repo.cancelExecution(s, id, reason)),
+          cancelExecution: (s, id, reason) =>
+            withGate(s, repo.cancelExecution(s, id, owner, reason)),
           prepare,
           submit,
           guard: (scopes, body) => {
@@ -496,9 +508,9 @@ export class OperationInbox extends Context.Service<
                   pauses.get(key)?.ids ?? (typeof pending === 'function' ? pending() : pending);
                 const receipt = { scope: s, id, ids, cancelId };
                 pauses.set(key, receipt);
-                const paused = yield* Effect.suspend(() => repo.pause(s, id, ids, cancelId)).pipe(
-                  Effect.tapCause(() => Effect.sync(() => vetoed.add(inboxScopeKey(s))))
-                );
+                const paused = yield* Effect.suspend(() =>
+                  repo.pause(s, id, ids, cancelId, owner)
+                ).pipe(Effect.tapCause(() => Effect.sync(() => vetoed.add(inboxScopeKey(s)))));
                 if (pauses.get(key) === receipt) pauses.delete(key);
                 return paused;
               }).pipe(Effect.uninterruptible)

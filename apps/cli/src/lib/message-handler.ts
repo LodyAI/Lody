@@ -72,6 +72,7 @@ import {
 } from '@lody/shared/local-machine-rpc';
 import { AndroidEmulatorService } from '@/android-emulator/service';
 import {
+  assistantWorkEnd,
   readLatestUserId,
   type PermissionRequestTarget,
   type SessionTurn,
@@ -4501,8 +4502,8 @@ export class MessageHandler {
         workspaceGitService.syncSession(sessionId, session, signal),
       turnFinalization: {
         onRecoveredTurnFinished: (...args) => this.publishFinishedPluginTurn(...args),
-        finalizeACPState: async (sessionId, turnId, stopReason) =>
-          await this.finalizeACPState(sessionId, turnId, stopReason),
+        finalizeACPState: async (sessionId, turnId, stopReason, continuedBy) =>
+          await this.finalizeACPState(sessionId, turnId, stopReason, continuedBy),
         persistCodeCollabTurnDiffs: async (sessionId, turnId, signal) =>
           await this.persistCodeCollabTurnDiffs(sessionId, turnId, signal),
         flushSessionUsage: async (sessionId) => await this.flushSessionUsage(sessionId),
@@ -8042,7 +8043,8 @@ export class MessageHandler {
   private async finalizeACPState(
     sessionId: SessionId,
     turnId?: string,
-    stopReason: import('@lody/plugin-sdk').TurnStopReason = 'unknown'
+    stopReason: import('@lody/plugin-sdk').TurnStopReason = 'unknown',
+    continuedBy?: string
   ): Promise<void> {
     const finalizesCurrentTurn = !turnId || this.store.getTurnId(sessionId) === turnId;
     const gateToFinalize =
@@ -8079,6 +8081,7 @@ export class MessageHandler {
       const persisted = await backend.applyHistoryAction({
         kind: 'finish-assistant',
         turnId,
+        ...(turnId && backend.turnSettlement ? { workEnd: assistantWorkEnd(continuedBy) } : {}),
         endedAt,
         permissionWaitMs,
       });

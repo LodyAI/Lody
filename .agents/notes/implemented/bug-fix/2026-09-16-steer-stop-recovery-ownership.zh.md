@@ -43,7 +43,7 @@ mutation 前检查目标 signal，但已经发出的配置调用仍纳入收尾�
 
 恢复 map 不回写 `latestUserMsgId`，也不清除其他输入的 missing-history tombstone；所有修改在
 执行服务中串行化。监听器先写回结果，再选择待执行输入。已应用的引导不会再次参与普通调度。
-[Roost 补写](../architecture/2026-12-30-roost-turn-control-isolation.zh.md)按绑定的输入和回复核对已记录的执行结果。执行位释放后，输入可能已禁止重放，但结果仍然未知。只有缺少 Inbox 证据的旧版恢复逻辑才会把失去执行者的已应用引导视为 `handled`。投递结果未知时使用 `delivery_unknown`，既不调度，也不能编辑重放。恢复对话框提示可能重复执行后，才允许创建新的用户轮次。
+[Roost 补写](../architecture/2026-12-30-roost-turn-control-isolation.zh.md)按绑定的输入和回复核对已记录的执行结果。执行位释放后，输入可能已禁止重放，但结果仍然未知。新回复独立记录工作交接结果。Agent 确认投递后无法交接时，执行端中止原请求。只有旧回复缺少工作交接字段且没有 Inbox 证据时，恢复逻辑才会把失去执行者的已应用引导视为 `handled`。投递结果未知时使用 `delivery_unknown`，既不调度，也不能编辑重放。恢复对话框提示可能重复执行后，才允许创建新的用户轮次。
 
 新 daemon 响应声明恢复所有权。promotion 失败只通过该 owner 重试一次，持续失败则向用户报错。
 旧响应保留原有前端 fallback；这不是对旧版执行状态写入者的任意兼容保证。

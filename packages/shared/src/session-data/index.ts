@@ -122,7 +122,11 @@ export {
   pickDirectoryInputConfig,
 } from './directory';
 
-export { isAssistantTurnFinished, markAssistantTurnFinished } from './assistant-finalize';
+export {
+  assistantWorkEnd,
+  isAssistantTurnFinished,
+  markAssistantTurnFinished,
+} from './assistant-finalize';
 export * from './token-usage';
 
 export {

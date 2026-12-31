@@ -1,6 +1,6 @@
 import { Context, Deferred, Effect, Exit, Semaphore } from 'effect';
 import { InboxExecutionRejected } from './admission-failure';
-import type { InboxBatch, InboxInput, InboxMember, InboxRelease } from './model';
+import type { InboxBatch, InboxInput, InboxMember, InboxRelease, InboxTurnBinding } from './model';
 import { inboxFailureDiagnostic } from './model';
 import { OperationInbox } from './service';
 
@@ -118,11 +118,17 @@ export const makeExecutionOwner = Effect.fnUntraced(function* (
           return true;
         })
       ),
-    adopt: (next: InboxInput, update: () => void) =>
-      inbox.adopt(input, next, id, () => {
-        input = next;
-        update();
-      }),
+    adopt: (next: InboxInput, update: () => void, binding?: InboxTurnBinding) =>
+      inbox.adopt(
+        input,
+        next,
+        id,
+        () => {
+          input = next;
+          update();
+        },
+        binding
+      ),
     /** Retain a terminate handle for background cleanup; an owned execution is not withdrawable. */
     register: (resource: ExecutionResource) =>
       Effect.sync(() => {

@@ -83,7 +83,10 @@ vi.hoisted(() => {
 describe('SessionExecutionService', () => {
   describe('dead assistant turns', () => {
     const setup = (userStatus: 'processing' | 'failed') => {
-      const upsertDocMeta = vi.fn(async (_room: string, _patch: Record<string, unknown>) => {});
+      const meta: Partial<SessionMeta> = {
+        latestUserMsgId: 'user-dead',
+        processingUserMsgId: 'user-dead',
+      };
       const history: Array<Record<string, unknown>> = [
         { id: 'user-dead', role: 'user', status: userStatus, items: [], timestamp: 't0' },
         {
@@ -108,10 +111,10 @@ describe('SessionExecutionService', () => {
         } as unknown as SessionManager,
         workspaceDocument: {
           repo: {
-            upsertDocMeta,
-            getDocMeta: vi.fn(async () => ({
-              meta: { latestUserMsgId: 'user-dead', processingUserMsgId: 'user-dead' },
-            })),
+            upsertDocMeta: async (_room: string, patch: Partial<SessionMeta>) => {
+              Object.assign(meta, patch);
+            },
+            getDocMeta: async () => ({ meta: { ...meta } }),
           },
           getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
           updateAcpCapabilities: vi.fn(async () => {}),
@@ -120,14 +123,14 @@ describe('SessionExecutionService', () => {
       return {
         service: new SessionExecutionService(deps),
         history,
-        upsertDocMeta,
+        meta,
         sessionDoc,
         deps,
       };
     };
 
     it('Stop closes an ordinary turn whose agent process is gone', async () => {
-      const { service, history, upsertDocMeta, sessionDoc } = setup('processing');
+      const { service, history, meta, sessionDoc } = setup('processing');
 
       const result = await service.cancelSession({
         type: 'session/cancel',
@@ -140,7 +143,7 @@ describe('SessionExecutionService', () => {
       expect(result).toEqual({ success: true });
       expect(history[1]).toMatchObject({ finished: true, endedAt: expect.any(Number) });
       expect(history[0]).toMatchObject({ status: 'canceled' });
-      expect(upsertDocMeta).toHaveBeenCalledWith('session-session-dead', {
+      expect(meta).toMatchObject({
         lastHandledUserMsgId: 'user-dead',
         processingUserMsgId: undefined,
       });
@@ -186,7 +189,12 @@ describe('SessionExecutionService', () => {
       expect(failed.history[1]).toMatchObject({ finished: true });
       // The settled outcome is kept, not rewritten as a cancellation.
       expect(failed.history[0]).toMatchObject({ status: 'failed' });
-      expect(failed.upsertDocMeta).not.toHaveBeenCalled();
+      expect(failed.meta).toMatchObject({
+        processingUserMsgId: undefined,
+        lastHandledUserMsgId: 'user-dead',
+        lastFailedUserMsgId: 'user-dead',
+      });
+      expect(failed.sessionDoc.getStatus()).toEqual(SessionStatusFactory.idle());
     });
   });
 
@@ -711,7 +719,9 @@ describe('SessionExecutionService', () => {
         workspaceId: 'workspace-1' as WorkspaceId,
         turnId: target === 'next-turn' ? 'assistant:user-2' : 'assistant:user-1',
       });
-      expect(stopResult).toEqual({ success: true });
+      expect(stopResult).toEqual(
+        target === 'next-turn' ? { success: true } : { success: true, stale: true }
+      );
 
       allowEntry.resolve();
       await expect(steering).resolves.toMatchObject({ applied: true, disposition: 'applied' });

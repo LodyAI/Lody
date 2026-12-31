@@ -25,6 +25,8 @@ export type InboxTurnBinding = {
   generation: string;
 };
 export type InboxTurnDecision = InboxTurnBinding & {
+  /** Set only by the transaction that actually transfers an execution. */
+  continuedBy?: string;
   status: 'handled' | 'failed' | 'canceled' | 'delivery_unknown';
   endedAt: number;
 };

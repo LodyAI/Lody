@@ -2364,9 +2364,12 @@ export class SessionDispatchWatcher {
     if (!result.success) throw new Error(result.error ?? 'Stop was not applied');
     // Producers can replace the pointer during cancellation. Acknowledge the
     // observed ID separately because Repo has no conditional metadata clear.
-    await this.deps.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
-      lastAppliedCancelRequest: marker,
-    });
+    // Remember stale requests locally without publishing a false Stop receipt.
+    if (!result.stale) {
+      await this.deps.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+        lastAppliedCancelRequest: marker,
+      });
+    }
     if (!isActive()) return;
     this.cancelSeenTurn.set(sessionId, marker);
     await this.reconcileSessionWatch(sessionId, 'cancel-processed', {

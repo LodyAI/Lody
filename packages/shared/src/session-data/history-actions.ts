@@ -1,6 +1,6 @@
 import { Immer, enablePatches, type Patch } from 'immer';
 import type { AgentHistoryMutationPath } from '../acp/history-apply';
-import { markAssistantTurnFinished } from './assistant-finalize';
+import { markAssistantTurnFinished, type AssistantWorkEnd } from './assistant-finalize';
 import { mergeThreadRootsScalar } from '../bot-threads';
 import { planOperationProgress, planOperationCompletion } from './operation-progress';
 import type { StoredLodyOperation } from '../session-orchestration';
@@ -70,6 +70,7 @@ export type HistoryAction =
   | {
       kind: 'finish-assistant';
       turnId?: string;
+      workEnd?: AssistantWorkEnd;
       endedAt: number;
       permissionWaitMs?: number;
       force?: boolean;

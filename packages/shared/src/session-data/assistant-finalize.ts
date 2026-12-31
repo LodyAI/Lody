@@ -2,6 +2,11 @@ import type { MessageContent } from '../ai';
 
 import type { SessionEntry as SessionHistoryInput } from './domain';
 
+/** The reply's end and the work's end can be different events. */
+export type AssistantWorkEnd = 'final' | `continued:${string}`;
+export const assistantWorkEnd = (continuedBy?: string): AssistantWorkEnd =>
+  continuedBy === undefined ? 'final' : `continued:${continuedBy}`;
+
 /**
  * Settle the context-compaction markers a finishing turn leaves open.
  *
@@ -97,6 +102,7 @@ export const markAssistantTurnFinished = (
   options: {
     /** Finalize the entry with this id; absent means "whichever turn is open". */
     turnId?: string | undefined;
+    workEnd?: AssistantWorkEnd;
     endedAt: number;
     permissionWaitMs?: number | undefined;
     force?: boolean;
@@ -121,6 +127,10 @@ export const markAssistantTurnFinished = (
         const settled = settleContextCompactionMarkers(entry.items);
         if (settled) entry.items = settled;
       }
+      // A generic teardown may already have closed the output without
+      // deciding whether this turn handed off the work. Preserve its timing.
+      if (turnId && options.workEnd && (entry.workEnd === undefined || entry.workEnd === 'pending'))
+        entry.workEnd = options.workEnd;
       // Already finalized: its terminal timing is the truth, not this call's clock.
       if (!options.force && isAssistantTurnFinished(entry)) break;
       entry.finished = true;

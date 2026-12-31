@@ -13,13 +13,14 @@ export const inboxRepositoryLayer = (
   const repository: Repository = {
     abandon: (w, s, id, unlessActive) => io(() => sql.abandonInput(w, s, id, unlessActive)),
     deactivate: (w, o) => io(() => sql.deactivate(w, o)),
-    cancelExecution: (scope, id, reason) => io(() => sql.cancelExecution(scope, id, reason)),
-    adopt: (p, n, id) => io(() => sql.adoptExecution(p, n, id)),
+    cancelExecution: (scope, id, owner, reason) =>
+      io(() => sql.cancelExecution(scope, id, owner, reason)),
+    adopt: (p, n, id, owner, binding) => io(() => sql.adoptExecution(p, n, id, owner, binding)),
     canSubmit: (s, id, o) => io(() => sql.canSubmit(s, id, o)),
     accept: (i) => io(() => sql.accept(i)),
     begin: (s, id, owner) => io(() => sql.begin(s, id, owner)),
     withdraw: (i, id) => io(() => sql.withdraw(i, id)),
-    pause: (s, id, ids, cancelId) => io(() => sql.pause(s, id, ids, cancelId)),
+    pause: (s, id, ids, cancelId, owner) => io(() => sql.pause(s, id, ids, cancelId, owner)),
     release: (e) => io(() => sql.release(e)),
     prepare: (i, o, id) => io(() => sql.prepare(i, o, id, onDepthLimited)),
     fence: (b, id) => io(() => sql.fence(b, id)),

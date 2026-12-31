@@ -3942,7 +3942,7 @@ describe('SessionExecutionService', () => {
       turnId: 'assistant-turn-1',
     });
 
-    expect(result).toEqual({ success: true });
+    expect(result).toEqual({ success: true, stale: true });
     expect(session.agentClient.cancel).not.toHaveBeenCalled();
     expect(liveHandle.isCancelled).toBe(false);
     expect(meta.lastCanceledTurn).toBe('cancel-request:new-stop');

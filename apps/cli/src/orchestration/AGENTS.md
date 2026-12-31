@@ -68,9 +68,8 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   They must not tell the agent to review, verify or re-dispatch them, nor to skip doing
   so: any such instruction steers every batch, and a review request starts another pass.
 - `inbox/service.ts` is native Effect v4. Scope owns its signal/fibers and repository connection;
-  one per-Session admission covers Stop, fresh input acceptance and actual transport start.
-  [Roost retries](README.md#roost-turn-settlement) preserve outcomes.
-  Recheck Steer after each terminal reply. Success requires handled input and terminal output.
+  Session admission orders Stop, acceptance, transport start and atomic Steer transfers.
+  [Roost retries](README.md#roost-turn-settlement) preserve outcomes. Follow each handoff. Require handled inputs and final output.
   Core imports no platform/consumers. Registered bridges execute. Execution owners submit and settle.
   Retry receipts and prepare batches independently. Retain failed receipts and
   report the combined Cause without blocking workspace scans.

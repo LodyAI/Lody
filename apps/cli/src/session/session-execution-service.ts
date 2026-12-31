@@ -238,7 +238,7 @@ import {
   localProjectsLegacy,
 } from '@lody/shared/node/local-project';
 import { findProgressMessageId } from '@lody/shared/session-data';
-import { Cause, Clock, Data, Effect, Exit, Fiber, FiberMap, Random, Scope } from 'effect';
+import { Cause, Clock, Data, Deferred, Effect, Exit, Fiber, FiberMap, Random, Scope } from 'effect';
 import { createHash, randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { join as joinPath } from 'node:path';
@@ -278,16 +278,17 @@ import {
 } from './interrupted-turn-continuation';
 import {
   findLastHistoryEntry,
-  isActivationAwaitingHistory,
   isTerminalInputStatus,
   resolveDispatchAcpSessionId,
 } from './session-dispatch-logic';
 import {
   dispatchAuthority,
+  hasOtherDispatchClaim,
+  pendingDispatchPatch,
   terminalDispatchPatch,
+  type ObservedTurn,
   type InputSettlement,
   type InputSettlementResult,
-  type TurnHistoryRepairResult,
 } from './turn-settlement';
 import { buildPrompt } from './session-execution-helpers';
 import {
@@ -467,7 +468,8 @@ type TurnFinalizationEffects = {
   finalizeACPState: (
     sessionId: SessionId,
     turnId?: string,
-    stopReason?: PluginStopReason
+    stopReason?: PluginStopReason,
+    continuedBy?: string
   ) => Promise<void>;
   persistCodeCollabTurnDiffs?: (
     sessionId: SessionId,
@@ -606,6 +608,8 @@ type TurnRuntimeState = {
   steerWaitController?: AbortController;
   /** Submitted handoff steer whose verdict may trail the yielded prompt's answer. */
   pendingHandoffSteerOutcome?: Promise<SteerOutcomeResult>;
+  /** Local transfer only. Never joins a provider verdict or prompt completion. */
+  publishingHandoff?: Deferred.Deferred<void>;
   pendingSteerConfig?: Set<Promise<void>>;
   interruptRequested: boolean;
   terminateSessionOnCancel: boolean;
@@ -703,6 +707,11 @@ export function buildChatFailureNotice(
     fileDiff: [],
     items: [noticeItem],
   };
+}
+
+function appliedSteer(meta: SessionMeta | null | undefined, inputId: string) {
+  const record = meta?.steerOperationLedger?.[getSteerOperationId(inputId)];
+  return record?.userTurnId === inputId && record.delivery === 'applied' ? record : undefined;
 }
 
 type LateInputCache = Pick<
@@ -1616,7 +1625,7 @@ export class SessionExecutionService {
   }
   private stopInputs(
     doc: SessionDocument,
-    targetTurnId: string,
+    targetTurnId: string | undefined,
     port = doc.getSessionBackend?.()?.turnSettlement
   ) {
     const ids = doc.stopInputIds();
@@ -2614,6 +2623,10 @@ export class SessionExecutionService {
         }
         return reject('delivery-unknown', 'This steer operation already has an unknown outcome.');
       }
+      // The bounded delivery ledger can evict an older edge. Its absence
+      // cannot reopen an input the execution owner already retired.
+      if (this.isInboxInputEnded(options.sessionId, options.userTurnId))
+        return reject('stale-turn');
       if (previousOperation && previousOperation.expectedTurnId !== options.expectedTurnId) {
         return reject('stale-turn', 'The steer operation id was reused for another turn.');
       }
@@ -2957,6 +2970,14 @@ export class SessionExecutionService {
             inputConfig: effectiveSteerInputConfig,
           };
         };
+        // Prepare identity only. Opening a reply changes the ACP output target
+        // and must wait for the previous reply's flush outside admission.
+        const prior = runtime.settlement;
+        const nextBinding = prior && {
+          ...prior.binding,
+          inputId: options.userTurnId,
+          assistantId: this.getAssistantEntryIdForUserTurn(options.userTurnId),
+        };
         if (runtime.inboxOwner?.input && this.operationInbox) {
           const next: InboxInput = {
             ...runtime.inboxOwner?.input,
@@ -2973,17 +2994,11 @@ export class SessionExecutionService {
               ) ?? 'task',
             config: effectiveSteerInputConfig,
           };
+          if (nextBinding) runtime.publishingHandoff = Deferred.makeUnsafe<void>();
           try {
-            await runtime.inboxOwner!.adopt(next, switchInvocation);
+            await runtime.inboxOwner.adopt(next, switchInvocation, nextBinding);
           } catch (cause) {
             switchInvocation();
-            runtime.releaseFailure = cause;
-            Effect.runSync(
-              runtime.handle.stopAnyTurn({ _tag: 'InternalAbort', pendingInput: 'preserve' })
-            );
-            runtime.steerWaitController?.abort();
-            this.requestAgentCancelInBackground(runtime, 'active');
-            this.requestTurnInterrupt(runtime);
             throw cause;
           }
         } else switchInvocation();
@@ -2991,7 +3006,12 @@ export class SessionExecutionService {
         // user-owned steer turn must not cancel or reopen that responsibility.
 
         try {
-          await this.finalizeYieldedTurnOutput(runtime, options.sessionId, previousTurnId);
+          await this.finalizeYieldedTurnOutput(
+            runtime,
+            options.sessionId,
+            previousTurnId,
+            options.userTurnId
+          );
         } catch (error) {
           this.deps.logger.error(
             `[${options.sessionId}] Failed to seal applied steer source ${previousTurnId}: ${formatErrorMessage(error)}`
@@ -3018,9 +3038,9 @@ export class SessionExecutionService {
         Effect.runSync(runtime.handle.advanceTurn(nextTurnId));
         runtime.workspaceFinalizationDeadlineMs = undefined;
         runtime.userTurnId = options.userTurnId;
-        runtime.settlement = undefined;
+        runtime.settlement =
+          prior && nextBinding ? { port: prior.port, binding: nextBinding } : undefined;
         try {
-          await this.bindTurnHistory(runtime, true);
           await this.deps.createAssistantEntryForTurn(
             options.sessionId,
             sessionDoc,
@@ -3056,7 +3076,31 @@ export class SessionExecutionService {
           applied: true,
           disposition: 'applied',
         };
+      } catch (cause) {
+        // The agent may already be acting on this input. Any local failure
+        // before handoff, including recording the ACK, must stop that same
+        // prompt before its application lease is released.
+        if (
+          !runtime.cancelRequested &&
+          this.turnControl.get(options.sessionId)?.data === runtime &&
+          runtime.promptInFlight &&
+          runtime.activePromptRun === ownedPromptRun
+        ) {
+          runtime.releaseFailure = cause;
+          Effect.runSync(
+            runtime.handle.stopAnyTurn({ _tag: 'InternalAbort', pendingInput: 'preserve' })
+          );
+          runtime.steerWaitController?.abort();
+          this.requestAgentCancelInBackground(runtime, 'active');
+          this.requestTurnInterrupt(runtime);
+        }
+        throw cause;
       } finally {
+        const publication = runtime.publishingHandoff;
+        if (publication) {
+          runtime.publishingHandoff = undefined;
+          Deferred.doneUnsafe(publication, Exit.void);
+        }
         application.release();
       }
     } catch (error) {
@@ -3071,7 +3115,8 @@ export class SessionExecutionService {
                 ? runtime.cancelRequested
                   ? 'canceled'
                   : 'failed'
-                : 'delivery_unknown'
+                : 'delivery_unknown',
+              providerApplicationConfirmed ? 'applied' : undefined
             );
         } catch (projectionError) {
           this.deps.logger.error(
@@ -3119,9 +3164,12 @@ export class SessionExecutionService {
         return;
       }
       const meta = await this.getSessionMeta(sessionId);
-      if (meta?.lastHandledUserMsgId === userTurnId) {
+      if (
+        meta?.lastHandledUserMsgId === userTurnId ||
+        appliedSteer(meta, userTurnId) ||
+        this.isInboxInputEnded(sessionId, userTurnId)
+      )
         return;
-      }
       if (sessionDoc && !(await this.markSteerTurnPending(sessionDoc, userTurnId))) {
         return;
       }
@@ -3203,9 +3251,7 @@ export class SessionExecutionService {
         ? await backend.getSteerOperationRecord(operationId)
         : meta?.steerOperationLedger?.[operationId];
       let operation = options.operation ?? existing;
-      if (status === undefined) {
-        operation = options.operation ?? existing;
-      } else if (operation) {
+      if (status !== undefined && operation) {
         operation = {
           ...operation,
           status,
@@ -3214,21 +3260,10 @@ export class SessionExecutionService {
             options.operation?.phase ??
             options.phase ??
             (status === 'processing' ? 'submitted' : 'settled'),
-          delivery:
-            options.operation?.delivery ??
-            options.delivery ??
-            (status === 'pending'
-              ? 'not_applied'
-              : status === 'delivery_unknown'
-                ? 'unknown'
-                : status === 'processing'
-                  ? operation.delivery === 'applied'
-                    ? 'applied'
-                    : 'unknown'
-                  : operation.delivery),
+          delivery: options.operation?.delivery ?? options.delivery ?? operation.delivery,
           updatedAt: Date.now(),
         };
-      } else if (options.expectedTurnId) {
+      } else if (status !== undefined && options.expectedTurnId) {
         operation = {
           operationId,
           userTurnId,
@@ -3241,6 +3276,12 @@ export class SessionExecutionService {
         };
       }
 
+      // Delivery belongs to the adapter. A later prompt error, cleanup or
+      // stale callback cannot revoke an acknowledgement.
+      if (operation && existing?.delivery === 'applied') {
+        if (operation.delivery === 'not_applied' || operation.delivery === 'not_submitted') return;
+        operation = { ...operation, delivery: 'applied' };
+      }
       if (!statusChanged && !existing && !operation) return;
       if (backend) {
         await backend.setSteerOperationRecord(operationId, operation);
@@ -3323,7 +3364,21 @@ export class SessionExecutionService {
           // An interrupted or superseded execution also closes admission.
           // Retire only the transient projection. A later Stop still owns
           // the interrupted binding, and a replacement owns its own history.
-          if (backend.turnSettlement && this.isInboxInputEnded(sessionId, existing.userTurnId)) {
+          // An ACK persisted before adoption is delivery evidence only.
+          // Recover "handled" solely for a positively identified legacy reply.
+          const ended =
+            backend.turnSettlement && this.isInboxInputEnded(sessionId, existing.userTurnId);
+          const source =
+            backend.turnSettlement && !ended
+              ? await backend.readTurn(existing.expectedTurnId)
+              : undefined;
+          if (
+            ended ||
+            (source &&
+              (source.state !== 'ready' ||
+                source.turn.role !== 'assistant' ||
+                source.turn.workEnd !== undefined))
+          ) {
             if (statuses[existing.userTurnId] === 'processing') {
               delete statuses[existing.userTurnId];
               changed = true;
@@ -3398,8 +3453,8 @@ export class SessionExecutionService {
           !['pending_apply', 'pending', 'seen', 'processing'].includes(turn.turn.status);
         const projectedStatus =
           status === 'processing' && !hasActiveTurn
-            ? operation?.delivery === 'applied'
-              ? 'handled'
+            ? operation?.phase === 'settled' && isTerminalInputStatus(operation.status)
+              ? operation.status
               : operation?.phase === 'settled' &&
                   operation.delivery === 'not_applied' &&
                   operation.status === 'pending'
@@ -3409,16 +3464,6 @@ export class SessionExecutionService {
         if (projectedStatus !== status) {
           statuses[turnId] = projectedStatus;
           changed = true;
-        }
-        if (status === 'processing' && !hasActiveTurn && operation?.delivery === 'applied') {
-          const recovered: SessionSteerOperationRecord = {
-            ...operation,
-            phase: 'settled',
-            status: 'handled',
-            updatedAt: Date.now(),
-          };
-          await backend.setSteerOperationRecord(operationId, recovered);
-          ledger[operationId] = recovered;
         }
         let matched = false;
         if (!terminal) {
@@ -5701,9 +5746,18 @@ export class SessionExecutionService {
     const [doc, reason, message, code, meta] = args;
     const settlement = this.turnControl.get(doc.sessionId)?.data.settlement;
     const decision = settlement?.decision;
-    if (!settlement || (decision?.status !== 'failed' && decision?.status !== 'delivery_unknown'))
-      return this.deps.recordChatFailure(...args);
+    if (!settlement || !decision) return this.deps.recordChatFailure(...args);
+    if (decision.status !== 'failed' && decision.status !== 'delivery_unknown') return;
     await this.deps.awaitTurnHistoryGate?.(doc.sessionId);
+    // A detailed live notice can precede the usual dispatch retirement.
+    // Commit the input verdict first so a retained outcome also wins here.
+    const settled = await this.setTerminalUserTurnStatus(
+      doc.sessionId,
+      doc,
+      decision.inputId,
+      decision.status
+    );
+    if (settled?.status !== decision.status) return;
     await settlement.port.ensureFailureNotice(
       decision,
       buildChatFailureNotice(reason, message, code, meta, decision)
@@ -5859,7 +5913,10 @@ export class SessionExecutionService {
       );
     }
     await sessionDoc.waitUntilSynced();
-    await setTurnIdle(sessionDoc, userTurnId);
+    // Bound failure retirement commits idle and the claim together. The
+    // recovery receipt survives if that write failed.
+    if (!options?.afterNoticeRecorded || !activeTurn?.data.settlement?.decision)
+      await setTurnIdle(sessionDoc, userTurnId);
   }
 
   private refreshCodeCollabSharedStateAfterTurn(sessionId: SessionId): void {
@@ -5981,10 +6038,11 @@ export class SessionExecutionService {
   private async finalizeYieldedTurnOutput(
     runtime: TurnRuntimeState,
     sessionId: SessionId,
-    turnId: string
+    turnId: string,
+    continuedBy: string
   ): Promise<void> {
     await this.runTurnFinalizationStage(sessionId, turnId, 'finalizeACPState', async () => {
-      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId);
+      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId, undefined, continuedBy);
     });
     runtime.yieldedFinalization = runtime.yieldedFinalization
       .then(async () => {
@@ -7058,6 +7116,10 @@ export class SessionExecutionService {
                     if (runtime.handle.phase === 'prompting') {
                       yield* runtime.handle.setPhase('preparing');
                     }
+                    // A fiber interrupt bypasses the prompt's serialized tail.
+                    // Join only the local adoption already in progress before
+                    // cleanup captures the user and reply to finish.
+                    if (runtime.publishingHandoff) yield* Deferred.await(runtime.publishingHandoff);
                     runtime.activePromptRun = undefined;
                   })
               );
@@ -8059,104 +8121,154 @@ export class SessionExecutionService {
     if (!pending.length) return 'unchanged';
     const release = this.tryAcquireSessionRewriteConflictLease(sessionId);
     if (!release) return 'retry';
-    let changed = false;
     try {
-      const { turnSettlement } = await createSessionBackend(doc);
-      if (!turnSettlement || this.operationInbox !== inbox) return 'unchanged';
-      const before = await doc.getMetaState();
-      let firstFailure: { cause: unknown } | undefined;
-      let noticePending = false;
-      for (const decision of pending) {
-        if (this.operationInbox !== inbox) break;
-        let result: TurnHistoryRepairResult | undefined;
-        try {
-          const steer = before?.steerOperationLedger?.[getSteerOperationId(decision.inputId)];
-          const applied = steer?.delivery === 'applied' && steer.userTurnId === decision.inputId;
-          result = await turnSettlement.repair({
-            ...decision,
-            ...(applied ? { deliveredSteer: true } : {}),
-            cancellationReason:
-              decision.status === 'canceled'
-                ? this.getInboxInputCancellationReason(sessionId, decision.inputId)
-                : undefined,
-          });
-          const input = typeof result === 'string' ? result : result.input;
-          const status = observeTerminalInput(this, sessionId, decision, input);
-          if (status) {
-            const meta = await doc.getMetaState();
-            const patch = terminalDispatchPatch(meta, decision.inputId, status, 'claimed');
-            if (patch && this.operationInbox === inbox) {
-              await this.upsertSessionMeta(sessionId, {
-                ...patch,
-                status: SessionStatusFactory.idle(),
-              });
-              changed = true;
-            }
-          }
-          if (input === 'pending' || input === 'missing-input') continue;
-          // Retire stale projections before acknowledging a superseded binding.
-          // Only a verified input can publish a verdict, including a retained one.
-          if (applied && this.operationInbox === inbox) {
-            const settled =
-              status && (steer.phase !== 'settled' || steer.status !== status)
-                ? { ...steer, phase: 'settled' as const, status, updatedAt: Date.now() }
-                : undefined;
-            if (settled || before?.steerTurnStatuses?.[decision.inputId]) {
-              await this.updateSteerTurnStatus(sessionId, decision.inputId, undefined, {
-                sessionDoc: doc,
-                operation: settled,
-              });
-            }
-          }
-          if (typeof result === 'object' && !result.replyPresent) continue;
-          if (
-            input === 'settled' &&
-            (decision.status === 'failed' || decision.status === 'delivery_unknown')
-          ) {
-            const uncertain = decision.status === 'delivery_unknown';
-            try {
-              await turnSettlement.ensureFailureNotice(
-                decision,
-                buildChatFailureNotice(
-                  uncertain ? 'agent_disconnected' : 'acp_unknown_error',
-                  uncertain
-                    ? 'The connection ended before the agent confirmed delivery.'
-                    : 'Turn execution failed.',
-                  undefined,
-                  undefined,
-                  decision
-                )
-              );
-            } catch (cause) {
-              // The pair and its processing claim have settled. Retain the
-              // receipt for retry without fencing the next independent input.
-              this.deps.logger.warn(
-                `[${sessionId}] Failure notice deferred: ${formatErrorMessage(cause)}`
-              );
-              noticePending = true;
-              continue;
-            }
-          }
-          inbox.acknowledgeTurn(decision);
-          changed = true;
-        } catch (error) {
-          // Only an inconclusive history write needs the fast-path backstop.
-          // A later metadata or acknowledgment failure cannot undo what we saw.
-          if (!result)
-            this.recordTerminalUserTurnStatusWithoutEntry(
-              sessionId,
-              decision.inputId,
-              decision.status
-            );
-          firstFailure ??= { cause: error };
-        }
-      }
-      if (firstFailure) throw firstFailure.cause;
-      if (noticePending) return 'retry';
-      return changed ? 'repaired' : 'unchanged';
+      return await this.applyTurnDecisions(sessionId, doc, inbox, pending);
     } finally {
       release();
     }
+  }
+
+  private async writeDispatchRetirement(
+    sessionId: SessionId,
+    patch: Partial<SessionMeta> | undefined
+  ) {
+    if (!patch) return;
+    // Only retirement of the actual processing owner can make the
+    // session idle. A late result correction has no such authority.
+    await this.upsertSessionMeta(
+      sessionId,
+      'processingUserMsgId' in patch ? { ...patch, status: SessionStatusFactory.idle() } : patch
+    );
+  }
+
+  /** The caller holds the rewrite lease, including recovery of a pre-binding Stop. */
+  private async applyTurnDecisions(
+    sessionId: SessionId,
+    doc: SessionDocument,
+    inbox: OperationInboxLegacy,
+    pending: readonly InboxTurnDecision[]
+  ): Promise<TurnHistoryProgress> {
+    let changed = false;
+    const { turnSettlement } = await createSessionBackend(doc);
+    if (!turnSettlement || this.operationInbox !== inbox) return 'unchanged';
+    const before = await doc.getMetaState();
+    let firstFailure: { cause: unknown } | undefined;
+    let projectionPending = false;
+    const observed = new Map<string, ObservedTurn>();
+    const unresolved = new Set<string>();
+    for (const decision of pending) {
+      if (this.operationInbox !== inbox) return 'unchanged';
+      try {
+        const applied = appliedSteer(before, decision.inputId);
+        const result = await turnSettlement.repair({
+          ...decision,
+          ...(applied ? { deliveredSteer: true } : {}),
+          cancellationReason:
+            decision.status === 'canceled'
+              ? this.getInboxInputCancellationReason(sessionId, decision.inputId)
+              : undefined,
+        });
+        const input = typeof result === 'string' ? result : result.input;
+        const status = observeTerminalInput(this, sessionId, decision, input);
+        if (result === 'pending') unresolved.add(decision.executionId);
+        observed.set(decision.inputId, { decision, result, status });
+      } catch (cause) {
+        this.recordTerminalUserTurnStatusWithoutEntry(sessionId, decision.inputId, decision.status);
+        unresolved.add(decision.executionId);
+        firstFailure ??= { cause };
+      }
+    }
+
+    // A handoff may have committed before its metadata write. Derive one
+    // retirement from all the verified pairs, then check the persisted
+    // projection before deleting any of that execution's evidence.
+    const meta = await doc.getMetaState();
+    if (!meta || this.operationInbox !== inbox) return 'retry';
+    const current = meta.processingUserMsgId && observed.get(meta.processingUserMsgId);
+    const patch =
+      current && unresolved.has(current.decision.executionId)
+        ? undefined
+        : pendingDispatchPatch(meta, observed);
+    if (patch) {
+      await this.writeDispatchRetirement(sessionId, patch);
+      const saved = await doc.getMetaState();
+      if (!saved || pendingDispatchPatch(saved, observed)) return 'retry';
+      changed = true;
+    }
+    for (const { decision, result, status } of observed.values()) {
+      if (this.operationInbox !== inbox) break;
+      if (unresolved.has(decision.executionId)) continue;
+      const input = typeof result === 'string' ? result : result.input;
+      if (input === 'pending' || input === 'missing-input') continue;
+      try {
+        const operationId = getSteerOperationId(decision.inputId);
+        const steer = appliedSteer(meta, decision.inputId);
+        // Retire stale projections before acknowledging a superseded binding.
+        // Only a verified input can publish a verdict, including a retained one.
+        if (steer && this.operationInbox === inbox) {
+          const settled =
+            status && (steer.phase !== 'settled' || steer.status !== status)
+              ? { ...steer, phase: 'settled' as const, status, updatedAt: Date.now() }
+              : undefined;
+          if (settled || meta.steerTurnStatuses?.[decision.inputId]) {
+            await this.updateSteerTurnStatus(sessionId, decision.inputId, undefined, {
+              sessionDoc: doc,
+              operation: settled,
+            });
+            const saved = await doc.getMetaState();
+            const record = saved?.steerOperationLedger?.[operationId];
+            if (
+              !saved ||
+              saved.steerTurnStatuses?.[decision.inputId] ||
+              (status &&
+                record &&
+                (record.status !== status ||
+                  record.phase !== 'settled' ||
+                  record.delivery !== 'applied'))
+            ) {
+              projectionPending = true;
+              continue;
+            }
+          }
+        }
+        if (typeof result === 'object' && !result.replyPresent) continue;
+        if (
+          input === 'settled' &&
+          (decision.status === 'failed' || decision.status === 'delivery_unknown')
+        ) {
+          const uncertain = decision.status === 'delivery_unknown';
+          try {
+            await turnSettlement.ensureFailureNotice(
+              decision,
+              buildChatFailureNotice(
+                uncertain ? 'agent_disconnected' : 'acp_unknown_error',
+                uncertain
+                  ? 'The connection ended before the agent confirmed delivery.'
+                  : 'Turn execution failed.',
+                undefined,
+                undefined,
+                decision
+              )
+            );
+          } catch (cause) {
+            // The pair and its processing claim have settled. Retain the
+            // receipt for retry without fencing the next independent input.
+            this.deps.logger.warn(
+              `[${sessionId}] Failure notice deferred: ${formatErrorMessage(cause)}`
+            );
+            projectionPending = true;
+            continue;
+          }
+        }
+        inbox.acknowledgeTurn(decision);
+        changed = true;
+      } catch (error) {
+        firstFailure ??= { cause: error };
+      }
+    }
+    if (firstFailure) throw firstFailure.cause;
+    if (projectionPending) return 'retry';
+    return changed ? 'repaired' : 'unchanged';
   }
 
   private async setTerminalUserTurnStatus(
@@ -8175,11 +8287,23 @@ export class SessionExecutionService {
       meta,
       runtime?.userTurnId === userTurnId && !!runtime.promptStarted
     );
-    if (meta?.steerTurnStatuses?.[userTurnId] === 'processing') {
-      await this.setSteerHistoryStatus(sessionId, sessionDoc, userTurnId, status);
-      return { status, authority };
-    }
     const backend = await createSessionBackend(sessionDoc, meta);
+    const steered = meta?.steerTurnStatuses?.[userTurnId] === 'processing';
+    // Only the unbound compatibility path needs a separate late-entry
+    // projection. Bound inputs, including yielded ones, share the writer's
+    // verdict and their Inbox decision owns the ledger until repair.
+    const owned = binding?.inputId === userTurnId;
+    if (steered && !backend.turnSettlement) {
+      await this.setSteerHistoryStatus(sessionId, sessionDoc, userTurnId, status);
+      const current = await backend.readTurn(userTurnId);
+      if (
+        current.state === 'ready' &&
+        current.turn.role === 'user' &&
+        isTerminalInputStatus(current.turn.status)
+      )
+        status = current.turn.status;
+      return { status, authority, bound: false };
+    }
     const cancellationReason =
       status === 'canceled'
         ? (this.getInboxInputCancellationReason(sessionId, userTurnId) ??
@@ -8193,10 +8317,13 @@ export class SessionExecutionService {
         inputId: userTurnId,
         status,
         cancellationReason,
+        ...(appliedSteer(meta, userTurnId) ? { deliveredSteer: true } : {}),
       },
-      bound ? binding.generation : undefined
+      owned ? binding.generation : undefined
     );
-    return effective && { status: effective, authority };
+    if (steered && !owned && effective)
+      await this.setSteerHistoryStatus(sessionId, sessionDoc, userTurnId, effective);
+    return effective && { status: effective, authority, bound };
   }
 
   /** Terminal status recorded for a turn whose entry had not synced when it finished. */
@@ -8377,14 +8504,15 @@ export class SessionExecutionService {
     previousUserTurnId?: string;
     nextUserTurnId: string;
   }): Promise<void> {
-    if (options.previousUserTurnId) {
-      await this.setTerminalUserTurnStatus(
+    const previous = options.previousUserTurnId;
+    const outcome =
+      previous &&
+      (await this.setTerminalUserTurnStatus(
         options.sessionId,
         options.sessionDoc,
-        options.previousUserTurnId,
+        previous,
         'handled'
-      );
-    }
+      ));
     await this.setSteerHistoryStatus(
       options.sessionId,
       options.sessionDoc,
@@ -8392,8 +8520,14 @@ export class SessionExecutionService {
       'processing',
       'applied'
     );
+    const current = await this.getSessionMeta(options.sessionId);
+    if (hasOtherDispatchClaim(current, previous)) return;
+    const retired =
+      previous && outcome
+        ? terminalDispatchPatch(current, previous, outcome.status, outcome.authority)
+        : undefined;
     await this.upsertSessionMeta(options.sessionId, {
-      ...(options.previousUserTurnId ? { lastHandledUserMsgId: options.previousUserTurnId } : {}),
+      ...retired,
       processingUserMsgId: options.nextUserTurnId,
     });
   }
@@ -8661,7 +8795,8 @@ export class SessionExecutionService {
     if (!outcome) return;
     const current = await this.getSessionMeta(sessionId);
     const patch = terminalDispatchPatch(current, userTurnId, outcome.status, outcome.authority);
-    if (patch) await this.upsertSessionMeta(sessionId, patch);
+    if (outcome.bound) await this.writeDispatchRetirement(sessionId, patch);
+    else if (patch) await this.upsertSessionMeta(sessionId, patch);
   }
 
   /**
@@ -11046,7 +11181,11 @@ export class SessionExecutionService {
    */
   async closeDeadAssistantTurn(
     sessionId: SessionId,
-    options: { turnId?: string; requireSettledUserTurn: boolean }
+    options: {
+      turnId?: string;
+      requireSettledUserTurn: boolean;
+      stoppedRelease?: { executionId: string; cancelId?: string };
+    }
   ): Promise<boolean | 'busy'> {
     if (this.liveTurnId(sessionId) != null) return false;
     // The lease excludes turn starts; ownership is rechecked after the read.
@@ -11082,26 +11221,58 @@ export class SessionExecutionService {
         return false;
       }
       const userTurnId = findLastHistoryEntry(rows, turnId)?.userTurnId;
-      const userSettled =
-        userTurnId !== undefined && !isActivationAwaitingHistory(rows, userTurnId);
-      if (options.requireSettledUserTurn && !userSettled) return false;
+      const user = userTurnId ? findLastHistoryEntry(rows, userTurnId) : undefined;
+      const retained =
+        user?.role === 'user' && isTerminalInputStatus(user.status) ? user.status : undefined;
+      if (options.requireSettledUserTurn && !retained) return false;
 
       this.deps.logger.debug(`[${sessionId}] Closing assistant turn ${turnId}: no runtime owns it`);
       this.deps.clearSessionActivePresence(sessionId);
       // Settle the input before the entry turns terminal, as an ordinary Stop does.
       // Pointers move only when they still name this input, never a newer one.
-      let cancelled = false;
-      if (userTurnId && !userSettled) {
-        const outcome = await this.setTerminalUserTurnStatus(
+      // A previous Stop may have committed only the input. Retire its own
+      // claim on every retry, even when no further user write is necessary.
+      const inbox = this.operationInbox;
+      if (
+        userTurnId &&
+        options.stoppedRelease &&
+        inbox &&
+        backend.turnSettlement &&
+        (await sessionDoc.getMetaState())?.processingUserMsgId === userTurnId
+      ) {
+        const decision = inbox.retainReleasedStop(
+          {
+            sessionId,
+            executionId: options.stoppedRelease.executionId,
+            inputId: userTurnId,
+            assistantId: turnId,
+            generation: backend.turnSettlement.generation,
+          },
+          options.stoppedRelease.cancelId
+        );
+        if (!decision) return 'busy';
+        const progress = await this.applyTurnDecisions(sessionId, sessionDoc, inbox, [decision]);
+        if (progress === 'retry') return 'busy';
+        if (progress !== 'repaired') return false;
+        this.deps.turnFinalization.onRecoveredTurnFinished?.(
           sessionId,
           sessionDoc,
-          userTurnId,
-          'canceled'
+          backend,
+          turnId,
+          decision.endedAt,
+          !retained || retained === 'canceled' ? 'cancelled' : 'unknown'
         );
-        if (!outcome) return false;
-        await this.retireInactiveInput(sessionId, userTurnId, outcome.status);
-        cancelled = outcome.status === 'canceled';
+        return true;
       }
+      let verdict = retained;
+      if (userTurnId) {
+        verdict ??= (
+          await this.setTerminalUserTurnStatus(sessionId, sessionDoc, userTurnId, 'canceled')
+        )?.status;
+        if (!verdict) return false;
+        await this.retireInactiveInput(sessionId, userTurnId, verdict);
+      }
+      const cancelled = verdict === 'canceled';
       const endedAt = getServerNow();
       const persisted = await backend.applyHistoryAction({
         kind: 'finish-assistant',
@@ -11135,6 +11306,7 @@ export class SessionExecutionService {
   ): Promise<{
     success: boolean;
     error?: string;
+    stale?: true;
   }> {
     const { sessionId, turnId } = message;
     const pendingInput = options.pendingInput ?? 'preserve';
@@ -11210,12 +11382,17 @@ export class SessionExecutionService {
                   const paused = await this.operationInbox.pause(
                     scope,
                     stoppedRuntime.inboxOwner?.id ?? targetTurnId,
-                    () =>
-                      this.stopInputs(
+                    () => {
+                      // The exact handle captured the target. Sample its
+                      // requester under admission after any committed Steer.
+                      const owner = stoppedRuntime.inboxOwner;
+                      if (owner?.input) scope.userId = owner.input.userId;
+                      return this.stopInputs(
                         stoppedRuntime.sessionDoc,
-                        targetTurnId,
+                        owner ? undefined : targetTurnId,
                         stoppedRuntime.settlement?.port
-                      ),
+                      );
+                    },
                     message.cancelId
                   );
                   if (!paused) {
@@ -11240,6 +11417,7 @@ export class SessionExecutionService {
                       turnId: successor.turnId,
                     };
                   }
+                  return { _tag: 'ExecutionStopCommitted' };
                 } catch (error) {
                   return {
                     _tag: 'FailSafeAbort',
@@ -11256,6 +11434,7 @@ export class SessionExecutionService {
                 if (!cancelled) {
                   return { _tag: 'Reject', error: 'Execution changed before cancellation.' };
                 }
+                return { _tag: 'ExecutionStopCommitted' };
               }
               return { _tag: 'Proceed' };
             }),
@@ -11326,6 +11505,12 @@ export class SessionExecutionService {
                 targetTurnId
               );
               if (this.operationInbox && target && pauseInbox) {
+                // A new binding can be visible in SQLite just before its
+                // reply is published. Do not pause it without signaling it.
+                const publishing = this.turnControl.get(targetSessionId);
+                if (publishing?.data.inboxOwner?.id === target.executionId) {
+                  return { _tag: 'Retry', error: 'Stop target is being published.' };
+                }
                 const doc =
                   this.deps.workspaceDocument.sessions?.get(targetSessionId) ??
                   (await this.deps.workspaceDocument.getOrCreateSessionDoc(targetSessionId));
@@ -11359,6 +11544,14 @@ export class SessionExecutionService {
               const closure = await this.closeDeadAssistantTurn(targetSessionId, {
                 turnId: targetTurnId,
                 requireSettledUserTurn: false,
+                ...(pausedInbox && target
+                  ? {
+                      stoppedRelease: {
+                        executionId: target.executionId,
+                        cancelId: message.cancelId,
+                      },
+                    }
+                  : {}),
               });
               const closedDeadTurn = closure === true;
               if (closedDeadTurn) {
@@ -11381,17 +11574,14 @@ export class SessionExecutionService {
                   if (!closedDeadTurn) {
                     this.refreshCodeCollabSharedStateAfterTurn(targetSessionId);
                   }
-                  if (closure !== 'busy')
-                    return pausedInbox ? { _tag: 'Paused' } : { _tag: 'NotLive' };
+                  if (closure !== 'busy') return { _tag: 'Applied' };
                 }
               }
               // The pause may already be durable, but an unbound legacy reply
               // can still need its Stop. Let the watcher retry that same ID.
               if (closure === 'busy')
                 return { _tag: 'Retry', error: 'Session history is busy. Retry Stop.' };
-              if (pausedInbox) {
-                return { _tag: 'Paused' };
-              }
+              if (pausedInbox) return { _tag: 'Applied' };
               if (!closedDeadTurn) {
                 const currentTurnId = this.turnControl.get(targetSessionId)?.turnId;
                 this.deps.logger.debug(
@@ -11401,7 +11591,7 @@ export class SessionExecutionService {
               if (interrupt && !this.turnControl.get(targetSessionId)) {
                 await this.deps.processMessageQueue(targetSessionId);
               }
-              return { _tag: 'NotLive' };
+              return closedDeadTurn ? { _tag: 'Applied' } : { _tag: 'NotLive' };
             }),
         }
       )

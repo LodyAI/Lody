@@ -1,5 +1,7 @@
 import {
   SessionStatusFactory,
+  hasPendingUserTurnActivation,
+  hasUnseenFailedLatestTurn,
   getSessionCancelRequestMarker,
   getSessionRoomId,
   type SessionHistoryInput,
@@ -10,6 +12,10 @@ import { NodeLodyHistory } from '@loro-dev/roost/lody-history';
 import { Effect } from 'effect';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import Database from 'better-sqlite3';
+import { asAgentWireSessionId, rootSessionScope } from '@lody/shared/agent-domain';
+import { AgentClient } from '../src/agent/agent-client';
+import { assembleV2SessionPorts } from '../src/agent/drivers/v2/v2-driver';
 import { AgentPromptTransportAmbiguousError } from '../src/agent/runtime/session-runtime';
 import { SessionDocument } from '../src/lib/loro/doc';
 import { inspectHistoryEntry, RoostDispatchIndex } from '../src/session/roost-dispatch-index';
@@ -18,7 +24,10 @@ import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
 import { dispatchEntry, selectDispatchHistory } from '../src/session/session-dispatch-history';
 import { SessionDispatchWatcher } from '../src/session/session-dispatch-watcher';
 import { SessionEditAndResendService } from '../src/session/session-edit-and-resend-service';
-import type { SessionExecutionService } from '../src/session/session-execution-service';
+import {
+  buildChatFailureNotice,
+  type SessionExecutionService,
+} from '../src/session/session-execution-service';
 import { SessionUserResolver } from '../src/session/session-user-resolver';
 import { getDefaultLogger } from '../src/utils/logger';
 import {
@@ -168,8 +177,1055 @@ function nativeExecution(
   };
 }
 
+/** Corrupt both stored checkpoints, then hold each rebuild after its first page. */
+async function holdProjections(backend: Awaited<ReturnType<typeof nativeFixture>>['backend']) {
+  await backend.flushLocalWrites();
+  const captured = new Set<RoostDispatchIndex>();
+  const checkpoint = RoostDispatchIndex.prototype.checkpoint;
+  const observe = vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockImplementation(function (
+    this: RoostDispatchIndex,
+    ...args
+  ) {
+    captured.add(this);
+    return checkpoint.apply(this, args);
+  });
+  await backend.readDispatchHistory([]);
+  await backend.readHistoryQuery();
+  observe.mockRestore();
+  expect([...captured].map((index) => index.projection).sort()).toEqual(['dispatch', 'inspection']);
+  for (const index of captured) {
+    await index.pending();
+    await index.host.writeBatch([], {
+      indexPuts: [{ ...index['marker'], value: Buffer.from('{broken') }],
+    });
+    index.forget();
+  }
+  const entered = {
+    dispatch: createDeferred(),
+    inspection: createDeferred(),
+  };
+  const resume = createDeferred();
+  const rebuild = RoostDispatchIndex.prototype.rebuild;
+  const blocked = vi
+    .spyOn(RoostDispatchIndex.prototype, 'rebuild')
+    .mockImplementation(function (this: RoostDispatchIndex, cursor, count, pages, verify) {
+      const signal = entered[this.projection];
+      async function* incomplete() {
+        for await (const page of pages) {
+          yield page;
+          signal.resolve();
+          await resume.promise;
+        }
+      }
+      return rebuild.call(this, cursor, count, incomplete(), verify);
+    });
+  const reads = [backend.readDispatchHistory([]), backend.readHistoryQuery()];
+  const release = async () => {
+    blocked.mockRestore();
+    resume.resolve();
+    await Promise.allSettled(reads);
+  };
+  try {
+    await Promise.race([
+      Promise.all([entered.dispatch.promise, entered.inspection.promise]),
+      ...reads.map((read) =>
+        read.then(() => {
+          throw Error('Expected a blocked index rebuild');
+        })
+      ),
+    ]);
+    return release;
+  } catch (error) {
+    await release();
+    throw error;
+  }
+}
+
+async function steeredExecution() {
+  const native = await nativeFixture();
+  const { backend, doc } = native;
+  const { sessionId } = doc;
+  doc.getSessionBackend = () => backend;
+  await backend.initialize({ skipAutoRead: true });
+  const started = createDeferred();
+  const answer = createDeferred<{ stopReason: 'end_turn' | 'cancelled' }>();
+  const canceled = createDeferred();
+  const f = nativeExecution(native);
+  const { input, service } = f;
+  // Only the wire is synthetic. The v2 adapter must attach a same-prompt
+  // Steer to the original prompt's completion even after an accepted insert.
+  const client = new AgentClient({
+    sessionId,
+    logger: f.deps.logger,
+    terminalManager: {} as never,
+    agentConfig: { cliType: 'builtin', agentType: 'codex' },
+    onUpdateMessage: () => {},
+    onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+  });
+  const sent: string[] = [];
+  const wire = {
+    connection: {
+      prompt: async () => {
+        if (sent.length) {
+          sent.push('steer');
+          return { messageId: `accepted-${sent.length}` };
+        }
+        sent.push('prompt');
+        started.resolve();
+        const { stopReason } = await answer.promise;
+        await client['sessionRuntime'].ingestEvents([
+          {
+            kind: 'activity_changed',
+            authority: 'protocol',
+            scope: rootSessionScope(asAgentWireSessionId(f.session.acpSessionId)),
+            snapshot: { state: 'idle', stopReason, background: [] },
+          },
+        ]);
+        return { messageId: 'original' };
+      },
+    },
+    capabilities: { session: {}, promptContent: {} },
+    lodyCapabilities: {},
+  };
+  Object.assign(client, {
+    acpSessionId: f.session.acpSessionId,
+    transport: {
+      ...wire,
+      kind: 'v2',
+      ports: assembleV2SessionPorts(
+        wire as unknown as Parameters<typeof assembleV2SessionPorts>[0]
+      ),
+      acknowledgedSteer: {
+        transport: 'prompt',
+        appliedNotificationMethod: '',
+        upstreamTurn: 'same',
+        configPolicy: 'active',
+      },
+    },
+  });
+  Object.assign(f.client, {
+    getAcknowledgedSteerCapability: () => client.getAcknowledgedSteerCapability(),
+    findSteerConfigMismatch: () => undefined,
+    prompt: client.prompt.bind(client),
+    steerPrompt: client.steerPrompt.bind(client),
+    cancel: async () => canceled.resolve(),
+  });
+  f.deps.createAssistantEntryForTurn = async (_sid, _doc, turnId, _model, userTurnId) => {
+    await backend.openAssistantTurn({ turnId, userTurnId, timestamp: '2026-10-12T00:00:00Z' });
+  };
+  f.deps.turnFinalization.finalizeACPState = async (_sid, turnId) => {
+    if (turnId) await backend.applyHistoryAction({ kind: 'finish-assistant', turnId, endedAt: 42 });
+  };
+  f.deps.observePromptContentForTurn = async () => true;
+  f.deps.hasPromptEventsForTurn = () => true;
+  const append = (id: string, status: SessionHistoryInput['status']) =>
+    backend.appendHistoryTurn({
+      ...nativeUser(id),
+      userId: input.userId,
+      status,
+      finished: true,
+      inputConfig: input.config,
+    });
+  await append(input.inputId, 'pending');
+  await backend.publishUserTurnActivation(input.inputId);
+  await f.accept();
+  const run = service.continueSession(f.message, { dispatchSource: 'rpc' });
+  await Promise.race([
+    started.promise,
+    run.then(() => {
+      throw Error('Prompt did not start');
+    }),
+  ]);
+  const steer = async (userTurnId: string, expectedTurnId: string) => {
+    await append(userTurnId, 'pending_apply');
+    return service.steerSession({
+      sessionId,
+      userTurnId,
+      userId: input.userId,
+      expectedTurnId,
+      inputConfig: { prompt: 'next' },
+      timestamp: '2026-10-12T00:00:02Z',
+    });
+  };
+  const finish = async () => {
+    await run;
+    await service.drainInboxExecutions();
+    await service.repairTurnHistory(sessionId, doc);
+  };
+  const close = async () => {
+    answer.resolve({ stopReason: 'cancelled' });
+    await Promise.allSettled([run]);
+    await f.close();
+    await native.close();
+  };
+  return {
+    ...f,
+    backend,
+    doc,
+    repo: native.repo,
+    sent,
+    sessionId,
+    answer,
+    canceled: canceled.promise,
+    steer,
+    finish,
+    close,
+  };
+}
+
 registerRoostNativeBackendSuite();
 describe('Production Roost dispatch projection', () => {
+  it.each(['match', 'successor'] as const)(
+    'corrects a late primary conflict after retiring the claim (%s)',
+    async (owner) => {
+      const native = await nativeFixture();
+      const { doc, backend, repo } = native;
+      const f = nativeExecution(native);
+      const { input } = f;
+      const { sessionId, inputId } = input;
+      const executionId = 'reply';
+      try {
+        await f.appendReply(executionId);
+        await f.running(inputId);
+        f.store.inbox.accept(input);
+        expect(f.store.inbox.begin(input, executionId)).toBe(true);
+        const decision = f.bridge.decideTurn({
+          ...f.bind(executionId),
+          status: 'failed',
+          endedAt: 43,
+        });
+        const notice = buildChatFailureNotice(
+          'acp_unknown_error',
+          'provisional failure',
+          undefined,
+          undefined,
+          decision
+        );
+        await backend.turnSettlement!.ensureFailureNotice(decision, notice);
+        expect((await backend.readTurn(notice.id)).state).toBe('missing');
+        f.store.inbox.release({ ...input, executionId, outcome: 'failed' });
+        await f.service.repairTurnHistory(sessionId, doc);
+        expect(f.bridge.pendingTurns(sessionId)).toEqual([decision]);
+        expect((await doc.getMetaState())?.processingUserMsgId).toBeUndefined();
+        if (owner === 'successor')
+          await repo.upsertDocMeta(getSessionRoomId(sessionId), {
+            lastFailedUserMsgId: 'D',
+            lastHandledUserMsgId: 'D',
+            processingUserMsgId: 'E',
+            status: SessionStatusFactory.running(),
+          });
+        await backend.appendHistoryTurn({
+          ...nativeUser(inputId),
+          status: 'canceled',
+          cancellationReason: 'user_stop',
+        });
+        await f.service.repairTurnHistory(sessionId, doc);
+        await f.expectSettled(executionId, 'canceled', 43);
+        expect((await backend.readTurn(notice.id)).state).toBe('missing');
+        const meta = await doc.getMetaState();
+        if (owner === 'successor')
+          expect(meta).toMatchObject({
+            lastFailedUserMsgId: 'D',
+            lastHandledUserMsgId: 'D',
+            processingUserMsgId: 'E',
+            status: { type: 'running' },
+          });
+        else expect(meta && hasUnseenFailedLatestTurn(meta)).toBe(false);
+      } finally {
+        await f.close();
+        await native.close();
+      }
+    }
+  );
+
+  it.each(['lost', 'superseded'] as const)(
+    'repairs a %s metadata handoff only while this execution owns the claim',
+    async (mode) => {
+      const f = await steeredExecution();
+      const { repo, doc, sessionId } = f;
+      const upsert = repo.upsertDocMeta.bind(repo);
+      let lost = false;
+      try {
+        vi.spyOn(repo, 'upsertDocMeta').mockImplementation(async (id, patch, ...args) => {
+          if (patch.processingUserMsgId === 'B') {
+            lost = true;
+            throw new Error('metadata handoff failed after commit');
+          }
+          return upsert(id, patch, ...args);
+        });
+        expect(await f.steer('B', 'assistant:human-input')).toMatchObject({ applied: true });
+        expect(lost).toBe(true);
+        expect((await doc.getMetaState())?.processingUserMsgId).toBe(f.input.inputId);
+        expect(await f.steer('C', 'assistant:B')).toMatchObject({ applied: true });
+        if (mode === 'superseded')
+          await upsert(getSessionRoomId(sessionId), {
+            processingUserMsgId: 'D',
+            lastHandledUserMsgId: 'other',
+            status: SessionStatusFactory.running(),
+          });
+        f.answer.reject(Object.assign(Error('C failed'), { code: -32602 }));
+        await f.finish();
+        expect(f.bridge.pendingTurns(sessionId)).toEqual([]);
+        const meta = await doc.getMetaState();
+        if (mode === 'superseded') {
+          expect(meta).toMatchObject({
+            processingUserMsgId: 'D',
+            lastHandledUserMsgId: 'other',
+            status: { type: 'running' },
+          });
+        } else {
+          expect(meta).toMatchObject({
+            lastHandledUserMsgId: 'C',
+            lastFailedUserMsgId: 'C',
+            status: { type: 'idle' },
+          });
+          expect(meta?.processingUserMsgId).toBeUndefined();
+        }
+      } finally {
+        await f.close();
+      }
+    }
+  );
+
+  it('retains the repair if an acknowledged metadata write did not retire the claim', async () => {
+    const native = await nativeFixture();
+    const f = nativeExecution(native);
+    const { doc, repo } = native;
+    const {
+      input: { sessionId, inputId },
+    } = f;
+    const id = 'assistant:pending';
+    try {
+      await f.appendUser();
+      await f.appendReply(id);
+      await f.running(inputId);
+      await f.accept();
+      expect(f.store.inbox.begin(f.input, id)).toBe(true);
+      const decision = f.bridge.decideTurn({ ...f.bind(id), status: 'failed', endedAt: 71 });
+      f.store.inbox.release({ ...f.input, executionId: id, outcome: 'failed' });
+      const upsert = repo.upsertDocMeta.bind(repo);
+      const drop = vi
+        .spyOn(repo, 'upsertDocMeta')
+        .mockImplementation(async (room, patch, ...args) => {
+          if (!('lastHandledUserMsgId' in patch)) return upsert(room, patch, ...args);
+        });
+      expect(await f.service.repairTurnHistory(sessionId, doc)).toBe('retry');
+      expect(f.bridge.pendingTurns(sessionId)).toEqual([decision]);
+      expect((await doc.getMetaState())?.processingUserMsgId).toBe(inputId);
+      drop.mockRestore();
+      await f.service.repairTurnHistory(sessionId, doc);
+      await f.expectSettled(id, 'failed', 71);
+      expect((await doc.getMetaState())?.processingUserMsgId).toBeUndefined();
+    } finally {
+      await f.close();
+      await native.close();
+    }
+  });
+
+  it('cannot infer completion from an applied ACK before ownership was transferred', async () => {
+    const native = await nativeFixture();
+    const f = nativeExecution(native);
+    const { sessionId, inputId } = f.input;
+    try {
+      await native.backend.openAssistantTurn({
+        turnId: 'assistant:previous',
+        userTurnId: 'previous',
+        timestamp: '2026-10-12T00:00:00Z',
+      });
+      await native.backend.appendHistoryTurn({ ...nativeUser(inputId), status: 'pending_apply' });
+      await native.repo.upsertDocMeta(getSessionRoomId(sessionId), appliedSteer(inputId));
+      await f.service.reconcileSteerHistory(sessionId, native.doc);
+      expect(await native.backend.readTurn(inputId)).toMatchObject({
+        turn: { status: 'pending_apply' },
+      });
+      expect(await native.backend.getSteerOperationRecord(`steer:${inputId}`)).toMatchObject({
+        delivery: 'applied',
+        phase: 'submitted',
+      });
+      expect(f.service.getPreferredInboxHumanInput(sessionId)).toBeUndefined();
+    } finally {
+      await f.close();
+      await native.close();
+    }
+  });
+
+  it.each(['SQLite writer conflict', 'delivery projection failure'] as const)(
+    'aborts an accepted Steer before the handoff on %s without replaying it',
+    async (fault) => {
+      const f = await steeredExecution();
+      const { inbox } = f.store;
+      const adopt = inbox.adoptExecution.bind(inbox);
+      const writer = new Database(f.storePath);
+      const provider = new AbortController();
+      Object.assign(f.client, { cancel: async () => provider.abort() });
+      try {
+        inbox['db'].pragma('busy_timeout=0');
+        if (fault === 'delivery projection failure') {
+          const save = f.backend.setSteerOperationRecord.bind(f.backend);
+          let failed = false;
+          vi.spyOn(f.backend, 'setSteerOperationRecord').mockImplementation((id, op) => {
+            if (!failed && op?.delivery === 'applied') {
+              failed = true;
+              throw Error('failed to record a confirmed application');
+            }
+            return save(id, op);
+          });
+        } else
+          vi.spyOn(inbox, 'adoptExecution').mockImplementationOnce((...args) => {
+            writer.exec('BEGIN IMMEDIATE');
+            try {
+              return adopt(...args);
+            } finally {
+              writer.exec('ROLLBACK');
+            }
+          });
+        expect(await f.steer('B', 'assistant:human-input')).toMatchObject({
+          applied: false,
+          disposition: 'error',
+        });
+        expect(provider.signal.aborted).toBe(true);
+        f.answer.resolve({ stopReason: 'cancelled' });
+        await f.finish();
+        await f.service.reconcileSteerHistory(f.sessionId, f.doc);
+        expect(f.sent).toEqual(['prompt', 'steer']);
+        const meta = await f.doc.getMetaState();
+        expect(meta?.steerOperationLedger?.['steer:B']).toMatchObject({
+          delivery: 'applied',
+          phase: 'settled',
+        });
+        expect(meta?.steerTurnStatuses?.B).toBeUndefined();
+        expect(meta?.processingUserMsgId).toBeUndefined();
+        expect((await f.backend.readTurn('assistant:B')).state).toBe('missing');
+        expect(await f.backend.readTurn('assistant:human-input')).toMatchObject({
+          turn: { finished: true, workEnd: 'final' },
+        });
+        expect(f.bridge.pendingTurns(f.sessionId)).toEqual([]);
+        expect(inbox.activeExecution(f.input.workspaceId, f.sessionId)).toBeUndefined();
+      } finally {
+        writer.close();
+        await f.close();
+      }
+    }
+  );
+
+  it('preserves the exact chain after reopening history without the delivery ledger', async () => {
+    const f = await steeredExecution();
+    try {
+      expect(await f.steer('B', 'assistant:human-input')).toMatchObject({ applied: true });
+      expect(await f.steer('C', 'assistant:B')).toMatchObject({ applied: true });
+      f.answer.resolve({ stopReason: 'end_turn' });
+      await f.finish();
+      expect(f.bridge.pendingTurns(f.sessionId)).toEqual([]);
+    } finally {
+      await f.close();
+    }
+    const reopened = await nativeFixture(f.sessionId);
+    try {
+      const { backend } = reopened;
+      await backend.initialize({ skipAutoRead: true });
+      expect(await backend.getSteerOperationRecord('steer:B')).toBeUndefined();
+      for (const [input, end] of [
+        [f.input.inputId, 'continued:B'],
+        ['B', 'continued:C'],
+        ['C', 'final'],
+      ]) {
+        const turnId = `assistant:${input}`;
+        await backend.applyHistoryAction({
+          kind: 'finish-assistant',
+          turnId,
+          endedAt: 999,
+          workEnd: 'final',
+        });
+        expect(await backend.readTurn(turnId)).toMatchObject({
+          turn: { finished: true, userTurnId: input, workEnd: end, endedAt: 42 },
+        });
+      }
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  it('ignores a stale Stop after the next reply is visible', async () => {
+    const f = await steeredExecution();
+    try {
+      expect(await f.steer('B', 'assistant:human-input')).toMatchObject({ applied: true });
+      expect(await f.steer('C', 'assistant:B')).toMatchObject({ applied: true });
+      const watcher = f.watcher();
+      try {
+        await watcher.start();
+        const marker = await f.requestStop('assistant:B', 'stale-stop');
+        await watcher['enqueueControlCheck'](f.sessionId, 'cancel', watcher['lifecycleGeneration']);
+        expect((await f.doc.getMetaState())?.lastAppliedCancelRequest).not.toBe(marker);
+        expect(readInboxPause(f.storePath, f.input)).toBe(0);
+      } finally {
+        watcher.stop();
+      }
+      f.answer.resolve({ stopReason: 'end_turn' });
+      await f.finish();
+      expect(await f.backend.readTurn('C')).toMatchObject({ turn: { status: 'handled' } });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each(['retained', 'evicted'] as const)(
+    'never requeues or resubmits a settled middle input with a %s ledger record',
+    async (mode) => {
+      const f = await steeredExecution();
+      try {
+        expect(await f.steer('B', 'assistant:human-input')).toMatchObject({ applied: true });
+        expect(await f.steer('C', 'assistant:B')).toMatchObject({ applied: true });
+        const duplicate = (expectedTurnId: string) =>
+          f.service.steerSession({
+            sessionId: f.sessionId,
+            expectedTurnId,
+            userTurnId: 'B',
+            userId: f.input.userId,
+            inputConfig: { prompt: 'next' },
+            timestamp: '2026-10-12T00:00:02Z',
+          });
+        // A stale offer cannot turn the earlier delivery back into pending work.
+        await duplicate('assistant:human-input');
+        expect((await f.backend.getSteerOperationRecord('steer:B'))?.status).not.toBe('pending');
+        if (mode === 'evicted') {
+          await f.backend.setSteerOperationRecord('steer:B', undefined);
+          expect(await duplicate('assistant:C')).toMatchObject({
+            applied: false,
+            disposition: 'stale-turn',
+          });
+        }
+        expect(f.sent).toEqual(['prompt', 'steer', 'steer']);
+        f.answer.resolve({ stopReason: 'end_turn' });
+        await f.finish();
+        await duplicate('assistant:human-input');
+        const record = await f.backend.getSteerOperationRecord('steer:B');
+        if (mode === 'retained')
+          expect(record).toMatchObject({
+            delivery: 'applied',
+            phase: 'settled',
+            status: 'handled',
+          });
+        else expect(record).toBeUndefined();
+        expect(await f.backend.readTurn('B')).toMatchObject({ turn: { status: 'handled' } });
+        expect((await f.doc.getMetaState())?.steerTurnStatuses?.B).toBeUndefined();
+        expect(f.service.getPreferredInboxHumanInput(f.sessionId)).toBeUndefined();
+      } finally {
+        await f.close();
+      }
+    }
+  );
+
+  it.each(['pause', 'interrupt'] as const)(
+    'stops the visible reply during a second Steer while both broken indexes are rebuilding (%s)',
+    async (policy) => {
+      const f = await steeredExecution();
+      const { sessionId, service, backend, doc } = f;
+      const watcher = f.watcher();
+      const sealing = createDeferred(),
+        resume = createDeferred();
+      let release: (() => Promise<void>) | undefined;
+      let transfer: ReturnType<typeof f.steer> | undefined;
+      try {
+        expect(await f.steer('B', 'assistant:human-input')).toMatchObject({ applied: true });
+        const finalize = f.deps.turnFinalization.finalizeACPState;
+        f.deps.turnFinalization.finalizeACPState = async (...args) => {
+          if (args[1] === 'assistant:B') {
+            sealing.resolve();
+            await resume.promise;
+          }
+          return finalize(...args);
+        };
+        transfer = f.steer('C', 'assistant:B');
+        await Promise.race([
+          sealing.promise,
+          transfer.then(() => {
+            throw Error('Expected an open handoff');
+          }),
+        ]);
+        expect(service.getExecutionSnapshot(sessionId).activeTurnId).toBe('assistant:B');
+        release = await holdProjections(backend);
+        if (policy === 'pause') {
+          const marker = await f.requestStop('assistant:B', 'visible-stop');
+          await watcher.start();
+          await watcher['enqueueControlCheck'](sessionId, 'cancel', watcher['lifecycleGeneration']);
+          expect(readInboxPause(f.storePath, f.input)).toBe(1);
+          expect((await doc.getMetaState())?.lastAppliedCancelRequest).toBe(marker);
+          resume.resolve();
+          await transfer;
+          await f.canceled;
+        } else {
+          const provider = new AbortController();
+          f.client.cancel = async () => provider.abort();
+          const cancel = f.bridge.cancelExecution.bind(f.bridge);
+          vi.spyOn(f.bridge, 'cancelExecution').mockImplementationOnce(async (...args) => {
+            const accepted = await cancel(...args);
+            // Publish C after SQLite accepted the interrupt, before the caller
+            // receives the receipt. Only the original execution may be signaled.
+            resume.resolve();
+            await transfer;
+            return accepted;
+          });
+          const result = await service.cancelSession({
+            type: 'session/cancel',
+            sessionId,
+            turnId: 'assistant:B',
+            workspaceId: f.input.workspaceId,
+            machineId: f.message.machineId,
+            cancelId: 'visible-interrupt',
+            pauseInbox: false,
+          });
+          expect(result).toEqual({ success: true });
+          expect(readInboxPause(f.storePath, f.input)).toBe(0);
+          expect(f.bridge.pendingTurns(sessionId).at(-1)).toMatchObject({
+            inputId: 'C',
+            status: 'canceled',
+          });
+          expect(provider.signal.aborted).toBe(true);
+        }
+        f.answer.resolve({ stopReason: 'cancelled' });
+        await f.finish();
+        expect(await backend.readTurn('C')).toMatchObject({
+          turn: {
+            status: 'canceled',
+            ...(policy === 'pause' ? { cancellationReason: 'user_stop' } : {}),
+          },
+        });
+        expect(await backend.readTurn('assistant:C')).toMatchObject({ turn: { finished: true } });
+        expect(f.store.inbox.activeExecution(f.input.workspaceId, sessionId)).toBeUndefined();
+        expect((await doc.getMetaState())?.status?.type).toBe('idle');
+        expect(f.bridge.pendingTurns(sessionId)).toEqual([]);
+      } finally {
+        watcher.stop();
+        resume.resolve();
+        await release?.();
+        await transfer;
+        await f.close();
+      }
+    }
+  );
+
+  it.each(['host shutdown', 'Stop write contention'] as const)(
+    'keeps a committed successor when %s interrupts predecessor finalization',
+    async (fault) => {
+      const f = await steeredExecution();
+      const { sessionId, service, backend } = f;
+      const predecessor = 'assistant:human-input';
+      const sealing = createDeferred(),
+        interrupted = createDeferred(),
+        resume = createDeferred();
+      const writer = new Database(f.storePath);
+      let transfer: ReturnType<typeof f.steer> | undefined;
+      let release: (() => Promise<void>) | undefined;
+      try {
+        // Observe the prompt fiber entering its release path, without
+        // waiting for the ACP prompt or allowing the transfer to finish.
+        const handle = service['turnControl'].get(sessionId)!;
+        const setPhase = handle.setPhase;
+        vi.spyOn(handle, 'setPhase').mockImplementation((phase) =>
+          setPhase(phase).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (phase === 'preparing') interrupted.resolve();
+              })
+            )
+          )
+        );
+        f.deps.turnFinalization.finalizeACPState = async (_sid, turnId, _reason, continuedBy) => {
+          if (!turnId) return;
+          if (continuedBy === 'B') {
+            sealing.resolve();
+            await resume.promise;
+            throw new Error('Predecessor finish interrupted before persistence');
+          }
+          // A targeted cleanup closes the work on its captured reply.
+          await backend.applyHistoryAction({
+            kind: 'finish-assistant',
+            turnId,
+            endedAt: 42,
+            workEnd: 'final',
+          });
+        };
+        transfer = f.steer('B', predecessor);
+        await Promise.race([
+          sealing.promise,
+          transfer.then(() => {
+            throw Error('Expected an open handoff');
+          }),
+        ]);
+        expect(f.bridge.pendingTurns(sessionId)[0]).toMatchObject({ continuedBy: 'B' });
+        release = await holdProjections(backend);
+        const stop = (turnId: string) =>
+          service.cancelSession({
+            type: 'session/cancel',
+            sessionId,
+            turnId,
+            workspaceId: f.input.workspaceId,
+            machineId: f.message.machineId,
+            cancelId: `stop:${turnId}`,
+          });
+        if (fault === 'host shutdown') service.quiesceInboxExecutions();
+        else {
+          const pause = f.store.inbox.pause.bind(f.store.inbox);
+          vi.spyOn(f.store.inbox, 'pause').mockImplementationOnce((...args) => {
+            writer.exec('BEGIN IMMEDIATE');
+            try {
+              return pause(...args);
+            } finally {
+              writer.exec('ROLLBACK');
+            }
+          });
+          expect((await stop(predecessor)).success).toBe(false);
+        }
+        await f.canceled;
+        await interrupted.promise;
+        f.answer.resolve({ stopReason: 'cancelled' });
+        resume.resolve();
+        await transfer;
+        await f.finish();
+        // A process exit leaves the submitted input uncertain until an
+        // explicit Stop on the released successor resolves that interruption.
+        if (fault === 'host shutdown')
+          await expect(stop('assistant:B')).resolves.toEqual({ success: true });
+        expect(await backend.readTurn(predecessor)).toMatchObject({
+          turn: { finished: true, workEnd: 'continued:B' },
+        });
+        expect(await backend.readTurn(f.input.inputId)).toMatchObject({
+          turn: { status: 'handled' },
+        });
+        expect(await backend.readTurn('B')).toMatchObject({ turn: { status: 'canceled' } });
+        expect(await backend.readTurn('assistant:B')).toMatchObject({
+          turn: { finished: true, workEnd: 'final' },
+        });
+        const saved = await f.doc.getMetaState();
+        expect(saved?.processingUserMsgId).toBeUndefined();
+        expect(saved?.status?.type).toBe('idle');
+        expect(f.store.inbox.activeExecution(f.input.workspaceId, sessionId)).toBeUndefined();
+        expect(f.bridge.pendingTurns(sessionId)).toEqual([]);
+        expect(f.sent).toEqual(['prompt', 'steer']);
+      } finally {
+        writer.close();
+        resume.resolve();
+        await release?.();
+        await transfer;
+        await f.close();
+      }
+    }
+  );
+
+  it('retains confirmed Steer delivery after its shared prompt disconnects', async () => {
+    const f = await steeredExecution();
+    const { backend, doc, sessionId } = f;
+    let release: (() => Promise<void>) | undefined;
+    try {
+      await backend.applyHistoryAction({
+        kind: 'assistant-items',
+        turnId: 'assistant:human-input',
+        mode: 'append',
+        items: [{ type: 'text', text: 'partial progress' }],
+      });
+      expect(await f.steer('B', 'assistant:human-input')).toMatchObject({ applied: true });
+      const ledger = async () => (await doc.getMetaState())?.steerOperationLedger?.['steer:B'];
+      expect((await ledger())?.delivery).toBe('applied');
+      // A generic teardown has closed output but has not resolved how the work ended.
+      expect(await backend.readTurn('assistant:human-input')).toMatchObject({
+        turn: { finished: true, workEnd: 'pending', endedAt: 42 },
+      });
+      release = await holdProjections(backend);
+      f.answer.reject(Error('transport closed before the original completion'));
+      await f.finish();
+      expect(f.sent).toEqual(['prompt', 'steer']);
+      expect(await backend.readTurn('B')).toMatchObject({ turn: { status: 'delivery_unknown' } });
+      expect(await backend.readTurn('assistant:human-input')).toMatchObject({
+        turn: { finished: true, workEnd: 'continued:B', endedAt: 42 },
+      });
+      expect(await backend.readTurn('assistant:B')).toMatchObject({
+        turn: { finished: true, workEnd: 'final' },
+      });
+      await backend.applyHistoryAction({
+        kind: 'finish-assistant',
+        turnId: 'assistant:human-input',
+        endedAt: 91,
+        workEnd: 'final',
+      });
+      expect(await backend.readTurn('assistant:human-input')).toMatchObject({
+        turn: { workEnd: 'continued:B', endedAt: 42 },
+      });
+      expect(await ledger()).toMatchObject({
+        delivery: 'applied',
+        phase: 'settled',
+        status: 'delivery_unknown',
+      });
+      expect(f.bridge.pendingTurns(sessionId)).toEqual([]);
+    } finally {
+      await release?.();
+      await f.close();
+    }
+  });
+
+  it.each([
+    'handoff',
+    'decision',
+    'pair',
+    'retirement',
+    'ledger',
+    'projection',
+    'notice',
+    'ack',
+  ] as const)(
+    'resumes a transferred turn after interruption at %s while both indexes stay blocked',
+    async (cut) => {
+      const original = await nativeFixture();
+      const { backend, doc, repo } = original;
+      doc.getSessionBackend = () => backend;
+      const first = nativeExecution(original);
+      const { input, store, bridge } = first;
+      const { sessionId, inputId } = input;
+      const next = { ...input, inputId: 'B' };
+      const executionId = 'assistant:previous';
+      const reply = 'assistant:B';
+      const timestamp = '2026-10-12T00:00:00Z';
+      const room = getSessionRoomId(sessionId);
+      let second: ReturnType<typeof nativeExecution> | undefined;
+      let resume: (() => Promise<void>) | undefined;
+      try {
+        await first.appendUser();
+        await backend.openAssistantTurn({ turnId: executionId, userTurnId: inputId, timestamp });
+        await backend.appendHistoryTurn({ ...nativeUser('B'), status: 'pending_apply' });
+        await first.running(inputId);
+        await repo.upsertDocMeta(room, appliedSteer('B'));
+        await first.accept();
+        expect(store.inbox.begin(input, executionId)).toBe(true);
+        const binding = { ...first.bind(executionId), inputId: 'B', assistantId: reply };
+        expect(store.inbox.adoptExecution(input, next, executionId, 'owner', binding)).toBe(true);
+        if (cut !== 'handoff') {
+          await backend.openAssistantTurn({ turnId: reply, userTurnId: 'B', timestamp });
+          bridge.decideTurn({ ...binding, status: 'failed', endedAt: 75 });
+          store.inbox.release({ ...next, executionId, outcome: 'failed' });
+        }
+        if (cut !== 'handoff' && cut !== 'decision') {
+          // Lose the reply to a successful durable write. A new owner has
+          // only the committed SQLite, primary and Session metadata state.
+          const port = backend.turnSettlement!;
+          const lost = new Error('interrupted after ' + cut);
+          const loseReceipt =
+            <Args extends unknown[]>(save: (...args: Args) => Promise<unknown>) =>
+            async (...args: Args): Promise<never> => {
+              await save(...args);
+              throw lost;
+            };
+          if (cut === 'pair') {
+            const repair = port.repair.bind(port);
+            vi.spyOn(port, 'repair').mockImplementation(async (decision) => {
+              const result = await repair(decision);
+              if (decision.inputId === 'B') throw lost;
+              return result;
+            });
+          } else if (cut === 'retirement') {
+            const save = repo.upsertDocMeta.bind(repo);
+            vi.spyOn(repo, 'upsertDocMeta').mockImplementationOnce(loseReceipt(save));
+          } else if (cut === 'ledger') {
+            const save = backend.setSteerOperationRecord.bind(backend);
+            vi.spyOn(backend, 'setSteerOperationRecord').mockImplementationOnce(loseReceipt(save));
+          } else if (cut === 'projection') {
+            const save = backend.replaceSteerTurnStatuses.bind(backend);
+            vi.spyOn(backend, 'replaceSteerTurnStatuses').mockImplementationOnce(loseReceipt(save));
+          } else if (cut === 'notice') {
+            const save = port.ensureFailureNotice.bind(port);
+            vi.spyOn(port, 'ensureFailureNotice').mockImplementationOnce(loseReceipt(save));
+          } else {
+            const ack = bridge.acknowledgeTurn.bind(bridge);
+            vi.spyOn(bridge, 'acknowledgeTurn').mockImplementation((decision) => {
+              ack(decision);
+              if (decision.inputId === 'B') throw lost;
+            });
+          }
+          const repair = first.service.repairTurnHistory(sessionId, doc);
+          if (cut === 'notice') await expect(repair).resolves.toBe('retry');
+          else await expect(repair).rejects.toThrow(lost);
+        }
+        const meta = await doc.getMetaState();
+        if (!meta) throw Error('Missing persisted metadata');
+        // The test repository stores Session metadata in memory, separately
+        // from the two actual on-disk databases. Rehydrate its last snapshot.
+        await original.close();
+        const reopened = await nativeFixture(sessionId);
+        await reopened.repo.upsertDocMeta(room, meta);
+        second = nativeExecution({ ...reopened, storePath: first.storePath });
+        const history = reopened.backend;
+        if (cut === 'handoff')
+          await history.openAssistantTurn({ turnId: reply, userTurnId: 'B', timestamp });
+        resume = await holdProjections(history);
+        if (cut === 'handoff')
+          await expect(second.stop(reply, 'after-crash')).resolves.toEqual({ success: true });
+        await second.service.repairTurnHistory(sessionId, reopened.doc);
+        const expected = cut === 'handoff' ? 'canceled' : 'failed';
+        expect(await history.readTurn(executionId)).toMatchObject({
+          turn: { finished: true, workEnd: 'continued:B' },
+        });
+        expect(await history.readTurn(reply)).toMatchObject({
+          turn: { finished: true, workEnd: 'final' },
+        });
+        expect(await history.readTurn('B')).toMatchObject({ turn: { status: expected } });
+        const saved = await reopened.doc.getMetaState();
+        expect(saved?.processingUserMsgId).toBeUndefined();
+        expect(saved?.status?.type).toBe('idle');
+        expect(saved?.lastHandledUserMsgId).toBe('B');
+        expect(saved?.lastFailedUserMsgId).toBe(expected === 'failed' ? 'B' : undefined);
+        expect(saved?.steerOperationLedger?.['steer:B']).toMatchObject({
+          phase: 'settled',
+          delivery: 'applied',
+          status: expected,
+        });
+        expect(saved?.steerTurnStatuses?.B).toBeUndefined();
+        expect(second.bridge.pendingTurns(sessionId)).toEqual([]);
+        expect(second.store.inbox.activeExecution(input.workspaceId, sessionId)).toBeUndefined();
+        expect(second.store.inbox.begin(next, 'again')).toBe(false);
+        expect(await second.service.repairTurnHistory(sessionId, reopened.doc)).toBe('unchanged');
+        expect(await history.readHistoryCount()).toBe(expected === 'failed' ? 5 : 4);
+      } finally {
+        await resume?.();
+        await second?.close();
+        await first.close();
+        await original.close();
+      }
+    }
+  );
+
+  it('recovers an interrupted legacy Stop without another cancellation request', async () => {
+    const original = await nativeFixture();
+    const first = nativeExecution(original);
+    const { input } = first;
+    const { sessionId, inputId } = input;
+    const reply = 'legacy-reply';
+    let second: ReturnType<typeof nativeExecution> | undefined;
+    try {
+      await first.appendUser();
+      await first.appendReply(reply);
+      await first.running(inputId);
+      await first.accept();
+      expect(first.store.inbox.begin(input, reply)).toBe(true);
+      first.store.inbox.release({ ...input, executionId: reply, outcome: 'failed' });
+      const write = original.repo.upsertDocMeta.bind(original.repo);
+      vi.spyOn(original.repo, 'upsertDocMeta').mockImplementation(async (room, patch, ...args) => {
+        if ('lastHandledUserMsgId' in patch) throw Error('interrupted before retirement');
+        return write(room, patch, ...args);
+      });
+      await expect(first.stop(reply, 'legacy-stop')).rejects.toThrow(
+        'interrupted before retirement'
+      );
+      expect(await original.backend.readTurn(inputId)).toMatchObject({
+        turn: { status: 'canceled' },
+      });
+      await original.close();
+      const reopened = await nativeFixture(sessionId);
+      second = nativeExecution({ ...reopened, storePath: first.storePath });
+      await second.running(inputId);
+      expect(second.bridge.pendingTurns(sessionId)).toMatchObject([
+        { inputId, assistantId: reply, status: 'canceled' },
+      ]);
+      const release = await holdProjections(reopened.backend);
+      try {
+        await second.service.repairTurnHistory(sessionId, reopened.doc);
+        await second.expectSettled(reply, 'canceled');
+        const meta = await reopened.doc.getMetaState();
+        expect(meta?.processingUserMsgId).toBeUndefined();
+        expect(meta?.status?.type).toBe('idle');
+        expect(meta && hasPendingUserTurnActivation(meta)).toBe(false);
+      } finally {
+        await release();
+      }
+    } finally {
+      await second?.close();
+      await first.close();
+    }
+  });
+
+  it('retires an unbound orphan claim on retry after the user cancellation committed', async () => {
+    const native = await nativeFixture();
+    const { backend, doc, repo } = native;
+    const { sessionId } = doc;
+    const f = nativeExecution(native);
+    const { input } = f;
+    const watcher = f.watcher();
+    const executionId = 'assistant:orphan';
+    doc.getSessionBackend = () => backend;
+    await backend.initialize({ skipAutoRead: true });
+    let release: (() => Promise<void>) | undefined;
+    try {
+      await f.appendUser();
+      await f.appendReply(executionId);
+      await f.running(input.inputId);
+      f.store.inbox.accept(input);
+      expect(f.store.inbox.begin(input, executionId)).toBe(true);
+      f.store.inbox.release({ ...input, executionId, outcome: 'failed' });
+      release = await holdProjections(backend);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await watcher.start();
+      const marker = await f.requestStop(executionId, 'stop-orphan');
+      const upsert = repo.upsertDocMeta.bind(repo);
+      let fail = true;
+      vi.spyOn(repo, 'upsertDocMeta').mockImplementation(async (room, patch, ...args) => {
+        if (fail && 'lastHandledUserMsgId' in patch) {
+          fail = false;
+          throw Error('metadata write failed after user cancellation');
+        }
+        return upsert(room, patch, ...args);
+      });
+      const check = () =>
+        watcher['enqueueControlCheck'](sessionId, 'cancel', watcher['lifecycleGeneration']);
+      await check();
+      expect(fail).toBe(false);
+      expect(await backend.readTurn(input.inputId)).toMatchObject({ turn: { status: 'canceled' } });
+      await vi.advanceTimersByTimeAsync(250);
+      await watcher['controlChecks'].cancel.get(sessionId)?.work;
+      await check();
+      await f.service.repairTurnHistory(sessionId, doc);
+      const meta = await doc.getMetaState();
+      expect(meta).toMatchObject({ lastAppliedCancelRequest: marker, status: { type: 'idle' } });
+      await f.expectSettled(executionId, 'canceled');
+      expect(meta && hasPendingUserTurnActivation(meta)).toBe(false);
+      expect(meta?.processingUserMsgId).toBeUndefined();
+    } finally {
+      watcher.stop();
+      vi.useRealTimers();
+      await release?.();
+      await f.close();
+      await native.close();
+    }
+  });
+
+  it.each(['canceled', 'handled', 'failed'] as const)(
+    'uses the retained %s Steer verdict for the failure marker',
+    async (status) => {
+      const f = await steeredExecution();
+      const { backend, doc, sessionId } = f;
+      let release: (() => Promise<void>) | undefined;
+      try {
+        expect(await f.steer('B', 'assistant:human-input')).toMatchObject({ applied: true });
+        await backend.applyHistoryAction({
+          kind: 'user-status',
+          turnId: 'B',
+          status,
+          ...(status === 'canceled' ? { cancellationReason: 'machine_update' } : {}),
+        });
+        release = await holdProjections(backend);
+        if (status === 'failed') f.answer.resolve({ stopReason: 'end_turn' });
+        else f.answer.reject(Object.assign(Error('later prompt error'), { code: -32602 }));
+        await f.finish();
+        const meta = await doc.getMetaState();
+        expect(await backend.readTurn('B')).toMatchObject({ turn: { status } });
+        expect(meta?.steerOperationLedger?.['steer:B']?.status).toBe(status);
+        expect(meta?.lastHandledUserMsgId).toBe('B');
+        expect(meta?.processingUserMsgId).toBeUndefined();
+        expect(f.bridge.pendingTurns(sessionId)).toEqual([]);
+        expect(meta && hasUnseenFailedLatestTurn(meta)).toBe(status === 'failed');
+      } finally {
+        await release?.();
+        await f.close();
+      }
+    }
+  );
+
   it.each([
     ...(['success', 'error', 'stop', 'stop-before-prompt'] as const).flatMap((outcome) =>
       (['unreadable', 'blocked-checkpoint', 'blocked-repair', 'blocked-inspection'] as const).map(
@@ -177,7 +1233,16 @@ describe('Production Roost dispatch projection', () => {
       )
     ),
     ...(['success', 'error', 'stop'] as const).flatMap((outcome) =>
-      (['finish-failed', 'status-failed', 'successor', 'successor-done'] as const).map((fault) => ({
+      (
+        [
+          'finish-failed',
+          'status-failed',
+          'successor',
+          'successor-done',
+          'both-broken',
+          'idle-failed',
+        ] as const
+      ).map((fault) => ({
         outcome,
         fault,
       }))
@@ -198,10 +1263,11 @@ describe('Production Roost dispatch projection', () => {
       const entered = Promise.withResolvers<void>();
       const answer = Promise.withResolvers<{ stopReason: string }>();
       const resume = Promise.withResolvers<void>();
-      let unfreeze: (() => void) | undefined;
+      let unfreeze: (() => void | Promise<void>) | undefined;
       const received: string[] = [];
       const finishing = Promise.withResolvers<void>();
       let originalWriteFailed = false;
+      let statusAtNotice: SessionHistoryInput['status'];
       const beforePrompt = outcome === 'stop-before-prompt' || outcome === 'error-before-prompt';
       const stopped = outcome === 'stop-before-prompt' || outcome === 'stop';
       const successor = fault === 'successor' || fault === 'successor-done';
@@ -227,11 +1293,37 @@ describe('Production Roost dispatch projection', () => {
       };
       f.deps.observePromptContentForTurn = async () => true;
       f.deps.hasPromptEventsForTurn = () => true;
+      if (fault === 'idle-failed') {
+        if (failed) {
+          const upsert = native.repo.upsertDocMeta.bind(native.repo);
+          vi.spyOn(native.repo, 'upsertDocMeta').mockImplementation(
+            async (room, patch, ...args) => {
+              if (!originalWriteFailed && 'lastHandledUserMsgId' in patch) {
+                originalWriteFailed = true;
+                throw Error('first combined retirement failed');
+              }
+              return upsert(room, patch, ...args);
+            }
+          );
+        }
+        const write = doc.setStatus.bind(doc);
+        vi.spyOn(doc, 'setStatus').mockImplementation(async (status, ...rest) => {
+          if (status.type === 'idle') {
+            originalWriteFailed = true;
+            throw Error('standalone idle write failed');
+          }
+          return write(status, ...rest);
+        });
+      }
       if (fault === 'notice-failed' || fault === 'notice-reply-lost') {
         const port = backend.turnSettlement!;
         const write = port.ensureFailureNotice.bind(port);
         vi.spyOn(port, 'ensureFailureNotice').mockImplementationOnce(async (...args) => {
-          if (fault === 'notice-reply-lost') await write(...args);
+          if (fault === 'notice-reply-lost') {
+            await write(...args);
+            const primary = await backend.readTurn(f.input.inputId);
+            if (primary.state === 'ready') statusAtNotice = primary.turn.status;
+          }
           originalWriteFailed = true;
           throw new Error('No receipt for failure notice');
         });
@@ -285,8 +1377,23 @@ describe('Production Roost dispatch projection', () => {
         });
         await backend.flushLocalWrites();
         const readCheckpoint = RoostDispatchIndex.prototype.checkpoint;
-        const checkpoint = vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint');
-        if (fault === 'finish-failed' || fault === 'status-failed' || fault === 'late-stop') {
+        const checkpoint =
+          fault === 'both-broken'
+            ? undefined
+            : vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint');
+        if (!checkpoint) {
+          await backend.applyHistoryAction({
+            kind: 'assistant-items',
+            turnId,
+            mode: 'append',
+            items: toolAnswer(2230).items!,
+          });
+          unfreeze = await holdProjections(backend);
+        } else if (
+          fault === 'finish-failed' ||
+          fault === 'status-failed' ||
+          fault === 'late-stop'
+        ) {
           if (fault === 'status-failed') {
             vi.spyOn(backend.turnSettlement!, 'settleInput').mockImplementation(async () => {
               originalWriteFailed = true;
@@ -392,6 +1499,14 @@ describe('Production Roost dispatch projection', () => {
           expect(meta?.lastFailedUserMsgId).toBe(failed ? f.input.inputId : undefined);
         }
         await f.expectSettled(turnId, status);
+        if (fault === 'both-broken') {
+          expect(f.store.inbox.activeExecution(f.input.workspaceId, sessionId)).toBeUndefined();
+          const reply = await backend.readTurn(turnId);
+          expect(reply).toMatchObject({
+            state: 'ready',
+            turn: { workEnd: 'final', items: toolAnswer(2230).items },
+          });
+        }
         const notices = (await backend.readHistory()).flatMap((turn) =>
           (turn.items ?? []).filter(
             (item) => item.type === 'system_notice' && item.name === 'chat_failed'
@@ -405,6 +1520,7 @@ describe('Production Roost dispatch projection', () => {
             });
           if (fault === 'notice-failed' || fault === 'notice-reply-lost') {
             expect(originalWriteFailed).toBe(true);
+            if (fault === 'notice-reply-lost') expect(statusAtNotice).toBe('failed');
             expect(notices[0]).toMatchObject({
               meta: {
                 message: fault === 'notice-failed' ? 'Turn execution failed.' : 'Agent failed',
@@ -425,20 +1541,21 @@ describe('Production Roost dispatch projection', () => {
           });
           expect(f.service.getPreferredInboxHumanInput(sessionId)).toBeUndefined();
         }
-        if (fault === 'finish-failed' || fault === 'status-failed')
+        if (fault === 'finish-failed' || fault === 'status-failed' || fault === 'idle-failed')
           expect(originalWriteFailed).toBe(true);
         if (fault === 'late-stop') {
           expect(f.service.isInboxInputCanceled(sessionId, 'human-input')).toBe(false);
           expect((await doc.getMessageQueue())[0]?.paused).toBe(true);
         }
-        unfreeze?.();
-        checkpoint.mockRestore();
+        await unfreeze?.();
+        unfreeze = undefined;
+        checkpoint?.mockRestore();
         await repair;
         expect(await backend.readDispatchHistory(['human-input'])).toContainEqual(
           expect.objectContaining({ id: 'human-input', status })
         );
       } finally {
-        unfreeze?.();
+        await unfreeze?.();
         resume.resolve();
         answer.resolve({ stopReason: 'end_turn' });
         await Promise.allSettled([run, repair]);
@@ -814,6 +1931,7 @@ describe('Production Roost dispatch projection', () => {
           // longer names the visible reply after a steer handoff.
           await expect(second.stop(executionId, 'old-reply-stop')).resolves.toEqual({
             success: true,
+            stale: true,
           });
           expect(readInboxPause(second.storePath, input)).toBe(0);
           expect(second.bridge.pendingTurns(sessionId)).toEqual([]);

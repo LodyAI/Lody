@@ -78,11 +78,12 @@ export interface TurnRegistry<T> {
 }
 
 export type CancelTurnResult =
-  | { readonly success: true }
+  | { readonly success: true; readonly stale?: true }
   | { readonly success: false; readonly error: string };
 
 export type ActiveStopPreparation<T> =
   | { readonly _tag: 'Proceed' }
+  | { readonly _tag: 'ExecutionStopCommitted' }
   | { readonly _tag: 'Reject'; readonly error: string }
   | { readonly _tag: 'FailSafeAbort'; readonly error: string }
   | {
@@ -92,7 +93,7 @@ export type ActiveStopPreparation<T> =
     };
 
 export type InactiveStopOutcome<T> =
-  | { readonly _tag: 'Paused' }
+  | { readonly _tag: 'Applied' }
   | { readonly _tag: 'Retry'; readonly error: string }
   | {
       readonly _tag: 'RedirectToSuccessor';
@@ -339,10 +340,14 @@ export const cancelTurnWorkflow = Effect.fn('TurnControl.cancelTurn')(function* 
   // The pause transaction already covered the immediate automatic continuation.
   // Re-submitting its cancel ID for a different execution would conflict with
   // that receipt. Never follow another successor or look up a replacement.
-  const signal = Effect.fnUntraced(function* (handle: TurnHandle<T>, target: string) {
-    if (handle !== registry.getExact(sessionId, target)) return { success: true } as const;
-    if (target !== turnId) yield* ports.onStopRequested(sessionId, target);
-    const verdict = yield* handle.stop(target, reason);
+  const signal = Effect.fnUntraced(function* (handle: TurnHandle<T>, target: string | undefined) {
+    // Both queue policies can commit cancellation for this execution.
+    // Only a request without a receipt still needs the original reply.
+    if (handle !== registry.get(sessionId)) return { success: true } as const;
+    if (target && target !== turnId) yield* ports.onStopRequested(sessionId, target);
+    const verdict = yield* target === undefined
+      ? handle.stopAnyTurn(reason)
+      : handle.stop(target, reason);
     if (verdict._tag === 'Signaled') {
       yield* ports.applyActiveStop(handle, verdict.phase, verdict.firstStop, reason);
     }
@@ -364,6 +369,8 @@ export const cancelTurnWorkflow = Effect.fn('TurnControl.cancelTurn')(function* 
       }
       case 'RedirectToSuccessor':
         return yield* signal(prep.successor, prep.turnId);
+      case 'ExecutionStopCommitted':
+        return yield* signal(initialHandle, undefined);
       case 'Proceed':
         return yield* signal(initialHandle, turnId);
     }
@@ -373,11 +380,12 @@ export const cancelTurnWorkflow = Effect.fn('TurnControl.cancelTurn')(function* 
   switch (inactive._tag) {
     case 'Retry':
       return { success: false, error: inactive.error };
-    case 'Paused':
+    case 'Applied':
       return { success: true };
     case 'RedirectToSuccessor':
       return yield* signal(inactive.successor, inactive.turnId);
     case 'NotLive':
-      return { success: true };
+      // A stale request is harmless, but it did not apply a cancellation.
+      return { success: true, stale: true };
   }
 });

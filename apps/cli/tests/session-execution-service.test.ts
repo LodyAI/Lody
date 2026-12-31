@@ -362,7 +362,9 @@ describe('SessionExecutionService', () => {
 
     expect(deps.turnFinalization.finalizeACPState).toHaveBeenCalledWith(
       sessionId,
-      'assistant:user-1'
+      'assistant:user-1',
+      undefined,
+      'user-2'
     );
     expect(deps.beginConversationTurn).toHaveBeenCalledWith(sessionId, 'user-2', {
       dispatchSource: 'rpc',
@@ -418,7 +420,9 @@ describe('SessionExecutionService', () => {
     expect(deps.turnFinalization.finalizeACPState).toHaveBeenNthCalledWith(
       2,
       sessionId,
-      'assistant:user-2'
+      'assistant:user-2',
+      undefined,
+      'user-3'
     );
     expect(runtime.turnId).toBe('assistant:user-3');
     expect(runtime.userTurnId).toBe('user-3');
@@ -456,7 +460,7 @@ describe('SessionExecutionService', () => {
         workspaceId: 'workspace-1' as WorkspaceId,
         turnId: 'assistant:user-2',
       })
-    ).resolves.toEqual({ success: true });
+    ).resolves.toEqual({ success: true, stale: true });
     expect(cancel).not.toHaveBeenCalled();
 
     await expect(
@@ -667,12 +671,16 @@ describe('SessionExecutionService', () => {
       expect(deps.turnFinalization.finalizeACPState).toHaveBeenNthCalledWith(
         1,
         sessionId,
-        'assistant:user-a'
+        'assistant:user-a',
+        undefined,
+        'user-b'
       );
       expect(deps.turnFinalization.finalizeACPState).toHaveBeenNthCalledWith(
         2,
         sessionId,
-        'assistant:user-b'
+        'assistant:user-b',
+        undefined,
+        'user-c'
       );
       expect(deps.turnFinalization.finalizeACPState).toHaveBeenNthCalledWith(
         3,
@@ -1852,7 +1860,8 @@ describe('SessionExecutionService', () => {
       const completion = service['settleDispatch'](
         'session-terminal-pointer' as SessionId,
         doc as unknown as SessionDocument,
-        'user-old', 'handled'
+        'user-old',
+        'handled'
       );
       await writing.promise;
       meta = {

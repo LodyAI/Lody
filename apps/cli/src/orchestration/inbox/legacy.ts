@@ -86,6 +86,8 @@ export const operationInboxLegacy = (options: {
       options.sql.decideTurn(options.workspaceId, options.owner, decision),
     pendingTurns: (sessionId: string) =>
       options.sql.pendingTurns(options.workspaceId, sessionId, options.owner),
+    retainReleasedStop: (binding: InboxTurnBinding, cancelId?: string) =>
+      options.sql.retainReleasedStop(options.workspaceId, options.owner, binding, cancelId),
     acknowledgeTurn: (decision: InboxTurnDecision) =>
       options.sql.acknowledgeTurn(options.workspaceId, options.owner, decision),
     executionRelease: (scope: InboxScope, executionId: string) =>
@@ -133,8 +135,8 @@ export const operationInboxLegacy = (options: {
         members: () => runtime.runPromise(owner.members),
         sources: () => runtime.runPromise(owner.sources),
         narrow: (drop: readonly number[]) => runtime.runPromise(owner.narrow(drop)),
-        adopt: (next: InboxInput, update: () => void) =>
-          runtime.runPromise(owner.adopt(next, update)),
+        adopt: (next: InboxInput, update: () => void, binding?: InboxTurnBinding) =>
+          runtime.runPromise(owner.adopt(next, update, binding)),
         register: (resource: ExecutionResource) => runtime.runSync(owner.register(resource)),
         track: (raw: Promise<void>) =>
           runtime.runSync(

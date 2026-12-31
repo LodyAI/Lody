@@ -521,6 +521,85 @@ describe('Roost target settlement', () => {
   registerRoostNativeBackendSuite();
 
   it.each([
+    ['continued:next', 'delivery_unknown', 'failed'],
+    ['continued:next', 'handled', 'succeeded'],
+    ['pending', 'handled', 'active'],
+    ['continued:next', 'failed', 'failed'],
+    ['continued:next', 'canceled', 'cancelled'],
+    ['continued:absent', 'handled', 'active'],
+    ['continued:turn-1', 'handled', 'active'],
+    ['final', 'failed', 'succeeded'],
+  ] as const)(
+    'resolves a %s reply with %s successor from the primary after ledger eviction',
+    async (workEnd, status, expected) => {
+      const { backend, doc, close } = await nativeFixture();
+      const requester = await nativeFixture();
+      const h = await makeHarness({ roost: { target: doc, requester: requester.doc }, busy: true });
+      const store = new LodyOperationStore(h.storePath, () => TEST_NOW_MS);
+      try {
+        await backend.appendHistoryTurn({ ...nativeUser('turn-1'), status: 'handled' });
+        await backend.appendHistoryTurn({
+          ...nativeAssistant('partial'),
+          userTurnId: 'turn-1',
+          finished: true,
+          workEnd,
+          items: [{ type: 'text', text: 'partial' }],
+        });
+        await backend.appendHistoryTurn({ ...nativeUser('next'), status });
+        await backend.appendHistoryTurn({
+          ...nativeAssistant('end'),
+          userTurnId: 'next',
+          finished: true,
+          workEnd: 'final',
+        });
+        if (workEnd === 'final') {
+          // Even an applied provider ACK cannot manufacture a handoff.
+          const meta = h.metas.get(h.targetSessionId)!;
+          h.metas.set(h.targetSessionId, {
+            ...meta,
+            steerOperationLedger: {
+              'steer:next': {
+                operationId: 'steer:next',
+                userTurnId: 'next',
+                expectedTurnId: 'partial',
+                phase: 'submitted',
+                delivery: 'applied',
+                status: 'processing',
+                cancellationPolicy: 'preserve',
+                updatedAt: TEST_NOW_MS,
+              },
+            },
+          });
+        }
+        vi.spyOn(RoostDispatchIndex.prototype, 'checkpoint').mockRejectedValue(
+          Error('index disabled')
+        );
+        h.coordinator.start();
+        await h.coordinator.idle();
+        const item = store.get(h.requesterSessionId, 'review-round-1')?.items[0];
+        expect(item).toMatchObject({
+          status: expected,
+          ...(expected === 'succeeded'
+            ? { assistantTurnId: workEnd === 'final' ? 'partial' : 'end' }
+            : {}),
+        });
+        expect(
+          await requester.backend.readTurn(
+            `operation-progress:${h.requesterSessionId}:review-round-1`
+          )
+        ).toMatchObject({
+          turn: { items: [{ items: [{ status: expected === 'active' ? 'running' : expected }] }] },
+        });
+      } finally {
+        await h.coordinator.stop();
+        store.close();
+        await requester.close();
+        await close();
+      }
+    }
+  );
+
+  it.each([
     ['during-read', 'failed', 'failed'],
     ['second-hop', 'canceled', 'cancelled'],
     ['reply-first', 'failed', 'failed'],

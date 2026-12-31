@@ -47,8 +47,7 @@ and the isolation of Roost reads alongside authorization, execution, and handove
   `missingHistoryUserMsgIds`, read legacy acknowledgements, and surface `chat_failed`.
 - Retire a terminal stale activation into `settledActivationUserMsgId`; never claim the
   marker or rewrite `latestUserMsgId`, and report settled only if none survives.
-- Never replay late history or override Inbox decisions, including Steer. Recovery requires
-  resending. Use each ID's last row and stop stalled repairs.
+- Preserve Inbox decisions and terminal history. Retry [settlement](../orchestration/README.md#roost-turn-settlement) without replay. Resend to rerun. Use each ID's last row and stop stalled repairs.
   Honor [Rust completion receipts](README.md#rust-completion-receipts).
 - Use only `hasPendingUserTurnActivation`, never pointer comparisons.
 - Store cancel data in control, pointers in meta (`sessionCancelPolicy` gates durable interrupt).
@@ -73,8 +72,7 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 - Only dispatch producers publish `latestUserMsgId`, with history in `appendUserTurn`
   or Roost's `accept_input_and_dispatch` writer queue. Save human provenance first;
   guard live history/meta and newer activation; keep producer-specific tombstones.
-- Turn execution writes only `processingUserMsgId` and `lastHandledUserMsgId`; no start
-  or terminal path may read-await-rewrite the other slots.
+- Retire only matching claims. Correct [failure pointers](README.md#why-the-pointer-write-is-bundled-with-the-history-append) only for the last handled input. Never rewrite producer slots.
 - Never steer after cancellation or infer delivery from it. Stop uses
   preserve/discard; paused drafts require explicit resends; Edit & Resend uses preserve/keep,
   access revocation preserve/discard. Limit create/restore fences to initialization.

@@ -247,8 +247,9 @@ Stop、新输入接受和实际提交使用同一个会话准入。支持 Inbox 
 `apps/cli/src/orchestration/operation-coordinator.ts`。对应测试覆盖连接失败、claim 和结算
 竞争、重启以及结果过期。
 
-steer 交接完成依据会话 `steerOperationLedger` 中已应用的记录（`coordinator-model.ts`
-中的 `findSteerSuccessor`），由 `operation-coordinator.test.ts` 的 `steer handoff` 用例覆盖。
+`coordinator-workflow.ts` 的 `followSteerHandoff` 依据回复中记录的交接结果追踪后继输入。
+仅旧格式回复通过 `findSteerSuccessor` 查询 `steerOperationLedger`。
+`operation-coordinator.test.ts` 覆盖两种格式。
 投递回执由 `apps/cli/src/commands/session.ts` 中的 `deliveryFromSteerResponse` 映射，
 由 `session-default-fallback.test.ts` 覆盖。
 

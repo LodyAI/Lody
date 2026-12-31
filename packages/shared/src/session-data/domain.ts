@@ -39,6 +39,8 @@ export type SessionTurn = {
   readonly timestamp: string;
   readonly userTurnId?: string;
   readonly acpTurnId?: string;
+  /** Absent on legacy replies. Only an explicit final ends a managed handoff chain. */
+  readonly workEnd?: string;
   readonly items?: readonly unknown[];
   readonly plan?: readonly unknown[];
   readonly read?: boolean;
