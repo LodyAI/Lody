@@ -11111,5 +11111,13 @@
   "inbox.bot.reply": "Reply",
   "inbox.bot.snoozeHour": "Snooze 1 hour",
   "inbox.bot.unsnooze": "Unsnooze",
-  "inbox.bot.dismiss": "Dismiss"
+  "inbox.bot.dismiss": "Dismiss",
+  "inbox": {
+    "bot": {
+      "snoozeTomorrow": "Demain",
+      "snoozeMonday": "Lundi",
+      "onHoldBadge": "En attente",
+      "snoozedBadge": "Reporté"
+    }
+  }
 }

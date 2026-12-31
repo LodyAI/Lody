@@ -233,10 +233,14 @@ export function BotInboxDetailView({
                 onClick={() => void openExternalUrl(card.subject!.url!)}
                 {...stylex.props(styles.metaChip, styles.metaLink)}
               >
-                {card.subject.title || card.subject.kind.toUpperCase()}
+                {card.subject.approvalLabel ||
+                  card.subject.filename ||
+                  card.subject.kind.toUpperCase()}
               </button>
-            ) : card.subject.title ? (
-              <span {...stylex.props(styles.metaChip)}>{card.subject.title}</span>
+            ) : card.subject.approvalLabel || card.subject.filename ? (
+              <span {...stylex.props(styles.metaChip)}>
+                {card.subject.approvalLabel || card.subject.filename}
+              </span>
             ) : null
           ) : null}
           {card.tickets?.map((ticket) => (

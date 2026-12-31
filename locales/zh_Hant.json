@@ -11108,5 +11108,13 @@
   "inbox.bot.reply": "回复",
   "inbox.bot.snoozeHour": "延后 1 小时",
   "inbox.bot.unsnooze": "取消延后",
-  "inbox.bot.dismiss": "忽略"
+  "inbox.bot.dismiss": "忽略",
+  "inbox": {
+    "bot": {
+      "snoozeTomorrow": "明天",
+      "snoozeMonday": "週一",
+      "onHoldBadge": "暫緩中",
+      "snoozedBadge": "已延後"
+    }
+  }
 }

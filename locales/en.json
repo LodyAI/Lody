@@ -11108,5 +11108,13 @@
   "inbox.bot.reply": "Reply",
   "inbox.bot.snoozeHour": "Snooze 1 hour",
   "inbox.bot.unsnooze": "Unsnooze",
-  "inbox.bot.dismiss": "Dismiss"
+  "inbox.bot.dismiss": "Dismiss",
+  "inbox": {
+    "bot": {
+      "snoozeTomorrow": "Tomorrow",
+      "snoozeMonday": "Monday",
+      "onHoldBadge": "On hold",
+      "snoozedBadge": "Snoozed"
+    }
+  }
 }
