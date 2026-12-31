@@ -2,6 +2,7 @@ import worktrees from './worktrees';
 import instabox from './instabox';
 import inlineAttachments from './inline-attachments';
 import pulse from './pulse';
+import feedbackTriage from './feedback-triage';
 import { aquaManifest } from './aqua';
 import type { ClientCatalogInstallation } from '../client-host-provider';
 import { builtinDigest } from './manifest-text';
@@ -20,6 +21,7 @@ const BUILTIN_DEFAULT_ENABLED: Readonly<Record<string, boolean>> = Object.freeze
   'inline-attachments': false,
   pulse: false,
   instabox: false,
+  'feedback-triage': false,
 });
 
 function defaultBuiltinEnabled(pluginId: string): boolean {
@@ -247,6 +249,20 @@ export function builtinClientCatalog(
         stage: 'beta',
       },
       { definition: pulse }
+    ),
+    builtin(
+      {
+        id: 'feedback-triage',
+        version: '0.1.0',
+        title: 'Feedback Triage',
+        description:
+          'Swipeable triage deck for Agent-analyzed GitHub issues, pull requests, and Lody MCP feedback, with injected MCP card tools and customizable Agent actions.',
+        author: { name: 'Lody', official: true },
+        stage: 'internal',
+        permissions: ['sessions.write'],
+        skills: ['feedback-triage'],
+      },
+      { definition: feedbackTriage }
     ),
   ];
 }

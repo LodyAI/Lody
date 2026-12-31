@@ -1800,6 +1800,13 @@ function useLocalizedPluginDescription(manifest: PluginManifest): string | undef
         'Local execution trace waterfalls, live delegation fleet view, and weekly setup diagnostics.'
     );
   }
+  if (manifest.id === 'feedback-triage') {
+    return t(
+      'extensions.feedbackTriage.cardDescription',
+      manifest.description ??
+        'Swipeable triage deck for Agent-analyzed GitHub issues, pull requests, and Lody MCP feedback, with injected MCP card tools and customizable Agent actions.'
+    );
+  }
   return manifest.description;
 }
 

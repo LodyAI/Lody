@@ -62,6 +62,9 @@ const BUILTIN_MANIFEST_TEXT: Readonly<Record<string, (t: TFunction) => BuiltinMa
     title: t('extensions.inlineAttachments.title', 'Inline Attachments'),
   }),
   aqua: (t) => ({ themes: { classic: t('extensions.aqua.themeClassic', 'Aqua Classic') } }),
+  'feedback-triage': (t) => ({
+    title: t('extensions.feedbackTriage.title', 'Feedback Triage'),
+  }),
 };
 
 /**

@@ -1,5 +1,6 @@
 import type { MachinePluginDefinition } from '@lody/plugin-sdk/machine';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
+import { FEEDBACK_TRIAGE_SKILL_MARKDOWN, feedbackTriageMachine } from './feedback-triage/machine';
 import { instaboxMachine } from './instabox/machine';
 
 export interface InternalExtension {
@@ -85,6 +86,28 @@ export const internalExtensions = new Map<string, InternalExtension>([
               'Runs after a wake that could not preserve the paused programs. Empty starts lody daemon in the background.',
           },
         },
+      },
+    },
+  ],
+  [
+    'feedback-triage',
+    {
+      machine: feedbackTriageMachine,
+      skills: {
+        'feedback-triage': FEEDBACK_TRIAGE_SKILL_MARKDOWN,
+      },
+      roles: {},
+      manifest: {
+        id: 'feedback-triage',
+        version: '0.1.0',
+        title: 'Feedback Triage',
+        author: { name: 'Lody', official: true },
+        stage: 'internal',
+        description:
+          'Swipeable triage deck for Agent-analyzed GitHub issues, pull requests, and Lody MCP feedback, with injected MCP card tools and customizable Agent actions.',
+        permissions: ['sessions.write'],
+        machine: 'internal',
+        skills: ['feedback-triage'],
       },
     },
   ],

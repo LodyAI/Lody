@@ -2060,3 +2060,251 @@ it('replaces router history when opening or closing a plugin panel on the active
     container.remove();
   }
 });
+
+it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Agent and rolls back on failure', async () => {
+  const { FeedbackTriageScreen } = await import(
+    '../src/plugins/builtins/feedback-triage/triage-deck-screen'
+  );
+  const { SettingsStoryProviders } = await import('../src/stories/settings-story-shell');
+  const { DEFAULT_TRIAGE_SETTINGS, FEEDBACK_TRIAGE_DESCRIPTOR_IDS, FEEDBACK_TRIAGE_PLUGIN_ID } =
+    await import('@lody/shared/plugins/feedback-triage');
+  const { ClientHostProvider } = await import('@lody/plugin-sdk/client');
+
+  const workspaceId = 'ws-triage-ui';
+  const machineId = 'm-triage';
+  const machineRef = { workspaceId, machineId } as import('@lody/plugin-sdk').MachineRef;
+  const workspaceRef = { workspaceId } as import('@lody/plugin-sdk').WorkspaceRef;
+
+  const settings = {
+    ...DEFAULT_TRIAGE_SETTINGS,
+    defaultRoleId: 'role-neo',
+  };
+  let cards = [
+    {
+      sourceKey: 'github:pr:lodyai/lody#5572',
+      sourceKind: 'github_pr' as const,
+      sourceId: '#5572',
+      repo: 'LodyAI/Lody',
+      url: 'https://github.com/LodyAI/Lody/pull/5572',
+      author: 'contributor',
+      labels: ['skills'],
+      priority: 'p1' as const,
+      title: 'Preload composer skill catalog',
+      summary: 'Coalesces background skill catalog fetches.',
+      background: 'Avoids blocking first `/` open.',
+      nextSteps: '- Check cancellation on workspace switch',
+      status: 'pending' as const,
+      history: [],
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    },
+    {
+      sourceKey: 'lody:feedback:fb_77',
+      sourceKind: 'lody_feedback' as const,
+      sourceId: 'fb_77',
+      labels: [],
+      title: 'Sidebar unread indicator stays on attached chat',
+      summary: 'Badge does not clear while viewing attached session.',
+      background: 'Reported via `lody_feedback`.',
+      nextSteps: '- Verify active session read receipt',
+      status: 'pending' as const,
+      history: [],
+      createdAt: 900,
+      updatedAt: 900,
+    },
+  ];
+
+  const createdSessions: Array<{ target: unknown; request: import('@lody/plugin-sdk').CreateSessionRequest }> = [];
+  const appliedMutations: unknown[] = [];
+  let failNextSessionCreate = false;
+
+  const bindings = {
+    PluginSecretField: () => null,
+    PluginConfigForm: () => null,
+    SidebarRow: () => null,
+    SessionRow: () => null,
+    useHostCapabilities: () => ({
+      platform: 'desktop' as const,
+      formFactor: 'wide' as const,
+      containers: {
+        sidebarViews: true,
+        sessionPanels: true,
+        screens: true,
+        projectPages: true,
+      },
+    }),
+    usePluginConfig: () => ({ values: {}, set: async () => {} }),
+    useUnstableLodySnapshot: () => ({ status: 'loading' as const }),
+    useLodyCommand: () => ({ pending: false, mutate: async () => undefined as never }),
+    useLodyQuery: (_target: unknown, descriptor: { id: string }) => {
+      if (descriptor.id === 'machines') {
+        return {
+          status: 'ready' as const,
+          data: {
+            items: [{ machine: machineRef, name: 'Local Mac', presence: 'online' as const, agentConfigs: [] }],
+          },
+          refresh: () => {},
+        };
+      }
+      if (descriptor.id === 'plugins') {
+        return {
+          status: 'ready' as const,
+          data: {
+            items: [
+              {
+                pluginId: FEEDBACK_TRIAGE_PLUGIN_ID,
+                title: 'Feedback Triage',
+                version: '0.1.0',
+                enabled: true,
+                state: 'running' as const,
+                machine: machineRef,
+              },
+            ],
+          },
+          refresh: () => {},
+        };
+      }
+      if (descriptor.id === 'members') {
+        return {
+          status: 'ready' as const,
+          data: { items: [{ userId: 'u-alex', displayName: 'Alex' }] },
+          refresh: () => {},
+        };
+      }
+      return { status: 'ready' as const, data: { items: [] }, refresh: () => {} };
+    },
+    useQuery: (_target: unknown, descriptor: { id: string }) => {
+      if (descriptor.id === FEEDBACK_TRIAGE_DESCRIPTOR_IDS.getDeck) {
+        return {
+          status: 'ready' as const,
+          data: {
+            cards,
+            counts: {
+              pending: cards.filter((c) => c.status === 'pending').length,
+              skipped: 0,
+              dispatched: 0,
+              archived: 0,
+              github_issue: 0,
+              github_pr: 1,
+              lody_feedback: 1,
+              custom: 0,
+            },
+            settings,
+          },
+          refresh: () => {},
+        };
+      }
+      return { status: 'loading' as const };
+    },
+    useMutation: (_target: unknown, descriptor: { id: string }) => ({
+      pending: false,
+      mutate: async (input: unknown) => {
+        appliedMutations.push({ id: descriptor.id, input });
+        if (descriptor.id === FEEDBACK_TRIAGE_DESCRIPTOR_IDS.applyCardAction) {
+          const action = input as { sourceKey: string; kind: string };
+          cards = cards.filter((c) => c.sourceKey !== action.sourceKey);
+          return { card: { ...cards[0] } };
+        }
+        return { deleted: true };
+      },
+    }),
+    useLody: () =>
+      ({
+        settings: { open: () => {} },
+        ui: {
+          toast: () => {},
+          confirm: async () => true,
+          openExternalUrl: async () => true,
+          copyToClipboard: async () => {},
+        },
+        sessions: {
+          open: () => {},
+          create: async (target: unknown, request: import('@lody/plugin-sdk').CreateSessionRequest) => {
+            if (failNextSessionCreate) {
+              failNextSessionCreate = false;
+              throw new Error('daemon offline');
+            }
+            createdSessions.push({ target, request });
+            return {
+              workspaceId,
+              machineId,
+              sessionId: `sess-${createdSessions.length}`,
+            } as import('@lody/plugin-sdk').SessionRef;
+          },
+        },
+      }) as unknown as import('@lody/plugin-sdk/client').LodyClient,
+  };
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      root.render(
+        <SettingsStoryProviders>
+          <ClientHostProvider value={bindings as never}>
+            <FeedbackTriageScreen workspace={workspaceRef} params={{}} />
+          </ClientHostProvider>
+        </SettingsStoryProviders>
+      );
+    });
+
+    expect(container.textContent).toContain('Preload composer skill catalog');
+    expect(container.textContent).toContain('Not planned');
+    expect(container.textContent).toContain('Review it');
+
+    // Trigger right action ("Review it") and advance past the fly-out timer.
+    const rightBtn = container.querySelector<HTMLButtonElement>('[data-testid="triage-right-action"]');
+    expect(rightBtn).not.toBeNull();
+    await act(async () => {
+      rightBtn!.click();
+      await vi.advanceTimersByTimeAsync(250);
+    });
+
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0]!.request.roleId).toBe('role-neo');
+    expect(createdSessions[0]!.request.pullRequestUrl).toBe(
+      'https://github.com/LodyAI/Lody/pull/5572'
+    );
+    expect(createdSessions[0]!.request.prompt).toContain('Preload composer skill catalog');
+    expect(appliedMutations[0]).toEqual(
+      expect.objectContaining({
+        id: FEEDBACK_TRIAGE_DESCRIPTOR_IDS.applyCardAction,
+        input: expect.objectContaining({
+          kind: 'dispatch',
+          direction: 'right',
+          actionLabel: 'Review it',
+          sessionId: 'sess-1',
+        }),
+      })
+    );
+
+    // Second card is now active; failing custom reply rolls card back and preserves user input.
+    expect(container.textContent).toContain('Sidebar unread indicator stays on attached chat');
+    failNextSessionCreate = true;
+    const replyInput = container.querySelector<HTMLInputElement>(
+      '[data-testid="triage-custom-reply-input"]'
+    );
+    expect(replyInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(replyInput!, 'Check desktop + web tabs');
+      replyInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const submitBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="triage-custom-reply-submit"]'
+    );
+    await act(async () => {
+      submitBtn!.click();
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain('daemon offline');
+    expect(container.textContent).toContain('Sidebar unread indicator stays on attached chat');
+    expect(replyInput!.value).toBe('Check desktop + web tabs');
+  } finally {
+    vi.useRealTimers();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});

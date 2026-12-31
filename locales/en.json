@@ -10967,5 +10967,7 @@
   "sessions.messageQueue.pausedTitle": "Paused drafts",
   "sessions.messageQueue.pausedCount": "{{count}} paused",
   "sessions.messageQueue.pausedTag": "Paused",
-  "sessions.editPendingSendSavedToDraft": "Restored to your composer draft. It will appear once the prompt closes."
+  "sessions.editPendingSendSavedToDraft": "Restored to your composer draft. It will appear once the prompt closes.",
+  "extensions.feedbackTriage.title": "Feedback Triage",
+  "extensions.feedbackTriage.cardDescription": "Swipeable triage deck for Agent-analyzed GitHub issues, pull requests, and Lody MCP feedback, with injected MCP card tools and customizable Agent actions."
 }

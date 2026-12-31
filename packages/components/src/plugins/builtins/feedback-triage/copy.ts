@@ -1,0 +1,300 @@
+export interface FeedbackTriageCopy {
+  readonly title: string;
+  readonly tabs: {
+    readonly deck: string;
+    readonly dispatched: string;
+    readonly skipped: string;
+    readonly all: string;
+  };
+  readonly source: {
+    readonly all: string;
+    readonly issue: string;
+    readonly pr: string;
+    readonly mcp: string;
+    readonly custom: string;
+  };
+  readonly filter: {
+    readonly assignee: string;
+    readonly allAssignees: string;
+    readonly unassigned: string;
+  };
+  readonly actions: {
+    readonly openIntake: string;
+    readonly syncing: string;
+    readonly syncCards: string;
+    readonly openSettings: string;
+    readonly openSource: string;
+    readonly assign: string;
+    readonly unassign: string;
+    readonly noMembers: string;
+    readonly skip: string;
+    readonly chooseRightAction: string;
+    readonly customReplyPlaceholder: string;
+    readonly customReplyAction: string;
+    readonly send: string;
+    readonly retry: string;
+    readonly openSession: string;
+    readonly analyzerSession: string;
+    readonly restore: string;
+    readonly delete: string;
+    readonly openDeck: string;
+    readonly reviewSkipped: (count: number) => string;
+  };
+  readonly sections: {
+    readonly background: string;
+    readonly nextSteps: string;
+    readonly originalExcerpt: string;
+  };
+  readonly status: {
+    readonly remaining: (count: number) => string;
+    readonly emptyDeck: string;
+    readonly emptyList: string;
+    readonly machineDisabled: string;
+    readonly noMachine: string;
+    readonly noOnlineMachine: string;
+    readonly machineOffline: (name: string) => string;
+    readonly machineOfflineLabel: (name: string) => string;
+    readonly dispatchedToast: (label: string) => string;
+    readonly dispatchFailed: (label: string, error: string) => string;
+    readonly intakeStarted: string;
+    readonly intakeFailed: (error: string) => string;
+    readonly deduplicated: string;
+    readonly cardAdded: string;
+    readonly cardUpdated: string;
+    readonly savingCard: string;
+  };
+  readonly settings: {
+    readonly machine: string;
+    readonly dispatchSection: string;
+    readonly defaultRole: string;
+    readonly defaultAgent: string;
+    readonly inheritRole: string;
+    readonly targetProject: string;
+    readonly noProject: string;
+    readonly defaultRepo: string;
+    readonly leftSection: string;
+    readonly rightSection: string;
+    readonly addAction: string;
+    readonly newActionLabel: string;
+    readonly defaultRight: string;
+    readonly setDefault: string;
+    readonly buttonLabel: string;
+    readonly roleOverride: string;
+    readonly leftRoleOverride: string;
+    readonly promptTemplate: string;
+    readonly replySection: string;
+    readonly replyTemplateLabel: string;
+    readonly intakeSection: string;
+    readonly intakeRole: string;
+    readonly intakePrompt: string;
+    readonly resetDefaults: string;
+    readonly cancel: string;
+    readonly save: string;
+    readonly saving: string;
+    readonly saved: string;
+    readonly validationLeft: string;
+    readonly validationRight: string;
+  };
+}
+
+const EN_COPY: FeedbackTriageCopy = {
+  title: 'Feedback Triage',
+  tabs: {
+    deck: 'Deck',
+    dispatched: 'Dispatched',
+    skipped: 'Skipped',
+    all: 'All',
+  },
+  source: {
+    all: 'All',
+    issue: 'Issue',
+    pr: 'PR',
+    mcp: 'MCP Feedback',
+    custom: 'Custom',
+  },
+  filter: {
+    assignee: 'Assignee',
+    allAssignees: 'Anyone',
+    unassigned: 'Unassigned',
+  },
+  actions: {
+    openIntake: 'Intake session',
+    syncing: 'Starting…',
+    syncCards: 'Analyze & Pull',
+    openSettings: 'Settings',
+    openSource: 'Open source',
+    assign: 'Assign',
+    unassign: 'Unassign',
+    noMembers: 'No members',
+    skip: 'Skip',
+    chooseRightAction: 'Choose right action',
+    customReplyPlaceholder: 'Custom reply…',
+    customReplyAction: 'Custom reply',
+    send: 'Send',
+    retry: 'Retry',
+    openSession: 'Open session',
+    analyzerSession: 'Open analyzer session',
+    restore: 'Restore',
+    delete: 'Delete',
+    openDeck: 'Open Deck',
+    reviewSkipped: (count) => `Review skipped (${count})`,
+  },
+  sections: {
+    background: 'Background',
+    nextSteps: 'Next steps',
+    originalExcerpt: 'Original excerpt',
+  },
+  status: {
+    remaining: (count) => `${count} remaining`,
+    emptyDeck: 'No pending cards',
+    emptyList: 'No cards in this view',
+    machineDisabled: 'Enable Feedback Triage on this machine in Settings → Plugins.',
+    noMachine: 'Connect a machine before configuring Feedback Triage.',
+    noOnlineMachine: 'Connect an online machine with Feedback Triage enabled.',
+    machineOffline: (name) => `${name} is offline.`,
+    machineOfflineLabel: (name) => `${name} (offline)`,
+    dispatchedToast: (label) => `Dispatched "${label}" to Agent`,
+    dispatchFailed: (label, error) => `Failed to dispatch "${label}": ${error}`,
+    intakeStarted: 'Agent is analyzing new items…',
+    intakeFailed: (error) => `Failed to start intake Agent: ${error}`,
+    deduplicated: 'Already in deck',
+    cardAdded: 'Added to deck',
+    cardUpdated: 'Updated in deck',
+    savingCard: 'Saving card…',
+  },
+  settings: {
+    machine: 'Machine',
+    dispatchSection: 'Agent dispatch',
+    defaultRole: 'Target Agent Role',
+    defaultAgent: 'Machine default agent',
+    inheritRole: 'Use default Role',
+    targetProject: 'Target Project',
+    noProject: 'Machine default',
+    defaultRepo: 'Default GitHub repo',
+    leftSection: 'Left swipe action',
+    rightSection: 'Right swipe actions',
+    addAction: 'Add action',
+    newActionLabel: 'Custom action',
+    defaultRight: 'Default right swipe',
+    setDefault: 'Set default',
+    buttonLabel: 'Button label',
+    roleOverride: 'Agent Role override',
+    leftRoleOverride: 'Left action Agent Role override',
+    promptTemplate: 'Prompt template ({{card}})',
+    replySection: 'Custom reply prompt',
+    replyTemplateLabel: 'Template ({{reply}}, {{card}})',
+    intakeSection: 'Card intake Agent',
+    intakeRole: 'Intake Agent Role',
+    intakePrompt: 'Intake prompt ({{repo}})',
+    resetDefaults: 'Reset defaults',
+    cancel: 'Cancel',
+    save: 'Save',
+    saving: 'Saving…',
+    saved: 'Settings saved',
+    validationLeft: 'Left action label and prompt are required.',
+    validationRight: 'Each right action requires both a label and a prompt.',
+  },
+};
+
+const ZH_COPY: FeedbackTriageCopy = {
+  title: '反馈审阅',
+  tabs: {
+    deck: '待审阅',
+    dispatched: '已派发',
+    skipped: '已跳过',
+    all: '全部',
+  },
+  source: {
+    all: '全部',
+    issue: 'Issue',
+    pr: 'PR',
+    mcp: 'MCP 反馈',
+    custom: '其他',
+  },
+  filter: {
+    assignee: '指派人',
+    allAssignees: '所有人',
+    unassigned: '未指派',
+  },
+  actions: {
+    openIntake: '查看采集会话',
+    syncing: '启动中…',
+    syncCards: '让 Agent 拉取分析',
+    openSettings: '插件设置',
+    openSource: '打开来源链接',
+    assign: '指派',
+    unassign: '取消指派',
+    noMembers: '暂无成员',
+    skip: '跳过',
+    chooseRightAction: '选择右滑动作',
+    customReplyPlaceholder: '自定义回复…',
+    customReplyAction: '自定义回复',
+    send: '发送',
+    retry: '重试',
+    openSession: '打开会话',
+    analyzerSession: '查看分析会话',
+    restore: '放回待审阅',
+    delete: '删除',
+    openDeck: '打开审阅台',
+    reviewSkipped: (count) => `查看已跳过 (${count})`,
+  },
+  sections: {
+    background: '问题背景',
+    nextSteps: '建议下一步',
+    originalExcerpt: '原始内容摘录',
+  },
+  status: {
+    remaining: (count) => `剩余 ${count} 张`,
+    emptyDeck: '暂无待审阅卡片',
+    emptyList: '当前视图暂无卡片',
+    machineDisabled: '请先在「设置 → 插件」中为当前机器启用反馈审阅插件。',
+    noMachine: '请先连接一台机器后再配置反馈审阅插件。',
+    noOnlineMachine: '请先连接在线机器并启用反馈审阅插件。',
+    machineOffline: (name) => `${name} 当前离线。`,
+    machineOfflineLabel: (name) => `${name}（离线）`,
+    dispatchedToast: (label) => `已派发「${label}」给 Agent`,
+    dispatchFailed: (label, error) => `派发「${label}」失败：${error}`,
+    intakeStarted: '已启动 Agent 分析新反馈…',
+    intakeFailed: (error) => `启动采集 Agent 失败：${error}`,
+    deduplicated: '卡片已存在',
+    cardAdded: '已加入审阅台',
+    cardUpdated: '已更新卡片',
+    savingCard: '正在生成卡片…',
+  },
+  settings: {
+    machine: '机器',
+    dispatchSection: 'Agent 派发',
+    defaultRole: '派往的 Agent Role',
+    defaultAgent: '机器默认 Agent',
+    inheritRole: '沿用默认 Role',
+    targetProject: '目标项目',
+    noProject: '机器默认目录',
+    defaultRepo: '默认 GitHub 仓库',
+    leftSection: '左滑动作',
+    rightSection: '右滑动作（下拉菜单预设）',
+    addAction: '新增动作',
+    newActionLabel: '自定义动作',
+    defaultRight: '默认右滑',
+    setDefault: '设为默认',
+    buttonLabel: '按钮展示文案',
+    roleOverride: '覆盖 Agent Role',
+    leftRoleOverride: '左滑动作 Agent Role 覆盖',
+    promptTemplate: '提示词模板（可用 {{card}}）',
+    replySection: '底部自定义回复模板',
+    replyTemplateLabel: '模板（可用 {{reply}}、{{card}}）',
+    intakeSection: '卡片采集 Agent',
+    intakeRole: '采集用 Agent Role',
+    intakePrompt: '采集提示词（可用 {{repo}}）',
+    resetDefaults: '恢复默认',
+    cancel: '取消',
+    save: '保存',
+    saving: '保存中…',
+    saved: '已保存设置',
+    validationLeft: '左滑按钮文案和提示词不能为空。',
+    validationRight: '每个右滑动作都必须填写文案和提示词。',
+  },
+};
+
+export function getFeedbackTriageCopy(language: string | undefined): FeedbackTriageCopy {
+  return language?.toLowerCase().startsWith('zh') ? ZH_COPY : EN_COPY;
+}

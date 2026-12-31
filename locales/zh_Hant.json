@@ -10967,5 +10967,7 @@
   "sessions.messageQueue.pausedTitle": "已暫停草稿",
   "sessions.messageQueue.pausedCount": "{{count}} 則已暫停",
   "sessions.messageQueue.pausedTag": "已暫停",
-  "sessions.editPendingSendSavedToDraft": "已還原至輸入框草稿，關閉目前提示後即可編輯。"
+  "sessions.editPendingSendSavedToDraft": "已還原至輸入框草稿，關閉目前提示後即可編輯。",
+  "extensions.feedbackTriage.title": "回饋審閱",
+  "extensions.feedbackTriage.cardDescription": "面向 Agent 分析後的 GitHub Issue、PR 與 Lody MCP 回饋的左右滑卡片審閱台，支援注入 MCP 工具產生卡片及自訂派發動作。"
 }
