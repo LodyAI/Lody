@@ -3,7 +3,6 @@ import { execSync } from 'node:child_process'
 import fs from 'node:fs'
 import { resolve } from 'node:path'
 import { defineConfig } from 'electron-vite'
-import type { Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import wasm from 'vite-plugin-wasm'
 import stylex from '@stylexjs/unplugin'
@@ -58,42 +57,6 @@ const OSS_BUILD_ENV: Record<string, string> = {
   VITE_LODY_PLATFORM: 'local'
 }
 
-const NEXT_CSP_BUILD =
-  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' blob:; font-src 'self' data:;"
-const NEXT_CSP_SERVE =
-  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' blob: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; font-src 'self' data:;"
-
-function lodyNextEntryPlugin(isServe: boolean, isCloud = false): Plugin {
-  const entrySrc = isCloud ? 'src="/src/next/CloudEntry.tsx"' : 'src="/src/next/index.tsx"'
-  return {
-    name: 'lody-next-entry',
-    transformIndexHtml: {
-      order: 'pre',
-      handler(html, context) {
-        if (context?.filename?.endsWith('/recovery.html') || context?.path === '/recovery.html') {
-          return html
-        }
-        if (!html.includes('src="/src/main.tsx"')) {
-          throw new Error('LODY_NEXT=1 expected /src/main.tsx in src/renderer/index.html')
-        }
-        const csp = isServe ? NEXT_CSP_SERVE : NEXT_CSP_BUILD
-        const nextHtml = html
-          .replace('src="/src/main.tsx"', entrySrc)
-          .replace('<!-- lody:boot-shell-head -->', '')
-          .replace('<!-- lody:boot-shell -->', '')
-          .replace(
-            /(<meta\b[^>]*\bhttp-equiv="Content-Security-Policy"[^>]*\bcontent=")[^"]*(")/i,
-            `$1${csp}$2`
-          )
-        if (!nextHtml.includes(csp)) {
-          throw new Error('LODY_NEXT=1 expected a Content-Security-Policy meta tag in index.html')
-        }
-        return nextHtml
-      }
-    }
-  }
-}
-
 function applyEnvToProcess(env: Record<string, string>): void {
   // Bun may pre-inject local .env values into process.env. Reset VITE_* first.
   for (const key of Object.keys(process.env)) {
@@ -118,7 +81,15 @@ function buildViteEnvDefine(env: Record<string, string>): Record<string, string>
 
 export default defineConfig((context) => {
   const platform = process.env.VITE_LODY_PLATFORM?.trim() || 'local'
-  const lodyNext = process.env.LODY_NEXT?.trim() === '1'
+  if (process.env.LODY_NEXT?.trim() === '1') {
+    throw new Error(
+      'Parallel LODY_NEXT renderer shell has been retired; build standard main.tsx Desktop with LODY_REQUIRE_CANONICAL_WASM=1 instead'
+    )
+  }
+  const retiredNextDefines = {
+    __LODY_NEXT_BUILD__: JSON.stringify(false),
+    __LODY_NEXT_CLOUD_BUILD__: JSON.stringify(false)
+  }
   const requireCanonicalWasmDefine = {
     __LODY_REQUIRE_CANONICAL_WASM__: JSON.stringify(
       isTruthyFlag(process.env.LODY_REQUIRE_CANONICAL_WASM)
@@ -128,43 +99,19 @@ export default defineConfig((context) => {
     throw new Error(`Unsupported VITE_LODY_PLATFORM: ${platform}`)
   if (platform === 'cloud') {
     const cloud = cloudConfig(context)
-    if (!lodyNext) {
-      return {
-        ...cloud,
-        renderer: {
-          ...cloud.renderer,
-          define: { ...cloud.renderer?.define, ...requireCanonicalWasmDefine }
-        }
-      }
-    }
-    const nextDefines = {
-      __LODY_NEXT_BUILD__: JSON.stringify(true),
-      __LODY_NEXT_CLOUD_BUILD__: JSON.stringify(true)
-    }
     return {
       ...cloud,
       main: {
         ...cloud.main,
-        define: { ...cloud.main?.define, ...nextDefines }
+        define: { ...cloud.main?.define, ...retiredNextDefines }
       },
       preload: {
         ...cloud.preload,
-        define: { ...cloud.preload?.define, ...nextDefines }
+        define: { ...cloud.preload?.define, ...retiredNextDefines }
       },
       renderer: {
         ...cloud.renderer,
-        define: { ...cloud.renderer?.define, ...requireCanonicalWasmDefine },
-        build: {
-          ...cloud.renderer?.build,
-          rollupOptions: {
-            ...cloud.renderer?.build?.rollupOptions,
-            input: {
-              index: resolve(__dirname, 'src/renderer/index.html'),
-              recovery: resolve(__dirname, 'src/renderer/recovery.html')
-            }
-          }
-        },
-        plugins: [lodyNextEntryPlugin(context.command === 'serve', true), react(), wasm()]
+        define: { ...cloud.renderer?.define, ...requireCanonicalWasmDefine }
       }
     }
   }
@@ -199,8 +146,7 @@ export default defineConfig((context) => {
       define: {
         ...viteEnvDefine,
         __LODY_E2E_CLOCK_BUILD__: 'false',
-        __LODY_NEXT_BUILD__: JSON.stringify(lodyNext),
-        __LODY_NEXT_CLOUD_BUILD__: JSON.stringify(false)
+        ...retiredNextDefines
       },
       build: {
         lib: {
@@ -230,8 +176,7 @@ export default defineConfig((context) => {
       envPrefix: '__LodyPublicBuildOnlyPrefix__',
       define: {
         ...viteEnvDefine,
-        __LODY_NEXT_BUILD__: JSON.stringify(lodyNext),
-        __LODY_NEXT_CLOUD_BUILD__: JSON.stringify(false)
+        ...retiredNextDefines
       },
       build: {
         externalizeDeps: {
@@ -285,12 +230,8 @@ export default defineConfig((context) => {
           // avoid relaxing the main renderer's image policy.
           input: {
             index: resolve(__dirname, 'src/renderer/index.html'),
-            ...(lodyNext
-              ? {}
-              : {
-                  devbar: resolve(__dirname, 'src/renderer/devbar.html'),
-                  prImage: resolve(__dirname, 'src/renderer/pr-image.html')
-                }),
+            devbar: resolve(__dirname, 'src/renderer/devbar.html'),
+            prImage: resolve(__dirname, 'src/renderer/pr-image.html'),
             recovery: resolve(__dirname, 'src/renderer/recovery.html')
           },
           output: {
@@ -310,23 +251,21 @@ export default defineConfig((context) => {
           }
         }
       },
-      plugins: lodyNext
-        ? [lodyNextEntryPlugin(context.command === 'serve'), react(), wasm()]
-        : [
-            stylex.vite({
-              ...componentsStylexOptions,
-              cssInjectionTarget: (fileName: string) => /(^|\/)main(?:-[^/]+)?\.css$/.test(fileName)
-            }),
-            loroCrdtWasmUrlWorkaround(),
-            react(),
-            wasm(),
-            // The desktop app must work with no network, so the emoji picker's
-            // dataset ships in the bundle instead of being fetched from a CDN.
-            emojibaseAssetsPlugin(),
-            mermaidLazyBoundaryGuardPlugin(),
-            // Paints the window's first frame before the renderer bundle has run.
-            bootShellPlugin()
-          ]
+      plugins: [
+        stylex.vite({
+          ...componentsStylexOptions,
+          cssInjectionTarget: (fileName: string) => /(^|\/)main(?:-[^/]+)?\.css$/.test(fileName)
+        }),
+        loroCrdtWasmUrlWorkaround(),
+        react(),
+        wasm(),
+        // The desktop app must work with no network, so the emoji picker's
+        // dataset ships in the bundle instead of being fetched from a CDN.
+        emojibaseAssetsPlugin(),
+        mermaidLazyBoundaryGuardPlugin(),
+        // Paints the window's first frame before the renderer bundle has run.
+        bootShellPlugin()
+      ]
     }
   }
 })

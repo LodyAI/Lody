@@ -109,73 +109,50 @@ test('local main and preload bundle every workspace dependency', async () => {
     }
   }
   assert.equal(built.main.define.__LODY_NEXT_BUILD__, 'false')
+  assert.equal(built.main.define.__LODY_NEXT_CLOUD_BUILD__, 'false')
+  assert.equal(built.preload.define.__LODY_NEXT_BUILD__, 'false')
+  assert.equal(built.preload.define.__LODY_NEXT_CLOUD_BUILD__, 'false')
 })
 
-test('LODY_NEXT=1 builds only the local Next renderer entry with wasm-safe CSP and refuses cloud', async (t) => {
+test('retired LODY_NEXT=1 is rejected and standard builds keep main.tsx inputs with false defines', async (t) => {
   const old = { ...process.env }
   t.after(() => {
     process.env = old
   })
+  delete process.env.VITE_LODY_PLATFORM
+  delete process.env.LODY_NEXT
+  const local = await config('oss')
+  assert.equal(local.main.define.__LODY_NEXT_BUILD__, 'false')
+  assert.equal(local.main.define.__LODY_NEXT_CLOUD_BUILD__, 'false')
+  assert.equal(local.preload.define.__LODY_NEXT_BUILD__, 'false')
+  assert.equal(local.preload.define.__LODY_NEXT_CLOUD_BUILD__, 'false')
+  assert.deepEqual(Object.keys(local.renderer.build.rollupOptions.input), [
+    'index',
+    'devbar',
+    'prImage',
+    'recovery'
+  ])
+  assert.ok(!local.renderer.plugins.some((p) => p?.name === 'lody-next-entry'))
+
+  Object.assign(process.env, cloudEnv)
+  delete process.env.LODY_NEXT
+  const cloud = await config('production')
+  assert.equal(cloud.main.define.__LODY_NEXT_BUILD__, 'false')
+  assert.equal(cloud.main.define.__LODY_NEXT_CLOUD_BUILD__, 'false')
+  assert.equal(cloud.preload.define.__LODY_NEXT_BUILD__, 'false')
+  assert.equal(cloud.preload.define.__LODY_NEXT_CLOUD_BUILD__, 'false')
+  assert.ok(!cloud.renderer.plugins.some((p) => p?.name === 'lody-next-entry'))
+
   process.env.LODY_NEXT = '1'
   delete process.env.VITE_LODY_PLATFORM
-  const built = await config('oss')
-  assert.equal(built.main.define.__LODY_NEXT_BUILD__, 'true')
-  assert.deepEqual(Object.keys(built.renderer.build.rollupOptions.input), ['index', 'recovery'])
-  const entryPlugin = built.renderer.plugins.find((p) => p?.name === 'lody-next-entry')
-  assert.ok(entryPlugin)
-  const sampleHtml =
-    '<meta http-equiv="Content-Security-Policy" content="default-src \'self\';" /><!-- lody:boot-shell-head --><div id="root"><!-- lody:boot-shell --></div><script type="module" src="/src/main.tsx"></script>'
-  const transformed = entryPlugin.transformIndexHtml.handler(sampleHtml, {
-    path: '/index.html',
-    filename: '/tmp/src/renderer/index.html'
-  })
-  assert.ok(transformed.includes('src="/src/next/index.tsx"'))
-  assert.ok(transformed.includes("script-src 'self' 'wasm-unsafe-eval'"))
-  assert.ok(!transformed.includes("script-src 'self' 'unsafe-inline'"))
-  // The embedded SDK initializes from bytes. It must not require network
-  // requests or a data: exception under file://.
-  assert.ok(transformed.includes("connect-src 'self' blob:;"))
-  assert.throws(
-    () =>
-      entryPlugin.transformIndexHtml.handler('<script src="/src/main.tsx"></script>', {
-        path: '/index.html',
-        filename: '/tmp/src/renderer/index.html'
-      }),
-    /Content-Security-Policy/
+  await assert.rejects(
+    config('oss'),
+    /Parallel LODY_NEXT renderer shell has been retired; build standard main\.tsx Desktop with LODY_REQUIRE_CANONICAL_WASM=1 instead/
   )
-  assert.ok(!transformed.includes('boot-shell'))
-  assert.ok(!transformed.includes('https://'))
-  const recoveryHtml = '<script type="module" src="/src/recovery-entry.ts"></script>'
-  assert.equal(
-    entryPlugin.transformIndexHtml.handler(recoveryHtml, {
-      path: '/recovery.html',
-      filename: '/tmp/src/renderer/recovery.html'
-    }),
-    recoveryHtml
-  )
+
   Object.assign(process.env, cloudEnv, { LODY_NEXT: '1' })
-  const nextCloud = await config('production')
-  assert.equal(nextCloud.main.define.__LODY_NEXT_BUILD__, 'true')
-  assert.equal(nextCloud.main.define.__LODY_NEXT_CLOUD_BUILD__, 'true')
-  assert.equal(nextCloud.preload.define.__LODY_NEXT_CLOUD_BUILD__, 'true')
-  assert.equal(built.main.define.__LODY_NEXT_CLOUD_BUILD__, 'false')
-  assert.deepEqual(Object.keys(nextCloud.renderer.build.rollupOptions.input), ['index', 'recovery'])
-  const cloudEntryPlugin = nextCloud.renderer.plugins.find((p) => p?.name === 'lody-next-entry')
-  assert.ok(cloudEntryPlugin)
-  const cloudTransformed = cloudEntryPlugin.transformIndexHtml.handler(sampleHtml, {
-    path: '/index.html',
-    filename: '/tmp/src/renderer/index.html'
-  })
-  assert.ok(cloudTransformed.includes('src="/src/next/CloudEntry.tsx"'))
-  assert.ok(cloudTransformed.includes("script-src 'self' 'wasm-unsafe-eval'"))
-  assert.ok(cloudTransformed.includes("connect-src 'self' blob:;"))
-  assert.ok(!cloudTransformed.includes('boot-shell'))
-  assert.ok(!cloudTransformed.includes('https://'))
-  assert.equal(
-    cloudEntryPlugin.transformIndexHtml.handler(recoveryHtml, {
-      path: '/recovery.html',
-      filename: '/tmp/src/renderer/recovery.html'
-    }),
-    recoveryHtml
+  await assert.rejects(
+    config('production'),
+    /Parallel LODY_NEXT renderer shell has been retired; build standard main\.tsx Desktop with LODY_REQUIRE_CANONICAL_WASM=1 instead/
   )
 })

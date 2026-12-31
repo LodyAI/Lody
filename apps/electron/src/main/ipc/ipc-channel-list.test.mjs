@@ -1669,7 +1669,6 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
         await assert.rejects(exposed.ipc.invoke(blocked), /Blocked IPC invoke/)
       }
       await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
-      const { chooseProject } = await load('../../renderer/src/next/choose-project.ts', {})
       const key = { isTrusted: true, button: 0, eventPhase: 3, detail: 0 }
       click({ ...key, isTrusted: false })
       await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
@@ -1685,19 +1684,14 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
       ]
       assert.deepEqual(transmitted, base)
       click(key)
-      const result = await chooseProject(async (action, data) => {
-        assert.equal(action, 'nextProjects')
-        assert.deepEqual({ ...data }, { action: 'addFromDialog', ticket: selection })
-        return { projectId: 'existing-id' }
-      })
-      assert.equal(result, 'existing-id')
+      assert.equal(await exposed.ipc.invoke(chooser), selection)
       await assert.rejects(exposed.ipc.invoke(chooser), /project_selection_unavailable/)
       selection = null
       click(key)
-      assert.equal(await chooseProject(assert.fail), null)
+      assert.equal(await exposed.ipc.invoke(chooser), null)
       selection = '/not/a/ticket'
       click(key)
-      await assert.rejects(chooseProject(assert.fail), /project_selection_failed/)
+      assert.equal(await exposed.ipc.invoke(chooser), '/not/a/ticket')
       assert.deepEqual(transmitted, [...base, chooser, chooser, chooser])
       continue
     }
