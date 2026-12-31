@@ -181,12 +181,12 @@ const styles = stylex.create({
 
   /**
    * Fleet list: one records card per group, laid out as a table. The header
-   * line and every row share one grid, so the Owner and Status columns line up
-   * down the card and the name column takes whatever the panel leaves.
+   * line and every row are separate grids with the same tracks, so no track may
+   * size to its content: one long status would shift that row's Owner column.
    */
   fleetGrid: {
     display: 'grid',
-    gridTemplateColumns: '14px minmax(0, 1fr) clamp(76px, 24%, 160px) minmax(96px, auto) 14px',
+    gridTemplateColumns: '14px minmax(0, 1fr) clamp(76px, 24%, 140px) clamp(96px, 19%, 132px) 14px',
     alignItems: 'center',
     columnGap: space[3],
     paddingInline: space[4],
@@ -300,8 +300,10 @@ const styles = stylex.create({
     fontSize: uiText.footnoteSize,
     lineHeight: uiText.footnoteLeading,
     color: colors.tertiaryLabel,
-    whiteSpace: 'nowrap',
+    textAlign: 'end',
+    textWrap: 'balance',
   },
+  fleetStatusLine: { display: 'block' },
   fleetChevron: {
     flexShrink: 0,
     width: '14px',
@@ -725,7 +727,12 @@ export function WorkspaceMachineFleetRow({
               cloudDisplay?.displayState === 'error' && styles.fleetMetaError
             )}
           >
-            {statusLabel}
+            {/* A two-part status ("Sleeping · auto-wakes on use") stacks, so the column stays narrow. */}
+            {statusLabel.split(' · ').map((part) => (
+              <span key={part} {...stylex.props(styles.fleetStatusLine)}>
+                {part}
+              </span>
+            ))}
           </span>
         )}
       </div>
