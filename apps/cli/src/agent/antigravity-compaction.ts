@@ -3,7 +3,6 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import type * as acp from '@agentclientprotocol/sdk/unstable';
 import {
   supportsNativeCompact,
   type ACPSessionId,
@@ -91,13 +90,13 @@ export function resolveAntigravityTranscriptPath(
 }
 
 export function isNativeCompactPrompt(
-  prompt: readonly acp.ContentBlock[],
+  prompt: readonly { readonly type: string; readonly text?: string }[],
   availableCommands: readonly AcpCommandSummary[] | undefined
 ): boolean {
   if (!supportsNativeCompact(availableCommands)) return false;
   if (prompt.length !== 1) return false;
   const block = prompt[0];
-  if (!block || block.type !== 'text') return false;
+  if (!block || block.type !== 'text' || typeof block.text !== 'string') return false;
   return COMPACT_PROMPT_PATTERN.test(block.text.trim());
 }
 
